@@ -14,6 +14,7 @@ from rigplane.core.types import CivFrame
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
+from rigplane.runtime import managed_tx_authority
 from rigplane.runtime._poller_types import (
     execute_command_queue_entry,
     execute_positive_tx_queue_entry,
@@ -289,7 +290,7 @@ async def _joined_web_runtime(
 
 async def _drain_managed_positive_queue(server: WebServer) -> None:
     while True:
-        await server.command_queue.wait(0.01)
+        await server.command_queue.wait()
         while (entry := server.command_queue.take_entry()) is not None:
             validate_command_queue_entry_currency(
                 entry,
@@ -362,7 +363,10 @@ async def _post_managed_tx(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_prepare_stop_reports_current_binding_evidence(virtual_clock, tmp_path):
+async def test_prepare_stop_reports_current_binding_evidence(
+    virtual_clock: VirtualClock, monkeypatch, tmp_path
+):
+    virtual_clock.scope_to(monkeypatch, managed_tx_authority)
     actuator, composition, server = await _joined_web_runtime(
         tmp_path, _PrepareStopWire, runtime_auth_token="existing-station-token"
     )
@@ -378,7 +382,7 @@ async def test_prepare_stop_reports_current_binding_evidence(virtual_clock, tmp_
         assert (await _post_managed_tx(server, "resume", {}))[0] == 200
 
         await _http_tx_command(server, "transmit_on")
-        await virtual_clock.elapse(0)
+        await actuator.wire_changed.wait()
         assert actuator.wire == [True]
         actuator.answers = False
         status, reply = await _post_managed_tx(server, "prepare-stop", {})
@@ -413,8 +417,6 @@ async def test_prepare_stop_reports_current_binding_evidence(virtual_clock, tmp_
 async def test_prepare_stop_fences_cat_web_and_provider_admission(
     reopen, virtual_clock: VirtualClock, monkeypatch, tmp_path
 ):
-    from rigplane.runtime import managed_tx_authority
-
     virtual_clock.scope_to(monkeypatch, managed_tx_authority)
     actuator, composition, server = await _joined_web_runtime(
         tmp_path, _PrepareStopWire, runtime_auth_token="existing-station-token"
@@ -428,6 +430,7 @@ async def test_prepare_stop_fences_cat_web_and_provider_admission(
         managed_tx_authority=composition.authority,
         command_queue=server.command_queue,
         command_service=server.command_service,
+        clock=virtual_clock,
     )
     await cat.start()
     assert cat._server is not None  # noqa: SLF001
@@ -498,7 +501,9 @@ async def test_prepare_stop_fences_cat_web_and_provider_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_prepare_stop_requires_runtime_bearer_and_a_real_loopback_peer(tmp_path):
+async def test_prepare_stop_requires_runtime_bearer_and_a_real_loopback_peer(
+    virtual_clock: VirtualClock, monkeypatch, tmp_path
+):
     class RemoteWriter(_HttpWriter):
         def get_extra_info(self, name: str) -> object:
             if name == "peername":
@@ -509,6 +514,7 @@ async def test_prepare_stop_requires_runtime_bearer_and_a_real_loopback_peer(tmp
         def get_extra_info(self, name: str) -> object:
             return name == "rigplane_api_channel" or super().get_extra_info(name)
 
+    virtual_clock.scope_to(monkeypatch, managed_tx_authority)
     actuator, composition, server = await _joined_web_runtime(
         tmp_path, _PrepareStopWire, runtime_auth_token="existing-station-token"
     )

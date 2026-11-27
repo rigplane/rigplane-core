@@ -398,6 +398,7 @@ async def test_station_loads_the_runtime_bearer_for_local_stop(tmp_path, monkeyp
             raise asyncio.CancelledError
 
     monkeypatch.setattr("rigplane.web.server.WebServer", ConfigCapture)
+    monkeypatch.setattr("rigplane.cli._detect_loopback_hint", lambda: None)
     assert await _cmd_web(AsyncMock(), args) == 0
     assert captured[0].runtime_auth_token == "existing-station-token"
     assert "existing-station-token" not in repr(captured[0])
