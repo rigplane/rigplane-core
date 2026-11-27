@@ -31,6 +31,7 @@ from rigplane.web.runtime_helpers import (
     build_public_state_payload_from_snapshot,
     snapshot_field_status_inputs,
 )
+from rigplane.web.state_schema import ServerStatePublic
 
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.radio import FilterWidthReading
@@ -182,9 +183,9 @@ def _profile_state_acquisition() -> RadioAcquisitionProfile:
 def _profile_payload(
     snapshot: StateSnapshot, acquisition: RadioAcquisitionProfile, receiver_count: int
 ) -> dict[str, Any]:
-    unavailable_modes: dict[FieldPath, str] = {}
+    mode_blocked_fields: dict[FieldPath, str | None] = {}
     availability, declared = snapshot_field_status_inputs(
-        acquisition, snapshot, unavailable_modes=unavailable_modes
+        acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
     )
     return build_public_state_payload_from_snapshot(
         snapshot,
@@ -192,7 +193,7 @@ def _profile_payload(
         receiver_count=receiver_count,
         availability=availability,
         declared=declared,
-        unavailable_modes=unavailable_modes,
+        mode_blocked_fields=mode_blocked_fields,
     )
 
 
@@ -631,7 +632,8 @@ async def test_nb_nr_notch_project_available() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ftx1_notch_is_unavailable_in_fm_and_recovers_in_usb() -> None:
+@pytest.mark.parametrize("next_mode", ["USB", "CW-U"])
+async def test_ftx1_notch_is_unavailable_in_fm_and_recovers(next_mode: str) -> None:
     store = StateStore()
     radio = _make_radio()
     radio._state_store = store
@@ -647,6 +649,14 @@ async def test_ftx1_notch_is_unavailable_in_fm_and_recovers_in_usb() -> None:
         )
 
     observe_mode("USB", _clock() - 1)
+    store.apply(
+        Observation(
+            path=FieldPath.active("sub", "freq_mode", "mode"),
+            value="USB",
+            source=source,
+            timestamp_monotonic=_clock() - 1,
+        )
+    )
     await _apply_slow_controls(store, radio)
     reading = _profile_payload(store.snapshot(), acquisition, 2)
     assert reading["main"]["autoNotch"] is True
@@ -660,29 +670,39 @@ async def test_ftx1_notch_is_unavailable_in_fm_and_recovers_in_usb() -> None:
         assert status["observed"] is False
         assert status["availability"] == "unavailable"
         assert status["message"] == "Control is unavailable in FM mode."
+        assert status["unavailableMode"] == "FM"
+    ServerStatePublic.model_validate(reading)
 
     radio.read_auto_notch.reset_mock()
     radio.read_manual_notch.reset_mock()
     radio.read_manual_notch_freq.reset_mock()
     await _apply_slow_controls(store, radio)
     radio.read_auto_notch.assert_awaited_once_with(1)
-    radio.read_manual_notch.assert_not_awaited()
-    radio.read_manual_notch_freq.assert_not_awaited()
+    radio.read_manual_notch.assert_awaited_once_with(1)
+    radio.read_manual_notch_freq.assert_awaited_once_with(1)
 
-    observe_mode("USB", _clock() + 2)
-    await _apply_slow_controls(store, radio)
+    observe_mode(next_mode, _clock() + 2)
+    reading = _profile_payload(store.snapshot(), acquisition, 2)
+    assert reading["main"]["autoNotch"] is None
+    assert reading["fieldStatus"]["main.autoNotch"]["observed"] is False
+    adapter = YaesuObservationAdapter(
+        radio, profile=acquisition, clock=lambda: _clock() + 3
+    )
+    for observation in await adapter.poll_slow_controls():
+        store.apply(observation)
     reading = _profile_payload(store.snapshot(), acquisition, 2)
     assert reading["main"]["autoNotch"] is True
     assert reading["main"]["manualNotch"] is True
 
 
-def test_ic705_notch_toggles_keep_their_fm_readbacks() -> None:
+@pytest.mark.parametrize("mode", ["FM", "USB", "CW"])
+def test_ic705_notch_toggles_keep_their_readbacks(mode: str) -> None:
     acquisition = get_radio_profile("IC-705").state_acquisition
     assert acquisition is not None
     store = StateStore()
     source = SourceMetadata(source="poll_response", provider="icom")
     for path, value in (
-        (FieldPath.active("main", "freq_mode", "mode"), "FM"),
+        (FieldPath.active("main", "freq_mode", "mode"), mode),
         (FieldPath.receiver("main", "operator_toggles", "auto_notch"), True),
         (FieldPath.receiver("main", "operator_toggles", "manual_notch"), True),
     ):
@@ -695,6 +715,7 @@ def test_ic705_notch_toggles_keep_their_fm_readbacks() -> None:
     for leaf in ("autoNotch", "manualNotch"):
         assert reading["main"][leaf] is True
         assert reading["fieldStatus"][f"main.{leaf}"]["availability"] == "available"
+        assert "unavailableMode" not in reading["fieldStatus"][f"main.{leaf}"]
 
 
 @pytest.mark.asyncio

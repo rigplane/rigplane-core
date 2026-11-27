@@ -390,6 +390,7 @@
   "core.rxTx.fault.reason.noConfirmedPttOff": "ещё нет подтверждённого показания PTT «отпущен», от которого можно начать",
   "core.rxTx.fault.reason.authorityEpochMismatch": "показание PTT относится к предыдущей управляющей сессии",
   "core.disabledReason.missing": "Не поддерживается этим радио",
+  "core.disabledReason.unavailableMode": "В режиме {mode} на этой радиостанции недоступно",
   "core.disabledReason.unobserved": "Ещё не считано",
   "core.disabledReason.mutuallyExclusiveControl": "Отключено: другое управление активно",
   "core.disabledReason.receiverLacksControl": "Недоступно на этом приёмнике",

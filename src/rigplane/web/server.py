@@ -280,7 +280,7 @@ class _PublicStatePayloadFromSnapshotFn(Protocol):
         availability: Mapping[FieldPath, bool | None] | None = None,
         declared: Collection[FieldPath] | None = None,
         read_refusals: Mapping[FieldPath, str] | None = None,
-        unavailable_modes: Mapping[FieldPath, str] | None = None,
+        mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
         updated_at: str | None = None,
         scope_clients: int = 0,
         control_clients: int = 0,
@@ -2636,10 +2636,10 @@ class WebServer:
         )
         availability: Mapping[FieldPath, bool | None] | None = None
         declared: Collection[FieldPath] | None = None
-        unavailable_modes: dict[FieldPath, str] = {}
+        mode_blocked_fields: dict[FieldPath, str | None] = {}
         if acquisition is not None:
             availability, declared = snapshot_field_status_inputs(
-                acquisition, snapshot, unavailable_modes=unavailable_modes
+                acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
             )
         payload = _build_public_state_payload_from_snapshot_impl(
             snapshot,
@@ -2648,7 +2648,7 @@ class WebServer:
             availability=availability,
             declared=declared,
             read_refusals=self._declared_read_refusals(),
-            unavailable_modes=unavailable_modes,
+            mode_blocked_fields=mode_blocked_fields,
             updated_at=updated_at,
             scope_clients=len(self._scope_handlers),
             control_clients=len(self._control_event_queues),

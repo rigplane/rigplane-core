@@ -3063,7 +3063,7 @@ def resolve_available_when(
     profile: RadioAcquisitionProfile,
     snapshot: StateSnapshot,
     *,
-    unavailable_modes: dict[FieldPath, str] | None = None,
+    mode_blocked_fields: dict[FieldPath, str | None] | None = None,
 ) -> dict[FieldPath, bool | None]:
     """Resolve each conditional field's declared availability in ``snapshot``.
 
@@ -3073,8 +3073,9 @@ def resolve_available_when(
     contradicted, ``None`` while a clause's source field has not been
     observed and none of the others is contradicted.
 
-    When supplied, ``unavailable_modes`` records the mode behind a refusal
-    so callers can report it with the field status.
+    When supplied, ``mode_blocked_fields`` records the mode behind a refusal,
+    or ``None`` for a reading older than the last mode change. This leaves
+    acquisition free to refresh the latter as soon as the mode allows it.
     """
 
     resolved: dict[FieldPath, bool | None] = {}
@@ -3082,22 +3083,37 @@ def resolve_available_when(
         if not policy.available_when:
             continue
         state: bool | None = True
+        mode_change: float | None = None
         for clause in policy.available_when:
             source = _clause_source(snapshot, clause.field)
             if source is None:
                 state = None
                 continue
-            if not availability_clause_holds(clause, source.value):
-                if (
-                    unavailable_modes is not None
-                    and clause.field.family is FieldFamily.FREQ_MODE
-                    and clause.field.slot is VfoSlot.ACTIVE
-                    and clause.field.name == "mode"
-                    and isinstance(source.value, str)
+            allowed = availability_clause_holds(clause, source.value)
+            if (
+                mode_blocked_fields is not None
+                and clause.field.family is FieldFamily.FREQ_MODE
+                and clause.field.slot is VfoSlot.ACTIVE
+                and clause.field.name == "mode"
+                and isinstance(source.value, str)
+            ):
+                if not allowed:
+                    mode_blocked_fields[path] = source.value
+                elif source.last_changed_monotonic is not None and (
+                    mode_change is None or source.last_changed_monotonic > mode_change
                 ):
-                    unavailable_modes[path] = source.value
+                    mode_change = source.last_changed_monotonic
+            if not allowed:
                 state = False
                 break
+        if (
+            mode_blocked_fields is not None
+            and mode_change is not None
+            and state is True
+        ):
+            field = _clause_source(snapshot, path)
+            if field is not None and field.last_observed_monotonic < mode_change:
+                mode_blocked_fields[path] = None
         resolved[path] = state
     return resolved
 

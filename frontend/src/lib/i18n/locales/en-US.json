@@ -390,6 +390,7 @@
   "core.rxTx.fault.reason.noConfirmedPttOff": "no confirmed PTT-off reading to key from yet",
   "core.rxTx.fault.reason.authorityEpochMismatch": "the PTT reading belongs to an earlier control session",
   "core.disabledReason.missing": "Not supported by this radio",
+  "core.disabledReason.unavailableMode": "Not available in {mode} on this radio",
   "core.disabledReason.unobserved": "Not yet observed",
   "core.disabledReason.mutuallyExclusiveControl": "Disabled: another control is active",
   "core.disabledReason.receiverLacksControl": "Not available on this receiver",

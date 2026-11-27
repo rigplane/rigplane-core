@@ -2166,6 +2166,7 @@ def test_available_when_is_declared_only_where_a_probe_established_it() -> None:
         ("FTX-1", "receiver.sub.active.freq_mode.filter_width"),
         ("FTX-1", "receiver.sub.active.freq_mode.filter_width_radio_default"),
         ("FTX-1", "receiver.sub.operator_controls.manual_notch_freq"),
+        ("FTX-1", "receiver.sub.operator_toggles.auto_notch"),
         ("FTX-1", "receiver.sub.operator_toggles.manual_notch"),
         # FT-991A: the four TX meters take the FTX-1 tx_only PTT gate as
         # profile policy. No probe ran on one (fidelity-C sim profile, no

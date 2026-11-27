@@ -949,11 +949,45 @@ async def test_get_auto_notch_off(connected_radio):
 
 
 @pytest.mark.asyncio
-async def test_set_auto_notch(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="MD02")
-    connected_radio._transport.write = AsyncMock()
+@pytest.mark.parametrize("mode_code", ["2", "3"])  # USB, CW-U
+async def test_set_auto_notch(connected_radio, mode_code):
+    transport = connected_radio._transport
+    transport.query = AsyncMock(side_effect=[f"MD0{mode_code}", "BC00", "BC01"])
+    transport.write = AsyncMock()
+    wire = MagicMock()
+    wire.attach_mock(transport.query, "query")
+    wire.attach_mock(transport.write, "write")
     await connected_radio.set_auto_notch(True)
-    connected_radio._transport.write.assert_called_once_with("BC01;")
+    assert wire.mock_calls == [
+        call.query("MD0;"),
+        call.query("BC0;"),
+        call.write("BC01;"),
+        call.query("BC0;"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_notch_readback_failure_cannot_cause_another_blind_write(connected_radio):
+    transport = connected_radio._transport
+    transport.query = AsyncMock(side_effect=["MD02", "BC01", "BC0X", "MD02", "BC0X"])
+    transport.write = AsyncMock()
+
+    for _ in range(2):
+        with pytest.raises(CommandError, match="auto-notch state"):
+            await connected_radio.set_auto_notch(False)
+
+    transport.write.assert_awaited_once_with("BC00;")
+
+
+@pytest.mark.asyncio
+async def test_notch_already_at_requested_state_does_not_write(connected_radio):
+    transport = connected_radio._transport
+    transport.query = AsyncMock(side_effect=["MD02", "BC00"])
+    transport.write = AsyncMock()
+
+    await connected_radio.set_auto_notch(False)
+
+    transport.write.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -965,10 +999,14 @@ async def test_get_auto_notch_sub_sends_bc1(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_auto_notch_sub_sends_bc1(connected_radio):
-    connected_radio._transport.query = AsyncMock()
+    connected_radio._transport.query = AsyncMock(side_effect=["MD12", "BC10", "BC11"])
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_auto_notch(True, receiver=1)
-    connected_radio._transport.query.assert_not_awaited()
+    assert connected_radio._transport.query.await_args_list == [
+        call("MD1;"),
+        call("BC1;"),
+        call("BC1;"),
+    ]
     connected_radio._transport.write.assert_called_once_with("BC11;")
 
 
@@ -984,7 +1022,9 @@ async def test_get_manual_notch(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="MD02")
+    connected_radio._transport.query = AsyncMock(
+        side_effect=["MD02", "BP00000", "BP00001"]
+    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch(True)
     connected_radio._transport.write.assert_called_once_with("BP00001;")
@@ -999,7 +1039,9 @@ async def test_get_manual_notch_sub_sends_bp10(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch_sub_sends_bp10(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="MD12")
+    connected_radio._transport.query = AsyncMock(
+        side_effect=["MD12", "BP10000", "BP10001"]
+    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch(True, receiver=1)
     connected_radio._transport.write.assert_called_once_with("BP10001;")
@@ -1007,7 +1049,9 @@ async def test_set_manual_notch_sub_sends_bp10(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch_freq(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="MD02")
+    connected_radio._transport.query = AsyncMock(
+        side_effect=["MD02", "BP01120", "BP01080"]
+    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch_freq(80)
     connected_radio._transport.write.assert_called_once_with("BP01080;")
@@ -1016,7 +1060,9 @@ async def test_set_manual_notch_freq(connected_radio):
 @pytest.mark.asyncio
 async def test_set_notch_filter_delegates_to_manual_notch_freq(connected_radio):
     """Cross-vendor set_notch_filter alias forwards to BP01 (issue #1102)."""
-    connected_radio._transport.query = AsyncMock(return_value="MD02")
+    connected_radio._transport.query = AsyncMock(
+        side_effect=["MD02", "BP01120", "BP01080"]
+    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_notch_filter(80)
     connected_radio._transport.write.assert_called_once_with("BP01080;")
@@ -1035,7 +1081,9 @@ async def test_get_notch_filter_returns_freq_index(connected_radio):
 async def test_set_manual_notch_freq_accepts_domain_values(connected_radio, freq):
     """Values on the profile's manual_notch_freq raw domain (1-320, step 1)
     are encoded as BP01 frames (MOR-1680)."""
-    connected_radio._transport.query = AsyncMock(return_value="MD02")
+    connected_radio._transport.query = AsyncMock(
+        side_effect=["MD02", "BP01120", f"BP01{freq:03d}"]
+    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch_freq(freq)
     connected_radio._transport.write.assert_called_once_with(f"BP01{freq:03d};")
@@ -1063,7 +1111,9 @@ async def test_get_manual_notch_freq_sub_sends_bp11(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch_freq_sub_sends_bp11(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="MD12")
+    connected_radio._transport.query = AsyncMock(
+        side_effect=["MD12", "BP11080", "BP11120"]
+    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch_freq(120, receiver=1)
     connected_radio._transport.write.assert_called_once_with("BP11120;")
@@ -1078,6 +1128,8 @@ async def test_set_manual_notch_freq_sub_sends_bp11(connected_radio):
         (0, "set_manual_notch", True),
         (0, "set_manual_notch", False),
         (0, "set_notch_filter", 120),
+        (1, "set_auto_notch", True),
+        (1, "set_auto_notch", False),
         (1, "set_manual_notch", True),
         (1, "set_manual_notch", False),
         (1, "set_notch_filter", 120),

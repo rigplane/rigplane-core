@@ -688,6 +688,21 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
       display_unit: 'Hz', quantization: 'reject', restoration: 'exact',
     };
 
+    it('sends no notch command when the active receiver reports the controls unavailable', () => {
+      h.caps = { ...h.caps, controls: { manual_notch_freq: FTX1_MANUAL_NOTCH_FREQ } };
+      h.state!.main!.manualNotchFreq = 160;
+      h.unavailable.add('main.autoNotch');
+      h.unavailable.add('main.manualNotch');
+      h.unavailable.add('main.manualNotchFreq');
+      const dsp = makeDspHandlers();
+      dsp.onNotchModeChange('off');
+      dsp.onNotchModeChange('auto');
+      dsp.onNotchModeChange('manual');
+      dsp.onAutoNotchToggle();
+      dsp.onNotchFreqChange(1600);
+      expect(exactCalls()).toEqual([]);
+    });
+
     it('dispatches the slider value verbatim when no domain is published (Icom pin)', () => {
       const dsp = makeDspHandlers();
       dsp.onNotchFreqChange(96);

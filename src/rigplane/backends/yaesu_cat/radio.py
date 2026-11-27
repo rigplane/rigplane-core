@@ -2710,33 +2710,60 @@ class YaesuCatRadio:
         """
         cmd = "get_auto_notch" if receiver == 0 else "get_auto_notch_sub"
         result = await self._query(cmd)
-        return bool(result["state"] == "1")
+        state = result["state"]
+        if state not in ("0", "1"):
+            raise CatReplyValidationError(f"Invalid auto-notch state: {state!r}")
+        return state == "1"
 
     async def get_auto_notch(self, receiver: int = 0) -> bool:
         """Get auto notch state (True = ON)."""
         return await self.read_auto_notch(receiver)
 
-    async def _write_mode_scoped_control(
-        self, name: str, family: str, receiver: int, **params: int | str
+    async def _write_notch_control(
+        self,
+        name: str,
+        family: str,
+        receiver: int,
+        target: bool | int,
+        read: Callable[[int], Awaitable[bool | int]],
+        **params: int | str,
     ) -> None:
         key = self._receiver_level_write_key(f"set_{name}", receiver)
+        if self._get_spec(key).write is None:
+            raise CommandError(f"Command {key!r} has no write template")
         path = FieldPath.receiver("main" if receiver == 0 else "sub", family, name)
         clauses = receiver_mode_clauses(self.profile.state_acquisition, path)
-        if not clauses:
-            await self._write(key, **params)
-            return
-        # Serialize with Core mode changes and check the radio at dispatch,
-        # since the dial or another command can change mode after enqueue.
+        read_key = self._receiver_level_write_key(f"get_{name}", receiver)
+        spec = self._config.commands.get(read_key)
+        readable = isinstance(spec, CatCommandSpec) and spec.read is not None
+        # Serialize the mode check and read/write/read with Core mode changes
+        # and other notch writes.
         async with self._mode_lock:
-            mode, _ = await self.read_mode(receiver, require_assigned=True)
-            if any(not availability_clause_holds(clause, mode) for clause in clauses):
-                raise ControlUnavailableInModeError(mode)
+            if clauses:
+                mode, _ = await self.read_mode(receiver, require_assigned=True)
+                if any(
+                    not availability_clause_holds(clause, mode) for clause in clauses
+                ):
+                    raise ControlUnavailableInModeError(mode)
+            if readable and await read(receiver) == target:
+                return
             await self._write(key, **params)
+            if readable:
+                observed = await read(receiver)
+                if observed != target:
+                    raise CommandError(
+                        f"{name} read-back was {observed!r}, expected {target!r}"
+                    )
 
     async def set_auto_notch(self, state: bool, receiver: int = 0) -> None:
         """Set auto notch state."""
-        await self._write_mode_scoped_control(
-            "auto_notch", "operator_toggles", receiver, state="1" if state else "0"
+        await self._write_notch_control(
+            "auto_notch",
+            "operator_toggles",
+            receiver,
+            state,
+            self.read_auto_notch,
+            state="1" if state else "0",
         )
 
     async def read_manual_notch(self, receiver: int = 0) -> bool:
@@ -2750,7 +2777,10 @@ class YaesuCatRadio:
         """
         cmd = "get_manual_notch" if receiver == 0 else "get_manual_notch_sub"
         result = await self._query(cmd)
-        return bool(result["state"])
+        state = result["state"]
+        if state not in (0, 1):
+            raise CatReplyValidationError(f"Invalid manual-notch state: {state!r}")
+        return state == 1
 
     async def get_manual_notch(self, receiver: int = 0) -> tuple[bool, int]:
         """Get manual notch state and frequency index.
@@ -2758,14 +2788,18 @@ class YaesuCatRadio:
         Returns:
             Tuple of (enabled: bool, freq_index: int).
         """
-        state_result = await self._query("get_manual_notch")
-        freq_result = await self._query("get_manual_notch_freq")
-        return bool(state_result["state"]), freq_result["freq"]
+        enabled = await self.read_manual_notch(receiver)
+        return enabled, await self.read_manual_notch_freq(receiver)
 
     async def set_manual_notch(self, state: bool, receiver: int = 0) -> None:
         """Set manual notch ON/OFF."""
-        await self._write_mode_scoped_control(
-            "manual_notch", "operator_toggles", receiver, state=1 if state else 0
+        await self._write_notch_control(
+            "manual_notch",
+            "operator_toggles",
+            receiver,
+            state,
+            self.read_manual_notch,
+            state=1 if state else 0,
         )
 
     async def read_manual_notch_freq(self, receiver: int = 0) -> int:
@@ -2795,8 +2829,13 @@ class YaesuCatRadio:
         domain; off-domain values raise ``ValueError`` before any CAT write.
         """
         validate_control_raw_value(self.profile.controls, "manual_notch_freq", freq)
-        await self._write_mode_scoped_control(
-            "manual_notch_freq", "operator_controls", receiver, freq=freq
+        await self._write_notch_control(
+            "manual_notch_freq",
+            "operator_controls",
+            receiver,
+            freq,
+            self.read_manual_notch_freq,
+            freq=freq,
         )
 
     async def set_notch_filter(self, level: int, receiver: int = 0) -> None:
