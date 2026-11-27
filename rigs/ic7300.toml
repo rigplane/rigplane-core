@@ -190,7 +190,6 @@ unsolicited_push = [
     "receiver.main.active.freq_mode.mode",
 ]
 polling_only = [
-    "receiver.main.operator_toggles.dcd",
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.unselected.freq_mode.freq_hz",
@@ -370,13 +369,6 @@ supported_controls = [
     "global.operator_controls.tuner_status",
     "global.tx_state.split",
 ]
-
-[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
-reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
-rx_only = true
-cadence_seconds = 0.4
-freshness_ttl_seconds = 1.2
-adaptive_decay = false
 
 # MOR-2593: a pollable path with no entry below takes its acquisition-class
 # policy (RadioAcquisitionProfile.policy_for). Each entry says why it exists
@@ -975,7 +967,15 @@ end_hz = 74_800_000
 #   phrases 0x08 as "Select the Memory mode" (imperative), not "Send/read"
 #   like this table's other bidirectional rows -- no live-bench probe has
 #   settled whether it answers a bare read.
+[squelch_audio]
+kind = "radio_setting"
+
+[squelch_audio.outputs.usb]
+menu_path = "MENU > SET > Connectors > ACC/USB AF SQL"
+
 [commands]
+get_usb_af_sql = [0x1A, 0x05, 0x00, 0x61]
+set_usb_af_sql = [0x1A, 0x05, 0x00, 0x61]
 
 # ── Frequency / Mode ──
 get_freq = [0x03]

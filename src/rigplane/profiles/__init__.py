@@ -35,6 +35,7 @@ from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
+from rigplane.core.squelch_audio import SquelchAudio
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
 from rigplane.core.types import (
@@ -701,6 +702,7 @@ class RadioProfile:
     # data only; future schedulers/adapters consume it instead of Web or
     # rigctld delivery code branching on radio model.
     state_acquisition: RadioAcquisitionProfile | None = None
+    squelch_audio: SquelchAudio | None = None
     # Measured per-radio transmit policy (MOR-1912).
     tx_policy: TxPolicy = field(default_factory=TxPolicy)
     # Ordered legal CTCSS domain resolved from the profile's named table.

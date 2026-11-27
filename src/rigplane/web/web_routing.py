@@ -513,7 +513,9 @@ async def _handle_route_radio_post(
     if path == "/api/v1/civ/transaction":
         await server._handle_http_civ_transaction(writer, headers, reader)
         return
-    if path.startswith("/api/v1/commands"):
+    if path == "/api/v1/audio/squelch/enable":
+        await server._handle_enable_squelch_audio(writer, headers, reader)
+    elif path.startswith("/api/v1/commands"):
         await server._handle_http_commands(path, writer, headers, reader)
     else:
         await server._handle_radio_control(path, writer, headers, reader)
@@ -813,6 +815,7 @@ API_ROUTE_TABLE: Final[tuple[ApiRoute, ...]] = (
     ApiRoute(("POST",), "/api/v1/radio/power", _handle_route_radio_post),
     ApiRoute(("POST",), "/api/v1/radio/cw/send", _handle_route_radio_post),
     ApiRoute(("POST",), "/api/v1/radio/cw/stop", _handle_route_radio_post),
+    ApiRoute(("POST",), "/api/v1/audio/squelch/enable", _handle_route_radio_post),
     ApiRoute(("POST",), "/api/v1/commands", _handle_route_radio_post),
     ApiRoute(("POST",), "/api/v1/commands/batch", _handle_route_radio_post),
     ApiRoute(("POST",), "/api/v1/civ/transaction", _handle_route_radio_post),
@@ -1078,7 +1081,10 @@ async def dispatch_http_with_controller_gate(
                     return
                 if buffered is not None:
                     reader = buffered
-            elif path != "/api/v1/eibi/fetch" or method != "POST":
+            elif method != "POST" or path not in (
+                "/api/v1/eibi/fetch",
+                "/api/v1/audio/squelch/enable",
+            ):
                 raise ControllerError("controller_local_required")
             ticket = controller.credential((headers or {}).get("x-rigplane-controller"))
             with controller.bind(ticket):

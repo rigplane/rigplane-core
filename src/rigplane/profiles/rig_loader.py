@@ -26,6 +26,12 @@ from rigplane.core.radio_owned_modes import (
     RadioOwnedModeDefinition,
     parse_radio_owned_modes,
 )
+from rigplane.core.squelch_audio import (
+    RadioSettingSquelchAudio,
+    SoftwareSquelchAudio,
+    SquelchAudio,
+    SquelchAudioMenu,
+)
 from rigplane.core.state_acquisition_policy import (
     AcquisitionPolicy,
     AdaptiveDecayPolicy,
@@ -986,6 +992,7 @@ class RigConfig:
     # for the full rationale.
     fixed_value_checks: dict[str, str] = field(default_factory=dict)
     state_acquisition: RadioAcquisitionProfile | None = None
+    squelch_audio: SquelchAudio | None = None
     tx_policy: TxPolicy = field(default_factory=TxPolicy)
     split: SplitSpec = field(default_factory=SplitSpec)
     tx_func: TxFuncSpec | None = None
@@ -1267,6 +1274,7 @@ class RigConfig:
             write_only_controls=frozenset(self.write_only_controls),
             fixed_value_checks=dict(self.fixed_value_checks),
             state_acquisition=self.state_acquisition,
+            squelch_audio=self.squelch_audio,
             tx_policy=self.tx_policy,
             expected_identity_ids=self.expected_identity_ids,
             memory=self.memory,
@@ -1974,7 +1982,6 @@ _ACQUISITION_POLICY_KEYS = frozenset(
         "external_cat_pause",
         "meter_coalescing_window_seconds",
         "tx_only",
-        "rx_only",
         "available_when",
         "reason",
     }
@@ -2192,18 +2199,66 @@ def _parse_acquisition_policy(
                     defaults.tx_only if defaults is not None else False,
                 ),
             ),
-            rx_only=_strict_policy_bool(
-                filename,
-                prefix,
-                labels.get("rx_only", "rx_only"),
-                raw.get("rx_only", defaults.rx_only if defaults is not None else False),
-            ),
             available_when=available_when,
         )
     except (TypeError, ValueError) as exc:
         raise RigLoadError(
             f"{filename}: {prefix} invalid acquisition policy: {exc}"
         ) from exc
+
+
+def _parse_squelch_audio(
+    filename: str, raw: object, commands: dict[str, CommandSpec]
+) -> SquelchAudio | None:
+    if raw is None:
+        return None
+    section = f"{filename}: [squelch_audio]"
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{section} must be a table")
+    if raw == {"kind": "software_gate"}:
+        return SoftwareSquelchAudio()
+    if raw.get("kind") != "radio_setting" or raw.keys() - {
+        "kind",
+        "outputs",
+        "network_output",
+    }:
+        raise RigLoadError(f"{section} expects radio_setting or software_gate")
+    output_tables = raw.get("outputs")
+    if not isinstance(output_tables, dict) or not output_tables:
+        raise RigLoadError(f"{section}.outputs must contain at least one menu item")
+    network_output = raw.get("network_output", "lan")
+    if (
+        network_output not in ("lan", "wlan")
+        or ("wlan" in output_tables and network_output != "wlan")
+        or (network_output == "wlan" and "wlan" not in output_tables)
+    ):
+        raise RigLoadError(
+            f"{section}.network_output must select the network menu item"
+        )
+
+    outputs: dict[str, SquelchAudioMenu] = {}
+    for output, item in output_tables.items():
+        if output not in ("usb", "lan", "wlan", "acc") or not isinstance(item, dict):
+            raise RigLoadError(f"{section}.outputs has an invalid entry: {output!r}")
+        menu_path = item.get("menu_path")
+        if not isinstance(menu_path, str) or not menu_path.strip():
+            raise RigLoadError(f"{section}.outputs.{output} requires menu_path")
+        getter, setter = f"get_{output}_af_sql", f"set_{output}_af_sql"
+        read, write = commands.get(getter), commands.get(setter)
+        if (
+            not isinstance(read, CivCommandSpec)
+            or not isinstance(write, CivCommandSpec)
+            or read.bytes != write.bytes
+            or len(read.bytes) != 4
+            or read.bytes[:2] != (0x1A, 0x05)
+            or read.value_variants
+            or write.value_variants
+        ):
+            raise RigLoadError(
+                f"{section}.outputs.{output} requires a matching command pair"
+            )
+        outputs[output] = SquelchAudioMenu(getter, setter, menu_path)
+    return RadioSettingSquelchAudio(outputs, network_output)
 
 
 def _parse_state_acquisition(
@@ -4456,6 +4511,9 @@ def load_rig(path: Path) -> RigConfig:
         write_only_controls=write_only_controls,
         fixed_value_checks=fixed_value_checks,
         state_acquisition=state_acquisition,
+        squelch_audio=_parse_squelch_audio(
+            filename, data.get("squelch_audio"), commands
+        ),
         tx_policy=tx_policy,
         split=split,
         tx_func=tx_func,

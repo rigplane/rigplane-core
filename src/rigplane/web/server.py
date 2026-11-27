@@ -80,6 +80,12 @@ from ..core.exceptions import (
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
+from ..core.squelch_audio import (
+    SquelchAudioControl,
+    SquelchAudioEnableResult,
+    SquelchAudioRefusal,
+    SquelchAudioStatus,
+)
 from ..profiles import MemoryWriteUnverifiedError
 from ..core.state_pipeline_contracts import (
     CommandIntent,
@@ -2485,6 +2491,15 @@ class WebServer:
             raise RuntimeError("provider generation changed during public delivery")
         return payload
 
+    def _squelch_audio_control(self) -> SquelchAudioControl | None:
+        if getattr_static(self._radio, "squelch_audio_status", None) is None:
+            return None
+        return cast(SquelchAudioControl, self._radio)
+
+    def _squelch_audio_status(self) -> SquelchAudioStatus | None:
+        control = self._squelch_audio_control()
+        return control.squelch_audio_status() if control is not None else None
+
     def _public_state_delivery_key(
         self,
         snapshot: StateSnapshot,
@@ -2525,6 +2540,7 @@ class WebServer:
                 _stable_record_key(identity),
                 _stable_record_key(session),
                 _stable_record_key(audio_receive),
+                _stable_record_key(self._squelch_audio_status()),
                 snapshot.state_revision,
                 snapshot.freshness_revision,
                 snapshot.provider_generation,
@@ -2661,6 +2677,8 @@ class WebServer:
         payload["connection"]["identity"] = self._connection_identity_payload()
         payload["connection"]["session"] = self._connection_session_payload()
         payload["audioReceive"] = self._audio_broadcaster.rx_start_status()
+        if (squelch_audio := self._squelch_audio_status()) is not None:
+            payload["squelchAudio"] = squelch_audio
         if updated_at is None:
             self._cached_public_state_key = cache_key
             self._cached_public_state_payload = copy_state_tree(payload)
@@ -4906,6 +4924,44 @@ class WebServer:
             self._audio_analyzer.to_dict(), separators=(",", ":")
         ).encode()
         await _send_json(writer, body, headers)
+
+    async def _handle_enable_squelch_audio(
+        self,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+    ) -> None:
+        payload = await self._read_json_object(writer, headers, reader)
+        if payload is None:
+            return
+        generation = payload.get("providerGeneration")
+        if type(generation) is not int or set(payload) != {"providerGeneration"}:
+            await self._send_json(
+                writer, 400, "Bad Request", {"error": "invalid_request"}
+            )
+            return
+        control = self._squelch_audio_control()
+        refusal: SquelchAudioRefusal | None = "unavailable"
+        if control is not None:
+            try:
+                ticket = self._controller.capture()
+
+                def current() -> bool:
+                    try:
+                        self._controller.validate(ticket)
+                    except ControllerError:
+                        return False
+                    current_generation: int = self.command_state_store.provider_generation
+                    return current_generation == generation
+
+                refusal = await control.enable_squelch_audio(is_current=current)
+            except ControllerError:
+                refusal = "stale_connection"
+        result: SquelchAudioEnableResult = {"refusal": refusal}
+        if refusal is None:
+            await self._send_json(writer, 200, "OK", result)
+        else:
+            await self._send_json(writer, 409, "Conflict", result)
 
     async def _serve_audio_candidates(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None

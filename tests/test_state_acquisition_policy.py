@@ -1158,8 +1158,6 @@ def test_fit_to_budget_reproduces_the_design_ic7610_lan_receive_figure() -> None
     setting fields, with ``tuner_status`` in the control class).
     MOR-2595 budgets 1 / 10 ms = 100 q/s, so the 75 q/s limit no longer
     stretches anything: setting stays at its 10 s nominal.
-    The MOR-4795 squelch-open read adds one setting to this historical
-    class fold. Its explicit cadence is covered by test_acquisition_budget_fit.
     """
 
     acquisition = get_radio_profile("IC-7610").state_acquisition
@@ -1189,7 +1187,7 @@ def test_fit_to_budget_reproduces_the_design_ic7610_lan_receive_figure() -> None
     assert fit.effective_cadence_seconds[AcquisitionClass.SETTING] == (
         pytest.approx(10.0)
     )
-    assert fit.demand_hz == pytest.approx(23.8)
+    assert fit.demand_hz == pytest.approx(23.7)
 
 
 # --- MOR-2574 step 2: the loader-era class fallback --------------------------
@@ -1463,7 +1461,6 @@ def test_ic7300_profile_enrolls_exact_supported_observation_rows() -> None:
     assert acquisition.provider == "icom_civ"
 
     expected_pollable = {
-        FieldPath.receiver("main", "operator_toggles", "dcd"),
         FieldPath.active("main", "freq_mode", "freq_hz"),
         FieldPath.active("main", "freq_mode", "mode"),
         FieldPath.unselected("main", "freq_mode", "freq_hz"),
@@ -1571,12 +1568,6 @@ def test_ic7300_profile_enrolls_exact_supported_observation_rows() -> None:
         FieldPath.global_("meters", name)
         for name in ("power", "swr", "alc", "comp", "id")
     }
-    dcd = FieldPath.receiver("main", "operator_toggles", "dcd")
-    assert {
-        path for path in expected_pollable if acquisition.policy_for(path).rx_only
-    } == {dcd}
-    assert acquisition.policy_for(dcd).cadence_seconds == 0.4
-    assert acquisition.policy_for(dcd).freshness_ttl_seconds == 1.2
 
     assert (
         acquisition.capability_for(

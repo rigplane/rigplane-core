@@ -274,6 +274,12 @@ STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
         "auth": "none",
     },
     {
+        "method": "POST",
+        "path": "/api/v1/audio/squelch/enable",
+        "purpose": "enable and verify the active radio output's squelch setting",
+        "auth": "none",
+    },
+    {
         "method": "GET",
         "path": "/api/v1/managed-transmit",
         "purpose": "managed transmit authority snapshot",

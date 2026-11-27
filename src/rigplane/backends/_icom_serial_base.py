@@ -626,6 +626,7 @@ class _IcomSerialRadioBase(CoreRadio):
         ):
             await self._arm_managed_tx()
         await self._scope_session_ready()
+        await self._read_squelch_audio_on_connect()
         # MOR-3436: an owner connect re-establishes session audio demand
         # that survived its teardown, unless the resident reconnect loop
         # — which recovers from its own snapshot — is the caller.
@@ -836,6 +837,7 @@ class _IcomSerialRadioBase(CoreRadio):
         ):
             await self.rearm_managed_tx()
         await self._scope_session_ready()
+        await self._read_squelch_audio_on_connect()
         if self._on_reconnect is not None:
             try:
                 self._on_reconnect()
@@ -1397,6 +1399,7 @@ class _IcomSerialRadioBase(CoreRadio):
                             exc_info=True,
                         )
                 await self._scope_session_ready()
+                await self._read_squelch_audio_on_connect()
                 # MOR-3436: the hold completed — run the audio recovery a
                 # connect/soft_reconnect deferred here, once, if the link
                 # and the owner are unchanged.

@@ -186,7 +186,6 @@ unsolicited_push = [
     "global.tx_state.ptt",
 ]
 polling_only = [
-    "receiver.main.operator_toggles.dcd",
     "global.slow_state.active",
     # MOR-496: the IC-7610 does NOT emit unsolicited 0x1C/00 transceive frames,
     # so ptt must be regularly polled or the v2 UI never sees front-panel TX.
@@ -360,13 +359,6 @@ supported_controls = [
     "receiver.sub.active.freq_mode.mode",
     "global.tx_state.ptt",
 ]
-
-[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
-reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
-rx_only = true
-cadence_seconds = 0.4
-freshness_ttl_seconds = 1.2
-adaptive_decay = false
 
 # MOR-2590: a pollable path with no entry below takes its acquisition-class
 # policy (RadioAcquisitionProfile.policy_for). An entry overrides its class
@@ -927,7 +919,25 @@ routes = [
 #   below (get_selected_mode), but this guide's own p.13 detail page for
 #   the SET direction's exact (mode, data_mode, filter) payload
 #   convention was not independently opened before this batch.
+[squelch_audio]
+kind = "radio_setting"
+
+[squelch_audio.outputs.acc]
+menu_path = "SET > Connectors > ACC AF/IF Output > AF SQL"
+
+[squelch_audio.outputs.usb]
+menu_path = "SET > Connectors > USB AF/IF Output > AF SQL"
+
+[squelch_audio.outputs.lan]
+menu_path = "SET > Connectors > LAN AF/IF Output > AF SQL"
+
 [commands]
+get_acc_af_sql = [0x1A, 0x05, 0x00, 0x77]
+set_acc_af_sql = [0x1A, 0x05, 0x00, 0x77]
+get_usb_af_sql = [0x1A, 0x05, 0x00, 0x83]
+set_usb_af_sql = [0x1A, 0x05, 0x00, 0x83]
+get_lan_af_sql = [0x1A, 0x05, 0x00, 0x87]
+set_lan_af_sql = [0x1A, 0x05, 0x00, 0x87]
 
 # ── Frequency / Mode ──
 get_freq = [0x03]

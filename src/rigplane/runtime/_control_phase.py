@@ -1102,6 +1102,9 @@ class ControlPhaseRuntime:
             fetch_initial_state = getattr(h, "_fetch_initial_state", None)
             if fetch_initial_state is not None:
                 await fetch_initial_state()
+            read_squelch_audio = getattr(h, "_read_squelch_audio_on_connect", None)
+            if read_squelch_audio is not None:
+                await read_squelch_audio()
         on_reconnect = getattr(h, "_on_reconnect", None)
         if on_reconnect is not None:
             try:

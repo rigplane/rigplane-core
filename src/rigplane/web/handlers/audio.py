@@ -38,6 +38,7 @@ from ...dsp.tap_registry import TapHandle, TapRegistry
 from ...env_config import (
     get_audio_broadcaster_high_watermark,
 )
+from ...core.squelch_audio import SoftwareSquelchAudio
 from ...profiles import RadioProfile
 from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ...types import AudioCodec
@@ -1567,12 +1568,10 @@ class AudioBroadcaster:
     def _monitor_squelch_closed(self) -> bool:
         store = self._state_store
         profile = getattr(self._radio, "profile", None)
-        if store is None or not isinstance(profile, RadioProfile):
-            return False
-        acquisition = profile.state_acquisition
         if (
-            acquisition is None
-            or not acquisition.capability_for(_MAIN_DCD_PATHS[0]).can_poll
+            store is None
+            or not isinstance(profile, RadioProfile)
+            or not isinstance(profile.squelch_audio, SoftwareSquelchAudio)
         ):
             return False
 

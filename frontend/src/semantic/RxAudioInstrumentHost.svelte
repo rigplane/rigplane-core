@@ -2,6 +2,8 @@
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, onMount, type Snippet } from 'svelte';
   import { t } from '$lib/i18n';
+  import type { SquelchAudioPublic, SquelchAudioRefusal } from '$lib/types/state';
+  import SquelchAudioPrompt from './SquelchAudioPrompt.svelte';
   import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
   import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
@@ -60,6 +62,9 @@
     onReceiverAfLevelChange?: (receiver: AfReceiverKey, value: number) => void;
     receiverAfLevelFeedback?: Readonly<Record<AfReceiverKey, Readonly<CommandScalarFeedback>>>;
     onMonitorModeChange?: (mode: MonitorMode) => void;
+    squelchAudio?: SquelchAudioPublic | null;
+    squelchAudioSession?: string;
+    onEnableSquelchAudio?: () => Promise<SquelchAudioRefusal | null>;
     onFocusChange?: (focus: AudioFocus) => void;
     onSplitStereoChange?: (split: boolean) => void;
     routingGains?: Readonly<{ main: number; sub: number }> | null;
@@ -93,6 +98,7 @@
     onReceiverAfLevelChange, receiverAfLevelFeedback,
     onMonitorModeChange, onFocusChange, onSplitStereoChange, routingGains = null,
     onChannelGainChange, onModInputChange, onSetModInputLan,
+    squelchAudio, squelchAudioSession, onEnableSquelchAudio,
     finiteAppearance, rendererContext, children,
   }: Props = $props();
   let published = $state.raw<RxAudioAuthorityPublication | null>(null);
@@ -556,6 +562,11 @@
          `data-live-link` already carries this fact machine-readably: the
          operator gets it in WORDS. Zero focusable elements, so the rx-audio
          zone's tab order is unchanged (MOR-1069/MOR-1304 mounting canon). -->
+    {#if liveOffered && onEnableSquelchAudio}
+      {#key squelchAudioSession}
+        <SquelchAudioPrompt status={squelchAudio} enable={onEnableSquelchAudio} />
+      {/key}
+    {/if}
     {#if linkLost}
       <p class="rx-audio-row" data-testid="rx-audio-link">{LINK_LOST_TEXT}</p>
     {/if}
