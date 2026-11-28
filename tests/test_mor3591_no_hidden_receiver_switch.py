@@ -651,6 +651,12 @@ def _commander_radio(
     from _helpers import observe_selected_receiver
 
     radio = IcomRadio("192.168.1.102", timeout=timeout, model=model)
+    # Selection-at-dispatch is orthogonal to the CI-V pacing gap: disable it
+    # so the queued command reaches check_current(pre_wire=True) on virtual
+    # time alone. Otherwise the wait_response=False write path parks on
+    # asyncio.sleep(remaining) — a positive timer the frozen loop never
+    # advances — and the test hangs on host scheduling (round-2 review P1).
+    radio._civ_min_interval = 0.0
     transport = MockTransport()
     radio._civ_transport = transport
     radio._ctrl_transport = transport
