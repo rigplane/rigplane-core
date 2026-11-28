@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.transport.webrtc import (
     WebRtcDataChannelConnection,
     WebRtcUnavailableError,
@@ -32,9 +33,13 @@ from rigplane.ws import WS_OP_BINARY, WS_OP_TEXT
 if TYPE_CHECKING:
     from aiortc import RTCDataChannel
 
-pytestmark = pytest.mark.skipif(
-    not webrtc_available(), reason="aiortc extra not installed"
-)
+pytestmark = [
+    pytest.mark.skipif(not webrtc_available(), reason="aiortc extra not installed"),
+    # Real-time watchdog for the virtual-clock tests below: every wait is a
+    # real SCTP/DTLS event bounded by await_until, so this only fires on a
+    # stuck run, never as an expected outcome (MOR-4075).
+    pytest.mark.timeout(120),
+]
 
 
 async def _negotiate() -> tuple[Any, Any, RTCDataChannel, asyncio.Future[Any]]:
@@ -63,12 +68,20 @@ async def _negotiate() -> tuple[Any, Any, RTCDataChannel, asyncio.Future[Any]]:
     await server_pc.setLocalDescription(answer)
     await client_pc.setRemoteDescription(server_pc.localDescription)
 
-    await asyncio.wait_for(server_channel, timeout=15)
+    # The answerer's channel arrives through the real SCTP/DTLS handshake;
+    # wait for that real event, bounded in real time (MOR-4075).
+    await await_until(
+        server_channel.done,
+        timeout=15.0,
+        description="server datachannel to arrive",
+    )
     return client_pc, server_pc, client_channel, server_channel
 
 
 @pytest.mark.asyncio
-async def test_control_hello_round_trips_into_unchanged_handler() -> None:
+async def test_control_hello_round_trips_into_unchanged_handler(
+    virtual_clock: VirtualClock,
+) -> None:
     """``ControlHandler.run`` over the adapter delivers a WS-identical hello."""
     from rigplane.web.handlers import ControlHandler
 
@@ -85,11 +98,12 @@ async def test_control_hello_round_trips_into_unchanged_handler() -> None:
     handler = ControlHandler(conn, None, "9.9.9", "IC-7610", server=None)
     run_task = asyncio.create_task(handler.run())
 
-    # Wait for the hello frame to arrive client-side.
-    for _ in range(100):
-        if received:
-            break
-        await asyncio.sleep(0.05)
+    # The hello crosses real SCTP; wait for that real event, not wall time.
+    await await_until(
+        lambda: received,
+        timeout=5.0,
+        description="control hello frame to arrive client-side",
+    )
 
     assert received, "no control frame received over data channel"
     hello_raw = received[0]
@@ -110,23 +124,32 @@ async def test_control_hello_round_trips_into_unchanged_handler() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recv_maps_text_and_binary_opcodes() -> None:
+async def test_recv_maps_text_and_binary_opcodes(
+    virtual_clock: VirtualClock,
+) -> None:
     """Inbound text→WS_OP_TEXT, bytes→WS_OP_BINARY (WS-identical opcodes)."""
     client_pc, server_pc, client_channel, fut = await _negotiate()
     server_dc = fut.result()
     conn = WebRtcDataChannelConnection(server_dc, server_pc)
 
-    # Ensure the client channel is open before sending.
-    for _ in range(100):
-        if client_channel.readyState == "open":
-            break
-        await asyncio.sleep(0.05)
+    # The channel opens through the real SCTP handshake; wait for that event.
+    await await_until(
+        lambda: client_channel.readyState == "open",
+        timeout=5.0,
+        description="client control channel to open",
+    )
 
     client_channel.send("ping")
     client_channel.send(b"\x01\x02\x03")
 
-    op_text, payload_text = await asyncio.wait_for(conn.recv(), timeout=5)
-    op_bin, payload_bin = await asyncio.wait_for(conn.recv(), timeout=5)
+    # recv() parks on its queue until a real frame lands: run it as a task
+    # and wait for the real delivery, bounded in real time (MOR-4075).
+    text_task = asyncio.create_task(conn.recv())
+    await await_until(text_task.done, timeout=5.0, description="text frame to arrive")
+    op_text, payload_text = text_task.result()
+    bin_task = asyncio.create_task(conn.recv())
+    await await_until(bin_task.done, timeout=5.0, description="binary frame to arrive")
+    op_bin, payload_bin = bin_task.result()
 
     assert op_text == WS_OP_TEXT
     assert payload_text == b"ping"
@@ -216,9 +239,12 @@ async def _negotiate_multi() -> tuple[Any, Any, dict[str, Any], dict[str, Any]]:
     await server_pc.setLocalDescription(answer)
     await client_pc.setRemoteDescription(server_pc.localDescription)
 
-    await asyncio.wait_for(
-        asyncio.gather(*ready.values()),
-        timeout=15,
+    # All five channels arrive through the real handshake; wait for that
+    # real event, bounded in real time (MOR-4075).
+    await await_until(
+        lambda: all(future.done() for future in ready.values()),
+        timeout=15.0,
+        description="all server datachannels to arrive",
     )
     return client_pc, server_pc, client_conns, server_channels
 
@@ -243,7 +269,9 @@ async def test_split_kind_is_lossy_binary_plus_reliable_text(kind: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_scope_audio_flow_concurrently_into_handlers() -> None:
+async def test_control_scope_audio_flow_concurrently_into_handlers(
+    virtual_clock: VirtualClock,
+) -> None:
     """One PC: control + scope + audio each reach their unchanged handler.
 
     Wraps each server-side channel in the A2.1 connection class, hands each to
@@ -285,24 +313,32 @@ async def test_control_scope_audio_flow_concurrently_into_handlers() -> None:
     audio_handler = AudioHandler(audio_conn, None, broadcaster=None)
     assert audio_handler is not None  # constructed over the lossy seam
 
-    # Wait for all client channels to open.
-    for _ in range(100):
-        if all(c.is_alive() for c in client_conn.values()):
-            break
-        await asyncio.sleep(0.05)
+    # All three client channels open through the real handshake.
+    await await_until(
+        lambda: all(c.is_alive() for c in client_conn.values()),
+        timeout=5.0,
+        description="all client channels to open",
+    )
 
     # Drive scope + audio client→server concurrently; recv() proves the seam.
     await client_conn["scope"].send_binary(b"\xaa\xbb")
     await client_conn["audio"].send_binary(b"\x01\x02\x03\x04")
 
-    scope_op, scope_payload = await asyncio.wait_for(scope_conn.recv(), timeout=5)
-    audio_op, audio_payload = await asyncio.wait_for(audio_conn.recv(), timeout=5)
+    # Each recv() parks on its queue until a real frame lands: run it as a
+    # task and wait for the real delivery, bounded in real time (MOR-4075).
+    scope_task = asyncio.create_task(scope_conn.recv())
+    await await_until(scope_task.done, timeout=5.0, description="scope frame to arrive")
+    scope_op, scope_payload = scope_task.result()
+    audio_task = asyncio.create_task(audio_conn.recv())
+    await await_until(audio_task.done, timeout=5.0, description="audio frame to arrive")
+    audio_op, audio_payload = audio_task.result()
 
     # control hello round-trips while scope/audio flow on the same PC.
-    for _ in range(100):
-        if control_hello:
-            break
-        await asyncio.sleep(0.05)
+    await await_until(
+        lambda: control_hello,
+        timeout=5.0,
+        description="control hello frame to arrive client-side",
+    )
 
     assert scope_op == WS_OP_BINARY
     assert scope_payload == b"\xaa\xbb"
@@ -315,7 +351,11 @@ async def test_control_scope_audio_flow_concurrently_into_handlers() -> None:
 
     # Text crosses on the reliable companion and merges into the same recv.
     await client_conn["audio"].send_text('{"type":"audio_stop"}')
-    text_op, text_payload = await asyncio.wait_for(audio_conn.recv(), timeout=5)
+    stop_task = asyncio.create_task(audio_conn.recv())
+    await await_until(
+        stop_task.done, timeout=5.0, description="audio stop text to arrive"
+    )
+    text_op, text_payload = stop_task.result()
     assert text_op == WS_OP_TEXT
     assert text_payload == b'{"type":"audio_stop"}'
 
