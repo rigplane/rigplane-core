@@ -35,6 +35,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxTransition,
     ReleasePlan,
 )
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import CommandQueue, RadioPoller
@@ -521,8 +522,11 @@ async def test_key_down_is_admitted_once_the_previous_release_settles() -> None:
         await _release(stack.authority)
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("queued", (False, True), ids=("direct", "queued"))
-async def test_ptt_refusal_reports_release_debt_without_waiting(queued: bool) -> None:
+async def test_ptt_refusal_reports_release_debt_without_waiting(
+    queued: bool, virtual_clock: VirtualClock
+) -> None:
     stack = _QueueStack()
     gate: asyncio.Event | None = None
     release: ManagedTxSubmission | None = None
@@ -534,13 +538,23 @@ async def test_ptt_refusal_reports_release_debt_without_waiting(queued: bool) ->
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert state.release_required
         handler = stack.handler("b") if queued else _direct_handler(stack, "b")
-        with pytest.raises(CommandRejectedError, match=_RELEASING):
-            await asyncio.wait_for(
-                _run_ptt_on(stack, handler)
-                if queued
-                else handler._enqueue_command("ptt_on", {}),
-                timeout=1.0,
-            )
+        if queued:
+            # Same-loop queue round trip: settle the key attempt to the
+            # enqueue point, drain it, then settle the refusal. The virtual
+            # clock never advances past the still-gated release, so a refusal
+            # that waited for settlement could never arrive here.
+            stack.enqueued.clear()
+            attempt = asyncio.create_task(handler._enqueue_command("ptt_on", {}))
+            await virtual_clock.elapse(0)
+            assert stack.enqueued.is_set()
+            await _drain_one(stack)
+            await virtual_clock.elapse(0)
+            assert attempt.done()
+            with pytest.raises(CommandRejectedError, match=_RELEASING):
+                await attempt
+        else:
+            with pytest.raises(CommandRejectedError, match=_RELEASING):
+                await handler._enqueue_command("ptt_on", {})
         assert not gate.is_set()
         assert all(
             effect.operation is not ActuationOperation.PTT_ON
