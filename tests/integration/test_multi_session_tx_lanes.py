@@ -490,6 +490,27 @@ async def _wait_air(arena: _Arena, minimum: int = _AUDIO_FRAMES) -> None:
     )
 
 
+async def _await_mics_processed(mics: dict[int, _WsKeyClient]) -> None:
+    """Wait until every mic's channel processed everything streamed so far.
+
+    Each audio channel's reader loop handles frames strictly in order, so a
+    control reply on that same socket proves every binary frame sent before
+    it went through ``AudioHandler._handle_tx_audio`` — received accounting,
+    then the TX gate, then any accepted downstream push, all awaited inline.
+    The barrier request is an ``audio_config`` with an invalid focus: the
+    server answers ``{"type": "error", ...}`` before touching the radio, the
+    gate or the broadcaster, so the barrier itself can neither leak audio
+    nor move CI-V.
+    """
+    for mic in mics.values():
+        await mic.send({"type": "audio_config", "focus": "__drain__"})
+    for mic in mics.values():
+        await mic._until(  # noqa: SLF001
+            lambda message: message.get("type") == "error"
+            and "invalid focus" in message.get("message", "")
+        )
+
+
 async def test_path4_a_refused_clients_audio_never_reaches_the_air(
     tmp_path: Path,
 ) -> None:
@@ -502,15 +523,19 @@ async def test_path4_a_refused_clients_audio_never_reaches_the_air(
         }
         # Nobody holds the transmitter: no client's audio goes out.
         await _stream(arena, mics)
-        # A control round-trip proves the server pumped the audio sockets
-        # after those sends, so the gate had its chance to leak.
-        await a.primary.heartbeat()
+        # Every mic's channel processed every streamed frame (the per-socket
+        # barrier proves it) while nobody held TX, so anything the gate let
+        # through already reached the sink: it must stay empty.
+        await _await_mics_processed(mics)
         assert not arena.sim.audio_tx_frames
         # b is refused the key; a keys. Only a's frames reach the air.
         assert await a.primary.key("a")
         await _await_ptt(arena, True, _KEY_DEADLINE_S)
         assert not await b.primary.key("b")
         await _stream(arena, mics)
+        # All three mics' frames are processed and the holder's accepted
+        # pushes submitted before the sink settles: only its frames arrive.
+        await _await_mics_processed(mics)
         await _wait_air(arena)
         assert _air_sizes(arena) == {_HOLDER_SAMPLES * 2}
         # a unkeys: once the poller reads RX again, nothing goes out for
@@ -519,6 +544,10 @@ async def test_path4_a_refused_clients_audio_never_reaches_the_air(
         await _await_rf(arena, RfState.RX, _GATE_TIMEOUT_S)
         before = len(arena.sim.audio_tx_frames)
         await _stream(arena, mics)
+        # The gate is closed after RX returns; the barrier proves every
+        # second-round frame was processed (and dropped), so the sink count
+        # is stable and nothing leaked after the assertion point.
+        await _await_mics_processed(mics)
         assert len(arena.sim.audio_tx_frames) == before
 
 
@@ -737,23 +766,44 @@ async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
         await _await_ptt(arena, True, _KEY_DEADLINE_S)
         keyed, tasks_before = arena.on_writes(), len(arena.web._client_tasks)  # noqa: SLF001
 
+        # The storm's stress is its size (all 60 reconnects), not wall
+        # concurrency: at most a few acquisitions are in flight at once, so
+        # the 32-sessions-per-IP cap never sees more than the two live
+        # holders plus one bounded batch — and a slot frees only once the
+        # server actually retired that session (a real event, no retry).
+        slots = asyncio.Semaphore(5)
+
         async def new_session(i: int) -> None:
-            status, grant = await _http_json(
-                arena.port, "POST", "/api/v1/controller", {"kind": "pro"}
-            )
-            assert status == 201, grant
-            ws = _WsKeyClient("127.0.0.1", arena.port, grant["controller_key"])
-            await ws.connect()
-            if i % 2:
-                ws.kill()  # the link just goes away
-            else:
-                await _http_json(
-                    arena.port,
-                    "DELETE",
-                    "/api/v1/controller",
-                    key=grant["controller_key"],
+            async with slots:
+                status, grant = await _http_json(
+                    arena.port, "POST", "/api/v1/controller", {"kind": "pro"}
                 )
-                ws.kill()
+                assert status == 201, grant
+                owner = next(
+                    session_owner
+                    for session_owner, entry in arena.controller._sessions.items()  # noqa: SLF001
+                    if entry.key == grant["controller_key"]
+                )
+                ws = _WsKeyClient("127.0.0.1", arena.port, grant["controller_key"])
+                await ws.connect()
+                if i % 2:
+                    ws.kill()  # the link just goes away
+                else:
+                    await _http_json(
+                        arena.port,
+                        "DELETE",
+                        "/api/v1/controller",
+                        key=grant["controller_key"],
+                    )
+                    ws.kill()
+                # Real teardown completion: the DELETE path ends the session
+                # before its response; the killed link ends it once the server
+                # reads the EOF and detaches the primary channel.
+                await await_until(
+                    lambda: owner not in arena.controller._sessions,  # noqa: SLF001
+                    timeout=_GATE_TIMEOUT_S,
+                    description=f"storm session {i} never retired",
+                )
 
         async def holder_audio_channel() -> None:
             ws = _WsKeyClient("127.0.0.1", arena.port, a.key, _AUDIO)
@@ -797,7 +847,30 @@ async def test_path7_closing_an_auxiliary_control_channel_keeps_the_holders_tx(
         a = await arena.session()
         assert await a.primary.key("a")
         await _await_ptt(arena, True, _KEY_DEADLINE_S)
-        (await arena.ws(a.key, _AUX)).kill()
+        aux = await arena.ws(a.key, _AUX)
+        session = arena.controller._sessions[a.owner]  # noqa: SLF001
+        # The 101 returns before the server task registers the channel, so
+        # the ticket identity itself is awaited as a real event first.
+        await await_until(
+            lambda: len(
+                [t for t in session.channels if t is not session.primary]
+            )
+            == 1,
+            timeout=_LEASE_BUDGET_S,
+            description="the auxiliary channel never attached",
+        )
+        aux_tickets = [t for t in session.channels if t is not session.primary]
+        aux.kill()
+        # The auxiliary handler's own finally (its managed disconnect) runs
+        # before the server detaches its channel: only after that detachment
+        # — a real event — can the TX assertion below mean the close released
+        # nothing. Settle first so no late disconnect lands afterwards.
+        await await_until(
+            lambda: aux_tickets[0] not in session.channels,
+            timeout=_LEASE_BUDGET_S,
+            description="the auxiliary channel never retired",
+        )
+        await arena.controller.settle()
         # The session survives its auxiliary channel: a control round-trip
         # proves the server processed traffic after the close, and the TX the
         # (live) primary channel keyed must still hold — the frozen lease
@@ -1046,6 +1119,9 @@ async def test_path13_wsjtx_path_second_client_is_refused_on_rigctl_audio_and_tc
         await b.cat.rigctl("T 0\n")
         await arena.tcp_line(tcp, "T 0")
         await _stream(arena, mics)
+        # Both mics' frames are processed and the holder's accepted pushes
+        # submitted before the sink settles: only its frames arrive.
+        await _await_mics_processed(mics)
         await _wait_air(arena)
         assert arena.holder() == a.owner and arena.sim.ptt_on
         assert _air_sizes(arena) == {_HOLDER_SAMPLES * 2}
