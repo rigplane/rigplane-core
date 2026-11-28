@@ -149,20 +149,25 @@ async def _poll_active_and_check_sink(stack: soak_driver._SimulatorStack) -> Non
             if query.command == 0x07 and query.data == b"\xd2"
         )
         assert stack.web._radio_poller is not None
-        while True:
-            try:
-                await stack.web._radio_poller._send_one_state_query(query)
-            except BackgroundSendDropped:
-                # The commander is at its cap: yield a loop turn so its pump
-                # can drain before the next attempt (zero delay, no wall time).
-                await asyncio.sleep(0)
-            else:
-                break
-        await await_until(
-            lambda: retired.done(),
-            timeout=10.0,
-            description="active poll reply routed and response sink retired",
-        )
+        # Bound admission and reply together (as before): if the command
+        # worker stalls while the background cap stays full, fail within ten
+        # seconds instead of retrying forever.
+        async with asyncio.timeout(10):
+            while True:
+                try:
+                    await stack.web._radio_poller._send_one_state_query(query)
+                except BackgroundSendDropped:
+                    # The commander is at its cap: yield a loop turn so its
+                    # pump can drain before the next attempt (zero delay,
+                    # no wall time).
+                    await asyncio.sleep(0)
+                else:
+                    break
+            await await_until(
+                lambda: retired.done(),
+                timeout=10.0,
+                description="active poll reply routed and response sink retired",
+            )
         token, removed = retired.result()
         assert token is not None, "active poll reply had no keyed response sink"
         assert removed, "active poll reply left its response sink pending"
