@@ -820,32 +820,49 @@ async def test_serial_watchdog_recovers_after_overflow_sized_outage(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Zero-delay compression seam: every watchdog and retry wait is 0, so the
-    # whole outage runs on loop turns with no virtual timer to advance —
-    # the loop stays pinned to the virtual clock while ``await_until`` polls
-    # the loop-turn-driven condition in real time. (Advancing the clock here
-    # would trip the settle guard: the 0.0 watchdog never parks on a timer.)
+    # Overflow-sized outage on virtual time: 1,025 consecutive failed
+    # reconnects must neither break the capped backoff (the delay math
+    # saturates at ``_SERIAL_WATCHDOG_RETRY_MAX_S`` however large the failure
+    # count grows) nor prevent recovery once the port returns. Positive
+    # watchdog/retry ticks park on virtual timers, so the outage is driven
+    # with explicit clock advances (``_elapse_until``), not real-time
+    # polling: on a virtual loop ``await_until`` gets one loop turn per
+    # ~10 ms poll, far too few turns for 1,025 two-suspension failures.
     _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 1027)))
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
         civ_link=link,
     )
-    radio._SERIAL_WATCHDOG_INTERVAL_S = 0.0  # type: ignore[attr-defined]
-    radio._SERIAL_WATCHDOG_RETRY_S = 0.0  # type: ignore[attr-defined]
-    radio._SERIAL_WATCHDOG_RETRY_MAX_S = 0.0  # type: ignore[attr-defined]
+    radio._SERIAL_WATCHDOG_INTERVAL_S = 0.001  # type: ignore[attr-defined]
+    radio._SERIAL_WATCHDOG_RETRY_S = 0.001  # type: ignore[attr-defined]
+    radio._SERIAL_WATCHDOG_RETRY_MAX_S = 0.005  # type: ignore[attr-defined]
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     link.ready = False
     link.healthy = False
 
-    assert await await_until(lambda: link.connect_calls >= 1027, timeout=2.0)
-    assert await await_until(lambda: radio.radio_ready)
+    # About 6.5 s of virtual time covers the whole outage: one watchdog tick
+    # plus one capped backoff sleep per failed attempt.
+    await _elapse_until(
+        virtual_clock,
+        lambda: link.connect_calls >= 1027,
+        total=15.0,
+        step=0.005,
+        description="the watchdog to exhaust the overflow-sized outage",
+    )
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.radio_ready,
+        total=5.0,
+        step=0.005,
+        description="the radio to report ready again",
+    )
     assert radio.conn_state == RadioConnectionState.CONNECTED
     assert radio._civ_data_watchdog_task is not None
     assert not radio._civ_data_watchdog_task.done()
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
@@ -1470,7 +1487,12 @@ async def test_serial_receive_packet_yields_to_event_loop_when_link_drops(
             await yielder
         except asyncio.CancelledError:
             pass
-    await virtual_clock.elapse(0.05)
+    # Just below the asserted minimum the receive must still be parked: a
+    # production shortcut like ``sleep(0.001)`` would already be done here
+    # (its 1 ms timer fired inside this advance) and fail this pin.
+    await virtual_clock.elapse(0.039)
+    assert not receive_task.done()
+    await virtual_clock.elapse(0.011)
     with pytest.raises(asyncio.TimeoutError):
         await receive_task
     elapsed = virtual_clock() - started
