@@ -13,6 +13,7 @@ import json
 import logging
 import socket
 import struct
+from pathlib import Path
 
 from rigplane.core.auth import (
     build_conninfo_packet,
@@ -21,6 +22,7 @@ from rigplane.core.auth import (
     parse_status_response,
 )
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import await_until
 
 from rigplane_testkit.icom import (
     IcomSessionRecorder,
@@ -61,6 +63,35 @@ def _free_port_run(count: int = 3) -> int:
     raise RuntimeError("no free consecutive UDP port run found")
 
 
+def _read_rows(out: Path) -> list[dict]:
+    """Parse the recorder JSONL written so far (each row is flushed on forward)."""
+    return [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
+
+
+def _directions_and_ports_present(rows: list[dict]) -> bool:
+    """Both directions and the control + CI-V ports have been recorded."""
+    return {r["dir"] for r in rows} == {"c2r", "r2c"} and {"control", "civ"} <= {
+        r["port"] for r in rows
+    }
+
+
+def _unsolicited_timeline(rows: list[dict]) -> list[tuple[float, bytes]]:
+    """The responder's unsolicited stream for the already-recorded ``rows``."""
+    recording = Recording(
+        [
+            Record(
+                t=r["t"],
+                direction=r["dir"],
+                port=r["port"],
+                data=bytes.fromhex(r["hex"]),
+                redacted=tuple(r.get("redacted", ())),
+            )
+            for r in rows
+        ]
+    )
+    return list(ReplayResponder(recording).unsolicited())
+
+
 async def _record_session(
     tmp_path, *, unsolicited: bool
 ) -> tuple[MockIcomRadio, list[dict]]:
@@ -88,7 +119,21 @@ async def _record_session(
         assert radio.connected
         await radio.get_freq()
         await radio.get_mode()
-        await asyncio.sleep(0.2)  # let keepalives + unsolicited frames flow
+        if unsolicited:
+            # The mock emits on its own cadence; wait for the frames the
+            # timeline assertion reads instead of hoping a fixed sleep covers it.
+            await await_until(
+                lambda: len(_unsolicited_timeline(_read_rows(out))) >= 2,
+                description="two unsolicited frames land in the recording",
+            )
+        else:
+            # Handshake and query rows are recorded synchronously on forward,
+            # so they are flushed once the queries return; gate on them
+            # instead of sleeping for keepalives no assertion reads.
+            await await_until(
+                lambda: _directions_and_ports_present(_read_rows(out)),
+                description="both directions and ports appear in the recording",
+            )
         await radio.disconnect()
     finally:
         await recorder.stop()
@@ -321,20 +366,7 @@ class TestRecordSession:
 
     async def test_unsolicited_frames_on_timeline(self, tmp_path) -> None:
         _mock, rows = await _record_session(tmp_path, unsolicited=True)
-        recording = Recording(
-            [
-                Record(
-                    t=r["t"],
-                    direction=r["dir"],
-                    port=r["port"],
-                    data=bytes.fromhex(r["hex"]),
-                    redacted=tuple(r.get("redacted", ())),
-                )
-                for r in rows
-            ]
-        )
-        responder = ReplayResponder(recording)
-        timeline = list(responder.unsolicited())
+        timeline = _unsolicited_timeline(rows)
         # The mock emits one cmd-0x00 frame on open plus periodic freq reports.
         assert len(timeline) >= 2
         assert [t for t, _ in timeline] == sorted(t for t, _ in timeline)
@@ -405,7 +437,10 @@ class TestRecordSession:
             client_transport.sendto(
                 b"\x00" * 0x40, ("127.0.0.1", recorder.control_port)
             )
-            await asyncio.sleep(0.1)
+            await await_until(
+                lambda: len(out.read_text().splitlines()) >= 1,
+                description="the recorder records the forwarded packet",
+            )
             rows = [json.loads(line) for line in out.read_text().splitlines()]
             assert len(rows) == 1  # recorded and forwarded, not dropped
             control = recorder._channels["control"]
@@ -476,10 +511,10 @@ class TestConninfoPortRewrite:
                 audio_local_port=45556,
             )
             client_transport.sendto(orig, ("127.0.0.1", recorder.control_port))
-            for _ in range(100):
-                if radio_proto.received:
-                    break
-                await asyncio.sleep(0.02)
+            await await_until(
+                lambda: radio_proto.received,
+                description="the forwarded conninfo reaches the fake radio",
+            )
             forwarded = radio_proto.received[0]
             civ_upstream = recorder._channels["civ"].upstream_port
             audio_upstream = recorder._channels["audio"].upstream_port
