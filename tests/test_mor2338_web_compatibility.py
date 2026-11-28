@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -16,6 +15,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.protocol import decode_json
 from rigplane.web.server import WebConfig, WebServer
 from test_managed_tx_http_route import _Authority as _HttpAuthority
@@ -63,23 +63,26 @@ def _state_server(model: str = "IC-7610") -> WebServer:
     return WebServer(None, WebConfig(host="127.0.0.1", port=0, radio_model=model))
 
 
-def _notch(server: WebServer, receiver: str, value: int) -> None:
+def _notch(server: WebServer, receiver: str, value: int, *, now: float) -> None:
     server.command_state_store.apply_current(
         Observation(
             path=FieldPath.receiver(receiver, "operator_controls", "notch_filter"),
             value=value,
             source=SourceMetadata(source="poll_response", provider="test"),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=now,
             max_age=None,
         )
     )
 
 
 @pytest.mark.asyncio
-async def test_released_root_fields_migrate_to_explicit_receiver_state() -> None:
+@pytest.mark.timeout(30)
+async def test_released_root_fields_migrate_to_explicit_receiver_state(
+    virtual_clock: VirtualClock,
+) -> None:
     server = _state_server()
-    _notch(server, "main", 37)
-    _notch(server, "sub", 192)
+    _notch(server, "main", 37, now=virtual_clock.now)
+    _notch(server, "sub", 192, now=virtual_clock.now)
 
     status, state = await _request(server, "GET", "/api/v1/state")
 
@@ -96,9 +99,12 @@ async def test_released_root_fields_migrate_to_explicit_receiver_state() -> None
 
 
 @pytest.mark.asyncio
-async def test_unobserved_receiver_default_is_not_observed_notch_telemetry() -> None:
+@pytest.mark.timeout(30)
+async def test_unobserved_receiver_default_is_not_observed_notch_telemetry(
+    virtual_clock: VirtualClock,
+) -> None:
     server = _state_server()
-    _notch(server, "main", 37)
+    _notch(server, "main", 37, now=virtual_clock.now)
 
     status, state = await _request(server, "GET", "/api/v1/state")
 
@@ -114,9 +120,12 @@ async def test_unobserved_receiver_default_is_not_observed_notch_telemetry() -> 
 
 
 @pytest.mark.asyncio
-async def test_single_receiver_payload_does_not_invent_sub_receiver() -> None:
+@pytest.mark.timeout(30)
+async def test_single_receiver_payload_does_not_invent_sub_receiver(
+    virtual_clock: VirtualClock,
+) -> None:
     server = _state_server("IC-7300")
-    _notch(server, "main", 37)
+    _notch(server, "main", 37, now=virtual_clock.now)
 
     status, state = await _request(server, "GET", "/api/v1/state")
 
@@ -212,9 +221,12 @@ async def test_momentary_ws_commands_keep_owner_and_release_on_disconnect() -> N
 
 
 @pytest.mark.asyncio
-async def test_released_get_metadata_and_ws_state_envelope_are_consumable() -> None:
+@pytest.mark.timeout(30)
+async def test_released_get_metadata_and_ws_state_envelope_are_consumable(
+    virtual_clock: VirtualClock,
+) -> None:
     server = _state_server()
-    _notch(server, "main", 37)
+    _notch(server, "main", 37, now=virtual_clock.now)
     status, info = await _request(server, "GET", "/api/v1/info")
     assert status == 200
     assert {
