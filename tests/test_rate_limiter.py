@@ -1,3 +1,4 @@
+# mypy: disable-error-code=untyped-decorator
 """Tests for the per-client command rate limiter in server.py.
 
 Strategy: inject mock protocol/handler like test_rigctld_server.py,
@@ -8,11 +9,12 @@ by observing the bytes returned to the TCP client.
 from __future__ import annotations
 
 import asyncio
-import time as _real_time
 from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane.rigctld.contract import (
     HamlibError,
@@ -224,21 +226,17 @@ class TestOverLimit:
 
             await _close(w)
 
+    @pytest.mark.timeout(30)
     async def test_connection_usable_after_rate_limit(
         self,
         mock_radio: MagicMock,
         proto: MagicMock,
         handler: MagicMock,
+        virtual_clock: VirtualClock,
     ) -> None:
         """After a rate-limit rejection, the connection stays open."""
-        t0 = _real_time.monotonic()
-        fake_now = [t0]
-
-        def _fake_monotonic() -> float:
-            return fake_now[0]
-
         srv = _make_server(
-            mock_radio, proto, handler, rate_limit=1.0, clock=_fake_monotonic
+            mock_radio, proto, handler, rate_limit=1.0, clock=virtual_clock
         )
         async with srv:
             r, w = await _connect(srv)
@@ -246,21 +244,34 @@ class TestOverLimit:
             # Allow first.
             w.write(b"f\n")
             await w.drain()
-            data = await _read(r)
-            assert data == _OK_BYTES
+            first_reply = asyncio.ensure_future(r.read(4096))
+            await await_until(
+                first_reply.done, timeout=10.0, description="the allowed reply"
+            )
+            assert first_reply.result() == _OK_BYTES
 
             # Reject second.
             w.write(b"f\n")
             await w.drain()
-            rejected = await _read(r)
-            assert rejected == b"RPRT -6\n"
+            rejected_reply = asyncio.ensure_future(r.read(4096))
+            await await_until(
+                rejected_reply.done,
+                timeout=10.0,
+                description="the rate-limited reply",
+            )
+            assert rejected_reply.result() == b"RPRT -6\n"
 
-            # Advance fake time by 2s instead of real sleep.
-            fake_now[0] = t0 + 2.0
+            # Move the shared virtual clock past the 1s window.
+            await virtual_clock.elapse(2.0)
             w.write(b"f\n")
             await w.drain()
-            data = await _read(r)
-            assert data == _OK_BYTES
+            retry_reply = asyncio.ensure_future(r.read(4096))
+            await await_until(
+                retry_reply.done,
+                timeout=10.0,
+                description="the post-window reply",
+            )
+            assert retry_reply.result() == _OK_BYTES
 
             await _close(w)
 
@@ -271,21 +282,17 @@ class TestOverLimit:
 
 
 class TestWindowReset:
+    @pytest.mark.timeout(30)
     async def test_commands_allowed_after_window_expires(
         self,
         mock_radio: MagicMock,
         proto: MagicMock,
         handler: MagicMock,
+        virtual_clock: VirtualClock,
     ) -> None:
         """After the 1-second window elapses, rate-limited commands are accepted."""
-        t0 = _real_time.monotonic()
-        fake_now = [t0]
-
-        def _fake_monotonic() -> float:
-            return fake_now[0]
-
         srv = _make_server(
-            mock_radio, proto, handler, rate_limit=2.0, clock=_fake_monotonic
+            mock_radio, proto, handler, rate_limit=2.0, clock=virtual_clock
         )
         async with srv:
             r, w = await _connect(srv)
@@ -294,23 +301,38 @@ class TestWindowReset:
             for _ in range(2):
                 w.write(b"f\n")
                 await w.drain()
-                data = await _read(r)
-                assert data == _OK_BYTES
+                allowed_reply = asyncio.ensure_future(r.read(4096))
+                await await_until(
+                    allowed_reply.done,
+                    timeout=10.0,
+                    description="the allowed reply",
+                )
+                assert allowed_reply.result() == _OK_BYTES
 
             # 3rd rejected.
             w.write(b"f\n")
             await w.drain()
-            data = await _read(r)
-            assert data == b"RPRT -6\n"
+            rejected_reply = asyncio.ensure_future(r.read(4096))
+            await await_until(
+                rejected_reply.done,
+                timeout=10.0,
+                description="the rate-limited reply",
+            )
+            assert rejected_reply.result() == b"RPRT -6\n"
 
-            # Advance fake time by 2s instead of real sleep.
-            fake_now[0] = t0 + 2.0
+            # Move the shared virtual clock past the 1s window.
+            await virtual_clock.elapse(2.0)
 
             # Should be allowed again.
             w.write(b"f\n")
             await w.drain()
-            data = await _read(r)
-            assert data == _OK_BYTES
+            retry_reply = asyncio.ensure_future(r.read(4096))
+            await await_until(
+                retry_reply.done,
+                timeout=10.0,
+                description="the post-window reply",
+            )
+            assert retry_reply.result() == _OK_BYTES
 
             await _close(w)
 
@@ -339,10 +361,13 @@ class TestRateWindowCleanup:
             assert len(srv._rate_windows) >= 1
 
             await _close(w)
-            # Give event loop a moment for the finally block to execute.
-            await asyncio.sleep(0.05)
-
-            assert len(srv._rate_windows) == 0
+            # The server drops the entry in the client's finally block:
+            # wait for that real event instead of sleeping on wall time.
+            await await_until(
+                lambda: len(srv._rate_windows) == 0,
+                timeout=10.0,
+                description="the rate-window cleanup",
+            )
 
     async def test_rate_windows_independent_per_client(
         self,
