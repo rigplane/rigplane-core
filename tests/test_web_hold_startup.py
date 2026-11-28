@@ -20,6 +20,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
@@ -30,6 +31,7 @@ from rigplane.core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from rigplane.radio_state import RadioState
 from rigplane.rigctld.contract import RigctldConfig, RigctldResponse
 from rigplane.rigctld.server import RigctldServer
+from rigplane.runtime import session_lifecycle as session_lifecycle_module
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.session_lifecycle import (
     AttemptOutcome,
@@ -1119,6 +1121,7 @@ async def _wait_for_lifecycle(
 @pytest.mark.timeout(30)
 async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass(
     virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """MOR-3391 part 2 round 3: a discovery pass serves the busy hold.
 
@@ -1127,6 +1130,19 @@ async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass(
     connection.session is busy with a retry number — exactly like a
     busy-reject pass — and the grant afterwards clears the hold.
     """
+
+    # Round-2 review: the virtual_clock fixture replaces only loop.time,
+    # so the lifecycle's own time.monotonic() reads (cooldown deadline at
+    # session_lifecycle:1158, remainder at :799) would decay in real time
+    # while socket I/O runs — a >=1 s real delay during the frozen
+    # discovery cooldown reads retryInSeconds == 0.0. Scope the module's
+    # `time` view to this clock (probe pattern shared with
+    # test_radio_poller_coverage._scope_virtual_time). Only `time` is
+    # installed: `asyncio.sleep` stays the real one on the virtual loop,
+    # so the cooldowns remain explicitly driven by clock.elapse() below.
+    probe = SimpleNamespace(time=None, asyncio=None)
+    virtual_clock.scope_to(monkeypatch, probe)
+    monkeypatch.setattr(session_lifecycle_module, "time", probe.time)
 
     busy_cooldown = 1.0
     mech = _DiscoveryPassMechanism()
