@@ -7,13 +7,14 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from rigplane.radio import IcomRadio
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import server as server_module
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
@@ -130,9 +131,11 @@ async def test_reconnects_total_counts_reconnecting_edges_only() -> None:
 
 
 async def test_reconnects_total_increments_after_forced_reconnect(
-    mock_radio: MockIcomRadio,
+    mock_radio: MockIcomRadio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Silencing the IC-7610 simulator trips the watchdog's reconnect; it is counted."""
+    from rigplane.runtime import radio_reconnect
+
     radio = IcomRadio(
         host="127.0.0.1",
         port=mock_radio.control_port,
@@ -149,20 +152,29 @@ async def test_reconnects_total_increments_after_forced_reconnect(
     srv._attach_reconnect_status_listener()  # noqa: SLF001  # start() wiring
     try:
         assert (await _runtime(srv))["process"]["reconnectsTotal"] == 0
+        # The link to the mock simulator stays real (real UDP sockets, real
+        # fault injection below). Only the watchdog's own clock and sleep —
+        # the module names it reads time through — move to the shared
+        # virtual clock, after the real connect above synchronized the link.
+        # Each 0.5 s check then jumps virtual time instead of waiting it
+        # out, so observing genuine packet silence costs no wall time. One
+        # check already in flight may still finish its real 0.5 s sleep;
+        # the verdict after it is decided by virtual checks either way.
+        clock = VirtualClock(start=time.monotonic())
+        clock.scope_to(monkeypatch, radio_reconnect)
         mock_radio.fault_plan = FaultPlan(
             control_to_client=FaultRule(drop_probability=1.0),
             civ_to_client=FaultRule(drop_probability=1.0),
         )
 
-        # The watchdog (checks every 0.5 s) must observe genuine packet
-        # silence on this real link, so this stays a real-event wait: the
-        # shared waiter replaces the old fixed 0.1 s poll loop.
         def _reconnect_reported() -> bool:
             return srv._connection_status is not None  # noqa: SLF001
 
+        # Real-event wait for the callback delivery through the loop,
+        # bounded by the original 40 x 0.1 s poll budget (not raised).
         await await_until(
             _reconnect_reported,
-            timeout=10,
+            timeout=4.0,
             description="watchdog reporting reconnecting on the silenced link",
         )
         data = await _runtime(srv)
