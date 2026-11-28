@@ -9,16 +9,23 @@ from rigplane.backends.rigctld_client.radio import (
     RigctldClientObservationPoller,
     RigctldClientRadio,
 )
+from rigplane.testing.timing import VirtualClock, await_until
+
+pytestmark = pytest.mark.timeout(60)
 
 
 @pytest.mark.parametrize("reconnecting", [False, True])
 @pytest.mark.parametrize("connection_error", [False, True])
 async def test_stop_when_connection_completes(
-    reconnecting, connection_error, monkeypatch
+    virtual_clock: VirtualClock, reconnecting, connection_error, monkeypatch
 ):
     radio = RigctldClientRadio(host="fake.invalid")
     poller = RigctldClientObservationPoller(
-        radio, lambda _: None, medium_interval=3600, slow_interval=3600
+        radio,
+        lambda _: None,
+        medium_interval=3600,
+        slow_interval=3600,
+        clock=virtual_clock,
     )
     loop = asyncio.get_running_loop()
     stopping = loop.create_future()
@@ -28,7 +35,7 @@ async def test_stop_when_connection_completes(
     async def complete_connection():
         nonlocal connections
         connections += 1
-        # Schedule stop before wait_for's completion callback. The inner
+        # Schedule stop before the test's completion callback. The inner
         # connection task is done when stop cancels the waiting poll task.
         if not stopping.done():
             stopping.set_result(loop.create_task(poller.stop()))
@@ -54,12 +61,12 @@ async def test_stop_when_connection_completes(
     tasks = tuple(poller._tasks)
     stop_task = None
     try:
-        stop_task = await asyncio.wait_for(stopping, timeout=1)
-        done, pending = await asyncio.wait({stop_task}, timeout=1)
-        assert stop_task in done, [
-            (task.done(), task.cancelling(), task.get_stack()) for task in tasks
-        ]
-        assert not pending
+        await await_until(
+            stopping.done,
+            description="the completing connection to schedule the stop",
+        )
+        stop_task = stopping.result()
+        await await_until(stop_task.done, description="the scheduled stop to finish")
         await stop_task
         assert poller._tasks == []
         assert all(task.done() for task in tasks)
@@ -74,10 +81,14 @@ async def test_stop_when_connection_completes(
 
 
 @pytest.mark.parametrize("in_poll", [False, True])
-async def test_stop_and_restart(in_poll, monkeypatch):
+async def test_stop_and_restart(virtual_clock: VirtualClock, in_poll, monkeypatch):
     radio = RigctldClientRadio(host="fake.invalid")
     poller = RigctldClientObservationPoller(
-        radio, lambda _: None, medium_interval=3600, slow_interval=3600
+        radio,
+        lambda _: None,
+        medium_interval=3600,
+        slow_interval=3600,
+        clock=virtual_clock,
     )
     entered = asyncio.Event()
 
@@ -94,8 +105,14 @@ async def test_stop_and_restart(in_poll, monkeypatch):
         await poller.start()
         tasks = tuple(poller._tasks)
         try:
-            await asyncio.wait_for(entered.wait(), timeout=1)
-            await asyncio.wait_for(poller.stop(), timeout=1)
+            await await_until(
+                entered.is_set, description="the restarted poller to enter its poll"
+            )
+            stopping_poll = asyncio.ensure_future(poller.stop())
+            await await_until(
+                stopping_poll.done, description="the restarted poller to stop"
+            )
+            await stopping_poll
             assert all(task.done() for task in tasks)
             assert poller._tasks == []
             await poller.stop()
