@@ -115,6 +115,28 @@ async def _read_all(reader: asyncio.StreamReader, *, timeout: float = 1.0) -> by
         return b""
 
 
+async def _await_reply(
+    reader: asyncio.StreamReader, *, description: str, line: bool = False
+) -> bytes:
+    """Read one socket reply with a real-time bound on a virtual loop.
+
+    ``asyncio.wait_for`` deadlines run on the loop clock, which the shared
+    virtual clock leaves frozen, so a missing reply would stall to the test
+    watchdog instead of failing with a bounded error. ``await_until`` keeps
+    a real-time bound while still pumping loop turns for the server task.
+    A pending read left behind by a failure is cancelled by the caller path
+    here so it cannot outlive the test.
+    """
+    pending = asyncio.ensure_future(reader.readline() if line else reader.read(4096))
+    try:
+        await await_until(pending.done, timeout=10.0, description=description)
+    except BaseException:
+        if not pending.done():
+            pending.cancel()
+        raise
+    return pending.result()
+
+
 class _ContractPrewarmRadio:
     def __init__(self, mode: str, data_mode: bool = False) -> None:
         self.mode = mode
@@ -662,7 +684,7 @@ class TestLifecycle:
         real_tick = StateFreshnessService.tick
 
         def _tick(service: StateFreshnessService, *, now: float | None = None) -> Any:
-            stamps.append(virtual_clock.now())
+            stamps.append(virtual_clock.now)
             return real_tick(service, now=now)
 
         with (
@@ -721,7 +743,7 @@ class TestLifecycle:
         # expiry check can never fire on a request stamped in this domain.
         # The fixture clock starts at the loop's real time, so +60 s keeps
         # the same relation without reading the wall clock in the test.
-        clock = FreshnessClock(start=virtual_clock.now() + 60.0)
+        clock = FreshnessClock(start=virtual_clock.now + 60.0)
         store = StateStore(freshness_clock=clock)
         radio = _CadenceRecordingRadio(profile=profile, store=store, clock=clock)
 
@@ -844,7 +866,7 @@ class TestLifecycle:
 
         # The fixture clock starts at the loop's real time, so +60 s keeps
         # the ahead-of-real-monotonic relation without a wall-clock read.
-        now_base = virtual_clock.now() + 60.0
+        now_base = virtual_clock.now + 60.0
         ptt_reads, total = await _drive(
             external_cat=False, user_read=None, now_base=now_base
         )
@@ -1159,7 +1181,11 @@ class TestLifecycle:
                 resp = await srv._rig_handler.execute(_FREQ_CMD)
 
                 assert resp.values == ["14090000"]
-                await asyncio.wait_for(executor.started.wait(), timeout=1.0)
+                await await_until(
+                    executor.started.is_set,
+                    timeout=10.0,
+                    description="the acquisition executor to start",
+                )
                 requests = srv._acquisition_scheduler.pending_requests()
                 assert len(requests) == 1
                 assert requests[0].paths == (freq,)
@@ -1297,7 +1323,7 @@ class TestLifecycle:
 
             for _ in range(5):
                 clock.advance(2.1)
-                srv._state_freshness_service.tick(now=clock.now())
+                srv._state_freshness_service.tick(now=clock.now)
                 await srv._drain_state_acquisition_once()
 
         assert executor.calls == [], (
@@ -1713,7 +1739,7 @@ class TestAcceptResponse:
         w.write(b"f\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await _await_reply(r, description="the frequency reply")
         assert data == _RESPONSE_BYTES
         proto.parse_line.assert_called_once_with(b"f", ANY)
 
@@ -1730,7 +1756,7 @@ class TestAcceptResponse:
         for _ in range(3):
             w.write(b"f\n")
             await w.drain()
-            data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+            data = await _await_reply(r, description="the frequency reply")
             assert data == _RESPONSE_BYTES
 
         assert proto.parse_line.call_count == 3
@@ -1751,7 +1777,7 @@ class TestAcceptResponse:
         w.write(b"F 14074000\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await _await_reply(r, description="the set reply")
         assert data == b"RPRT 0\n"
         handler.execute.assert_called_once()
         call = handler.execute.call_args
@@ -1780,7 +1806,7 @@ class TestAcceptResponse:
             w.write(b"f\n")
             await w.drain()
 
-            data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+            data = await _await_reply(r, description="the frequency reply")
             assert data == _RESPONSE_BYTES
             assert compat_handler.calls == [_FREQ_CMD]
             await _close(w)
@@ -1796,7 +1822,7 @@ class TestAcceptResponse:
         r, w = await _connect(server)
         w.write(b"f\n")
         await w.drain()
-        await asyncio.wait_for(r.read(4096), timeout=1.0)
+        await _await_reply(r, description="the frequency reply")
 
         # format_response must be called with (cmd, resp, ClientSession)
         call_args = proto.format_response.call_args
@@ -1816,7 +1842,7 @@ class TestAcceptResponse:
         r, w = await _connect(server)
         w.write(b"\n\n\nf\n")
         await w.drain()
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await _await_reply(r, description="the frequency reply")
         assert data == _RESPONSE_BYTES
         proto.parse_line.assert_called_once_with(b"f", ANY)
         await _close(w)
@@ -1830,7 +1856,7 @@ class TestAcceptResponse:
         r, w = await _connect(server)
         w.write(b"f\r\n")
         await w.drain()
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await _await_reply(r, description="the frequency reply")
         assert data == _RESPONSE_BYTES
         proto.parse_line.assert_called_once_with(b"f", ANY)
         await _close(w)
@@ -1850,18 +1876,20 @@ class TestSemiIntegrationSerialMockRadio:
             # Initial frequency from SerialMockRadio default state.
             writer.write(b"f\n")
             await writer.drain()
-            data = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data = await _await_reply(reader, description="the frequency reply")
             assert b"14074000" in data
 
             # Change frequency and verify both protocol response and core state.
             writer.write(b"F 7050000\n")
             await writer.drain()
-            data_set = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_set = await _await_reply(reader, description="the set reply")
             assert data_set == b"RPRT 0\n"
 
             writer.write(b"f\n")
             await writer.drain()
-            data_after = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_after = await _await_reply(
+                reader, description="the frequency reply after the set"
+            )
             assert data_after == b"7050000\n"
 
             freq_core = await radio.get_freq()
@@ -1882,19 +1910,21 @@ class TestSemiIntegrationSerialMockRadio:
             # Initial mode from SerialMockRadio default state.
             writer.write(b"m\n")
             await writer.drain()
-            data = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data = await _await_reply(reader, description="the mode reply")
             lines = data.decode().splitlines()
             assert lines[0] == "USB"
 
             # Change mode to LSB with passband and verify both layers.
             writer.write(b"M LSB 2400\n")
             await writer.drain()
-            data_set = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_set = await _await_reply(reader, description="the set reply")
             assert data_set == b"RPRT 0\n"
 
             writer.write(b"m\n")
             await writer.drain()
-            data_after = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            data_after = await _await_reply(
+                reader, description="the mode reply after the set"
+            )
             after_lines = data_after.decode().splitlines()
             assert after_lines[0] == "LSB"
 
@@ -1922,8 +1952,12 @@ class TestSemiIntegrationSerialMockRadio:
         try:
             writer.write(b"\\get_lock_mode\n")
             await writer.drain()
-            line_1 = await asyncio.wait_for(reader.readline(), timeout=1.0)
-            line_2 = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            line_1 = await _await_reply(
+                reader, line=True, description="the lock-mode value line"
+            )
+            line_2 = await _await_reply(
+                reader, line=True, description="the lock-mode trailer line"
+            )
             assert line_1 == b"0\n"
             assert line_2 == b"RPRT 0\n"
 
@@ -1931,21 +1965,29 @@ class TestSemiIntegrationSerialMockRadio:
             # duplicate trailer from the lock-mode reply surfaces here.
             writer.write(b"f\n")
             await writer.drain()
-            freq = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            freq = await _await_reply(
+                reader, line=True, description="the frequency line"
+            )
             assert freq == b"14074000\n"
 
             # Repeat the lock-mode query: same two lines, nothing extra.
             writer.write(b"\\get_lock_mode\n")
             await writer.drain()
-            line_3 = await asyncio.wait_for(reader.readline(), timeout=1.0)
-            line_4 = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            line_3 = await _await_reply(
+                reader, line=True, description="the repeated lock-mode value line"
+            )
+            line_4 = await _await_reply(
+                reader, line=True, description="the repeated lock-mode trailer line"
+            )
             assert line_3 == b"0\n"
             assert line_4 == b"RPRT 0\n"
 
             # And the next ordinary GET still starts clean.
             writer.write(b"f\n")
             await writer.drain()
-            freq_again = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            freq_again = await _await_reply(
+                reader, line=True, description="the frequency line after the repeat"
+            )
             assert freq_again == b"14074000\n"
         finally:
             await _close(writer)
@@ -1978,25 +2020,17 @@ async def test_deferred_write_and_unkey_both_answer_immediately_on_one_connectio
         try:
             split_before = radio._split  # noqa: SLF001
 
-            start = virtual_clock.now()
+            start = virtual_clock.now
             writer.write(b"S 1 VFOA\n")
             await writer.drain()
-            split_reply = asyncio.ensure_future(reader.read(4096))
-            await await_until(
-                split_reply.done, timeout=10.0, description="the split reply"
-            )
-            data_split = split_reply.result()
-            elapsed_split = virtual_clock.now() - start
+            data_split = await _await_reply(reader, description="the split reply")
+            elapsed_split = virtual_clock.now - start
 
-            start_ptt = virtual_clock.now()
+            start_ptt = virtual_clock.now
             writer.write(b"T 0\n")
             await writer.drain()
-            ptt_reply = asyncio.ensure_future(reader.read(4096))
-            await await_until(
-                ptt_reply.done, timeout=10.0, description="the unkey reply"
-            )
-            data_ptt = ptt_reply.result()
-            elapsed_ptt = virtual_clock.now() - start_ptt
+            data_ptt = await _await_reply(reader, description="the unkey reply")
+            elapsed_ptt = virtual_clock.now - start_ptt
         finally:
             await _close(writer)
     finally:
@@ -2076,7 +2110,7 @@ class TestErrorHandling:
         w.write(b"garbage\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await _await_reply(r, description="the ENIMPL reply")
         assert data == b"RPRT -4\n"
         proto.format_error.assert_called_with(HamlibError.ENIMPL)
         await _close(w)
@@ -2096,14 +2130,14 @@ class TestErrorHandling:
         r, w = await _connect(server)
         w.write(b"garbage\n")
         await w.drain()
-        await asyncio.wait_for(r.read(4096), timeout=1.0)  # consume error
+        await _await_reply(r, description="the error reply")  # consume error
 
         # Second command: succeeds
         proto.parse_line.side_effect = None
         proto.parse_line.return_value = _FREQ_CMD
         w.write(b"f\n")
         await w.drain()
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await _await_reply(r, description="the frequency reply")
         assert data == _RESPONSE_BYTES
 
         await _close(w)
@@ -2123,7 +2157,7 @@ class TestErrorHandling:
         w.write(b"f\n")
         await w.drain()
 
-        data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+        data = await _await_reply(r, description="the EIO reply")
         assert data == b"RPRT -6\n"
         proto.format_error.assert_called_with(HamlibError.EIO)
         await _close(w)
@@ -2260,7 +2294,7 @@ class TestIdleTimeout:
         for _ in range(2):
             w.write(b"f\n")
             await w.drain()
-            data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+            data = await _await_reply(r, description="the frequency reply")
             assert data == _RESPONSE_BYTES
             await virtual_clock.elapse(0.2)
 
@@ -2349,7 +2383,7 @@ class TestConcurrentClients:
 
         results = []
         for r, _ in conns:
-            data = await asyncio.wait_for(r.read(4096), timeout=1.0)
+            data = await _await_reply(r, description="the client reply")
             results.append(data)
 
         assert all(d == _RESPONSE_BYTES for d in results)
@@ -2371,7 +2405,7 @@ class TestConcurrentClients:
             await w.drain()
 
         for r, _ in conns:
-            await asyncio.wait_for(r.read(4096), timeout=1.0)
+            await _await_reply(r, description="the client reply")
 
         # Collect the sessions passed to format_response
         sessions = [call.args[2] for call in proto.format_response.call_args_list]
@@ -2555,7 +2589,7 @@ class TestAbruptDisconnect:
         r2, w2 = await _connect(server)
         w2.write(b"f\n")
         await w2.drain()
-        data = await asyncio.wait_for(r2.read(4096), timeout=1.0)
+        data = await _await_reply(r2, description="the frequency reply")
         assert data == _RESPONSE_BYTES
         await _close(w2)
 
@@ -2872,7 +2906,7 @@ class TestStateAcquisitionDrainPolicies:
             assert scheduler is not None
             assert service is not None
 
-            service.tick(now=clock.now())
+            service.tick(now=clock.now)
             await srv._drain_state_acquisition_once()
             assert executor.calls, "nothing was dispatched, so nothing can time out"
             assert srv._acquisition_in_flight != {}
@@ -2881,10 +2915,10 @@ class TestStateAcquisitionDrainPolicies:
             # link demonstrably alive: a CI-V frame landed this instant.
             clock.advance(3600.0)
             radio._civ_recovering = False
-            radio._last_civ_data_received = clock.now()
+            radio._last_civ_data_received = clock.now
             radio._civ_ready_idle_timeout = 2.0
             probe = RadioPoller._civ_link_healthy  # noqa: SLF001
-            assert probe(cast(Any, SimpleNamespace(_radio=radio)), now=clock.now()), (
+            assert probe(cast(Any, SimpleNamespace(_radio=radio)), now=clock.now), (
                 "premise failed: the web poller's own probe does not call this "
                 "link healthy, so this test would not detect the grace"
             )
@@ -2990,7 +3024,7 @@ class TestStateAcquisitionDrainPolicies:
         profile = resolve_radio_profile(model="IC-7300")
         # Ahead of the real monotonic clock (see the cadence test) so the
         # drain's real-clock expiry check never fires on this domain.
-        clock = FreshnessClock(start=virtual_clock.now() + 60.0)
+        clock = FreshnessClock(start=virtual_clock.now + 60.0)
         store = StateStore(freshness_clock=clock)
         radio = _CadenceRecordingRadio(profile=profile, store=store, clock=clock)
         srv = RigctldServer(radio, cfg)
