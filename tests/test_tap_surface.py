@@ -24,6 +24,7 @@ from rigplane.audio import AudioPacket
 from rigplane.audio.bus import STAGE_RX_PCM, STAGE_RX_POST_DSP, AudioBus
 from rigplane.capabilities import CAP_AUDIO, CAP_SCOPE
 from rigplane.radio_protocol import AudioCapable, ScopeCapable
+from rigplane.testing.timing import await_until
 from rigplane.types import AudioCodec
 from rigplane.web.handlers.audio import AudioBroadcaster, RxPcmTapSource
 
@@ -50,7 +51,14 @@ class TestRxPcmStage:
         bus._on_opus_packet(pkt)
         assert seen == [b"abc"]
         # Passive observer: subscriber delivery and heartbeat are untouched.
-        assert await sub.get(timeout=1.0) is pkt
+        # Delivery is a synchronous queue put; wait for it as a real event
+        # (await_until), not a raised timeout on the wall clock.
+        await await_until(
+            lambda: sub.stats["queued"] > 0,
+            timeout=5.0,
+            description="subscriber delivery of the tapped frame",
+        )
+        assert await sub.get() is pkt
         assert bus.last_rx_frame_monotonic is not None
 
         bus.taps(STAGE_RX_PCM).unregister(handle)
