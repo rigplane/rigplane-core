@@ -1,12 +1,11 @@
 """Tests for full-duplex audio and jitter-buffered RX in AudioStream."""
 
-import asyncio
-
 import pytest
 
 from rigplane.audio import AudioState, AudioStream
 from rigplane.radio import IcomRadio
 from rigplane.exceptions import ConnectionError
+from rigplane.testing.timing import VirtualClock, await_until
 
 from test_radio import MockTransport
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -65,7 +64,9 @@ class TestFullDuplex:
 
 class TestAudioStreamJitter:
     @pytest.mark.asyncio
-    async def test_rx_with_jitter_buffer(self, mock_transport: MockTransport) -> None:
+    async def test_rx_with_jitter_buffer(
+        self, mock_transport: MockTransport, virtual_clock: VirtualClock
+    ) -> None:
         """Packets should be delivered in order through jitter buffer."""
         import struct
         from rigplane.types import PacketType
@@ -94,7 +95,13 @@ class TestAudioStreamJitter:
         mock_transport.queue_response(_build_audio_pkt(3))
         mock_transport.queue_response(_build_audio_pkt(4))
 
-        await asyncio.sleep(0.3)
+        # Delivery is event-driven (queued packets drain through the RX loop),
+        # so wait for the delivery itself instead of sleeping wall time.
+        await await_until(
+            lambda: len(received) >= 5,
+            timeout=5.0,
+            description="jitter-buffered packets to arrive in order",
+        )
         await stream.stop_rx()
 
         # Should have received packets in order
@@ -103,7 +110,9 @@ class TestAudioStreamJitter:
         assert 0 in seqs
 
     @pytest.mark.asyncio
-    async def test_rx_no_jitter(self, mock_transport: MockTransport) -> None:
+    async def test_rx_no_jitter(
+        self, mock_transport: MockTransport, virtual_clock: VirtualClock
+    ) -> None:
         """With jitter_depth=0, packets are delivered immediately."""
         import struct
         from rigplane.types import PacketType
@@ -129,7 +138,13 @@ class TestAudioStreamJitter:
         mock_transport.queue_response(_build_audio_pkt(5))
         mock_transport.queue_response(_build_audio_pkt(3))
 
-        await asyncio.sleep(0.2)
+        # Delivery is event-driven (queued packets drain through the RX loop),
+        # so wait for the delivery itself instead of sleeping wall time.
+        await await_until(
+            lambda: len(received) >= 2,
+            timeout=5.0,
+            description="unbuffered packets to arrive in receive order",
+        )
         await stream.stop_rx()
 
         # No jitter buffering — packets arrive in receive order
