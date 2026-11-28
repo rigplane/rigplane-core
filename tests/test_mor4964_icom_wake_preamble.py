@@ -15,17 +15,27 @@ branch, keyed by the link's baud rate):
 * the wire bytes on power-on for two profiles at two baud rates;
 * the LAN power-on bytes staying exactly as they were;
 * the wake poll: radio answers -> waking -> on; radio silent ->
-  a visible "did not wake" failure instead of silence.
+  a visible "did not wake" failure instead of silence; a wrong-model
+  answer keeps the mismatch sentence and ends the wake tracking;
+  disconnect retires the wake, and a second POWER ON restarts it.
+
+All timing runs on the shared virtual clock (``rigplane.testing.timing``):
+no wall-clock second passes, and no line is added to
+``tests/realtime_baseline.txt``.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any, TypeVar
 
 import pytest
 
 from rigplane import IcomRadio, RadioConnectionState
+from rigplane.backends import _icom_serial_base
 from rigplane.backends._icom_serial_base import (
     _IcomSerialRadioBase,
     icom_civ_wake_preamble_fe_count,
@@ -36,7 +46,9 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
 from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.exceptions import CommandError, ConnectionError
 from rigplane.radio import CoreRadio
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock
+
+T = TypeVar("T")
 
 
 # The Icom reference table (IC-7300 full manual p.160-161, IC-7610 CI-V
@@ -67,7 +79,7 @@ def test_wake_preamble_fe_count_matches_reference_table(baud: int, count: int) -
         (100000, 150),
         (57601, 150),
         (48000, 75),
-        (40000, 50),
+        (40000, 75),  # above 38400: rounds UP to the 57600 count, never down
         (10000, 25),
         (5000, 13),
         (2400, 7),
@@ -171,25 +183,101 @@ class _WakeFakeLink:
             return None
 
 
+@pytest.fixture
+def wake_clock(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> VirtualClock:
+    """The shared virtual clock, scoped into the serial backend.
+
+    The test loop already runs on ``virtual_clock`` (its ``loop.time``),
+    so ``asyncio.sleep``/``wait_for`` in the backend and the fake link are
+    virtual timers fired by ``elapse``. The backend also reads
+    ``time.monotonic`` directly; point that read at the same clock,
+    mirroring ``tests/test_serial_link_health.py``. No per-file clock,
+    no real sleeps.
+    """
+    monkeypatch.setattr(
+        _icom_serial_base, "time", SimpleNamespace(monotonic=virtual_clock)
+    )
+    return virtual_clock
+
+
+async def _finish(
+    clock: VirtualClock,
+    operation: Coroutine[Any, Any, T],
+    *,
+    budget_s: float = 120.0,
+) -> T:
+    """Drive ``operation`` to completion on virtual time.
+
+    The budgeted pump from ``tests/test_serial_link_health.py`` (whose own
+    10-virtual-second cap cannot cover the 30 s wake bound): run the
+    coroutine as a task, advancing ``clock`` in 0.5 s steps until it
+    completes, and fail loudly instead of hanging a real watchdog.
+    """
+    task = asyncio.ensure_future(operation)
+    try:
+        elapsed = 0.0
+        while True:
+            if task.done():
+                return task.result()
+            if elapsed >= budget_s:
+                pytest.fail(
+                    f"serial operation did not complete in {budget_s:g} "
+                    "virtual seconds"
+                )
+            await clock.elapse(0.5)
+            elapsed += 0.5
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _elapse_until(
+    clock: VirtualClock,
+    condition: Callable[[], bool],
+    *,
+    budget_s: float,
+    description: str,
+) -> None:
+    """Advance ``clock`` in 0.5 s steps until ``condition`` holds.
+
+    Virtual time only: every backend timer on the way fires in deadline
+    order, and nothing wall-clock passes.
+    """
+    elapsed = 0.0
+    while True:
+        if condition():
+            return
+        if elapsed >= budget_s:
+            pytest.fail(
+                f"{description} did not happen in {budget_s:g} virtual seconds"
+            )
+        await clock.elapse(0.5)
+        elapsed += 0.5
+
+
 def _wake_radio(
-    link: _WakeFakeLink, cls: type = Ic7300SerialRadio
+    link: _WakeFakeLink,
+    cls: type = Ic7300SerialRadio,
+    clock: VirtualClock | None = None,
 ) -> Ic7300SerialRadio:
-    """A serial radio on a fake link, silent hold, compressed cadence."""
+    """A serial radio on a fake link, silent hold, real cadence, virtual time.
+
+    The class constants stay at their shipped values (30 s wake bound,
+    1/2/4/8 s re-read backoff then 15 s steady): ``clock.elapse`` drives
+    them, so the suite spends no wall-clock second. ``clock`` feeds
+    ``_civ_silence_time_source``, the seam the wake deadline reads.
+    """
     radio = cls(
         device="/dev/ttyUSB0",
         civ_link=link,
         _enumerate_serial_ports_fn=lambda: [],
     )
     radio._profile = replace(radio._profile, expected_identity_ids=())
-    radio._civ_min_interval = 0.001
-    radio._civ_get_timeout = 0.05
-    # Compressed re-read cadence: 50/100/200/400 ms, then 500 ms steady
-    # (real time: 1/2/4/8 s, then every 15 s).
-    radio._SERIAL_IDENTITY_REREAD_BACKOFF_S = (0.05, 0.1, 0.2, 0.4)
-    radio._SERIAL_IDENTITY_REREAD_STEADY_S = 0.5
-    radio._SERIAL_WATCHDOG_INTERVAL_S = 0.01
-    # Compressed wake bound (real time: 30 s).
-    radio._SERIAL_WAKE_TIMEOUT_S = 1.0
+    if clock is not None:
+        radio._civ_silence_time_source = clock
     return radio
 
 
@@ -200,29 +288,34 @@ def _power_on_writes(link: _WakeFakeLink, radio) -> list[bytes]:
 
 
 @pytest.mark.asyncio
-async def test_power_on_7300_at_115200_sends_150_fe_wake_preamble() -> None:
+async def test_power_on_7300_at_115200_sends_150_fe_wake_preamble(
+    wake_clock: VirtualClock,
+) -> None:
     """IC-7300 at 115200 baud: one power-on write, FE * 150, then the frame."""
     link = _WakeFakeLink(answer_identity=False)
-    radio = _wake_radio(link, Ic7300SerialRadio)
+    radio = _wake_radio(link, Ic7300SerialRadio, wake_clock)
     try:
-        await radio.connect()  # silent link: the connect is held, not latched
+        # Silent link: the connect is held, not latched.
+        await _finish(wake_clock, radio.connect())
         assert radio.connection_identity is not None
         assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
 
         expected = radio._commands.power_on(to_addr=radio._radio_addr)
         assert _power_on_writes(link, radio) == []
-        await radio.set_powerstat(True)
+        await _finish(wake_clock, radio.set_powerstat(True))
 
         writes = _power_on_writes(link, radio)
         assert len(writes) == 1  # exactly one power-on write, no ACK wait
         assert writes[0] == b"\xfe" * 150 + expected
         assert link.connect_calls == 1  # no reopen
     finally:
-        await radio.disconnect()
+        await _finish(wake_clock, radio.disconnect())
 
 
 @pytest.mark.asyncio
-async def test_power_on_7610_at_19200_sends_25_fe_wake_preamble() -> None:
+async def test_power_on_7610_at_19200_sends_25_fe_wake_preamble(
+    wake_clock: VirtualClock,
+) -> None:
     """IC-7610 with the link at 19200 baud: same mechanism, FE * 25.
 
     No per-radio branch: both profiles go through the one shared serial
@@ -230,43 +323,45 @@ async def test_power_on_7610_at_19200_sends_25_fe_wake_preamble() -> None:
     the source of truth for the wire rate here, as after a baud sweep).
     """
     link = _WakeFakeLink(answer_identity=False)
-    radio = _wake_radio(link, Icom7610SerialRadio)
+    radio = _wake_radio(link, Icom7610SerialRadio, wake_clock)
     try:
-        await radio.connect()
+        await _finish(wake_clock, radio.connect())
         assert radio.connection_identity is not None
         assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
         radio._serial_baudrate = 19200
 
         expected = radio._commands.power_on(to_addr=radio._radio_addr)
-        await radio.set_powerstat(True)
+        await _finish(wake_clock, radio.set_powerstat(True))
 
         writes = _power_on_writes(link, radio)
         assert len(writes) == 1
         assert writes[0] == b"\xfe" * 25 + expected
         assert link.connect_calls == 1
     finally:
-        await radio.disconnect()
+        await _finish(wake_clock, radio.disconnect())
 
 
 @pytest.mark.asyncio
-async def test_power_on_unlisted_link_baud_rounds_up_on_the_wire() -> None:
+async def test_power_on_unlisted_link_baud_rounds_up_on_the_wire(
+    wake_clock: VirtualClock,
+) -> None:
     """A link rate between table entries uses the next higher count on wire."""
     link = _WakeFakeLink(answer_identity=False)
-    radio = _wake_radio(link, Ic7300SerialRadio)
+    radio = _wake_radio(link, Ic7300SerialRadio, wake_clock)
     try:
-        await radio.connect()
+        await _finish(wake_clock, radio.connect())
         assert radio.connection_identity is not None
         assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
         radio._serial_baudrate = 100000  # between 57600 and 115200 -> 150
 
         expected = radio._commands.power_on(to_addr=radio._radio_addr)
-        await radio.set_powerstat(True)
+        await _finish(wake_clock, radio.set_powerstat(True))
 
         writes = _power_on_writes(link, radio)
         assert len(writes) == 1
         assert writes[0] == b"\xfe" * 150 + expected
     finally:
-        await radio.disconnect()
+        await _finish(wake_clock, radio.disconnect())
 
 
 def test_lan_power_on_bytes_have_no_wake_preamble() -> None:
@@ -295,14 +390,27 @@ def test_lan_radio_does_not_share_the_serial_power_path() -> None:
     assert not issubclass(IcomRadio, _IcomSerialRadioBase)
 
 
+def _did_not_wake(radio: Ic7300SerialRadio) -> bool:
+    """The hold's visible failure sentence for a radio that never woke."""
+    return radio.last_error is not None and "did not wake" in radio.last_error
+
+
 @pytest.mark.asyncio
-async def test_wake_poll_radio_answers_goes_waking_then_on() -> None:
-    """After POWER ON the hold reports waking until the radio answers."""
-    link = _WakeFakeLink(answer_identity=False)
-    radio = _wake_radio(link, Ic7300SerialRadio)
+async def test_wake_poll_radio_answers_goes_waking_then_on(
+    wake_clock: VirtualClock,
+) -> None:
+    """After POWER ON the hold reports waking until the radio answers.
+
+    The fake answers the identity read from its third query on (the
+    connect-time gate consumes the first), so the hold is observably
+    waking for one re-read poll before the answer latches CONNECTED —
+    on virtual time, against the real 30 s bound.
+    """
+    link = _WakeFakeLink(answer_identity=True, answer_after_queries=2)
+    radio = _wake_radio(link, Ic7300SerialRadio, wake_clock)
     try:
-        await radio.connect()
-        await radio.set_powerstat(True)
+        await _finish(wake_clock, radio.connect())
+        await _finish(wake_clock, radio.set_powerstat(True))
 
         # Waking: still no_response, but last_error says power is on its way.
         assert radio.connection_identity is not None
@@ -311,35 +419,164 @@ async def test_wake_poll_radio_answers_goes_waking_then_on() -> None:
         assert "wak" in radio.last_error.lower()
 
         # The radio boots and starts answering the identity read.
-        link.policy_answer = True
-        assert await await_until(lambda: radio.connected, timeout=5.0)
+        await _elapse_until(
+            wake_clock,
+            lambda: radio.connected,
+            budget_s=120.0,
+            description="wake latch on the identity answer",
+        )
         assert radio.connection_identity is not None
         assert radio.connection_identity.status is RadioIdentityStatus.UNVERIFIED
         assert radio.last_error is None
     finally:
-        await radio.disconnect()
+        await _finish(wake_clock, radio.disconnect())
 
 
 @pytest.mark.asyncio
-async def test_wake_poll_silent_radio_reports_did_not_wake() -> None:
-    """A radio that never answers after POWER ON is a visible failure."""
+async def test_wake_poll_silent_radio_reports_did_not_wake(
+    wake_clock: VirtualClock,
+) -> None:
+    """A radio that never answers after POWER ON is a visible failure.
+
+    Past the real 30 s wake bound, still silent: no latch, and the
+    failure names the radio instead of staying silent. Virtual time
+    throughout — no wall-clock second passes.
+    """
     link = _WakeFakeLink(answer_identity=False)
-    radio = _wake_radio(link, Ic7300SerialRadio)
+    radio = _wake_radio(link, Ic7300SerialRadio, wake_clock)
     try:
-        await radio.connect()
-        await radio.set_powerstat(True)
+        await _finish(wake_clock, radio.connect())
+        await _finish(wake_clock, radio.set_powerstat(True))
         assert radio.connection_identity is not None
         assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
 
-        # Past the compressed 1 s wake bound, still silent: no latch, and
-        # the failure names the radio instead of staying silent.
-        assert await await_until(
-            lambda: radio.last_error is not None and "did not wake" in radio.last_error,
-            timeout=5.0,
+        await _elapse_until(
+            wake_clock,
+            lambda: _did_not_wake(radio),
+            budget_s=120.0,
+            description="did-not-wake failure",
         )
         assert radio.connected is False
         assert radio.conn_state is not RadioConnectionState.CONNECTED
         assert radio.connection_identity is not None
         assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
     finally:
-        await radio.disconnect()
+        await _finish(wake_clock, radio.disconnect())
+
+
+@pytest.mark.asyncio
+async def test_wake_poll_identity_mismatch_keeps_its_message(
+    wake_clock: VirtualClock,
+) -> None:
+    """A wrong-model answer during the wake keeps the mismatch sentence.
+
+    The fake answers every identity read past the connect-time gate with
+    another model's id. The hold must never cover the mismatch with the
+    waking or did-not-wake text, and the wake tracking must end (MOR-4964
+    round 2: the old code overwrote ``last_error`` once the bound passed).
+    """
+    link = _WakeFakeLink(answer_identity=True, answer_after_queries=1)
+    radio = _wake_radio(link, Ic7300SerialRadio, wake_clock)
+    radio._profile = replace(radio._profile, expected_identity_ids=("AA",))
+    try:
+        await _finish(wake_clock, radio.connect())
+        assert radio.connection_identity is not None
+        assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
+        await _finish(wake_clock, radio.set_powerstat(True))
+
+        # The gate's query stayed silent; the re-read polls answer 0x94,
+        # which is not the expected ("AA",) id.
+        await _elapse_until(
+            wake_clock,
+            lambda: radio.connection_identity is not None
+            and radio.connection_identity.status
+            is RadioIdentityStatus.IDENTITY_MISMATCH,
+            budget_s=120.0,
+            description="identity mismatch",
+        )
+        assert radio.last_error is not None
+        assert "does not match" in radio.last_error
+        assert radio._serial_wake_deadline_monotonic is None
+        assert radio._serial_wake_failed is False
+
+        # Past the old 30 s bound the mismatch still owns last_error:
+        # no waking revival, no did-not-wake failure.
+        await wake_clock.elapse(40.0)
+        assert radio.connection_identity is not None
+        assert (
+            radio.connection_identity.status
+            is RadioIdentityStatus.IDENTITY_MISMATCH
+        )
+        assert radio.last_error is not None
+        assert "does not match" in radio.last_error
+        assert "did not wake" not in radio.last_error
+    finally:
+        await _finish(wake_clock, radio.disconnect())
+
+
+@pytest.mark.asyncio
+async def test_wake_poll_disconnect_clears_pending_wake(
+    wake_clock: VirtualClock,
+) -> None:
+    """After "did not wake", disconnect retires the wake tracking."""
+    link = _WakeFakeLink(answer_identity=False)
+    radio = _wake_radio(link, Ic7300SerialRadio, wake_clock)
+    try:
+        await _finish(wake_clock, radio.connect())
+        await _finish(wake_clock, radio.set_powerstat(True))
+        await _elapse_until(
+            wake_clock,
+            lambda: _did_not_wake(radio),
+            budget_s=120.0,
+            description="did-not-wake failure",
+        )
+        assert radio.connected is False
+        assert radio._serial_wake_failed is True
+
+        await _finish(wake_clock, radio.disconnect())
+        assert radio._serial_wake_failed is False
+        assert radio._serial_wake_deadline_monotonic is None
+    finally:
+        await _finish(wake_clock, radio.disconnect())
+
+
+@pytest.mark.asyncio
+async def test_wake_poll_second_power_on_restarts_wake_after_failure(
+    wake_clock: VirtualClock,
+) -> None:
+    """A second POWER ON after "did not wake" starts a fresh wake watch."""
+    link = _WakeFakeLink(answer_identity=False)
+    radio = _wake_radio(link, Ic7300SerialRadio, wake_clock)
+    try:
+        await _finish(wake_clock, radio.connect())
+        await _finish(wake_clock, radio.set_powerstat(True))
+        await _elapse_until(
+            wake_clock,
+            lambda: _did_not_wake(radio),
+            budget_s=120.0,
+            description="did-not-wake failure",
+        )
+        assert len(_power_on_writes(link, radio)) == 1
+
+        # The hold still owns the open link, so POWER ON goes out again
+        # and the wake tracking restarts from the waking sentence.
+        await _finish(wake_clock, radio.set_powerstat(True))
+        assert radio._serial_wake_failed is False
+        assert radio._serial_wake_deadline_monotonic is not None
+        assert radio.last_error is not None
+        assert "wak" in radio.last_error.lower()
+        assert "did not wake" not in radio.last_error
+        assert len(_power_on_writes(link, radio)) == 2
+
+        # And the fresh watch expires the same visible way.
+        await _elapse_until(
+            wake_clock,
+            lambda: _did_not_wake(radio),
+            budget_s=200.0,
+            description="second did-not-wake failure",
+        )
+        assert radio.connected is False
+        assert radio.connection_identity is not None
+        assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
+    finally:
+        await _finish(wake_clock, radio.disconnect())

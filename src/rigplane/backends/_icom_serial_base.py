@@ -1055,7 +1055,20 @@ class _IcomSerialRadioBase(CoreRadio):
         record would otherwise overwrite them — but only the transitions
         (the power-on announcement, the bound expiry) notify, so the bus
         is not spammed once per poll.
+
+        A poll that answered with another radio's identity is not silent:
+        the mismatch sentence owns ``last_error`` and the wake is over
+        (something on this port heard us), so this leaves the message
+        alone and retires the pending wake instead (MOR-4964 round 2).
         """
+        if (
+            self._connection_identity is not None
+            and self._connection_identity.status
+            is RadioIdentityStatus.IDENTITY_MISMATCH
+        ):
+            self._serial_wake_deadline_monotonic = None
+            self._serial_wake_failed = False
+            return
         if self._serial_wake_failed:
             self.last_error = self._serial_wake_failure_message()
             return
