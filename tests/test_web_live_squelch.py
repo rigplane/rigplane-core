@@ -200,7 +200,10 @@ async def test_yaesu_rx_poll_reads_profile_squelch(
     virtual_clock: VirtualClock,
 ) -> None:
     radio = YaesuCatRadio("/dev/null", profile="ftx1")
-    monkeypatch.setattr(YaesuCatRadio, "connected", True)
+    # MOR-3064 gates commands on the transport + identity state, not on the
+    # ``connected`` property — mark the transport open, the same setup the
+    # Yaesu observation-adapter tests use for a scripted wire.
+    radio._transport._connected = True
     query = AsyncMock(return_value=f"RI0000000{bit}")
     monkeypatch.setattr(radio._transport, "query", query)
     monkeypatch.setattr(radio, "read_s_meter", AsyncMock(return_value=0))
