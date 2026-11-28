@@ -68,6 +68,24 @@ def _scope_virtual_time(
         monkeypatch.setattr(module, "asyncio", asyncio)
 
 
+async def _drive_task(
+    task: asyncio.Task[bytes | None], clock: VirtualClock
+) -> bytes | None:
+    """Drive virtual time until a parked ``link.receive`` task completes.
+
+    Timers are virtual, so ``elapse`` fires every reply, silence edge and
+    vanish switch in order; the link's own virtual timeout fires instead of
+    hanging when no answer is due.
+    """
+    spent = 0.0
+    while not task.done():
+        assert spent < _STUCK_LIMIT_S, "virtual-clock drive made no progress"
+        await clock.elapse(_DRIVE_STEP_S)
+        spent += _DRIVE_STEP_S
+    result: bytes | None = task.result()
+    return result
+
+
 async def _drive_receive(
     link: SerialCivLink, clock: VirtualClock, *, timeout: float
 ) -> bytes | None:
@@ -77,13 +95,7 @@ async def _drive_receive(
     or missing answer fires the link's own virtual timeout instead of hanging.
     """
     task = asyncio.ensure_future(link.receive(timeout=timeout))
-    spent = 0.0
-    while not task.done():
-        assert spent < _STUCK_LIMIT_S, "virtual-clock drive made no progress"
-        await clock.elapse(_DRIVE_STEP_S)
-        spent += _DRIVE_STEP_S
-    result: bytes | None = task.result()
-    return result
+    return await _drive_task(task, clock)
 
 
 async def _receive_reply(
@@ -173,22 +185,41 @@ async def test_delayed_identity_answer_through_the_link(
         await link.send_written(
             build_civ_frame(fake.civ_addr, CONTROLLER_ADDR, 0x19, sub=0x00)
         )
-        # The echo is already on the wire; the reply is not due yet.
+        # The write has landed, so the reply is due exactly
+        # ``_IDENTITY_DELAY_S`` later on the virtual clock; the echo is
+        # already on the wire. The probe instant is measured from here, so
+        # the drive step the echo consume takes stays inside the budget.
+        request_t = virtual_clock()
         echo_raw = await _drive_receive(
             link, virtual_clock, timeout=_REPLY_TIMEOUT_S
         )
         assert echo_raw is not None
         assert parse_civ_frame(echo_raw).to_addr == fake.civ_addr
-        # Just short of the injected delay nothing answers: the delay the old
-        # wall-clock ``elapsed >= 0.15`` pinned, as an order assertion that no
-        # float rounding can flake. ``timeout=0`` never parks: the virtual
-        # clock is frozen, so the remaining time is exactly zero.
-        await virtual_clock.elapse(_IDENTITY_DELAY_S - _EARLY_MARGIN_S)
-        assert await link.receive(timeout=0) is None
-        # Past the delay the answer lands with the model id intact.
-        reply = await _receive_reply(link, virtual_clock)
-        assert reply is not None
-        assert reply.data == fake.model_id
+        # Park a real positive-timeout receive before the reply is due: a
+        # zero-timeout probe only checks already-parsed frames and would miss
+        # an early answer still sitting in the fake's reader, but this task
+        # completes as soon as the reply lands. Just short of the injected
+        # delay — the bound the old wall-clock ``elapsed >= 0.15`` pinned —
+        # it must still be pending; past the delay the answer lands with the
+        # model id intact.
+        reply_task = asyncio.ensure_future(
+            link.receive(timeout=_REPLY_TIMEOUT_S)
+        )
+        try:
+            probe_t = request_t + _IDENTITY_DELAY_S - _EARLY_MARGIN_S
+            while virtual_clock() < probe_t:
+                await virtual_clock.elapse(
+                    min(_DRIVE_STEP_S, probe_t - virtual_clock())
+                )
+            assert not reply_task.done(), (
+                "identity reply arrived before its delay"
+            )
+            reply_raw = await _drive_task(reply_task, virtual_clock)
+        finally:
+            if not reply_task.done():
+                reply_task.cancel()
+        assert reply_raw is not None
+        assert parse_civ_frame(reply_raw).data == fake.model_id
     finally:
         await link.disconnect()
 
