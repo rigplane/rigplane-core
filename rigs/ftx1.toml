@@ -359,9 +359,13 @@ freshness_ttl_seconds = 2.0
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
+# FTX-1 OM 2506E p.9 explicitly excludes RF gain in the four analog FM modes.
 [state_acquisition.field_policies."receiver.main.operator_controls.rf_gain"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+available_when = [
+    { field = "receiver.main.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
+]
 
 [state_acquisition.field_policies."receiver.main.operator_controls.squelch"]
 cadence_seconds = 1.0
@@ -415,20 +419,24 @@ freshness_ttl_seconds = 2.0
 # while this receiver's `narrow` reads true: the adapter withholds the
 # `SH1;` read (no flicker against the freshness service's declared-absent
 # discard) and the frontend disables the Width control with its reason.
+# Fixed widths (FTX-1 OM 2506E p.35 for AM/AM-N; FTX-1 CAT 2508-C p.24
+# for FM/FM-N/DATA-FM/DATA-FM-N) also disable width adjustment.
 [state_acquisition.field_policies."receiver.sub.active.freq_mode.filter_width"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 available_when = [
+    { field = "receiver.sub.active.freq_mode.mode", not_in = ["AM", "AM-N", "FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
     { field = "receiver.sub.operator_toggles.narrow", equals = false },
 ]
 
 # MOR-3677: the SUB radio-default flag rides the same SH1 read as the width
-# above, so it carries the same cadence, TTL and narrow clause — a stale
+# above, so it carries the same cadence, TTL and availability clauses. A stale
 # true must never survive while the width is discarded.
 [state_acquisition.field_policies."receiver.sub.active.freq_mode.filter_width_radio_default"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 available_when = [
+    { field = "receiver.sub.active.freq_mode.mode", not_in = ["AM", "AM-N", "FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
     { field = "receiver.sub.operator_toggles.narrow", equals = false },
 ]
 
@@ -441,9 +449,13 @@ available_when = [
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
+# SUB twin of the RF gain rule in FTX-1 OM 2506E p.9.
 [state_acquisition.field_policies."receiver.sub.operator_controls.rf_gain"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+available_when = [
+    { field = "receiver.sub.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
+]
 
 [state_acquisition.field_policies."receiver.sub.operator_controls.squelch"]
 cadence_seconds = 1.0
@@ -496,20 +508,24 @@ freshness_ttl_seconds = 2.0
 # NARROW on but changed nothing audible; the FTX-1 CAT manual (2508-C)
 # `NAR WIDTH` menu owns the passband then. Declared absent while MAIN's
 # `narrow` reads true.
+# Fixed widths (FTX-1 OM 2506E p.35 and FTX-1 CAT 2508-C p.24) also
+# disable width adjustment, as on SUB.
 [state_acquisition.field_policies."receiver.main.active.freq_mode.filter_width"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 available_when = [
+    { field = "receiver.main.active.freq_mode.mode", not_in = ["AM", "AM-N", "FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
     { field = "receiver.main.operator_toggles.narrow", equals = false },
 ]
 
 # MOR-3677: the MAIN radio-default flag rides the same SH0 read as the width
-# above, so it carries the same cadence, TTL and narrow clause — a stale
+# above, so it carries the same cadence, TTL and availability clauses. A stale
 # true must never survive while the width is discarded.
 [state_acquisition.field_policies."receiver.main.active.freq_mode.filter_width_radio_default"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 available_when = [
+    { field = "receiver.main.active.freq_mode.mode", not_in = ["AM", "AM-N", "FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
     { field = "receiver.main.operator_toggles.narrow", equals = false },
 ]
 
@@ -532,13 +548,26 @@ freshness_ttl_seconds = 2.0
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
+# MOR-4875 RX bench, 2026-11-26: in MAIN FM `BC0;` still returned
+# `BC01;` after `BC00;`. In USB the read-back followed the writes.
+# The 2026-11-27 owner ruling applies to both notch toggles on MAIN and SUB.
+# Neither FTX-1 OM 2506E nor CAT 2508-C states this restriction. The four
+# analog FM demodulation modes are FM/FM-N and their DATA partners (MD
+# codes 4/B/A/F, CAT p.19). The variants share the family rule pending
+# individual bench checks. C4FM-DN and C4FM-VW are distinct digital modes.
 [state_acquisition.field_policies."receiver.main.operator_toggles.auto_notch"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+available_when = [
+    { field = "receiver.main.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
+]
 
 [state_acquisition.field_policies."receiver.main.operator_toggles.manual_notch"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+available_when = [
+    { field = "receiver.main.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
+]
 
 # Bench probe 2026-09-08: `BP01;` answered `BP01F35;` with MAIN in FM while
 # `BP11;` answered `BP11150;` with SUB in USB, in the same session -- the
@@ -577,13 +606,21 @@ freshness_ttl_seconds = 2.0
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
+# SUB twins of the MAIN notch toggle policies (MOR-4875 owner ruling and
+# RX bench, as described above).
 [state_acquisition.field_policies."receiver.sub.operator_toggles.auto_notch"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+available_when = [
+    { field = "receiver.sub.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
+]
 
 [state_acquisition.field_policies."receiver.sub.operator_toggles.manual_notch"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+available_when = [
+    { field = "receiver.sub.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
+]
 
 # SUB twin of the MAIN FM-family clause above. The SUB `BP11;` answer in FM
 # has not been probed; the read is withheld on the same condition as MAIN
