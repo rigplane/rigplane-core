@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import await_until
 from rigplane.web import server as server_module
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
@@ -152,10 +153,18 @@ async def test_reconnects_total_increments_after_forced_reconnect(
             control_to_client=FaultRule(drop_probability=1.0),
             civ_to_client=FaultRule(drop_probability=1.0),
         )
-        for _ in range(40):  # watchdog checks every 0.5 s
-            await asyncio.sleep(0.1)
-            if srv._connection_status is not None:  # noqa: SLF001
-                break
+
+        # The watchdog (checks every 0.5 s) must observe genuine packet
+        # silence on this real link, so this stays a real-event wait: the
+        # shared waiter replaces the old fixed 0.1 s poll loop.
+        def _reconnect_reported() -> bool:
+            return srv._connection_status is not None  # noqa: SLF001
+
+        await await_until(
+            _reconnect_reported,
+            timeout=10,
+            description="watchdog reporting reconnecting on the silenced link",
+        )
         data = await _runtime(srv)
         assert data["connection"]["state"] == "reconnecting"
         assert data["process"]["reconnectsTotal"] == 1
