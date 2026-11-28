@@ -36,7 +36,7 @@ from rigplane.audio.backend import (
 )
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError, UsbAudioDriver
 from rigplane.audio_bridge import AudioBridge
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 if TYPE_CHECKING:
     from rigplane.audio import AudioPacket
@@ -730,22 +730,28 @@ def test_yaesu_offline_transport_has_open_cat_stream(
 async def _next_packet(sub: RxSubscription) -> AudioPacket:
     """Wait for the next packet the session bus delivers (MOR-4075).
 
-    Event-driven replacement for ``sub.get`` with a tight per-call timeout:
-    that form is a ``thread-timeout`` the shared virtual clock does
-    not cover, so the wait polls the subscription queue with
-    :func:`await_until` instead — it returns as soon as the injected frame
-    lands, with a generous bound only for a stuck run. A packet that never
-    arrives fails here (an ``AssertionError`` naming the wait), so callers
-    only assert on the packet's content.
+    Event-driven replacement for ``sub.get(timeout=1.0)``: that form is
+    a ``thread-timeout`` the shared virtual clock does not cover, so the
+    wait polls the subscription queue with :func:`await_until` instead —
+    it returns as soon as the injected frame lands. The bound stays the
+    original 1.0 s; a packet that never arrives fails here (an
+    ``AssertionError`` naming the wait), so callers only assert on the
+    packet's content. The one-element tuple keeps a queued ``None``
+    (``get_nowait`` hands out a real queued value, and the original
+    ``pkt is not None`` assertion rejected it) distinct from an empty
+    queue — a delivered ``None`` fails here instead of being silently
+    consumed while waiting for the next packet.
     """
 
-    def _poll() -> AudioPacket | None:
+    def _poll() -> tuple[AudioPacket | None, ...]:
         try:
-            return sub.get_nowait()
+            return (sub.get_nowait(),)
         except asyncio.QueueEmpty:
-            return None
+            return ()
 
-    return await await_until(_poll, timeout=5.0, description="RX packet to arrive")
+    (pkt,) = await await_until(_poll, timeout=1.0, description="RX packet to arrive")
+    assert pkt is not None, "bus delivered None instead of an audio packet"
+    return pkt
 
 
 class TestYaesuExclusiveDuplexTx:
@@ -1196,10 +1202,21 @@ class TestExclusiveFailedDuplexOpen:
             await driver.start_rx(received.append)
             _assert_rx_alive(driver, backend, received)
 
+    @pytest.mark.timeout(10)
     @pytest.mark.asyncio()
     async def test_open_timeout_restores_rx_after_native_settlement(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """The 0.05 s duplex bound fires on the shared virtual clock (MOR-4075).
+
+        The fixture installs the clock as this loop's ``loop.time`` (worker
+        threads stay real), so the driver's ``asyncio.wait`` bound — derived
+        from ``loop.time()`` — cannot fire from real scheduling jitter.
+        The worker-entry signal below proves the bounded wait already armed
+        its virtual timer (the arm task's submit-to-wait stretch is
+        yield-free on the loop thread), so the single ``elapse`` fires
+        exactly that bound.
+        """
         driver, backend = _exclusive_driver(monkeypatch)
         open_stream = driver._open_stream
 
@@ -1215,12 +1232,35 @@ class TestExclusiveFailedDuplexOpen:
         received: list[bytes] = []
         await driver.start_rx(received.append)
         gate = threading.Event()
-        backend.block_duplex_open = gate.wait  # stuck duplex open
+        entered = threading.Event()
+
+        def blocked_open() -> None:
+            # Set by the pool worker itself once it is INSIDE the stuck
+            # duplex open (the same mid-open signal as the cancellation
+            # sibling below).
+            entered.set()
+            gate.wait()
+
+        backend.block_duplex_open = blocked_open  # stuck duplex open
         try:
-            with pytest.raises(
-                AudioCaptureOpenTimeoutError, match="DUPLEX capture open timed out"
-            ):
-                await driver.start_tx()
+            arm = asyncio.create_task(driver.start_tx())
+            try:
+                # Real event: the worker thread reached the blocked duplex
+                # open (original 2 s bound, kept).
+                await await_until(
+                    entered.is_set, timeout=2.0, description="duplex open to block"
+                )
+                # Fire the 0.05 s driver bound explicitly; nothing else is
+                # due on the virtual clock at this point.
+                await virtual_clock.elapse(0.1)
+                with pytest.raises(
+                    AudioCaptureOpenTimeoutError, match="DUPLEX capture open timed out"
+                ):
+                    await arm
+            finally:
+                if not arm.done():
+                    arm.cancel()
+                await asyncio.gather(arm, return_exceptions=True)
             old = backend.duplex_streams[0]
             assert not driver.rx_running
             assert old.started_count == old.stopped_count == 0
@@ -1235,10 +1275,20 @@ class TestExclusiveFailedDuplexOpen:
             await _settle_native_audio()
             await driver.stop_rx()
 
+    @pytest.mark.timeout(10)
     @pytest.mark.asyncio()
     async def test_cancelled_open_restores_rx_after_native_settlement(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """Mid-open cancel wins deterministically on the virtual clock (MOR-4075).
+
+        The fixture freezes this loop's ``loop.time`` (worker threads stay
+        real), so the 0.5 s driver bound the sibling timeout test exercises
+        cannot fire from real scheduling jitter: the cancel below lands
+        before any ``elapse``, and the bound only moves when the clock
+        does. ``virtual_clock`` is unused beyond installing the fixture —
+        that installation is the point.
+        """
         driver, backend = _exclusive_driver(monkeypatch, capture_open_timeout=0.5)
         received: list[bytes] = []
         await driver.start_rx(received.append)
@@ -1251,9 +1301,10 @@ class TestExclusiveFailedDuplexOpen:
         backend.block_duplex_open = blocked_open
         arm = asyncio.create_task(driver.start_tx())
         try:
-            # Real event: the worker thread reached the blocked duplex open.
+            # Real event: the worker thread reached the blocked duplex
+            # open (original 2 s bound, kept).
             await await_until(
-                entered.is_set, timeout=5.0, description="duplex open to block"
+                entered.is_set, timeout=2.0, description="duplex open to block"
             )
             arm.cancel()
             with pytest.raises(asyncio.CancelledError):
