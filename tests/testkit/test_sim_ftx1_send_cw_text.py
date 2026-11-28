@@ -25,6 +25,7 @@ import pytest
 
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.rig_loader import load_rig
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 
 from rigplane_testkit.sim.__main__ import build_parser
@@ -56,7 +57,7 @@ async def _served(*, supported: bool) -> AsyncIterator[SimpleNamespace]:
         device = stack.backend.startup_fields()["device"]
         assert device.startswith("socket://127.0.0.1:"), device
         radio = YaesuCatRadio(device, profile=rig)
-        await asyncio.wait_for(radio.connect(), 20)
+        await radio.connect()
         server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
         await server.start()
         yield SimpleNamespace(
@@ -84,7 +85,9 @@ async def _request(
         )
         writer.write(head.encode() + data)
         await writer.drain()
-        raw = await asyncio.wait_for(reader.read(), 10)
+        # The server closes the connection after the response, so this
+        # returns at EOF: it waits for the real reply, with no timeout.
+        raw = await reader.read()
     finally:
         writer.close()
     status = int(raw.split(b" ", 2)[1])
@@ -93,6 +96,12 @@ async def _request(
 
 
 async def _settle() -> None:
+    """Legacy fixed delay, kept for cross-file importers.
+
+    ``test_sim_cw_text_entry_points.py`` imports this helper; the tests in
+    this file no longer use it (they wait for the sim model with
+    ``await_until`` instead). Do not call it from converted tests.
+    """
     await asyncio.sleep(0.3)
 
 
@@ -128,7 +137,9 @@ async def test_shipped_ftx1_publishes_cw_text_and_refuses_to_send() -> None:
                 "message": "FTX-1 does not support sending CW text yet",
             },
         )
-        await _settle()
+        # The refusal is raised before anything is dispatched to the radio,
+        # so the 409 response is itself the synchronization point: no settle
+        # delay is needed before asserting nothing reached the sim.
         assert s.model.keying_memory == {}
         assert s.model.keyer_play_requests == ()
 
@@ -140,9 +151,19 @@ async def test_enabled_ftx1_writes_keyer_memory_and_plays_it_without_ptt() -> No
             s.port, "POST", "/api/v1/radio/cw/send", {"text": "CQ"}
         )
         assert (status, body) == (200, {"text": "CQ"})
-        await _settle()
-        assert s.model.keying_memory == {5: "CQ"}
-        assert s.model.keyer_play_requests == ((0, 5),)
+        # The 200 reports dispatch, not wire delivery: the KM write and the
+        # KY play each cross the radio-sim socket, so wait for each to land
+        # in the sim model instead of sleeping a fixed delay.
+        assert await await_until(
+            lambda: s.model.keying_memory == {5: "CQ"},
+            timeout=5.0,
+            description="sim keyer memory 5 holds CQ",
+        )
+        assert await await_until(
+            lambda: s.model.keyer_play_requests == ((0, 5),),
+            timeout=5.0,
+            description="sim keyer plays memory 5",
+        )
         assert s.sim.ptt is False
 
         status, body = await _request(
@@ -157,7 +178,11 @@ async def test_enabled_ftx1_writes_keyer_memory_and_plays_it_without_ptt() -> No
         )
         status, _ = await _request(s.port, "POST", "/api/v1/radio/cw/stop")
         assert status == 200
-        await _settle()
+        assert await await_until(
+            lambda: s.model.keyer_play_requests == ((0, 5), (0, 0)),
+            timeout=5.0,
+            description="sim keyer plays stop after memory 5",
+        )
         # The rejected text never reached the radio; stop is KY00.
         assert s.model.keying_memory == {5: "CQ"}
         assert s.model.keyer_play_requests == ((0, 5), (0, 0))
