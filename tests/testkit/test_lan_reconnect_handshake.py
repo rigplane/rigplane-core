@@ -8,10 +8,13 @@ import pytest
 
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.testing.timing import VirtualClock
 
 from rigplane_testkit.icom import MockIcomRadio
 
 from _perf_helpers import fast_connect
+
+pytestmark = pytest.mark.timeout(60)
 
 
 @pytest.mark.parametrize("model, address", [("IC-7610", 0x98), ("IC-705", 0xA4)])
@@ -51,9 +54,14 @@ async def test_connect_disconnect_connect_repeats_full_handshake(
 
 
 async def test_cancelled_disconnect_after_civ_retirement_still_releases(
-    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cancelling disconnect during the worker join skips no teardown step."""
+    """Cancelling disconnect during the worker join skips no teardown step.
+
+    Time runs on the shared virtual clock: the ``wait_for`` bounds below are
+    virtual stuck-run bounds, and the parked worker join waits on an event
+    (no clock effect) until the test cancels it.
+    """
     sim = MockIcomRadio(
         single_owner=True, keepalive_hold_s=5.0, require_control_discovery=True
     )
@@ -88,7 +96,9 @@ async def test_cancelled_disconnect_after_civ_retirement_still_releases(
             async def slow_stop(self: object) -> None:
                 entered.set()
                 try:
-                    await asyncio.sleep(60)
+                    # Park without a timer: cancellation releases it and the
+                    # virtual clock never moves while the join is wedged.
+                    await asyncio.Event().wait()
                 finally:
                     await real_stop(self)  # type: ignore[arg-type]
 
