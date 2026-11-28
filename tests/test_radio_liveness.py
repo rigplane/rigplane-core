@@ -191,17 +191,21 @@ async def test_civ_malformed_traffic_does_not_advance_the_stamp(
     pkt[CIV_HEADER_SIZE:] = garbage
     civ_radio._civ_transport.queue_response(bytes(pkt))  # noqa: SLF001
 
-    # The pump's per-packet cleanup runs only after the queued garbage has
-    # been consumed and (not) routed, so it proves the packet was processed.
+    # Frame iteration runs only for a packet the pump actually received and
+    # is processing — unlike _cleanup_stale_civ_waiters, which also runs on
+    # receive timeout — so its completion proves this exact payload was
+    # consumed and (not) routed.
+    from collections.abc import Iterator
+
     runtime = civ_radio._civ_runtime  # noqa: SLF001
     consumed = asyncio.Event()
-    cleanup = runtime._cleanup_stale_civ_waiters  # noqa: SLF001
+    real_iter = _civ_rx.iter_civ_frames
 
-    def observe_cleanup() -> None:
-        cleanup()
+    def observe_iter(payload: bytes) -> Iterator[bytes]:
+        yield from real_iter(payload)
         consumed.set()
 
-    monkeypatch.setattr(runtime, "_cleanup_stale_civ_waiters", observe_cleanup)
+    monkeypatch.setattr(_civ_rx, "iter_civ_frames", observe_iter)
     runtime.start_pump()  # noqa: SLF001
     try:
         await await_until(
@@ -426,7 +430,9 @@ async def test_cat_close_clears_stamp_before_waiting(
     cat_transport.last_valid_frame_monotonic = 1.0
     task = asyncio.create_task(cat_transport.close())
     try:
-        await await_until(entered.is_set, description="close reaching wait_closed")
+        await await_until(
+            entered.is_set, timeout=1.0, description="close reaching wait_closed"
+        )
         assert cat_transport.last_valid_frame_monotonic is None
     finally:
         release.set()
@@ -478,7 +484,9 @@ async def test_cat_retired_inflight_query_cannot_stamp(
     monkeypatch.setattr(cat_transport, "query", pending_query)
     task = asyncio.create_task(radio.get_freq())
     try:
-        await await_until(entered.is_set, description="the query going inflight")
+        await await_until(
+            entered.is_set, timeout=1.0, description="the query going inflight"
+        )
         await cat_transport.close()
         release.set()
         await task
@@ -674,7 +682,9 @@ async def test_rigctld_cancellation_clears_stamp_before_generation(
 
         monkeypatch.setattr(transport, "_read_line", pending_read)
         task = asyncio.create_task(transport.query("f", response_lines=1))
-        await await_until(entered.is_set, description="the read going inflight")
+        await await_until(
+            entered.is_set, timeout=1.0, description="the read going inflight"
+        )
         task.cancel()
         try:
             with pytest.raises(asyncio.CancelledError):
@@ -1031,6 +1041,10 @@ def test_ws_state_payload_carries_liveness_next_to_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = VirtualClock(start=100.0)
+    # runtime_helpers defines no module-local ``asyncio`` name, so scope_to()
+    # would raise setting it. Supply the real module under a test-only name
+    # first; the clock view then replaces it like any other module.
+    monkeypatch.setattr(runtime_helpers, "asyncio", asyncio, raising=False)
     clock.scope_to(monkeypatch, runtime_helpers)
     radio = _StampRadio(stamp=clock.now - 0.25, stale_after_ms=2_000)
     payload = build_public_state_payload_from_snapshot(
