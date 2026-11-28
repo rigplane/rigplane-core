@@ -268,18 +268,30 @@ _SCOPE_READ_BUDGET_S = 1.0
 
 async def _ask_serial_fake_soon(
     clock: VirtualClock, reader: asyncio.StreamReader, request: bytes
-) -> tuple[tuple, bool]:
+) -> tuple[tuple, bool, float]:
     """Read the fake's answer to one written request on a virtual loop.
 
     ``CivSerialFake`` schedules replies with ``loop.call_at``: on a frozen
     virtual loop the reply timer (and the helper's own silence bound) never
     fires unless the clock moves. Each slice delivers newly due replies
     through the real socket, so a caller measuring virtual time still
-    measures the fake's modelled delay. The trailing ``await_until`` keeps
-    a REAL deadline, so a reply that never comes fails fast instead of
-    stalling to the pytest watchdog.
+    measures the fake's modelled delay. ``elapse`` fires each due timer at
+    its own due time, so the timestamp taken inside the reply task lands on
+    the reply itself rather than on the end of the slice that delivered it.
+    The trailing ``await_until`` keeps a REAL deadline, so a reply that
+    never comes fails fast instead of stalling to the pytest watchdog.
+
+    Returns the ``_ask_serial_fake`` pair plus the virtual time at which
+    the reply task observed its answer.
     """
-    task = asyncio.create_task(_ask_serial_fake(reader, request))
+    completed_at: list[float] = []
+
+    async def _timed() -> tuple[tuple, bool]:
+        result = await _ask_serial_fake(reader, request)
+        completed_at.append(clock())
+        return result
+
+    task = asyncio.create_task(_timed())
     try:
         elapsed = 0.0
         while not task.done() and elapsed < _SERIAL_ROUND_TRIP_BUDGET_S:
@@ -287,7 +299,7 @@ async def _ask_serial_fake_soon(
             await clock.elapse(step)
             elapsed += step
         await await_until(task.done, description="the fake's reply to a request")
-        return task.result()
+        return (*task.result(), completed_at[0])
     except BaseException:
         task.cancel()
         try:
@@ -315,8 +327,8 @@ async def _collect_structural_divergences(
             started = clock()
             writer.write(request)
             await writer.drain()
-            await _ask_serial_fake_soon(clock, reader, request)
-            timings.append((clock() - started) * 1000)
+            _, _, done_at = await _ask_serial_fake_soon(clock, reader, request)
+            timings.append((done_at - started) * 1000)
         sim_median = statistics.median(timings)
         if sim_median < 0.5 * lat[0]:
             observed["latency"] = (
@@ -374,7 +386,7 @@ async def _collect_structural_divergences(
         identity = bytes.fromhex("fefe94e01900fd")
         writer2.write(identity)
         await writer2.drain()
-        answered, _ = await _ask_serial_fake_soon(clock, reader2, identity)
+        answered, _, _ = await _ask_serial_fake_soon(clock, reader2, identity)
     finally:
         writer2.close()
     if answered != ("silence",):  # the recorded radio stays silent at that baud
