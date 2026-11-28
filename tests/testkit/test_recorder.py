@@ -513,6 +513,7 @@ class TestConninfoPortRewrite:
             client_transport.sendto(orig, ("127.0.0.1", recorder.control_port))
             await await_until(
                 lambda: radio_proto.received,
+                timeout=2.0,
                 description="the forwarded conninfo reaches the fake radio",
             )
             forwarded = radio_proto.received[0]
