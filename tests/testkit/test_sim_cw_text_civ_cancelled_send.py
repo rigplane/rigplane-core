@@ -6,10 +6,11 @@ composition (``ManagedTxComposition``, ``install_managed_tx_composition``,
 ``_ManagedTxRadioSession``, the server's managed-TX wiring) around the
 production ``Ic7300SerialRadio``; only the serial port is faked
 (``CivSerialFake``). The fake ACKs the first CI-V 0x17 frame of a two-frame
-send and then goes quiet, leaving the second unanswered, so the send is mid-way when a
-managed force-off arrives over HTTP. The send's caller (HTTP request or
-WebSocket command) used to get no answer at all (the force-off cancelled
-the request with the fenced work); it now gets ``command_cancelled``.
+send and holds the second (recorded silence: heard and echoed, never
+answered), so the send is mid-way when a managed force-off arrives over
+HTTP. The send's caller (HTTP request or WebSocket command) used to get no
+answer at all (the force-off cancelled the request with the fenced work);
+it now gets ``command_cancelled``.
 """
 
 from __future__ import annotations
@@ -45,40 +46,43 @@ from testkit.test_sim_cw_text_entry_points import _OUTCOME, _ended_unsent
 from testkit.test_sim_ftx1_send_cw_text import _request
 
 _SEND_CW = 0x17
-_QUIET_S = 1.0
 # Two CI-V frames (30 characters each): the first is ACKed, the second held.
 TEXT = "A" * 30 + "B" * 30
 ABORTED = "CW text send to IC-7300 was cancelled by a transmit abort"
 
 
 class _HoldSecondFrame(RecordedAnswerTable):
-    """Answer table: ACK the first 0x17 text frame, then the radio goes quiet.
+    """Answer table: ACK the first 0x17 text frame, hold every later one.
 
-    Fake hardware only. After that ACK the fake answers nothing for a short
-    window (``CivSerialFake.silence``), so the send's second frame waits for
-    an ACK that does not come.
+    Fake hardware only. The held frame is heard and echoed but its reply is
+    recorded silence (``RecordedCivAnswer("silence", None)``), so the send's
+    second frame waits for an ACK that does not come. The hold is scoped to
+    that one reply: unlike ``CivSerialFake.silence`` it uses no wall-time
+    window and leaves every later frame (notably the force-off release)
+    answered normally, so teardown completes on a frozen loop clock.
+    ``payloads`` records only answered frames.
     """
 
     def __init__(self, civ_addr: int) -> None:
         super().__init__()
         self.echo = True
         self._civ_addr = civ_addr
-        self.fake: CivSerialFake | None = None
         self.payloads: list[bytes] = []
         self.holding = asyncio.Event()
+        self.second_arrived = asyncio.Event()
 
     def lookup(self, frame: bytes) -> RecordedCivAnswer | None:
         parsed = parse_civ_frame(frame)
         if parsed.command != _SEND_CW:
             return None
-        self.payloads.append(bytes(frame[5:-1]))
-        if len(self.payloads) == 1:
-            assert self.fake is not None
-            self.fake.silence(_QUIET_S)
+        if not self.payloads:
+            self.payloads.append(bytes(frame[5:-1]))
             self.holding.set()
-        return RecordedCivAnswer(
-            "reply", build_civ_frame(CONTROLLER_ADDR, self._civ_addr, 0xFB)
-        )
+            return RecordedCivAnswer(
+                "reply", build_civ_frame(CONTROLLER_ADDR, self._civ_addr, 0xFB)
+            )
+        self.second_arrived.set()
+        return RecordedCivAnswer(kind="silence", reply=None)
 
 
 @asynccontextmanager
@@ -87,7 +91,6 @@ async def _managed_civ_web(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
     profile = load_rig(_rigs_dir(tmp_path) / "ic7300.toml").to_profile()
     table = _HoldSecondFrame(civ_addr=0x94)
     fake = CivSerialFake(recorded_answers=table)
-    table.fake = fake
     link = SerialCivLink(
         device="civ-serial-fake", open_serial_connection=fake.open_serial_connection
     )
@@ -118,20 +121,19 @@ async def test_force_off_mid_send_answers_command_cancelled(
     tmp_path: Path, entry: str, virtual_clock: VirtualClock
 ) -> None:
     async with _managed_civ_web(tmp_path) as s:
-        sent_before = len(s.fake.frame_bauds)
         sending = asyncio.create_task(_OUTCOME[entry](s.port, TEXT))
         await await_until(
             s.table.holding.is_set,
             timeout=5,
             description="first CW frame to reach the fake",
         )
-        # The second frame goes out and waits for its ACK: the fake went
-        # quiet in the first frame's lookup, so the frame is accepted but
-        # never answered (frame_bauds still counts every inbound frame).
+        # The second frame goes out and waits for its ACK: the fake holds
+        # that one reply (heard and echoed, never answered), so the send
+        # is mid-way while every later frame stays answerable.
         await await_until(
-            lambda: len(s.fake.frame_bauds) >= sent_before + 2,
+            s.table.second_arrived.is_set,
             timeout=5,
-            description="second CW frame to reach the fake",
+            description="second CW frame to be held by the fake",
         )
         assert not sending.done()
         status, body = await _request(
