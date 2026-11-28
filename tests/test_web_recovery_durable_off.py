@@ -38,9 +38,12 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import pytest
 
+import rigplane.core.state_store as state_store_module
+import rigplane.runtime._civ_rx as civ_rx_module
 from rigplane import transport as transport_module
 from rigplane.core.radio_protocol import ManagedTxSupervisor
 from rigplane.core.tx_safety import (
@@ -859,9 +862,32 @@ async def test_operator_disconnect_leaves_no_fresh_radio_field() -> None:
     assert StateFreshnessService(store=store).tick().freshness == ()
 
 
-@virtual_clock
+def _scope_virtual_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
+    """Read every wall timestamp on the recovery-select path from one clock.
+
+    The select compares three stamps: the refetch's aged PTT observation
+    (the explicit ``observed_at`` below), the connection mark (the store
+    snapshot's ``generated_at_monotonic``, taken at reacquire), and the
+    connect PTT read's reply (stamped inside ``runtime/_civ_rx.py``). The
+    store and the reply stamp theirs with their own module-level
+    ``time.monotonic`` — real wall time unless scoped — so a scheduling
+    pause past the reply's TTL could still flip the post-read RF check
+    with the loop clock frozen. Point each module's own ``time`` at the
+    shared virtual clock (``monkeypatch`` reverts it). Only the ``time``
+    view is installed, so no module's ``asyncio.sleep`` changes meaning —
+    nothing on this path needs a timer. The same probe pattern drives the
+    converted acquisition-drain tests.
+    """
+    for module in (state_store_module, civ_rx_module, web_server):
+        probe = SimpleNamespace(time=None, asyncio=None)
+        clock.scope_to(monkeypatch, probe)
+        monkeypatch.setattr(module, "time", probe.time)
+
+
+@virtual_clock(start=100.0)
 async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a(
     clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import AsyncMock
     from test_radio_poller_tx_interlock import (
@@ -871,6 +897,7 @@ async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a(
     )
     from rigplane.core.state_pipeline_contracts import FieldPath
 
+    _scope_virtual_time(monkeypatch, clock)
     poller, radio, store = connect_vfo_poller()
     server = WebServer(radio)
     server._radio_poller = poller
@@ -879,7 +906,10 @@ async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a(
 
     async def refetch() -> None:
         # Aged past the 1.0 s PTT max_age on the virtual clock, so the select
-        # below must re-prove RX with its bounded connect PTT read.
+        # below must re-prove RX with its bounded connect PTT read. The
+        # positive origin keeps the stamp valid-but-expired: at a zero
+        # origin ``clock() - 2.0`` is negative, which ``resolve_rf_state``
+        # rejects as invalid timing instead of expiry.
         _observe_ptt(store, False, observed_at=clock() - 2.0)
 
     async def read(*args: object, **kwargs: object) -> None:
