@@ -11,16 +11,22 @@ MOR-3251 part 1. Bare asyncio UDP clients against a real ``MockIcomRadio``
 * the LAN CI-V echo precedes the FB reply, as it does for every request;
 * ``ptt_on_session_loss``: ``"release"`` unkeys at every session end,
   ``"hold"`` keeps PTT on until a client unkeys.
+
+Session-end timing runs on the shared virtual clock
+(``rigplane.testing.timing``): the drop/reboot/keepalive timers are loop
+timers, so ``await virtual_clock.elapse(...)`` fires them with no wall
+time; the UDP round trips stay real I/O through the ``_UdpClient`` helper.
 """
 
 from __future__ import annotations
 
 import asyncio
 import struct
-import time
 from collections.abc import AsyncGenerator
 
 import pytest
+
+from rigplane.testing.timing import VirtualClock
 
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -33,6 +39,8 @@ from testkit.test_simulator_faults import (
     _openclose,
     _recv_reply,
 )
+
+pytestmark = pytest.mark.timeout(30)
 
 _HOST = "127.0.0.1"
 _PT_DATA = 0x00
@@ -230,7 +238,7 @@ async def test_stateful_set_echo_precedes_the_fb(client: _UdpClient) -> None:
     ],
 )
 async def test_release_unkeys_at_session_end(
-    client: _UdpClient, loss_event, release_reason: str
+    virtual_clock: VirtualClock, client: _UdpClient, loss_event, release_reason: str
 ) -> None:
     server = await _server(
         single_owner=True,
@@ -245,9 +253,10 @@ async def test_release_unkeys_at_session_end(
         assert server.ptt_on is True
 
         loss_event(server)
-        deadline = time.monotonic() + 1.0
-        while server.session_held and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        # The loss event is a loop timer (drop_session/reboot) or immediate
+        # (free_session): advancing the virtual clock past ``at=0.05`` fires
+        # it with no wall time.
+        await virtual_clock.elapse(0.1)
         assert not server.session_held
         assert server.last_release_reason == release_reason
         assert server.ptt_on is False
@@ -258,7 +267,9 @@ async def test_release_unkeys_at_session_end(
         await server.stop()
 
 
-async def test_release_unkeys_at_keepalive_timeout(client: _UdpClient) -> None:
+async def test_release_unkeys_at_keepalive_timeout(
+    virtual_clock: VirtualClock, client: _UdpClient
+) -> None:
     server = await _server(
         single_owner=True,
         keepalive_hold_s=0.25,
@@ -270,10 +281,11 @@ async def test_release_unkeys_at_keepalive_timeout(client: _UdpClient) -> None:
         await _key(client, server, seq, on=True)
         assert server.ptt_on is True
 
-        # Stop pinging: the radio's keepalive timer ends the session.
-        deadline = time.monotonic() + 2.0
-        while server.session_held and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        # Stop pinging: the radio's keepalive timer ends the session. The
+        # hold expiry is a loop timer, so advancing past ``keepalive_hold_s``
+        # ends the session with no wall time.
+        await virtual_clock.elapse(0.5)
+        assert not server.session_held
         assert server.last_release_reason == "keepalive_timeout"
         assert server.ptt_on is False
     finally:
@@ -286,6 +298,7 @@ async def test_release_unkeys_at_keepalive_timeout(client: _UdpClient) -> None:
 
 
 async def test_hold_keeps_ptt_across_the_drop_until_a_client_unkeys(
+    virtual_clock: VirtualClock,
     client: _UdpClient,
 ) -> None:
     server = await _server(
@@ -300,9 +313,8 @@ async def test_hold_keeps_ptt_across_the_drop_until_a_client_unkeys(
         assert server.ptt_on is True
 
         server.drop_session(at=0.05, notice=False)
-        deadline = time.monotonic() + 1.0
-        while server.session_held and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        # The drop is a loop timer: advance past ``at=0.05`` with no wall time.
+        await virtual_clock.elapse(0.1)
         assert not server.session_held
         assert server.ptt_on is True  # held: only a client unkey may clear it
         assert [state for _, state in server.ptt_transitions] == [True]
