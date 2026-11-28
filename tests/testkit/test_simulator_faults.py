@@ -12,7 +12,9 @@ import time
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio
+from rigplane_testkit.icom import simulator as simulator_module
 
 _HOST = "127.0.0.1"
 _CLIENT_ID = 0x11223344
@@ -187,6 +189,36 @@ async def _recv_reply(
         pkt = await client.recv(timeout)
         if not _is_echo_of(pkt, request):
             return pkt
+
+
+def _scope_simulator_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
+    """Drive the simulator's own ``time.monotonic`` reads from ``clock``.
+
+    Reboot and keepalive-silence windows are scheduled with
+    ``loop.call_later`` (which follows the installed virtual loop time) but
+    their edges are stamped and compared with the simulator module's own
+    ``time.monotonic``. Scoping only that ``time`` view keeps the
+    simulator's ``asyncio.sleep`` background loops on real loop timers
+    instead of jumping the clock from inside ``sleep`` — the same split the
+    sibling ``test_simulator_events.py`` reboot test uses.
+    """
+    clock.scope_to(monkeypatch, simulator_module)
+    monkeypatch.setattr(simulator_module, "asyncio", asyncio)
+
+
+async def _expect_silence_on_clock(
+    client: _UdpClient, clock: VirtualClock, duration: float = 0.3
+) -> None:
+    """``expect_silence`` on a virtual loop.
+
+    The ``wait_for`` inside ``expect_silence`` only fires when the clock
+    moves, so advance exactly the watched duration while it watches: a
+    stray datagram still fails the assertion, and nothing else observes
+    more or less silence than the wall-clock version did.
+    """
+    probe = asyncio.ensure_future(client.expect_silence(duration))
+    await clock.elapse(duration)
+    await probe
 
 
 def _is_echo_of(pkt: bytes, request: bytes) -> bool:
@@ -374,7 +406,11 @@ async def test_inbound_drop_silences_the_server(server, client):
 # ---------------------------------------------------------------------------
 
 
-async def test_reboot_drops_session_then_busy_then_recovers(server, client):
+@pytest.mark.timeout(30)
+async def test_reboot_drops_session_then_busy_then_recovers(
+    server, client, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+):
+    _scope_simulator_time(monkeypatch, virtual_clock)
     # Phase 1 — clean login and conninfo before the reboot.
     client.send(_login(), server.control_port)
     login1 = await client.recv()
@@ -388,23 +424,23 @@ async def test_reboot_drops_session_then_busy_then_recovers(server, client):
     # Reboot: down [+0.2, +1.6], busy [+1.6, +2.8] — every probe below keeps
     # a ≥0.5 s margin from the window edge it exercises.
     server.reboot(at=0.2, down_for=1.4, busy_for=1.2)
-    t0 = time.monotonic()
+    t0 = virtual_clock()
 
     # Phase 2 — powered off: discovery goes unanswered. Probe at +0.75; the
     # 0.3 s silence observation ends at +1.05, still ≥0.5 s inside the window.
-    await asyncio.sleep(0.75)
+    await virtual_clock.elapse(0.75)
     client.send(_ayt(), server.control_port)
-    await client.expect_silence(0.3)
+    await _expect_silence_on_clock(client, virtual_clock)
 
     # Phase 3 — busy window: conninfo rejected previous-session-active.
-    await asyncio.sleep(max(0.0, 2.2 - (time.monotonic() - t0)))
+    await virtual_clock.elapse(max(0.0, 2.2 - (virtual_clock() - t0)))
     client.send(_conninfo(), server.control_port)
     busy = await client.recv()
     assert struct.unpack_from("<I", busy, 0x30)[0] == _ERR_PREV_SESSION_ACTIVE
     assert struct.unpack_from(">H", busy, 0x42)[0] == 0
 
     # Phase 4 — recovered: fresh conninfo and a login with a rotated token.
-    await asyncio.sleep(max(0.0, 3.3 - (time.monotonic() - t0)))
+    await virtual_clock.elapse(max(0.0, 3.3 - (virtual_clock() - t0)))
     client.send(_conninfo(), server.control_port)
     status2 = await client.recv()
     assert struct.unpack_from("<I", status2, 0x30)[0] == 0
@@ -416,10 +452,14 @@ async def test_reboot_drops_session_then_busy_then_recovers(server, client):
     assert server.reboot_count == 1
 
 
+@pytest.mark.timeout(30)
 async def test_keepalive_silence_stops_ping_replies_but_keeps_receiving(
     server,
     client,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    _scope_simulator_time(monkeypatch, virtual_clock)
     # Baseline: pings are answered (ptype 0x07, reply flag 0x01).
     client.send(_ping(), server.control_port)
     reply = await client.recv()
@@ -429,8 +469,8 @@ async def test_keepalive_silence_stops_ping_replies_but_keeps_receiving(
     # Silence window [+0.2, +1.8]: pings received but never answered. Probes
     # below keep a ≥0.5 s margin from both window edges.
     server.keepalive_silence(at=0.2, for_seconds=1.6)
-    t0 = time.monotonic()
-    await asyncio.sleep(0.7)
+    t0 = virtual_clock()
+    await virtual_clock.elapse(0.7)
 
     # Still receiving: discovery is answered inside the silence window.
     client.send(_ayt(), server.control_port)
@@ -438,19 +478,23 @@ async def test_keepalive_silence_stops_ping_replies_but_keeps_receiving(
 
     # But ping replies are suppressed (observation ends ~+1.0, margin 0.8 s).
     client.send(_ping(), server.control_port)
-    await client.expect_silence(0.3)
+    await _expect_silence_on_clock(client, virtual_clock)
 
     # After the window, pings are answered again (+2.3, 0.5 s past the edge).
-    await asyncio.sleep(max(0.0, 2.3 - (time.monotonic() - t0)))
+    await virtual_clock.elapse(max(0.0, 2.3 - (virtual_clock() - t0)))
     client.send(_ping(), server.control_port)
     reply = await client.recv()
     assert struct.unpack_from("<H", reply, 4)[0] == _PT_PING
     assert reply[0x10] == 0x01
 
 
-async def test_reboot_fences_stale_client_until_fresh_open(server, client):
+@pytest.mark.timeout(30)
+async def test_reboot_fences_stale_client_until_fresh_open(
+    server, client, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+):
     """After a reboot the radio shuts out the pre-reboot client: its CI-V data
     and pings get silence until it completes a fresh OpenClose(open)."""
+    _scope_simulator_time(monkeypatch, virtual_clock)
     # Log in, open the data port, and confirm the client is served.
     client.send(_login(), server.control_port)
     await client.recv()
@@ -464,14 +508,14 @@ async def test_reboot_fences_stale_client_until_fresh_open(server, client):
 
     # Reboot: down [+0.2, +0.8], busy [+0.8, +1.6].
     server.reboot(at=0.2, down_for=0.6, busy_for=0.8)
-    t0 = time.monotonic()
+    t0 = virtual_clock()
 
     # The radio is back (probe at +1.3: 0.5 s past the down window), but the
     # stale client is fenced — CI-V data and pings are ignored.
-    await asyncio.sleep(max(0.0, 1.3 - (time.monotonic() - t0)))
+    await virtual_clock.elapse(max(0.0, 1.3 - (virtual_clock() - t0)))
     client.send(_ping(), server.civ_port)
     client.send(_freq_get(), server.civ_port)
-    await client.expect_silence(0.3)
+    await _expect_silence_on_clock(client, virtual_clock)
 
     # A fresh login from a new client succeeds and is served (probe at +2.1:
     # 0.5 s past the busy window ending at +1.6).
@@ -480,7 +524,7 @@ async def test_reboot_fences_stale_client_until_fresh_open(server, client):
         lambda: fresh, local_addr=(_HOST, 0)
     )
     try:
-        await asyncio.sleep(max(0.0, 2.1 - (time.monotonic() - t0)))
+        await virtual_clock.elapse(max(0.0, 2.1 - (virtual_clock() - t0)))
         fresh.send(_login(), server.control_port)
         login = await fresh.recv()
         assert struct.unpack_from("<I", login, 0x30)[0] == 0
@@ -494,23 +538,27 @@ async def test_reboot_fences_stale_client_until_fresh_open(server, client):
         assert _is_freq_reply(await _recv_reply(fresh, fresh_request))
         # ...while the stale client is still fenced.
         client.send(_freq_get(), server.civ_port)
-        await client.expect_silence(0.3)
+        await _expect_silence_on_clock(client, virtual_clock)
     finally:
         fresh.close()
 
 
-async def test_reboot_ignores_control_packets_carrying_the_old_token(server, client):
+@pytest.mark.timeout(30)
+async def test_reboot_ignores_control_packets_carrying_the_old_token(
+    server, client, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+):
     """After a reboot a conninfo carrying the pre-reboot token gets no answer,
     while the same conninfo carrying the token from a fresh login is served."""
+    _scope_simulator_time(monkeypatch, virtual_clock)
     client.send(_login(), server.control_port)
     old_token = struct.unpack_from("<I", await client.recv(), 0x1C)[0]
 
     # Reboot: down [+0.1, +0.4], no busy window.
     server.reboot(at=0.1, down_for=0.3, busy_for=0.0)
-    await asyncio.sleep(0.9)
+    await virtual_clock.elapse(0.9)
 
     client.send(_conninfo(old_token), server.control_port)
-    await client.expect_silence(0.3)
+    await _expect_silence_on_clock(client, virtual_clock)
 
     client.send(_login(), server.control_port)
     new_token = struct.unpack_from("<I", await client.recv(), 0x1C)[0]
