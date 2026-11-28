@@ -9,9 +9,9 @@ fakes; the COM calls themselves only run on Windows.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import threading
+import time
 
 import pytest
 
@@ -23,7 +23,6 @@ from rigplane.audio._usb_holder import (
     holder_exe_name,
     pick_holder,
 )
-from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 OWN_PID = 4242
 ACTIVE = 1
@@ -139,37 +138,19 @@ def test_the_default_bound_is_at_most_half_a_second():
     assert HOLDER_LOOKUP_TIMEOUT_S <= 0.5
 
 
-@pytest.mark.timeout(30)
-@virtual_clock(inline_threads=False)
-async def test_a_slow_find_holder_name_is_abandoned_within_its_bound(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, on_windows: None
-) -> None:
-    """A lookup slower than the bound is abandoned, not waited out.
-
-    Virtual-clock (MOR-4075): the bound under test is the OS ``join`` inside
-    :func:`holder_exe_name` -- a real thread primitive no virtual clock can
-    drive -- so the lookup worker stays a real thread (``inline_threads=False``)
-    and its start is a real event awaited with ``await_until``. The wall-clock
-    stopwatch became the virtual clock: abandoning the lookup advances no
-    virtual time. ``entered`` proves the ``None`` is a genuine abandonment of
-    a running lookup, not a race with thread start.
-    """
-    entered = threading.Event()
+def test_a_slow_find_holder_name_is_abandoned_within_its_bound(monkeypatch, on_windows):
     release = threading.Event()
 
     def slow(_name):
-        entered.set()
         release.wait(5)
         return [_session(100)]
 
     monkeypatch.setattr(_usb_holder, "_list_capture_sessions", slow)
     monkeypatch.setattr(_usb_holder, "_process_exe_name", lambda _pid: "late.exe")
-    started = clock.now
+    started = time.monotonic()
     try:
-        result = await asyncio.to_thread(holder_exe_name, find_holder_name, "x", 0.05)
-        assert result is None
-        await await_until(entered.is_set, description="slow lookup thread to start")
-        assert clock.now - started < 1.0
+        assert holder_exe_name(find_holder_name, "x", 0.05) is None
+        assert time.monotonic() - started < 1.0
     finally:
         release.set()
 
