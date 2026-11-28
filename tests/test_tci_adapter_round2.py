@@ -50,6 +50,7 @@ def _seam(radio=None, store=None, **kwargs):  # type: ignore[no-untyped-def]
         FakeConfigStore(kwargs.pop("tot_seconds", 10.0)),
         TxAbortFence(),
         provider_generation=7,
+        clock=kwargs.pop("clock", None),
         attempt_timeout_seconds=kwargs.pop("attempt_timeout_seconds", 1.0),
         retry_delay_seconds=kwargs.pop("retry_delay_seconds", 2.0),
     )
@@ -320,7 +321,7 @@ async def test_queued_tuple_change_refused_without_ptt(
     # The virtual_clock fixture owns this test's loop time, so the handler's
     # command_timeout and the authority's attempt timeout can never fire
     # spuriously mid-test; all progress is event-driven via await_until.
-    handler, authority, lane, queue = _seam()
+    handler, authority, lane, queue = _seam(clock=virtual_clock)
     queue.hold_ready = True
     await _program_digu(handler)
     key_task = asyncio.ensure_future(handler.on_command("trx", ("0", "true")))
