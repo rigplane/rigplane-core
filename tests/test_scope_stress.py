@@ -30,7 +30,7 @@ from rigplane.scope.models import (
     Subscription,
     View,
 )
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import bcd_encode
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import (
@@ -302,8 +302,10 @@ async def test_scope_stress_slow_consumer_queue_bounded(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(20)
 async def test_scope_stress_clean_teardown_no_lingering_tasks(
     radio_with_mock: tuple[IcomRadio, MockTransport],
+    virtual_clock: VirtualClock,
 ) -> None:
     """After stop (disconnect / pump stopped), background tasks are cancelled and no lingering work."""
     radio, transport = radio_with_mock
@@ -318,18 +320,32 @@ async def test_scope_stress_clean_teardown_no_lingering_tasks(
         try:
             async for frame in stream:
                 received.append(frame)
+                # Virtual-clock sleep: follows the installed loop time, so the
+                # test drives this slow consumer via virtual_clock.elapse.
                 await asyncio.sleep(0.01)
         finally:
             consumer_done.set()
 
     consumer_task = asyncio.create_task(consume(radio.scope_stream()))
-    await asyncio.sleep(0.5)
+    # Real event: the pump delivers queued packets into the scope buffer.
+    await await_until(
+        lambda: received,
+        description="the pump to deliver scope frames to the consumer",
+    )
+    # Bounded run: advance virtual time instead of wall-clock sleeping.
+    await virtual_clock.elapse(0.5)
+    # The stress must actually have happened: frames flowed while slow.
+    assert received
     radio._connected = False
-    await asyncio.wait_for(consumer_task, timeout=2.0)
+    # Let the consumer observe the disconnect at its next frame boundary (or
+    # at the stream's 1 s idle poll) and exit; no raised timeout.
+    await virtual_clock.elapse(1.5)
+    assert consumer_task.done()
+    await consumer_task
     assert consumer_done.is_set()
 
     await radio._civ_runtime.stop_pump()
-    await asyncio.sleep(0.15)
+    await virtual_clock.elapse(0.15)
 
     civ_rx_task = getattr(radio, "_civ_rx_task", None)
     assert civ_rx_task is None or civ_rx_task.done(), (
