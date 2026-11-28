@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 from dataclasses import replace
 from importlib import resources
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 from zipfile import Path as ZipPath
 from zipfile import ZipFile
@@ -23,15 +20,7 @@ from rigplane.exceptions import CommandError
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.profiles import TxPolicy
 from rigplane.rig_loader import load_rig
-from rigplane.runtime._poller_types import (
-    CommandQueue,
-    CommandQueueEntry,
-    SetAutoNotch,
-    execute_command_queue_entry,
-)
-from rigplane.testing.timing import VirtualClock
 from rigplane.types import BreakInMode, RepeaterShiftDirection
-from rigplane.web.handlers.control import ControlHandler
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -949,45 +938,10 @@ async def test_get_auto_notch_off(connected_radio):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode_code", ["2", "3"])  # USB, CW-U
-async def test_set_auto_notch(connected_radio, mode_code):
-    transport = connected_radio._transport
-    transport.query = AsyncMock(side_effect=[f"MD0{mode_code}", "BC00", "BC01"])
-    transport.write = AsyncMock()
-    wire = MagicMock()
-    wire.attach_mock(transport.query, "query")
-    wire.attach_mock(transport.write, "write")
+async def test_set_auto_notch(connected_radio):
+    connected_radio._transport.write = AsyncMock()
     await connected_radio.set_auto_notch(True)
-    assert wire.mock_calls == [
-        call.query("MD0;"),
-        call.query("BC0;"),
-        call.write("BC01;"),
-        call.query("BC0;"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_notch_readback_failure_cannot_cause_another_blind_write(connected_radio):
-    transport = connected_radio._transport
-    transport.query = AsyncMock(side_effect=["MD02", "BC01", "BC0X", "MD02", "BC0X"])
-    transport.write = AsyncMock()
-
-    for _ in range(2):
-        with pytest.raises(CommandError, match="auto-notch state"):
-            await connected_radio.set_auto_notch(False)
-
-    transport.write.assert_awaited_once_with("BC00;")
-
-
-@pytest.mark.asyncio
-async def test_notch_already_at_requested_state_does_not_write(connected_radio):
-    transport = connected_radio._transport
-    transport.query = AsyncMock(side_effect=["MD02", "BC00"])
-    transport.write = AsyncMock()
-
-    await connected_radio.set_auto_notch(False)
-
-    transport.write.assert_not_awaited()
+    connected_radio._transport.write.assert_called_once_with("BC01;")
 
 
 @pytest.mark.asyncio
@@ -999,14 +953,8 @@ async def test_get_auto_notch_sub_sends_bc1(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_auto_notch_sub_sends_bc1(connected_radio):
-    connected_radio._transport.query = AsyncMock(side_effect=["MD12", "BC10", "BC11"])
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_auto_notch(True, receiver=1)
-    assert connected_radio._transport.query.await_args_list == [
-        call("MD1;"),
-        call("BC1;"),
-        call("BC1;"),
-    ]
     connected_radio._transport.write.assert_called_once_with("BC11;")
 
 
@@ -1022,9 +970,6 @@ async def test_get_manual_notch(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch(connected_radio):
-    connected_radio._transport.query = AsyncMock(
-        side_effect=["MD02", "BP00000", "BP00001"]
-    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch(True)
     connected_radio._transport.write.assert_called_once_with("BP00001;")
@@ -1039,9 +984,6 @@ async def test_get_manual_notch_sub_sends_bp10(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch_sub_sends_bp10(connected_radio):
-    connected_radio._transport.query = AsyncMock(
-        side_effect=["MD12", "BP10000", "BP10001"]
-    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch(True, receiver=1)
     connected_radio._transport.write.assert_called_once_with("BP10001;")
@@ -1049,9 +991,6 @@ async def test_set_manual_notch_sub_sends_bp10(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch_freq(connected_radio):
-    connected_radio._transport.query = AsyncMock(
-        side_effect=["MD02", "BP01120", "BP01080"]
-    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch_freq(80)
     connected_radio._transport.write.assert_called_once_with("BP01080;")
@@ -1060,9 +999,6 @@ async def test_set_manual_notch_freq(connected_radio):
 @pytest.mark.asyncio
 async def test_set_notch_filter_delegates_to_manual_notch_freq(connected_radio):
     """Cross-vendor set_notch_filter alias forwards to BP01 (issue #1102)."""
-    connected_radio._transport.query = AsyncMock(
-        side_effect=["MD02", "BP01120", "BP01080"]
-    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_notch_filter(80)
     connected_radio._transport.write.assert_called_once_with("BP01080;")
@@ -1081,9 +1017,6 @@ async def test_get_notch_filter_returns_freq_index(connected_radio):
 async def test_set_manual_notch_freq_accepts_domain_values(connected_radio, freq):
     """Values on the profile's manual_notch_freq raw domain (1-320, step 1)
     are encoded as BP01 frames (MOR-1680)."""
-    connected_radio._transport.query = AsyncMock(
-        side_effect=["MD02", "BP01120", f"BP01{freq:03d}"]
-    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch_freq(freq)
     connected_radio._transport.write.assert_called_once_with(f"BP01{freq:03d};")
@@ -1111,93 +1044,9 @@ async def test_get_manual_notch_freq_sub_sends_bp11(connected_radio):
 
 @pytest.mark.asyncio
 async def test_set_manual_notch_freq_sub_sends_bp11(connected_radio):
-    connected_radio._transport.query = AsyncMock(
-        side_effect=["MD12", "BP11080", "BP11120"]
-    )
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_manual_notch_freq(120, receiver=1)
     connected_radio._transport.write.assert_called_once_with("BP11120;")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("mode", "mode_code"),
-    [("FM", "4"), ("FM-N", "B"), ("DATA-FM", "A"), ("DATA-FM-N", "F")],
-)
-@pytest.mark.parametrize(
-    ("receiver", "setter", "value"),
-    [
-        (0, "set_auto_notch", True),
-        (0, "set_auto_notch", False),
-        (0, "set_manual_notch", True),
-        (0, "set_manual_notch", False),
-        (0, "set_notch_filter", 120),
-        (1, "set_auto_notch", True),
-        (1, "set_auto_notch", False),
-        (1, "set_manual_notch", True),
-        (1, "set_manual_notch", False),
-        (1, "set_notch_filter", 120),
-    ],
-)
-async def test_notch_write_refused_in_fm(
-    connected_radio, receiver, setter, value, mode, mode_code
-):
-    connected_radio._transport.query = AsyncMock(
-        return_value=f"MD{receiver}{mode_code}"
-    )
-    connected_radio._transport.write = AsyncMock()
-
-    with pytest.raises(CommandError, match=f"Control is unavailable in {mode} mode"):
-        await getattr(connected_radio, setter)(value, receiver=receiver)
-
-    connected_radio._transport.query.assert_awaited_once_with(f"MD{receiver};")
-    connected_radio._transport.write.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(5)
-async def test_websocket_notch_write_returns_fm_refusal(
-    connected_radio, virtual_clock: VirtualClock
-):
-    connected_radio._transport.query = AsyncMock(return_value="MD04")
-    connected_radio._transport.write = AsyncMock()
-    ws = SimpleNamespace(send_text=AsyncMock())
-    queue = CommandQueue()
-    handler = ControlHandler(
-        ws,
-        connected_radio,
-        "test",
-        "FTX-1",
-        server=SimpleNamespace(command_queue=queue),
-    )
-
-    async def write(entry: CommandQueueEntry) -> None:
-        assert isinstance(entry.command, SetAutoNotch)
-        await connected_radio.set_auto_notch(entry.command.on, entry.command.receiver)
-
-    async with asyncio.TaskGroup() as group:
-        dispatch = group.create_task(
-            handler._dispatch_command("notch", "set_auto_notch", {"on": False})
-        )
-        await virtual_clock.elapse(0)
-        entry = queue.take_entry()
-        assert entry is not None
-        assert entry.future is not None
-        ws.send_text.assert_not_awaited()
-        with pytest.raises(CommandError, match="Control is unavailable in FM mode"):
-            await execute_command_queue_entry(entry, write)
-        await virtual_clock.elapse(0)
-        assert dispatch.done()
-
-    response = json.loads(ws.send_text.await_args.args[0])
-    assert response == {
-        "type": "response",
-        "id": "notch",
-        "ok": False,
-        "error": "control_unavailable_in_mode",
-        "message": "Control is unavailable in FM mode.",
-    }
-    connected_radio._transport.write.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

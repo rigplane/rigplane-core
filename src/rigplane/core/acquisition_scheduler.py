@@ -77,7 +77,6 @@ __all__ = [
     "derive_active_receiver_value",
     "derive_tx_active",
     "provider_uses_civ_acquisition",
-    "receiver_mode_clauses",
     "resolve_available_when",
     "tx_active",
 ]
@@ -3024,23 +3023,6 @@ def availability_clause_holds(clause: AvailabilityClause, value: Any) -> bool:
     return float(value) <= float(clause.value)
 
 
-def receiver_mode_clauses(
-    profile: RadioAcquisitionProfile | None, path: FieldPath
-) -> tuple[AvailabilityClause, ...]:
-    """Return the field's declared conditions on its own active mode."""
-
-    if profile is None or path.receiver_id is None:
-        return ()
-    policy = profile.field_policies.get(path)
-    if policy is None:
-        return ()
-    mode_path = FieldPath.active(path.receiver_id, "freq_mode", "mode")
-    mode_paths = (mode_path, mode_path.receiver_alias())
-    return tuple(
-        clause for clause in policy.available_when if clause.field in mode_paths
-    )
-
-
 def _clause_source(snapshot: StateSnapshot, path: FieldPath) -> FieldSnapshot | None:
     """The stored field a clause reads, under either spelling of its receiver.
 
@@ -3073,7 +3055,7 @@ def resolve_available_when(
     contradicted, ``None`` while a clause's source field has not been
     observed and none of the others is contradicted.
 
-    When supplied, ``mode_blocked_fields`` records the mode behind a refusal,
+    When supplied, ``mode_blocked_fields`` records the mode that excludes a field,
     or ``None`` for a reading older than the last mode change. This leaves
     acquisition free to refresh the latter as soon as the mode allows it.
     """

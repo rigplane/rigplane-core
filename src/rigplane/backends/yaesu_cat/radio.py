@@ -19,15 +19,10 @@ from ...audio import AudioPacket
 from ...audio.lan_stream import SYNTHETIC_RX_IDENT
 from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
-from ...core.acquisition_scheduler import (
-    availability_clause_holds,
-    receiver_mode_clauses,
-)
 from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
 from ...core.serial_open import serial_open_diagnostic
 from ...core.state_diagnostics import UNKNOWN_STATUS
-from ...core.state_pipeline_contracts import FieldPath
 from ...core.tx_observation import TxStateReading
 from ...core.types import MemoryEntry, ToneSquelchType
 from ...exceptions import (
@@ -35,7 +30,6 @@ from ...exceptions import (
     CatReplyValidationError,
     CommandError,
     CommandRejectedError,
-    ControlUnavailableInModeError,
     ModeReadbackError,
 )
 from ...exceptions import ConnectionError as RadioConnectionError
@@ -82,7 +76,7 @@ if TYPE_CHECKING:
     from ...audio.session import AudioSession
     from ...audio.usb_driver import AudioCandidateList, UsbAudioDriver
     from ...audio_bus import AudioBus
-    from ...core.state_pipeline_contracts import Observation
+    from ...core.state_pipeline_contracts import FieldPath, Observation
     from ...profiles import RadioProfile
     from ...profiles.rig_loader import RigConfig
     from ...types import BandStackRegister, MemoryChannel
@@ -2728,61 +2722,16 @@ class YaesuCatRadio:
         """
         cmd = "get_auto_notch" if receiver == 0 else "get_auto_notch_sub"
         result = await self._query(cmd)
-        state = result["state"]
-        if state not in ("0", "1"):
-            raise CatReplyValidationError(f"Invalid auto-notch state: {state!r}")
-        return state == "1"
+        return bool(result["state"] == "1")
 
     async def get_auto_notch(self, receiver: int = 0) -> bool:
         """Get auto notch state (True = ON)."""
         return await self.read_auto_notch(receiver)
 
-    async def _write_notch_control(
-        self,
-        name: str,
-        family: str,
-        receiver: int,
-        target: bool | int,
-        read: Callable[[int], Awaitable[bool | int]],
-        **params: int | str,
-    ) -> None:
-        key = self._receiver_level_write_key(f"set_{name}", receiver)
-        if self._get_spec(key).write is None:
-            raise CommandError(f"Command {key!r} has no write template")
-        path = FieldPath.receiver("main" if receiver == 0 else "sub", family, name)
-        clauses = receiver_mode_clauses(self.profile.state_acquisition, path)
-        read_key = self._receiver_level_write_key(f"get_{name}", receiver)
-        spec = self._config.commands.get(read_key)
-        readable = isinstance(spec, CatCommandSpec) and spec.read is not None
-        # Serialize the mode check and read/write/read with Core mode changes
-        # and other notch writes.
-        async with self._mode_lock:
-            if clauses:
-                mode, _ = await self.read_mode(receiver, require_assigned=True)
-                if any(
-                    not availability_clause_holds(clause, mode) for clause in clauses
-                ):
-                    raise ControlUnavailableInModeError(mode)
-            if readable and await read(receiver) == target:
-                return
-            await self._write(key, **params)
-            if readable:
-                observed = await read(receiver)
-                if observed != target:
-                    raise CommandError(
-                        f"{name} read-back was {observed!r}, expected {target!r}"
-                    )
-
     async def set_auto_notch(self, state: bool, receiver: int = 0) -> None:
         """Set auto notch state."""
-        await self._write_notch_control(
-            "auto_notch",
-            "operator_toggles",
-            receiver,
-            state,
-            self.read_auto_notch,
-            state="1" if state else "0",
-        )
+        key = self._receiver_level_write_key("set_auto_notch", receiver)
+        await self._write(key, state="1" if state else "0")
 
     async def read_manual_notch(self, receiver: int = 0) -> bool:
         """Read manual notch ON/OFF state without mutating legacy state.
@@ -2795,10 +2744,7 @@ class YaesuCatRadio:
         """
         cmd = "get_manual_notch" if receiver == 0 else "get_manual_notch_sub"
         result = await self._query(cmd)
-        state = result["state"]
-        if state not in (0, 1):
-            raise CatReplyValidationError(f"Invalid manual-notch state: {state!r}")
-        return state == 1
+        return bool(result["state"])
 
     async def get_manual_notch(self, receiver: int = 0) -> tuple[bool, int]:
         """Get manual notch state and frequency index.
@@ -2806,19 +2752,14 @@ class YaesuCatRadio:
         Returns:
             Tuple of (enabled: bool, freq_index: int).
         """
-        enabled = await self.read_manual_notch(receiver)
-        return enabled, await self.read_manual_notch_freq(receiver)
+        state_result = await self._query("get_manual_notch")
+        freq_result = await self._query("get_manual_notch_freq")
+        return bool(state_result["state"]), freq_result["freq"]
 
     async def set_manual_notch(self, state: bool, receiver: int = 0) -> None:
         """Set manual notch ON/OFF."""
-        await self._write_notch_control(
-            "manual_notch",
-            "operator_toggles",
-            receiver,
-            state,
-            self.read_manual_notch,
-            state=1 if state else 0,
-        )
+        key = self._receiver_level_write_key("set_manual_notch", receiver)
+        await self._write(key, state=1 if state else 0)
 
     async def read_manual_notch_freq(self, receiver: int = 0) -> int:
         """Read manual notch frequency index without mutating legacy state.
@@ -2847,14 +2788,8 @@ class YaesuCatRadio:
         domain; off-domain values raise ``ValueError`` before any CAT write.
         """
         validate_control_raw_value(self.profile.controls, "manual_notch_freq", freq)
-        await self._write_notch_control(
-            "manual_notch_freq",
-            "operator_controls",
-            receiver,
-            freq,
-            self.read_manual_notch_freq,
-            freq=freq,
-        )
+        key = self._receiver_level_write_key("set_manual_notch_freq", receiver)
+        await self._write(key, freq=freq)
 
     async def set_notch_filter(self, level: int, receiver: int = 0) -> None:
         """Set notch filter position (manual notch frequency raw index).

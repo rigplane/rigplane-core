@@ -77,7 +77,6 @@ from ..core.command_dispatch import (
 from ..core.exceptions import (
     CommandError,
     CommandRejectedError,
-    ControlUnavailableInModeError,
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
@@ -548,14 +547,8 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
-    if isinstance(
-        exc,
-        (
-            ControlUnavailableInModeError,
-            MemoryWriteUnverifiedError,
-            ReceiverNotSelectedError,
-        ),
-    ):
+    if isinstance(exc, (MemoryWriteUnverifiedError, ReceiverNotSelectedError)):
+        # MOR-3644 / MOR-3591: stable refusal code carried on the exception.
         return str(exc.reason_code)
     if isinstance(exc, CommandUnsupportedError):
         return "unsupported_command"
@@ -6469,7 +6462,6 @@ class WebServer:
                 "radio_nak",
                 "memory_write_unverified",
                 "receiver_not_selected",
-                ControlUnavailableInModeError.reason_code,
             }:
                 status, reason = 409, "Conflict"
             else:

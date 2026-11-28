@@ -1019,7 +1019,11 @@ class YaesuObservationAdapter:
                         native_id="read_af_level",
                     )
                 )
-        if self._has_runtime_capability("rf_gain") and self._can_poll(_MAIN_RF):
+        if (
+            self._has_runtime_capability("rf_gain")
+            and self._can_poll(_MAIN_RF)
+            and self._available(_MAIN_RF)
+        ):
             ok, value = await self._safe_read(
                 "main.rf_gain",
                 lambda: self.radio.read_rf_gain(0),

@@ -27,6 +27,8 @@
  * `not-reported`/`not-observed` — never a fabricated Hz.
  */
 import { describe, expect, it } from 'vitest';
+import { getLocale, setLocale } from '$lib/i18n';
+import { getFieldAvailabilityMessage } from '$lib/state/field-status';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { FieldStatus, ReceiverState, ServerState } from '$lib/types/state';
 import { FTX1_CAPABILITIES, FTX1_STATE } from './fixtures/ftx1-profile';
@@ -150,6 +152,30 @@ describe('deriveFilterWidthDisplay truth table (MOR-3677)', () => {
       caps({ capabilities: [...FTX1_CAPABILITIES.capabilities, 'narrow'] }),
       'MAIN',
     )).toEqual({ state: 'narrow' });
+  });
+
+  it('lets the localized mode reason take precedence over a confirmed NARROW flag', () => {
+    const previousLocale = getLocale();
+    try {
+      setLocale('ru-RU');
+      const excluded = state({
+        main: { filterWidth: null, narrow: true, filterWidthRadioDefault: false },
+        fieldStatus: {
+          'main.filterWidth': {
+            storePath: 'main.filterWidth', observed: false, freshness: 'unknown',
+            availability: 'unavailable', unavailableMode: 'FM-N',
+            message: 'Control is unavailable in FM-N mode.',
+          },
+        },
+      });
+      const withNarrow = caps({ capabilities: [...FTX1_CAPABILITIES.capabilities, 'narrow'] });
+      expect(deriveFilterWidthDisplay(excluded, withNarrow, 'MAIN'))
+        .toEqual({ state: 'unknown', reason: 'not-observed' });
+      expect(getFieldAvailabilityMessage(excluded, 'main.filterWidth'))
+        .toBe('В режиме FM-N на этой радиостанции недоступно');
+    } finally {
+      setLocale(previousLocale);
+    }
   });
 
   it('NARROW-over-SH: while the width leaf is STILL available with 3000 Hz, the reading stays known (design Q8 one-tick window)', () => {

@@ -12,12 +12,18 @@ by MOR-443 / MOR-448.
 
 from __future__ import annotations
 
+import asyncio
+import json
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
+from rigplane.core.state_acquisition_policy import (
+    AvailabilityClause,
+    RadioAcquisitionProfile,
+)
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -27,14 +33,16 @@ from rigplane.core.state_store import StateSnapshot, StateStore
 from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.types import BreakInMode
 from rigplane.profiles import get_radio_profile
+from rigplane.runtime.radio import IcomRadio
 from rigplane.web.runtime_helpers import (
     build_public_state_payload_from_snapshot,
     snapshot_field_status_inputs,
 )
+from rigplane.web.server import WebServer
 from rigplane.web.state_schema import ServerStatePublic
 
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
-from rigplane.backends.yaesu_cat.radio import FilterWidthReading
+from rigplane.backends.yaesu_cat.radio import FilterWidthReading, YaesuCatRadio
 
 # (store path, public fieldStatus key, expected value) for the five TX controls.
 _TX_CONTROL_CASES = (
@@ -679,15 +687,18 @@ async def test_ftx1_notch_is_unavailable_in_fm_and_recovers(
     radio.read_auto_notch.reset_mock()
     radio.read_manual_notch.reset_mock()
     radio.read_manual_notch_freq.reset_mock()
+    radio.read_rf_gain.reset_mock()
     await _apply_slow_controls(store, radio)
     radio.read_auto_notch.assert_awaited_once_with(1)
     radio.read_manual_notch.assert_awaited_once_with(1)
     radio.read_manual_notch_freq.assert_awaited_once_with(1)
+    radio.read_rf_gain.assert_awaited_once_with(1)
 
     observe_mode(next_mode, _clock() + 2)
     reading = _profile_payload(store.snapshot(), acquisition, 2)
     assert reading["main"]["autoNotch"] is None
     assert reading["fieldStatus"]["main.autoNotch"]["observed"] is False
+    assert "unavailableMode" not in reading["fieldStatus"]["main.autoNotch"]
     adapter = YaesuObservationAdapter(
         radio, profile=acquisition, clock=lambda: _clock() + 3
     )
@@ -753,27 +764,63 @@ def test_ftx1_manual_mode_restrictions_reach_web_state(
     ServerStatePublic.model_validate(payload)
 
 
-@pytest.mark.parametrize("mode", ["FM", "USB", "CW"])
-def test_ic705_notch_toggles_keep_their_readbacks(mode: str) -> None:
-    acquisition = get_radio_profile("IC-705").state_acquisition
-    assert acquisition is not None
-    store = StateStore()
-    source = SourceMetadata(source="poll_response", provider="icom")
-    for path, value in (
-        (FieldPath.active("main", "freq_mode", "mode"), mode),
-        (FieldPath.receiver("main", "operator_toggles", "auto_notch"), True),
-        (FieldPath.receiver("main", "operator_toggles", "manual_notch"), True),
-    ):
-        store.apply(
-            Observation(
-                path=path, value=value, source=source, timestamp_monotonic=_clock()
-            )
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["FTX-1", "IC-705"])
+async def test_http_state_reports_and_clears_profile_mode_reason(model: str) -> None:
+    mode_path = FieldPath.active("main", "freq_mode", "mode")
+    notch_path = FieldPath.receiver("main", "operator_toggles", "auto_notch")
+    radio: IcomRadio | YaesuCatRadio
+    if model == "IC-705":
+        radio = IcomRadio("192.0.2.1", model=model)
+        acquisition = radio.profile.state_acquisition
+        assert acquisition is not None
+        policies = dict(acquisition.field_policies)
+        policies[notch_path] = replace(
+            acquisition.policy_for(notch_path),
+            available_when=(AvailabilityClause(mode_path, "not_in", ("FM",)),),
         )
-    reading = _profile_payload(store.snapshot(), acquisition, 1)
-    for leaf in ("autoNotch", "manualNotch"):
-        assert reading["main"][leaf] is True
-        assert reading["fieldStatus"][f"main.{leaf}"]["availability"] == "available"
-        assert "unavailableMode" not in reading["fieldStatus"][f"main.{leaf}"]
+        radio._profile = replace(
+            radio.profile,
+            state_acquisition=replace(acquisition, field_policies=policies),
+        )
+    else:
+        radio = YaesuCatRadio("/dev/null", profile="ftx1")
+
+    web = WebServer(radio)
+    acquisition = radio.profile.state_acquisition
+    assert acquisition is not None
+    source = SourceMetadata(source="poll_response", provider=acquisition.provider)
+
+    def observe(path: FieldPath, value: bool | str, at: float) -> None:
+        web.command_state_store.apply(
+            Observation(path=path, value=value, source=source, timestamp_monotonic=at)
+        )
+
+    async def read_state() -> dict[str, Any]:
+        writer = MagicMock(spec=asyncio.StreamWriter)
+        await web._serve_state(writer)
+        headers, body = writer.write.call_args.args[0].split(b"\r\n\r\n", 1)
+        assert headers.startswith(b"HTTP/1.1 200 ")
+        payload: dict[str, Any] = json.loads(body)
+        ServerStatePublic.model_validate(payload)
+        return payload
+
+    observe(mode_path, "USB", 1)
+    observe(notch_path, True, 2)
+    observe(mode_path, "FM", 3)
+    payload = await read_state()
+    assert payload["main"]["autoNotch"] is None
+    status = payload["fieldStatus"]["main.autoNotch"]
+    assert status["availability"] == "unavailable"
+    assert status["unavailableMode"] == "FM"
+
+    observe(mode_path, "USB", 4)
+    observe(notch_path, False, 5)
+    payload = await read_state()
+    assert payload["main"]["autoNotch"] is False
+    status = payload["fieldStatus"]["main.autoNotch"]
+    assert status["availability"] == "available"
+    assert "unavailableMode" not in status
 
 
 @pytest.mark.asyncio

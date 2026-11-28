@@ -9,7 +9,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from ..core.acquisition_scheduler import resolve_available_when
-from ..core.exceptions import ControlUnavailableInModeError
 from ..core.radio_transport import control_transport_of
 from ..core.state_acquisition_policy import RadioAcquisitionProfile
 from ..core.state_pipeline_contracts import FieldFamily, FieldScope, FieldPath, VfoSlot
@@ -1937,7 +1936,7 @@ def build_public_state_payload_from_snapshot(
             continue  # Field-status seeds already describe the missing reading.
         statuses[public_path] = {
             **_missing_field_status(path, "unavailable"),
-            "message": ControlUnavailableInModeError.message_template.format(mode=mode),
+            "message": f"Control is unavailable in {mode} mode.",
             "unavailableMode": mode,
         }
     state["field_status"] = statuses

@@ -944,8 +944,8 @@ function deriveDsp(
     ? (autoNotchRaw ? 'auto' as const : manualNotchRaw ? 'manual' as const : 'off' as const)
     : undefined;
 
-  // Manual-notch readback (MOR-2475). The Yaesu CAT poller writes
-  // Match the command's source selection: a published frequency domain uses
+  // Manual-notch readback (MOR-2475) matches the command's source selection:
+  // a published frequency domain uses
   // manualNotchFreq in display units. Profiles without it use raw notchFilter.
   const manualNotchFreqContract = resolveControlContract(caps, 'manual_notch_freq');
   const notchFreqDomain = manualNotchFreqContract.displayDomain;

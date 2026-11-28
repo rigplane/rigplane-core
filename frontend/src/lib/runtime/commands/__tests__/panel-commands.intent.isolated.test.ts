@@ -3531,13 +3531,17 @@ describe('MOR-1679 FTX-1 Table 5 filter-width write path', () => {
     expectIntentTransport();
   });
 
-  it('sends neither a width adjustment nor an RF gain write in DATA-FM-N', async () => {
+  it('sends no width adjustment, reset, or RF gain write for mode-unavailable fields', async () => {
     const { isFieldAvailable: realIsFieldAvailable } =
       await vi.importActual<typeof import('$lib/state/field-status')>('$lib/state/field-status');
-    const current = ftx1State('DATA-FM-N');
+    const current = ftx1State('USB');
+    h.caps = {
+      ...h.caps,
+      capabilities: [...ftx1Caps().capabilities, 'filter_width_radio_default'],
+    };
     const unavailable = {
       observed: false, freshness: 'unknown', availability: 'unavailable',
-      unavailableMode: 'DATA-FM-N', message: 'Control is unavailable in DATA-FM-N mode.',
+      unavailableMode: 'USB', message: 'Control is unavailable in USB mode.',
     } as const;
     h.state = {
       ...current,
@@ -3550,8 +3554,12 @@ describe('MOR-1679 FTX-1 Table 5 filter-width write path', () => {
     };
 
     vi.mocked(isFieldAvailable).withImplementation(realIsFieldAvailable, () => {
-      makeFilterHandlers().onFilterWidthCommit(9000, 0, 31);
+      const filter = makeFilterHandlers();
+      filter.onFilterWidthChange(3200);
+      filter.onFilterWidthCommit(3200, 0, 31);
+      filter.onFilterWidthReset();
       makeRfFrontEndHandlers().onRfGainChange(100);
+      vi.advanceTimersByTime(200);
     });
 
     expect(h.sendCommand).not.toHaveBeenCalled();

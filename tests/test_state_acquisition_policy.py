@@ -2373,12 +2373,22 @@ def test_ftx1_gates_nothing_on_dual_receive() -> None:
         FieldPath.active("sub", "freq_mode", "mode"),
         FieldPath.receiver("sub", "meters", "s_meter"),
         FieldPath.receiver("sub", "operator_controls", "af_level"),
-        FieldPath.receiver("sub", "operator_controls", "rf_gain"),
         FieldPath.receiver("sub", "operator_controls", "squelch"),
         FieldPath.receiver("sub", "operator_controls", "repeater_shift"),
     )
     for path in sub_paths:
         assert acquisition.policy_for(path).available_when == (), path
+
+    # FTX-1 OM 2506E p.9 excludes RF gain in analog FM. The SUB policy
+    # depends only on SUB mode, including in single receive.
+    sub_rf_gain = FieldPath.receiver("sub", "operator_controls", "rf_gain")
+    assert acquisition.policy_for(sub_rf_gain).available_when == (
+        AvailabilityClause(
+            field=FieldPath.active("sub", "freq_mode", "mode"),
+            operator="not_in",
+            value=("FM", "FM-N", "DATA-FM", "DATA-FM-N"),
+        ),
+    )
 
     # dual_watch is still polled: the web state publishes it for display
     # (tests/test_web_server_coverage.py asserts the ``dualWatch`` key).
