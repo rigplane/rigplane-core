@@ -19,7 +19,6 @@ released when the relay actually stops.
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -145,17 +144,18 @@ async def test_web_subscribe_creates_session_rx_demand(
 
         # Frames still flow end-to-end through the session-routed handle.
         # The frame arrives as a real loop-delivered event (relay task fans
-        # the bus packet out to the WS queue); wait for that delivery bounded
-        # in real time instead of parking on the virtual clock (MOR-4075).
+        # the bus packet out to the WS queue); wait for that delivery with
+        # the original 1.0s bound instead of parking on the virtual clock
+        # (MOR-4075). Poll the queue itself so no getter task is left behind
+        # on failure.
         assert radio.rx_callback is not None
         radio.rx_callback(_PACKET)  # type: ignore[operator]
-        getter = asyncio.create_task(queue.get())
         await await_until(
-            getter.done,
-            timeout=5.0,
+            lambda: not queue.empty(),
+            timeout=1.0,
             description="first RX frame to reach the web client",
         )
-        frame = getter.result()
+        frame = queue.get_nowait()
         assert frame[0] == MSG_TYPE_AUDIO_RX
         assert frame[AUDIO_HEADER_SIZE:] == _PACKET.data
     finally:
@@ -258,17 +258,18 @@ async def test_radio_without_session_keeps_legacy_bus_path(
         assert radio.audio_bus.subscriber_count == 1
         assert radio.state == "receiving"
         # The frame arrives as a real loop-delivered event (relay task fans
-        # the bus packet out to the WS queue); wait for that delivery bounded
-        # in real time instead of parking on the virtual clock (MOR-4075).
+        # the bus packet out to the WS queue); wait for that delivery with
+        # the original 1.0s bound instead of parking on the virtual clock
+        # (MOR-4075). Poll the queue itself so no getter task is left behind
+        # on failure.
         assert radio.rx_callback is not None
         radio.rx_callback(_PACKET)  # type: ignore[operator]
-        getter = asyncio.create_task(queue.get())
         await await_until(
-            getter.done,
-            timeout=5.0,
+            lambda: not queue.empty(),
+            timeout=1.0,
             description="first RX frame to reach the web client",
         )
-        frame = getter.result()
+        frame = queue.get_nowait()
         assert frame[AUDIO_HEADER_SIZE:] == _PACKET.data
     finally:
         await broadcaster.unsubscribe(queue)
