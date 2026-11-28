@@ -86,6 +86,7 @@ async def test_send_tracked_waits_for_actual_serial_drain(
         await await_until(
             writer.drain_started.is_set, description="the serial drain to start"
         )
+        await virtual_clock.elapse(0)
         assert writer.writes == [frame]
         assert not pending.done(), "send_tracked returned at enqueue, before drain"
         assert transport.send_seq == 0
