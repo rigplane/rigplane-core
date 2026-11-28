@@ -29,10 +29,14 @@ class _RecordingAudioTransport:
 
     def __init__(self) -> None:
         self.send_tracked = AsyncMock()
+        self._inbox: asyncio.Queue[bytes] = asyncio.Queue()
 
     async def receive_packet(self, *, timeout: float = 1.0) -> bytes:
-        await asyncio.sleep(0)
-        raise TimeoutError
+        # Suspend until a packet arrives or the RX task is cancelled.
+        # A busy ``sleep(0)`` + ``TimeoutError`` loop would keep the
+        # loop's ready queue permanently non-empty, which the shared
+        # virtual clock's settle step rejects.
+        return await self._inbox.get()
 
 
 async def test_bridge_tx_pipeline_sends_raw_pcm_when_tx_codec_is_pcm(
