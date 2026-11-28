@@ -6,6 +6,7 @@ import struct
 import pytest
 
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock
 
 from test_radio import MockTransport
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -75,22 +76,29 @@ class TestSendToken:
 
 class TestTokenRenewalLoop:
     @pytest.mark.asyncio
-    async def test_start_stop(self, radio: IcomRadio) -> None:
+    @pytest.mark.timeout(30)
+    async def test_start_stop(
+        self, radio: IcomRadio, virtual_clock: VirtualClock
+    ) -> None:
         radio._control_phase._start_token_renewal()
         assert radio._token_task is not None
         assert not radio._token_task.done()
         radio._control_phase._stop_token_renewal()
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
         assert radio._token_task is None
 
     @pytest.mark.asyncio
-    async def test_loop_sends_after_interval(self, radio: IcomRadio) -> None:
+    @pytest.mark.timeout(30)
+    async def test_loop_sends_after_interval(
+        self, radio: IcomRadio, virtual_clock: VirtualClock
+    ) -> None:
         # Shorten interval for testing
         radio._control_phase.TOKEN_RENEWAL_INTERVAL = 0.1
         mt = radio._ctrl_transport
         radio._control_phase._start_token_renewal()
-        await asyncio.sleep(0.25)
+        await virtual_clock.elapse(0.25)
         radio._control_phase._stop_token_renewal()
+        await asyncio.sleep(0)
         # Should have sent at least 1 renewal
         assert len(mt.sent_packets) >= 1
         # Verify it's a token packet
