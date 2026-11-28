@@ -56,10 +56,8 @@ from rigplane.runtime._audio_runtime_mixin import AudioRuntimeMixin
 from rigplane.audio._transcoder import PcmOpusTranscoder
 from rigplane.audio.route import (
     AudioStreamContract,
-    RxAudioSource,
     AudioStreamRequest,
     audio_stream_contract_from_request,
-    resolve_audio_route,
     resolve_lan_audio_stream_request,
 )
 from rigplane.core.civ import is_directed_ptt_reply
@@ -207,12 +205,6 @@ from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
     RadioIdentity,
     RadioIdentityStatus,
-)
-from rigplane.core.squelch_audio import (
-    RadioSettingSquelchAudio,
-    SquelchAudioMenu,
-    SquelchAudioRefusal,
-    SquelchAudioStatus,
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
@@ -738,9 +730,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._profile.absent_command_sources,
             on_undeclared=self._log_undeclared_command,
         )
-        self._squelch_audio_epoch: int | None = None
-        self._squelch_audio_value: bool | None = None
-        self._squelch_audio_lock = asyncio.Lock()
         # Apply per-profile codec preference override (#797) — only if caller
         # accepted the global default. An explicit non-default value always wins.
         # Limitation kept for compatibility with the historical constructor:
@@ -2301,125 +2290,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return
         await self._arm_managed_tx()
         await self._scope_session_ready()
-        if self._civ_epoch != epoch:
-            return
-        await self._read_squelch_audio_on_connect()
-        if self._civ_epoch != epoch:
-            return
         # The web layer discards its VFO identity when the connection drops
         # and only the reconnect callback re-selects it (the soft path runs
         # the same callback in ``_after_reconnect_parts``).
         self._run_reconnect_callback()
-
-    def _active_squelch_audio_menu(self) -> SquelchAudioMenu | None:
-        config = self._profile.squelch_audio
-        if not isinstance(config, RadioSettingSquelchAudio):
-            return None
-        source = resolve_audio_route(self).rx_audio_source
-        output = config.network_output if source is RxAudioSource.LAN else source.value
-        return config.outputs.get(output)
-
-    def squelch_audio_status(self) -> SquelchAudioStatus | None:
-        menu = self._active_squelch_audio_menu()
-        if (
-            menu is None
-            or not self.connected
-            or self._squelch_audio_epoch != self._civ_epoch
-        ):
-            return None
-        return {
-            "mode": "radio_setting",
-            "outputFollowsSquelch": self._squelch_audio_value,
-            "menuPath": menu.menu_path,
-        }
-
-    async def _read_squelch_audio_setting(self, menu: SquelchAudioMenu) -> bool | None:
-        try:
-            reply = await self._civ_runtime.read_civ_after_dispatch(
-                self._commands.build_named(menu.get_command, self._radio_addr)
-            )
-            command, sub, prefix = self._commands.expect_named(menu.get_command)
-            if reply.command == command and reply.sub == sub:
-                if reply.data == prefix + b"\x00":
-                    return False
-                if reply.data == prefix + b"\x01":
-                    return True
-            logger.warning(
-                "Unexpected audio squelch setting reply for %s", menu.get_command
-            )
-        except (CommandError, TimeoutError, OSError, ConnectionError) as exc:
-            logger.warning(
-                "Could not read audio squelch setting %s: %s", menu.get_command, exc
-            )
-        return None
-
-    async def _read_squelch_audio_on_connect(self) -> None:
-        menu = self._active_squelch_audio_menu()
-        epoch = self._civ_epoch
-        if menu is None or not self.connected or self._squelch_audio_epoch == epoch:
-            return
-        self._squelch_audio_epoch = epoch
-        self._squelch_audio_value = None
-        value = await self._read_squelch_audio_setting(menu)
-        if self._civ_epoch == epoch and self.connected:
-            self._squelch_audio_value = value
-            self._civ_runtime._notify_change("connection_facts_changed", {})
-
-    async def enable_squelch_audio(
-        self, *, is_current: Callable[[], bool] | None = None
-    ) -> SquelchAudioRefusal | None:
-        """Enable the active output only after an explicit operator request."""
-        epoch = self._civ_epoch
-
-        def current() -> bool:
-            return (
-                self.connected
-                and self._civ_epoch == epoch
-                and (is_current is None or is_current())
-            )
-
-        async with self._squelch_audio_lock:
-            if not current():
-                return "stale_connection"
-            menu = self._active_squelch_audio_menu()
-            if menu is None or self._squelch_audio_epoch != epoch:
-                return "unavailable"
-            if self._squelch_audio_value is True:
-                return None
-            if self._squelch_audio_value is None:
-                return "unavailable"
-            self._squelch_audio_value = None
-            try:
-                refused = False
-                try:
-                    await self._send_civ_expect(
-                        self._commands.build_named(
-                            menu.set_command, self._radio_addr, data=b"\x01"
-                        ),
-                        label="enable audio squelch",
-                        is_current=current,
-                    )
-                except (CommandError, TimeoutError, OSError, ConnectionError) as exc:
-                    logger.warning(
-                        "Could not enable audio squelch setting %s: %s",
-                        menu.set_command,
-                        exc,
-                    )
-                    refused = True
-                if self._civ_epoch != epoch or not self.connected:
-                    return "stale_connection"
-                value = await self._read_squelch_audio_setting(menu)
-                if self._civ_epoch != epoch or not self.connected:
-                    return "stale_connection"
-                self._squelch_audio_value = value
-                if value is True:
-                    return None
-                if refused:
-                    return "write_failed"
-                return "read_failed" if value is None else "not_confirmed"
-            finally:
-                if self._civ_epoch == epoch:
-                    self._civ_runtime._notify_change("connection_facts_changed", {})
 
     async def _run_connect_tail_when_ready(self, epoch: int) -> None:
         """Run the connect tail a silent radio owed, once, when CI-V is ready.

@@ -175,6 +175,7 @@ meter_coalescing_window_seconds = 0.2
 
 [state_acquisition.capabilities]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.unselected.freq_mode.freq_hz",
@@ -295,6 +296,13 @@ supported_controls = [
     "receiver.main.active.freq_mode.mode",
     "global.tx_state.ptt",
 ]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
 
 # MOR-2540: Po/SWR/ALC/COMP are TX-only 0x15 meters, gated exactly as
 # rigs/ic7610.toml (same Icom LAN/WiFi link family) and rigs/ic7300.toml's
@@ -1022,21 +1030,7 @@ end_hz = 470_000_000
 #   Memory mode" (imperative), not "Send/read" like the table's other
 #   bidirectional rows -- no live-bench probe has settled whether it
 #   answers a bare read.
-[squelch_audio]
-kind = "radio_setting"
-network_output = "wlan"
-
-[squelch_audio.outputs.usb]
-menu_path = "SET > Connectors > USB AF/IF Output > AF SQL"
-
-[squelch_audio.outputs.wlan]
-menu_path = "SET > Connectors > WLAN AF/IF Output > AF SQL"
-
 [commands]
-get_usb_af_sql = [0x1A, 0x05, 0x01, 0x11]
-set_usb_af_sql = [0x1A, 0x05, 0x01, 0x11]
-get_wlan_af_sql = [0x1A, 0x05, 0x01, 0x15]
-set_wlan_af_sql = [0x1A, 0x05, 0x01, 0x15]
 
 # ── Frequency / Mode ──
 get_band_edge_freq = [0x02]

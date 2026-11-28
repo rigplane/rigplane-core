@@ -256,7 +256,6 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../semantic/RadioMemoryList.svelte": notTx("Memory browser and ordinary frequency/mode recall.", 4),
   "../../semantic/RfFrontEndInstrumentHost.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 7),
   "../../semantic/ScopeControlsSurface.svelte": notTx("Receive spectrum display, source and view settings.", 27),
-  "../../semantic/SquelchAudioPrompt.svelte": notTx("Changes the squelch setting for receive audio output.", 1),
   "../../skins/dual-sdr-face/DualSdrFace.svelte": notTx("Read-only TX placeholders and receive preamp; production supplies no command callback.", 4),
 };
 

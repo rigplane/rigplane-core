@@ -95,7 +95,6 @@ export interface ServerStatePublic {
   monitorMute?: MonitorMutePublic | null;
   sdr?: SdrStatusPublic | null;
   audioReceive?: AudioReceivePublic | null;
-  squelchAudio?: SquelchAudioPublic | null;
   fieldStatus?: {
     [k: string]: FieldStatusPublic;
   };
@@ -432,14 +431,6 @@ export interface AudioDeviceCandidatePublic {
   nearRadio: boolean;
 }
 /**
- * Confirmed squelch setting for the active radio audio output.
- */
-export interface SquelchAudioPublic {
-  mode: "radio_setting";
-  outputFollowsSquelch: boolean | null;
-  menuPath: string;
-}
-/**
  * Per-field freshness / availability entry (snapshot path only).
  *
  * Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
@@ -504,10 +495,6 @@ export interface StateUpdateEnvelope {
   observationSeq?: number | null;
 }
 // END GENERATED
-
-export type SquelchAudioRefusal =
-  | 'unavailable' | 'stale_connection' | 'write_failed' | 'read_failed'
-  | 'not_confirmed' | 'request_failed';
 
 // ---------------------------------------------------------------------------
 // Hand-written UI section (MOR-881)

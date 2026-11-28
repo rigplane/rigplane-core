@@ -1369,9 +1369,6 @@ auto_speed_labels = { "4" = "FAST", "5" = "MID", "6" = "SLOW" }
 values = [0, 1]
 labels = { "0" = "OFF", "1" = "ON" }
 
-[squelch_audio]
-kind = "software_gate"
-
 [commands]
 # ── Frequency / Mode ──
 get_freq       = { cat = { read = "FA;", parse = "FA{freq:09d};" } }

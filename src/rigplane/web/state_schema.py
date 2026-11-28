@@ -430,14 +430,6 @@ class AudioReceiveFailurePublic(_Strict):
     candidates: list[AudioDeviceCandidatePublic] = Field(default_factory=list)
 
 
-class SquelchAudioPublic(_Strict):
-    """Confirmed squelch setting for the active radio audio output."""
-
-    mode: Literal["radio_setting"]
-    outputFollowsSquelch: bool | None
-    menuPath: str
-
-
 class AudioReceivePublic(_Strict):
     """Structured RX-audio start facts (MOR-4279), served by ``GET
     /api/v1/info`` and pushed on the control WS as a state-payload leaf.
@@ -700,7 +692,6 @@ class ServerStatePublic(_Strict):
     # (MOR-4279); the same record ``GET /api/v1/info`` serves as its
     # ``audioReceive`` object.
     audioReceive: AudioReceivePublic | None = None
-    squelchAudio: SquelchAudioPublic | None = None
 
     # Snapshot path only — absent on the dataclass path, never null when
     # present (generated TS: ``fieldStatus?: Record<string, FieldStatusPublic>``).

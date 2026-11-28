@@ -4362,12 +4362,12 @@ class TestIc7300ManualOnlyCommands:
         assert frozenset(profile.absent_command_sources) == self._ABSENT_NAMES
         assert not (config.commands.keys() & self._REMOVED_NAMES)
         # MOR-3115 adds the manual-derived unselected mode SET command.
-        assert len(config.commands) == 325 + len(self._ABSENT_NAMES)
-        assert len(profile.command_names) == 325
+        assert len(config.commands) == 323 + len(self._ABSENT_NAMES)
+        assert len(profile.command_names) == 323
         names = "\n".join(sorted(profile.command_names)).encode()
         assert (
             sha256(names).hexdigest()
-            == "e9d23588c08cd1e2304231a38f309a61b74a6d6413b333855fdc5812a6d6c3bc"
+            == "bacae81299ed2074f5b6cb0b5d3e437e27289ee965367b550c8076384120e03f"
         )
 
     @pytest.mark.parametrize("model", ["ic7300", "ic7300mk2", "ic705"])

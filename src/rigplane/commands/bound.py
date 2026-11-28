@@ -75,7 +75,7 @@ import inspect
 from typing import TYPE_CHECKING, Any
 
 from ..core.exceptions import CommandError
-from ._frame import CONTROLLER_ADDR, _build_from_map, decode_wire_tuple
+from ._frame import decode_wire_tuple
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -232,17 +232,7 @@ class BoundCommands:
                 "docs/plans/2026-08-29-profile-driven-command-bytes.md "
                 "(§4); BoundCommands.expect refuses rather than guess."
             )
-        return self.expect_named(key_fn(self._map))
-
-    def build_named(
-        self, key: str, to_addr: int, *, data: bytes | None = None
-    ) -> bytes:
-        """Build a command selected by a profile field."""
-        if not self._map.has(key):
-            raise self._refusal_for(key)
-        return _build_from_map(self._map, key, to_addr, CONTROLLER_ADDR, data=data)
-
-    def expect_named(self, key: str) -> tuple[int, int | None, bytes]:
+        key = key_fn(self._map)
         if not self._map.has(key):
             raise self._refusal_for(key)
         wire = self._map.get(key)

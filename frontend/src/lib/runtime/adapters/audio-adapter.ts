@@ -5,8 +5,6 @@
  * getRxAudioHandlers() returns stable callbacks — safe to call once.
  */
 
-import { apiFetch } from '$lib/api/api-fetch';
-import type { SquelchAudioRefusal } from '$lib/types/state';
 import { runtime } from '../frontend-runtime';
 import { toRxAudioProps, type RxAudioProps } from '../props/panel-props';
 import { makeRxAudioHandlers } from '../commands/panel-commands';
@@ -35,26 +33,4 @@ const _handlers = makeRxAudioHandlers();
 
 export function getRxAudioHandlers() {
   return _handlers;
-}
-
-export async function enableSquelchAudio(): Promise<SquelchAudioRefusal | null> {
-  const providerGeneration = runtime.state?.providerGeneration;
-  if (providerGeneration === undefined) return 'stale_connection';
-  const response = await apiFetch('/api/v1/audio/squelch/enable', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ providerGeneration }),
-  });
-  const result: unknown = await response.json();
-  const refusal = result && typeof result === 'object' && 'refusal' in result
-    ? result.refusal : undefined;
-  switch (refusal) {
-    case 'unavailable': case 'stale_connection': case 'write_failed':
-    case 'read_failed': case 'not_confirmed':
-      return refusal;
-    case null:
-      if (response.ok) return null;
-      break;
-  }
-  return 'request_failed';
 }

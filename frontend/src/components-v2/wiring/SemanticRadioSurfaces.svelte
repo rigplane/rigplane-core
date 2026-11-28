@@ -123,7 +123,6 @@
   } from '../../semantic/RitXitScanSurface.svelte';
   import RitXitScanInstrumentHost from '../../semantic/RitXitScanInstrumentHost.svelte';
   import RxAudioSurface from '../../semantic/RxAudioSurface.svelte';
-  import { enableSquelchAudio } from '$lib/runtime/adapters/audio-adapter';
   import RxAudioInstrumentHost from '../../semantic/RxAudioInstrumentHost.svelte';
   import type { RxAudioFiniteLayout } from '../../semantic/rx-audio-instruments';
   import RxTxSurface from '../../semantic/RxTxSurface.svelte';
@@ -2059,9 +2058,6 @@
     onReceiverAfLevelChange={rxAudioIntents.onReceiverAfLevelChange}
     {receiverAfLevelFeedback}
     onMonitorModeChange={(mode) => rxAudioIntents.onMonitorModeChange(mode)}
-    squelchAudio={runtime.state?.squelchAudio}
-    squelchAudioSession={`${runtime.controlSession.epoch}:${runtime.state?.providerGeneration}`}
-    onEnableSquelchAudio={enableSquelchAudio}
     onFocusChange={(focus) => routingIntents.onFocusChange(focus)}
     onSplitStereoChange={(split) => routingIntents.onSplitStereoChange(split)}
     routingGains={rxAudioRoutingGains}
