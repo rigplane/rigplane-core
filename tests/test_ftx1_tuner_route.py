@@ -22,6 +22,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
 )
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.radio_poller import CommandQueue
 from test_managed_tx_authority import authority as make_authority
 from test_web_ptt_readonly import _make_handler
@@ -69,7 +70,10 @@ async def test_same_route_off_readback_restore(src: int, path: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_managed_handler_admits_off_and_rejects_positive_during_tx() -> None:
+@pytest.mark.timeout(30)
+async def test_managed_handler_admits_off_and_rejects_positive_during_tx(
+    virtual_clock: VirtualClock,
+) -> None:
     radio = radio_with_answer("AC101")
     managed, *_ = make_authority()
     handler, _ = _make_handler(radio=radio, authority=managed)
@@ -85,7 +89,15 @@ async def test_managed_handler_admits_off_and_rejects_positive_during_tx() -> No
         pending = asyncio.create_task(
             handler._enqueue_command("set_tuner_status", {"value": value})
         )
-        await queue.wait(timeout=0.1)
+        # MOR-4075: the enqueue runs on this same loop, so settle it on virtual
+        # time, then wait for the entry as a real event with a generous bound
+        # instead of a wall-clock queue timeout.
+        await virtual_clock.elapse(0)
+        await await_until(
+            lambda: queue.has_commands,
+            timeout=30.0,
+            description="the tuner command reaching the queue",
+        )
         await poller._drain_commands()
         return await pending
 
