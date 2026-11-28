@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from rigplane.audio_bus import AudioBus
 from rigplane.radio_protocol import AudioCapable
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import AudioCodec
 from rigplane.web.handlers import AudioBroadcaster, AudioHandler
 from rigplane.web.handlers.audio import DEGRADE_WINDOW_S
@@ -28,14 +29,6 @@ from rigplane.ws import WebSocketConnection
 
 # 20 ms @ 48 kHz mono s16le.
 PCM_PAYLOAD = b"\x01\x02" * 960
-
-
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 1000.0
-
-    def __call__(self) -> float:
-        return self.now
 
 
 class _FakeTranscoder:
@@ -61,23 +54,53 @@ def _make_ws() -> MagicMock:
     return ws
 
 
-async def _inject(bus: AudioBus) -> None:
-    pkt = MagicMock()
-    pkt.data = PCM_PAYLOAD
-    bus._on_opus_packet(pkt)
-    await asyncio.sleep(0.1)
+async def _inject(
+    bus: AudioBus, handler: AudioHandler, payload: bytes = PCM_PAYLOAD, count: int = 1
+) -> None:
+    """Feed ``count`` radio packets and wait for the relay loop to fan them out.
+
+    The relay counter ``broadcaster._seq`` advances once per processed
+    packet, so it — not a wall-time sleep — is the deterministic delivery
+    signal. Any adaptive switch the relay iterations fired settles its
+    fire-and-forget ``audio_format`` ack before returning.
+    """
+    broadcaster = handler._broadcaster
+    assert broadcaster is not None
+    seq = broadcaster._seq
+    for _ in range(count):
+        pkt = MagicMock()
+        pkt.data = payload
+        bus._on_opus_packet(pkt)
+    await await_until(
+        lambda: broadcaster._seq >= seq + count,
+        description="relay loop to fan out the injected frames",
+    )
+    await await_until(
+        lambda: not broadcaster._ack_tasks,
+        description="adaptive audio_format ack delivery",
+    )
 
 
-async def _storm(handler: AudioHandler, clock: _Clock) -> None:
-    """Sustained degradation evidence past DEGRADE_WINDOW_S."""
+async def _storm(handler: AudioHandler, clock: VirtualClock) -> None:
+    """Sustained degradation evidence past DEGRADE_WINDOW_S.
+
+    Three rising ``underruns`` reports with the virtual clock advanced
+    1.5 s after each — the same evidence timestamps as before, now on
+    the shared ``VirtualClock``. The controller decision is synchronous;
+    the ack drain keeps the fire-and-forget ``audio_format`` ack
+    deterministic.
+    """
     underruns = 0
     elapsed = 0.0
     while elapsed <= DEGRADE_WINDOW_S:
         underruns += 1
         await handler._handle_control({"type": "audio_stats", "underruns": underruns})
-        clock.now += 1.5
+        await await_until(
+            lambda: not handler._broadcaster._ack_tasks,
+            description="adaptive audio_format ack delivery",
+        )
+        clock.advance(1.5)
         elapsed += 1.5
-    await asyncio.sleep(0)
 
 
 class TestT1aLosslessPathUnderAdaptation:
@@ -90,7 +113,7 @@ class TestT1aLosslessPathUnderAdaptation:
         WS client only."""
         radio, bus = _make_radio()
         broadcaster = AudioBroadcaster(radio, adaptive_egress=True)
-        clock = _Clock()
+        clock = VirtualClock(start=1000.0)
         broadcaster._adaptive_monotonic = clock
 
         tap_frames: list[bytes] = []
@@ -110,10 +133,10 @@ class TestT1aLosslessPathUnderAdaptation:
             side_effect=_factory,
         ):
             await handler._start_rx(preferred_rx_codec=AUDIO_CODEC_OPUS)
-            await _inject(bus)  # healthy: PCM16, no encoder anywhere
+            await _inject(bus, handler)  # healthy: PCM16, no encoder anywhere
             assert constructed == []
             await _storm(handler, clock)  # controller flips WS client → Opus
-            await _inject(bus)
+            await _inject(bus, handler)
 
         ws_client_id = id(handler._frame_queue)
         assert broadcaster._client_adaptive[ws_client_id].codec == AUDIO_CODEC_OPUS
@@ -146,7 +169,7 @@ class TestT1aLosslessPathUnderAdaptation:
             "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
         ) as factory:
             await handler._start_rx(preferred_rx_codec=AUDIO_CODEC_OPUS)
-            await _inject(bus)
+            await _inject(bus, handler)
 
         factory.assert_not_called()
         assert broadcaster._client_opus_transcoders == {}

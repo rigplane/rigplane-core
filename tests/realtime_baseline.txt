@@ -1,7 +1,5 @@
 # Tests that still depend on the real clock (MOR-4075). This file may only shrink:
 # convert a test, then delete its line. New real-clock tests are not allowed here.
-tests/contracts/test_adaptive_egress_conformance.py::TestT1aLosslessPathUnderAdaptation.test_bridge_and_taps_get_no_encoder_during_adaptive_switch
-tests/contracts/test_adaptive_egress_conformance.py::TestT1aLosslessPathUnderAdaptation.test_no_encoder_constructed_while_links_healthy
 tests/contracts/test_audio_transport_conformance.py::test_bridge_legacy_radio_keeps_pcm_path
 tests/contracts/test_audio_transport_conformance.py::test_bridge_uses_neutral_tx_surface
 tests/integration/test_dsp_levels_integration.py::TestAfMute.test_af_mute_boundary_on
