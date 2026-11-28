@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio
 from rigplane_testkit.icom import simulator as simulator_module
 
@@ -98,10 +98,10 @@ def _ayt() -> bytes:
     return bytes(_header(0x10, _PT_ARE_YOU_THERE))
 
 
-def _ping() -> bytes:
-    pkt = _header(0x15, _PT_PING, seq=7)
+def _ping(seq: int = 7, stamp: bytes = b"\x01\x02\x03\x04") -> bytes:
+    pkt = _header(0x15, _PT_PING, seq=seq)
     pkt[0x10] = 0x00  # request flag
-    pkt[0x11:0x15] = b"\x01\x02\x03\x04"  # timestamp to echo
+    pkt[0x11:0x15] = stamp  # timestamp to echo
     return bytes(pkt)
 
 
@@ -206,6 +206,102 @@ def _scope_simulator_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) 
     monkeypatch.setattr(simulator_module, "asyncio", asyncio)
 
 
+_EVENT_TIMEOUT_S = 5.0  # real-time bound for a stuck run, not the expected wait
+
+
+async def _recv_event(client: _UdpClient, description: str) -> bytes:
+    """Wait for the next datagram as a real event (shared ``await_until``).
+
+    ``recv``'s ``wait_for`` deadline runs on the virtual loop clock once the
+    virtual clock is installed, so a missing reply would hang until the 30 s
+    watchdog; this waits on real time with a named bound instead.
+    """
+    await await_until(
+        lambda: not client.queue.empty(),
+        timeout=_EVENT_TIMEOUT_S,
+        description=description,
+    )
+    return client.queue.get_nowait()
+
+
+async def _recv_reply_event(
+    client: _UdpClient, request: bytes, description: str
+) -> bytes:
+    """``_recv_reply`` over real-event waits: skip the LAN CI-V echo."""
+    while True:
+        pkt = await _recv_event(client, description)
+        if not _is_echo_of(pkt, request):
+            return pkt
+
+
+def _watch_ingress(
+    monkeypatch: pytest.MonkeyPatch, server: MockIcomRadio
+) -> dict[str, int]:
+    """Count datagrams the simulator loop has taken from each socket.
+
+    Test-only observation of the harness mock (its code is untouched): the
+    funnel ``MockIcomRadio._on_packet`` runs on the simulator loop and, with
+    no fault plan installed, processes each datagram synchronously down to
+    the reply's ``sendto``. Once the count for a probe has moved, the probe
+    was handled and any reply to it is already in the kernel on its way back.
+    """
+    ingress = {"ctrl": 0, "civ": 0, "audio": 0}
+    taken = server._on_packet
+
+    def counted(data: bytes, addr, label: str, proto) -> None:
+        try:
+            taken(data, addr, label, proto)
+        finally:
+            ingress[label] = ingress.get(label, 0) + 1
+
+    monkeypatch.setattr(server, "_on_packet", counted)
+    return ingress
+
+
+async def _send_probe(
+    client: _UdpClient,
+    ingress: dict[str, int],
+    data: bytes,
+    port: int,
+    label: str,
+    description: str,
+) -> None:
+    """Send one probe and wait (a real event) until the simulator took it.
+
+    Polling never advances the installed virtual clock, so the phase the
+    probe was sent in still holds when this returns: a silence observation
+    started afterwards covers the probe's whole response window instead of
+    racing its kernel delivery.
+    """
+    before = ingress[label]
+    client.send(data, port)
+    await await_until(
+        lambda: ingress[label] > before,
+        timeout=_EVENT_TIMEOUT_S,
+        description=description,
+    )
+
+
+async def _settle_real_io(rounds: int = 4) -> None:
+    """Pump real socket I/O without moving the virtual clock.
+
+    ``await_until`` on a virtual loop parks on real time between loop turns,
+    so a few never-true polls give the kernel a real moment to deliver a
+    datagram the simulator already sent. Uses only the shared wait: no sleeps
+    or timeouts are authored here.
+    """
+    seen = 0
+
+    def _turn() -> bool:
+        nonlocal seen
+        seen += 1
+        return seen > rounds
+
+    await await_until(
+        _turn, timeout=_EVENT_TIMEOUT_S, description="real socket I/O to settle"
+    )
+
+
 async def _expect_silence_on_clock(
     client: _UdpClient, clock: VirtualClock, duration: float = 0.3
 ) -> None:
@@ -214,11 +310,21 @@ async def _expect_silence_on_clock(
     The ``wait_for`` inside ``expect_silence`` only fires when the clock
     moves, so advance exactly the watched duration while it watches: a
     stray datagram still fails the assertion, and nothing else observes
-    more or less silence than the wall-clock version did.
+    more or less silence than the wall-clock version did. Callers first
+    establish via ``_send_probe`` that the simulator took the probe, so the
+    watched window covers its response. Afterwards a real I/O barrier gives
+    a reply sent just before (or during) the elapse a real moment to land,
+    and anything arriving that late still fails the silence verdict instead
+    of reaching a later receive or a closed socket unobserved.
     """
     probe = asyncio.ensure_future(client.expect_silence(duration))
     await clock.elapse(duration)
     await probe
+    await _settle_real_io()
+    late = []
+    while not client.queue.empty():
+        late.append(client.queue.get_nowait())
+    assert not late, f"expected silence, received {len(late)} late datagram(s)"
 
 
 def _is_echo_of(pkt: bytes, request: bytes) -> bool:
@@ -411,14 +517,15 @@ async def test_reboot_drops_session_then_busy_then_recovers(
     server, client, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ):
     _scope_simulator_time(monkeypatch, virtual_clock)
+    ingress = _watch_ingress(monkeypatch, server)
     # Phase 1 — clean login and conninfo before the reboot.
     client.send(_login(), server.control_port)
-    login1 = await client.recv()
+    login1 = await _recv_event(client, "the pre-reboot login reply")
     assert len(login1) == 0x60
     assert struct.unpack_from("<I", login1, 0x30)[0] == 0  # error OK
     token1 = struct.unpack_from("<I", login1, 0x1C)[0]
     client.send(_conninfo(), server.control_port)
-    status = await client.recv()
+    status = await _recv_event(client, "the pre-reboot conninfo status")
     assert struct.unpack_from(">H", status, 0x42)[0] == server.civ_port
 
     # Reboot: down [+0.2, +1.6], busy [+1.6, +2.8] — every probe below keeps
@@ -429,24 +536,31 @@ async def test_reboot_drops_session_then_busy_then_recovers(
     # Phase 2 — powered off: discovery goes unanswered. Probe at +0.75; the
     # 0.3 s silence observation ends at +1.05, still ≥0.5 s inside the window.
     await virtual_clock.elapse(0.75)
-    client.send(_ayt(), server.control_port)
+    await _send_probe(
+        client,
+        ingress,
+        _ayt(),
+        server.control_port,
+        "ctrl",
+        "the simulator taking the down-window discovery probe",
+    )
     await _expect_silence_on_clock(client, virtual_clock)
 
     # Phase 3 — busy window: conninfo rejected previous-session-active.
     await virtual_clock.elapse(max(0.0, 2.2 - (virtual_clock() - t0)))
     client.send(_conninfo(), server.control_port)
-    busy = await client.recv()
+    busy = await _recv_event(client, "the busy-window conninfo reject")
     assert struct.unpack_from("<I", busy, 0x30)[0] == _ERR_PREV_SESSION_ACTIVE
     assert struct.unpack_from(">H", busy, 0x42)[0] == 0
 
     # Phase 4 — recovered: fresh conninfo and a login with a rotated token.
     await virtual_clock.elapse(max(0.0, 3.3 - (virtual_clock() - t0)))
     client.send(_conninfo(), server.control_port)
-    status2 = await client.recv()
+    status2 = await _recv_event(client, "the recovered conninfo status")
     assert struct.unpack_from("<I", status2, 0x30)[0] == 0
     assert struct.unpack_from(">H", status2, 0x42)[0] == server.civ_port
     client.send(_login(), server.control_port)
-    login2 = await client.recv()
+    login2 = await _recv_event(client, "the post-reboot login reply")
     token2 = struct.unpack_from("<I", login2, 0x1C)[0]
     assert token2 != token1
     assert server.reboot_count == 1
@@ -460,9 +574,10 @@ async def test_keepalive_silence_stops_ping_replies_but_keeps_receiving(
     monkeypatch: pytest.MonkeyPatch,
 ):
     _scope_simulator_time(monkeypatch, virtual_clock)
+    ingress = _watch_ingress(monkeypatch, server)
     # Baseline: pings are answered (ptype 0x07, reply flag 0x01).
     client.send(_ping(), server.control_port)
-    reply = await client.recv()
+    reply = await _recv_event(client, "the baseline ping reply")
     assert struct.unpack_from("<H", reply, 4)[0] == _PT_PING
     assert reply[0x10] == 0x01
 
@@ -474,18 +589,31 @@ async def test_keepalive_silence_stops_ping_replies_but_keeps_receiving(
 
     # Still receiving: discovery is answered inside the silence window.
     client.send(_ayt(), server.control_port)
-    assert struct.unpack_from("<H", await client.recv(), 4)[0] == _PT_I_AM_HERE
+    discovery = await _recv_event(client, "the in-window discovery reply")
+    assert struct.unpack_from("<H", discovery, 4)[0] == _PT_I_AM_HERE
 
     # But ping replies are suppressed (observation ends ~+1.0, margin 0.8 s).
-    client.send(_ping(), server.control_port)
+    # The post-window recovery ping below carries its own sequence number and
+    # timestamp, so a late reply to this probe cannot masquerade as recovery:
+    # its bytes would fail the identity assertions there.
+    await _send_probe(
+        client,
+        ingress,
+        _ping(),
+        server.control_port,
+        "ctrl",
+        "the simulator taking the silence-window ping",
+    )
     await _expect_silence_on_clock(client, virtual_clock)
 
     # After the window, pings are answered again (+2.3, 0.5 s past the edge).
     await virtual_clock.elapse(max(0.0, 2.3 - (virtual_clock() - t0)))
-    client.send(_ping(), server.control_port)
-    reply = await client.recv()
+    client.send(_ping(seq=8, stamp=b"\x05\x06\x07\x08"), server.control_port)
+    reply = await _recv_event(client, "the post-window ping reply")
     assert struct.unpack_from("<H", reply, 4)[0] == _PT_PING
     assert reply[0x10] == 0x01
+    assert struct.unpack_from("<H", reply, 6)[0] == 8
+    assert reply[0x11:0x15] == b"\x05\x06\x07\x08"
 
 
 @pytest.mark.timeout(30)
@@ -495,16 +623,19 @@ async def test_reboot_fences_stale_client_until_fresh_open(
     """After a reboot the radio shuts out the pre-reboot client: its CI-V data
     and pings get silence until it completes a fresh OpenClose(open)."""
     _scope_simulator_time(monkeypatch, virtual_clock)
+    ingress = _watch_ingress(monkeypatch, server)
     # Log in, open the data port, and confirm the client is served.
     client.send(_login(), server.control_port)
-    await client.recv()
+    await _recv_event(client, "the pre-reboot login reply")
     client.send(_conninfo(), server.control_port)
-    await client.recv()
+    await _recv_event(client, "the pre-reboot conninfo status")
     client.send(_openclose(), server.civ_port)
-    await client.recv()  # unsolicited CI-V frame on open
+    await _recv_event(client, "the unsolicited CI-V frame on open")
     request = _freq_get()
     client.send(request, server.civ_port)
-    assert _is_freq_reply(await _recv_reply(client, request))
+    assert _is_freq_reply(
+        await _recv_reply_event(client, request, "the pre-reboot frequency reply")
+    )
 
     # Reboot: down [+0.2, +0.8], busy [+0.8, +1.6].
     server.reboot(at=0.2, down_for=0.6, busy_for=0.8)
@@ -513,8 +644,23 @@ async def test_reboot_fences_stale_client_until_fresh_open(
     # The radio is back (probe at +1.3: 0.5 s past the down window), but the
     # stale client is fenced — CI-V data and pings are ignored.
     await virtual_clock.elapse(max(0.0, 1.3 - (virtual_clock() - t0)))
-    client.send(_ping(), server.civ_port)
-    client.send(_freq_get(), server.civ_port)
+    await _send_probe(
+        client,
+        ingress,
+        _ping(),
+        server.civ_port,
+        "civ",
+        "the simulator taking the fenced CI-V ping",
+    )
+    fenced_request = _freq_get()
+    await _send_probe(
+        client,
+        ingress,
+        fenced_request,
+        server.civ_port,
+        "civ",
+        "the simulator taking the fenced CI-V request",
+    )
     await _expect_silence_on_clock(client, virtual_clock)
 
     # A fresh login from a new client succeeds and is served (probe at +2.1:
@@ -526,18 +672,27 @@ async def test_reboot_fences_stale_client_until_fresh_open(
     try:
         await virtual_clock.elapse(max(0.0, 2.1 - (virtual_clock() - t0)))
         fresh.send(_login(), server.control_port)
-        login = await fresh.recv()
+        login = await _recv_event(fresh, "the fresh login reply")
         assert struct.unpack_from("<I", login, 0x30)[0] == 0
         fresh.send(_conninfo(), server.control_port)
-        status = await fresh.recv()
+        status = await _recv_event(fresh, "the fresh conninfo status")
         assert struct.unpack_from(">H", status, 0x42)[0] == server.civ_port
         fresh.send(_openclose(), server.civ_port)
-        await fresh.recv()
+        await _recv_event(fresh, "the fresh unsolicited CI-V frame on open")
         fresh_request = _freq_get()
         fresh.send(fresh_request, server.civ_port)
-        assert _is_freq_reply(await _recv_reply(fresh, fresh_request))
+        assert _is_freq_reply(
+            await _recv_reply_event(fresh, fresh_request, "the fresh frequency reply")
+        )
         # ...while the stale client is still fenced.
-        client.send(_freq_get(), server.civ_port)
+        await _send_probe(
+            client,
+            ingress,
+            _freq_get(),
+            server.civ_port,
+            "civ",
+            "the simulator taking the still-fenced CI-V request",
+        )
         await _expect_silence_on_clock(client, virtual_clock)
     finally:
         fresh.close()
@@ -550,21 +705,33 @@ async def test_reboot_ignores_control_packets_carrying_the_old_token(
     """After a reboot a conninfo carrying the pre-reboot token gets no answer,
     while the same conninfo carrying the token from a fresh login is served."""
     _scope_simulator_time(monkeypatch, virtual_clock)
+    ingress = _watch_ingress(monkeypatch, server)
     client.send(_login(), server.control_port)
-    old_token = struct.unpack_from("<I", await client.recv(), 0x1C)[0]
+    old_token = struct.unpack_from(
+        "<I", await _recv_event(client, "the pre-reboot login reply"), 0x1C
+    )[0]
 
     # Reboot: down [+0.1, +0.4], no busy window.
     server.reboot(at=0.1, down_for=0.3, busy_for=0.0)
     await virtual_clock.elapse(0.9)
 
-    client.send(_conninfo(old_token), server.control_port)
+    await _send_probe(
+        client,
+        ingress,
+        _conninfo(old_token),
+        server.control_port,
+        "ctrl",
+        "the simulator taking the old-token conninfo",
+    )
     await _expect_silence_on_clock(client, virtual_clock)
 
     client.send(_login(), server.control_port)
-    new_token = struct.unpack_from("<I", await client.recv(), 0x1C)[0]
+    new_token = struct.unpack_from(
+        "<I", await _recv_event(client, "the post-reboot login reply"), 0x1C
+    )[0]
     assert new_token != old_token
     client.send(_conninfo(new_token), server.control_port)
-    status = await client.recv()
+    status = await _recv_event(client, "the fresh-token conninfo status")
     assert struct.unpack_from(">H", status, 0x42)[0] == server.civ_port
 
 
