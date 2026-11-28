@@ -95,6 +95,14 @@ def test_fifo_identity_orphan_and_writes():
     [(Icom7610SerialRadio, "IC-7610"), (Ic7300SerialRadio, "IC-7300")],
 )
 async def test_serial_reply_during_drain(radio_cls, model, monkeypatch):
+    """A reply that arrives while the serial drain is gated is accounted.
+
+    The gated section runs on the shared virtual clock (installed after
+    connect: connect's 50 ms initial-state gaps are loop sleeps no elapse
+    could drive mid-connect), so the 0.3 s command deadline cannot expire
+    during a scheduling pause while the drain holds. Only explicit elapse
+    moves the 0.2 s readback settle afterwards.
+    """
     fake = CivSerialFake(model=model)
     entered, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
     release.set()
@@ -120,35 +128,48 @@ async def test_serial_reply_during_drain(radio_cls, model, monkeypatch):
     try:
         await radio.connect()
         assert radio.connected
-        ledger = radio._civ_runtime._ptt_reply_ledger
-        note_reply = ledger.note_reply
+        loop = asyncio.get_running_loop()
+        clock = VirtualClock(start=loop.time())
+        clock.install(loop)
+        try:
+            monkeypatch.setattr(_civ_rx, "time", SimpleNamespace(monotonic=clock))
+            radio._civ_runtime._ptt_ledger = PttReplyLedger(
+                clock=clock, answer_window=radio._civ_get_timeout
+            )
+            ledger = radio._civ_runtime._ptt_reply_ledger
+            note_reply = ledger.note_reply
 
-        def account_reply(frame):
-            entry = note_reply(frame)
-            received.set()
-            return entry
+            def account_reply(frame):
+                entry = note_reply(frame)
+                received.set()
+                return entry
 
-        monkeypatch.setattr(ledger, "note_reply", account_reply)
-        release.clear()
-        task = asyncio.create_task(radio.read_transmit_state())
-        await await_until(
-            entered.is_set, timeout=5.0, description="serial drain gate entered"
-        )
-        await await_until(
-            received.is_set,
-            timeout=5.0,
-            description="PTT reply accounted while drain is gated",
-        )
-        assert not task.done()
-        release.set()
-        await await_until(
-            task.done, timeout=5.0, description="serial PTT readback finishes"
-        )
-        reading = await task
-        assert reading.verified_readback and reading.value is False
-        assert reading.failure is None
-        assert ledger.owed_count == ledger.orphan_count == 0
-        assert ledger.quarantine_until == 0 and ledger.eligible()
+            monkeypatch.setattr(ledger, "note_reply", account_reply)
+            release.clear()
+            task = asyncio.create_task(radio.read_transmit_state())
+            await await_until(
+                entered.is_set, timeout=5.0, description="serial drain gate entered"
+            )
+            await await_until(
+                received.is_set,
+                timeout=5.0,
+                description="PTT reply accounted while drain is gated",
+            )
+            assert not task.done()
+            release.set()
+            # The write finishes, the solicited reply arrives, and the 0.2 s
+            # readback settle fires. The answered 0.3 s command deadline never
+            # comes due, and 0.25 s stays far clear of the 2.0 s quarantine
+            # and the ledger lifetime, so no expiry assertion can flip.
+            await clock.elapse(0.25)
+            assert task.done()
+            reading = await task
+            assert reading.verified_readback and reading.value is False
+            assert reading.failure is None
+            assert ledger.owed_count == ledger.orphan_count == 0
+            assert ledger.quarantine_until == 0 and ledger.eligible()
+        finally:
+            clock.uninstall(loop)
     finally:
         release.set()
         if task is not None:
