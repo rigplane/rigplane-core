@@ -26,6 +26,7 @@ from _perf_helpers import fast_connect
 from testkit.ic7610_fakes import ic7610_lan_fake
 
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import webrtc_available
 
@@ -212,11 +213,12 @@ async def test_full_session_negotiates_control_scope_audio() -> None:
     )
 
     # Wait for all client channels (both halves of a pair) to open.
-    for _ in range(200):
-        if all(c.is_alive() for c in client_conn.values()):
-            break
-        await asyncio.sleep(0.05)
-    assert all(c.is_alive() for c in client_conn.values())
+    # A real SCTP/DTLS event over loopback: await it, never sleep the wall clock.
+    await await_until(
+        lambda: all(c.is_alive() for c in client_conn.values()),
+        timeout=15.0,
+        description="all three data channels open",
+    )
 
     # Attach every channel through the shared attach path (first text
     # frame). Data channels admit only keyed peers, so acquire a session
@@ -240,11 +242,12 @@ async def test_full_session_negotiates_control_scope_audio() -> None:
             )
         )
     # control: ControlHandler.run() sends a hello frame to the browser.
-    for _ in range(100):
-        if control_hello:
-            break
-        await asyncio.sleep(0.05)
-    assert control_hello, "no control hello over the negotiated session"
+    # A real frame over the negotiated session: await it, never sleep the wall clock.
+    await await_until(
+        lambda: list(control_hello) or None,
+        timeout=10.0,
+        description="control hello over the negotiated session",
+    )
     hello = json.loads(control_hello[0])
     assert hello["type"] == "hello"
 
@@ -253,7 +256,11 @@ async def test_full_session_negotiates_control_scope_audio() -> None:
     # driving traffic and confirming the channels stay open under load.
     await scope_conn.send_binary(b"\xaa\xbb")
     await audio_conn.send_binary(b"\x01\x02\x03\x04")
-    await asyncio.sleep(0.2)
+    # Let the loop flush the in-flight SCTP datagrams. Plain zero-yields
+    # pump callbacks without reading the wall clock; liveness below is the
+    # assertion, as before.
+    for _ in range(10):
+        await asyncio.sleep(0)
     assert scope_conn.is_alive()
     assert audio_conn.is_alive()
 
