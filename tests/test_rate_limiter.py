@@ -246,7 +246,7 @@ class TestOverLimit:
             await w.drain()
             first_reply = asyncio.ensure_future(r.read(4096))
             await await_until(
-                first_reply.done, timeout=10.0, description="the allowed reply"
+                first_reply.done, timeout=1.0, description="the allowed reply"
             )
             assert first_reply.result() == _OK_BYTES
 
@@ -256,7 +256,7 @@ class TestOverLimit:
             rejected_reply = asyncio.ensure_future(r.read(4096))
             await await_until(
                 rejected_reply.done,
-                timeout=10.0,
+                timeout=1.0,
                 description="the rate-limited reply",
             )
             assert rejected_reply.result() == b"RPRT -6\n"
@@ -268,7 +268,7 @@ class TestOverLimit:
             retry_reply = asyncio.ensure_future(r.read(4096))
             await await_until(
                 retry_reply.done,
-                timeout=10.0,
+                timeout=1.0,
                 description="the post-window reply",
             )
             assert retry_reply.result() == _OK_BYTES
@@ -304,7 +304,7 @@ class TestWindowReset:
                 allowed_reply = asyncio.ensure_future(r.read(4096))
                 await await_until(
                     allowed_reply.done,
-                    timeout=10.0,
+                    timeout=1.0,
                     description="the allowed reply",
                 )
                 assert allowed_reply.result() == _OK_BYTES
@@ -315,7 +315,7 @@ class TestWindowReset:
             rejected_reply = asyncio.ensure_future(r.read(4096))
             await await_until(
                 rejected_reply.done,
-                timeout=10.0,
+                timeout=1.0,
                 description="the rate-limited reply",
             )
             assert rejected_reply.result() == b"RPRT -6\n"
@@ -329,7 +329,7 @@ class TestWindowReset:
             retry_reply = asyncio.ensure_future(r.read(4096))
             await await_until(
                 retry_reply.done,
-                timeout=10.0,
+                timeout=1.0,
                 description="the post-window reply",
             )
             assert retry_reply.result() == _OK_BYTES
@@ -343,19 +343,31 @@ class TestWindowReset:
 
 
 class TestRateWindowCleanup:
+    @pytest.mark.timeout(30)
     async def test_rate_window_removed_on_disconnect(
         self,
         mock_radio: MagicMock,
         proto: MagicMock,
         handler: MagicMock,
+        virtual_clock: VirtualClock,
     ) -> None:
         """Client's rate window entry is removed after disconnect."""
-        srv = _make_server(mock_radio, proto, handler, rate_limit=5.0)
+        # The installed virtual clock freezes loop.time, so the server's 5 s
+        # idle-timeout wait_for can never fire: only the real EOF-driven
+        # disconnect path (and its finally block) can satisfy the wait below.
+        # Time is never advanced here — cleanup is a real event on real time.
+        srv = _make_server(
+            mock_radio, proto, handler, rate_limit=5.0, clock=virtual_clock
+        )
         async with srv:
             r, w = await _connect(srv)
             w.write(b"f\n")
             await w.drain()
-            await _read(r)
+            first_reply = asyncio.ensure_future(r.read(4096))
+            await await_until(
+                first_reply.done, timeout=1.0, description="the allowed reply"
+            )
+            assert first_reply.result() == _OK_BYTES
 
             # At least one window entry exists while connected.
             assert len(srv._rate_windows) >= 1
