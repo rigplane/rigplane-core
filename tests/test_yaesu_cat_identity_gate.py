@@ -32,7 +32,7 @@ from rigplane.core.radio_protocol import (
 )
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.rig_loader import load_rig
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 
 _RIGS_DIR = Path(__file__).parents[1] / "rigs"
@@ -386,7 +386,9 @@ async def test_connect_resets_identity_to_checking_with_fresh_generation() -> No
     assert radio.connection_identity.status is RadioIdentityStatus.VERIFIED
 
 
+@pytest.mark.timeout(30)
 async def test_reread_reprobes_the_held_port_and_seeds_state_exactly_once(
+    virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _fast_reread(monkeypatch)
@@ -396,13 +398,12 @@ async def test_reread_reprobes_the_held_port_and_seeds_state_exactly_once(
     assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
 
     transport.answers.append("ID0840")
-    assert await await_until(
-        lambda: (
-            radio.connection_identity is not None
-            and radio.connection_identity.status is RadioIdentityStatus.VERIFIED
-        )
-    )
-    await asyncio.sleep(0.05)  # let any stray double completion run
+    # The held port's re-read parks on ``asyncio.sleep`` (loop time), so the
+    # installed virtual clock fires the probe deterministically — no wall wait.
+    await virtual_clock.elapse(0.01)
+    assert radio.connection_identity is not None
+    assert radio.connection_identity.status is RadioIdentityStatus.VERIFIED
+    await virtual_clock.elapse(0.05)  # let any stray double completion run
 
     # Same port: the re-read never reopens the serial port.
     assert transport.connect_calls == 1
