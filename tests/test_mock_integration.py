@@ -7,7 +7,8 @@ local mock server, verifying the connection lifecycle and CI-V commands end-to-e
 from __future__ import annotations
 
 import asyncio
-import time
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -19,11 +20,51 @@ from rigplane.radio import IcomRadio
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.protocol import parse_line
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import Mode
 
 from _helpers import observe_selected_receiver
 from _perf_helpers import fast_connect
 from mock_server import MockIcomRadio
+from rigplane_testkit.icom import simulator as simulator_module
+
+
+async def _elapse_until_done(
+    clock: VirtualClock,
+    task: asyncio.Task[Any],
+    *,
+    budget: float,
+    step: float,
+    description: str,
+) -> None:
+    """Drive ``clock`` until ``task`` finishes (MOR-4075 virtual wait).
+
+    The virtual-clock analogue of :func:`await_until` for work parked on
+    loop timers (CI-V pacing gaps, answer timeouts): real localhost replies
+    are delivered during each :meth:`VirtualClock.elapse` settle, and the
+    timers only a clock advance can fire move with it. ``budget`` bounds a
+    stuck run — never the expected wait — and exhaustion cancels the step
+    task and fails with a clear message instead of hanging the suite.
+    """
+    spent = 0.0
+    try:
+        while not task.done():
+            if spent >= budget:
+                raise AssertionError(
+                    f"{description} did not finish within {budget:g}s "
+                    "of virtual time; something awaits an event only a "
+                    "further elapse or a real event could deliver"
+                )
+            await clock.elapse(step)
+            spent += step
+    except BaseException:  # noqa: BLE001 — must free the orphaned step task
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -270,11 +311,13 @@ class TestAttPreamp:
         """set_preamp should succeed when DIGI-SEL is off (default)."""
         mock_radio.set_digisel(False)
         await connected_radio.set_preamp(1)  # must not raise
-        # fire-and-forget: allow background packet processing to settle
-        for _ in range(20):
-            if mock_radio._preamp == 1:
-                break
-            await asyncio.sleep(0.01)
+        # The mock records the level when its CI-V dispatch runs: a real
+        # event on the shared loop, so wait for it instead of sleeping.
+        await await_until(
+            lambda: mock_radio._preamp == 1,
+            timeout=5.0,
+            description="mock records preamp level 1 after set_preamp",
+        )
         assert mock_radio._preamp == 1
 
 
@@ -284,10 +327,20 @@ class TestAttPreamp:
 
 
 class TestKeepalive:
+    @pytest.mark.timeout(60)
     async def test_stays_connected_over_time(self, connected_radio: IcomRadio) -> None:
-        """Radio stays connected during a short wait (pings should keep it alive)."""
+        """Radio stays connected across keepalive pings (virtual PING_PERIOD)."""
         assert connected_radio.connected
-        await asyncio.sleep(0.3)  # > half ping interval — enough to verify keepalive
+        ping_seq_before = connected_radio._ctrl_transport.ping_seq  # noqa: SLF001
+        async with VirtualClock.on_running_loop() as clock:
+            # Past one PING_PERIOD (0.5 s): the transport's ping timer fires
+            # on the virtual clock while the reply returns on the same loop,
+            # so no wall time passes. Well under the 2 s data watchdog.
+            await clock.elapse(0.6)
+            assert connected_radio.connected
+        # The session survived because a ping actually went out, not because
+        # nothing happened while the clock moved.
+        assert connected_radio._ctrl_transport.ping_seq > ping_seq_before  # noqa: SLF001
         assert connected_radio.connected
 
 
@@ -297,6 +350,7 @@ class TestKeepalive:
 
 
 class TestRefusedReadsDoNotBlockTheQueue:
+    @pytest.mark.timeout(60)
     async def test_refused_menu_reads_settle_fast_and_do_not_delay_set_freq(
         self, mock_radio: MockIcomRadio
     ) -> None:
@@ -328,13 +382,29 @@ class TestRefusedReadsDoNotBlockTheQueue:
                 )
                 for _ in range(6)
             ]
-            started = time.monotonic()
-            results = await asyncio.gather(
-                *(radio._send_civ_raw(frame) for frame in frames),
-                radio.set_freq(14_074_000),
-                return_exceptions=True,
-            )
-            elapsed = time.monotonic() - started
+
+            async def _collect() -> list[Any]:
+                return await asyncio.gather(
+                    *(radio._send_civ_raw(frame) for frame in frames),
+                    radio.set_freq(14_074_000),
+                    return_exceptions=True,
+                )
+
+            async with VirtualClock.on_running_loop() as clock:
+                started = clock()
+                step_task = asyncio.create_task(_collect())
+                # The gather parks on loop timers (CI-V pacing, answer
+                # timeouts) that only an elapse fires, while the NAKs and
+                # the set ACK arrive as real localhost I/O each settle.
+                await _elapse_until_done(
+                    clock,
+                    step_task,
+                    budget=2.0,
+                    step=0.05,
+                    description="six refused reads plus the queued set_freq",
+                )
+                results = step_task.result()
+                elapsed = clock() - started
         finally:
             await radio.disconnect()
 
@@ -369,7 +439,10 @@ class TestDisconnect:
 
 class TestRigctldMirrorFallback:
     async def test_get_freq_does_not_write_stale_mirror_into_state_store(
-        self, connected_radio: IcomRadio, mock_radio: MockIcomRadio
+        self,
+        connected_radio: IcomRadio,
+        mock_radio: MockIcomRadio,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A rigctld ``f`` served from the mirror leaves the store untouched.
 
@@ -379,6 +452,14 @@ class TestRigctldMirrorFallback:
         mirror value must not be re-stamped into the store as a fresh
         ``state_poller`` observation.
         """
+        # Both wall reads in this scenario come from one virtual clock: the
+        # simulator's stall window (its module ``time``) and the explicit
+        # ``now`` the store is aged with. Scoping ``time`` alone — not the
+        # simulator's ``asyncio`` — keeps its background loops on real
+        # pacing; nothing here waits on a timer, so the loop stays real too
+        # and the clock is only ever read, never advanced.
+        clock = VirtualClock(start=1000.0)
+        monkeypatch.setattr(simulator_module, "time", SimpleNamespace(monotonic=clock))
         await connected_radio.set_freq(7_074_000)
         assert await connected_radio.get_freq() == 7_074_000
         # The CI-V read populated both the mirror and the canonical store.
@@ -392,7 +473,7 @@ class TestRigctldMirrorFallback:
         assert freq_fields
 
         mock_radio.stall_for(2.0)
-        store.mark_stale_due(now=time.monotonic() + 60.0)
+        store.mark_stale_due(now=clock() + 60.0)
         stale_before = [
             field
             for field in store.snapshot().fields
