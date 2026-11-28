@@ -95,7 +95,7 @@ async def test_backstop_forced_exit_skips_stdio_flush(clock: VirtualClock) -> No
             # The bound (0 s) plus the forced-exit grace (3 s), with margin.
             await clock.elapse(4.0)
             await await_until(
-                exit_mock.called,
+                lambda: exit_mock.called,
                 timeout=5.0,
                 description="the backstop forced exit",
             )
