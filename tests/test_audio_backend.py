@@ -23,6 +23,7 @@ from rigplane.audio.backend import (
     TxStream,
     TxStreamHealth,
 )
+from rigplane.testing.timing import VirtualClock
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1231,15 +1232,23 @@ class TestPortAudioBackendDeps:
 
         await stream.stop()
 
+    @pytest.mark.timeout(30)
     @pytest.mark.asyncio()
     async def test_portaudio_tx_callback_consumes_realtime_without_blocking_write(
         self,
+        virtual_clock: VirtualClock,
     ) -> None:
         """TX-to-radio streams (``playout="immediate"``) keep the free-running
         ring: the callback consumes frames in real time with the exact
         bit-copy path, and a fully queued second drains to empty — the
         pre-MOR-4013 behaviour, byte-identical. The adaptive variant of this
         test lives in TestPortAudioTxFillTargetAndDrift.
+
+        The enqueue bound is virtual: writes enqueue into the ring without
+        parking on a timer, so the 0.25 s budget can only be spent by code
+        that awaits virtual time (a blocking-write regression hangs the
+        virtual loop and trips the real watchdog instead of flaking on a
+        loaded runner).
         """
         created: list[object] = []
 
@@ -1508,8 +1517,16 @@ class TestPortAudioBackendDeps:
         assert health.underrun_events == 1
         assert health.refill_events == 0
 
+    @pytest.mark.timeout(30)
     @pytest.mark.asyncio()
-    async def test_portaudio_tx_stop_closes_without_drain_wait(self) -> None:
+    async def test_portaudio_tx_stop_closes_without_drain_wait(
+        self, virtual_clock: VirtualClock
+    ) -> None:
+        # The stop bound is virtual: stop() closes the handle synchronously
+        # without parking on a timer, so the 0.05 s budget can only be spent
+        # by code that awaits virtual time (a drain-wait regression hangs
+        # the virtual loop and trips the real watchdog instead of flaking
+        # on a loaded runner).
         created: list[object] = []
 
         class FakeSd:
