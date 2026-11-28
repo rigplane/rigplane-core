@@ -11,6 +11,7 @@ from rigplane.audio.lan_stream import AudioStream, MAX_AUDIO_PAYLOAD, TX_IDENT
 from rigplane.audio_bridge import AudioBridge, FRAME_BYTES, SAMPLES_PER_FRAME
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import AudioCodec
 
 from _audio_pipeline_helpers import (
@@ -34,7 +35,9 @@ class _RecordingAudioTransport:
         raise TimeoutError
 
 
-async def test_bridge_tx_pipeline_sends_raw_pcm_when_tx_codec_is_pcm() -> None:
+async def test_bridge_tx_pipeline_sends_raw_pcm_when_tx_codec_is_pcm(
+    virtual_clock: VirtualClock,
+) -> None:
     transport = _RecordingAudioTransport()
     radio = IcomRadio(
         "192.0.2.10", username="u", password="p", timeout=0.05, model="IC-7610"
@@ -71,7 +74,12 @@ async def test_bridge_tx_pipeline_sends_raw_pcm_when_tx_codec_is_pcm() -> None:
     try:
         for _ in range(frame_count):
             backend.rx_streams[0].inject_frame(tone_frame)
-            await asyncio.sleep(0.01)
+            await virtual_clock.elapse(0.01)
+        await await_until(
+            lambda: transport.send_tracked.await_count >= frame_count * 2,
+            timeout=5.0,
+            description="the TX pipeline to deliver every injected frame",
+        )
     finally:
         await bridge.stop()
         radio._connected = False
