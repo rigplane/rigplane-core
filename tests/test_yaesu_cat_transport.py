@@ -20,6 +20,7 @@ from rigplane.backends.yaesu_cat.transport import (
     CatGarbledFrameError,
 )
 from rigplane.core.priority_exchange import ExchangeTier
+from rigplane.testing.timing import await_until
 
 
 class FakeStreamReader:
@@ -79,6 +80,17 @@ class BlockingFirstDrainWriter(FakeStreamWriter):
             await self.release_first_drain.wait()
             if self._fail_first:
                 raise OSError("first provider write failed")
+
+
+def _parked_gate_waiters(transport: YaesuCatTransport) -> int:
+    """Number of exchanges parked in the transport gate queue.
+
+    The active exchange holds the gate while blocked on the test's release
+    event, so parked waiters only accumulate: waiting for the exact count
+    is how a test knows every spawned exchange reached the gate before the
+    test releases the active frame.
+    """
+    return sum(len(queue) for queue in transport._exchange_gate._waiters.values())
 
 
 @pytest.fixture
@@ -246,6 +258,7 @@ class TestYaesuCatTransport:
         assert transport.stats.timeouts == 0
         assert transport.stats.writes == (0 if failure_stage == "writer-drain" else 1)
 
+    @pytest.mark.timeout(60)
     async def test_urgent_write_waits_for_active_frame_then_overtakes_ordinary_fifo(
         self,
         mock_serial_connection: Any,
@@ -262,25 +275,34 @@ class TestYaesuCatTransport:
         monkeypatch.setattr(transport, "readline", AsyncMock(return_value="MD02"))
 
         active = asyncio.create_task(transport.write("FA000000001;"))
-        await asyncio.wait_for(writer.first_drain_entered.wait(), 1)
+        await await_until(
+            lambda: writer.first_drain_entered.is_set(),
+            timeout=10.0,
+            description="the active frame reaching the wire",
+        )
         ordinary_query = asyncio.create_task(transport.query("MD0;"))
         ordinary_write = asyncio.create_task(transport.write("FB000000002;"))
-        await asyncio.sleep(0)
+        await await_until(
+            lambda: _parked_gate_waiters(transport) == 2,
+            timeout=10.0,
+            description="both ordinary exchanges parking behind the active frame",
+        )
         urgent_off = asyncio.create_task(
             transport.write("TX0;", tier=ExchangeTier.URGENT)
         )
         urgent_on = asyncio.create_task(
             transport.write("TX1;", tier=ExchangeTier.URGENT)
         )
-        await asyncio.sleep(0)
+        await await_until(
+            lambda: _parked_gate_waiters(transport) == 4,
+            timeout=10.0,
+            description="both urgent exchanges parking behind the ordinary ones",
+        )
 
         assert writer.written == [b"FA000000001;"]
         writer.release_first_drain.set()
-        await asyncio.wait_for(
-            asyncio.gather(
-                active, ordinary_query, ordinary_write, urgent_off, urgent_on
-            ),
-            1,
+        await asyncio.gather(
+            active, ordinary_query, ordinary_write, urgent_off, urgent_on
         )
 
         assert writer.written == [
@@ -291,6 +313,7 @@ class TestYaesuCatTransport:
             b"FB000000002;",
         ]
 
+    @pytest.mark.timeout(60)
     async def test_cancelled_urgent_waiter_releases_ordinary_exchange(
         self,
         mock_serial_connection: Any,
@@ -306,25 +329,37 @@ class TestYaesuCatTransport:
         monkeypatch.setattr(transport, "_drain_responses", AsyncMock(return_value=0))
 
         active = asyncio.create_task(transport.write("FA000000001;"))
-        await asyncio.wait_for(writer.first_drain_entered.wait(), 1)
+        await await_until(
+            lambda: writer.first_drain_entered.is_set(),
+            timeout=10.0,
+            description="the active frame reaching the wire",
+        )
         cancelled = asyncio.create_task(
             transport.write("TX0;", tier=ExchangeTier.FORCE_RELEASE)
         )
         abort = asyncio.create_task(transport.write("KY;", tier=ExchangeTier.ABORT))
         ordinary = asyncio.create_task(transport.write("FB000000002;"))
-        await asyncio.sleep(0)
+        await await_until(
+            lambda: _parked_gate_waiters(transport) == 3,
+            timeout=10.0,
+            description="all three waiters parking behind the active frame",
+        )
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await cancelled
-        await asyncio.sleep(0)
+        await await_until(
+            lambda: _parked_gate_waiters(transport) == 2,
+            timeout=10.0,
+            description="the cancelled waiter leaving the gate queue",
+        )
 
         # Cancelling a queued higher-tier waiter must not release the active
         # exchange or let any later waiter interleave with its wire frame.
         assert writer.written == [b"FA000000001;"]
 
         writer.release_first_drain.set()
-        await asyncio.wait_for(asyncio.gather(active, abort, ordinary), 1)
-        await asyncio.wait_for(transport.write("FC000000003;"), 1)
+        await asyncio.gather(active, abort, ordinary)
+        await transport.write("FC000000003;")
 
         assert writer.written == [
             b"FA000000001;",
@@ -333,6 +368,7 @@ class TestYaesuCatTransport:
             b"FC000000003;",
         ]
 
+    @pytest.mark.timeout(60)
     async def test_force_release_overtakes_queued_aborts_after_provider_failure(
         self,
         mock_serial_connection: Any,
@@ -348,26 +384,35 @@ class TestYaesuCatTransport:
         monkeypatch.setattr(transport, "_drain_responses", AsyncMock(return_value=0))
 
         active = asyncio.create_task(transport.write("FA000000001;"))
-        await asyncio.wait_for(writer.first_drain_entered.wait(), 1)
+        await await_until(
+            lambda: writer.first_drain_entered.is_set(),
+            timeout=10.0,
+            description="the active frame reaching the wire",
+        )
         stop_cw = asyncio.create_task(transport.write("KY;", tier=ExchangeTier.ABORT))
         stop_tune = asyncio.create_task(
             transport.write("AC000;", tier=ExchangeTier.ABORT)
         )
         late_on = asyncio.create_task(transport.write("TX1;"))
-        await asyncio.sleep(0)
+        await await_until(
+            lambda: _parked_gate_waiters(transport) == 3,
+            timeout=10.0,
+            description="both aborts and the late write parking behind the active frame",
+        )
         force_off = asyncio.create_task(
             transport.write("TX0;", tier=ExchangeTier.FORCE_RELEASE)
         )
-        await asyncio.sleep(0)
+        await await_until(
+            lambda: _parked_gate_waiters(transport) == 4,
+            timeout=10.0,
+            description="the force release parking behind the queued exchanges",
+        )
 
         assert writer.written == [b"FA000000001;"]
         writer.release_first_drain.set()
         with pytest.raises(CatTransportError, match="first provider write failed"):
             await active
-        await asyncio.wait_for(
-            asyncio.gather(force_off, stop_cw, stop_tune, late_on),
-            1,
-        )
+        await asyncio.gather(force_off, stop_cw, stop_tune, late_on)
 
         assert writer.written == [
             b"FA000000001;",

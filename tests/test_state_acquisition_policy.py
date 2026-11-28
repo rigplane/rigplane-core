@@ -2157,7 +2157,7 @@ def test_ic705_declares_fm_absent_reads() -> None:
         assert acquisition.policy_for(path).available_when == (clause,), path
 
 
-def test_available_when_is_declared_only_where_a_probe_established_it() -> None:
+def test_available_when_is_declared_only_for_documented_fields() -> None:
     """Loading every shipped profile turns up exactly these declarations."""
 
     declared: set[tuple[str, str]] = set()
@@ -2185,9 +2185,19 @@ def test_available_when_is_declared_only_where_a_probe_established_it() -> None:
         ("FTX-1", "receiver.main.operator_controls.manual_notch_freq"),
         # MOR-4795 bench route: RI0 supplies MAIN's status in single receive.
         ("FTX-1", "receiver.main.operator_toggles.dcd"),
+        # FTX-1 OM 2506E p.9 excludes RF gain in analog FM modes.
+        ("FTX-1", "receiver.main.operator_controls.rf_gain"),
+        ("FTX-1", "receiver.sub.operator_controls.rf_gain"),
+        # MOR-4875: BC00 left BC0 reporting ON in FM and toggled in USB.
+        ("FTX-1", "receiver.main.operator_toggles.auto_notch"),
+        # Each BP toggle shares the FM restriction of its receiver's
+        # existing notch-position policy.
+        ("FTX-1", "receiver.main.operator_toggles.manual_notch"),
         ("FTX-1", "receiver.sub.active.freq_mode.filter_width"),
         ("FTX-1", "receiver.sub.active.freq_mode.filter_width_radio_default"),
         ("FTX-1", "receiver.sub.operator_controls.manual_notch_freq"),
+        ("FTX-1", "receiver.sub.operator_toggles.auto_notch"),
+        ("FTX-1", "receiver.sub.operator_toggles.manual_notch"),
         # FT-991A: the four TX meters take the FTX-1 tx_only PTT gate as
         # profile policy. No probe ran on one (fidelity-C sim profile, no
         # hardware capture yet), but the gate is structural, not probed:
@@ -2390,12 +2400,22 @@ def test_ftx1_gates_nothing_on_dual_receive() -> None:
         FieldPath.active("sub", "freq_mode", "mode"),
         FieldPath.receiver("sub", "meters", "s_meter"),
         FieldPath.receiver("sub", "operator_controls", "af_level"),
-        FieldPath.receiver("sub", "operator_controls", "rf_gain"),
         FieldPath.receiver("sub", "operator_controls", "squelch"),
         FieldPath.receiver("sub", "operator_controls", "repeater_shift"),
     )
     for path in sub_paths:
         assert acquisition.policy_for(path).available_when == (), path
+
+    # FTX-1 OM 2506E p.9 excludes RF gain in analog FM. The SUB policy
+    # depends only on SUB mode, including in single receive.
+    sub_rf_gain = FieldPath.receiver("sub", "operator_controls", "rf_gain")
+    assert acquisition.policy_for(sub_rf_gain).available_when == (
+        AvailabilityClause(
+            field=FieldPath.active("sub", "freq_mode", "mode"),
+            operator="not_in",
+            value=("FM", "FM-N", "DATA-FM", "DATA-FM-N"),
+        ),
+    )
 
     # dual_watch is still polled: the web state publishes it for display
     # (tests/test_web_server_coverage.py asserts the ``dualWatch`` key).

@@ -224,8 +224,7 @@ def _bench_radio_on_wire(
 
 
 def _single_receive_store() -> StateStore:
-    """The bench condition: dual receive (``FR``) observed OFF and SUB in USB
-    (the probe's mode), so the SUB notch-freq clause resolves permissively."""
+    """The bench condition: FR observed OFF and both receivers in USB."""
     store = StateStore()
     store.apply(
         Observation(
@@ -235,14 +234,16 @@ def _single_receive_store() -> StateStore:
             timestamp_monotonic=0.0,
         )
     )
-    store.apply(
-        Observation(
-            path=FieldPath.active("sub", "freq_mode", "mode"),
-            value="USB",
-            source=SourceMetadata(source="yaesu_poll_response", provider="yaesu_cat"),
-            timestamp_monotonic=0.0,
+    source = SourceMetadata(source="yaesu_poll_response", provider="yaesu_cat")
+    for mode_path in (FieldPath.active("main", "freq_mode", "mode"), _SUB_MODE):
+        store.apply(
+            Observation(
+                path=mode_path,
+                value="USB",
+                source=source,
+                timestamp_monotonic=0.0,
+            )
         )
-    )
     return store
 
 
