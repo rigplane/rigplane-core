@@ -15,7 +15,10 @@ MOR-3251 part 1. Bare asyncio UDP clients against a real ``MockIcomRadio``
 Session-end timing runs on the shared virtual clock
 (``rigplane.testing.timing``): the drop/reboot/keepalive timers are loop
 timers, so ``await virtual_clock.elapse(...)`` fires them with no wall
-time; the UDP round trips stay real I/O through the ``_UdpClient`` helper.
+time; the UDP round trips stay real I/O. Receives use ``await_until`` with
+its default real deadline rather than ``asyncio.wait_for``: on a frozen
+virtual loop a ``wait_for`` bound never expires, so a missing reply would
+stall to the pytest watchdog and a late reply could pass.
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -82,15 +85,61 @@ class _Seq:
         return value
 
 
+async def _recv_soon(client: _UdpClient, timeout: float = 2.0) -> bytes:
+    """Receive one datagram with a REAL deadline (``await_until``).
+
+    ``_UdpClient.recv`` wraps the wait in ``asyncio.wait_for``, whose bound
+    is measured in loop time: on a virtual loop frozen mid-receive it never
+    expires. ``await_until`` keeps a real monotonic deadline while still
+    turning the loop so I/O callbacks run.
+    """
+    got: list[bytes] = []
+
+    def _poll() -> bool:
+        if not client.queue.empty():
+            got.append(client.queue.get_nowait())
+            return True
+        return False
+
+    await await_until(
+        _poll, timeout=timeout, description="a UDP reply from the simulator"
+    )
+    return got[0]
+
+
+async def _recv_reply_soon(
+    client: _UdpClient, request: bytes, timeout: float = 2.0
+) -> bytes:
+    """The radio's reply to ``request`` with a REAL deadline, echo skipped.
+
+    Same consumption contract as ``_recv_reply`` (the LAN CI-V echo is
+    consumed, the first non-echo datagram is the reply), but the 2.0 s bound
+    is real time even on a frozen virtual loop.
+    """
+    got: list[bytes] = []
+
+    def _poll() -> bool:
+        while not client.queue.empty():
+            pkt = client.queue.get_nowait()
+            if not _is_echo_of(pkt, request):
+                got.append(pkt)
+                return True
+            # The LAN echo: consumed, keep polling for the reply itself.
+        return False
+
+    await await_until(_poll, timeout=timeout, description="the simulator's CI-V reply")
+    return got[0]
+
+
 async def _open_stream(client: _UdpClient, server: MockIcomRadio) -> _Seq:
     """Login, claim the session, and open the CI-V stream."""
     client.send(_login(), server.control_port)
-    await client.recv()
+    await _recv_soon(client)
     client.send(_conninfo(), server.control_port)
-    await client.recv()
+    await _recv_soon(client)
     seq = _Seq()
     client.send(_openclose(seq=seq.take()), server.civ_port)
-    await client.recv()  # the stream marker the open triggers
+    await _recv_soon(client)  # the stream marker the open triggers
     return seq
 
 
@@ -100,13 +149,13 @@ async def _key(
     """Send one PTT SET and return the reply with the LAN echo skipped."""
     request = _civ_packet(_PTT_ON_FRAME if on else _PTT_OFF_FRAME, seq.take())
     client.send(request, server.civ_port)
-    return await _recv_reply(client, request)
+    return await _recv_reply_soon(client, request)
 
 
 async def _ptt_get(client: _UdpClient, server: MockIcomRadio, seq: _Seq) -> bytes:
     request = _civ_packet(_PTT_GET_FRAME, seq.take())
     client.send(request, server.civ_port)
-    return await _recv_reply(client, request)
+    return await _recv_reply_soon(client, request)
 
 
 @pytest.fixture
@@ -320,13 +369,14 @@ async def test_hold_keeps_ptt_across_the_drop_until_a_client_unkeys(
         assert [state for _, state in server.ptt_transitions] == [True]
 
         # A fresh login re-claims the session; its unkey SET clears PTT.
+        # Real-deadline receives, as above: the loop clock is still frozen.
         client.send(_login(), server.control_port)
-        await client.recv()
+        await _recv_soon(client)
         client.send(_conninfo(), server.control_port)
-        await client.recv()
+        await _recv_soon(client)
         seq = _Seq()
         client.send(_openclose(seq=seq.take()), server.civ_port)
-        await client.recv()
+        await _recv_soon(client)
         reply = await _key(client, server, seq, on=False)
         assert reply[0x15:] == _FB_FRAME
         assert server.ptt_on is False
