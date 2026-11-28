@@ -7,6 +7,7 @@ import pytest
 from test_web_audio_session_rx import _SessionLanRadio, _make_ws
 from test_web_auth_compare_digest import _MemoryWriter
 
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 
 
@@ -106,7 +107,7 @@ async def test_late_retired_attempt_cannot_overwrite_current_source_fact(
     old.fails = old_fails
     old.gate = asyncio.Event()
     pending = asyncio.create_task(broadcaster.ensure_relay())
-    await asyncio.wait_for(old.entered.wait(), timeout=1)
+    await await_until(old.entered.is_set)
     try:
         server._on_provider_generation(10)
         current = RefusingRadio(fails=not old_fails)
@@ -134,7 +135,7 @@ async def test_provider_retirement_rejects_late_rx_result_with_same_radio(
     source = radio.audio_session
     pending = asyncio.create_task(broadcaster.ensure_relay())
     try:
-        await asyncio.wait_for(radio.entered.wait(), timeout=1)
+        await await_until(radio.entered.is_set)
         server._on_provider_generation(12)
         assert broadcaster._radio is radio
         assert radio.audio_session is source
