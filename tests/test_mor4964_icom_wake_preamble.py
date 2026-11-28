@@ -223,8 +223,7 @@ async def _finish(
                 return task.result()
             if elapsed >= budget_s:
                 pytest.fail(
-                    f"serial operation did not complete in {budget_s:g} "
-                    "virtual seconds"
+                    f"serial operation did not complete in {budget_s:g} virtual seconds"
                 )
             await clock.elapse(0.5)
             elapsed += 0.5
@@ -251,9 +250,7 @@ async def _elapse_until(
         if condition():
             return
         if elapsed >= budget_s:
-            pytest.fail(
-                f"{description} did not happen in {budget_s:g} virtual seconds"
-            )
+            pytest.fail(f"{description} did not happen in {budget_s:g} virtual seconds")
         await clock.elapse(0.5)
         elapsed += 0.5
 
@@ -488,9 +485,11 @@ async def test_wake_poll_identity_mismatch_keeps_its_message(
         # which is not the expected ("AA",) id.
         await _elapse_until(
             wake_clock,
-            lambda: radio.connection_identity is not None
-            and radio.connection_identity.status
-            is RadioIdentityStatus.IDENTITY_MISMATCH,
+            lambda: (
+                radio.connection_identity is not None
+                and radio.connection_identity.status
+                is RadioIdentityStatus.IDENTITY_MISMATCH
+            ),
             budget_s=120.0,
             description="identity mismatch",
         )
@@ -503,10 +502,7 @@ async def test_wake_poll_identity_mismatch_keeps_its_message(
         # no waking revival, no did-not-wake failure.
         await wake_clock.elapse(40.0)
         assert radio.connection_identity is not None
-        assert (
-            radio.connection_identity.status
-            is RadioIdentityStatus.IDENTITY_MISMATCH
-        )
+        assert radio.connection_identity.status is RadioIdentityStatus.IDENTITY_MISMATCH
         assert radio.last_error is not None
         assert "does not match" in radio.last_error
         assert "did not wake" not in radio.last_error
