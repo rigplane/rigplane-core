@@ -407,7 +407,9 @@ async def test_late_flush_gate_diverts_to_coalescing_when_frame_pending(
 #     many randomized bursts, with virtual stalls injected at randomized
 #     offsets around the flush boundary, occasional cross-name interleaving,
 #     and occasional mid-burst teardown. Fixed seeds keep this deterministic
-#     in CI. Virtual-time budget: well under ~20s.
+#     in CI. Real-time budget: well under ~20s (the timeout mark enforces
+#     it -- it must stay a real watchdog, never a virtual-duration
+#     assertion, so it still detects a CPU regression).
 #
 #     Invariants asserted per iteration:
 #       (a) the last physical write for a name always carries the value of
@@ -465,12 +467,16 @@ async def _run_one_battery_iteration(rng: random.Random, clock: VirtualClock) ->
     teardown_fired = False
 
     for step in range(burst_len):
-        # Occasionally stall at a randomized offset around the flush boundary
-        # (sometimes short of it, sometimes past it -- exercising the exact
-        # B1 race window), advancing the virtual clock instead of blocking
-        # the loop on the wall clock so a due flush can still fire mid-burst.
+        # Occasionally stall the loop at a randomized offset around the
+        # flush boundary (sometimes short of it, sometimes past it --
+        # exercising the exact B1 race window). The stall advances virtual
+        # time synchronously WITHOUT firing timers, exactly like the
+        # original time.sleep blocked the loop with a flush task still
+        # pending: a crossed deadline must leave the frame pending so the
+        # next command/teardown still observes the late-flush ordering.
+        # The due flush fires only at the drain boundary below.
         if rng.random() < 0.35:
-            await clock.elapse(
+            clock.advance(
                 rng.uniform(0.0, handler._CMD_MIN_INTERVAL * 1.6)  # noqa: SLF001
             )
 
@@ -581,20 +587,20 @@ async def _run_one_battery_iteration(rng: random.Random, clock: VirtualClock) ->
         assert not handler._cmd_flush_tasks  # noqa: SLF001
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(20)
 async def test_battery_coalescing_survives_stalls_interleaving_and_teardown(
     virtual_clock: VirtualClock,
 ) -> None:
     """MOR-1427 review evidence-tier requirement: property/burst battery.
 
     200 iterations across 4 fixed seeds, each with a randomized burst,
-    randomized virtual stalls around the flush boundary, occasional
-    cross-name interleaving, and occasional mid-burst teardown.
+    randomized blocked-loop stalls around the flush boundary, occasional
+    cross-name interleaving, and occasional mid-burst teardown. The 20s
+    mark above is a REAL-time watchdog (same bound the original wall-clock
+    assertion enforced); pacing and flush deadlines stay on the virtual
+    clock.
     """
-    started = virtual_clock()
     for seed in (1427, 1405, 2377, 42):
         rng = random.Random(seed)
         for _ in range(50):
             await _run_one_battery_iteration(rng, virtual_clock)
-    elapsed = virtual_clock() - started
-    assert elapsed < 20.0, f"battery took {elapsed:.1f}s of virtual time, budget is 20s"
