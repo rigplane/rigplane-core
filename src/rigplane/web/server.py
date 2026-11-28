@@ -5999,7 +5999,8 @@ class WebServer:
                         connection_generation=connection_generation,
                     )
                 else:
-                    submission = await authority.submit_force_off()
+                    # The public command releases only what is owed (MOR-4927).
+                    submission = await authority.submit_force_off(owed_only=True)
             except RuntimeError:
                 await self._managed_tx_unavailable(writer)
                 return

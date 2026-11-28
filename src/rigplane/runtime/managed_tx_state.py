@@ -67,6 +67,18 @@ class ActuationResult(StrEnum):
     UNCERTAIN = "uncertain"
 
 
+class ForceOffOutcome(StrEnum):
+    """What the latest force-off found (MOR-4927).
+
+    Closed producer vocabulary for ``managedTransmit.lastForceOff``.
+    Receivers must keep or ignore unknown values.
+    """
+
+    #: No radio provider to command and no release owed: nothing can be
+    #: keyed through this authority, so the force-off creates no debt.
+    NOTHING_TO_RELEASE = "nothing_to_release"
+
+
 @dataclass(frozen=True, slots=True)
 class ManagedTxIntent:
     kind: ManagedTxIntentKind
@@ -125,6 +137,7 @@ class ManagedTxState:
     last_actuation: ActuationDiagnostic | None = None
     last_error: str | None = None
     abort_errors: tuple[AbortError, ...] = ()
+    last_force_off: ForceOffOutcome | None = None
 
     def __post_init__(self) -> None:
         active = self.intent.kind is not ManagedTxIntentKind.RX
@@ -171,6 +184,11 @@ class TransmitOn:
 class ForceOff:
     provider_generation: int | None
     attempt_id: str
+    #: Release only what this authority owes (MOR-4927). With no provider and
+    #: no debt, record ``NOTHING_TO_RELEASE`` instead of new debt. Internal
+    #: callers that hold evidence of a keyed rig (the MOR-4186 startup
+    #: release) keep the default and record the debt.
+    owed_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +317,7 @@ def _on(
         pending_effect=effect,
         current_abort_token=None,
         last_error=None,
+        last_force_off=None,
     )
     return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
 
@@ -434,6 +453,22 @@ def reduce_managed_tx(
         return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
 
     if isinstance(event, ForceOff):
+        if (
+            event.owed_only
+            and event.provider_generation is None
+            and state.release_plan is None
+        ):
+            # No radio to command and nothing owed (MOR-4927): a release debt
+            # here could only be cleared by a radio that is not there. A rig
+            # found keyed when it returns is released by the startup release.
+            return ManagedTxTransition(
+                replace(
+                    state,
+                    last_force_off=ForceOffOutcome.NOTHING_TO_RELEASE,
+                    abort_errors=(),
+                ),
+                ManagedTxOutcome.ACCEPTED,
+            )
         epoch = state.effect_epoch + 1
         force_effect = (
             None
@@ -453,6 +488,7 @@ def reduce_managed_tx(
             pending_effect=force_effect,
             current_abort_token=None if force_effect is None else force_effect.token,
             abort_errors=(),
+            last_force_off=None,
         )
         effects = () if force_effect is None else (force_effect,)
         return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, effects)

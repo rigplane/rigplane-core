@@ -178,6 +178,10 @@ class ManagedTransmitBlockRecord(TypedDict):
     lastError: NotRequired[str | None]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]
     abortErrors: NotRequired[list[ManagedTxAbortErrorRecord]]
+    #: ``ForceOffOutcome`` of the latest force-off (MOR-4927): ``"nothing_to_release"``
+    #: when it found no radio provider and no release owed, so it created no
+    #: release debt. Absent otherwise. Receivers keep or ignore unknown values.
+    lastForceOff: NotRequired[str]
     tot: NotRequired[ManagedTxTotRecord]
 
 

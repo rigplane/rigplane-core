@@ -1633,6 +1633,15 @@ types live in `rigplane.web.api_contract` (`ManagedTransmitDocument`,
   `{}` before MOR-4279) keep working: the extra fields are additive. The
   event is coalesced: only the latest queued document is delivered per
   change burst.
+- `managedTransmit.lastForceOff` (MOR-4927, additive, present only with an
+  outcome) is `"nothing_to_release"` when the latest `force_off` command
+  found no radio provider (the radio link is down) and no release owed. Such
+  a `force_off` records no release debt, so `releaseRequired` stays `false`;
+  `txObservation.observedPtt` is then usually `unknown`. A radio that answers
+  keyed when its link returns is still released by the startup release
+  (MOR-4186). Any later key or force-off with a radio clears the field. The
+  producer vocabulary is `runtime/managed_tx_state.py: ForceOffOutcome`;
+  receivers keep or ignore unknown values.
 - The public state payload's `connection` object carries `identity` and
   `session` — the same records `GET /api/v1/info` serves in its
   `connection` block (`web/server.py: WebServer._connection_identity_payload`

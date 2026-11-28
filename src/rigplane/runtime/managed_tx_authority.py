@@ -792,9 +792,14 @@ class ManagedTxAuthority:
         )
         return self._publish_started_submission(worker, admitted, started)
 
-    async def submit_force_off(self) -> ManagedTxSubmission:
-        """Advance the abort fence and return before provider settlement."""
-        return await self._submit_ingress("force_off")
+    async def submit_force_off(self, *, owed_only: bool = False) -> ManagedTxSubmission:
+        """Advance the abort fence and return before provider settlement.
+
+        ``owed_only`` (the public command, MOR-4927): with no provider and no
+        release owed, report ``ForceOffOutcome.NOTHING_TO_RELEASE`` instead of
+        recording a debt only a radio that is not there could clear.
+        """
+        return await self._submit_ingress("force_off", owed_only=owed_only)
 
     async def admit_managed_write(self, intent: CommandIntent) -> bool:
         """Apply the sole managed-intent relay policy without altering ``intent``."""
@@ -1246,11 +1251,13 @@ class ManagedTxAuthority:
             await scheduler
 
     async def _submit_ingress(
-        self, action: str, owner: str | None = None
+        self, action: str, owner: str | None = None, *, owed_only: bool = False
     ) -> ManagedTxSubmission:
         async with self._lock:
             self._require_ingress_open_locked(release=action == "force_off")
-            transition, full_force = self._transition_locked(action, owner)
+            transition, full_force = self._transition_locked(
+                action, owner, owed_only=owed_only
+            )
             if transition is None:
                 transition = ManagedTxTransition(self._state, ManagedTxOutcome.REJECTED)
             self._wakeup.wake()
@@ -1267,11 +1274,11 @@ class ManagedTxAuthority:
         return ManagedTxSubmission(transition, completion)
 
     def _transition_locked(
-        self, action: str, owner: str | None
+        self, action: str, owner: str | None, *, owed_only: bool = False
     ) -> tuple[ManagedTxTransition | None, bool]:
         generation = self._provider_generation
         if action == "force_off":
-            return self._force_off_locked(), True
+            return self._force_off_locked(owed_only=owed_only), True
         if owner is not None and self._state.intent == ManagedTxIntent.ptt(owner):
             if action == "ptt_down":
                 return self._reduce_locked(
@@ -1326,11 +1333,15 @@ class ManagedTxAuthority:
                 self._transmit_owner = owner
         return self._reduce_locked(event), False
 
-    def _force_off_locked(self) -> ManagedTxTransition:
+    def _force_off_locked(self, *, owed_only: bool = False) -> ManagedTxTransition:
         self._retry_due = None
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
         return self._reduce_locked(
-            ForceOff(self._provider_generation, self._attempt_id_locked())
+            ForceOff(
+                self._provider_generation,
+                self._attempt_id_locked(),
+                owed_only=owed_only,
+            )
         )
 
     def _reduce_locked(self, event: ManagedTxEvent) -> ManagedTxTransition:

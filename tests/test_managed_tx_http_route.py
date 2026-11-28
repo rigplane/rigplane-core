@@ -100,8 +100,9 @@ class _Authority:
         del expires_at_monotonic
         return asyncio.create_task(complete())
 
-    async def submit_force_off(self) -> _Submission:
+    async def submit_force_off(self, *, owed_only: bool = False) -> _Submission:
         self.calls.append("force_off")
+        self.force_off_owed_only = owed_only
         submission = _Submission(self.next_outcome)
         self.submissions.append(submission)
         return submission
@@ -274,6 +275,8 @@ async def test_force_off_is_unconditional_even_for_read_only_observed_rx() -> No
     assert writer.status == 202
     assert authority.calls == ["force_off"]
     assert authority.submissions[0].settlement_waits == 0
+    # The public command releases only what is owed (MOR-4927).
+    assert authority.force_off_owed_only is True
 
 
 @pytest.mark.asyncio
@@ -424,3 +427,53 @@ async def test_command_body_accepts_only_latched_transmit_and_force_off(
     assert writer.status == 400
     assert writer.payload["error"] == "invalid_request"
     assert authority.calls == []
+
+
+@pytest.mark.asyncio
+async def test_force_off_with_no_radio_and_no_debt_reports_nothing_to_release() -> None:
+    """MOR-4927: a public force-off while the radio link is down owes nothing."""
+    from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
+    from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+    from rigplane.runtime.managed_tx_fence import TxAbortFence
+
+    class _Actuator:
+        async def actuate(self, token, operation, *, is_current):
+            raise AssertionError("no radio provider: nothing may be actuated")
+
+    class _Config:
+        config = ManagedTxTotConfig(180.0)
+
+    authority = ManagedTxAuthority(
+        ManagedTxEffectLane(_Actuator()),
+        _Config(),  # type: ignore[arg-type]
+        TxAbortFence(),
+        provider_generation=None,
+    )
+    try:
+        server = _server(authority)  # type: ignore[arg-type]
+        reader, headers = _reader({"operation": "force_off"})
+        writer = _Writer()
+        await server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/managed-transmit/command",
+            headers=headers,
+            reader=reader,
+        )
+        assert writer.status == 202
+        writer = _Writer()
+        await server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "GET",
+            "/api/v1/managed-transmit",
+        )
+        managed = writer.payload["managedTransmit"]
+        assert isinstance(managed, dict)
+        assert managed["releaseRequired"] is False
+        assert managed["intent"] == {"kind": "rx"}
+        assert managed["lastForceOff"] == "nothing_to_release"
+        assert writer.payload["txObservation"] == {"observedPtt": "unknown"}
+        # The HTTP admission returns before settlement; settle before disposal.
+        await asyncio.gather(*tuple(authority._settlement_tasks))  # noqa: SLF001
+    finally:
+        await authority.close()

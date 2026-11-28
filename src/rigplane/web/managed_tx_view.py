@@ -49,7 +49,7 @@ def build_managed_tx_view(
     remaining_ms = (
         None if not active else max(0, floor(projection.remaining_tot_seconds * 1000))
     )
-    return {
+    document: ManagedTransmitDocument = {
         "schemaVersion": 1,
         "sampledAt": sampled_at_text,
         "managedTransmit": {
@@ -85,6 +85,11 @@ def build_managed_tx_view(
         },
         "txObservation": {"observedPtt": observed_ptt.value},
     }
+    if state.last_force_off is not None:
+        # Present only with an outcome (MOR-4927): documents without one keep
+        # their exact pre-MOR-4927 shape for strict older readers.
+        document["managedTransmit"]["lastForceOff"] = state.last_force_off.value
+    return document
 
 
 def _intent_view(intent: ManagedTxIntent) -> ManagedTxIntentRecord:
