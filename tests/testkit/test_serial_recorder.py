@@ -146,13 +146,17 @@ async def test_serve_forever_returns_when_the_device_goes_away(
             timeout=2.0,
             description="serve_forever to return after the device goes away",
         )
+        # Retrieve the outcome: a serve_forever failure must fail the test
+        # here, and this assert proves serve_forever itself stopped the
+        # bridge (cleanup's rec.stop() below must not be what closes it).
+        await serve_task
+        assert rec.listen_port == 0  # serve_forever stopped the bridge
     finally:
         if not serve_task.done():
             serve_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await serve_task
         await rec.stop()
-    assert rec.listen_port == 0  # serve_forever stopped the bridge
 
 
 @pytest.mark.timeout(30)
