@@ -22,6 +22,8 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.types import CivFrame
 
+from rigplane.testing.timing import VirtualClock, await_until
+
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial.endpoints import PtyEndpoint, TcpEndpoint
 
@@ -54,14 +56,6 @@ async def _link_reply(link: SerialCivLink, timeout: float = 2.0) -> CivFrame | N
         if frame.to_addr == CONTROLLER_ADDR:
             return frame
     return None
-
-
-async def _until(condition, timeout: float = 5.0) -> None:
-    async def _poll() -> None:
-        while not condition():
-            await asyncio.sleep(0.01)
-
-    await asyncio.wait_for(_poll(), timeout)
 
 
 async def _pty_ident_reply(fake: CivSerialFake, device: str) -> None:
@@ -127,7 +121,11 @@ async def test_tcp_device_url_brackets_ipv6_literal() -> None:
         await endpoint.stop()
 
 
-async def test_production_open_and_link_identity_through_socket_url() -> None:
+@pytest.mark.timeout(60)
+async def test_production_open_and_link_identity_through_socket_url(
+    virtual_clock: VirtualClock,
+) -> None:
+    _ = virtual_clock  # the link's wait/timeout bounds run on virtual time
     fake = CivSerialFake()
     endpoint = TcpEndpoint(fake)
     await endpoint.start()
@@ -147,7 +145,10 @@ async def test_production_open_and_link_identity_through_socket_url() -> None:
         await endpoint.stop()
 
 
-async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear() -> None:
+@pytest.mark.timeout(60)
+async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = CivSerialFake()
     endpoint = TcpEndpoint(fake)
     await endpoint.start()
@@ -166,7 +167,12 @@ async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear() ->
         gone_writer.close()
 
         fake.usb_reappear(after=0.05)
-        await _until(lambda: not fake._vanished)  # the reappear landed
+        # The reappear is a loop timer: drive it on the virtual clock, then
+        # observe the real consequence (the flag flip).
+        await virtual_clock.elapse(0.1)
+        await await_until(
+            lambda: not fake._vanished, timeout=5.0, description="the reappear landing"
+        )
         reader2, writer2 = await asyncio.open_connection("127.0.0.1", endpoint.port)
         ident = _ident(fake)
         writer2.write(ident)
@@ -177,7 +183,11 @@ async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear() ->
         await endpoint.stop()
 
 
-async def test_tcp_stop_admits_no_handler_queued_before_shutdown() -> None:
+@pytest.mark.timeout(60)
+async def test_tcp_stop_admits_no_handler_queued_before_shutdown(
+    virtual_clock: VirtualClock,
+) -> None:
+    _ = virtual_clock  # the queued handler waits on virtual time
     # A handler accepted before stop() but first run after it began must
     # end clean: EOF, no registered client, no leftover TcpEndpoint task.
     # The queued state is held by an event, not left to scheduling: a
@@ -192,7 +202,11 @@ async def test_tcp_stop_admits_no_handler_queued_before_shutdown() -> None:
     async def queued_until_stop(reader, writer) -> None:
         handlers.append(asyncio.current_task())
         accepted.set()  # asyncio accepted and attached the socket
-        await _until(lambda: endpoint._stopping)
+        await await_until(
+            lambda: endpoint._stopping,
+            timeout=5.0,
+            description="the endpoint entering stopping",
+        )
         await handle_client(reader, writer)
 
     endpoint._handle_client = queued_until_stop  # type: ignore[method-assign]
@@ -210,17 +224,25 @@ async def test_tcp_stop_admits_no_handler_queued_before_shutdown() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no os.openpty on Windows")
-async def test_pty_start_is_transactional_while_fake_vanished() -> None:
+@pytest.mark.timeout(60)
+async def test_pty_start_is_transactional_while_fake_vanished(
+    virtual_clock: VirtualClock,
+) -> None:
+    _ = virtual_clock  # vanish/reappear land on loop turns, bounds stay virtual
     fake = CivSerialFake()
     endpoint = PtyEndpoint(fake)
     fake.usb_vanish()
-    await _until(lambda: fake._vanished)  # the vanish must land before start()
+    await await_until(
+        lambda: fake._vanished, timeout=5.0, description="the vanish landing"
+    )  # the vanish must land before start()
     with pytest.raises(OSError):
         await endpoint.start()
     with pytest.raises(RuntimeError):
         _ = endpoint.device  # nothing published: no path, fd or reader
     fake.usb_reappear()
-    await _until(lambda: not fake._vanished)
+    await await_until(
+        lambda: not fake._vanished, timeout=5.0, description="the reappear landing"
+    )
     await endpoint.start()
     await _pty_ident_reply(fake, endpoint.device)
     await endpoint.stop()
@@ -270,7 +292,10 @@ async def test_pty_guard_platform_matrix(monkeypatch, platform_name: str) -> Non
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no os.openpty on Windows")
-async def test_pty_identity_and_reappear_through_pyserial() -> None:
+@pytest.mark.timeout(60)
+async def test_pty_identity_and_reappear_through_pyserial(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = CivSerialFake()
     endpoint = PtyEndpoint(fake)
     await endpoint.start()
@@ -278,9 +303,18 @@ async def test_pty_identity_and_reappear_through_pyserial() -> None:
         await _pty_ident_reply(fake, endpoint.device)
         opens = fake.open_count
         fake.usb_vanish()
-        await _until(lambda: fake._vanished)
+        await await_until(
+            lambda: fake._vanished, timeout=5.0, description="the vanish landing"
+        )
         fake.usb_reappear(after=0.05)
-        await _until(lambda: not fake._vanished)
+        # The reappear is a loop timer: drive it on the virtual clock, then
+        # observe the real consequence (the flag flip).
+        await virtual_clock.elapse(0.1)
+        await await_until(
+            lambda: not fake._vanished,
+            timeout=5.0,
+            description="the reappear landing",
+        )
         await _pty_ident_reply(fake, endpoint.device)
         assert fake.open_count == opens + 1
     finally:
