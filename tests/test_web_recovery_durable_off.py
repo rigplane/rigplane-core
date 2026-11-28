@@ -55,6 +55,7 @@ from rigplane.core.tx_safety import (
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.radio import CoreRadio
+from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.web import server as web_server
 from rigplane.web.server import WebServer
 from test_audio_reconnect_rearm import (
@@ -858,7 +859,10 @@ async def test_operator_disconnect_leaves_no_fresh_radio_field() -> None:
     assert StateFreshnessService(store=store).tick().freshness == ()
 
 
-async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a() -> None:
+@virtual_clock
+async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a(
+    clock: VirtualClock,
+) -> None:
     from unittest.mock import AsyncMock
     from test_radio_poller_tx_interlock import (
         connect_vfo_poller,
@@ -874,7 +878,9 @@ async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a() 
     store.begin_provider_generation()
 
     async def refetch() -> None:
-        _observe_ptt(store, False, observed_at=time.monotonic() - 2.0)
+        # Aged past the 1.0 s PTT max_age on the virtual clock, so the select
+        # below must re-prove RX with its bounded connect PTT read.
+        _observe_ptt(store, False, observed_at=clock() - 2.0)
 
     async def read(*args: object, **kwargs: object) -> None:
         await observe_connect_ptt_read(radio, False)
