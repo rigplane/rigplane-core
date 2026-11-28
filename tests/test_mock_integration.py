@@ -7,7 +7,7 @@ local mock server, verifying the connection lifecycle and CI-V commands end-to-e
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
+import contextlib
 from typing import Any
 
 import pytest
@@ -26,7 +26,6 @@ from rigplane.types import Mode
 from _helpers import observe_selected_receiver
 from _perf_helpers import fast_connect
 from mock_server import MockIcomRadio
-from rigplane_testkit.icom import simulator as simulator_module
 
 
 async def _elapse_until_done(
@@ -36,19 +35,38 @@ async def _elapse_until_done(
     budget: float,
     step: float,
     description: str,
+    settle: float = 0.05,
 ) -> None:
     """Drive ``clock`` until ``task`` finishes (MOR-4075 virtual wait).
 
     The virtual-clock analogue of :func:`await_until` for work parked on
-    loop timers (CI-V pacing gaps, answer timeouts): real localhost replies
-    are delivered during each :meth:`VirtualClock.elapse` settle, and the
-    timers only a clock advance can fire move with it. ``budget`` bounds a
-    stuck run — never the expected wait — and exhaustion cancels the step
-    task and fails with a clear message instead of hanging the suite.
+    loop timers (CI-V pacing gaps, answer timeouts) but fed by real
+    localhost replies: before spending any virtual time, each turn first
+    waits (real time, shared :func:`await_until`) for the task to finish,
+    so a delayed NAK/ACK already in the kernel is delivered as loop
+    callbacks instead of losing to the accelerated CI-V answer timeout.
+    Only a task genuinely parked on a timer consumes virtual time, one
+    ``step`` per turn. ``budget`` bounds a stuck run — never the expected
+    wait — and exhaustion cancels the step task and fails with a clear
+    message instead of hanging the suite.
     """
     spent = 0.0
     try:
         while not task.done():
+            # Real delivery first: ``elapse`` settles only callbacks that
+            # are already queued, never bytes still in the kernel
+            # (``rigplane.testing.timing``). The suppressed timeout below
+            # is a bounded settle window, not an expectation: a task that
+            # needs no further timer simply finishes inside it.
+            with contextlib.suppress(AssertionError):
+                await await_until(
+                    lambda: task.done(),
+                    timeout=settle,
+                    interval=0.005,
+                    description=f"real reply delivery for {description}",
+                )
+            if task.done():
+                break
             if spent >= budget:
                 raise AssertionError(
                     f"{description} did not finish within {budget:g}s "
@@ -395,7 +413,9 @@ class TestRefusedReadsDoNotBlockTheQueue:
                 step_task = asyncio.create_task(_collect())
                 # The gather parks on loop timers (CI-V pacing, answer
                 # timeouts) that only an elapse fires, while the NAKs and
-                # the set ACK arrive as real localhost I/O each settle.
+                # the set ACK arrive as real localhost I/O: each turn
+                # settles real delivery first and elapses only when the
+                # task is genuinely timer-parked.
                 await _elapse_until_done(
                     clock,
                     step_task,
@@ -442,7 +462,6 @@ class TestRigctldMirrorFallback:
         self,
         connected_radio: IcomRadio,
         mock_radio: MockIcomRadio,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A rigctld ``f`` served from the mirror leaves the store untouched.
 
@@ -452,14 +471,6 @@ class TestRigctldMirrorFallback:
         mirror value must not be re-stamped into the store as a fresh
         ``state_poller`` observation.
         """
-        # Both wall reads in this scenario come from one virtual clock: the
-        # simulator's stall window (its module ``time``) and the explicit
-        # ``now`` the store is aged with. Scoping ``time`` alone — not the
-        # simulator's ``asyncio`` — keeps its background loops on real
-        # pacing; nothing here waits on a timer, so the loop stays real too
-        # and the clock is only ever read, never advanced.
-        clock = VirtualClock(start=1000.0)
-        monkeypatch.setattr(simulator_module, "time", SimpleNamespace(monotonic=clock))
         await connected_radio.set_freq(7_074_000)
         assert await connected_radio.get_freq() == 7_074_000
         # The CI-V read populated both the mirror and the canonical store.
@@ -473,7 +484,16 @@ class TestRigctldMirrorFallback:
         assert freq_fields
 
         mock_radio.stall_for(2.0)
-        store.mark_stale_due(now=clock() + 60.0)
+        # Age past the recorded observations' own expiry: the entries are
+        # stamped by the runtime's real ``time.monotonic()`` (``_civ_rx``),
+        # so ``now`` is derived from those same recorded stamps — never
+        # from a second clock domain. ``max`` covers every matched field,
+        # so each one lands strictly past its own max_age.
+        recorded_expiry = max(
+            field.last_observed_monotonic + (field.max_age or 0.0)
+            for field in freq_fields
+        )
+        store.mark_stale_due(now=recorded_expiry + 1.0)
         stale_before = [
             field
             for field in store.snapshot().fields
