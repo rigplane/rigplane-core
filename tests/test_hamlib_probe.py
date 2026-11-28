@@ -14,6 +14,9 @@ from rigplane.discovery import (
     probe_hamlib_rigctld_targets,
     rank_hamlib_probe,
 )
+from rigplane.testing.timing import VirtualClock, await_until
+
+pytestmark = pytest.mark.timeout(60)
 
 _ALLOWED_PROBE_COMMANDS = {r"\get_info", "f", "m"}
 _FORBIDDEN_PROBE_COMMANDS = {
@@ -160,18 +163,29 @@ async def test_probe_timeout_audit_is_redacted() -> None:
     assert "PRIVATE" not in audit_text
 
 
-async def test_probe_cancellation_closes_transport() -> None:
+async def test_probe_cancellation_closes_transport(
+    virtual_clock: VirtualClock,
+) -> None:
     behavior = FakeRigctldBehavior(command_delays={"f": 1.0})
 
     async with FakeRigctldServer(behavior=behavior) as server:
-        task = asyncio.create_task(
+        task = asyncio.ensure_future(
             probe_hamlib_rigctld_targets(
                 [HamlibProbeTarget(host=server.host, port=server.port)],
                 options=ProbeOptions(enabled=True, command_timeout=2.0),
                 catalog=_catalog(),
             )
         )
-        await asyncio.sleep(0.05)
+        # The transport's 1 ms stale-drain poll and the server's 1 s scripted
+        # delay are virtual timers: advance past the polls so the probe parks
+        # waiting for the delayed frequency answer, then wait for the real
+        # delivery (the server logging the read) before cancelling.
+        await virtual_clock.elapse(0.01)
+        await await_until(
+            lambda: "f" in server.commands_seen,
+            timeout=10.0,
+            description="the probe to send its frequency read",
+        )
         task.cancel()
 
         with pytest.raises(asyncio.CancelledError):
@@ -180,7 +194,9 @@ async def test_probe_cancellation_closes_transport() -> None:
     assert set(server.commands_seen) <= _ALLOWED_PROBE_COMMANDS
 
 
-async def test_probe_bounds_concurrency_and_serializes_same_target() -> None:
+async def test_probe_bounds_concurrency_and_serializes_same_target(
+    virtual_clock: VirtualClock,
+) -> None:
     active_total = 0
     max_total = 0
     active_by_target: dict[tuple[str, int], int] = {}
@@ -230,16 +246,29 @@ async def test_probe_bounds_concurrency_and_serializes_same_target() -> None:
 
     catalog = _catalog(HamlibModelMetadata(model_id=3073, name="Icom IC-7610"))
 
-    results = await probe_hamlib_rigctld_targets(
-        [
-            HamlibProbeTarget(host="target-a.example", port=4532, model_id=3073),
-            HamlibProbeTarget(host="target-a.example", port=4532, model_id=3073),
-            HamlibProbeTarget(host="target-b.example", port=4532, model_id=3073),
-        ],
-        options=ProbeOptions(enabled=True, max_concurrency=2, command_timeout=0.2),
-        catalog=catalog,
-        _transport_factory=TrackingTransport,
+    # The fake transport's 10 ms per-query pause is a virtual timer: run the
+    # probe as a task and advance the clock past every pause (three reads per
+    # target, well inside the 1 s target bound), then collect the result once
+    # the real completion lands.
+    probe_task = asyncio.ensure_future(
+        probe_hamlib_rigctld_targets(
+            [
+                HamlibProbeTarget(host="target-a.example", port=4532, model_id=3073),
+                HamlibProbeTarget(host="target-a.example", port=4532, model_id=3073),
+                HamlibProbeTarget(host="target-b.example", port=4532, model_id=3073),
+            ],
+            options=ProbeOptions(enabled=True, max_concurrency=2, command_timeout=0.2),
+            catalog=catalog,
+            _transport_factory=TrackingTransport,
+        )
     )
+    await virtual_clock.elapse(0.5)
+    await await_until(
+        probe_task.done,
+        timeout=10.0,
+        description="the bounded probe to finish",
+    )
+    results = probe_task.result()
 
     assert len(results) == 3
     assert max_total <= 2
