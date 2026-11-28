@@ -19,7 +19,7 @@ import pytest
 from aiohttp import ClientSession
 
 from rigplane.commands import parse_civ_frame
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial.civ_serial import ScopeSource
 from rigplane_testkit.serial.endpoints import TcpEndpoint
@@ -195,13 +195,19 @@ async def test_replies_arrive_after_the_profile_latency(
         pending = asyncio.create_task(reader.readuntil(b"\xfd"))
         await virtual_clock.elapse(0.015)
         assert not pending.done()  # nothing before ~30 ms
-        await virtual_clock.elapse(0.03)
+        arrived: float | None = None
+        while virtual_clock() - started < 0.25:
+            await virtual_clock.elapse(0.005)
+            if pending.done():
+                arrived = virtual_clock()  # when the read actually completed
+                break
         assert pending.done()  # the profile latency has passed
         frame = bytes(pending.result())
     finally:
         writer.close()
     assert frame == _recorded_reply(IDENTITY.hex())
-    assert 0.025 <= virtual_clock() - started < 0.25
+    assert arrived is not None
+    assert 0.025 <= arrived - started < 0.25
 
 
 async def test_latency_keeps_pipelined_replies_in_request_order() -> None:
@@ -477,7 +483,21 @@ async def test_a_tcp_client_leaving_with_a_reply_pending_tears_down_cleanly(
         async def body() -> None:
             client.write(IDENTITY)
             await client.drain()
+            # The server side parsed the request: the ~30 ms reply is now
+            # scheduled on the virtual clock, so the close below lands
+            # with a reply genuinely pending (drain alone only clears the
+            # local transport, not the kernel or the server's pump).
+            await await_until(
+                lambda: fake.commands,
+                description="the fake receiving the identity request",
+            )
             client.close()
+            # The handler saw the EOF and tore down before the virtual
+            # clock advances through the late-reply window below.
+            await await_until(
+                lambda: endpoint._clients == {},
+                description="the endpoint tearing down the client handler",
+            )
 
         assert await _loop_errors_during(virtual_clock, 0.15, body) == []
     finally:
