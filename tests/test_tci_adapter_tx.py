@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -11,6 +12,7 @@ from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
+from rigplane.testing.timing import VirtualClock, await_until
 from test_managed_tx_authority import FakeConfigStore, FakeLane
 
 from tci_adapter_stub import (
@@ -51,6 +53,10 @@ def _seam(radio=None, store=None, **kwargs):  # type: ignore[no-untyped-def]
     radio = radio if radio is not None else _data2_radio()
     store = store if store is not None else _loaded_store()
     lane = kwargs.pop("lane", FakeLane())
+    clock = kwargs.pop("clock", None)
+    authority_kwargs: dict[str, Any] = {}
+    if clock is not None:
+        authority_kwargs["clock"] = clock
     authority = ManagedTxAuthority(
         lane,
         FakeConfigStore(kwargs.pop("tot_seconds", 10.0)),
@@ -58,6 +64,7 @@ def _seam(radio=None, store=None, **kwargs):  # type: ignore[no-untyped-def]
         provider_generation=7,
         attempt_timeout_seconds=kwargs.pop("attempt_timeout_seconds", 1.0),
         retry_delay_seconds=kwargs.pop("retry_delay_seconds", 2.0),
+        **authority_kwargs,
     )
     queue: StubCommandQueue = kwargs.pop("queue", StubCommandQueue())
     handler = make_handler(
@@ -77,21 +84,24 @@ async def _program_digu(handler):  # type: ignore[no-untyped-def]
     assert outcome.to_sender == ("modulation:0,DIGU;",)
 
 
-async def _await_release_settled(authority: ManagedTxAuthority) -> None:
-    """Wait until the TX release has settled (MOR-4001).
+async def _await_release_settled(
+    authority: ManagedTxAuthority, clock: VirtualClock
+) -> None:
+    """Wait until the TX release has settled (MOR-4001, MOR-4075).
 
     The settle event that clears ``release_required`` and ``pending_effect``
     is reduced after the force-off effect lands, so closing the authority
     right after observing the effect races with disposal's clean-RX check.
+
+    Virtual-clock (MOR-4075): the fast path returns without moving the
+    clock; otherwise one ``elapse`` past the release-retry delay (2 s)
+    fires every timer the settlement can wait on, then the caller asserts
+    the settled state.
     """
-    while True:
-        snapshot = await authority.snapshot()
-        if (
-            not snapshot.state.release_required
-            and snapshot.state.pending_effect is None
-        ):
-            return
-        await asyncio.sleep(0.01)
+    snapshot = await authority.snapshot()
+    if not snapshot.state.release_required and snapshot.state.pending_effect is None:
+        return
+    await clock.elapse(5.0)
 
 
 async def test_key_accepted_end_to_end() -> None:
@@ -303,41 +313,62 @@ async def test_key_truncated_tuple_refused() -> None:
     await authority.close()
 
 
-async def test_disconnect_while_keyed_releases() -> None:
-    handler, authority, lane, _queue = _seam()
+@pytest.mark.timeout(10)
+async def test_disconnect_while_keyed_releases(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A disconnect while keyed releases the key (virtual-clock, MOR-4075).
+
+    The key effect lands through loop callbacks, awaited with
+    ``await_until``; the release settles without wall-clock sleeps.
+    """
+    handler, authority, lane, _queue = _seam(clock=virtual_clock)
     await _program_digu(handler)
     key_task = asyncio.ensure_future(handler.on_command("trx", ("0", "true")))
     try:
-        async with asyncio.timeout(5.0):
-            while not lane.effects:
-                await asyncio.sleep(0.01)
+        await await_until(
+            lambda: lane.effects,
+            timeout=5.0,
+            description="key effect to land",
+        )
         await handler.on_disconnect()
-        async with asyncio.timeout(5.0):
-            await asyncio.gather(key_task, return_exceptions=True)
+        await asyncio.gather(key_task, return_exceptions=True)
     finally:
         if not key_task.done():
             key_task.cancel()
-    async with asyncio.timeout(5.0):
-        await _await_release_settled(authority)
+    await _await_release_settled(authority, virtual_clock)
     snapshot = await authority.snapshot()
     assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
     await authority.close()
 
 
-async def test_tot_expiry_bounds_keyed_over() -> None:
+@pytest.mark.timeout(10)
+async def test_tot_expiry_bounds_keyed_over(
+    virtual_clock: VirtualClock,
+) -> None:
+    """The TOT bound unkeys a keyed-over run (virtual-clock, MOR-4075).
+
+    The authority's TOT deadline runs on the virtual clock, so
+    ``elapse`` past the 0.05 s bound fires the force-off; the effect
+    itself lands through loop callbacks, awaited with ``await_until``.
+    """
     lane = FakeLane()
-    handler, authority, _lane, _queue = _seam(lane=lane, tot_seconds=0.05)
+    handler, authority, _lane, _queue = _seam(
+        lane=lane, tot_seconds=0.05, clock=virtual_clock
+    )
     await _program_digu(handler)
-    async with asyncio.timeout(5.0):
-        outcome = await handler.on_command("trx", ("0", "true"))
+    outcome = await handler.on_command("trx", ("0", "true"))
     assert outcome.to_sender == ("trx:0,true;",)
     assert outcome.to_others == ("trx:0,true;",)
-    async with asyncio.timeout(5.0):
-        while not any(
+    await virtual_clock.elapse(0.1)
+    await await_until(
+        lambda: any(
             effect.operation.name == "FORCE_RECEIVE" for effect in lane.effects
-        ):
-            await asyncio.sleep(0.01)
-        await _await_release_settled(authority)
+        ),
+        timeout=5.0,
+        description="TOT force-off effect to land",
+    )
+    await _await_release_settled(authority, virtual_clock)
     snapshot = await authority.snapshot()
     assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
     assert snapshot.configured_tot_seconds == 0.05
@@ -360,20 +391,29 @@ async def test_tot_disabled_holds_over_until_unkey() -> None:
     await authority.close()
 
 
-async def test_cancellation_loses_key_race() -> None:
-    handler, authority, lane, queue = _seam()
+@pytest.mark.timeout(10)
+async def test_cancellation_loses_key_race(
+    virtual_clock: VirtualClock,
+) -> None:
+    """Cancelling a key held at admission leaves RX (virtual-clock, MOR-4075).
+
+    The queue turn held at admission is a loop-callback event, awaited
+    with ``await_until``; cancellation itself settles without timers.
+    """
+    handler, authority, lane, queue = _seam(clock=virtual_clock)
     queue.hold_ready = True
     await _program_digu(handler)
     key_task = asyncio.ensure_future(handler.on_command("trx", ("0", "true")))
     try:
-        async with asyncio.timeout(5.0):
-            while not queue.entries:
-                await asyncio.sleep(0.01)
+        await await_until(
+            lambda: queue.entries,
+            timeout=5.0,
+            description="queue to hold the key",
+        )
         assert not key_task.done()
         key_task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            async with asyncio.timeout(5.0):
-                await key_task
+            await key_task
     finally:
         queue.release_ready()
     snapshot = await authority.snapshot()
@@ -409,15 +449,27 @@ async def test_tx_enable_managed_true() -> None:
     assert outcome.to_others == ()
 
 
-async def test_notifier_refresh_emits_external_change() -> None:
-    import time
+@pytest.mark.timeout(10)
+async def test_notifier_refresh_emits_external_change(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A store change reaches the notifier lines (virtual-clock, MOR-4075).
 
+    The observation timestamp reads the virtual clock instead of the
+    wall clock; ``refresh`` itself is a direct projection with no
+    timers, and the server poll is never started here.
+    """
     from rigplane.tci_adapter.server import TciAdapterServer
 
     store = _loaded_store()
     radio = StubIcomRadio()
     server = TciAdapterServer(
-        radio=radio, state_store=store, host="127.0.0.1", port=0, poll_interval=0.01
+        radio=radio,
+        state_store=store,
+        host="127.0.0.1",
+        port=0,
+        poll_interval=0.01,
+        clock=virtual_clock,
     )
     handler = make_handler(radio=radio, store=store)
     await handler.on_connect()
@@ -433,7 +485,7 @@ async def test_notifier_refresh_emits_external_change() -> None:
                 transport="fake",
                 native_id="tci",
             ),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=virtual_clock(),
             max_age=60.0,
         )
     )
