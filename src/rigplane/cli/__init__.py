@@ -4631,13 +4631,11 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    bridge_status = bridge.stats
-    direction = (
-        "RX+TX" if bridge_status.get("tx_enabled", not args.rx_only) else "RX only"
-    )
+    bridge_metrics = bridge.metrics
+    direction = "RX+TX" if bridge_metrics.tx_enabled else "RX only"
     print(f"Audio bridge running ({direction}). Press Ctrl+C to stop.")
-    if bridge_status.get("warning"):
-        print(f"Warning: {bridge_status['warning']}", file=sys.stderr)
+    if bridge_metrics.tx_warning:
+        print(f"Warning: {bridge_metrics.tx_warning}", file=sys.stderr)
 
     try:
         while True:
@@ -5010,15 +5008,17 @@ async def _cmd_web(
                 max_retries=getattr(args, "web_bridge_max_retries", 5),
                 retry_base_delay=getattr(args, "web_bridge_retry_delay", 1.0),
             )
-            bridge_status = getattr(server, "audio_bridge_stats", None) or {}
+            bridge_metrics = getattr(server, "audio_bridge_metrics", None)
             direction = (
-                "RX+TX" if bridge_status.get("tx_enabled", not rx_only) else "RX only"
+                "RX+TX"
+                if bridge_metrics is not None and bridge_metrics.tx_enabled
+                else "RX only"
             )
             bridge_info = (
                 f"auto-enabled ({direction})" if is_auto else f"active ({direction})"
             )
-            if bridge_status.get("warning"):
-                bridge_info += f" — Warning: {bridge_status['warning']}"
+            if bridge_metrics is not None and bridge_metrics.tx_warning:
+                bridge_info += f" — Warning: {bridge_metrics.tx_warning}"
         except LoopbackNotFoundError as exc:
             if is_auto:
                 # Graceful degrade — keep serving web UI without the bridge.

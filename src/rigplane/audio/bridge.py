@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sys
 import time
 from array import array
@@ -136,6 +137,35 @@ _VIRTUAL_LOOPBACK_NAMES = (
     "snd-aloop",
     "JACK",
 )
+
+# Loopback topology, as data shared by every platform: how a capture
+# endpoint relates to the playback endpoint of the same cable. The rule for
+# every family is that capture must not hear the bridge's own playback.
+# ``crossed_nodes`` (ALSA snd-aloop): playback into hw:N,0 is heard on
+# capture hw:N,1, so capture on the SAME node hears the application feeding
+# hw:N,1 and the crossed peer is the self-loop. ``single_node`` (BlackHole,
+# Rogue Amoeba Loopback): capture on the same node hears the playback.
+# ``two_endpoint`` (RigPlane Output/Input, VB-Cable Input/Output): the
+# directions are separate endpoints, so capture must be the other endpoint.
+_LOOPBACK_TOPOLOGIES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("snd-aloop", "loopback pcm"), "crossed_nodes"),
+    (
+        (
+            "rigplane virtual cable",
+            "cable input",
+            "cable output",
+            "vb-audio",
+            "vb-cable",
+        ),
+        "two_endpoint",
+    ),
+    (
+        ("blackhole", "loopback", "pipewire", "virtual", "null", "jack"),
+        "single_node",
+    ),
+)
+
+_ALOOP_NODE_RE = re.compile(r"hw:(\d+),(\d+)")
 
 _INT16_MAX = 32767.0
 
@@ -275,6 +305,7 @@ async def _find_device_in_backend(
     *,
     direction: str = "playback",
     exclude_device_id: AudioDeviceId | None = None,
+    exclude_predicate: Callable[[AudioDeviceInfo], bool] | None = None,
     timeout: float = _BRIDGE_PORTAUDIO_TIMEOUT_S,
 ) -> AudioDeviceInfo | None:
     """Find a virtual loopback device using the backend's device list.
@@ -286,6 +317,8 @@ async def _find_device_in_backend(
             channels) or ``"capture"`` (TX leg reads here — needs input
             channels).
         exclude_device_id: Endpoint to omit when finding the cable's other end.
+        exclude_predicate: Candidate filter, for endpoints that would hear
+            the bridge's own playback (see ``_is_self_loop_capture``).
         timeout: Per-call await bound for the enumeration.
 
     The search is direction-aware: an explicit name still resolves to the
@@ -312,6 +345,8 @@ async def _find_device_in_backend(
         for dev in devices:
             if dev.id == exclude_device_id:
                 continue
+            if exclude_predicate is not None and exclude_predicate(dev):
+                continue
             if not _candidate_matches(dev.name, search):
                 continue
             if direction == "capture" and dev.input_channels <= 0:
@@ -332,6 +367,48 @@ def _is_virtual_loopback_device(dev: AudioDeviceInfo) -> bool:
     """
     lowered = dev.name.lower()
     return any(candidate.lower() in lowered for candidate in _VIRTUAL_LOOPBACK_NAMES)
+
+
+def _loopback_topology(dev: AudioDeviceInfo) -> str | None:
+    """Loopback family of *dev* from ``_LOOPBACK_TOPOLOGIES``, or None."""
+    lowered = dev.name.lower()
+    for tokens, topology in _LOOPBACK_TOPOLOGIES:
+        if any(token in lowered for token in tokens):
+            return topology
+    return None
+
+
+def _aloop_node(name: str) -> tuple[str, str] | None:
+    """``(card, node)`` of an ALSA ``hw:N,M`` device name, or None."""
+    match = _ALOOP_NODE_RE.search(name)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def _is_self_loop_capture(capture: AudioDeviceInfo, playback: AudioDeviceInfo) -> bool:
+    """Whether capture on *capture* would hear the bridge playback on *playback*.
+
+    One mechanism for every loopback family, driven by
+    ``_LOOPBACK_TOPOLOGIES``: a crossed snd-aloop peer hears the playback
+    while its own node does not; a single-node loop or a reused cable
+    endpoint hears it on the same device id. A real device never does. A
+    virtual device of unknown topology is treated as a single-node loop,
+    so it is never picked silently for same-id capture.
+    """
+    topology = _loopback_topology(playback)
+    if topology is None:
+        return _is_virtual_loopback_device(playback) and int(capture.id) == int(
+            playback.id
+        )
+    if topology == "crossed_nodes":
+        if int(capture.id) == int(playback.id):
+            return False
+        capture_node = _aloop_node(capture.name)
+        playback_node = _aloop_node(playback.name)
+        if capture_node is not None and playback_node is not None:
+            same_card = capture_node[0] == playback_node[0]
+            return same_card and capture_node[1] != playback_node[1]
+        return _loopback_topology(capture) == "crossed_nodes"
+    return int(capture.id) == int(playback.id)
 
 
 class AudioBridge:
@@ -548,6 +625,8 @@ class AudioBridge:
             label=self._label,
             bridge_state=self._bridge_state.value,
             reconnect_attempt=self._reconnect_attempt,
+            tx_enabled=self._running and self._tx_started,
+            tx_warning=self._tx_warning,
             rx_frames=self._rx_frames,
             tx_frames=self._tx_frames,
             rx_drops=self._rx_drops,
@@ -571,11 +650,7 @@ class AudioBridge:
     @property
     def stats(self) -> dict[str, Any]:
         """Bridge statistics as a dict (backward-compatible)."""
-        return {
-            **self.metrics.to_dict(),
-            "tx_enabled": self._running and self._tx_started,
-            "warning": self._tx_warning,
-        }
+        return self.metrics.to_dict()
 
     # ------------------------------------------------------------------
     # State machine
@@ -642,9 +717,16 @@ class AudioBridge:
             return dev, dev_id, None
 
         virtual = _is_virtual_loopback_device(dev)
-        # Real CODECs retain same-device duplex (MOR-531). A virtual
-        # playback endpoint must never also serve as the TX capture endpoint.
-        tx_dev_id: AudioDeviceId | None = None if virtual else dev_id
+        crossed = _loopback_topology(dev) == "crossed_nodes"
+        # Real CODECs retain same-device duplex (MOR-531). A crossed
+        # snd-aloop node also pairs capture on the playback node: that node
+        # hears the application feeding the crossed peer, not the bridge.
+        # Every other virtual family must capture elsewhere, because capture
+        # on the playback endpoint would hear the bridge itself.
+        tx_dev_id: AudioDeviceId | None = (
+            dev_id if not virtual or (crossed and dev.input_channels > 0) else None
+        )
+        self_loop_capture: AudioDeviceInfo | None = None
         if self._tx_device_name:
             explicit = await _find_device_in_backend(
                 self._backend,
@@ -659,20 +741,34 @@ class AudioBridge:
                         self._label,
                         self._tx_device_name,
                     )
+            elif _is_self_loop_capture(explicit, dev) and explicit.id != dev_id:
+                tx_dev_id = None
+                self_loop_capture = explicit
             else:
                 tx_dev_id = explicit.id
         elif virtual or dev.input_channels <= 0:
-            auto_tx = await _find_device_in_backend(
-                self._backend,
-                None if virtual else self._device_name,
-                direction="capture",
-                exclude_device_id=dev_id if virtual else None,
-                timeout=self._portaudio_timeout,
-            )
-            if auto_tx is not None:
-                tx_dev_id = auto_tx.id
+            if not (crossed and dev.input_channels > 0):
+                auto_tx = await _find_device_in_backend(
+                    self._backend,
+                    None if virtual else self._device_name,
+                    direction="capture",
+                    exclude_device_id=dev_id if virtual and not crossed else None,
+                    exclude_predicate=lambda candidate: _is_self_loop_capture(
+                        candidate, dev
+                    ),
+                    timeout=self._portaudio_timeout,
+                )
+                if auto_tx is not None:
+                    tx_dev_id = auto_tx.id
 
-        if virtual and (tx_dev_id is None or tx_dev_id == dev_id):
+        if virtual and self_loop_capture is not None:
+            tx_dev_id = None
+            self._tx_warning = (
+                f"TX capture {self_loop_capture.name!r} would hear the bridge "
+                f"playback on {dev.name!r}; running RX-only"
+            )
+            logger.warning("%s: %s", self._label, self._tx_warning)
+        elif virtual and (tx_dev_id is None or (tx_dev_id == dev_id and not crossed)):
             tx_dev_id = None
             requested = (
                 f" (requested {self._tx_device_name!r})" if self._tx_device_name else ""

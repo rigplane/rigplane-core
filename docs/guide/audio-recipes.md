@@ -435,10 +435,16 @@ The direction matters:
 
 When `--bridge-tx-device` (or standalone `audio bridge --tx-device`) is omitted,
 `src/rigplane/audio/bridge.py: AudioBridge._resolve_cable_devices` searches the virtual-device
-candidates for a capture endpoint independently of the RX name. A virtual cable
-requires different RX and TX device IDs. If the other end is missing, RX keeps
-running and the CLI banner and bridge status report an RX-only warning.
-Real full-duplex CODECs can still use one device ID for both directions.
+candidates for a capture endpoint independently of the RX name. The capture
+endpoint must not hear the bridge's own playback: single-node loops (BlackHole,
+Rogue Amoeba Loopback) and two-endpoint cables (RigPlane Output/Input,
+VB-Cable) need a capture endpoint other than the playback device, while a
+crossed ALSA snd-aloop card pairs playback and capture on the same node
+(`hw:N,0` with `hw:N,0`, fed by the application on `hw:N,1`) and must never
+use the crossed peer `hw:N,1` for capture. If no such capture endpoint exists,
+RX keeps running and the CLI banner and bridge status report an RX-only
+warning. Real full-duplex CODECs can still use one device ID for both
+directions.
 
 The RigPlane cable is a single loopback: audio played into the Output end
 appears on the Input end. In the web server, captured audio reaches the

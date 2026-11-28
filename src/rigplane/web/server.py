@@ -229,7 +229,7 @@ from ..radio_protocol import (
 )
 
 if TYPE_CHECKING:
-    from rigplane.audio.bridge import AudioBridge
+    from rigplane.audio.bridge import AudioBridge, BridgeMetrics
 
     from ..profiles import RadioProfile
     from ..radio_protocol import Radio
@@ -3886,7 +3886,7 @@ class WebServer:
             tx_gate=self._bridge_tx_gate_open,
         )
         await self._audio_bridge.start()
-        warning = self._audio_bridge.stats.get("warning")
+        warning = self._audio_bridge.metrics.tx_warning
         if warning:
             self.broadcast_notification("warning", warning, "bridge")
         else:
@@ -3986,6 +3986,13 @@ class WebServer:
             # Warning-only, like the eager auto-start's fallback: the web
             # UI keeps serving without the bridge.
             logger.warning("audio bridge deferred auto-start failed: %s", exc)
+
+    @property
+    def audio_bridge_metrics(self) -> BridgeMetrics | None:
+        """Typed audio bridge metrics, or None if not running."""
+        if self._audio_bridge is not None:
+            return self._audio_bridge.metrics
+        return None
 
     @property
     def audio_bridge_stats(self) -> dict[str, Any] | None:

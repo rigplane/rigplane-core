@@ -528,10 +528,10 @@ async def test_missing_cable_other_end_bridges_rx_without_arming_tx(
         status = server.audio_bridge_stats
         assert status is not None
         assert status["tx_enabled"] is False
-        assert "RX-only" in status["warning"]
-        assert "RigPlane Virtual Cable Output" in status["warning"]
-        assert "capture" in status["warning"]
-        assert "other end" in status["warning"]
+        assert "RX-only" in status["tx_warning"]
+        assert "RigPlane Virtual Cable Output" in status["tx_warning"]
+        assert "capture" in status["tx_warning"]
+        assert "other end" in status["tx_warning"]
     finally:
         await bridge.stop()
 
@@ -541,7 +541,7 @@ async def test_missing_capture_end_can_recover_on_bridge_restart():
     bridge = AudioBridge(_make_radio(), backend=backend)
     await bridge.start()
     assert not bridge._tx_started
-    assert bridge.stats["warning"] is not None
+    assert bridge.stats["tx_warning"] is not None
     await bridge.stop()
 
     backend.add_device(_RP_CAPTURE)
@@ -549,7 +549,7 @@ async def test_missing_capture_end_can_recover_on_bridge_restart():
     try:
         assert bridge._tx_started
         assert bridge.stats["tx_enabled"] is True
-        assert bridge.stats["warning"] is None
+        assert bridge.stats["tx_warning"] is None
     finally:
         await bridge.stop()
 
@@ -579,8 +579,8 @@ async def test_explicit_blackhole_same_id_is_rx_only(tx_name, neutral):
         assert not backend.duplex_streams
         assert bridge._tx_lease is None
         assert bridge.stats["tx_enabled"] is False
-        assert "BlackHole 2ch" in bridge.stats["warning"]
-        assert "RX-only" in bridge.stats["warning"]
+        assert "BlackHole 2ch" in bridge.stats["tx_warning"]
+        assert "RX-only" in bridge.stats["tx_warning"]
         if neutral:
             assert radio.calls == ["start_rx"]
         else:
@@ -632,7 +632,7 @@ async def test_explicit_blackhole_preserves_distinct_capture_pair(tx_name):
     await bridge.start()
     try:
         assert bridge.stats["tx_enabled"] is True
-        assert bridge.stats["warning"] is None
+        assert bridge.stats["tx_warning"] is None
         assert backend.rx_streams[0].running
         assert not backend.duplex_streams
     finally:
@@ -704,11 +704,11 @@ async def test_web_bridge_start_reports_capture_warning_from_shared_path(
                 "code": "audioBridgeStarted",
             }
         else:
-            assert "RX-only" in status["warning"]
+            assert "RX-only" in status["tx_warning"]
             assert notification == {
                 "type": "notification",
                 "level": "warning",
-                "message": status["warning"],
+                "message": status["tx_warning"],
                 "category": "bridge",
             }
     finally:
@@ -771,7 +771,7 @@ async def test_capture_end_lost_during_radio_rescan_releases_tx_lease(monkeypatc
         assert radio.state == "receiving"
         assert backend.tx_streams[0].running
         assert not backend.rx_streams
-        assert bridge.stats["warning"] is not None
+        assert bridge.stats["tx_warning"] is not None
     finally:
         await bridge.stop()
 
@@ -809,7 +809,7 @@ async def test_capture_end_found_during_radio_rescan_acquires_tx_lease(
     await bridge.start()
     try:
         assert bridge.running
-        assert bridge.stats["warning"] is None
+        assert bridge.stats["tx_warning"] is None
         assert backend.tx_streams[0].running
         if tx_result == "pcm":
             assert bridge._tx_lease is not None
@@ -882,6 +882,100 @@ async def test_linux_single_loop_device_id_pairing(split_monitor):
 
     assert rx_id == AudioDeviceId(3)
     assert tx_id == (AudioDeviceId(4) if split_monitor else None)
+
+
+def _aloop_backend(*, playback_inputs: int = 2) -> FakeAudioBackend:
+    """Two crossed snd-aloop nodes: playback hw:2,0 is heard on hw:2,1."""
+    return FakeAudioBackend(
+        [
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="Loopback: Loopback PCM (hw:2,0)",
+                input_channels=playback_inputs,
+                output_channels=2,
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(3),
+                name="Loopback: Loopback PCM (hw:2,1)",
+                input_channels=2,
+                output_channels=2,
+            ),
+        ]
+    )
+
+
+async def test_snd_aloop_crossed_nodes_pair_tx_on_same_node():
+    backend = _aloop_backend()
+    bridge = AudioBridge(_make_radio(), backend=backend)
+
+    _, rx_id, tx_id = await bridge._resolve_cable_devices()
+
+    assert rx_id == AudioDeviceId(2)
+    assert tx_id == AudioDeviceId(2)
+    assert tx_id != AudioDeviceId(3)
+
+    await bridge.start()
+    try:
+        assert bridge._tx_started
+        assert backend.rx_streams[0].running
+        assert not backend.duplex_streams
+        assert bridge.metrics.tx_enabled is True
+        assert bridge.metrics.tx_warning is None
+    finally:
+        await bridge.stop()
+
+
+async def test_snd_aloop_auto_capture_never_picks_crossed_peer():
+    backend = _aloop_backend(playback_inputs=0)
+    bridge = AudioBridge(_make_radio(), backend=backend)
+
+    _, rx_id, tx_id = await bridge._resolve_cable_devices()
+
+    assert rx_id == AudioDeviceId(2)
+    assert tx_id is None
+    assert tx_id != AudioDeviceId(3)
+    assert bridge.metrics.tx_warning is not None
+    assert "RX-only" in bridge.metrics.tx_warning
+
+
+async def test_snd_aloop_explicit_crossed_peer_is_rx_only():
+    bridge = AudioBridge(
+        _make_radio(),
+        device_name="hw:2,0",
+        tx_device_name="hw:2,1",
+        backend=_aloop_backend(),
+    )
+
+    _, rx_id, tx_id = await bridge._resolve_cable_devices()
+
+    assert rx_id == AudioDeviceId(2)
+    assert tx_id is None
+    assert bridge.metrics.tx_warning is not None
+    assert "RX-only" in bridge.metrics.tx_warning
+
+
+def test_bridge_metrics_carry_typed_tx_state():
+    metrics = BridgeMetrics(tx_enabled=True, tx_warning="check")
+
+    assert metrics.tx_enabled is True
+    assert metrics.tx_warning == "check"
+    assert metrics.to_dict()["tx_enabled"] is True
+    assert metrics.to_dict()["tx_warning"] == "check"
+
+
+async def test_stats_is_typed_metrics_snapshot():
+    bridge = AudioBridge(_make_radio(), backend=FakeAudioBackend([_RP_DEVICE]))
+    await bridge.start()
+    try:
+        metrics = bridge.metrics
+        assert metrics.tx_enabled is False
+        assert metrics.tx_warning is not None
+        assert "RX-only" in metrics.tx_warning
+        assert bridge.stats == metrics.to_dict()
+        assert bridge.stats["tx_enabled"] is False
+        assert bridge.stats["tx_warning"] == metrics.tx_warning
+    finally:
+        await bridge.stop()
 
 
 # ---------------------------------------------------------------------------

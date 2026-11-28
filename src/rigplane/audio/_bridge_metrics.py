@@ -21,6 +21,10 @@ class BridgeMetrics:
     bridge_state: str = "idle"
     reconnect_attempt: int = 0
 
+    # TX state: whether the capture leg is armed, and why not when it is not.
+    tx_enabled: bool = False
+    tx_warning: str | None = None
+
     # Frame counters
     rx_frames: int = 0
     tx_frames: int = 0

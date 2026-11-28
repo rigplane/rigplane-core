@@ -15,6 +15,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 
 from _caps import FULL_ICOM_CAPS
+from rigplane.audio._bridge_metrics import BridgeMetrics
 from rigplane.backends.config import LanBackendConfig, SerialBackendConfig
 from rigplane.cli import (
     _apply_log_level,
@@ -1245,7 +1246,7 @@ async def test_web_bridge_banner_surfaces_missing_capture_end(capsys):
     )
 
     class FakeWebServer:
-        audio_bridge_stats = {"tx_enabled": False, "warning": warning}
+        audio_bridge_metrics = BridgeMetrics(tx_enabled=False, tx_warning=warning)
 
         def __init__(self, _radio, _cfg):
             pass
@@ -2146,16 +2147,17 @@ def _fake_bridge_cls(start_err: Exception | None = None) -> type:
     start_mock = AsyncMock(side_effect=start_err)
     stop_mock = AsyncMock()
     init_kwargs: list[dict[str, object]] = []
-    _stats = {
-        "running": False,
-        "rx_frames": 5,
-        "tx_frames": 3,
-        "rx_drops": 0,
-        "uptime_seconds": 1.0,
-        "rx_interval_ms": 20.0,
-        "tx_interval_ms": 20.0,
-        "buffer_size": 5,
-    }
+    _metrics = BridgeMetrics(
+        running=False,
+        tx_enabled=True,
+        rx_frames=5,
+        tx_frames=3,
+        rx_drops=0,
+        uptime_seconds=1.0,
+        rx_interval_ms=20.0,
+        tx_interval_ms=20.0,
+        buffer_size=5,
+    )
 
     class _FakeBridge:
         start = start_mock
@@ -2165,8 +2167,12 @@ def _fake_bridge_cls(start_err: Exception | None = None) -> type:
             init_kwargs.append(_kw)
 
         @property
+        def metrics(self) -> BridgeMetrics:
+            return _metrics
+
+        @property
         def stats(self) -> dict:
-            return _stats
+            return _metrics.to_dict()
 
     _FakeBridge._start_mock = start_mock  # type: ignore[attr-defined]
     _FakeBridge._stop_mock = stop_mock  # type: ignore[attr-defined]
