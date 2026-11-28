@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.transport.webrtc import WebRtcDataChannelConnection
 from rigplane.web.transport.webrtc_session import WebRtcSessionManager, _Session
 
@@ -67,11 +68,17 @@ class _PoisonableFakePC:
         self._closed_future.set_result(True)
 
 
-async def _cancel_mid_teardown(close_coro: Any) -> None:
-    """Run ``close_coro`` and cancel it once it is inside pc teardown."""
+async def _cancel_mid_teardown(close_coro: Any, clock: VirtualClock) -> None:
+    """Run ``close_coro`` and cancel it once it is inside pc teardown.
+
+    Virtual time: ``elapse`` — not ``asyncio.sleep`` — moves the loop past
+    the teardown window, and drives the shielded teardown to completion
+    after the cancel (nothing else advances this loop's clock).
+    """
     task = asyncio.ensure_future(close_coro)
-    await asyncio.sleep(0.01)  # let close() enter the pc teardown window
+    await clock.elapse(0.01)  # let close() enter the pc teardown window
     task.cancel()
+    await clock.elapse(0.05)  # drive the shielded teardown to completion
     with pytest.raises(asyncio.CancelledError):
         await task
 
@@ -103,12 +110,14 @@ async def test_cancelled_conn_close_does_not_poison_pc_close() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancelled_session_close_still_completes_pc_teardown() -> None:
+async def test_cancelled_session_close_still_completes_pc_teardown(
+    virtual_clock: VirtualClock,
+) -> None:
     """Cancelling ``_Session.close()`` still runs pc teardown to completion."""
     pc = _PoisonableFakePC()
     session = _Session(pc)  # type: ignore[arg-type]
 
-    await _cancel_mid_teardown(session.close())
+    await _cancel_mid_teardown(session.close(), virtual_clock)
 
     # The shield detaches pc teardown from the cancelled close: it finishes
     # in the background, so a subsequent pc.close() resolves instead of
