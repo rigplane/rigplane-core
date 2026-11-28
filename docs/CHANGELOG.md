@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.4.0] — 2026-11-27
 
-Version-only final of 3.4.0rc1. It contains everything merged to main after 3.3.1 (up to #4828).
+This is the first release candidate of 3.4.0. It contains everything merged to main after 3.3.0 (up to #4828, the commit this candidate was tested on by the green release rehearsal).
 
 ### Added
 
