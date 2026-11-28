@@ -314,6 +314,7 @@ def _assert_group_gone(pgid: int, timeout_s: float = 5.0) -> None:
         pytest.fail(f"process group {pgid} still present after {timeout_s}s")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX process groups")
 def test_assert_group_gone_uses_the_shared_wait_helper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -352,6 +353,7 @@ def test_assert_group_gone_uses_the_shared_wait_helper(
     assert seen[0]["description"] == f"process group {child.pid} to disappear"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX process groups")
 def test_assert_group_gone_failure_names_the_missing_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
