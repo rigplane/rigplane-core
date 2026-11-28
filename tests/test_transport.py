@@ -1167,7 +1167,7 @@ class TestDisconnect:
         disconnect = asyncio.create_task(transport.disconnect())
         try:
             await await_until(
-                retiring.is_set, timeout=5.0, description="the owned task retiring"
+                retiring.is_set, timeout=1.0, description="the owned task retiring"
             )
             disconnect.cancel("owner stop")
             await asyncio.sleep(0)
