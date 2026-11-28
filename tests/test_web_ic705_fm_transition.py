@@ -19,6 +19,22 @@ whole stack instead and injects no observation anywhere:
   the frames the simulated radio actually received.
 
 Only the radio and the network are fake.
+
+Timing (MOR-4075): the stack runs on the shared virtual clock. Every module
+whose ``time.monotonic`` reads drive progress (the server, the web-startup
+gate, the freshness/scheduler tick, the acquisition drain) is scoped to it
+with time-only views, so loop timers fire explicitly through the test's own
+``clock.elapse()`` steps and no sleep ever jumps the clock. Real socket I/O
+(UDP/TCP loopback) lands during each elapse's settle. Deliberately outside
+the virtual domain: ``runtime.radio``/``runtime._civ_rx`` form a closed
+real-time liveness domain (stamp and compare unscoped, so the link stays
+healthy while the sim answers); the poller keeps its real ``clock=`` seam
+default, so its observation stamps only ever add re-reads; the store's
+freshness decay is not on this test's path (reacquire is cadence- and
+re-prime-driven). The sim takes the clock through its own ``clock=`` seam,
+so the wire-log timestamps and the test's observation mark share one
+domain. No wall-clock sleep, no raised timeout, no retry: every wait is an
+elapse-until loop with a virtual-time bound that fails loudly.
 """
 
 from __future__ import annotations
@@ -26,13 +42,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import time
 from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import rigplane.core.acquisition_drain as acquisition_drain_module
+import rigplane.core.acquisition_scheduler as acquisition_scheduler_module
+import rigplane.web.server as server_module
+import rigplane.web.web_startup as web_startup_module
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock
 from rigplane.types import Mode
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
@@ -57,8 +78,10 @@ _FM_NAKED_CODES = frozenset(
 )
 _FILTER_SHAPE_READ = (0x16, 0x56)
 
-#: Bounded waits. The slowest legitimate step is a PBT/notch-width cadence
-#: poll (5 s in ``rigs/ic705.toml``) after the mode returns to USB.
+#: Virtual-time bounds. Same numbers as the wall-clock deadlines this file
+#: used before: the production timers fire at the same virtual offsets, so
+#: the slowest legitimate step (a 5 s PBT/notch-width cadence poll in
+#: ``rigs/ic705.toml`` after the mode returns to USB) still fits.
 _STARTUP_DEADLINE_S = 20.0
 _TRANSITION_DEADLINE_S = 12.0
 #: How long FM is observed for stray reads: longer than the slowest
@@ -67,20 +90,106 @@ _FM_WINDOW_S = 11.0
 #: A read already handed to the CI-V queue when the mode was observed may
 #: still reach the wire shortly after; later than this it is a violation.
 _IN_FLIGHT_GRACE_S = 1.0
+#: Bound for one blocking stack call (connect, start, command, stop) driven
+#: to completion below: a bound for a stuck run, never the expected wait.
+_DRIVE_BUDGET_S = 30.0
+#: Elapse step that drives blocking calls and state polls. Small enough
+#: that short socket timeouts (2 s) never expire mid-drive.
+_DRIVE_STEP_S = 0.05
+
+
+def _scope_virtual_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
+    """Drive every virtual-time reader on the acquisition path from one clock.
+
+    Time-only views (the probe pattern shared with
+    ``test_web_hold_startup`` and ``test_radio_poller_coverage``):
+    ``asyncio.sleep`` stays the loop's own, so every parked loop timer fires
+    explicitly through the test's ``clock.elapse()`` steps below — no sleep
+    ever jumps the clock forward.
+    """
+    probe = SimpleNamespace(time=None, asyncio=None)
+    clock.scope_to(monkeypatch, probe)
+    for module in (
+        server_module,
+        web_startup_module,
+        acquisition_scheduler_module,
+        acquisition_drain_module,
+    ):
+        monkeypatch.setattr(module, "time", probe.time)
+
+
+async def _elapse_until(
+    clock: VirtualClock,
+    condition: Callable[[], object],
+    *,
+    budget: float,
+    step: float,
+    description: str,
+) -> None:
+    """Advance ``clock`` until ``condition`` holds (MOR-4075 virtual wait).
+
+    The virtual-clock analogue of :func:`await_until` for code parked on
+    loop timers: check first, then advance timer by timer so every woken
+    task runs to quiescence before the next timer fires, while real socket
+    I/O lands during each elapse's settle. ``budget`` is a bound for a
+    stuck run, never the expected wait — elapse is deterministic, so a
+    condition the code will ever meet is met long before the budget.
+    """
+    elapsed = 0.0
+    while not condition():
+        if elapsed >= budget:
+            pytest.fail(
+                f"{description} not met after {budget}s of virtual time; "
+                "something awaits an event only a further elapse or a "
+                "real event could deliver"
+            )
+        await clock.elapse(step)
+        elapsed += step
+
+
+async def _drive_to_completion(
+    clock: VirtualClock, coro: Any, *, budget: float, description: str
+) -> Any:
+    """Complete one blocking stack call while virtual time advances.
+
+    ``connect``/``start``/command/``stop`` park on loop timers (the startup
+    gate, cadence gaps, settle sleeps) and the test is the only driver of
+    virtual time, so run the call as a task and elapse until it is done —
+    the hold-startup session-enter pattern. A call that needs no timer
+    finishes in the first settle; a parked one is woken by the elapses.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        await _elapse_until(
+            clock,
+            task.done,
+            budget=budget,
+            step=_DRIVE_STEP_S,
+            description=description,
+        )
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        raise
+    return await task
 
 
 class _Ic705FmRadio(MockIcomRadio):
-    """The recorded IC-705 plus its FM refusals, with a timed wire log."""
+    """The recorded IC-705 plus its FM refusals, with a virtual-clock wire log."""
 
     def __init__(self, **kw: Any) -> None:
         super().__init__(**kw)
-        # (monotonic time, command, sub) of every read the radio received
+        # (virtual time, command, sub) of every read the radio received
         # for a code it refuses in FM, whatever mode it was in at the time.
         self.guarded_reads: list[tuple[float, int, int]] = []
 
     def _dispatch_civ(self, cmd: int, payload: bytes, from_addr: int) -> bytes | None:
         if len(payload) == 1 and (cmd, payload[0]) in _FM_NAKED_CODES:
-            self.guarded_reads.append((time.monotonic(), cmd, payload[0]))
+            self.guarded_reads.append((self.clock(), cmd, payload[0]))
             if self._mode == Mode.FM:
                 self.refused_count += 1
                 return self._civ_nak(from_addr, self._radio_addr)
@@ -88,8 +197,10 @@ class _Ic705FmRadio(MockIcomRadio):
 
 
 @contextlib.asynccontextmanager
-async def _production_stack() -> AsyncIterator[tuple[WebServer, _Ic705FmRadio]]:
-    sim = ic705_lan_fake(cls=_Ic705FmRadio)
+async def _production_stack(
+    clock: VirtualClock,
+) -> AsyncIterator[tuple[WebServer, _Ic705FmRadio]]:
+    sim = ic705_lan_fake(cls=_Ic705FmRadio, clock=clock)
     assert isinstance(sim, _Ic705FmRadio)
     sim._mode = int(Mode.USB)
     await sim.start()
@@ -103,16 +214,35 @@ async def _production_stack() -> AsyncIterator[tuple[WebServer, _Ic705FmRadio]]:
     )
     web: WebServer | None = None
     try:
-        await radio.connect()
+        await _drive_to_completion(
+            clock, radio.connect(), budget=_DRIVE_BUDGET_S, description="radio connect"
+        )
         web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
-        await web.start()
+        await _drive_to_completion(
+            clock,
+            web.start(),
+            budget=_STARTUP_DEADLINE_S + _DRIVE_BUDGET_S,
+            description="web server start with initial acquisition",
+        )
         yield web, sim
     finally:
-        if web is not None:
-            await web.stop()
-        with contextlib.suppress(Exception):
-            await radio.disconnect()
-        await sim.stop()
+        try:
+            if web is not None:
+                await _drive_to_completion(
+                    clock,
+                    web.stop(),
+                    budget=_DRIVE_BUDGET_S,
+                    description="web server stop",
+                )
+        finally:
+            with contextlib.suppress(Exception):
+                await _drive_to_completion(
+                    clock,
+                    radio.disconnect(),
+                    budget=_DRIVE_BUDGET_S,
+                    description="radio disconnect",
+                )
+            await sim.stop()
 
 
 async def _public_state(web: WebServer) -> dict[str, Any]:
@@ -122,17 +252,24 @@ async def _public_state(web: WebServer) -> dict[str, Any]:
 
 
 async def _wait_for_state(
+    clock: VirtualClock,
     web: WebServer,
     predicate: Callable[[dict[str, Any]], bool],
     *,
-    deadline_s: float,
+    budget_s: float,
     what: str,
 ) -> dict[str, Any]:
-    """Poll the delivered state until ``predicate`` holds, else fail loudly."""
-    deadline = time.monotonic() + deadline_s
+    """Poll the delivered state until ``predicate`` holds, else fail loudly.
+
+    Each lap advances virtual time (letting the production cadence, freshness
+    and re-prime timers fire) and then re-reads the delivered state over a
+    real socket. ``budget_s`` is a bound for a stuck run in virtual time,
+    never the expected wait.
+    """
+    elapsed = 0.0
     state = await _public_state(web)
     while not predicate(state):
-        if time.monotonic() >= deadline:
+        if elapsed >= budget_s:
             seen = {
                 leaf: (
                     state["main"][leaf],
@@ -140,11 +277,12 @@ async def _wait_for_state(
                 )
                 for leaf, _, _ in _FM_NAKED_READS
             }
-            raise AssertionError(
-                f"timed out after {deadline_s}s waiting for: {what}; last state: "
+            pytest.fail(
+                f"{what} not met after {budget_s}s of virtual time; last state: "
                 f"mode={state['main']['mode']!r} controls={seen}"
             )
-        await asyncio.sleep(0.1)
+        await clock.elapse(0.1)
+        elapsed += 0.1
         state = await _public_state(web)
     return state
 
@@ -169,16 +307,24 @@ def _controls_unavailable(state: dict[str, Any]) -> bool:
     )
 
 
-async def _select_mode(web: WebServer, protocol: str, mode: str) -> None:
-    status, result = await _request(web, protocol, "set_mode", {"mode": mode})
+async def _select_mode(
+    clock: VirtualClock, web: WebServer, protocol: str, mode: str
+) -> None:
+    status, result = await _drive_to_completion(
+        clock,
+        _request(web, protocol, "set_mode", {"mode": mode}),
+        budget=_DRIVE_BUDGET_S,
+        description=f"set_mode {mode} over {protocol}",
+    )
     assert status == (200 if protocol == "http" else None)
     assert result["ok"] is True
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 async def test_ic705_fm_transition_stops_the_reads_and_reacquires_in_usb(
-    protocol: str,
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, protocol: str
 ) -> None:
     """USB -> FM -> USB through the command endpoint, with no injected state.
 
@@ -193,11 +339,14 @@ async def test_ic705_fm_transition_stops_the_reads_and_reacquires_in_usb(
        controls from the radio's replies, to the values read in step 1.
     """
 
-    async with _production_stack() as (web, sim):
+    _scope_virtual_time(monkeypatch, virtual_clock)
+    clock = virtual_clock
+    async with _production_stack(clock) as (web, sim):
         state = await _wait_for_state(
+            clock,
             web,
             lambda s: s["main"]["mode"] == "USB" and _controls_available(s),
-            deadline_s=_STARTUP_DEADLINE_S,
+            budget_s=_STARTUP_DEADLINE_S,
             what="start-up acquisition of the four controls in USB",
         )
         usb_values = {leaf: state["main"][leaf] for leaf, _, _ in _FM_NAKED_READS}
@@ -207,23 +356,25 @@ async def test_ic705_fm_transition_stops_the_reads_and_reacquires_in_usb(
         ), "positive control: the filter-shape read must reach the wire in USB"
         assert sim.refused_count == 0
 
-        await _select_mode(web, protocol, "FM")
+        await _select_mode(clock, web, protocol, "FM")
         await _wait_for_state(
+            clock,
             web,
             lambda s: s["main"]["mode"] == "FM" and _controls_unavailable(s),
-            deadline_s=_TRANSITION_DEADLINE_S,
+            budget_s=_TRANSITION_DEADLINE_S,
             what="FM observed and the four controls cleared",
         )
-        fm_observed_at = time.monotonic()
+        fm_observed_at = clock()
 
         # Observe FM for longer than the slowest contradicted cadence; the
         # state must stay cleared throughout.
-        window_end = fm_observed_at + _FM_WINDOW_S
-        while time.monotonic() < window_end:
+        elapsed = 0.0
+        while elapsed < _FM_WINDOW_S:
             state = await _public_state(web)
             assert state["main"]["mode"] == "FM"
             assert _controls_unavailable(state)
-            await asyncio.sleep(0.25)
+            await clock.elapse(0.25)
+            elapsed += 0.25
         stray = [
             (command, sub)
             for at, command, sub in sim.guarded_reads
@@ -232,11 +383,12 @@ async def test_ic705_fm_transition_stops_the_reads_and_reacquires_in_usb(
         ]
         assert stray == [], f"reads the radio refuses in FM reached the wire: {stray}"
 
-        await _select_mode(web, protocol, "USB")
+        await _select_mode(clock, web, protocol, "USB")
         state = await _wait_for_state(
+            clock,
             web,
             lambda s: s["main"]["mode"] == "USB" and _controls_available(s),
-            deadline_s=_TRANSITION_DEADLINE_S,
+            budget_s=_TRANSITION_DEADLINE_S,
             what="USB observed and the four controls reacquired",
         )
         assert {leaf: state["main"][leaf] for leaf, _, _ in _FM_NAKED_READS} == (
