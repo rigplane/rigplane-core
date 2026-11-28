@@ -304,14 +304,17 @@ async def test_soft_reconnect_noops_when_open_transport_is_receiving_data(
     radio._conn_state = RadioConnectionState.RECONNECTING
     radio._civ_stream_ready = False
     radio._civ_recovering = True
-    radio._last_civ_data_received = clock()
+    initial_stamp = clock()
+    radio._last_civ_data_received = initial_stamp
+    clock.advance(1.0)
 
     with caplog.at_level(logging.INFO, logger="rigplane.runtime._control_phase"):
         await radio.soft_reconnect()
 
     assert radio._conn_state == RadioConnectionState.CONNECTED
-    assert radio._civ_stream_ready is True
+    assert radio._civ_stream_ready is False
     assert radio._civ_recovering is False
+    assert radio._last_civ_data_received == initial_stamp
     assert any(r.message == "civ.soft_reconnect.noop" for r in caplog.records)
     assert not any("already open" in r.message for r in caplog.records)
 

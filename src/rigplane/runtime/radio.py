@@ -189,7 +189,6 @@ from rigplane.core.env_config import get_managed_tx_enabled
 from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
-    ConnectionError,
     RadioNotReadyError,
     ReceiverNotSelectedError,
     StaleBeforeWireError,
@@ -2210,35 +2209,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
         Empty bytes preserve compatibility for profiles without an ID command.
         """
-        builder = getattr(self._commands, "get_transceiver_id", None)
-        if not callable(builder):
-            return b""
-        try:
-            request = builder(to_addr=self._radio_addr)
-        except CommandError:
-            return b""
-        try:
-            resp = await self._execute_civ_raw(request, wait_response=True)
-        except (
-            CommandRejectedError,
-            TimeoutError,
-            asyncio.TimeoutError,
-            ConnectionError,
-            OSError,
-        ):
-            return None
-        if resp is None:
-            return None
-        # Only a well-formed 19 00 reply from the addressed radio counts:
-        # never an ACK, an address or a session network id.
-        if (
-            resp.from_addr != self._radio_addr
-            or resp.command != 0x19
-            or resp.sub != 0x00
-            or not resp.data
-        ):
-            return None
-        return resp.data
+        return await self._civ_runtime.read_identity_payload()
 
     def _classify_lan_identity_answer(self, payload: bytes) -> RadioIdentity:
         """Classify a raw ``19 00`` payload: empty/no expected → UNVERIFIED;

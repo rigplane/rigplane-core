@@ -788,6 +788,10 @@ class CivRuntime:
         self._poisoned_managed_tx_generations: set[int] = set()
         self._managed_tx_sends: dict[int, set[asyncio.Task[None]]] = {}
         self._managed_tx_retirements: dict[int, asyncio.Task[None]] = {}
+        self._liveness_probe_task: asyncio.Task[None] | None = None
+        self._last_valid_frame_epoch: int | None = None
+        self._last_valid_frame_owner_epoch: int = 0
+        self._inflight_direct_sends: int = 0
 
     @property
     def _ptt_reply_ledger(self) -> PttReplyLedger:
@@ -1094,8 +1098,39 @@ class CivRuntime:
         if retired_live_transport:
             self._host._civ_resume_seq = token.transport.send_seq
 
+    def cancel_liveness_probe(self) -> None:
+        """Synchronously cancel any in-flight idle liveness probe task."""
+        probe = self._liveness_probe_task
+        if (
+            probe is not None
+            and not probe.done()
+            and probe is not asyncio.current_task()
+        ):
+            probe.cancel()
+
+    async def stop_liveness_probe(self) -> None:
+        """Cancel and await any in-flight idle liveness probe task."""
+        probe = self._liveness_probe_task
+        try:
+            if (
+                probe is not None
+                and not probe.done()
+                and probe is not asyncio.current_task()
+            ):
+                probe.cancel()
+                try:
+                    await probe
+                except asyncio.CancelledError:
+                    me = asyncio.current_task()
+                    if me is not None and me.cancelling():
+                        raise
+        finally:
+            if self._liveness_probe_task is probe and (probe is None or probe.done()):
+                self._liveness_probe_task = None
+
     async def stop_pump(self) -> None:
         """Stop CI-V receive pump and fail pending request futures."""
+        await self.stop_liveness_probe()
         self._host._civ_request_tracker.fail_all(
             ConnectionError("CI-V RX pump stopped")
         )
@@ -1132,6 +1167,7 @@ class CivRuntime:
         disconnect during the cooldown cannot be undone by a late
         soft_reconnect.
         """
+        await self.stop_liveness_probe()
         task = getattr(self._host, "_civ_data_watchdog_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -1197,6 +1233,14 @@ class CivRuntime:
     def advance_generation(self, reason: str) -> None:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
+        self.cancel_liveness_probe()
+        if reason in ("disconnect", "serial-disconnect", "soft_disconnect"):
+            self._last_valid_frame_epoch = None
+        elif getattr(self._host, "last_valid_frame_monotonic", None) is not None:
+            self._last_valid_frame_epoch = source_generation
+            self._last_valid_frame_owner_epoch = getattr(
+                self._host, "_owner_stop_epoch", 0
+            )
         self._host.last_valid_frame_monotonic = None
         self._host._scope_assembler.shed_incomplete()
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
@@ -1457,6 +1501,21 @@ class CivRuntime:
         owner: object | None = None,
         waiters: tuple[asyncio.Future[CivFrame], ...] = (),
     ) -> None:
+        self._inflight_direct_sends += 1
+        try:
+            await self._send_civ_frame_now_inner(
+                civ_frame, owner=owner, waiters=waiters
+            )
+        finally:
+            self._inflight_direct_sends -= 1
+
+    async def _send_civ_frame_now_inner(
+        self,
+        civ_frame: bytes,
+        *,
+        owner: object | None = None,
+        waiters: tuple[asyncio.Future[CivFrame], ...] = (),
+    ) -> None:
         """Send one CI-V frame directly through the runtime transport.
 
         ``waiters`` are stamped as sent as the frame is handed over
@@ -1558,8 +1617,217 @@ class CivRuntime:
 
     async def stop_worker(self) -> None:
         """Stop CI-V commander and fail pending commands."""
+        await self.stop_liveness_probe()
         if self._host._commander is not None:
             await self._host._commander.stop()
+
+    async def read_identity_payload(
+        self,
+        *,
+        on_refused: Callable[[], None] | None = None,
+        catch_os_error: bool = True,
+        is_current: Callable[[], bool] | None = None,
+        pre_wire_is_current: Callable[[], bool] | None = None,
+    ) -> bytes | None:
+        """Read ``get_transceiver_id`` through the request tracker.
+
+        Returns ``b""`` when the profile declares no identity read, the raw
+        payload bytes of a well-formed ``19 00`` reply from the addressed
+        radio, and ``None`` on silence, refusal or malformed reply.
+        """
+        commands = getattr(self._host, "_commands", None)
+        builder = getattr(commands, "get_transceiver_id", None)
+        if not callable(builder):
+            return b""
+        try:
+            request = builder(to_addr=self._host._radio_addr)
+        except CommandError:
+            return b""
+        try:
+            resp = await self._execute_civ_raw(
+                request,
+                wait_response=True,
+                is_current=is_current,
+                pre_wire_is_current=pre_wire_is_current,
+            )
+        except CommandRejectedError:
+            if on_refused is not None:
+                on_refused()
+            return None
+        except (TimeoutError, asyncio.TimeoutError, ConnectionError):
+            return None
+        except OSError:
+            if catch_os_error:
+                return None
+            raise
+        if resp is None:
+            return None
+        if (
+            resp.from_addr != self._host._radio_addr
+            or resp.command != 0x19
+            or resp.sub != 0x00
+            or not resp.data
+        ):
+            return None
+        return bytes(resp.data)
+
+    def _session_had_valid_frame(self) -> bool:
+        if getattr(self._host, "last_valid_frame_monotonic", None) is not None:
+            return True
+        return (
+            self._last_valid_frame_epoch is not None
+            and self._last_valid_frame_owner_epoch
+            == getattr(self._host, "_owner_stop_epoch", 0)
+        )
+
+    def _recovery_running(self) -> bool:
+        for task in (
+            self._reconnect_task,
+            self._fast_reconnect_task,
+            getattr(self._host, "_reconnect_task", None),
+        ):
+            if task is not None and not task.done():
+                return True
+        lifecycle = getattr(self._host, "_session_lifecycle", None)
+        if lifecycle is not None:
+            rec_task = getattr(lifecycle, "_recover_task", None)
+            if rec_task is not None and not rec_task.done():
+                return True
+        return False
+
+    def _identity_owner_active(self) -> bool:
+        lan_task = getattr(self._host, "_identity_read_task", None)
+        if lan_task is not None and not lan_task.done():
+            return True
+        owns_serial = getattr(self._host, "_identity_phase_owns_open_link", None)
+        if callable(owns_serial) and bool(owns_serial()):
+            return True
+        if bool(getattr(self._host, "_serial_identity_gate_running", False)):
+            return True
+        reread = getattr(self._host, "_serial_identity_reread_task", None)
+        return reread is not None and not reread.done()
+
+    def _has_foreign_send_queued_or_active(
+        self, *, allow_self_direct: bool = False
+    ) -> bool:
+        max_direct = 1 if allow_self_direct else 0
+        if self._inflight_direct_sends > max_direct:
+            return True
+        if (
+            self._civ_data_transaction is not None
+            or self._active_ptt_read is not None
+            or self._ptt_read_lock.locked()
+            or any(bool(tasks) for tasks in self._managed_tx_sends.values())
+        ):
+            return True
+        commander = self._host._commander
+        queue = getattr(commander, "_queue", None) if commander is not None else None
+        if queue is not None and (
+            not queue.empty() or getattr(queue, "_unfinished_tasks", 0) > 0
+        ):
+            return True
+        return False
+
+    def _has_outstanding_civ_activity(self, now: float) -> bool:
+        probe = self._liveness_probe_task
+        if probe is not None and not probe.done():
+            return True
+        if self._has_foreign_send_queued_or_active():
+            return True
+        tracker = self._host._civ_request_tracker
+        window = self._host._civ_get_timeout
+        if tracker.response_pending_count(now_monotonic=now, max_age_s=window) > 0:
+            return True
+        cutoff = now - window
+        for waiter in tracker._ack_waiters:
+            if waiter.future is not None and not waiter.future.done():
+                return True
+            stamp = (
+                waiter.sent_monotonic
+                if waiter.sent_monotonic is not None
+                else waiter.created_monotonic
+            )
+            if waiter.future is None and stamp > cutoff:
+                return True
+        return False
+
+    def _liveness_probe_due(self, now: float) -> bool:
+        if (
+            getattr(self._host, "_conn_state", None)
+            is not RadioConnectionState.CONNECTED
+        ):
+            return False
+        if self._host._civ_transport is None or self._host._civ_recovering:
+            return False
+        cmd_map = getattr(self._host._profile, "command_map", None)
+        if cmd_map is None or not cmd_map.has("get_transceiver_id"):
+            return False
+        if not self._session_had_valid_frame():
+            return False
+        if self._recovery_running() or self._identity_owner_active():
+            return False
+        last = getattr(self._host, "_last_civ_data_received", None)
+        if not isinstance(last, (int, float)) or isinstance(last, bool):
+            return False
+        if not (now - float(last) > _CIV_DATA_WATCHDOG_TIMEOUT):
+            return False
+        last_send = getattr(self._host, "_last_civ_send_monotonic", None)
+        if (
+            isinstance(last_send, (int, float))
+            and not isinstance(last_send, bool)
+            and not (now - float(last_send) > _CIV_DATA_WATCHDOG_TIMEOUT)
+        ):
+            return False
+        return not self._has_outstanding_civ_activity(now)
+
+    def request_liveness_probe(self) -> bool:
+        """Start one ``get_transceiver_id`` read when the link is quiet and idle."""
+        if not self._liveness_probe_due(time.monotonic()):
+            return False
+        self._liveness_probe_task = asyncio.create_task(
+            self._run_liveness_probe(), name="civ-liveness-probe"
+        )
+        return True
+
+    async def _run_liveness_probe(self) -> None:
+        task = asyncio.current_task()
+        epoch = self._host._civ_epoch
+        owner_stop_epoch = getattr(self._host, "_owner_stop_epoch", 0)
+        transport = self._host._civ_transport
+
+        def session_current() -> bool:
+            return (
+                self._liveness_probe_task is task
+                and (task is None or task.cancelling() == 0)
+                and self._host._civ_epoch == epoch
+                and getattr(self._host, "_owner_stop_epoch", 0) == owner_stop_epoch
+                and getattr(self._host, "_conn_state", None)
+                is RadioConnectionState.CONNECTED
+                and self._host._civ_transport is transport
+                and not self._host._civ_recovering
+                and not self._recovery_running()
+                and not self._identity_owner_active()
+            )
+
+        def pre_wire_current() -> bool:
+            return session_current() and not self._has_foreign_send_queued_or_active(
+                allow_self_direct=True
+            )
+
+        try:
+            if not pre_wire_current():
+                return
+            await self.read_identity_payload(
+                is_current=session_current,
+                pre_wire_is_current=pre_wire_current,
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug("civ-data-watchdog: liveness probe failed", exc_info=True)
+        finally:
+            if self._liveness_probe_task is task:
+                self._liveness_probe_task = None
 
     # ------------------------------------------------------------------
     # Generation / stale-waiter housekeeping (from mixin)
@@ -1679,6 +1947,7 @@ class CivRuntime:
                 payload_idle = now - last > _CIV_DATA_WATCHDOG_TIMEOUT
                 stalled = payload_idle and (port_silent or unanswered)
                 if payload_idle and not stalled:
+                    self.request_liveness_probe()
                     if not quiet_logged:
                         logger.debug(
                             "civ-data-watchdog: quiet but alive "
@@ -1739,9 +2008,15 @@ class CivRuntime:
                         recovery_start = now
 
                     elapsed_recovery = now - recovery_start
+                    rebuild_owed_frame = (
+                        self._session_had_valid_frame()
+                        and getattr(self._host, "last_valid_frame_monotonic", None)
+                        is None
+                    )
                     deadline = (
                         _SILENT_OPENCLOSE_DEADLINE
                         if port_silent
+                        or rebuild_owed_frame
                         or self._soft_recovery_epoch == self._host._civ_epoch
                         else _OPENCLOSE_DEADLINE
                     )
@@ -1780,7 +2055,6 @@ class CivRuntime:
                         logger.info("civ-data-watchdog: CI-V data resumed")
                         recovering = False
                         self._host._civ_recovering = False
-                        self._host._civ_stream_ready = True
         except asyncio.CancelledError:
             pass
 
@@ -1971,23 +2245,17 @@ class CivRuntime:
                 exc_info=True,
             )
         finally:
+            current = asyncio.current_task()
             pending = self._pending_replacement
-            if pending is not None and pending[0] is asyncio.current_task():
+            if pending is not None and pending[0] is current:
                 self._pending_replacement = None
-            if self._recovery_cleaned_task is asyncio.current_task():
+            if self._recovery_cleaned_task is current:
                 self._recovery_cleaned_task = None
-            if cancelled:
-                if self._reconnect_task is asyncio.current_task():
-                    self._reconnect_task = None
-            else:
-                if self._host._conn_state == RadioConnectionState.CONNECTED:
-                    # MOR-4558: this recovery is over. A soft reconnect onto a
-                    # CI-V session the radio no longer serves (back from a
-                    # power cycle) returns with ``_civ_recovering`` still set
-                    # and no data; left set, it refuses the next stall's
-                    # escalation as "already recovering". Readiness stays
-                    # with ``_civ_stream_ready``, which only real data sets.
-                    self._host._civ_recovering = False
+            if self._reconnect_task is current:
+                self._reconnect_task = None
+            if not self._recovery_running():
+                self._host._civ_recovering = False
+            if not cancelled:
                 self._rearm_data_watchdog_after_recovery()
 
     def _hand_off_exhaustion_to_reconnect_loop(
@@ -2142,8 +2410,6 @@ class CivRuntime:
                         continue
                     self._host._last_civ_data_received = time.monotonic()
                     self._soft_recovery_epoch = None
-                    self._host._civ_stream_ready = True
-                    self._host._civ_recovering = False
                     payload = pkt[CIV_HEADER_SIZE:]
                     frames: list[tuple[bytes, CivFrame]] = []
                     for frame_bytes in iter_civ_frames(payload):
@@ -2207,6 +2473,8 @@ class CivRuntime:
             return
         if frame.to_addr not in (CONTROLLER_ADDR, 0x00):
             return
+        self._host._civ_stream_ready = True
+        self._host._civ_recovering = False
         if frame.command != 0x27:
             logger.debug(
                 "civ-rx: cmd=0x%02X sub=0x%02X to=0x%02X data=%s",
@@ -4400,6 +4668,8 @@ class CivRuntime:
 
     def _stamp_liveness(self, *, notify: bool = False) -> None:
         self._host.last_valid_frame_monotonic = time.monotonic()
+        self._last_valid_frame_epoch = self._host._civ_epoch
+        self._last_valid_frame_owner_epoch = getattr(self._host, "_owner_stop_epoch", 0)
         if notify:
             self._notify_change("liveness", {})
 
@@ -4943,6 +5213,30 @@ class CivRuntime:
         wait_response: bool = True,
         *,
         is_current: Callable[[], bool] | None = None,
+        pre_wire_is_current: Callable[[], bool] | None = None,
+        deferred_read: _ReadReceipt | None = None,
+        reply_timeout: float | None = None,
+    ) -> "CivFrame | None":
+        self._inflight_direct_sends += 1
+        try:
+            return await self._execute_civ_raw_inner(
+                civ_frame,
+                wait_response=wait_response,
+                is_current=is_current,
+                pre_wire_is_current=pre_wire_is_current,
+                deferred_read=deferred_read,
+                reply_timeout=reply_timeout,
+            )
+        finally:
+            self._inflight_direct_sends -= 1
+
+    async def _execute_civ_raw_inner(
+        self,
+        civ_frame: bytes,
+        wait_response: bool = True,
+        *,
+        is_current: Callable[[], bool] | None = None,
+        pre_wire_is_current: Callable[[], bool] | None = None,
         deferred_read: _ReadReceipt | None = None,
         reply_timeout: float | None = None,
     ) -> "CivFrame | None":
@@ -4976,7 +5270,9 @@ class CivRuntime:
                 error_type = StaleBeforeWireError if pre_wire else ConnectionError
                 return error_type("CI-V execution belongs to a retired session")
             try:
-                current = is_current is None or is_current()
+                current = (is_current is None or is_current()) and (
+                    not pre_wire or pre_wire_is_current is None or pre_wire_is_current()
+                )
             except Exception:
                 current = False
             if current:
@@ -4998,9 +5294,13 @@ class CivRuntime:
                 raise error
 
         def write_is_current() -> bool:
-            return current_error() is None
+            return current_error(pre_wire=True) is None
 
-        guard = {"is_current": write_is_current} if is_current is not None else {}
+        guard = (
+            {"is_current": write_is_current}
+            if (is_current is not None or pre_wire_is_current is not None)
+            else {}
+        )
 
         parsed_frame = parse_civ_frame(civ_frame)
         request_key = _response_key(parsed_frame)

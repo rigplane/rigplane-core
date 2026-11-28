@@ -884,9 +884,7 @@ class ControlPhaseRuntime:
             ) <= getattr(h, "_civ_ready_idle_timeout", 3.0)
             if transport_open and data_flowing:
                 h._conn_state = RadioConnectionState.CONNECTED
-                h._civ_stream_ready = True
                 h._civ_recovering = False
-                h._last_civ_data_received = now
                 # ``data_flowing`` being True implies ``last_data`` is numeric;
                 # re-narrow for mypy so ``float(last_data)`` type-checks.
                 assert isinstance(last_data, (int, float))
