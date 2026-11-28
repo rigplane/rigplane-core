@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import await_until
 from rigplane.web.transport.webrtc import (
     WebRtcDataChannelConnection,
     WebRtcUnavailableError,
@@ -35,9 +35,11 @@ if TYPE_CHECKING:
 
 pytestmark = [
     pytest.mark.skipif(not webrtc_available(), reason="aiortc extra not installed"),
-    # Real-time watchdog for the virtual-clock tests below: every wait is a
-    # real SCTP/DTLS event bounded by await_until, so this only fires on a
-    # stuck run, never as an expected outcome (MOR-4075).
+    # Real-time watchdog for the socket integration tests below: every wait
+    # is a real SCTP/DTLS event bounded by await_until on a progressing real
+    # loop (aiortc/aioice protocol timers need loop.time to advance, so no
+    # virtual clock here), so this only fires on a stuck run, never as an
+    # expected outcome (MOR-4075).
     pytest.mark.timeout(120),
 ]
 
@@ -79,9 +81,7 @@ async def _negotiate() -> tuple[Any, Any, RTCDataChannel, asyncio.Future[Any]]:
 
 
 @pytest.mark.asyncio
-async def test_control_hello_round_trips_into_unchanged_handler(
-    virtual_clock: VirtualClock,
-) -> None:
+async def test_control_hello_round_trips_into_unchanged_handler() -> None:
     """``ControlHandler.run`` over the adapter delivers a WS-identical hello."""
     from rigplane.web.handlers import ControlHandler
 
@@ -124,9 +124,7 @@ async def test_control_hello_round_trips_into_unchanged_handler(
 
 
 @pytest.mark.asyncio
-async def test_recv_maps_text_and_binary_opcodes(
-    virtual_clock: VirtualClock,
-) -> None:
+async def test_recv_maps_text_and_binary_opcodes() -> None:
     """Inbound text→WS_OP_TEXT, bytes→WS_OP_BINARY (WS-identical opcodes)."""
     client_pc, server_pc, client_channel, fut = await _negotiate()
     server_dc = fut.result()
@@ -269,9 +267,7 @@ async def test_split_kind_is_lossy_binary_plus_reliable_text(kind: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_scope_audio_flow_concurrently_into_handlers(
-    virtual_clock: VirtualClock,
-) -> None:
+async def test_control_scope_audio_flow_concurrently_into_handlers() -> None:
     """One PC: control + scope + audio each reach their unchanged handler.
 
     Wraps each server-side channel in the A2.1 connection class, hands each to
