@@ -11,8 +11,9 @@ must be deleted (the ratchet works in both directions).
 
 The live round trip runs on the shared virtual clock
 (``rigplane.testing.timing``): each reply is read off the real socket while
-the clock advances in slices, and ``await_until`` keeps a real deadline for
-a reply that never comes.
+the clock advances in slices up to the 0.5 s silence bound the old
+``asyncio.wait_for`` enforced. A reply that is not delivered by then reads
+as silence, exactly as before.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from pathlib import Path
 import pytest
 
 from rigplane.core.serial_open import open_serial_port
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock
 
 from rigplane_testkit.fixture_rows import read_cat_rows
 from rigplane_testkit.yaesu import FakeCatRadio
@@ -35,10 +36,14 @@ pytestmark = pytest.mark.timeout(30)
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "ftx1"
 LEDGER = FIXTURES / "conformance_ledger.json"
 
-# Virtual budget for one request's reply; the trailing ``await_until`` keeps
-# a real deadline past it, so a reply that never comes reads as silence
-# instead of stalling to the pytest watchdog.
-_ROUND_TRIP_BUDGET_S = 1.0
+# Silence bound for one request's reply, in virtual seconds: the old
+# ``asyncio.wait_for(..., 0.5)`` classified anything slower than 0.5 s as
+# silence, and this bound preserves that classification exactly. The loop
+# below advances the clock (firing the fake's callbacks and the transport's
+# own poll timers) until the reply lands or the bound runs out, so no
+# trailing real-time wait can reclassify a late reply — or strand a reply
+# already sitting in the socket behind a frozen poll timer.
+_ROUND_TRIP_BUDGET_S = 0.5
 _CLOCK_SLICE_S = 0.005
 
 
@@ -56,11 +61,13 @@ async def _ask(
 ) -> str | None:
     """Send one request; return the fake's reply, None when it stays silent.
 
-    The socket is a real event: the clock advances in slices while the reply
-    task runs, so a caller measuring virtual time still measures the round
-    trip. The trailing ``await_until`` keeps a REAL deadline past the virtual
-    budget, so a reply that never comes reads as silence instead of stalling
-    to the pytest watchdog. An EOF mid-reply still raises, as before.
+    The socket is a real event: each ``elapse`` slice settles the loop, so
+    real socket bytes keep flowing into the reader while the clock advances
+    the fake's callbacks and the transport's own poll timers in small
+    slices. A caller measuring virtual time still measures the round trip.
+    When the virtual silence bound runs out the reply reads as silence —
+    the same classification the old 0.5 s ``wait_for`` made — with no
+    further real-time wait. An EOF mid-reply still raises, as before.
     """
     writer.write(request.encode())
     await writer.drain()
@@ -71,11 +78,7 @@ async def _ask(
             step = min(_CLOCK_SLICE_S, _ROUND_TRIP_BUDGET_S - elapsed)
             await clock.elapse(step)
             elapsed += step
-        try:
-            await await_until(
-                read_task.done, description=f"the fake's reply to {request}"
-            )
-        except AssertionError:
+        if not read_task.done():
             return None
         return read_task.result().decode()
     finally:
