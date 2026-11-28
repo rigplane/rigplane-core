@@ -13,6 +13,12 @@ Known divergences live in ``conformance_ledger.json`` next to the fixtures,
 keyed ``usb:<request hex>``; the ratchet is the IC-7610 one
 (``test_ic7610_conformance._assert_ledger_exact``): an observed divergence
 missing from the ledger fails, and so does a ledger entry no longer observed.
+
+The structural checks run on the shared virtual clock
+(``rigplane.testing.timing``): the fake schedules replies and scope ticks
+as loop timers, so the tests advance the clock in slices and read the
+replies off the real socket; ``await_until`` keeps a real deadline for a
+reply that never comes.
 """
 
 from __future__ import annotations
@@ -20,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import json
 import statistics
-import time
 from pathlib import Path
 
 import pytest
@@ -28,6 +33,7 @@ import pytest
 from rigplane.commands import parse_civ_frame
 from rigplane.profiles import resolve_radio_profile
 from rigplane.profiles.rig_loader import discover_rigs
+from rigplane.testing.timing import VirtualClock, await_until
 
 from testkit.ic7300_fakes import (
     FIXTURES,
@@ -41,6 +47,8 @@ from testkit.test_ic7610_conformance import (
     _describe,
     _recorded_class,
 )
+
+pytestmark = pytest.mark.timeout(30)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RADIO_ADDR = 0x94
@@ -248,7 +256,50 @@ async def test_usb_replay_divergences_match_ledger() -> None:
     )
 
 
-async def _collect_structural_divergences() -> dict[str, tuple[str, str]]:
+#: Virtual budget for one fake round trip. The IC-7300 profile answers reads
+#: after ``reply_latency_ms`` (30 ms); the bound also covers the serial
+#: helper's own 0.3 s silence bound, in small slices so a latency
+#: measurement still measures the fake's modelled delay.
+_SERIAL_ROUND_TRIP_BUDGET_S = 1.0
+_CLOCK_SLICE_S = 0.005
+#: How long (virtual) to wait for scope wave frames after wave output on.
+_SCOPE_READ_BUDGET_S = 1.0
+
+
+async def _ask_serial_fake_soon(
+    clock: VirtualClock, reader: asyncio.StreamReader, request: bytes
+) -> tuple[tuple, bool]:
+    """Read the fake's answer to one written request on a virtual loop.
+
+    ``CivSerialFake`` schedules replies with ``loop.call_at``: on a frozen
+    virtual loop the reply timer (and the helper's own silence bound) never
+    fires unless the clock moves. Each slice delivers newly due replies
+    through the real socket, so a caller measuring virtual time still
+    measures the fake's modelled delay. The trailing ``await_until`` keeps
+    a REAL deadline, so a reply that never comes fails fast instead of
+    stalling to the pytest watchdog.
+    """
+    task = asyncio.create_task(_ask_serial_fake(reader, request))
+    try:
+        elapsed = 0.0
+        while not task.done() and elapsed < _SERIAL_ROUND_TRIP_BUDGET_S:
+            step = min(_CLOCK_SLICE_S, _SERIAL_ROUND_TRIP_BUDGET_S - elapsed)
+            await clock.elapse(step)
+            elapsed += step
+        await await_until(task.done, description="the fake's reply to a request")
+        return task.result()
+    except BaseException:
+        task.cancel()
+        try:
+            await task
+        except BaseException:
+            pass
+        raise
+
+
+async def _collect_structural_divergences(
+    clock: VirtualClock,
+) -> dict[str, tuple[str, str]]:
     observed: dict[str, tuple[str, str]] = {}
     answers = json.loads((FIXTURES / "probe_answers.json").read_text())
     lat = sorted(a["latency_ms"] for a in answers["probes"] if a["class"] == "data")
@@ -261,11 +312,11 @@ async def _collect_structural_divergences() -> dict[str, tuple[str, str]]:
     try:
         timings = []
         for request, _ in _pairs(("probe",))[:25]:
-            started = time.monotonic()
+            started = clock()
             writer.write(request)
             await writer.drain()
-            await _ask_serial_fake(reader, request)
-            timings.append((time.monotonic() - started) * 1000)
+            await _ask_serial_fake_soon(clock, reader, request)
+            timings.append((clock() - started) * 1000)
         sim_median = statistics.median(timings)
         if sim_median < 0.5 * lat[0]:
             observed["latency"] = (
@@ -284,18 +335,29 @@ async def _collect_structural_divergences() -> dict[str, tuple[str, str]]:
         for switch in ("fefe94e0271001fd", "fefe94e0271101fd"):
             writer.write(bytes.fromhex(switch))
         await writer.drain()
+        # The switch ACKs come first, the wave after them: advance the
+        # virtual loop in slices (the scope ticks are loop timers) and
+        # collect what the real socket delivers, up to a virtual second.
         got = b""
-        deadline = asyncio.get_running_loop().time() + 1.0
-        while (left := deadline - asyncio.get_running_loop().time()) > 0:
-            try:  # keep reading: the switch ACKs come first, the wave after them
-                got += bytes(await asyncio.wait_for(reader.read(8192), left))
-            except TimeoutError:
-                break
-            if b"\xfe\xfe\xe0\x94\x27\x00" in got:
-                break
+        deadline = clock() + _SCOPE_READ_BUDGET_S
+        while clock() < deadline and WAVE_PREFIX not in got:
+            step = min(_CLOCK_SLICE_S, deadline - clock())
+            read_task = asyncio.create_task(reader.read(8192))
+            await clock.elapse(step)
+            if read_task.done():
+                chunk = read_task.result()
+                if not chunk:
+                    break  # the link closed: no more frames can arrive
+                got += chunk
+            else:
+                read_task.cancel()
+                try:
+                    await read_task
+                except asyncio.CancelledError:
+                    pass
     finally:
         writer.close()
-    if b"\xfe\xfe\xe0\x94\x27\x00" not in got:
+    if WAVE_PREFIX not in got:
         observed["scope_wave"] = (
             f"{stream['sweeps_per_s']} sweeps/s of {stream['seq_max']} packets "
             f"(median gap {stream['sweep_gap_ms']['median']} ms) after wave output on, "
@@ -312,7 +374,7 @@ async def _collect_structural_divergences() -> dict[str, tuple[str, str]]:
         identity = bytes.fromhex("fefe94e01900fd")
         writer2.write(identity)
         await writer2.drain()
-        answered, _ = await _ask_serial_fake(reader2, identity)
+        answered, _ = await _ask_serial_fake_soon(clock, reader2, identity)
     finally:
         writer2.close()
     if answered != ("silence",):  # the recorded radio stays silent at that baud
@@ -324,9 +386,13 @@ async def _collect_structural_divergences() -> dict[str, tuple[str, str]]:
     return observed
 
 
-async def test_structural_divergences_match_ledger() -> None:
+async def test_structural_divergences_match_ledger(
+    virtual_clock: VirtualClock,
+) -> None:
     _assert_ledger_exact(
-        await _collect_structural_divergences(), _is_named_key, ledger=_ledger()
+        await _collect_structural_divergences(virtual_clock),
+        _is_named_key,
+        ledger=_ledger(),
     )
 
 
@@ -342,7 +408,9 @@ async def test_ratchet_fails_on_a_divergence_missing_from_the_ledger() -> None:
         _assert_ledger_exact(observed, _is_named_key, ledger={})
 
 
-async def test_ratchet_fails_on_a_stale_named_entry() -> None:
+async def test_ratchet_fails_on_a_stale_named_entry(
+    virtual_clock: VirtualClock,
+) -> None:
     ledger = {
         "latency": {
             "recorded": "median 30.9 ms", "simulator": "instant", "ticket": "MOR-3597",
@@ -350,7 +418,9 @@ async def test_ratchet_fails_on_a_stale_named_entry() -> None:
     }  # fmt: skip
     with pytest.raises(AssertionError, match="stale"):
         _assert_ledger_exact(
-            await _collect_structural_divergences(), _is_named_key, ledger=ledger
+            await _collect_structural_divergences(virtual_clock),
+            _is_named_key,
+            ledger=ledger,
         )
 
 
