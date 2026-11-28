@@ -849,17 +849,47 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
 async def test_windows_selection_has_one_deadline_and_no_late_cache(
     monkeypatch: pytest.MonkeyPatch, windows_selection: None
 ) -> None:
-    from rigplane.audio.usb_driver import audio_start_failure_reason
+    from rigplane.audio.usb_driver import (
+        audio_start_failure_reason,
+        bounded_portaudio_pool,
+    )
 
+    # No wall-time assertion: the shared selection deadline is computed from
+    # the injected monotonic, so burning the enumeration budget on the
+    # virtual clock fixes every stage timeout exactly. The pool wait itself
+    # still fires in real time (asyncio.wait on the real loop), but its
+    # timeout *values* prove the single deadline and the raised outcome plus
+    # the post-drain selection prove the bound and the no-late-cache rule.
+    total_budget = 0.08
+    enum_budget_consumed = 0.055
+    clock = VirtualClock(0.0)
     gate = threading.Event()
-    driver, backend = _make_driver(capture_open_timeout=0.08)
+    backend = FakeAudioBackend(_fake_devices())
+    driver = UsbAudioDriver(
+        backend=backend,
+        capture_open_timeout=total_budget,
+        monotonic=clock,
+    )
     driver.set_serial_port("COM3")
     devices = _fake_devices()
+    submissions: list[tuple[str, float]] = []
+    run_bounded = bounded_portaudio_pool.run_bounded
+
+    async def record_submission(fn, *, what, direction, timeout, warn_on_timeout=True):
+        submissions.append((what, timeout))
+        return await run_bounded(
+            fn,
+            what=what,
+            direction=direction,
+            timeout=timeout,
+            warn_on_timeout=warn_on_timeout,
+        )
 
     def delayed_list():
-        time.sleep(0.055)
+        clock.advance(enum_budget_consumed)
         return devices
 
+    monkeypatch.setattr(bounded_portaudio_pool, "run_bounded", record_submission)
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     original = driver._select_topology_devices
 
@@ -868,12 +898,20 @@ async def test_windows_selection_has_one_deadline_and_no_late_cache(
         return original(*args)
 
     monkeypatch.setattr(driver, "_select_topology_devices", delayed_mapping)
-    started = time.monotonic()
     try:
         with pytest.raises(AudioCaptureOpenTimeoutError) as raised:
             await driver.start_rx(lambda _frame: None)
-        assert time.monotonic() - started < 0.12
         assert audio_start_failure_reason(raised.value) == "open_timeout"
+        assert [what for what, _ in submissions] == [
+            "device enumeration",
+            "optional USB topology",
+            "device enumeration",
+        ]
+        assert submissions[0][1] == pytest.approx(total_budget, abs=1e-6)
+        assert submissions[2][1] == pytest.approx(
+            total_budget - enum_budget_consumed, abs=1e-6
+        ), "mapping must reuse the original selection deadline, not a fresh budget"
+        assert submissions[2][1] < submissions[0][1] - 0.05
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
     finally:
