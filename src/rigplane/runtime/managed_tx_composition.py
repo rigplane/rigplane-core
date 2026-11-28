@@ -137,7 +137,6 @@ class ManagedTxComposition:
         self._prepare_provider = prepare_provider
         self._retire_provider = retire_provider
         self._abort_fence = TxAbortFence()
-        self._local_tx_work_runner = LocalTxWorkRunner(self._abort_fence)
         self._tot_config_store = ManagedTxTotConfigStore(config_path)
         self._effect_lane = ManagedTxEffectLane(
             actuator, poison_generation=self._poison_tx_generation
@@ -148,6 +147,9 @@ class ManagedTxComposition:
             self._abort_fence,
             provider_generation=None,
             radio_tx=self,
+        )
+        self._local_tx_work_runner = LocalTxWorkRunner(
+            self._abort_fence, on_start=self._authority.record_key_on_binding
         )
         self._legacy_supervisor = _LegacyManagedTxCutoverGate(self._authority)
         self._state_store: StateStore | None = None
@@ -240,7 +242,7 @@ class ManagedTxComposition:
             if self._live_transport_identity is not identity:
                 return
             if self._active_provider is not None:
-                submission = await self._authority.submit_force_off()
+                submission = await self._authority.submit_link_loss_release()
                 await submission.wait_settlement()
             self._stale_transport_identities.append(identity)
             self._live_transport_identity = None

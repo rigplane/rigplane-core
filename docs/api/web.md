@@ -1087,7 +1087,7 @@ Friendly station-server status for desktop supervisors and setup tools.
   "kind": "station_server",
   "version": "3.0.1",
   "displayName": "IC-7610",
-  "instanceId": null,
+  "instanceId": "4f1c0e9a2b7d4c3e8a6f5b1d2c3e4f50",
   "baseUrl": "http://127.0.0.1:58421",
   "healthUrl": "http://127.0.0.1:58421/healthz",
   "readinessUrl": "http://127.0.0.1:58421/readyz",
@@ -1578,6 +1578,29 @@ add the same `code` to their existing failure response. Existing `error` and
 The closed producer vocabulary is
 `runtime/managed_tx_state.py: ManagedTxRefusalReason`. The SDK body record is
 `web/api_contract.py: ManagedTransmitCommandReply`.
+
+### Managed-transmit binding
+
+An accepted `force_off` reply and `GET /api/v1/info` add three optional
+fields (`web/api_contract.py: ManagedTxBindingRecord`):
+
+- `instanceId`: random per Core process (also in `GET /api/v1/station`);
+- `bindingGeneration`: the managed-TX authority's own provider generation
+  (`runtime/managed_tx_authority.py: ManagedTxAuthority.binding`), not the
+  state document's `providerGeneration`. `GET /api/v1/info` sends `null`
+  while no binding is live; the `force_off` reply sends the latest binding;
+- `keyedOnBinding`: whether Core itself keyed that binding (managed PTT or
+  latched transmit, CW text, tuner TUNE).
+
+```json
+{"ok":true,"operation":"force_off","result":"pending","instanceId":"4f1c0e9a2b7d4c3e8a6f5b1d2c3e4f50","bindingGeneration":2,"keyedOnBinding":false}
+```
+
+Without a managed-TX authority the binding fields are absent. When the radio
+link goes away on a binding Core never keyed, Core's own release attempt
+leaves no release debt if it cannot be confirmed
+(`ManagedTxAuthority.submit_link_loss_release`, tested in
+`tests/test_mor4927_binding_record.py`).
 
 | Code | Meaning |
 |------|---------|

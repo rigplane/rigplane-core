@@ -171,6 +171,10 @@ class TransmitOn:
 class ForceOff:
     provider_generation: int | None
     attempt_id: str
+    # False only for Core's own link-loss release on a binding nothing in
+    # this process keyed (MOR-4927): an unconfirmed force_receive then
+    # leaves no new release debt. An existing debt or a keyed intent keeps it.
+    records_debt: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,7 +450,11 @@ def reduce_managed_tx(
         next_state = replace(
             state,
             intent=ManagedTxIntent.rx(),
-            release_plan=ReleasePlan.FORCE_RELEASE,
+            release_plan=(
+                ReleasePlan.FORCE_RELEASE
+                if event.records_debt or state.intent.kind is not ManagedTxIntentKind.RX
+                else state.release_plan
+            ),
             tx_started_at_monotonic=None,
             tot_deadline_monotonic=None,
             effect_epoch=epoch,

@@ -1843,7 +1843,9 @@ async def test_http_managed_transmit_release_settles_while_t_is_unanswerable(
                 status, body = await _http_json(
                     port, "POST", command_path, {"operation": "force_off"}
                 )
-                assert (status, body) == (
+                # MOR-4927 adds the binding fields; the admission is unchanged.
+                admission = {key: body[key] for key in ("ok", "operation", "result")}
+                assert (status, admission) == (
                     202,
                     {"ok": True, "operation": "force_off", "result": "accepted"},
                 )

@@ -216,6 +216,26 @@ class ManagedTransmitCommandReply(TypedDict):
     operation: Literal["transmit_on", "force_off"]
     result: Literal["accepted", "pending", "rejected"]
     code: NotRequired[ManagedTxRefusalReason]
+    # MOR-4927, accepted force_off only: the binding this release concerns.
+    instanceId: NotRequired[str]
+    bindingGeneration: NotRequired[int | None]
+    keyedOnBinding: NotRequired[bool]
+
+
+class ManagedTxBindingRecord(TypedDict):
+    """Which Core process and managed-TX binding answered, and whether Core
+    keyed that binding (MOR-4927).
+
+    ``instanceId`` is random per Core process. ``bindingGeneration`` is the
+    managed-TX authority's own provider generation; ``GET /api/v1/info``
+    sends ``null`` while no binding is live, the force_off reply sends the
+    latest binding. ``keyedOnBinding`` is true once Core itself keyed that
+    binding. Receivers treat an absent field as "unknown".
+    """
+
+    instanceId: str
+    bindingGeneration: int | None
+    keyedOnBinding: bool
 
 
 STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
@@ -396,7 +416,9 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "model",
             "capabilities",
             "connection",
-        )
+        ),
+        # MOR-4927: ManagedTxBindingRecord; binding fields need the authority.
+        "optional": ("instanceId", "bindingGeneration", "keyedOnBinding"),
     },
     "/api/v1/state": {"required": ("revision", "updatedAt")},
     "/api/v1/capabilities": {
@@ -428,7 +450,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
         "required": ("ok", "operation", "result"),
         # HTTP 202 pending retains force_off debt until a provider rearms.
         "result_values": ("accepted", "pending", "rejected"),
-        "optional": ("code",),
+        "optional": ("code", "instanceId", "bindingGeneration", "keyedOnBinding"),
     },
     "/api/v1/managed-transmit/tot": {
         "required": (

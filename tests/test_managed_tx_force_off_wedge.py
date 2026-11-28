@@ -55,7 +55,17 @@ def _clean(authority):
 
 async def _command(web, operation, result="accepted"):
     status, body = await _http_json(web.port, "POST", _PATH, {"operation": operation})
-    assert status == 202 and body == dict(ok=True, operation=operation, result=result)
+    admission = {key: body[key] for key in ("ok", "operation", "result")}
+    assert status == 202 and admission == dict(
+        ok=True, operation=operation, result=result
+    )
+    if operation == "force_off":
+        # MOR-4927: an accepted force_off also names its binding.
+        assert set(body) - set(admission) == {
+            "instanceId",
+            "bindingGeneration",
+            "keyedOnBinding",
+        }
 
 
 class _SecondOnGate:

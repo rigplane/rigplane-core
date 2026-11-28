@@ -31,10 +31,20 @@ class LocalTxWorkRunner:
     live currency check.
     """
 
-    def __init__(self, abort_fence: TxAbortFence) -> None:
+    def __init__(
+        self,
+        abort_fence: TxAbortFence,
+        *,
+        on_start: Callable[[], None] | None = None,
+    ) -> None:
         self._abort_fence = abort_fence
+        # MOR-4927: the managed authority's keyed-on-binding record; every
+        # run is TX-adjacent work Core itself starts (CW text, tuner TUNE).
+        self._on_start = on_start
 
     async def run(self, work: LocalTxWork[_T]) -> _T:
+        if self._on_start is not None:
+            self._on_start()
         token = self._abort_fence.issue()
 
         async def invoke() -> _T:

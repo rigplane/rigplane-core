@@ -104,6 +104,22 @@ _SubmissionCompletion = asyncio.Task[
 
 
 @dataclass(frozen=True, slots=True)
+class ManagedTxBinding:
+    """The authority's latest provider binding and whether Core keyed it (MOR-4927).
+
+    ``generation`` is the authority's own provider generation (its high-water
+    mark), not the Web state store's ``providerGeneration``; ``None`` before
+    any provider was bound. ``live`` says whether that binding is still the
+    current provider. ``keyed`` says whether any key Core itself made (a
+    managed intent or fenced local TX work) happened on that binding.
+    """
+
+    generation: int | None
+    live: bool
+    keyed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ManagedTxSubmission:
     """Accepted or rejected intent plus its separately owned actuation result."""
 
@@ -212,6 +228,8 @@ class ManagedTxAuthority:
         self._generation_high_water = (
             provider_generation if provider_generation is not None else -1
         )
+        # MOR-4927: the binding (high-water generation) Core last keyed on.
+        self._keyed_generation: int | None = None
         self._attempt = 0
         self._retry_due: float | None = None
         self._release_drained = asyncio.Event()
@@ -796,6 +814,33 @@ class ManagedTxAuthority:
         """Advance the abort fence and return before provider settlement."""
         return await self._submit_ingress("force_off")
 
+    async def submit_link_loss_release(self) -> ManagedTxSubmission:
+        """Core's own release when the radio link goes away (MOR-4927).
+
+        The same force-off as :meth:`submit_force_off`, except that on a
+        binding Core never keyed an unconfirmed force_receive records no new
+        release debt: any TX on that binding was made outside RigPlane.
+        """
+        return await self._submit_ingress("link_loss_release")
+
+    def record_key_on_binding(self) -> None:
+        """Mark the current binding as keyed by Core (MOR-4927).
+
+        The one writer of the record: every managed key passes through
+        :meth:`_reduce_locked`, and fenced local TX work (CW text, tuner
+        TUNE) through ``LocalTxWorkRunner``.
+        """
+        self._keyed_generation = self._generation_high_water
+
+    def binding(self) -> ManagedTxBinding:
+        """Read the binding record without the lock; no await runs in it."""
+        high_water = self._generation_high_water
+        return ManagedTxBinding(
+            generation=high_water if high_water >= 0 else None,
+            live=self._provider_generation is not None,
+            keyed=self._keyed_generation == high_water,
+        )
+
     async def admit_managed_write(self, intent: CommandIntent) -> bool:
         """Apply the sole managed-intent relay policy without altering ``intent``."""
         if not isinstance(intent, CommandIntent):
@@ -1249,7 +1294,9 @@ class ManagedTxAuthority:
         self, action: str, owner: str | None = None
     ) -> ManagedTxSubmission:
         async with self._lock:
-            self._require_ingress_open_locked(release=action == "force_off")
+            self._require_ingress_open_locked(
+                release=action in ("force_off", "link_loss_release")
+            )
             transition, full_force = self._transition_locked(action, owner)
             if transition is None:
                 transition = ManagedTxTransition(self._state, ManagedTxOutcome.REJECTED)
@@ -1272,6 +1319,8 @@ class ManagedTxAuthority:
         generation = self._provider_generation
         if action == "force_off":
             return self._force_off_locked(), True
+        if action == "link_loss_release":
+            return self._force_off_locked(records_debt=self.binding().keyed), True
         if owner is not None and self._state.intent == ManagedTxIntent.ptt(owner):
             if action == "ptt_down":
                 return self._reduce_locked(
@@ -1326,11 +1375,15 @@ class ManagedTxAuthority:
                 self._transmit_owner = owner
         return self._reduce_locked(event), False
 
-    def _force_off_locked(self) -> ManagedTxTransition:
+    def _force_off_locked(self, *, records_debt: bool = True) -> ManagedTxTransition:
         self._retry_due = None
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
         return self._reduce_locked(
-            ForceOff(self._provider_generation, self._attempt_id_locked())
+            ForceOff(
+                self._provider_generation,
+                self._attempt_id_locked(),
+                records_debt=records_debt,
+            )
         )
 
     def _reduce_locked(self, event: ManagedTxEvent) -> ManagedTxTransition:
@@ -1340,8 +1393,10 @@ class ManagedTxAuthority:
         self._state = transition.state
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
-        if was_clean and self._state.intent.kind is not ManagedTxIntentKind.RX:
-            self._latest_on_epoch = self._state.effect_epoch
+        if self._state.intent.kind is not ManagedTxIntentKind.RX:
+            self.record_key_on_binding()
+            if was_clean:
+                self._latest_on_epoch = self._state.effect_epoch
         if self._state_is_clean_locked():
             if not was_clean:
                 self._idle_since = self._clock()

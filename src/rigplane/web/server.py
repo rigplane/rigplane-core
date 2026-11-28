@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from collections.abc import (
     Awaitable,
     Callable,
@@ -49,7 +50,16 @@ from collections.abc import (
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from inspect import getattr_static
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TextIO, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TextIO,
+    cast,
+)
 
 from .. import __version__
 from .._bounded_queue import BoundedQueue
@@ -158,6 +168,7 @@ from .api_contract import (  # noqa: TID251
     ConnectionSessionRecord,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
+    ManagedTxBindingRecord,
 )
 from .api_channel import ApiChannelHandler  # noqa: TID251
 from .channel_attach import (  # noqa: TID251
@@ -316,6 +327,8 @@ _DEFAULT_STATIC_DIR = pathlib.Path(__file__).parent / "static"
 # model: callers (CLI) inject the connected radio's model, and an
 # unconfigured server must not silently impersonate IC-7610 (MOR-174).
 _RADIO_MODEL_UNSPECIFIED = "unspecified"
+# MOR-4927: names this Core process; managed-TX generations restart per process.
+PROCESS_INSTANCE_ID: Final[str] = uuid.uuid4().hex
 _MAX_POST_BODY = 256 * 1024  # 256 KiB — hard ceiling for all POST body reads
 _MAX_COMMAND_BATCH_STEPS = 128
 _COMMAND_BATCH_STEP_TIMEOUT = 10.0
@@ -4375,6 +4388,7 @@ class WebServer:
                     **_serialize_max_power(profile, self._radio),
                 }
             )
+        binding_record = self._managed_tx_binding_record(live_only=True)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -4401,6 +4415,8 @@ class WebServer:
                     # MOR-3845: additive; computed at request time.
                     "liveness": connection_liveness_payload(self._radio),
                 },
+                "instanceId": PROCESS_INSTANCE_ID,
+                **(binding_record or {}),
             },
             separators=(",", ":"),
         ).encode()
@@ -4556,7 +4572,7 @@ class WebServer:
             "kind": "station_server",
             "version": __version__,
             "displayName": display_name,
-            "instanceId": None,
+            "instanceId": PROCESS_INSTANCE_ID,
             "baseUrl": base_url,
             "healthUrl": f"{base_url}/healthz",
             "readinessUrl": f"{base_url}/readyz",
@@ -5680,6 +5696,22 @@ class WebServer:
             return None
         return payload
 
+    def _managed_tx_binding_record(
+        self, *, live_only: bool
+    ) -> ManagedTxBindingRecord | None:
+        """The binding record of the production authority, or None without one."""
+        authority = self._managed_tx_authority()
+        if not isinstance(authority, ManagedTxAuthority):
+            return None
+        binding = authority.binding()
+        return {
+            "instanceId": PROCESS_INSTANCE_ID,
+            "bindingGeneration": binding.generation
+            if binding.live or not live_only
+            else None,
+            "keyedOnBinding": binding.keyed,
+        }
+
     def _managed_tx_authority(self) -> Any | None:
         port = self._production_managed_tx_port
         authority = None if port is None else getattr(port, "authority", None)
@@ -6061,6 +6093,12 @@ class WebServer:
             }
             if not accepted:
                 reply["code"] = refusal_reason
+            elif operation == "force_off":
+                binding_record = self._managed_tx_binding_record(live_only=False)
+                if binding_record is not None:
+                    reply["instanceId"] = binding_record["instanceId"]
+                    reply["bindingGeneration"] = binding_record["bindingGeneration"]
+                    reply["keyedOnBinding"] = binding_record["keyedOnBinding"]
             await self._send_json(
                 writer,
                 202 if accepted else 409,
