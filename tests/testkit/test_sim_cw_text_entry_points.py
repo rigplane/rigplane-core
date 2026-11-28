@@ -23,11 +23,12 @@ import asyncio
 import json
 import re
 import struct
-from collections.abc import AsyncIterator, Callable
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 
@@ -55,6 +56,8 @@ from rigplane_testkit.sim.__main__ import build_parser
 from rigplane_testkit.sim.serve import build_stack
 from test_serial_backend_smoke import _ws_connect, _ws_recv_frame
 from testkit.test_sim_ftx1_send_cw_text import _request, _settle
+
+T = TypeVar("T")
 
 pytestmark = pytest.mark.timeout(30)
 
@@ -85,10 +88,90 @@ def _rigs_dir(tmp_path: Path, cw_text: str, *, cw_tag: bool) -> Path:
     return rigs
 
 
+async def _pump_forever(clock: VirtualClock) -> None:
+    """Keep firing the frozen loop's timers until cancelled (same loop).
+
+    One small elapse per turn: real loopback I/O settles during each
+    settle, while reply-latency and write-drain-silence timers fire as
+    the virtual clock passes them. Cancelled once the awaited milestone
+    holds; never waits on wall time itself.
+    """
+    while True:
+        await clock.elapse(0.05)
+
+
+async def _drive_until(
+    predicate: Callable[[], object],
+    clock: VirtualClock,
+    *,
+    description: str,
+    timeout: float,
+) -> None:
+    """Advance virtual timers until a real-event milestone holds.
+
+    For milestones reached through timer-dependent machinery (a connect
+    whose sim reply latency is a loop timer, a keyer write whose drain
+    silence is one): the pump advances the frozen loop's timers while
+    the shared real-event waiter bounds the wait. Milestones with no
+    timer between request and effect keep a bare ``await_until``.
+    """
+    pump = asyncio.create_task(_pump_forever(clock))
+    try:
+        await await_until(predicate, timeout=timeout, description=description)
+    finally:
+        if not pump.done():
+            pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+
+
+async def _driven(
+    task: asyncio.Task[T], clock: VirtualClock, *, description: str, timeout: float
+) -> T:
+    """Join an owned blocking operation, driving the timers it needs.
+
+    The pump advances virtual timers until the task finishes; the
+    shared waiter bounds the wait. A task that never finishes is
+    cancelled and joined before the waiter's error propagates, so a
+    stuck run fails here instead of leaking into teardown.
+    """
+    try:
+        await _drive_until(task.done, clock, description=description, timeout=timeout)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        raise
+    return task.result()
+
+
+async def _step(
+    op: Awaitable[T],
+    clock: VirtualClock | None,
+    *,
+    description: str,
+    timeout: float = 20.0,
+) -> T:
+    """Await one setup/teardown step, driving virtual timers when clocked.
+
+    With no clock this is a plain await (today's real-loop behavior,
+    unchanged); with a clock the step runs as an owned task past the
+    radio timers it needs (sim reply latency, CAT drain silence).
+    """
+    if clock is None:
+        return await op
+    # The backend protocol declares ``Awaitable``; at runtime these are
+    # coroutines, which ``ensure_future`` turns into owned tasks.
+    task = asyncio.ensure_future(op)
+    assert isinstance(task, asyncio.Task)
+    return await _driven(task, clock, description=description, timeout=timeout)
+
+
 @asynccontextmanager
-async def _sim() -> AsyncIterator[SimpleNamespace]:
+async def _sim(
+    clock: VirtualClock | None = None,
+) -> AsyncIterator[SimpleNamespace]:
     stack = build_stack(build_parser().parse_args(["serve", "--radio", "ftx1"]))
-    await stack.backend.start()
+    await _step(stack.backend.start(), clock, description="the simulator backend start")
     try:
         device = stack.backend.startup_fields()["device"]
         assert device.startswith("socket://127.0.0.1:"), device
@@ -96,7 +179,9 @@ async def _sim() -> AsyncIterator[SimpleNamespace]:
             device=device, model=stack.backend.radio.model, sim=stack.backend.radio
         )
     finally:
-        await stack.backend.stop()
+        await _step(
+            stack.backend.stop(), clock, description="the simulator backend stop"
+        )
         stack.trace.close()
 
 
@@ -474,9 +559,15 @@ async def _managed_web(
     *,
     wire: bool = False,
     line_type: type[_HoldingWire] = _HoldingWire,
+    clock: VirtualClock | None = None,
 ) -> AsyncIterator[SimpleNamespace]:
-    """The composition order of ``rigplane web`` (cli/__init__.py: _run, _cmd_web)."""
-    async with _sim() as sim, AsyncExitStack() as stack:
+    """The composition order of ``rigplane web`` (cli/__init__.py: _run, _cmd_web).
+
+    With a clock each blocking step (session connect, server start/stop)
+    runs driven past the radio timers it needs; without one every step
+    is a plain await (today's real-loop behavior, unchanged).
+    """
+    async with _sim(clock=clock) as sim, AsyncExitStack() as stack:
         line = await stack.enter_async_context(line_type(sim.device))
         radio = YaesuCatRadio(
             line.device if wire else sim.device, profile=load_rig(rigs / "ftx1.toml")
@@ -485,12 +576,22 @@ async def _managed_web(
             radio, config_path=tmp_path / "managed-tx.json"
         )
         install_managed_tx_composition(radio, composition)
-        async with _ManagedTxRadioSession(radio, composition, None):
+        session = _ManagedTxRadioSession(radio, composition, None)
+        await _step(
+            session.__aenter__(),
+            clock,
+            description="the managed radio session connect",
+        )
+        try:
             server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
             prepare_managed_tx_observation_generation(server)
-            await composition.bind_state_store(server.command_state_store)
+            await _step(
+                composition.bind_state_store(server.command_state_store),
+                clock,
+                description="the managed TX state store bind",
+            )
             attach_managed_tx_composition(server, composition)
-            await server.start()
+            await _step(server.start(), clock, description="the web server start")
             try:
                 yield SimpleNamespace(
                     port=server.port,
@@ -498,9 +599,16 @@ async def _managed_web(
                     sim=sim.sim,
                     radio=radio,
                     wire=line,
+                    composition=composition,
                 )
             finally:
-                await server.stop()
+                await _step(server.stop(), clock, description="the web server stop")
+        finally:
+            await _step(
+                session.__aexit__(*sys.exc_info()),
+                clock,
+                description="the managed radio session exit",
+            )
 
 
 @pytest.mark.asyncio
@@ -611,9 +719,17 @@ async def _send_outcome(
         # ``wait_for`` bound never expires, so a missing reply would stall
         # to the watchdog instead of failing here.
         read_task = asyncio.create_task(reader.read())
-        await await_until(
-            read_task.done, timeout=10, description="the CW send HTTP response"
-        )
+        try:
+            await await_until(
+                read_task.done, timeout=10, description="the CW send HTTP response"
+            )
+        except BaseException:
+            # A timed-out (or cancelled) wait must not leave the owned
+            # read running on the still-open socket after this helper.
+            if not read_task.done():
+                read_task.cancel()
+            await asyncio.gather(read_task, return_exceptions=True)
+            raise
         raw = read_task.result()
     finally:
         writer.close()
@@ -625,10 +741,10 @@ async def _send_outcome(
 
 async def _ws_send_outcome(port: int, text: str) -> dict | None:
     """A WebSocket ``send_cw_text``; ``None`` when no response ever comes."""
+    response_task = asyncio.create_task(
+        _ws_command(port, "send_cw_text", {"text": text})
+    )
     try:
-        response_task = asyncio.create_task(
-            _ws_command(port, "send_cw_text", {"text": text})
-        )
         await await_until(
             response_task.done,
             timeout=10,
@@ -636,7 +752,37 @@ async def _ws_send_outcome(port: int, text: str) -> dict | None:
         )
         return response_task.result()
     except (TimeoutError, asyncio.IncompleteReadError, ConnectionError, AssertionError):
-        return None
+        pass
+    except BaseException:
+        # Cancellation must not leave the owned command running on its
+        # socket after this helper has finished.
+        if not response_task.done():
+            response_task.cancel()
+        await asyncio.gather(response_task, return_exceptions=True)
+        raise
+    # An expected failure (a refusal, a closed connection, no response
+    # within the bound): join the owned task before reporting it, the
+    # same ownership the cancellation path above keeps.
+    if not response_task.done():
+        response_task.cancel()
+    await asyncio.gather(response_task, return_exceptions=True)
+    return None
+
+
+async def _vrequest(
+    clock: VirtualClock,
+    port: int,
+    method: str,
+    path: str,
+    body: dict[Any, Any] | None = None,
+) -> tuple[int, dict[Any, Any]]:
+    """``_request`` driven past the radio timers the server side may need."""
+    return await _driven(
+        asyncio.create_task(_request(port, method, path, body)),
+        clock,
+        description=f"the {method} {path} response",
+        timeout=10,
+    )
 
 
 async def _commands_send_outcome(port: int, text: str) -> tuple[int | None, dict]:
@@ -731,13 +877,29 @@ def _ended_unsent(entry: str, how: str, message: str | None = None) -> object:
 async def _end_pending_sends(
     s: SimpleNamespace, how: str, virtual_clock: VirtualClock
 ) -> tuple[int, dict]:
-    """A CW stop or a managed force-off over HTTP while the sends wait."""
+    """A CW stop or a managed force-off over HTTP while the sends wait.
+
+    The stop/force-off must be admitted before the held reply is
+    released: the admission ends the parked sends, and a send admitted
+    after the release instead would write KM and succeed. Admission is
+    loopback I/O and callbacks, no timers, so a bare real-event wait
+    establishes it; completing the stop then needs the pump (the
+    write-drain silence is a loop timer).
+    """
+    radio = s.radio
+    # The force-off advances this abort fence synchronously inside its
+    # submission, before any provider settlement (managed_tx_authority:
+    # ``_submit_ingress`` → ``_force_off_locked``).
+    fence = s.composition.authority._abort_fence  # noqa: SLF001
     stop: asyncio.Task[tuple[int, dict[Any, Any]]]
     if how == "stop":
+        baseline = radio._cw_text_generation  # noqa: SLF001
         stop = asyncio.create_task(
             _request(s.port, "POST", "/api/v1/radio/cw/stop", {})
         )
+        description = "the CW stop ending earlier sends"
     else:
+        baseline = fence.epoch
         stop = asyncio.create_task(
             _request(
                 s.port,
@@ -746,13 +908,23 @@ async def _end_pending_sends(
                 {"operation": "force_off"},
             )
         )
-    # A settle, not a wall sleep: let the stop/force-off request reach the
-    # server (loopback I/O and callbacks, no timers) before the held reply
-    # is released. The sends it must end are already parked (both_parked).
-    await virtual_clock.elapse(0)
+        description = "the managed force-off reaching the abort fence"
+    if how == "stop":
+        await await_until(
+            lambda: radio._cw_text_generation != baseline,  # noqa: SLF001
+            timeout=10,
+            description=description,
+        )
+    else:
+        await await_until(
+            lambda: fence.epoch != baseline,
+            timeout=10,
+            description=description,
+        )
     s.wire.release.set()
-    await await_until(stop.done, timeout=10, description="the stop response")
-    return await stop
+    return await _driven(
+        stop, virtual_clock, description="the stop response", timeout=10
+    )
 
 
 @pytest.mark.asyncio
@@ -762,16 +934,25 @@ async def test_stop_ends_pending_sends_before_they_play(
     virtual_clock: VirtualClock, tmp_path: Path, how: str, entry: str
 ) -> None:
     rigs = _rigs_dir(tmp_path, ENABLED, cw_tag=True)
-    async with _managed_web(rigs, tmp_path, wire=True) as s:
+    async with _managed_web(rigs, tmp_path, wire=True, clock=virtual_clock) as s:
         first, second = await _pending_sends(s, entry, virtual_clock)
         stopped = await _end_pending_sends(s, how, virtual_clock)
         expected = _ended_unsent(entry, how)
-        await await_until(
-            first.done, timeout=15, description="the first pending send's refusal"
+        # Each refusal completes through timer-dependent machinery (the
+        # sim's reply to the released query, the write-drain silence), so
+        # the pump drives each one to its response.
+        await _drive_until(
+            first.done,
+            virtual_clock,
+            description="the first pending send's refusal",
+            timeout=15,
         )
         assert first.result() == expected
-        await await_until(
-            second.done, timeout=15, description="the second pending send's refusal"
+        await _drive_until(
+            second.done,
+            virtual_clock,
+            description="the second pending send's refusal",
+            timeout=15,
         )
         assert second.result() == expected
         assert stopped[0] in (200, 202), stopped
@@ -783,7 +964,9 @@ async def test_stop_ends_pending_sends_before_they_play(
         assert s.model.keyer_play_requests == ((0, 0),)
         assert s.sim.ptt is False
         # The radio still sends after the stop.
-        status, body = await _request(s.port, "POST", _SEND, {"text": "CQ"})
+        status, body = await _vrequest(
+            virtual_clock, s.port, "POST", _SEND, {"text": "CQ"}
+        )
         assert (status, body) == (200, {"text": "CQ"})
 
 
@@ -876,12 +1059,15 @@ async def test_cli_send_a_stop_ends_exits_1_with_the_reason(
         return radio
 
     monkeypatch.setattr("rigplane.cli.create_radio", capture_radio)
-    async with _sim() as sim, _HoldingWire(sim.device) as wire:
+    async with _sim(clock=virtual_clock) as sim, _HoldingWire(sim.device) as wire:
         cli = asyncio.create_task(_cli(wire.device, "cw", "AAA"))
-        await await_until(
+        # The CLI's own connect runs inside this task through the sim's
+        # reply-latency timer, so reaching the send needs the pump.
+        await _drive_until(
             reached_send.is_set,
-            timeout=20,
+            virtual_clock,
             description="the CLI send reaching send_cw_text",
+            timeout=20,
         )
         (radio,) = built
         wire.armed = True
@@ -908,7 +1094,16 @@ async def test_cli_send_a_stop_ends_exits_1_with_the_reason(
             description="the CW stop ending earlier sends",
         )
         wire.release.set()
-        await await_until(cli.done, timeout=15, description="the CLI refusal")
+        # The refusal, the stop's KY drain, and the released query all
+        # complete through loop timers past the release: drive them
+        # together. The stop's KY may still be draining when the CLI has
+        # already exited, so the CLI task alone does not prove them done.
+        await _drive_until(
+            lambda: cli.done() and stop.done() and query.done(),
+            virtual_clock,
+            description="the CLI refusal with the stop and query settled",
+            timeout=15,
+        )
         assert cli.result() == 1
         # The stop's own KY queues behind the send and may find the CLI
         # already disconnected; only the send's outcome matters here.
