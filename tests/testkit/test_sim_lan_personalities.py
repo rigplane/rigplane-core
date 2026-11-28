@@ -25,7 +25,7 @@ from rigplane.radio import IcomRadio
 from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import await_until
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -190,12 +190,14 @@ async def test_identity_is_verified_only_from_a_recorded_token(
         # sleep (MOR-4075): the bound below is for a stuck run, not the
         # expected wait.
         identity = await await_until(
-            lambda: radio.connection_identity
-            if (
-                radio.connection_identity is not None
-                and radio.connection_identity.status is status
-            )
-            else None,
+            lambda: (
+                radio.connection_identity
+                if (
+                    radio.connection_identity is not None
+                    and radio.connection_identity.status is status
+                )
+                else None
+            ),
             timeout=15.0,
             description=f"connection identity with status {status.name}",
         )
@@ -438,18 +440,20 @@ async def test_real_radio_connects_tunes_and_holds_one_session(
 
         # C19: ~10 s on the wire with keepalives, no flapping reconnect —
         # the simulator saw exactly one accepted login and still holds it.
-        # Product time advances on the shared virtual clock (MOR-4075): the
-        # sim's keepalive hold (85 s loop timer) and the client's renewal
-        # (60 s) both read loop time, so 10 virtual seconds exercise the
-        # same hold window as 10 wall seconds while real UDP traffic still
-        # flows between steps. The connect above stays in real time (its
-        # rapid CI-V sends pace on the min-interval gap), and nothing is
-        # sent inside the block — only state is read each virtual second.
-        async with VirtualClock.on_running_loop() as clock:
-            for _ in range(10):
-                await clock.elapse(1.0)
-                assert radio.connected
-                assert sim.login_count == 1
+        # The hold is anchored on real keepalive traffic, not a wall sleep
+        # (MOR-4075): the CI-V transport's idle loop sends one tracked
+        # keepalive per 100 ms of wall time (pings bypass the sequence
+        # count), so 100 further sequence numbers are ~10 s of live wire
+        # time with the wall-clock keepalive/stall gates running for real.
+        # The bound below is for a stuck run, not the expected wait.
+        transport = radio._civ_transport  # noqa: SLF001
+        assert transport is not None
+        first_seq = transport.send_seq
+        await await_until(
+            lambda: transport.send_seq - first_seq >= 100,
+            timeout=30.0,
+            description="~10 s of idle keepalives on the CI-V transport",
+        )
         assert radio.connected
         assert sim.login_count == 1
         assert sim.session_held
