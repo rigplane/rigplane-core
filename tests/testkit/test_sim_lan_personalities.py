@@ -25,7 +25,7 @@ from rigplane.radio import IcomRadio
 from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -184,8 +184,21 @@ async def test_identity_is_verified_only_from_a_recorded_token(
             assert sim.identity_source == "unverified"
             assert sim.model_id == UNVERIFIED_IDENTITY_TOKEN
             assert sim.model_id != bytes([profile.civ_addr])
-        await asyncio.sleep(1.0)
-        identity = radio.connection_identity
+        # The identity read runs in the background on this link (the first
+        # attempt leaves with delay 0.0; retries only run when it failed),
+        # so this waits for the real publication event instead of a wall
+        # sleep (MOR-4075): the bound below is for a stuck run, not the
+        # expected wait.
+        identity = await await_until(
+            lambda: radio.connection_identity
+            if (
+                radio.connection_identity is not None
+                and radio.connection_identity.status is status
+            )
+            else None,
+            timeout=15.0,
+            description=f"connection identity with status {status.name}",
+        )
         assert identity is not None and identity.status is status
 
 
@@ -410,6 +423,7 @@ async def test_rx_audio_window_rejects_packets_lost_without_queue_overflow():
 # --- Seam: real IcomRadio over real UDP -----------------------------------------
 
 
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize(("cli_id", "model", "fidelity"), CASES)
 async def test_real_radio_connects_tunes_and_holds_one_session(
     cli_id: str, model: str, fidelity: str
@@ -424,7 +438,18 @@ async def test_real_radio_connects_tunes_and_holds_one_session(
 
         # C19: ~10 s on the wire with keepalives, no flapping reconnect —
         # the simulator saw exactly one accepted login and still holds it.
-        await asyncio.sleep(10.0)
+        # Product time advances on the shared virtual clock (MOR-4075): the
+        # sim's keepalive hold (85 s loop timer) and the client's renewal
+        # (60 s) both read loop time, so 10 virtual seconds exercise the
+        # same hold window as 10 wall seconds while real UDP traffic still
+        # flows between steps. The connect above stays in real time (its
+        # rapid CI-V sends pace on the min-interval gap), and nothing is
+        # sent inside the block — only state is read each virtual second.
+        async with VirtualClock.on_running_loop() as clock:
+            for _ in range(10):
+                await clock.elapse(1.0)
+                assert radio.connected
+                assert sim.login_count == 1
         assert radio.connected
         assert sim.login_count == 1
         assert sim.session_held
