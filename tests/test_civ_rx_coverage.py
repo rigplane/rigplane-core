@@ -4712,6 +4712,64 @@ def test_update_radio_state_mode_cmd01(radio_with_state: IcomRadio) -> None:
     assert rs.main.mode == "USB"
 
 
+def test_update_radio_state_mode_wfm_unknown_on_ic7300(
+    radio_with_state: IcomRadio,
+) -> None:
+    """MOR-4959: 0x06 (WFM) is valid CI-V but the IC-7300 profile omits WFM
+    from ``[modes].list``, so it publishes UNKNOWN instead of WFM."""
+    radio_with_state._profile = resolve_radio_profile(model="IC-7300")  # noqa: SLF001
+    assert "WFM" not in radio_with_state._profile.modes  # noqa: SLF001
+    rs = radio_with_state._radio_state
+    frame = _make_frame(cmd=0x04, data=bytes([Mode.WFM.value, 1]))
+    radio_with_state._civ_runtime._update_radio_state_from_frame(frame)
+    assert rs.main.mode == "UNKNOWN"
+
+
+def test_update_radio_state_mode_wfm_accepted_on_ic705(
+    radio_with_state: IcomRadio,
+) -> None:
+    """MOR-4959: the IC-705 profile lists WFM, so 0x06 publishes WFM."""
+    radio_with_state._profile = resolve_radio_profile(model="IC-705")  # noqa: SLF001
+    assert "WFM" in radio_with_state._profile.modes  # noqa: SLF001
+    rs = radio_with_state._radio_state
+    frame = _make_frame(cmd=0x04, data=bytes([Mode.WFM.value, 1]))
+    radio_with_state._civ_runtime._update_radio_state_from_frame(frame)
+    assert rs.main.mode == "WFM"
+
+
+def test_update_radio_state_mode_dv_unknown_on_ic7300(
+    radio_with_state: IcomRadio,
+) -> None:
+    """MOR-4959: 0x17 (DV) is valid CI-V but absent from the IC-7300
+    profile, so it publishes UNKNOWN; the IC-705 profile lists DV."""
+    radio_with_state._profile = resolve_radio_profile(model="IC-7300")  # noqa: SLF001
+    assert "DV" not in radio_with_state._profile.modes  # noqa: SLF001
+    rs = radio_with_state._radio_state
+    frame = _make_frame(cmd=0x04, data=bytes([Mode.DV.value, 1]))
+    radio_with_state._civ_runtime._update_radio_state_from_frame(frame)
+    assert rs.main.mode == "UNKNOWN"
+    radio_with_state._profile = resolve_radio_profile(model="IC-705")  # noqa: SLF001
+    assert "DV" in radio_with_state._profile.modes  # noqa: SLF001
+    radio_with_state._civ_runtime._update_radio_state_from_frame(frame)
+    assert rs.main.mode == "DV"
+
+
+def test_update_radio_state_mode_unknown_clears_on_valid_read(
+    radio_with_state: IcomRadio,
+) -> None:
+    """MOR-4959: a later valid mode read replaces UNKNOWN (IC-7300)."""
+    radio_with_state._profile = resolve_radio_profile(model="IC-7300")  # noqa: SLF001
+    rs = radio_with_state._radio_state
+    radio_with_state._civ_runtime._update_radio_state_from_frame(
+        _make_frame(cmd=0x04, data=bytes([Mode.WFM.value, 1]))
+    )
+    assert rs.main.mode == "UNKNOWN"
+    radio_with_state._civ_runtime._update_radio_state_from_frame(
+        _make_frame(cmd=0x04, data=bytes([Mode.USB.value, 1]))
+    )
+    assert rs.main.mode == "USB"
+
+
 def test_update_radio_state_cmd25_rx_frequency(radio_with_state: IcomRadio) -> None:
     """cmd 0x25 updates dual-receiver frequency (lines 493-502)."""
     rs = radio_with_state._radio_state

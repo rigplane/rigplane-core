@@ -3948,12 +3948,32 @@ class CivRuntime:
             rx.freq = freq
 
     def _observed_mode(self, raw: int) -> str:
+        # One shared mechanism for all radios (no per-model branches): a mode
+        # byte is published only when the ACTIVE profile lists that mode.
+        # Profile names are the hyphenated ``[modes].list`` strings ("CW-R"),
+        # so the enum name's underscores map onto them the same way
+        # ``commands/memory.py`` does. A byte that is valid CI-V but absent
+        # from the profile (e.g. WFM on an IC-7300) goes through the same
+        # ``status_name`` path with ``name=None`` as an unassigned byte, so
+        # it publishes UNKNOWN with the same once-per-code diagnostics log.
         try:
-            return Mode(raw).name
+            name: str | None = Mode(raw).name
         except ValueError:
-            return self._host._radio_state.diagnostics.status_name(
-                field="mode", raw=raw, name=None, source="civ_rx"
+            name = None
+        else:
+            profile_modes = getattr(
+                getattr(self._host, "_profile", None), "modes", None
             )
+            if (
+                profile_modes is not None
+                and name.replace("_", "-") not in profile_modes
+            ):
+                name = None
+        if name is not None:
+            return name
+        return self._host._radio_state.diagnostics.status_name(
+            field="mode", raw=raw, name=None, source="civ_rx"
+        )
 
     def _mode_status(self, frame: CivFrame) -> tuple[str, int | None]:
         if not frame.data:
