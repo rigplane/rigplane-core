@@ -22,7 +22,7 @@ from typing import Any, TypeVar
 import pytest
 
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import Mode
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
@@ -47,6 +47,18 @@ _SETTLE_BUDGET_S = 30.0
 _REQUEST_BUDGET_S = 30.0
 _ELAPSE_STEP_S = 0.05
 
+#: Real-time slice for the shared ``await_until`` poll inside the drivers
+#: below (MOR-4075 round 2). Every iteration first waits for real delivery
+#: (socket bytes, task completion) on the REAL clock without consuming
+#: virtual time, and only then advances the virtual clock one step for the
+#: phases parked on loop timers. Sizing: a delivery delayed by ``R`` real
+#: seconds costs ``R / _REAL_SLICE_S`` virtual steps of ``_ELAPSE_STEP_S``;
+#: 0.03 s tolerates over a second of loopback scheduling delay before the
+#: 2 s HTTP read deadline inside ``_request`` could expire, while a stuck
+#: 60 s-budget phase still fails by name after ~36 real seconds, inside the
+#: ``@pytest.mark.timeout`` guard.
+_REAL_SLICE_S = 0.03
+
 _T = TypeVar("_T")
 
 
@@ -58,26 +70,35 @@ async def _elapse_until(
     step: float,
     description: str,
 ) -> None:
-    """Advance ``clock`` until ``condition`` holds (MOR-4075 virtual wait).
+    """Wait until ``condition`` holds, mixing real delivery and virtual time.
 
-    The virtual-clock analogue of ``await_until`` for code parked on loop
-    timers (the poller cadence between acquisition rounds, CI-V answer
-    timeouts): check first, then advance timer by timer so every woken task
-    runs to quiescence before the next timer fires. Real socket bytes land
-    in the kernel in real time; each elapse settles the loop so the sim and
-    the radio drain them. ``budget`` is a bound for a stuck run, never the
-    expected wait.
+    The MOR-4075 virtual-clock analogue of ``await_until`` for code parked
+    on loop timers. Every iteration first polls ``condition`` with the
+    shared ``await_until`` on the REAL clock: already-arriving socket bytes
+    are observed without consuming virtual time, so a short virtual
+    deadline inside the awaited work (the 2 s HTTP read in ``_request``)
+    cannot expire while real delivery is merely delayed. Only when nothing
+    arrives in real time does the iteration advance the clock one step
+    (firing timers, settling callbacks) for the timer-parked phases — the
+    poller cadence between acquisition rounds, CI-V answer timeouts.
+    ``budget`` bounds a stuck run, never the expected wait; exhaustion
+    raises ``AssertionError`` naming the wait.
     """
-    elapsed = 0.0
-    while not condition():
-        if elapsed >= budget:
-            pytest.fail(
-                f"{description} not met after {budget}s of virtual time; "
+    spent = 0.0
+    while True:
+        try:
+            await await_until(condition, timeout=_REAL_SLICE_S, description=description)
+            return
+        except AssertionError:
+            pass  # nothing delivered in real time; timers may be missing
+        if spent >= budget:
+            raise AssertionError(
+                f"{description} not met after {budget:g}s of virtual time; "
                 "something awaits an event only a further elapse or a "
                 "real event could deliver"
             )
         await clock.elapse(step)
-        elapsed += step
+        spent += step
 
 
 async def _drive(
@@ -88,29 +109,46 @@ async def _drive(
     budget: float,
     step: float = _ELAPSE_STEP_S,
 ) -> _T:
-    """Run ``coro`` to completion while advancing ``clock`` (MOR-4075).
+    """Run ``coro`` to completion, interleaving real waits and clock elapse.
 
-    ``coro`` parks on loop timers (the startup sweep inside ``web.start``,
-    the web request's ``wait_for``, CI-V answer timeouts) that cannot fire
-    while the virtual clock is frozen: a bare ``await`` would stall until
-    the watchdog. Driving the task with elapse steps surfaces a stuck
-    coroutine as a named failed wait instead, and the task is cancelled and
-    reaped so a failed test leaves nothing pending. The task's own
-    result/exception propagates unchanged.
+    The coroutine runs as a task. Every iteration first waits for its
+    completion with the shared ``await_until`` on the REAL clock, so no
+    virtual time is consumed while bytes are in flight — the HTTP response
+    read's 2 s ``wait_for`` measures virtual time and must not expire
+    before delayed socket delivery. Only then does the iteration advance
+    the clock one step for timer-parked progress (the startup sweep inside
+    ``web.start``, CI-V answer timeouts). A stuck coroutine surfaces as a
+    named ``AssertionError`` instead of hanging until the watchdog, and the
+    task is cancelled and reaped so a failed test leaves nothing pending.
+    The task's own result/exception propagates unchanged.
     """
     task: asyncio.Task[_T] = asyncio.ensure_future(coro)
     try:
-        await _elapse_until(
-            clock,
-            lambda: task.done(),
-            budget=budget,
-            step=step,
-            description=description,
-        )
-    except BaseException:
+        spent = 0.0
+        while not task.done():
+            try:
+                await await_until(
+                    lambda: task.done(),
+                    timeout=_REAL_SLICE_S,
+                    description=description,
+                )
+            except AssertionError:
+                pass  # still in flight; advance timers below
+            if task.done():
+                break
+            if spent >= budget:
+                raise AssertionError(
+                    f"{description} did not finish within {budget:g}s of virtual time"
+                )
+            await clock.elapse(step)
+            spent += step
+    except BaseException:  # noqa: BLE001 — must free the orphaned step task
         if not task.done():
             task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         raise
     return task.result()
 
@@ -122,7 +160,6 @@ async def _stack(
     sim = ic705_lan_fake(data_capable_modes=_IC705_DATA_CAPABLE_MODES)
     sim._mode = int(Mode.USB)
     sim._data_mode = 1  # the radio starts in USB-D
-    await _drive(clock, sim.start(), "the sim to start", budget=_STARTUP_BUDGET_S)
     radio = IcomRadio(
         host="127.0.0.1",
         port=sim.control_port,
@@ -132,7 +169,9 @@ async def _stack(
         model="IC-705",
     )
     web: WebServer | None = None
+    cleanup_error: BaseException | None = None
     try:
+        await _drive(clock, sim.start(), "the sim to start", budget=_STARTUP_BUDGET_S)
         await _drive(
             clock,
             radio.connect(),
@@ -148,21 +187,41 @@ async def _stack(
         )
         yield web, radio, sim
     finally:
+        # Every teardown step runs even when an earlier one — or the test
+        # body — fails: a budget exhaustion raises AssertionError, and a
+        # watchdog cancellation raises CancelledError, neither of which a
+        # narrow ``suppress(Exception)`` would catch, so ``sim.stop()``
+        # (which closes UDP transports and reaps background tasks) must
+        # not sit behind a fallible step. A cleanup failure is re-raised
+        # only when the body passed, so the original failure is preserved
+        # after cleanup was attempted.
         if web is not None:
-            await _drive(
-                clock,
-                web.stop(),
-                "the web server to stop",
-                budget=_SETTLE_BUDGET_S,
-            )
-        with contextlib.suppress(Exception):
+            try:
+                await _drive(
+                    clock,
+                    web.stop(),
+                    "the web server to stop",
+                    budget=_SETTLE_BUDGET_S,
+                )
+            except BaseException as exc:  # noqa: BLE001 — collect, keep cleaning
+                cleanup_error = exc
+        try:
             await _drive(
                 clock,
                 radio.disconnect(),
                 "the radio to disconnect",
                 budget=_SETTLE_BUDGET_S,
             )
-        await _drive(clock, sim.stop(), "the sim to stop", budget=_SETTLE_BUDGET_S)
+        except BaseException as exc:  # noqa: BLE001 — collect, keep cleaning
+            if cleanup_error is None:
+                cleanup_error = exc
+        try:
+            await _drive(clock, sim.stop(), "the sim to stop", budget=_SETTLE_BUDGET_S)
+        except BaseException as exc:  # noqa: BLE001 — collect, keep cleaning
+            if cleanup_error is None:
+                cleanup_error = exc
+    if cleanup_error is not None:
+        raise cleanup_error
 
 
 @pytest.mark.asyncio
