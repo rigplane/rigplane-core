@@ -37,6 +37,13 @@ async def _elapse_until(
 ) -> None:
     """Advance virtual time in fixed steps until a real event lands.
 
+    Only for waits where no latency is being measured (connect, the
+    post-measurement replies, teardown cascades): every step moves the
+    clock, so using this between a timer's start and a measurement would
+    spend the very window under test. Where a bound is measured, observe
+    real delivery first with the clock held fixed (shared ``await_until``)
+    and drive only the known timers explicitly.
+
     Every timer the stack sleeps on (fake reply latency, CI-V pacing, the
     lost-answer window) fires via ``clock.elapse``; every real delivery
     (PTY pump bytes, TCP loopback) settles in the loop turns between those
@@ -245,10 +252,14 @@ async def test_write_does_not_wait_out_a_lost_read_answer(
     reached the radio only after ~1.9 s (bench harness, IC-7610 USB fake).
 
     Virtual time (MOR-4075): the ``< 1.0`` bound below reads virtual
-    seconds. Only a timer the write waits out can move it — loop turns and
-    real PTY/TCP delivery settle for free — so on a regressed build the
-    write parks behind the 2 s lost-answer window and fails the bound
-    exactly as the wall clock did.
+    seconds. Real delivery (loop turns, PTY/TCP bytes) is observed with the
+    clock held fixed via the shared ``await_until``; only the known timers
+    move it — the profile's reply latency for the quiet-wire ping, small
+    pacing steps while the F write applies, the 2 s command-timeout window
+    for the replies. The lost read's window therefore still has its full
+    budget when F is submitted, so on a regressed build the write parks
+    behind the whole window and fails the bound exactly as the wall clock
+    did.
     """
     make_fake, radio_cls = _SERIAL_RADIOS[model]
     fake = make_fake()
@@ -257,8 +268,10 @@ async def test_write_does_not_wait_out_a_lost_read_answer(
     radio = radio_cls(device=endpoint.device, _enumerate_serial_ports_fn=lambda: [])
     server = RigctldServer(radio, RigctldConfig(host="127.0.0.1", port=0))
     writers = []
+    retire = []
     try:
         connect_task = asyncio.create_task(radio.connect())
+        retire.append(connect_task)
         await _elapse_until(
             virtual_clock,
             connect_task.done,
@@ -286,10 +299,29 @@ async def test_write_does_not_wait_out_a_lost_read_answer(
         for task in producers:
             task.cancel()
         await asyncio.gather(*producers, return_exceptions=True)
-        # A cancelled producer may still have one frame in flight: let its
-        # reply timers fire, then require a quiet wire for 0.4 virtual
-        # seconds — the same 0.4 s criterion as the old wall-clock wait.
-        await virtual_clock.elapse(0.5)
+        # A cancelled producer may still have one frame in flight. Its reply
+        # timer is virtual (the profile's ~30 ms reply latency runs on the
+        # loop clock) while its bytes are real (PTY pump, TCP loopback), so
+        # drive the known timer first and then prove the bytes landed with a
+        # real-delivery barrier: a live ``f`` round trip, ordered on the
+        # serial link behind any in-flight frame, whose reply can only arrive
+        # after that frame reached the fake. Only then snapshot, so bytes
+        # still in the kernel cannot slip past it.
+        ping_task = asyncio.create_task(poll_reader.readline())
+        retire.append(ping_task)
+        poll_writer.write(b"f\n")
+        await poll_writer.drain()
+        await virtual_clock.elapse(0.1)
+        await await_until(
+            ping_task.done, timeout=5.0, description="the quiet-wire ping to return"
+        )
+        ping = await ping_task
+        assert ping.decode().strip() == str(fake.frequency_hz), ping
+        # The wire is proven settled: require the same 0.4 s of silence as
+        # the old wall-clock wait, now in virtual seconds. No live sender
+        # remains and no timer is due inside this span, so the closing
+        # snapshot cannot miss kernel bytes — elapse settles every
+        # same-loop pump turn.
         quiet_count = len(fake.commands)
         await virtual_clock.elapse(0.4)
         assert len(fake.commands) == quiet_count, "the wire never went quiet"
@@ -298,28 +330,42 @@ async def test_write_does_not_wait_out_a_lost_read_answer(
         seen = len(fake.commands)
         poll_writer.write(b"s\n")
         await poll_writer.drain()
-        await _elapse_until(
-            virtual_clock,
+        # Real-delivery barrier with virtual time HELD FIXED. The wire is
+        # proven quiet above, so no pacing timer can hold this frame back:
+        # loop turns and PTY bytes deliver it for free. This ordering is the
+        # crux of the regression meaning — the lost read's 2 s answer window
+        # starts at dispatch, so any virtual advance here would spend that
+        # window before F is submitted and let a regressed commander satisfy
+        # the < 1.0 bound with only the window's remainder.
+        await await_until(
             lambda: any(frame.command == 0x0F for frame in fake.commands[seen:]),
+            timeout=5.0,
             description="the client's s read to reach the wire",
-            step_s=0.1,
-            budget_s=10.0,
         )
 
         target = fake.frequency_hz + 1_000
         start = virtual_clock.now
         set_writer.write(f"F {target}\n".encode())
         await set_writer.drain()
-        await _elapse_until(
-            virtual_clock,
-            lambda: fake.frequency_hz == target,
-            description="the F write to reach the radio",
-            step_s=0.01,
-            budget_s=5.0,
-        )
-        applied_after = virtual_clock.now - start
         set_reply_task = asyncio.create_task(set_reader.readline())
+        retire.append(set_reply_task)
         poll_reply_task = asyncio.create_task(poll_reader.readline())
+        retire.append(poll_reply_task)
+        # The F write must jump ahead of the lost read: sample first, then
+        # drive only the known timers step by step — CI-V pacing and, on a
+        # regressed build, the 2 s command-timeout window the write parks
+        # behind. Fixed code applies F within loop turns (applied_after is
+        # ~0); regressed code applies it only as the window expires (~2 s),
+        # and the bound below fails with the wait fully measured. Nothing is
+        # re-issued; an unapplied write fails the closing assertion, never a
+        # raised timeout.
+        while fake.frequency_hz != target and virtual_clock.now - start < 5.0:
+            await virtual_clock.elapse(0.01)
+        assert fake.frequency_hz == target, "the F write never reached the radio"
+        applied_after = virtual_clock.now - start
+        # The lost read is still pending: its RPRT -11 arrives only after the
+        # 2 s virtual window, which has barely started — F overtook it.
+        assert not poll_reply_task.done(), "the lost read answered before F applied"
         await _elapse_until(
             virtual_clock,
             lambda: set_reply_task.done() and poll_reply_task.done(),
@@ -338,6 +384,13 @@ async def test_write_does_not_wait_out_a_lost_read_answer(
             f"F reached the radio {applied_after:.2f}s after it was sent"
         )
     finally:
+        # Retire owned tasks first so a failed measurement cannot leave a
+        # readline parked on a closing connection.
+        for task in retire:
+            if not task.done():
+                task.cancel()
+        if retire:
+            await asyncio.gather(*retire, return_exceptions=True)
         # Attempt every teardown step even when an earlier one raises.
         for writer in writers:
             writer.close()
@@ -349,20 +402,28 @@ async def test_write_does_not_wait_out_a_lost_read_answer(
                 return_exceptions=True,
             )
         )
-        await _elapse_until(
-            virtual_clock,
-            teardown.done,
-            description="teardown to finish",
-            step_s=0.2,
-            budget_s=30.0,
-        )
-        results = await teardown
-        await endpoint.stop()
-        for result in results:
-            if isinstance(result, BaseException) and not isinstance(
-                result, ConnectionError
-            ):
-                raise result
+        try:
+            await _elapse_until(
+                virtual_clock,
+                teardown.done,
+                description="teardown to finish",
+                step_s=0.2,
+                budget_s=30.0,
+            )
+            results = await teardown
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(
+                    result, ConnectionError
+                ):
+                    raise result
+        finally:
+            # Unconditional: the endpoint keeps its reader callback, pump
+            # task and PTY descriptors until stopped, and a stalled teardown
+            # gather must not stay live past the test.
+            if not teardown.done():
+                teardown.cancel()
+            await asyncio.gather(teardown, return_exceptions=True)
+            await endpoint.stop()
 
 
 async def test_failing_poll_still_runs_cleanup() -> None:
