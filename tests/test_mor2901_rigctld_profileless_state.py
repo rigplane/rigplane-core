@@ -105,10 +105,12 @@ async def test_api_state_serves_200_from_backend_observations_only(
     """``/api/v1/state`` answers 200 for a profile-less rigctld radio and
     carries only what the backend itself reported (MOR-2901 decision (b)).
 
-    Virtual time: the backend stamp and the server/store ``time.monotonic``
-    reads run on the shared virtual clock, with no sleeps.
+    Virtual time: the backend stamp, the server ``time.monotonic`` reads and
+    the store freshness clock run on the shared virtual clock, with no sleeps.
     """
-    virtual_clock.scope_to(monkeypatch, state_store_module)
+    monkeypatch.setattr(
+        state_store_module.FreshnessClock, "now", lambda self: virtual_clock.now
+    )
     virtual_clock.scope_to(monkeypatch, web_server_module)
     server = _profileless_rigctld_server()
     _observe_backend_frequency(
@@ -184,10 +186,12 @@ async def test_control_ws_state_envelope_flows_without_closing(
     delivered — on main the same calls raise and the socket closes
     silently (MOR-2901).
 
-    Virtual time: the backend stamp and the server/store ``time.monotonic``
-    reads run on the shared virtual clock, with no sleeps.
+    Virtual time: the backend stamp, the server ``time.monotonic`` reads and
+    the store freshness clock run on the shared virtual clock, with no sleeps.
     """
-    virtual_clock.scope_to(monkeypatch, state_store_module)
+    monkeypatch.setattr(
+        state_store_module.FreshnessClock, "now", lambda self: virtual_clock.now
+    )
     virtual_clock.scope_to(monkeypatch, web_server_module)
     server = _profileless_rigctld_server()
     queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=8)
