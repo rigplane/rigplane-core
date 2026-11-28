@@ -1001,22 +1001,38 @@ cli.main()
 _SIGNAL_CHILD_BUDGET_S = 120
 
 
-def _hung_child_triage(*, signum_name: str | None, journal_text: str) -> str:
+def _hung_child_triage(
+    *, signum_name: str | None, journal_before: str, journal_after: str
+) -> str:
     """One triage line saying what the journal proves about a hung child.
 
-    A real-signal child that outlives its budget is either genuinely stuck
-    past the unkey (the SIGUSR2 dump above names the task/future) or never
-    got CPU after the handshake on a saturated runner (the signal sits
-    pending in the kernel; the dump shows it parked in the hold). The
-    journal tells the two apart: ``note()`` flushes every line, so ``key``
-    / ``unkey`` are visible even when the child is descheduled right after
-    writing them. Pure (no I/O, no clock) so it is unit-tested directly
-    (MOR-4941: SIGHUP outlived its budget once with key+unkey already
-    journalled — the line below is what that recurrence must carry).
+    A real-signal child that outlives its budget either never ran its
+    handler during the budget (the signal sits pending; the child unkeys
+    only once the stack request lets it run) or had already journalled the
+    unkey before the stack request and is still alive. The journal is read
+    twice — before the SIGUSR2 stack request and after — because one read
+    cannot tell the two apart: ``note()`` flushes every line, so ``key`` /
+    ``unkey`` are visible even when the child is descheduled right after
+    writing them. ``faulthandler`` prints thread frames only: it names no
+    task/future, and a hold parked in the wait looks like any other park
+    under ``_run``. So when the unkey predates the stack request the line
+    says only what holds (the hold path has no await after the unkey) and
+    that this evidence alone cannot tell a genuine post-unkey stall from a
+    starved or stopped child. Pure (no I/O, no clock) so it is
+    unit-tested directly (MOR-4941: SIGHUP outlived its budget once with
+    key+unkey already journalled — the lines below are what that
+    recurrence must carry).
     """
-    journal = journal_text.split()
+    before, after = journal_before.split(), journal_after.split()
     if signum_name is None:
-        if "armed" in journal:
+        if "key" in after:
+            return (
+                "triage: the child keyed but never reached the hold's "
+                f"handshake (journal shows {journal_after!r}); the signal "
+                "was never sent — read the SIGUSR2 dump above for where "
+                "the child stands"
+            )
+        if "armed" in after:
             return (
                 "triage: the child was still in the widened arm-to-key window "
                 "(journal shows 'armed', no key yet); the signal was never sent"
@@ -1025,21 +1041,32 @@ def _hung_child_triage(*, signum_name: str | None, journal_text: str) -> str:
             "triage: the child never reached the hold (no 'armed'/key lines); "
             "the signal was never sent — interpreter/CLI start starved"
         )
-    if journal == ["key", "unkey"]:
+    if after == ["key", "unkey"] and before != ["key", "unkey"]:
         return (
-            f"triage: the child DID process {signum_name} and unkey (journal "
-            "shows key+unkey) yet stayed alive: a genuine post-unkey hang — "
-            "read the SIGUSR2 dump above for the stuck task/future"
+            f"triage: the child did not run {signum_name} during the budget "
+            "(no unkey before the stack request, key+unkey after): it unkeyed "
+            "only once the stack request let it run. Not a post-unkey park; "
+            "the runner did not schedule the child"
         )
-    if journal == ["key"]:
+    if after == ["key", "unkey"]:
         return (
-            f"triage: the child never processed {signum_name} (keyed, no unkey): "
-            "it got no CPU after the handshake, so the signal sits pending — "
-            "a saturated runner, not a product hang; the dump above should "
-            "show it parked in the hold"
+            "triage: the unkey was already journalled before the stack "
+            "request, yet the child is still alive. The hold path has no "
+            "await after the unkey, so this is inconsistent with it — but "
+            "this reading cannot tell a genuine post-unkey stall from a "
+            "starved or stopped child. Read the SIGUSR2 dump above for where "
+            "the child stands (thread frames only; it names no task/future)"
+        )
+    if after == ["key"]:
+        return (
+            f"triage: the child never processed {signum_name} (keyed, no "
+            "unkey even after the stack request): it got no CPU after the "
+            "handshake, so the signal sits pending — a saturated runner, "
+            "not a product hang; read the SIGUSR2 dump above for where the "
+            "child stands (thread frames only)"
         )
     return (
-        f"triage: unexpected journal {journal_text!r} after {signum_name}; "
+        f"triage: unexpected journal {journal_after!r} after {signum_name}; "
         "read the SIGUSR2 dump above"
     )
 
@@ -1077,14 +1104,23 @@ def _signal_a_real_ptt_hold(
         )
 
         def _hung(what: str, *, signum_name: str | None) -> AssertionError:
-            # Stacks first, while the child is still alive to print them.
+            # Read the journal before the stack request as well as after:
+            # one read cannot tell a handler starved for the whole budget
+            # (unkey appears only after SIGUSR2 lets the child run) from an
+            # unkey that predates it. Stacks first, while the child is still
+            # alive to print them. No new sleep, no budget change.
+            journal_before = journal.read_text()
             proc.send_signal(signal.SIGUSR2)
             time.sleep(0.5)
-            journal_text = journal.read_text()
+            journal_after = journal.read_text()
             return AssertionError(
                 f"child {what}; stderr:\n{err_path.read_text()}\n"
-                f"journal: {journal_text!r}\n"
-                + _hung_child_triage(signum_name=signum_name, journal_text=journal_text)
+                f"journal: {journal_after!r}\n"
+                + _hung_child_triage(
+                    signum_name=signum_name,
+                    journal_before=journal_before,
+                    journal_after=journal_after,
+                )
             )
 
         try:
@@ -1255,36 +1291,53 @@ def test_a_child_that_ignores_the_signal_is_killed_and_reaped(
 
 
 @pytest.mark.parametrize(
-    ("signum_name", "journal_text", "expect"),
+    ("signum_name", "journal_before", "journal_after", "expect"),
     [
         # The signal was never sent: the child never reached the hold.
-        (None, "", "never reached the hold"),
-        (None, "armed\n", "arm-to-key window"),
-        # MOR-4941: SIGHUP outlived its 120 s budget with key+unkey already
-        # journalled — the message must say the signal WAS processed and the
-        # hang is genuine, not blame a parked hold.
-        ("SIGHUP", "key\nunkey\n", "DID process SIGHUP"),
-        ("SIGHUP", "key\nunkey\n", "genuine post-unkey hang"),
-        ("SIGTERM", "key\nunkey\n", "genuine post-unkey hang"),
-        ("SIGINT", "key\nunkey\n", "genuine post-unkey hang"),
-        # Keyed but no unkey: the signal is still pending, the child never
-        # got CPU after the handshake — a saturated runner, not a product hang.
-        ("SIGHUP", "key\n", "never processed SIGHUP"),
-        ("SIGTERM", "key\n", "saturated runner"),
-        ("SIGINT", "key\n", "parked in the hold"),
+        (None, "", "", "never reached the hold"),
+        (None, "armed\n", "armed\n", "arm-to-key window"),
+        # Keyed without reaching the handshake: not the arm window, and not
+        # "no key yet" either — the tokens decide.
+        (None, "key\n", "key\n", "never reached the hold's handshake"),
+        (None, "armed\nkey\n", "armed\nkey\n", "never reached the hold's handshake"),
+        # MOR-4941: SIGHUP outlived its 120 s budget with no unkey before the
+        # stack request and key+unkey after — the handler never ran during
+        # the budget; the child unkeyed only once SIGUSR2 let it run. Not a
+        # post-unkey park, and not a "genuine" hang.
+        ("SIGHUP", "key\n", "key\nunkey\n", "did not run SIGHUP during the budget"),
+        ("SIGHUP", "key\n", "key\nunkey\n", "Not a post-unkey park"),
+        ("SIGTERM", "key\n", "key\nunkey\n", "did not schedule the child"),
+        ("SIGINT", "", "key\nunkey\n", "did not run SIGINT during the budget"),
+        # Unkey already journalled before the stack request, child still
+        # alive: inconsistent with the hold path (no await after the unkey),
+        # but this reading cannot tell a genuine post-unkey stall from a
+        # starved or stopped child — the message must say so, and must not
+        # claim the dump names a task/future.
+        ("SIGHUP", "key\nunkey\n", "key\nunkey\n", "no await after the unkey"),
+        ("SIGHUP", "key\nunkey\n", "key\nunkey\n", "cannot tell"),
+        ("SIGTERM", "key\nunkey\n", "key\nunkey\n", "starved or stopped child"),
+        ("SIGINT", "key\nunkey\n", "key\nunkey\n", "thread frames only"),
+        # Keyed but no unkey even after the stack request: the signal is
+        # still pending, the child never got CPU after the handshake — a
+        # saturated runner, not a product hang.
+        ("SIGHUP", "key\n", "key\n", "never processed SIGHUP"),
+        ("SIGTERM", "key\n", "key\n", "saturated runner"),
+        ("SIGINT", "key\n", "key\n", "thread frames only"),
         # Anything else is unexpected and must say so.
-        ("SIGHUP", "armed\n", "unexpected journal"),
-        ("SIGHUP", "", "unexpected journal"),
+        ("SIGHUP", "armed\n", "armed\n", "unexpected journal"),
+        ("SIGHUP", "", "", "unexpected journal"),
     ],
 )
 def test_hung_child_triage_names_what_the_journal_proves(
-    signum_name, journal_text, expect
+    signum_name, journal_before, journal_after, expect
 ) -> None:
     # Pure function: no subprocess, no clock, no sleeps — fully deterministic.
     # Fails without the triage (NameError); the real-signal failure message
     # carries the line via ``_hung``.
     assert expect in _hung_child_triage(
-        signum_name=signum_name, journal_text=journal_text
+        signum_name=signum_name,
+        journal_before=journal_before,
+        journal_after=journal_after,
     )
 
 
