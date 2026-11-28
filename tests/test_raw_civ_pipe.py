@@ -9,8 +9,6 @@ Covers the seam that replaces the MOR-159 monkeypatch:
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 from test_radio import MockTransport
 
@@ -18,6 +16,7 @@ from rigplane import IC_7610_ADDR
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
 from rigplane.radio import IcomRadio
 from rigplane.runtime.radio import RawCivSubscription
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import bcd_encode
 
 
@@ -126,9 +125,21 @@ def test_listener_failure_is_isolated(radio: IcomRadio) -> None:
     assert seen == [ack]
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_fire_and_forget_transmits_without_waiting(
-    radio: IcomRadio, transport: MockTransport
+    radio: IcomRadio,
+    transport: MockTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
+    from rigplane.runtime import _civ_rx
+
+    # The fire-and-forget path paces on this module's own clock names
+    # (time.monotonic / asyncio.sleep): scope them to the virtual clock so
+    # the send takes no real time and reads no wall time.
+    virtual_clock.scope_to(monkeypatch, _civ_rx)
+
     # A write frame (set-freq) — the radio answers only with a bare ACK.
     frame = build_civ_frame(
         IC_7610_ADDR, CONTROLLER_ADDR, 0x05, data=bcd_encode(14_100_000)
@@ -136,8 +147,12 @@ async def test_fire_and_forget_transmits_without_waiting(
 
     # No response is ever queued; this must still return promptly (no matcher,
     # no timeout) rather than blocking on a response that never comes.
-    await asyncio.wait_for(radio.send_civ_raw_fire_and_forget(frame), timeout=1.0)
+    await radio.send_civ_raw_fire_and_forget(frame)
 
+    await await_until(
+        lambda: transport.sent_packets,
+        description="the fire-and-forget frame to reach the transport",
+    )
     assert transport.sent_packets, "fire-and-forget must transmit the frame"
     assert frame in transport.sent_packets[-1]
 
