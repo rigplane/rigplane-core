@@ -345,9 +345,17 @@ async def test_rf_truth_that_decays_after_the_arm_still_fires(
     moment nothing else is watching."""
     _pin_clocks_to_virtual(virtual_clock, monkeypatch)
     rig = seat(ptt=False, at=virtual_clock.now)
+    keyed_at = virtual_clock.now
 
     await rig.route(True)
+    # Virtual time must move for "after the arm" to exist on this clock: the
+    # arm stamps keyed_at (the clock does not move during route), so the TX
+    # confirmation has to land a tick later to satisfy the causal gate.
+    await virtual_clock.elapse(_TICK)
     _observe(rig.store, True, at=virtual_clock.now)  # the rig confirms TX
+    # Not vacuous: the causal precondition the veto rests on genuinely holds,
+    # so a veto written as "not TX" rather than "RX" would void below.
+    assert rig.handler._ptt_observed_after(keyed_at)  # noqa: SLF001
     await virtual_clock.elapse(_TICK * 4)
     rig.store.mark_stale_due(now=virtual_clock.now + _MAX_AGE * 2)  # SOLE decay
     assert rig.rf is tx_interlock.RfState.UNKNOWN
