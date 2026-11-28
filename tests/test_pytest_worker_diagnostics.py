@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import asyncio
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,10 @@ import signal
 import runpy
 import subprocess
 import sys
-import time
 from unittest.mock import create_autospec
 
 import pytest
+from rigplane.testing.timing import wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / ".github/scripts/pytest_worker_diagnostics.py"
@@ -249,7 +250,11 @@ def test_qualification_timeout_reports_diagnostics_and_reaps_group(
                 os.killpg(pgid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            children[0].wait(timeout=5)
+            wait_until(
+                lambda: children[0].poll() is not None,
+                timeout=5.0,
+                description="SIGKILLed worker controller to exit",
+            )
         return diagnostics
 
     monkeypatch.setattr(
@@ -277,7 +282,20 @@ def test_qualification_timeout_reports_diagnostics_and_reaps_group(
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            child.wait(timeout=5)
+            wait_until(
+                lambda child=child: child.poll() is not None,
+                timeout=5.0,
+                description=f"child {child.pid} to exit after SIGKILL",
+            )
+
+
+def _process_group_gone(pgid: int) -> bool:
+    """Whether no process group ``pgid`` exists anymore (a real event)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def _assert_group_gone(pgid: int, timeout_s: float = 5.0) -> None:
@@ -286,15 +304,68 @@ def _assert_group_gone(pgid: int, timeout_s: float = 5.0) -> None:
     After SIGKILL the controller is reaped by the test, but its xdist worker
     may still be exiting or waiting to be reaped by init for a moment.
     """
-    deadline = time.monotonic() + timeout_s
-    while True:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return
-        if time.monotonic() >= deadline:
-            pytest.fail(f"process group {pgid} still present after {timeout_s}s")
-        time.sleep(0.05)
+    try:
+        wait_until(
+            lambda: _process_group_gone(pgid),
+            timeout=timeout_s,
+            description=f"process group {pgid} to disappear",
+        )
+    except AssertionError:
+        pytest.fail(f"process group {pgid} still present after {timeout_s}s")
+
+
+def test_assert_group_gone_uses_the_shared_wait_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The group-absence wait goes through the shared helper (MOR-4075).
+
+    This fails while ``_assert_group_gone`` hand-rolls its own wall-clock
+    poll: the old code has no module-level ``wait_until`` to spy on.
+    """
+    module = sys.modules[__name__]
+    seen: list[dict[str, object]] = []
+    real_wait_until = wait_until
+
+    def spy(
+        condition: Callable[[], object],
+        timeout: float = 5.0,
+        *,
+        interval: float = 0.01,
+        description: str = "the condition",
+        clock: object = None,
+    ) -> object:
+        seen.append({"timeout": timeout, "description": description})
+        return real_wait_until(
+            condition,
+            timeout=timeout,
+            interval=interval,
+            description=description,
+            clock=clock,
+        )
+
+    monkeypatch.setattr(module, "wait_until", spy)
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    _assert_group_gone(child.pid)
+    assert len(seen) == 1
+    assert seen[0]["timeout"] == 5.0
+    assert seen[0]["description"] == f"process group {child.pid} to disappear"
+
+
+def test_assert_group_gone_failure_names_the_missing_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group that never disappears fails naming its pgid and the bound."""
+
+    def present(_pgid: int, _sig: int) -> None:
+        return None
+
+    monkeypatch.setattr(os, "killpg", present)
+    with pytest.raises(
+        pytest.fail.Exception,
+        match=r"process group 4242 still present after 0\.2s",
+    ):
+        _assert_group_gone(4242, timeout_s=0.2)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX ps and process groups")
