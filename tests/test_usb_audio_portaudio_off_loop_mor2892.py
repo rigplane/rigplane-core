@@ -20,11 +20,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-import time
 from concurrent.futures import Future
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, WSMsgType, web
 from aiohttp.test_utils import TestServer
 
 from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBackend
@@ -32,6 +31,7 @@ from rigplane.audio._usb_raw_windows import RawWindows
 from rigplane.audio.usb_driver import (
     AudioCaptureOpenTimeoutError,
     UsbAudioDriver,
+    bounded_portaudio_pool,
 )
 
 from _portaudio_pool_helpers import drain_pool
@@ -59,9 +59,15 @@ def _fake_devices() -> list[AudioDeviceInfo]:
 
 def _make_driver(
     capture_open_timeout: float = _TEST_TIMEOUT_S,
+    monotonic=None,
 ) -> tuple[UsbAudioDriver, FakeAudioBackend]:
     backend = FakeAudioBackend(_fake_devices())
-    driver = UsbAudioDriver(backend=backend, capture_open_timeout=capture_open_timeout)
+    kwargs = {}
+    if monotonic is not None:
+        kwargs["monotonic"] = monotonic
+    driver = UsbAudioDriver(
+        backend=backend, capture_open_timeout=capture_open_timeout, **kwargs
+    )
     return driver, backend
 
 
@@ -108,27 +114,50 @@ class _Ticker:
         await asyncio.sleep(0)
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_probe_timeout_keeps_loop_free_and_fails_request(
-    caplog: pytest.LogCaptureFixture,
+    clock: VirtualClock, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A stuck format probe must not stall other coroutines on the loop."""
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
-    driver, backend = _make_driver()
-    backend.block_probe = gate.wait  # blocks a WORKER thread, never the loop
+    entered = threading.Event()
+
+    def stuck_probe() -> None:
+        entered.set()
+        gate.wait()  # blocks a WORKER thread, never the loop
+
+    driver, backend = _make_driver(monotonic=clock)
+    backend.block_probe = stuck_probe
+    before = bounded_portaudio_pool.inflight
 
     ticker = _Ticker()
     ticker_task = ticker.start()
+    start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
     try:
-        started = time.monotonic()
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="stuck probe to reach the gate",
+        )
+        started = clock()
+        await clock.elapse(_TEST_TIMEOUT_S - 0.02)
+        assert not start_task.done(), "audio request must not fail before the bound"
+        await clock.elapse(0.02)
         with pytest.raises(AudioCaptureOpenTimeoutError):
-            await driver.start_rx(lambda _frame: None)
-        elapsed = time.monotonic() - started
+            await start_task
+        elapsed = clock() - started
     finally:
         await ticker.stop()
+        await clock.elapse(0.01)
         await ticker_task
         gate.set()  # release the stuck background probe so the worker exits
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="abandoned probe worker to drain",
+        )
         await drain_pool()
 
     assert ticker.progressed >= 3, (
@@ -147,14 +176,15 @@ async def test_probe_timeout_keeps_loop_free_and_fails_request(
     assert "RigPlane" in message
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
-async def test_probe_runs_off_loop_thread() -> None:
+async def test_probe_runs_off_loop_thread(clock: VirtualClock) -> None:
     """The format probe itself must execute on a non-loop thread.
 
     Direct thread-identity proof — moving the probe back onto the loop
     (the MOR-2892 mutation) turns this red immediately.
     """
-    driver, backend = _make_driver(capture_open_timeout=1.0)
+    driver, backend = _make_driver(capture_open_timeout=1.0, monotonic=clock)
     ident: dict[str, int] = {}
     released = threading.Event()
 
@@ -165,7 +195,11 @@ async def test_probe_runs_off_loop_thread() -> None:
     backend.block_probe = _record_thread
     await driver.start_rx(lambda _frame: None)
 
-    assert released.wait(timeout=1.0)
+    await await_until(
+        released.is_set,
+        timeout=5.0,
+        description="probe worker to record its thread",
+    )
     assert ident["thread"] != threading.get_ident(), (
         "format probe must run off the event-loop thread"
     )
@@ -175,8 +209,10 @@ async def test_probe_runs_off_loop_thread() -> None:
 
 @pytest.mark.parametrize("abandon", ["timeout", "cancel", "cancel_wrapper"])
 @pytest.mark.parametrize("late_failure", [False, True])
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_abandoned_probe_logs_actual_native_terminal_with_same_id(
+    clock: VirtualClock,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     abandon: str,
@@ -226,9 +262,11 @@ async def test_abandoned_probe_logs_actual_native_terminal_with_same_id(
         )
     )
     try:
-        async with asyncio.timeout(2):
-            while not entered.is_set():
-                await asyncio.sleep(0.005)
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="abandoned probe to reach the gate",
+        )
         if cancel or cancel_wrapper:
             if cancel_wrapper:
                 submitted[0].cancel()
@@ -237,6 +275,7 @@ async def test_abandoned_probe_logs_actual_native_terminal_with_same_id(
             with pytest.raises(asyncio.CancelledError):
                 await attempt
         else:
+            await clock.elapse(_TEST_TIMEOUT_S)
             with pytest.raises(AudioCaptureOpenTimeoutError):
                 await attempt
 
@@ -254,9 +293,11 @@ async def test_abandoned_probe_logs_actual_native_terminal_with_same_id(
         assert lifecycle() == pending
 
         release.set()
-        async with asyncio.timeout(2):
-            while pool.inflight or len(lifecycle()) < 2:
-                await asyncio.sleep(0.005)
+        await await_until(
+            lambda: pool.inflight == 0,
+            timeout=5.0,
+            description="abandoned probe worker to report its terminal state",
+        )
         records = lifecycle()
         assert len(records) == 2
         assert records[1].args == (
@@ -305,9 +346,10 @@ async def test_ordinary_probe_success_does_not_log_lifecycle_info(
         pool._executor.shutdown(wait=True)
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_abandoned_probe_ids_are_distinct_across_pools(
-    caplog: pytest.LogCaptureFixture,
+    clock: VirtualClock, caplog: pytest.LogCaptureFixture
 ) -> None:
     from rigplane.audio import usb_driver
 
@@ -319,8 +361,8 @@ async def test_abandoned_probe_ids_are_distinct_across_pools(
         backend.block_probe = lambda: release.wait(5)
     try:
         for pool, backend in zip(pools, backends, strict=True):
-            with pytest.raises(AudioCaptureOpenTimeoutError):
-                await pool.run_bounded(
+            attempt = asyncio.create_task(
+                pool.run_bounded(
                     lambda backend=backend: backend.check_sample_rate(
                         AudioDeviceId(1), 48_000
                     ),
@@ -328,6 +370,10 @@ async def test_abandoned_probe_ids_are_distinct_across_pools(
                     direction="rx",
                     timeout=_TEST_TIMEOUT_S,
                 )
+            )
+            await clock.elapse(_TEST_TIMEOUT_S)
+            with pytest.raises(AudioCaptureOpenTimeoutError):
+                await attempt
         records = [
             record
             for record in caplog.records
@@ -349,9 +395,10 @@ class _RaisingAudioHandler(logging.Handler):
 
 
 @pytest.mark.parametrize("cancel", [False, True])
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_logging_failure_preserves_abandoned_probe_caller_outcome(
-    cancel: bool,
+    clock: VirtualClock, cancel: bool
 ) -> None:
     from rigplane.audio import usb_driver
 
@@ -378,14 +425,17 @@ async def test_logging_failure_preserves_abandoned_probe_caller_outcome(
         )
     )
     try:
-        async with asyncio.timeout(2):
-            while not entered.is_set():
-                await asyncio.sleep(0.005)
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="abandoned probe to reach the gate",
+        )
         if cancel:
             attempt.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await attempt
         else:
+            await clock.elapse(_TEST_TIMEOUT_S)
             with pytest.raises(AudioCaptureOpenTimeoutError, match="RX format probe"):
                 await attempt
     finally:
@@ -503,17 +553,25 @@ async def test_saturated_probe_warning_is_safe_and_observational(
         pool._executor.shutdown(wait=True)
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_probe_timeout_keeps_http_and_ws_answering(
-    caplog: pytest.LogCaptureFixture,
+    clock: VirtualClock, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Acceptance: while the probe is stuck, HTTP and a WebSocket ping still
     get answers on the same event loop, and the audio request fails within
     the bound."""
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
-    driver, backend = _make_driver()
-    backend.block_probe = gate.wait
+    entered = threading.Event()
+
+    def stuck_probe() -> None:
+        entered.set()
+        gate.wait()
+
+    driver, backend = _make_driver(monotonic=clock)
+    backend.block_probe = stuck_probe
+    before = bounded_portaudio_pool.inflight
 
     async def _http_ping(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
@@ -535,27 +593,34 @@ async def test_probe_timeout_keeps_http_and_ws_answering(
     ws = await session.ws_connect(str(server.make_url("/api/v1/ws")))
     try:
         start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
-        await asyncio.sleep(0.01)  # let it reach the stuck probe
-
-        resp = await asyncio.wait_for(
-            session.get(str(server.make_url("/api/v1/ping"))), timeout=1.0
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="stuck probe to reach the gate",
         )
+
+        resp = await session.get(str(server.make_url("/api/v1/ping")))
         assert resp.status == 200
         await resp.release()
 
-        # aiohttp's ping() is synchronous: it sends PING and returns the
-        # future that resolves when the PONG arrives — await THAT, bounded.
-        pong = ws.ping()
-        await asyncio.wait_for(pong, timeout=1.0)
+        await ws.ping()
+        pong = await ws.receive()
+        assert pong.type == WSMsgType.PONG
 
+        await clock.elapse(_TEST_TIMEOUT_S)
         with pytest.raises(AudioCaptureOpenTimeoutError):
-            await asyncio.wait_for(start_task, timeout=1.0)
+            await start_task
         assert driver.rx_running is False
     finally:
         gate.set()  # release the stuck background probe so the worker exits
         await ws.close()
         await session.close()
         await server.close()
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="abandoned probe worker to drain",
+        )
         await drain_pool()
 
 
@@ -682,8 +747,9 @@ async def test_duplex_mode_cold_cache_never_touches_portaudio(
     assert driver.duplex_mode == "full"
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
-async def test_late_close_counted_against_pool_bound() -> None:
+async def test_late_close_counted_against_pool_bound(clock: VirtualClock) -> None:
     """A wedged late-handle close must COUNT against the pool bound.
 
     ``_close_late_stream`` fires as a done-callback after an abandoned
@@ -695,27 +761,41 @@ async def test_late_close_counted_against_pool_bound() -> None:
     saturation guard still reported it empty.
     """
     open_gate = threading.Event()
+    entered = threading.Event()
     stop_gate = threading.Event()
-    driver, backend = _make_driver()
-    backend.block_rx_open = open_gate.wait
+    driver, backend = _make_driver(monotonic=clock)
+
+    def stuck_open() -> None:
+        entered.set()
+        open_gate.wait()
+
+    backend.block_rx_open = stuck_open
 
     # Abandon an open; it keeps running on its worker.
+    attempt = asyncio.create_task(driver.start_rx(lambda _frame: None))
+    await await_until(
+        entered.is_set,
+        timeout=5.0,
+        description="abandoned open to reach the gate",
+    )
+    await clock.elapse(_TEST_TIMEOUT_S)
     with pytest.raises(AudioCaptureOpenTimeoutError):
-        await driver.start_rx(lambda _frame: None)
+        await attempt
     stream = backend.rx_streams[-1]
     # The LATE close (submitted once the open completes) hangs on this.
     stream.block_stop = stop_gate.wait
 
-    loop = asyncio.get_running_loop()
     try:
         open_gate.set()  # the abandoned open completes -> late close fires
 
         # Deterministic wait: FakeRxStream.stop records the worker thread
         # BEFORE blocking, so once this is set the stuck close is in
         # flight on a worker.
-        deadline = loop.time() + 5.0
-        while loop.time() < deadline and stream.stop_thread_ident is None:
-            await asyncio.sleep(0.005)
+        await await_until(
+            lambda: stream.stop_thread_ident is not None,
+            timeout=5.0,
+            description="late close to start on a worker",
+        )
         assert stream.stop_thread_ident is not None, (
             "the late close never started — done-callback did not fire"
         )
@@ -732,9 +812,11 @@ async def test_late_close_counted_against_pool_bound() -> None:
         stop_gate.set()
         open_gate.set()
 
-    deadline = loop.time() + 5.0
-    while loop.time() < deadline and driver._inflight_opens != 0:
-        await asyncio.sleep(0.005)
+    await await_until(
+        lambda: driver._inflight_opens == 0,
+        timeout=5.0,
+        description="released close to uncount itself",
+    )
     assert driver._inflight_opens == 0, "released close must uncount itself"
 
 
@@ -748,15 +830,16 @@ def windows_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
 ) -> None:
     from rigplane.audio.usb_driver import bounded_portaudio_pool
 
     gate = threading.Event()
     entered = threading.Event()
-    driver, backend = _make_driver(capture_open_timeout=0.5)
+    driver, backend = _make_driver(capture_open_timeout=0.5, monotonic=clock)
     driver.set_serial_port("COM3")
     before = bounded_portaudio_pool.inflight
     seen: list[list] = []
@@ -774,20 +857,33 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
         return RawWindows("cfgmgr32", ())
 
     monkeypatch.setattr("rigplane.audio._usb_raw_windows.read_raw_windows", slow_pnp)
-    started = time.monotonic()
+    started = clock()
     try:
-        await driver.start_rx(lambda _frame: None)
+        start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="optional topology read to reach the gate",
+        )
+        await clock.elapse(0.05)
+        await await_until(
+            lambda: driver.rx_running,
+            timeout=5.0,
+            description="RX to open after the topology fallback",
+        )
+        await start_task
         assert entered.is_set()
-        assert time.monotonic() - started < 0.4
+        assert clock() - started < 0.4
         assert driver.rx_running
         assert bounded_portaudio_pool.inflight == before + 1
         selected = driver.selected_rx_device
         driver.set_serial_port("COM7")
         gate.set()
-        for _ in range(100):
-            if bounded_portaudio_pool.inflight == before:
-                break
-            await asyncio.sleep(0.005)
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="abandoned topology worker to drain",
+        )
         assert bounded_portaudio_pool.inflight == before
         assert seen == [()], "late topology must never enter mapping or publish a cache"
         assert driver.selected_rx_device is None
@@ -845,53 +941,70 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         await drain_pool()
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_windows_selection_has_one_deadline_and_no_late_cache(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
 ) -> None:
     from rigplane.audio.usb_driver import audio_start_failure_reason
 
     gate = threading.Event()
-    driver, backend = _make_driver(capture_open_timeout=0.08)
+    entered = threading.Event()
+    driver, backend = _make_driver(capture_open_timeout=0.08, monotonic=clock)
     driver.set_serial_port("COM3")
     devices = _fake_devices()
 
     def delayed_list():
-        time.sleep(0.055)
+        clock.advance(0.055)
         return devices
 
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     original = driver._select_topology_devices
 
     def delayed_mapping(*args):
+        entered.set()
         gate.wait()
         return original(*args)
 
     monkeypatch.setattr(driver, "_select_topology_devices", delayed_mapping)
-    started = time.monotonic()
+    before = bounded_portaudio_pool.inflight
+    started = clock()
     try:
+        start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="selection mapping to reach the gate",
+        )
+        await clock.elapse(0.03)
         with pytest.raises(AudioCaptureOpenTimeoutError) as raised:
-            await driver.start_rx(lambda _frame: None)
-        assert time.monotonic() - started < 0.12
+            await start_task
+        assert clock() - started < 0.12
         assert audio_start_failure_reason(raised.value) == "open_timeout"
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
     finally:
         gate.set()
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="abandoned mapping worker to drain",
+        )
         await drain_pool()
     assert driver.selected_rx_device is None
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
 ) -> None:
     from rigplane.audio.usb_driver import AudioDriverLifecycleError
 
     for cancel in (False, True):
         gate = threading.Event()
         entered = threading.Event()
-        driver, backend = _make_driver(capture_open_timeout=0.5)
+        driver, backend = _make_driver(capture_open_timeout=0.5, monotonic=clock)
         driver.set_serial_port("COM3")
 
         def slow_pnp(timeout_s):
@@ -902,12 +1015,14 @@ async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
         monkeypatch.setattr(
             "rigplane.audio._usb_raw_windows.read_raw_windows", slow_pnp
         )
+        before = bounded_portaudio_pool.inflight
         task = asyncio.create_task(driver.start_rx(lambda _frame: None))
         try:
-            for _ in range(100):
-                if entered.is_set():
-                    break
-                await asyncio.sleep(0.001)
+            await await_until(
+                entered.is_set,
+                timeout=5.0,
+                description="optional topology read to reach the gate",
+            )
             assert entered.is_set()
             if cancel:
                 task.cancel()
@@ -915,11 +1030,17 @@ async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
                     await task
             else:
                 driver.set_serial_port("COM7")
+                await clock.elapse(0.05)
                 with pytest.raises(AudioDriverLifecycleError):
                     await task
             assert not backend.rx_streams
         finally:
             gate.set()
+            await await_until(
+                lambda: bounded_portaudio_pool.inflight == before,
+                timeout=5.0,
+                description="abandoned topology worker to drain",
+            )
             await drain_pool()
         assert driver.selected_rx_device is None
 
@@ -1076,36 +1197,37 @@ async def test_capture_open_timeout_carries_typed_reason(
     assert driver.selected_rx_device is None
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(10)
 async def test_actual_windows_resolver_mapping_shares_selection_deadline(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
 ) -> None:
     await _assert_windows_resolver_mapping_shares_selection_deadline(
-        monkeypatch, mapping_submission_delay_s=0.0
+        clock, monkeypatch, mapping_submission_delay_s=0.0
     )
 
 
+@virtual_clock(inline_threads=False)
 @pytest.mark.timeout(120)
 async def test_actual_windows_resolver_mapping_shares_selection_deadline_under_load(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
 ) -> None:
     for _ in range(50):
         await _assert_windows_resolver_mapping_shares_selection_deadline(
-            monkeypatch, mapping_submission_delay_s=0.02
+            clock, monkeypatch, mapping_submission_delay_s=0.02
         )
 
 
 async def _assert_windows_resolver_mapping_shares_selection_deadline(
+    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     *,
     mapping_submission_delay_s: float,
 ) -> None:
-    from rigplane.audio.usb_driver import bounded_portaudio_pool
     from test_usb_pairing_windows import _inject_windows, _synthetic_session
 
     total_budget = 0.25
     enum_budget_consumed = 0.07
-    clock = VirtualClock(0.0)
     backend, sd = _inject_windows(monkeypatch, _synthetic_session())
     driver = UsbAudioDriver(
         backend=backend,
@@ -1123,7 +1245,7 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
 
     async def record_submission(fn, *, what, direction, timeout, warn_on_timeout=True):
         if len(submissions) == 2 and mapping_submission_delay_s:
-            await asyncio.sleep(mapping_submission_delay_s)
+            clock.advance(mapping_submission_delay_s)
         submissions.append((what, timeout))
         return await run_bounded(
             fn,
@@ -1149,8 +1271,15 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     sd.query_devices = query_devices
     try:
+        start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="actual resolver to reach the gated SDK call",
+        )
+        await clock.elapse(total_budget + 0.05)
         with pytest.raises(AudioCaptureOpenTimeoutError):
-            await driver.start_rx(lambda _frame: None)
+            await start_task
         assert entered.is_set(), "actual resolver must reach the gated SDK call"
         assert sdk_threads and all(t != threading.get_ident() for t in sdk_threads)
         assert [what for what, _ in submissions] == [
