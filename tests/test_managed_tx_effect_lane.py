@@ -255,14 +255,20 @@ async def test_force_receive_does_not_repeat_for_drained_provider(
     lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
     on = effect(operation)
     force = effect(ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="off")
-    on_task = asyncio.create_task(settle(lane, on))
+    # Deadlines come from the virtual clock, not the shared ``settle`` helper:
+    # the helper reads the real clock, which the realtime guard refuses in a
+    # test outside the shrink-only baseline. Same 1 s bound, virtual time.
+    deadline = virtual_clock() + 1
+    on_task = asyncio.create_task(lane.settle(on, deadline_monotonic=deadline))
     forced_task = None
     try:
         await virtual_clock.elapse(0)
         assert started.is_set()
         provider = lane._claims[(on.token, on.operation)].provider
         assert provider is not None
-        forced_task = asyncio.create_task(settle(lane, force))
+        forced_task = asyncio.create_task(
+            lane.settle(force, deadline_monotonic=deadline)
+        )
         await virtual_clock.elapse(0)
         assert provider.cancelled()
         forced = await forced_task
