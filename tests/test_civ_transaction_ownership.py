@@ -19,7 +19,7 @@ from rigplane.radio import IcomRadio
 from rigplane.radio_state import RadioState
 from rigplane.rigctld.state_cache import StateCache
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SetFreq
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 @pytest.fixture
@@ -72,8 +72,10 @@ async def test_raw_transaction_holding_owner_blocks_competing_external_owner(
     assert radio.external_cat_session_active is False
 
 
+@pytest.mark.timeout(30)
 async def test_legacy_end_does_not_release_active_raw_transaction_owner(
     radio: IcomRadio,
+    virtual_clock: VirtualClock,
 ) -> None:
     queue = CommandQueue()
     queue.put_ordered(SetFreq(7_074_000))
@@ -92,7 +94,13 @@ async def test_legacy_end_does_not_release_active_raw_transaction_owner(
 
         poller.start()
         poller_started = True
-        await asyncio.sleep(0.05)
+        # The poller loop parks on virtual timers while the raw transaction
+        # holds the wire, so wall-clock sleep would hang here. Advance past
+        # the startup fetches and several quiesce-loop turns instead: the
+        # 1.0 s transaction answer window still holds, so a poller that
+        # mistakes the legacy end for a release would execute the queued
+        # SetFreq and fail the assertions below.
+        await virtual_clock.elapse(0.5)
 
         assert radio.external_cat_session_active is True
         poller._execute.assert_not_awaited()  # noqa: SLF001
@@ -111,8 +119,10 @@ async def test_legacy_end_does_not_release_active_raw_transaction_owner(
     assert radio.external_cat_session_active is False
 
 
+@pytest.mark.timeout(30)
 async def test_raw_transaction_quiesces_web_poller_and_defers_queue_until_release(
     radio: IcomRadio,
+    virtual_clock: VirtualClock,
 ) -> None:
     queue = CommandQueue()
     queue.put_ordered(SetFreq(7_074_000))
@@ -133,7 +143,9 @@ async def test_raw_transaction_quiesces_web_poller_and_defers_queue_until_releas
 
         poller.start()
         poller_started = True
-        await asyncio.sleep(0.05)
+        # Same virtual advance as above: the held wire must survive several
+        # quiesce-loop turns with the queued SetFreq untouched.
+        await virtual_clock.elapse(0.5)
 
         poller._execute.assert_not_awaited()  # noqa: SLF001
         assert queue.has_commands is True
@@ -143,6 +155,10 @@ async def test_raw_transaction_quiesces_web_poller_and_defers_queue_until_releas
             await task
         assert radio.external_cat_session_active is False
 
+        # The released poller loop is parked on a virtual gap timer that no
+        # wall-clock wait can fire. Elapse past it so the loop wakes, drains
+        # the deferred SetFreq, and only then assert the single execution.
+        await virtual_clock.elapse(0.5)
         await await_until(lambda: poller._execute.await_count == 1)  # noqa: SLF001
         assert queue.has_commands is False
     finally:
