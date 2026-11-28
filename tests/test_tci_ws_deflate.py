@@ -18,6 +18,7 @@ import zlib
 import pytest
 
 from rigplane.tci.server import TciServer
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.ws import (
     WS_OP_BINARY,
     WS_OP_CLOSE,
@@ -34,14 +35,6 @@ from rigplane.ws import (
 )
 
 BURST = ["protocol:tciserver,1;", "ready;"]
-
-
-class FakeClock:
-    def __init__(self) -> None:
-        self.now = 1000.0
-
-    def __call__(self) -> float:
-        return self.now
 
 
 class FakeHandler:
@@ -127,11 +120,19 @@ def parse_server_frames(buffer: bytes) -> list[tuple[int, bytes]]:
 
 
 async def wait_for_frames(
-    writer: FakeWriter, count: int, timeout: float = 2.0
+    writer: FakeWriter, count: int, timeout: float = 5.0
 ) -> list[tuple[int, bytes]]:
-    async with asyncio.timeout(timeout):
-        while len(parse_server_frames(writer.buffer)) < count:
-            await asyncio.sleep(0.005)
+    """Wait for the session sender task to deliver ``count`` frames.
+
+    A real event (the sender task writing to ``writer.buffer``), so it is
+    awaited with the shared ``await_until`` helper, never a wall-clock
+    sleep loop. The timeout is only a bound for a stuck run.
+    """
+    await await_until(
+        lambda: len(parse_server_frames(writer.buffer)) >= count,
+        timeout=timeout,
+        description=f"{count} server frames to arrive",
+    )
     return parse_server_frames(writer.buffer)
 
 
@@ -167,16 +168,23 @@ async def test_web_upgrade_default_still_negotiates() -> None:
     assert b"Sec-WebSocket-Extensions: permessage-deflate" in result.response  # type: ignore[union-attr]
 
 
-async def test_tci_accept_ignores_deflate_offer() -> None:
-    """Over a session: 101 without the extension, uncompressed I/O works."""
-    clock = FakeClock()
+@pytest.mark.timeout(30)
+async def test_tci_accept_ignores_deflate_offer(
+    virtual_clock: VirtualClock,
+) -> None:
+    """Over a session: 101 without the extension, uncompressed I/O works.
+
+    On the shared virtual clock: the upgrade, the burst delivery and the
+    echoed command are all event-driven (reader feed + sender task), so no
+    virtual timer ever needs advancing; the clock only stamps liveness.
+    """
     handler = FakeHandler()
     server = TciServer(
         lambda: handler,  # type: ignore[return-value]
         host="127.0.0.1",
         port=0,
         allow=lambda headers: None,
-        clock=clock,
+        clock=virtual_clock,
     )
     reader = asyncio.StreamReader()
     writer = FakeWriter()
@@ -216,7 +224,7 @@ async def test_compressed_frame_without_grant_is_refused() -> None:
     """
     reader = asyncio.StreamReader()
     writer = FakeWriter()
-    conn = WebSocketConnection(reader, writer, clock=FakeClock())
+    conn = WebSocketConnection(reader, writer, clock=VirtualClock())
     reader.feed_data(client_frame(WS_OP_TEXT, b"vfo:0,0,1;", rsv1=True))
     with pytest.raises(WebSocketError, match="permessage-deflate not negotiated"):
         await conn.recv()
@@ -226,7 +234,7 @@ async def test_single_compressed_frame_still_decompresses() -> None:
     """Control: one compressed frame on a deflate connection works."""
     reader = asyncio.StreamReader()
     writer = FakeWriter()
-    conn = WebSocketConnection(reader, writer, clock=FakeClock(), deflate=True)
+    conn = WebSocketConnection(reader, writer, clock=VirtualClock(), deflate=True)
     reader.feed_data(
         client_frame(WS_OP_TEXT, deflate_raw(b"vfo:0,0,14074000;"), rsv1=True)
     )
@@ -238,7 +246,7 @@ async def test_fragmented_compressed_text_reassembled() -> None:
     """RSV1 lives on the first fragment; an interleaved ping is answered."""
     reader = asyncio.StreamReader()
     writer = FakeWriter()
-    conn = WebSocketConnection(reader, writer, clock=FakeClock(), deflate=True)
+    conn = WebSocketConnection(reader, writer, clock=VirtualClock(), deflate=True)
     blob = deflate_raw(b"vfo:0,0,14074000;")
     first, rest = blob[:5], blob[5:]
     reader.feed_data(client_frame(WS_OP_TEXT, first, fin=False, rsv1=True))
@@ -254,7 +262,7 @@ async def test_fragmented_compressed_binary_reassembled() -> None:
     """Same reassembly rule for binary messages."""
     reader = asyncio.StreamReader()
     writer = FakeWriter()
-    conn = WebSocketConnection(reader, writer, clock=FakeClock(), deflate=True)
+    conn = WebSocketConnection(reader, writer, clock=VirtualClock(), deflate=True)
     blob = deflate_raw(b"\x00\x01\x02\x03" * 32)
     first, rest = blob[:7], blob[7:]
     reader.feed_data(client_frame(WS_OP_BINARY, first, fin=False, rsv1=True))
@@ -273,7 +281,7 @@ async def test_fragmented_bytes_overflow_rejected() -> None:
     assert 5 * 60000 > _MAX_MESSAGE_BYTES
     reader = asyncio.StreamReader()
     writer = FakeWriter()
-    conn = WebSocketConnection(reader, writer, clock=FakeClock())
+    conn = WebSocketConnection(reader, writer, clock=VirtualClock())
     chunk = b"y" * 60000
     reader.feed_data(client_frame(WS_OP_BINARY, chunk, fin=False))
     for _ in range(4):
@@ -295,7 +303,7 @@ async def test_fragment_count_overflow_rejected() -> None:
     """
     reader = asyncio.StreamReader()
     writer = FakeWriter()
-    conn = WebSocketConnection(reader, writer, clock=FakeClock())
+    conn = WebSocketConnection(reader, writer, clock=VirtualClock())
     reader.feed_data(client_frame(WS_OP_BINARY, b"", fin=False))
     for _ in range(_MAX_FRAGMENTS):
         reader.feed_data(client_frame(WS_OP_CONTINUATION, b"", fin=False))
