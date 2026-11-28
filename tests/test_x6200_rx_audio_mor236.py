@@ -229,7 +229,7 @@ async def test_x6200_serial_capture_feeds_broadcaster(clock: VirtualClock) -> No
         backend.rx_streams[0].inject_frame(pcm_frame)
         await await_until(
             lambda: not queue.empty(),
-            timeout=5.0,
+            timeout=1.0,
             description="the injected frame to reach the broadcaster client queue",
         )
         web_frame = queue.get_nowait()
