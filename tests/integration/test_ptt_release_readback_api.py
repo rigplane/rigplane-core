@@ -5,7 +5,6 @@ from collections import deque
 
 import pytest
 from integration.test_tx_under_fault_matrix import (
-    _FrozenClock,
     _WsKeyClient,
     _http_json,
     _stand_up_stack,
@@ -19,19 +18,30 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.runtime import radio as radio_module
 from rigplane.runtime._civ_rx import _PttReadContext
 from rigplane.runtime.radio import CoreRadio
+from rigplane.testing.timing import VirtualClock, await_until
 
 pytestmark = pytest.mark.mock_integration
 
 
 @pytest.fixture
-async def api(tmp_path, monkeypatch):
+async def api(tmp_path, monkeypatch, virtual_clock: VirtualClock):
+    # virtual_clock owns this test's loop, so loop timers only fire via
+    # clock.elapse() while real events (sockets, worker threads) arrive
+    # through await_until. Two seams keep the stack progressing without
+    # wall-clock waits: the CI-V politeness gap is zeroed at construction
+    # (rapid send pairs would otherwise park on a frozen pacing sleep; the
+    # frames and their order are unchanged and the simulator answers
+    # instantly), and the controller session reads the shared virtual clock
+    # (it advances ~10 ms in total here, far from the 6 s session TTL, so
+    # the session still never expires mid-test).
+    monkeypatch.setenv("ICOM_CIV_MIN_INTERVAL_MS", "0")
     stack = await _stand_up_stack(
         tmp_path, loss="hold", tot_seconds=30, unsolicited=False
     )
     client = None
     try:
         await _wait_ptt_observed(stack.web, 20)
-        stack.web._controller._clock = _FrozenClock()
+        stack.web._controller._clock = virtual_clock
         status, grant = await _http_json(
             stack.web.port, "POST", "/api/v1/controller", {"kind": "pro"}
         )
@@ -50,9 +60,11 @@ async def api(tmp_path, monkeypatch):
         }
         read_sent, off_sent = asyncio.Event(), asyncio.Event()
         runtime, pending = stack.radio._civ_runtime, deque()
-        async with asyncio.timeout(5):
-            while not runtime._ptt_reply_ledger.eligible():
-                await asyncio.sleep(0)
+        await await_until(
+            runtime._ptt_reply_ledger.eligible,
+            timeout=5,
+            description="the PTT reply ledger to become eligible",
+        )
         note_dispatch = runtime._note_ptt_dispatch
 
         def observe(frame, is_current=None):
@@ -107,7 +119,10 @@ async def api(tmp_path, monkeypatch):
         "key-during-confirmation",
     ],
 )
-async def test_release_readback_through_http_and_websocket(api, case, monkeypatch):
+@pytest.mark.timeout(120)
+async def test_release_readback_through_http_and_websocket(
+    api, case, monkeypatch, virtual_clock: VirtualClock
+):
     """Release readback outcomes through the HTTP/WS control path.
 
     MOR-4384 T8: an older identical fire-and-forget PTT read A. When A's
@@ -136,10 +151,18 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
             monkeypatch.setattr(ledger, "_clock", lambda: a.dispatched_at)
             monkeypatch.setattr(authority._wakeup, "_clock", ledger._clock)
             monkeypatch.setattr(authority, "_clock", ledger._clock)
-        await asyncio.wait_for(read_sent.wait(), 1)
+        await await_until(
+            read_sent.is_set,
+            timeout=5,
+            description="the earlier PTT read to reach the wire",
+        )
         read_sent.clear()
     assert (await client.command("unkey", "ptt_off")).get("ok") is True
-    await asyncio.wait_for(off_sent.wait(), 1)
+    await await_until(
+        off_sent.is_set,
+        timeout=5,
+        description="the ptt_off frame to reach the wire",
+    )
     if case == "earlier-late-read":
         # A's answer arrives now, behind the newer ``ptt_off`` on the wire.
         script["case"] = None
@@ -150,10 +173,20 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
             )
         assert a.answered_by is not None
     if case == "key-during-confirmation":
-        await asyncio.wait_for(read_sent.wait(), 5)
+        await await_until(
+            read_sent.is_set,
+            timeout=5,
+            description="the release readback to reach the wire",
+        )
         b = script["b"]
         assert b is not None and b.answered_by is None
-        response = await asyncio.wait_for(client.command("held", "ptt_on"), 0.2)
+        held_key = asyncio.ensure_future(client.command("held", "ptt_on"))
+        await await_until(
+            held_key.done,
+            timeout=5,
+            description="the key during confirmation to be refused",
+        )
+        response = held_key.result()
         assert response.get("ok") is False
         assert authority.snapshot_nowait().state.release_required
         frame = parse_civ_frame(
@@ -168,11 +201,27 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
             await runtime._route_civ_frame(
                 parse_civ_frame(reply), generation=stack.radio._civ_epoch
             )
+    if case in ("clean-rx", "key-during-confirmation"):
+        # The verified release readback settles in read_transmit_state, which
+        # yields the loop for _PTT_READBACK_SETTLE_S after a False readback.
+        # On the virtual loop that timer only fires via elapse; the readback
+        # is already answered here (by the simulator, or by the forged frame
+        # above), so one small elapse releases exactly that settle and
+        # nothing else. The silent and late cases never dispatch a readback
+        # (the ledger is not quiescent while A is owed), so they need none.
+        await await_until(
+            lambda: script.get("b") is not None and script["b"].answered_by is not None,
+            timeout=5,
+            description="the release readback to be answered",
+        )
+        await virtual_clock.elapse(0.01)
     assert stack.sim.ptt_on is False
     if case == "earlier-silent-read":
-        async with asyncio.timeout(1):
-            while authority.snapshot_nowait().state.pending_effect:
-                await asyncio.sleep(0)
+        await await_until(
+            lambda: not authority.snapshot_nowait().state.pending_effect,
+            timeout=5,
+            description="the unverifiable release attempt to settle",
+        )
         assert authority.snapshot_nowait().state.release_required
         assert not await client.key("blocked")
         assert authority._retry_due is not None
