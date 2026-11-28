@@ -109,8 +109,20 @@ async def test_pending_open_blocks_same_endpoint_until_settled_and_closed(
         old = streams[0]
         setattr(fake, hook, None)
         replacement_open = asyncio.create_task(_start(replacement, kind))
+        # The replacement must get past enumeration and the format probe
+        # (its stream object exists) before the timer fires: otherwise the
+        # elapse could time out enumeration instead of the ownership wait,
+        # and the same exception type would make the verdict vacuous.
+        await await_until(
+            lambda: len(getattr(fake, f"{kind}_streams")) == 2,
+            timeout=2.0,
+            description="replacement to reach the conflicting open",
+        )
         await virtual_clock.elapse(0.2)
-        with pytest.raises(usb_driver.AudioCaptureOpenTimeoutError):
+        with pytest.raises(
+            usb_driver.AudioCaptureOpenTimeoutError,
+            match="stream start has not settled",
+        ):
             await replacement_open
         assert all(stream.started_count == 0 for stream in streams)
         assert old.stopped_count == 0
@@ -177,6 +189,22 @@ async def test_retired_rx_callback_cannot_update_health_or_replacement(
             timeout=2.0,
             description="late close to block",
         )
+        # The retry itself must have reached its conflicting cleanup stop
+        # (past enumeration, probe and open) before the timer fires: the
+        # blocked close above can also come from the abandoned owner's late
+        # cleanup, which would leave the retry still in enumeration and let
+        # the elapse time that out instead — same exception, wrong phase.
+        await await_until(
+            lambda: len(fake.rx_streams) == 2,
+            timeout=2.0,
+            description="replacement to reach the conflicting open",
+        )
+        await await_until(
+            lambda: not pool._opens,
+            timeout=2.0,
+            description="abandoned open to settle",
+        )
+        await virtual_clock.elapse(0)
         assert old._callback is not None
         stale = old._callback
         for _ in range(500):
@@ -184,7 +212,10 @@ async def test_retired_rx_callback_cannot_update_health_or_replacement(
         assert first == second == []
         assert not driver.rx_silent
         await virtual_clock.elapse(0.2)
-        with pytest.raises(usb_driver.AudioCaptureOpenTimeoutError):
+        with pytest.raises(
+            usb_driver.AudioCaptureOpenTimeoutError,
+            match="stream stop timed out",
+        ):
             await retry
         closed.set()
         await _drain(pool)
@@ -226,12 +257,17 @@ async def test_pending_endpoint_overlap_preserves_full_duplex_directions(
 ) -> None:
     pool, fake, make = fake_ownership_driver
     owner, replacement = make(), make()
-    release = threading.Event()
-    setattr(fake, f"block_{kind}_open", lambda: release.wait(5))
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_open() -> None:
+        entered.set()
+        assert release.wait(5)
+
+    setattr(fake, f"block_{kind}_open", blocked_open)
     try:
         owner_open = asyncio.create_task(_start(owner, kind))
         await await_until(
-            lambda: getattr(fake, f"{kind}_streams"),
+            entered.is_set,
             timeout=2.0,
             description="worker to block in open",
         )
@@ -242,8 +278,20 @@ async def test_pending_endpoint_overlap_preserves_full_duplex_directions(
         setattr(fake, f"block_{kind}_open", None)
         if conflicts:
             conflict_open = asyncio.create_task(_start(replacement, replacement_kind))
+            # The conflicting open must get past enumeration and the format
+            # probe (its stream object exists) before the timer fires, or
+            # the elapse could time out enumeration instead of the
+            # ownership wait with the same exception type.
+            await await_until(
+                lambda: getattr(fake, f"{replacement_kind}_streams"),
+                timeout=2.0,
+                description="replacement to reach the conflicting open",
+            )
             await virtual_clock.elapse(0.2)
-            with pytest.raises(usb_driver.AudioCaptureOpenTimeoutError):
+            with pytest.raises(
+                usb_driver.AudioCaptureOpenTimeoutError,
+                match="stream start has not settled",
+            ):
                 await conflict_open
         else:
             await _start(replacement, replacement_kind)
@@ -572,13 +620,22 @@ async def test_timed_out_close_is_joined_without_concurrent_second_stop(
         with pytest.raises(usb_driver.AudioCaptureOpenTimeoutError):
             await pending_stop
         assert entered.is_set()
+        first_pending = pool._stops.get(id(stream))
+        assert first_pending is not None
         retry = asyncio.create_task(
             pool.stop_stream_bounded(stream, direction="rx", timeout=1.0)
         )
         await virtual_clock.elapse(0)
+        # While the gate stays closed the retry must reuse the pending stop
+        # submission, not queue a second worker: a regressed dedup would
+        # submit a new future here, and its worker might not have run yet,
+        # so the call count alone could not catch it.
+        assert pool._stops.get(id(stream)) is first_pending
+        assert not retry.done()
         assert calls == 1
         gate.set()
         await retry
+        assert calls == 1
     finally:
         gate.set()
         pool._executor.shutdown(wait=True)
