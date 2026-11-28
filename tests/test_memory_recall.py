@@ -11,7 +11,6 @@ operation writes no contents and sends no transmit-start command.
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 
@@ -26,6 +25,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import CivFrame
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
 from rigplane.web.server import WebConfig, WebServer
@@ -206,11 +206,11 @@ async def test_two_recalls_never_interleave_their_group_and_channel_selects() ->
 
 
 @pytest.fixture
-async def recall_web():
+async def recall_web(virtual_clock: VirtualClock):
     transport = MockTransport()
     radio = _radio("IC-705", transport)
     radio._civ_stream_ready = True
-    radio._last_civ_data_received = time.monotonic()
+    radio._last_civ_data_received = virtual_clock()
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     poller = RadioPoller(radio, web.command_queue, state_store=web.command_state_store)
     # Match _web_peer -> _peer: publish observed receive state before consuming.
@@ -247,22 +247,30 @@ async def recall_web():
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize(
     ("channel", "channel_frame"),
     [(0, "fefea4e0080000fd"), (4, "fefea4e0080004fd")],
 )
 async def test_ic705_web_recall_executes_group_then_channel(
-    recall_web, protocol: str, channel: int, channel_frame: str
+    recall_web,
+    protocol: str,
+    channel: int,
+    channel_frame: str,
+    virtual_clock: VirtualClock,
 ) -> None:
-    """Group, then channel, then the Memory mode (name kept: realtime baseline)."""
+    """Group, then channel, then the Memory mode."""
     web, transport, entries, consumer = recall_web
     _ack_each(transport, 3)
 
     status, result = await _request(
         web, protocol, "set_memory_mode", {"group": 12, "channel": channel}
     )
-    await asyncio.wait_for(consumer, 2)
+    await await_until(
+        lambda: consumer.done(), description="the recall consumer to finish"
+    )
+    await consumer
 
     assert status == (200 if protocol == "http" else None)
     assert result["ok"] is True
@@ -276,10 +284,11 @@ async def test_ic705_web_recall_executes_group_then_channel(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize("group", [-1, 100])
 async def test_ic705_web_recall_rejects_group_without_channel_select(
-    recall_web, protocol: str, group: int
+    recall_web, protocol: str, group: int, virtual_clock: VirtualClock
 ) -> None:
     web, transport, entries, _consumer = recall_web
 
@@ -300,6 +309,7 @@ async def test_ic705_web_recall_rejects_group_without_channel_select(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize(
     ("params", "field"),
@@ -316,7 +326,11 @@ async def test_ic705_web_recall_rejects_group_without_channel_select(
     ],
 )
 async def test_ic705_web_recall_rejects_non_integer_addresses(
-    recall_web, protocol: str, params: dict[str, object], field: str
+    recall_web,
+    protocol: str,
+    params: dict[str, object],
+    field: str,
+    virtual_clock: VirtualClock,
 ) -> None:
     web, transport, entries, _consumer = recall_web
 
@@ -335,12 +349,17 @@ async def test_ic705_web_recall_rejects_non_integer_addresses(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize(
     ("group", "channel"), [(12.0, 4), (12, 4.0), ("12", 4), (12, "4")]
 )
 async def test_ic705_web_recall_keeps_integer_coercion(
-    recall_web, protocol: str, group: int | float | str, channel: int | float | str
+    recall_web,
+    protocol: str,
+    group: int | float | str,
+    channel: int | float | str,
+    virtual_clock: VirtualClock,
 ) -> None:
     web, transport, entries, consumer = recall_web
     _ack_each(transport, 3)
@@ -348,7 +367,10 @@ async def test_ic705_web_recall_keeps_integer_coercion(
     status, result = await _request(
         web, protocol, "set_memory_mode", {"group": group, "channel": channel}
     )
-    await asyncio.wait_for(consumer, 2)
+    await await_until(
+        lambda: consumer.done(), description="the recall consumer to finish"
+    )
+    await consumer
 
     assert status == (200 if protocol == "http" else None)
     assert result["ok"] is True
@@ -362,7 +384,10 @@ async def test_ic705_web_recall_keeps_integer_coercion(
 
 
 @pytest.mark.asyncio
-async def test_ic705_http_recall_stops_after_group_nak(recall_web) -> None:
+@pytest.mark.timeout(30)
+async def test_ic705_http_recall_stops_after_group_nak(
+    recall_web, virtual_clock: VirtualClock
+) -> None:
     web, transport, entries, consumer = recall_web
     transport.queue_response_on_send(1, _answer(_NAK))
     transport.queue_response_on_send(2, _answer(_CMD_ACK))
@@ -370,8 +395,11 @@ async def test_ic705_http_recall_stops_after_group_nak(recall_web) -> None:
     status, result = await _request(
         web, "http", "set_memory_mode", {"group": 12, "channel": 4}
     )
+    await await_until(
+        lambda: consumer.done(), description="the recall consumer to finish"
+    )
     with pytest.raises(CommandRejectedError, match="rejected memory recall 12/4"):
-        await asyncio.wait_for(consumer, 2)
+        await consumer
 
     # MOR-4219: the radio's refusal reaches the client as ``radio_nak``.
     assert status == 409
