@@ -145,12 +145,23 @@ class _E2E:
     async def stop_web(self, web_task: "asyncio.Task[int]") -> int:
         self.stop_event.set()
         # The web task exits on the stop event; wait for that real
-        # shutdown, bounded in real time (MOR-4075).
-        await await_until(
-            web_task.done,
-            timeout=10.0,
-            description="web task to stop after the stop event",
-        )
+        # shutdown, bounded in real time (MOR-4075). On a stuck shutdown
+        # (or test cancellation) cancel the task and await it so its
+        # finally restores the global patches before the error propagates.
+        try:
+            await await_until(
+                web_task.done,
+                timeout=10.0,
+                description="web task to stop after the stop event",
+            )
+        except BaseException:
+            if not web_task.done():
+                web_task.cancel()
+                try:
+                    await web_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            raise
         return await web_task
 
 
@@ -190,7 +201,7 @@ async def _drive_session(e2e: _E2E) -> None:
     # real startup, bounded in real time (MOR-4075).
     await await_until(
         lambda: len(e2e.servers) == 1,
-        timeout=10.0,
+        timeout=5.0,
         description="TCI adapter server to appear",
     )
     server = e2e.servers[0]
