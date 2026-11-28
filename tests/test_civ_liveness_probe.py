@@ -696,7 +696,7 @@ async def test_serial_probe_pulled_cable_no_io_error(
 ) -> None:
     """Serial twin of ORIGINAL R3: USB cable pulled with no OSError and no poller.
 
-    Link-down fires in <= 2 + 4.2 + one tick (at the default 2.0 s answer
+    Link-down fires in <= 2 + 4.2 + two ticks (at the default 2.0 s answer
     window and 0.2 s watchdog tick), across multiple Icom serial profiles.
     """
     _install_virtual_time(virtual_clock, monkeypatch)
@@ -730,10 +730,12 @@ async def test_serial_probe_pulled_cable_no_io_error(
             t_silent = virtual_clock()
             fake.silence(120.0)
 
+            tick = float(radio._SERIAL_WATCHDOG_INTERVAL_S)
+            # Worst case: one tick to notice idle > 2.0 s, one for the observe_poll crossing.
             bound = (
                 _CIV_DATA_WATCHDOG_TIMEOUT
                 + radio._serial_link_down_silence_limit_s()
-                + float(radio._SERIAL_WATCHDOG_INTERVAL_S)
+                + 2 * tick
             )
             while virtual_clock() - t_silent <= bound + 1.0 and not link_down_at:
                 await virtual_clock.elapse(0.1)
