@@ -923,8 +923,6 @@ tests/test_tci_adapter_tx.py::test_notifier_refresh_emits_external_change
 tests/test_tci_adapter_tx.py::test_tot_expiry_bounds_keyed_over
 tests/test_tci_adapter_writes.py::test_conformance_product_surface_through_socket
 tests/test_tci_adapter_writes.py::test_conformance_write_round_trip
-tests/test_tci_cli_wiring.py::test_tci_wiring_end_to_end
-tests/test_tci_cli_wiring.py::test_tci_wiring_start_stop_twice
 tests/test_tci_eesdr_conformance.py::test_command_round_trip
 tests/test_tci_eesdr_conformance.py::test_connect_burst_and_ready
 tests/test_tci_eesdr_conformance.py::test_multi_client_broadcast
