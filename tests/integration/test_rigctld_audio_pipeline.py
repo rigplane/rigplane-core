@@ -237,7 +237,12 @@ async def rigctld_audio_setup() -> AsyncGenerator[
                 name="RigPlane Virtual Cable Test",
                 input_channels=2,
                 output_channels=2,
-            )
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="RigPlane Virtual Cable Test Input",
+                input_channels=2,
+            ),
         ]
     )
     bridge = AudioBridge(

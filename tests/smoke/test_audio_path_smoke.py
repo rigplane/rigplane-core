@@ -90,6 +90,9 @@ _LOOPBACK = AudioDeviceInfo(
     input_channels=2,
     output_channels=2,
 )
+_LOOPBACK_CAPTURE = AudioDeviceInfo(
+    id=AudioDeviceId(2), name="RigPlane Virtual Cable Input", input_channels=2
+)
 
 # One 20 ms s16le frame @ 48 kHz with a clearly non-silent constant pattern.
 _NONSILENT_PCM = b"\x10\x20" * 960
@@ -568,7 +571,7 @@ async def test_bridge_end_to_end_roundtrip_and_clean_stop(case: str) -> None:
     device streams after ``stop()``.
     """
     shape = await _make_bridge_shape(case)
-    bridge_backend = FakeAudioBackend([_LOOPBACK])
+    bridge_backend = FakeAudioBackend([_LOOPBACK, _LOOPBACK_CAPTURE])
     bridge = AudioBridge(
         shape.radio,
         device_name="RigPlane Virtual Cable",

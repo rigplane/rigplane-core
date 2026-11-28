@@ -90,7 +90,12 @@ def _bridge_backend() -> FakeAudioBackend:
                 name="BlackHole 2ch",
                 input_channels=2,
                 output_channels=2,
-            )
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="Loopback Input",
+                input_channels=2,
+            ),
         ]
     )
 

@@ -72,6 +72,9 @@ _FRAME = b"\x01\x00" * 960  # one 20 ms s16le mono frame @ 48 kHz
 _LOOPBACK = AudioDeviceInfo(
     id=AudioDeviceId(1), name="BlackHole 2ch", input_channels=2, output_channels=2
 )
+_LOOPBACK_CAPTURE = AudioDeviceInfo(
+    id=AudioDeviceId(2), name="BlackHole 16ch", input_channels=2
+)
 _RX_DEV = AudioDeviceInfo(id=AudioDeviceId(11), name="Rig CODEC In", input_channels=2)
 _TX_DEV = AudioDeviceInfo(id=AudioDeviceId(12), name="Rig CODEC Out", output_channels=2)
 # MOR-546: one physical CODEC for BOTH directions — the exclusive topology.
@@ -332,8 +335,9 @@ async def _assert_bridge_roundtrip(h: _Harness) -> None:
     bridge = AudioBridge(
         h.radio,
         device_name="BlackHole",
+        tx_device_name="BlackHole 16ch",
         tx_enabled=True,
-        backend=FakeAudioBackend([_LOOPBACK]),
+        backend=FakeAudioBackend([_LOOPBACK, _LOOPBACK_CAPTURE]),
     )
     await bridge.start()
     assert h.radio.audio_bus.rx_active, "bridge started with dead radio RX"

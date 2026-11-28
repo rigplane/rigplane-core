@@ -3886,12 +3886,16 @@ class WebServer:
             tx_gate=self._bridge_tx_gate_open,
         )
         await self._audio_bridge.start()
-        self.broadcast_notification(
-            "success",
-            "Audio bridge started",
-            "bridge",
-            code="audioBridgeStarted",
-        )
+        warning = self._audio_bridge.stats.get("warning")
+        if warning:
+            self.broadcast_notification("warning", warning, "bridge")
+        else:
+            self.broadcast_notification(
+                "success",
+                "Audio bridge started",
+                "bridge",
+                code="audioBridgeStarted",
+            )
 
     async def stop_audio_bridge(self) -> None:
         """Stop the audio bridge."""

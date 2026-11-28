@@ -554,6 +554,168 @@ async def test_missing_capture_end_can_recover_on_bridge_restart():
         await bridge.stop()
 
 
+@pytest.mark.parametrize("tx_name", [None, "BlackHole"])
+@pytest.mark.parametrize("neutral", [False, True])
+async def test_explicit_blackhole_same_id_is_rx_only(tx_name, neutral):
+    radio = LanLikeRadio() if neutral else _make_radio()
+    backend = FakeAudioBackend(
+        [
+            AudioDeviceInfo(
+                id=AudioDeviceId(8),
+                name="BlackHole 2ch",
+                input_channels=2,
+                output_channels=2,
+            )
+        ]
+    )
+    bridge = AudioBridge(
+        radio, device_name="BlackHole", tx_device_name=tx_name, backend=backend
+    )
+    await bridge.start()
+    try:
+        assert bridge.running
+        assert backend.tx_streams[0].running
+        assert not backend.rx_streams
+        assert not backend.duplex_streams
+        assert bridge._tx_lease is None
+        assert bridge.stats["tx_enabled"] is False
+        assert "BlackHole 2ch" in bridge.stats["warning"]
+        assert "RX-only" in bridge.stats["warning"]
+        if neutral:
+            assert radio.calls == ["start_rx"]
+        else:
+            radio.start_audio_tx_pcm.assert_not_awaited()
+    finally:
+        await bridge.stop()
+
+
+async def test_blackhole_is_not_autodetected():
+    from rigplane.audio.bridge import _find_device_in_backend
+
+    backend = FakeAudioBackend(
+        [
+            AudioDeviceInfo(
+                id=AudioDeviceId(8),
+                name="BlackHole 2ch",
+                input_channels=2,
+                output_channels=2,
+            )
+        ]
+    )
+    for direction in ("playback", "capture"):
+        assert await _find_device_in_backend(backend, None, direction=direction) is None
+
+
+@pytest.mark.parametrize("tx_name", [None, "USB Microphone"])
+async def test_explicit_blackhole_preserves_distinct_capture_pair(tx_name):
+    backend = FakeAudioBackend(
+        [
+            AudioDeviceInfo(
+                id=AudioDeviceId(8),
+                name="BlackHole 2ch",
+                input_channels=2,
+                output_channels=2,
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(9),
+                name="Loopback USB Microphone",
+                input_channels=2,
+            ),
+        ]
+    )
+    bridge = AudioBridge(
+        _make_radio(), device_name="BlackHole", tx_device_name=tx_name, backend=backend
+    )
+    _, rx_id, tx_id = await bridge._resolve_cable_devices()
+    assert rx_id == AudioDeviceId(8)
+    assert tx_id == AudioDeviceId(9)
+    await bridge.start()
+    try:
+        assert bridge.stats["tx_enabled"] is True
+        assert bridge.stats["warning"] is None
+        assert backend.rx_streams[0].running
+        assert not backend.duplex_streams
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "BlackHole 2ch",
+        "Loopback",
+        "VB-Cable",
+        "VB-Audio Cable",
+        "CABLE Input",
+        "CABLE Output",
+        "RigPlane Virtual Cable Input",
+        "RigPlane Virtual Cable Output",
+        "PipeWire",
+        "snd-aloop",
+        "JACK",
+    ],
+)
+def test_known_virtual_loopback_classification(name):
+    from rigplane.audio.bridge import _is_virtual_loopback_device
+
+    assert _is_virtual_loopback_device(
+        AudioDeviceInfo(
+            id=AudioDeviceId(8), name=name, input_channels=2, output_channels=2
+        )
+    )
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["eager", "deferred"])
+@pytest.mark.parametrize("paired", [False, True], ids=["rx-only", "rx-tx"])
+async def test_web_bridge_start_reports_capture_warning_from_shared_path(
+    monkeypatch, deferred, paired
+):
+    from rigplane._bounded_queue import BoundedQueue
+    from rigplane.audio import bridge as bridge_module
+    from rigplane.web.server import WebServer
+    from test_web_audio_tx_session import _SessionLanRadio
+
+    backend = FakeAudioBackend([_RP_DEVICE, _RP_CAPTURE] if paired else [_RP_DEVICE])
+    monkeypatch.setattr(bridge_module, "PortAudioBackend", lambda: backend)
+    radio = _SessionLanRadio()
+    radio.connected = True
+    server = WebServer(radio)
+    notifications = BoundedQueue(maxsize=16)
+    server._control_event_queues.add(notifications)
+    try:
+        if deferred:
+            server.defer_audio_bridge_start()
+            await server._run_deferred_audio_bridge_start(
+                **server._deferred_bridge_start
+            )
+        else:
+            await server.start_audio_bridge()
+        status = server.audio_bridge_stats
+        assert status is not None
+        assert status["tx_enabled"] is paired
+        notification = notifications.get_nowait()
+        assert notifications.empty()
+        if paired:
+            assert notification == {
+                "type": "notification",
+                "level": "success",
+                "message": "Audio bridge started",
+                "category": "bridge",
+                "code": "audioBridgeStarted",
+            }
+        else:
+            assert "RX-only" in status["warning"]
+            assert notification == {
+                "type": "notification",
+                "level": "warning",
+                "message": status["warning"],
+                "category": "bridge",
+            }
+    finally:
+        server._control_event_queues.discard(notifications)
+        await server.stop_audio_bridge()
+
+
 @pytest.mark.parametrize("neutral", [False, True])
 async def test_reconnect_setup_missing_capture_end_disarms_previous_tx(neutral):
     radio = LanLikeRadio() if neutral else _make_radio()
@@ -610,6 +772,70 @@ async def test_capture_end_lost_during_radio_rescan_releases_tx_lease(monkeypatc
         assert backend.tx_streams[0].running
         assert not backend.rx_streams
         assert bridge.stats["warning"] is not None
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.parametrize("radio_type", [LanLikeRadio, ExclusiveUsbRadio])
+@pytest.mark.parametrize("tx_result", ["pcm", "non-pcm", "rejected"])
+async def test_capture_end_found_during_radio_rescan_acquires_tx_lease(
+    monkeypatch, caplog, radio_type, tx_result
+):
+    from rigplane.audio import bridge as bridge_module
+    from rigplane.audio.session import AudioSessionState
+    from rigplane.core.types import AudioCodec
+
+    radio = radio_type()
+    if tx_result == "non-pcm":
+        radio.audio_tx_codec = AudioCodec.OPUS_1CH
+    elif tx_result == "rejected":
+        monkeypatch.setattr(
+            radio, "start_tx", AsyncMock(side_effect=RuntimeError("TX unavailable"))
+        )
+    backend = FakeAudioBackend([_RP_DEVICE])
+    generation = 0
+    monkeypatch.setattr(bridge_module, "device_scan_generation", lambda: generation)
+    original_start = radio.start_rx
+
+    async def rescan_on_start(*args, **kwargs):
+        nonlocal generation
+        await original_start(*args, **kwargs)
+        if generation == 0:
+            backend.add_device(_RP_CAPTURE)
+            generation += 1
+
+    monkeypatch.setattr(radio, "start_rx", rescan_on_start)
+    bridge = AudioBridge(radio, backend=backend)
+    await bridge.start()
+    try:
+        assert bridge.running
+        assert bridge.stats["warning"] is None
+        assert backend.tx_streams[0].running
+        if tx_result == "pcm":
+            assert bridge._tx_lease is not None
+            assert bridge._tx_started
+            assert bridge._session.state is AudioSessionState.RX_TX
+            assert backend.rx_streams[0].running
+            if radio_type is ExclusiveUsbRadio:
+                assert radio.rx_running and radio.tx_running
+            else:
+                assert radio.state == "transmitting"
+        else:
+            assert bridge._tx_lease is None
+            assert not bridge._tx_started
+            assert bridge._tx_enabled is False
+            assert bridge._session.state is AudioSessionState.RX_ONLY
+            assert not backend.rx_streams
+            if radio_type is ExclusiveUsbRadio:
+                assert radio.rx_running and not radio.tx_running
+            else:
+                assert radio.state == "receiving"
+            reason = (
+                "non-PCM TX codec"
+                if tx_result == "non-pcm"
+                else "radio rejected TX start"
+            )
+            assert reason in caplog.text
     finally:
         await bridge.stop()
 

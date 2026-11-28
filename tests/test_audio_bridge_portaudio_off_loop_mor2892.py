@@ -53,6 +53,9 @@ _RP_DEVICE = AudioDeviceInfo(
     input_channels=2,
     output_channels=2,
 )
+_RP_CAPTURE = AudioDeviceInfo(
+    id=AudioDeviceId(2), name="RigPlane Virtual Cable Input", input_channels=2
+)
 
 
 def _make_radio() -> types.SimpleNamespace:
@@ -126,13 +129,13 @@ async def test_enumeration_timeout_keeps_loop_free_and_fails_start(
     gate = threading.Event()
     loop_ident = threading.get_ident()
     seen_idents: list[int] = []
-    backend = FakeAudioBackend([_RP_DEVICE])
+    backend = FakeAudioBackend([_RP_DEVICE, _RP_CAPTURE])
     bridge = _make_bridge(backend)
 
     def _blocked_list() -> list[AudioDeviceInfo]:
         seen_idents.append(threading.get_ident())
         gate.wait()
-        return [_RP_DEVICE]
+        return [_RP_DEVICE, _RP_CAPTURE]
 
     monkeypatch.setattr(backend, "list_devices", _blocked_list)
 
@@ -180,7 +183,7 @@ async def test_playback_start_timeout_keeps_loop_free_and_fails_start(
     """A stuck RX-playback open must fail the bridge start, not the server."""
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
-    backend = FakeAudioBackend([_RP_DEVICE])
+    backend = FakeAudioBackend([_RP_DEVICE, _RP_CAPTURE])
     backend.block_tx_open = gate.wait  # blocks a WORKER thread, never the loop
     bridge = _make_bridge(backend)
 
@@ -221,7 +224,7 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
     """A stuck TX-capture open must fail the bridge start, not the server."""
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
-    backend = FakeAudioBackend([_RP_DEVICE])
+    backend = FakeAudioBackend([_RP_DEVICE, _RP_CAPTURE])
     backend.block_rx_open = gate.wait  # blocks a WORKER thread, never the loop
     bridge = _make_bridge(backend)
 
@@ -263,7 +266,7 @@ async def test_stop_timeout_keeps_loop_free_and_completes_teardown(
     """
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
-    backend = FakeAudioBackend([_RP_DEVICE])
+    backend = FakeAudioBackend([_RP_DEVICE, _RP_CAPTURE])
     # The start runs under a generous bound even when its open is slow, so it
     # cannot time out on a loaded host; the tiny bound applies to the stop only.
     backend.block_tx_open = lambda: time.sleep(_SLOW_HEALTHY_OPEN_S)

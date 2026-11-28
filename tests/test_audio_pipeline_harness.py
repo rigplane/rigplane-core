@@ -52,7 +52,12 @@ async def test_bridge_tx_pipeline_sends_raw_pcm_when_tx_codec_is_pcm() -> None:
                 name="RigPlane Virtual Cable Test",
                 input_channels=2,
                 output_channels=2,
-            )
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="RigPlane Virtual Cable Test Input",
+                input_channels=2,
+            ),
         ]
     )
     bridge = AudioBridge(
@@ -125,7 +130,12 @@ async def test_bridge_tx_pipeline_degrades_to_rx_only_when_tx_codec_is_opus() ->
                 name="RigPlane Virtual Cable Test",
                 input_channels=2,
                 output_channels=2,
-            )
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="RigPlane Virtual Cable Test Input",
+                input_channels=2,
+            ),
         ]
     )
     bridge = AudioBridge(

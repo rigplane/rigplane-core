@@ -333,7 +333,12 @@ async def test_linux_alsa_bridge_tx_capture_uses_margin_and_preserves_pcm_contra
                 name="RigPlane Virtual Cable",
                 input_channels=1,
                 output_channels=1,
-            )
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(1),
+                name="RigPlane Virtual Cable Input",
+                input_channels=1,
+            ),
         ]
     )
     monkeypatch.setattr(backend, "open_rx", capture_backend.open_rx)

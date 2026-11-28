@@ -2239,7 +2239,12 @@ async def test_cli_bridge_gain_flags_reach_playback_and_transmitted_pcm(
                 name="Loopback",
                 input_channels=2,
                 output_channels=2,
-            )
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="Loopback Input",
+                input_channels=2,
+            ),
         ]
     )
 

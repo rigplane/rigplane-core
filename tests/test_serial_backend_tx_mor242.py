@@ -141,6 +141,11 @@ def _bridge_backend() -> FakeAudioBackend:
                 input_channels=2,
                 output_channels=2,
             ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="RigPlane Virtual Cable Input",
+                input_channels=2,
+            ),
         ]
     )
 

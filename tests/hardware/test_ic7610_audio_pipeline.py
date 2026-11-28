@@ -205,7 +205,12 @@ async def test_ic7610_lan_rigctld_data2_pcm_tx_pipeline(
                 name="Hardware Synthetic Loopback",
                 input_channels=2,
                 output_channels=2,
-            )
+            ),
+            AudioDeviceInfo(
+                id=AudioDeviceId(2),
+                name="Hardware Synthetic Loopback Input",
+                input_channels=2,
+            ),
         ]
     )
     bridge = AudioBridge(

@@ -521,7 +521,12 @@ async def test_audio_bridge_smoke_with_serial_backend_audio_driver() -> None:
         input_channels=2,
         output_channels=2,
     )
-    backend = FakeAudioBackend(devices=[device])
+    capture = AudioDeviceInfo(
+        id=AudioDeviceId(2),
+        name="RigPlane Virtual Cable Input",
+        input_channels=2,
+    )
+    backend = FakeAudioBackend(devices=[device, capture])
     bridge = AudioBridge(
         radio, device_name="RigPlane Virtual Cable", tx_enabled=True, backend=backend
     )

@@ -121,6 +121,22 @@ _LOOPBACK_CANDIDATES = (
     "JACK",  # Linux (JACK audio)
 )
 
+# Classification also covers explicitly selected devices excluded from auto-detection.
+_VIRTUAL_LOOPBACK_NAMES = (
+    "RigPlane Virtual Cable",
+    "BlackHole",
+    "Loopback",
+    "VB-Audio",
+    "VB-Cable",
+    "CABLE Input",
+    "CABLE Output",
+    "Virtual",
+    "pipewire",
+    "null",
+    "snd-aloop",
+    "JACK",
+)
+
 _INT16_MAX = 32767.0
 
 
@@ -315,7 +331,7 @@ def _is_virtual_loopback_device(dev: AudioDeviceInfo) -> bool:
     fine as two separate streams, so they stay on the two-stream path.
     """
     lowered = dev.name.lower()
-    return any(candidate.lower() in lowered for candidate in _LOOPBACK_CANDIDATES)
+    return any(candidate.lower() in lowered for candidate in _VIRTUAL_LOOPBACK_NAMES)
 
 
 class AudioBridge:
@@ -669,6 +685,37 @@ class AudioBridge:
 
         return dev, dev_id, tx_dev_id
 
+    async def _acquire_tx_lease(
+        self, session: AudioSession, tx_dev_id: AudioDeviceId | None
+    ) -> None:
+        from rigplane.core.types import AudioCodec
+
+        if not self._tx_enabled or tx_dev_id is None:
+            return
+        start_tx = getattr(self._radio, "start_tx", None)
+        tx_codec = getattr(self._radio, "audio_tx_codec", None)
+        if start_tx is not None and tx_codec is not AudioCodec.PCM_1CH_16BIT:
+            # Neutral push_tx consumes the negotiated codec; capture produces PCM.
+            self._tx_enabled = False
+            self._tx_started = False
+            logger.warning(
+                "%s: radio negotiated non-PCM TX codec (%s) but the "
+                "bridge produces raw PCM; running RX-only",
+                self._label,
+                getattr(tx_codec, "name", tx_codec),
+            )
+        elif start_tx is not None:
+            try:
+                self._tx_lease = await session.acquire_tx("audio-bridge")
+            except (RuntimeError, NotImplementedError) as exc:
+                self._tx_enabled = False
+                self._tx_started = False
+                logger.warning(
+                    "%s: radio rejected TX start (%s); running RX-only",
+                    self._label,
+                    exc,
+                )
+
     async def _setup_streams(self) -> None:
         """Find device, declare session demands, open streams, create tasks.
 
@@ -746,25 +793,7 @@ class AudioBridge:
             )
             self._session = session
 
-        if self._tx_enabled and tx_dev_id is not None:
-            start_tx = getattr(self._radio, "start_tx", None)
-            tx_codec = getattr(self._radio, "audio_tx_codec", None)
-            if start_tx is not None and tx_codec is not AudioCodec.PCM_1CH_16BIT:
-                # Neutral surface with a non-PCM negotiated TX codec: the
-                # bridge captures raw PCM s16le, so pushing it through
-                # ``push_tx`` would impersonate the codec. No shipping
-                # backend negotiates non-PCM TX here — degrade to RX-only
-                # (MOR-545).
-                self._tx_enabled = False
-                self._tx_started = False
-                logger.warning(
-                    "%s: radio negotiated non-PCM TX codec (%s) but the "
-                    "bridge produces raw PCM; running RX-only",
-                    self._label,
-                    getattr(tx_codec, "name", tx_codec),
-                )
-            elif start_tx is not None:
-                self._tx_lease = await session.acquire_tx("audio-bridge")
+        await self._acquire_tx_lease(session, tx_dev_id)
 
         self._rx_sub = await session.subscribe_rx("audio-bridge")
         if device_scan_generation() != scan:
@@ -774,6 +803,8 @@ class AudioBridge:
             if tx_dev_id is None and self._tx_lease is not None:
                 await self._tx_lease.release()
                 self._tx_lease = None
+            elif self._tx_lease is None:
+                await self._acquire_tx_lease(session, tx_dev_id)
 
         if tx_dev_id is None and self._tx_started:
             # Reconnect may lose just the cable's capture end. The legacy
