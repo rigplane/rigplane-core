@@ -11,11 +11,14 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import time
+from types import SimpleNamespace
 
 import pytest
 
+import rigplane.runtime.proxy as proxy_module
 from rigplane.proxy import _RelayProtocol, _session_watchdog
+from rigplane.runtime.proxy import SESSION_TIMEOUT
+from rigplane.testing.timing import VirtualClock
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +39,21 @@ class _FakeTransport:
 
 def _make_relay(radio_host: str = "192.168.1.100", port: int = 50001) -> _RelayProtocol:
     return _RelayProtocol(radio_host, port, "control")
+
+
+def _scope_proxy_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
+    """Drive the proxy module's own ``time.monotonic`` from the virtual clock.
+
+    Only the ``time`` view is installed: the watchdog's ``asyncio.sleep`` stays
+    a real loop timer on the virtual loop, so ``await clock.elapse(...)`` fires
+    it timer by timer. Scoping the module's ``asyncio`` too would turn each
+    watchdog iteration into a bare clock jump plus a ``sleep(0)`` yield, and an
+    infinite watchdog never lets ``elapse`` settle (same pattern as the
+    ``state_store`` probe in ``test_radio_poller_coverage._scope_virtual_time``).
+    """
+    probe = SimpleNamespace(time=None, asyncio=None)
+    clock.scope_to(monkeypatch, probe)
+    monkeypatch.setattr(proxy_module, "time", probe.time)
 
 
 # ---------------------------------------------------------------------------
@@ -116,63 +134,56 @@ def test_connection_lost_logs_info(caplog: pytest.LogCaptureFixture) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_session_watchdog_clears_stale_client() -> None:
+@pytest.mark.asyncio
+async def test_session_watchdog_clears_stale_client(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Watchdog resets client_addr when session timed out."""
+    _scope_proxy_time(monkeypatch, virtual_clock)
     relay = _make_relay()
     t = _FakeTransport()
     relay.connection_made(t)  # type: ignore[arg-type]
     relay.datagram_received(b"hello", ("10.0.0.1", 11111))
     assert relay.client_addr is not None
 
-    # Simulate long inactivity
-    relay.last_activity = time.monotonic() - 200.0
+    # Simulate long inactivity against the virtual clock.
+    relay.last_activity = virtual_clock() - (SESSION_TIMEOUT + 1.0)
 
-    # Run watchdog briefly: SESSION_TIMEOUT=60, sleep=30; we'll run one cycle
-    # by patching sleep so it doesn't actually wait but still yields to event loop
-    _real_sleep = asyncio.sleep
-
-    async def instant_sleep(_: float) -> None:
-        await _real_sleep(0)  # yield to event loop without actually sleeping
-
-    with pytest.MonkeyPatch().context() as mp:
-        mp.setattr(asyncio, "sleep", instant_sleep)
-        task = asyncio.create_task(_session_watchdog([relay]))
-        # Let one iteration of the while loop run
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+    task = asyncio.create_task(_session_watchdog([relay]))
+    try:
+        # Fires the watchdog's sleep timer once; the stale session is
+        # forgotten on that first iteration, with no wall-clock wait.
+        await virtual_clock.elapse(SESSION_TIMEOUT / 2 + 1.0)
+        assert relay.client_addr is None
+    finally:
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-    assert relay.client_addr is None
+        await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_session_watchdog_does_not_clear_active_client() -> None:
+@pytest.mark.asyncio
+async def test_session_watchdog_does_not_clear_active_client(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Watchdog leaves client_addr intact when the session is still active."""
+    _scope_proxy_time(monkeypatch, virtual_clock)
     relay = _make_relay()
     t = _FakeTransport()
     relay.connection_made(t)  # type: ignore[arg-type]
     relay.datagram_received(b"hello", ("10.0.0.1", 11111))
-    # Recent activity
-    relay.last_activity = time.monotonic()
+    # Recent activity: the activity stamp the datagram just wrote is virtual
+    # time, so the session is fresh with no clock jump.
 
-    async def instant_sleep(_: float) -> None:
-        pass
-
-    with pytest.MonkeyPatch().context() as mp:
-        mp.setattr(asyncio, "sleep", instant_sleep)
-        task = asyncio.create_task(_session_watchdog([relay]))
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+    task = asyncio.create_task(_session_watchdog([relay]))
+    try:
+        # A full watchdog period passes with no traffic; the session is still
+        # within SESSION_TIMEOUT, so the client must survive it.
+        await virtual_clock.elapse(SESSION_TIMEOUT / 2 + 1.0)
+        assert relay.client_addr == ("10.0.0.1", 11111)
+    finally:
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-    assert relay.client_addr == ("10.0.0.1", 11111)
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_session_watchdog_cancellable() -> None:
