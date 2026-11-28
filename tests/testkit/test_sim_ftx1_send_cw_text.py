@@ -57,7 +57,7 @@ async def _served(*, supported: bool) -> AsyncIterator[SimpleNamespace]:
         device = stack.backend.startup_fields()["device"]
         assert device.startswith("socket://127.0.0.1:"), device
         radio = YaesuCatRadio(device, profile=rig)
-        await radio.connect()
+        await asyncio.wait_for(radio.connect(), 20)
         server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
         await server.start()
         yield SimpleNamespace(
@@ -86,8 +86,10 @@ async def _request(
         writer.write(head.encode() + data)
         await writer.drain()
         # The server closes the connection after the response, so this
-        # returns at EOF: it waits for the real reply, with no timeout.
-        raw = await reader.read()
+        # returns at EOF: it waits for the real reply, bounded so a
+        # stalled handler cannot hang the test (or the six other test
+        # files that share this helper) past the original 10s deadline.
+        raw = await asyncio.wait_for(reader.read(), 10)
     finally:
         writer.close()
     status = int(raw.split(b" ", 2)[1])
