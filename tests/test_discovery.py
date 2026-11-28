@@ -8,6 +8,7 @@ import json
 import logging
 import socket
 import sys
+import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from threading import Event, get_ident
@@ -2729,28 +2730,24 @@ class TestProbeLanRadioRealSocket:
 
     async def test_bound_silent_socket_returns_false_at_window_end(self) -> None:
         # A socket that is bound but never answers is a blackhole: only the
-        # window can end it. The probe runs its blocking-socket loop in a
-        # worker thread (function-local `import time`, unreachable from any
-        # injected clock), so its completion is a real event: await_until
-        # bounds it by the same 3.0 s the wall clock measured before. The
-        # dropped 0.9 s lower bound (no early bail on silence) stays pinned
-        # deterministically by
-        # test_silent_host_returns_false_and_closes_socket (send_count >= 2).
+        # window can end it. The probe reads time via a function-local
+        # `import time` inside a worker-thread blocking loop, unreachable
+        # from the shared virtual clock without production changes (out of
+        # scope), so this test keeps the real clock and its baseline entry:
+        # the 0.9 s lower bound pins the minimum observation window (no
+        # early bail on silence).
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-            task = asyncio.ensure_future(
-                probe_lan_radio("127.0.0.1", port, timeout=1.0)
-            )
-            await await_until(
-                lambda: task.done(),
-                timeout=3.0,
-                description="silent-socket probe ends at its window end",
-            )
-            assert await task is False
+            t0 = time.monotonic()
+            result = await probe_lan_radio("127.0.0.1", port, timeout=1.0)
+            elapsed = time.monotonic() - t0
         finally:
             sock.close()
+
+        assert result is False
+        assert 0.9 <= elapsed <= 3.0
 
     async def test_unresolvable_host_returns_false(self) -> None:
         # ".invalid" can never resolve (RFC 6761): the name-resolution
