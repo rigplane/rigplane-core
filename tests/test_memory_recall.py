@@ -25,6 +25,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
+from rigplane.runtime import radio as radio_module
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import CivFrame
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
@@ -51,6 +52,29 @@ def _radio(model: str, transport: MockTransport) -> IcomRadio:
 def _ack_each(transport: MockTransport, count: int, addr: int = 0xA4) -> None:
     for send in range(1, count + 1):
         transport.queue_response_on_send(send, _answer(_CMD_ACK, addr))
+
+
+async def _await_request(
+    task: asyncio.Task[tuple[int | None, dict[str, object]]], description: str
+) -> tuple[int | None, dict[str, object]]:
+    """Drive a socket ``_request`` task through the shared real-event helper.
+
+    ``_request`` itself carries loop-clock deadlines (``asyncio.wait_for``),
+    which cannot fire while the virtual clock is frozen: a missing response
+    would stall inside ``_request`` until the watchdog. Waiting for the task
+    with ``await_until`` (a real-time bound) surfaces a stuck request as a
+    named failed wait instead, and the task is cancelled and reaped so a
+    failed test leaves no pending request behind. The task's own
+    result/exception propagates unchanged.
+    """
+    try:
+        await await_until(lambda: task.done(), description=description)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    return task.result()
 
 
 @pytest.mark.asyncio
@@ -206,7 +230,14 @@ async def test_two_recalls_never_interleave_their_group_and_channel_selects() ->
 
 
 @pytest.fixture
-async def recall_web(virtual_clock: VirtualClock):
+async def recall_web(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch):
+    # ``IcomRadio.radio_ready`` subtracts ``_last_civ_data_received`` from the
+    # radio module's own ``time.monotonic``: scope that module to the shared
+    # virtual clock so the seed below and the reader share one time domain no
+    # matter how much real time passes before the first client connects (the
+    # 5 s idle window would otherwise flip a slow setup to not-ready, and the
+    # control handler's 0.1 s readiness polls could never elapse).
+    virtual_clock.scope_to(monkeypatch, radio_module)
     transport = MockTransport()
     radio = _radio("IC-705", transport)
     radio._civ_stream_ready = True
@@ -264,8 +295,11 @@ async def test_ic705_web_recall_executes_group_then_channel(
     web, transport, entries, consumer = recall_web
     _ack_each(transport, 3)
 
-    status, result = await _request(
-        web, protocol, "set_memory_mode", {"group": 12, "channel": channel}
+    request_task = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"group": 12, "channel": channel})
+    )
+    status, result = await _await_request(
+        request_task, "the recall request to complete"
     )
     await await_until(
         lambda: consumer.done(), description="the recall consumer to finish"
@@ -292,8 +326,11 @@ async def test_ic705_web_recall_rejects_group_without_channel_select(
 ) -> None:
     web, transport, entries, _consumer = recall_web
 
-    status, result = await _request(
-        web, protocol, "set_memory_mode", {"group": group, "channel": 4}
+    request_task = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"group": group, "channel": 4})
+    )
+    status, result = await _await_request(
+        request_task, "the recall rejection to complete"
     )
 
     assert status == (400 if protocol == "http" else None)
@@ -334,7 +371,12 @@ async def test_ic705_web_recall_rejects_non_integer_addresses(
 ) -> None:
     web, transport, entries, _consumer = recall_web
 
-    status, result = await _request(web, protocol, "set_memory_mode", params)
+    request_task = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", params)
+    )
+    status, result = await _await_request(
+        request_task, "the recall rejection to complete"
+    )
 
     assert status == (400 if protocol == "http" else None)
     if protocol == "ws":
@@ -364,8 +406,11 @@ async def test_ic705_web_recall_keeps_integer_coercion(
     web, transport, entries, consumer = recall_web
     _ack_each(transport, 3)
 
-    status, result = await _request(
-        web, protocol, "set_memory_mode", {"group": group, "channel": channel}
+    request_task = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"group": group, "channel": channel})
+    )
+    status, result = await _await_request(
+        request_task, "the recall request to complete"
     )
     await await_until(
         lambda: consumer.done(), description="the recall consumer to finish"
@@ -392,8 +437,11 @@ async def test_ic705_http_recall_stops_after_group_nak(
     transport.queue_response_on_send(1, _answer(_NAK))
     transport.queue_response_on_send(2, _answer(_CMD_ACK))
 
-    status, result = await _request(
-        web, "http", "set_memory_mode", {"group": 12, "channel": 4}
+    request_task = asyncio.create_task(
+        _request(web, "http", "set_memory_mode", {"group": 12, "channel": 4})
+    )
+    status, result = await _await_request(
+        request_task, "the recall request to complete"
     )
     await await_until(
         lambda: consumer.done(), description="the recall consumer to finish"
