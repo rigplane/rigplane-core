@@ -21,20 +21,28 @@ whole stack instead and injects no observation anywhere:
 Only the radio and the network are fake.
 
 Timing (MOR-4075): the stack runs on the shared virtual clock. Every module
-whose ``time.monotonic`` reads drive progress (the server, the web-startup
-gate, the freshness/scheduler tick, the acquisition drain) is scoped to it
-with time-only views, so loop timers fire explicitly through the test's own
-``clock.elapse()`` steps and no sleep ever jumps the clock. Real socket I/O
-(UDP/TCP loopback) lands during each elapse's settle. Deliberately outside
-the virtual domain: ``runtime.radio``/``runtime._civ_rx`` form a closed
-real-time liveness domain (stamp and compare unscoped, so the link stays
-healthy while the sim answers); the poller keeps its real ``clock=`` seam
-default, so its observation stamps only ever add re-reads; the store's
-freshness decay is not on this test's path (reacquire is cadence- and
-re-prime-driven). The sim takes the clock through its own ``clock=`` seam,
-so the wire-log timestamps and the test's observation mark share one
-domain. No wall-clock sleep, no raised timeout, no retry: every wait is an
-elapse-until loop with a virtual-time bound that fails loudly.
+whose ``time.monotonic`` reads stamp or compare acquisition and liveness
+time — the server, the web-startup gate, the freshness/scheduler tick, the
+acquisition drain, the state-store freshness clock (the scheduler's own
+``_clock`` is a default ``FreshnessClock``), the CI-V request tracker, the
+radio liveness check and the CI-V RX observation/refusal stamps — is scoped
+to it with time-only views, so loop timers fire explicitly through the
+test's own ``clock.elapse()`` steps and no sleep ever jumps the clock. One
+timestamp domain: the drain's dispatch stamps, the tracker's send/window
+stamps and the observation stamps the credit loop compares them against
+(``may_credit`` needs dispatch at or before observation) all read the same
+clock, so a reply that arrived after its send always completes its request
+instead of ageing into timeout handling, and a refusal's retry window is
+measured against the same clock that gated it. Deliberately outside the
+virtual domain: the web poller keeps its real ``clock=`` seam default (its
+seam is default-bound, and its real stamps only add re-reads and command
+echoes — never scheduler credit — while its currency checks fail open
+toward valid while the virtual clock runs ahead). The sim takes the clock
+through its own ``clock=`` seam, so the wire-log timestamps and the test's
+observation mark share one domain. Real socket I/O (UDP/TCP loopback)
+lands during each step's delivery window and elapse settle. No wall-clock
+sleep, no raised timeout, no retry: every wait is a delivery-then-elapse
+loop with a virtual-time bound that fails loudly.
 """
 
 from __future__ import annotations
@@ -50,10 +58,14 @@ import pytest
 
 import rigplane.core.acquisition_drain as acquisition_drain_module
 import rigplane.core.acquisition_scheduler as acquisition_scheduler_module
+import rigplane.core.civ as civ_module
+import rigplane.core.state_store as state_store_module
+import rigplane.runtime._civ_rx as civ_rx_module
+import rigplane.runtime.radio as radio_module
 import rigplane.web.server as server_module
 import rigplane.web.web_startup as web_startup_module
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import Mode
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
@@ -96,6 +108,11 @@ _DRIVE_BUDGET_S = 30.0
 #: Elapse step that drives blocking calls and state polls. Small enough
 #: that short socket timeouts (2 s) never expire mid-drive.
 _DRIVE_STEP_S = 0.05
+#: Real-time socket-settle window before each virtual step. In-flight
+#: loopback bytes land here — loop turns, no virtual advance — so virtual
+#: time never outruns kernel delivery: worst-case drift is one step per
+#: window (2.5:1), far below the 40:1 margin to the shortest 2 s deadline.
+_DELIVERY_QUANTUM_S = 0.02
 
 
 def _scope_virtual_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
@@ -106,6 +123,14 @@ def _scope_virtual_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) ->
     ``asyncio.sleep`` stays the loop's own, so every parked loop timer fires
     explicitly through the test's ``clock.elapse()`` steps below — no sleep
     ever jumps the clock forward.
+
+    The set is the whole acquisition timestamp domain: dispatch stamps
+    (drain), cadence/retry gating (scheduler, through the state-store
+    ``FreshnessClock`` it default-constructs), send/window stamps (tracker),
+    observation/refusal stamps (CI-V RX) and the liveness compare (radio).
+    The web poller is deliberately excluded — its ``clock=`` seam is
+    default-bound, so scoping its module would not move it, and its real
+    stamps never reach the scheduler credit loop.
     """
     probe = SimpleNamespace(time=None, asyncio=None)
     clock.scope_to(monkeypatch, probe)
@@ -114,6 +139,10 @@ def _scope_virtual_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) ->
         web_startup_module,
         acquisition_scheduler_module,
         acquisition_drain_module,
+        state_store_module,
+        civ_module,
+        radio_module,
+        civ_rx_module,
     ):
         monkeypatch.setattr(module, "time", probe.time)
 
@@ -128,12 +157,13 @@ async def _elapse_until(
 ) -> None:
     """Advance ``clock`` until ``condition`` holds (MOR-4075 virtual wait).
 
-    The virtual-clock analogue of :func:`await_until` for code parked on
-    loop timers: check first, then advance timer by timer so every woken
-    task runs to quiescence before the next timer fires, while real socket
-    I/O lands during each elapse's settle. ``budget`` is a bound for a
-    stuck run, never the expected wait — elapse is deterministic, so a
-    condition the code will ever meet is met long before the budget.
+    Delivery before deadlines: each lap first gives in-flight socket bytes
+    a real-time window to land (shared :func:`await_until` — loop turns, no
+    virtual advance, returns at once when delivery alone completes the
+    condition), and only then advances one virtual step for the production
+    timers a timeout would need. ``budget`` is a bound for a stuck run,
+    never the expected wait — elapse is deterministic, so a condition the
+    code will ever meet is met long before the budget.
     """
     elapsed = 0.0
     while not condition():
@@ -143,6 +173,14 @@ async def _elapse_until(
                 "something awaits an event only a further elapse or a "
                 "real event could deliver"
             )
+        with contextlib.suppress(AssertionError):
+            await await_until(
+                condition,
+                timeout=_DELIVERY_QUANTUM_S,
+                description=description,
+            )
+        if condition():
+            break
         await clock.elapse(step)
         elapsed += step
 
@@ -235,14 +273,21 @@ async def _production_stack(
                     description="web server stop",
                 )
         finally:
-            with contextlib.suppress(Exception):
-                await _drive_to_completion(
-                    clock,
-                    radio.disconnect(),
-                    budget=_DRIVE_BUDGET_S,
-                    description="radio disconnect",
-                )
-            await sim.stop()
+            # A spent drive budget fails loudly via ``pytest.fail``, whose
+            # ``Failed`` inherits ``BaseException`` and passes through
+            # ``suppress(Exception)`` — so the simulator shutdown lives in
+            # its own ``finally``: no driver failure may skip ``sim.stop()``
+            # and leak simulator sockets/tasks.
+            try:
+                with contextlib.suppress(Exception):
+                    await _drive_to_completion(
+                        clock,
+                        radio.disconnect(),
+                        budget=_DRIVE_BUDGET_S,
+                        description="radio disconnect",
+                    )
+            finally:
+                await sim.stop()
 
 
 async def _public_state(web: WebServer) -> dict[str, Any]:
