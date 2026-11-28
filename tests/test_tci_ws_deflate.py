@@ -120,7 +120,7 @@ def parse_server_frames(buffer: bytes) -> list[tuple[int, bytes]]:
 
 
 async def wait_for_frames(
-    writer: FakeWriter, count: int, timeout: float = 5.0
+    writer: FakeWriter, count: int, timeout: float = 2.0
 ) -> list[tuple[int, bytes]]:
     """Wait for the session sender task to deliver ``count`` frames.
 
