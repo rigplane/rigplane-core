@@ -7,7 +7,7 @@ import pytest
 from test_web_audio_session_rx import _SessionLanRadio, _make_ws
 from test_web_auth_compare_digest import _MemoryWriter
 
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 
 
@@ -99,15 +99,20 @@ async def test_source_replacement_does_not_expose_retired_failure(station):
     assert await info(server) == CLEAR
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("old_fails", [True, False])
 async def test_late_retired_attempt_cannot_overwrite_current_source_fact(
-    station, old_fails
+    station, old_fails, virtual_clock: VirtualClock
 ):
     server, old, broadcaster = station
     old.fails = old_fails
     old.gate = asyncio.Event()
     pending = asyncio.create_task(broadcaster.ensure_relay())
-    await await_until(old.entered.is_set)
+    # The attempt runs on this same loop: settle it on virtual time so it
+    # reaches the test-controlled gate, instead of waiting out a wall-clock
+    # bound for the loop to deliver it.
+    await virtual_clock.elapse(0)
+    assert old.entered.is_set()
     try:
         server._on_provider_generation(10)
         current = RefusingRadio(fails=not old_fails)
@@ -125,9 +130,10 @@ async def test_late_retired_attempt_cannot_overwrite_current_source_fact(
     assert old.audio_session.rx_demand == 0
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("old_fails", [True, False])
 async def test_provider_retirement_rejects_late_rx_result_with_same_radio(
-    station, old_fails
+    station, old_fails, virtual_clock: VirtualClock
 ):
     server, radio, broadcaster = station
     radio.fails = old_fails
@@ -135,7 +141,10 @@ async def test_provider_retirement_rejects_late_rx_result_with_same_radio(
     source = radio.audio_session
     pending = asyncio.create_task(broadcaster.ensure_relay())
     try:
-        await await_until(radio.entered.is_set)
+        # Same-loop attempt: settle it on virtual time to the
+        # test-controlled gate instead of a wall-clock bound.
+        await virtual_clock.elapse(0)
+        assert radio.entered.is_set()
         server._on_provider_generation(12)
         assert broadcaster._radio is radio
         assert radio.audio_session is source
