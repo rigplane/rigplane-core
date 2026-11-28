@@ -24,6 +24,11 @@ sleeps and zero ``realtime_baseline.txt`` entries:
      fake ready or re-stamp ``_last_civ_data_received``.
   7. C6: leftover ``_civ_recovering`` is cleared when ``_watchdog_recover``
      exits with no active recovery, so the next notice is accepted.
+
+Harness: the loop clock is frozen (``virtual_clock`` fixture) while the driven
+modules read ``time.monotonic`` from it and keep the real ``asyncio.sleep``.
+Every product await therefore runs through ``_drive``, which fires one timer
+at a time and leaves the clock on the await's last event.
 """
 
 from __future__ import annotations
@@ -31,10 +36,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import logging
 import struct
 import types
-from collections.abc import Callable, Iterator
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import replace
+from typing import Any, TypeVar
 from unittest.mock import patch
 
 import pytest
@@ -43,20 +50,13 @@ from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
-from rigplane.commands.command_map import CommandMap
+from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.commands.commander import Priority
-from rigplane.core.auth import CONNINFO_SIZE, STATUS_SIZE
 from rigplane.core.civ import iter_civ_frames
 from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from rigplane.core.transport import ConnectionState
-from rigplane.core.tx_safety import (
-    ActuationOperation,
-    EffectToken,
-    TxOwner,
-    TxPhase,
-    TxSource,
-)
+from rigplane.core.tx_safety import TxOwner, TxPhase, TxSource
 from rigplane.core.types import CivFrame, bcd_encode
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime._civ_rx import (
@@ -64,6 +64,8 @@ from rigplane.runtime._civ_rx import (
     _CIV_DATA_WATCHDOG_TIMEOUT,
 )
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.runtime._control_phase import CONNINFO_SIZE, STATUS_SIZE
+from rigplane.runtime.managed_tx_state import ActuationOperation, EffectToken
 from rigplane.runtime.radio import IcomRadio
 from rigplane.testing.timing import VirtualClock
 from rigplane_testkit.serial import CivSerialFake
@@ -71,6 +73,57 @@ from rigplane_testkit.serial import CivSerialFake
 _IC7610_ADDR = 0x98
 _IC7610_ID = b"\x98"
 _OWNER = TxOwner(TxSource.WEBSOCKET, "ws-c24")
+
+#: How long a mock transport's discovery keeps trying while the network is
+#: down. The real one retries "are you there" ``DISCOVERY_RETRIES`` times,
+#: one second each (``core/transport.py``), so a short outage is waited out
+#: inside ``connect()``; it never fails the connect at once.
+_DISCOVERY_BUDGET_S = 10.0
+
+_T = TypeVar("_T")
+
+
+def _next_timer_at() -> float | None:
+    """When the earliest live timer of this loop is due (CPython ``loop._scheduled``)."""
+    due = [
+        handle.when()
+        for handle in asyncio.get_running_loop()._scheduled  # type: ignore[attr-defined]
+        if not handle.cancelled()
+    ]
+    return min(due) if due else None
+
+
+async def _drive(
+    clock: VirtualClock, awaitable: Awaitable[_T], *, budget_s: float = 60.0
+) -> _T:
+    """Await product code on the frozen loop, firing one timer at a time.
+
+    The modules on the driven path read ``time.monotonic`` from the virtual
+    clock but keep the real ``asyncio.sleep``, so a product await that
+    sleeps (a discovery pause, an answer window, CI-V pacing) returns only
+    once time moves. Time is advanced to the next due timer only, so when
+    the await finishes the clock reads the instant of its last event, never
+    a step past it.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        await clock.elapse(0.0)
+        deadline = clock() + budget_s
+        while not task.done():
+            due = _next_timer_at()
+            if due is None or due > deadline:
+                raise AssertionError(
+                    f"still pending after {budget_s:.0f} s of virtual time "
+                    f"(virtual now={clock():.3f}): it waits for an event "
+                    "nothing in this harness delivers"
+                )
+            await clock.elapse(max(0.0, due - clock()))
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 def _scope_module_time_only(
@@ -119,8 +172,18 @@ def _wrap_civ_udp(civ_bytes: bytes, *, seq: int = 0) -> bytes:
 
 
 class _FakeBindSocket:
+    """What ``socket.socket()`` returns under the patched control phase.
+
+    ``ControlPhaseRuntime._resolve_local_bind_host`` opens one to
+    ``connect()`` a probe socket and read the routed local address; the
+    data-port sockets are only ``bind()``-ed and asked for their name.
+    """
+
     def __init__(self, port: int) -> None:
         self._port = port
+
+    def connect(self, addr: tuple[str, int]) -> None:
+        _ = addr
 
     def bind(self, addr: tuple[str, int]) -> None:
         _ = addr
@@ -130,6 +193,15 @@ class _FakeBindSocket:
 
     def close(self) -> None:
         return None
+
+
+async def _await_network(rig: _MockLanRig) -> None:
+    """Wait out a network outage the way real discovery does."""
+    deadline = rig.clock() + _DISCOVERY_BUDGET_S
+    while rig.network_down:
+        if rig.clock() >= deadline:
+            raise TimeoutError("discovery timed out")
+        await asyncio.sleep(0.1)
 
 
 class _MockLanRig:
@@ -147,6 +219,11 @@ class _MockLanRig:
         self.radio_addr = radio_addr
         self.model_id = model_id
         self.civ_answering = civ_answering
+        #: Set by a test whose radio talks CI-V again on the rebuilt port:
+        #: the rebuild's own first reads (identity, PTT probe) are answered.
+        #: Without it the reads a rebuild sends in the instant it connects
+        #: are lost, and the next identity retry is 3 s away.
+        self.resume_answers_on_rebuild = False
         self.pings_flowing = True
         self.network_down = False
         self.renewal_mode: str = "ok"  # "ok" | "reject" | "silent"
@@ -195,11 +272,20 @@ class _MockLanRig:
 
 
 class _MockCtrlTransport:
+    """The control port (UDP 50001) of the fake radio.
+
+    A reply is queued the way the real transport queues a received datagram
+    and counted in ``rx_packet_count``, which the control watchdog
+    (``radio_reconnect.watchdog_loop``) reads on both transports at every
+    check.
+    """
+
     def __init__(self, rig: _MockLanRig) -> None:
         self._rig = rig
         self.my_id = 0x11223344
         self.remote_id = 0x55667788
         self.send_seq = 0
+        self.rx_packet_count = 0
         self.state = ConnectionState.DISCONNECTED
         self._udp_transport: object | None = None
         self._discard_data_packets = False
@@ -207,12 +293,15 @@ class _MockCtrlTransport:
         self._token_reply_callback: Callable[[bytes], None] | None = None
         self._queue: asyncio.Queue[bytes] = asyncio.Queue()
 
+    def _receive(self, packet: bytes) -> None:
+        self.rx_packet_count += 1
+        self._queue.put_nowait(packet)
+
     async def connect(
         self, host: str, port: int, *, local_host: str | None = None
     ) -> None:
         _ = (host, port, local_host)
-        if self._rig.network_down:
-            raise TimeoutError("control discovery timed out")
+        await _await_network(self._rig)
         self.remote_id = 0x55667788
         self._udp_transport = object()
         self.state = ConnectionState.CONNECTING
@@ -223,8 +312,7 @@ class _MockCtrlTransport:
         if self.remote_id == 0:
             await self.connect(host, port, local_host=local_host)
             return
-        if self._rig.network_down:
-            raise TimeoutError("control reconnect timed out")
+        await _await_network(self._rig)
         self._udp_transport = object()
         self.state = ConnectionState.CONNECTING
 
@@ -255,11 +343,11 @@ class _MockCtrlTransport:
             struct.pack_into("<I", auth, 0, 0x60)
             struct.pack_into("<H", auth, 0x1A, tok_req)
             struct.pack_into("<I", auth, 0x1C, token)
-            self._queue.put_nowait(bytes(auth))
+            self._receive(bytes(auth))
             conn = bytearray(CONNINFO_SIZE)
             struct.pack_into("<I", conn, 0, CONNINFO_SIZE)
             conn[0x20:0x30] = b"\xaa" * 16
-            self._queue.put_nowait(bytes(conn))
+            self._receive(bytes(conn))
             return
         # Client conninfo (0x90) -> status packet (0x50)
         if len(packet) == CONNINFO_SIZE:
@@ -267,7 +355,7 @@ class _MockCtrlTransport:
             struct.pack_into("<I", status, 0, STATUS_SIZE)
             struct.pack_into(">H", status, 0x42, 50002)
             struct.pack_into(">H", status, 0x46, 50003)
-            self._queue.put_nowait(bytes(status))
+            self._receive(bytes(status))
             return
         # Token packet (0x40)
         if len(packet) == 0x40 and packet[0x14] == 0x01:
@@ -291,6 +379,7 @@ class _MockCtrlTransport:
                     struct.pack_into(
                         "<I", reply, 0x30, 0xFFFFFFFF if rejected else 0x00000000
                     )
+                    self.rx_packet_count += 1
                     cb(bytes(reply))
 
 
@@ -320,11 +409,12 @@ class _MockCivTransport:
         sock: object | None = None,
     ) -> None:
         _ = (host, port, local_host, local_port, sock)
-        if self._rig.network_down:
-            raise TimeoutError("CI-V discovery timed out")
+        await _await_network(self._rig)
         self._rig.soft_civ_connects += 1
         self._udp_transport = object()
         self._session_token_at_open = self._rig.active_token
+        if self._rig.resume_answers_on_rebuild:
+            self._rig.civ_answering = True
 
     def start_ping_loop(self) -> None:
         if self._ping_handle is None:
@@ -438,6 +528,12 @@ def _patched_lan_stack(rig: _MockLanRig) -> Iterator[None]:
     async def _fast_fetch(self: IcomRadio) -> None:
         return None
 
+    async def _no_audio_transport(self: IcomRadio) -> None:
+        # Audio is not under test here, and the real builder opens a UDP
+        # endpoint (``_audio_runtime_mixin.IcomTransport``, unpatched) from
+        # inside every soft reconnect's tail.
+        return None
+
     with (
         patch(
             "rigplane.runtime._control_phase._socket.socket",
@@ -452,8 +548,33 @@ def _patched_lan_stack(rig: _MockLanRig) -> Iterator[None]:
             return_value=rig.ctrl_transport,
         ),
         patch.object(IcomRadio, "_fetch_initial_state", _fast_fetch),
+        patch.object(IcomRadio, "_ensure_audio_transport", _no_audio_transport),
     ):
         yield
+
+
+async def _connect_lan(clock: VirtualClock, radio: IcomRadio) -> None:
+    """``radio.connect()`` on the frozen loop (see :func:`_drive`)."""
+    await _drive(clock, radio.connect())
+
+
+async def _probe_due_window(clock: VirtualClock, rig: _MockLanRig) -> None:
+    """Advance into an idle window in which the watchdog owes a probe.
+
+    The watchdog asks at its first tick more than 2.0 s after the last
+    frame, the answer re-stamps that frame, and its ticks are 1.0 s apart,
+    so the next ask comes 3.0 s after this one. Right after the first probe
+    of a quiet healthy link is answered, 2.1 s later the link is past the
+    2.0 s idle mark and still at least 0.8 s short of the tick that would
+    ask again: a direct ``request_liveness_probe()`` is due there unless a
+    gate refuses it.
+    """
+    waited = 0.0
+    while not rig.probe_sends and waited < 10.0:
+        await clock.elapse(0.1)
+        waited += 0.1
+    assert rig.probe_sends, "watchdog never asked a quiet healthy link"
+    await clock.elapse(2.1)
 
 
 def _build_lan_radio(rig: _MockLanRig, *, profile: Any = None) -> IcomRadio:
@@ -513,12 +634,14 @@ async def test_probe_healthy_link_goes_silent(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             assert radio.radio_ready is True
             assert radio._civ_recovering is False
             rig.probe_sends.clear()
 
             # Healthy link goes ping-only silent; nobody polls or sends.
+            # ``_drive`` leaves the clock on connect()'s last frame, so this
+            # is also the moment the radio's last frame arrived.
             t_silent = virtual_clock()
             rig.civ_answering = False
 
@@ -558,8 +681,10 @@ async def test_probe_healthy_link_goes_silent(
                 await virtual_clock.elapse(0.2)
             assert radio.radio_ready is True
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -581,34 +706,43 @@ async def test_serial_probe_pulled_cable_no_io_error(
         else CivSerialFake(model="IC-7300")
     )
     radio = _build_serial_radio(model, fake)
+    # Read the link-down instant off the clock inside the watchdog's own
+    # declaration, not at the next poll of the connection state.
+    link_down_at: list[float] = []
+    declare_link_down = radio._declare_serial_link_down
+
+    async def _declare_link_down_stamped() -> None:
+        link_down_at.append(virtual_clock())
+        await declare_link_down()
+
     try:
-        await radio.connect()
-        assert radio.connected is True
-        assert radio.radio_ready is True
-        # Deliver one frame slightly into the first watchdog tick so ``last`` is
-        # non-aligned with 0.0, then silence the wire with no OSError.
-        await virtual_clock.elapse(0.05)
-        assert await radio.get_freq() > 0
+        with patch.object(
+            radio, "_declare_serial_link_down", _declare_link_down_stamped
+        ):
+            await _drive(virtual_clock, radio.connect())
+            assert radio.connected is True
+            assert radio.radio_ready is True
+            # Deliver one frame slightly into the first watchdog tick so ``last`` is
+            # non-aligned with 0.0, then silence the wire with no OSError.
+            await virtual_clock.elapse(0.05)
+            assert await _drive(virtual_clock, radio.get_freq()) > 0
 
-        t_silent = virtual_clock()
-        fake.silence(120.0)
+            t_silent = virtual_clock()
+            fake.silence(120.0)
 
-        bound = (
-            _CIV_DATA_WATCHDOG_TIMEOUT
-            + radio._serial_link_down_silence_limit_s()
-            + float(radio._SERIAL_WATCHDOG_INTERVAL_S)
-        )
-        t_down: float | None = None
-        while virtual_clock() - t_silent <= bound + 1.0:
-            await virtual_clock.elapse(0.1)
-            if radio.conn_state is not RadioConnectionState.CONNECTED:
-                t_down = virtual_clock()
-                break
+            bound = (
+                _CIV_DATA_WATCHDOG_TIMEOUT
+                + radio._serial_link_down_silence_limit_s()
+                + float(radio._SERIAL_WATCHDOG_INTERVAL_S)
+            )
+            while virtual_clock() - t_silent <= bound + 1.0 and not link_down_at:
+                await virtual_clock.elapse(0.1)
 
-        assert t_down is not None, "serial link stayed CONNECTED with pulled cable"
-        assert t_down - t_silent <= bound
-        assert radio.connected is False
-        assert radio.radio_ready is False
+            assert link_down_at, "serial link stayed CONNECTED with pulled cable"
+            t_down = link_down_at[0]
+            assert t_down - t_silent <= bound
+            assert radio.connected is False
+            assert radio.radio_ready is False
 
         # Restore wire replies: watchdog + identity re-read bring ready back.
         fake.silence(0.0)
@@ -618,7 +752,7 @@ async def test_serial_probe_pulled_cable_no_io_error(
         assert radio.connected is True
         assert radio.radio_ready is True
     finally:
-        await radio.disconnect()
+        await _drive(virtual_clock, radio.disconnect())
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +778,7 @@ async def test_r1_and_r1b_c24_notice_loss_ping_only_recovers_and_delivers_owed_o
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             assert radio.radio_ready is True
             supervisor = radio.managed_tx
             assert supervisor is not None
@@ -652,13 +786,19 @@ async def test_r1_and_r1b_c24_notice_loss_ping_only_recovers_and_delivers_owed_o
             assert runtime is not None
 
             # Key PTT under managed TX supervision.
-            await runtime.request_fresh_ptt()
-            key_transition = await runtime.request_on(_OWNER)
-            assert key_transition.snapshot.phase is TxPhase.TRANSMITTING
+            await _drive(virtual_clock, runtime.request_fresh_ptt())
+            key_transition = await _drive(virtual_clock, runtime.request_on(_OWNER))
+            lease_id = key_transition.snapshot.lease_id
+            assert lease_id is not None
+            # The transition is the reducer's answer to the key request, taken
+            # while the write is still unconfirmed; the readback that confirms
+            # it is what the live snapshot holds once ``request_on`` returned.
+            assert key_transition.snapshot.phase is TxPhase.KEY_PENDING
+            assert runtime.tx_snapshot.phase is TxPhase.KEYED
             assert rig.radio_ptt_on is True
 
             # C24 fault: radio drops session (busy=0 notice), brief outage, then
-            # returns answering pings/renewals while the first rebuilt token's
+            # returns answering pings/renewals while the first post-outage login's
             # CI-V stream is dead (ping-only) until a fresh FULL login replaces it.
             t_fault = virtual_clock()
             rig.network_down = True
@@ -666,9 +806,10 @@ async def test_r1_and_r1b_c24_notice_loss_ping_only_recovers_and_delivers_owed_o
             async def _restore_into_ping_only() -> None:
                 await asyncio.sleep(outage_s)
                 rig.network_down = False
-                # Mark whatever token is claimed next as CI-V-dead (ping-only)
-                # so the first post-outage session lands with 0 frames and must
-                # recover via probe -> 5 s rebuild deadline -> SOFT -> FULL.
+                # Mark whatever token is claimed next as CI-V-dead (ping-only).
+                # The notice escalates straight to a full login, so that login
+                # lands with 0 frames: 5 s rebuild-owed deadline -> SOFT rebuild
+                # on the same dead token -> 5 s -> FULL login on a live one.
                 rig.dead_tokens.add(rig.next_token + 1)
 
             restore_task = asyncio.create_task(_restore_into_ping_only())
@@ -676,10 +817,12 @@ async def test_r1_and_r1b_c24_notice_loss_ping_only_recovers_and_delivers_owed_o
 
             # Operator releases TX while link is recovering (owed OFF).
             await virtual_clock.elapse(0.05)
-            await runtime.request_off(_OWNER)
+            await _drive(virtual_clock, runtime.request_off(_OWNER, lease_id))
 
-            # Must recover to ready + PTT OFF well within 30 s (typically ~17-20 s),
-            # never waiting out the 60 s standby patience.
+            # Must recover to ready + PTT OFF well within 30 s (about 23-25 s:
+            # the outage, 5 s of patience on the dead login, the SOFT rebuild,
+            # 5 s more, then the live login), never waiting out the 60 s
+            # standby patience.
             while virtual_clock() - t_fault < 28.0:
                 await virtual_clock.elapse(0.2)
                 if radio.radio_ready and not rig.radio_ptt_on:
@@ -693,8 +836,10 @@ async def test_r1_and_r1b_c24_notice_loss_ping_only_recovers_and_delivers_owed_o
             assert rig.radio_ptt_on is False
             assert any(not on for _, on in rig.ptt_writes)
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -708,13 +853,15 @@ async def test_r2_reboot_hold_single_login_and_owed_off_after_answer(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             supervisor = radio.managed_tx
             runtime = radio._managed_tx_runtime
             assert supervisor is not None and runtime is not None
 
-            await runtime.request_fresh_ptt()
-            await runtime.request_on(_OWNER)
+            await _drive(virtual_clock, runtime.request_fresh_ptt())
+            key_transition = await _drive(virtual_clock, runtime.request_on(_OWNER))
+            lease_id = key_transition.snapshot.lease_id
+            assert lease_id is not None
             assert rig.radio_ptt_on is True
             logins_before = rig.login_count
 
@@ -730,7 +877,7 @@ async def test_r2_reboot_hold_single_login_and_owed_off_after_answer(
             reboot_task = asyncio.create_task(_finish_reboot())
             rig.emit_busy_zero_notice()
             await virtual_clock.elapse(0.1)
-            await runtime.request_off(_OWNER)
+            await _drive(virtual_clock, runtime.request_off(_OWNER, lease_id))
 
             while virtual_clock() - t0 < 20.0:
                 await virtual_clock.elapse(0.2)
@@ -743,8 +890,10 @@ async def test_r2_reboot_hold_single_login_and_owed_off_after_answer(
             assert rig.radio_ptt_on is False
             assert radio.managed_tx is supervisor
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -758,15 +907,21 @@ async def test_r3_ping_only_stall_after_recovery_uses_short_rebuild_deadline(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             assert radio.radio_ready is True
 
             # Force a recovery rebuild whose new CI-V generation gets pings only
-            # (no CI-V frames yet), then re-enable CI-V answers once the watchdog
-            # hands off on the 5 s rebuild-owed deadline.
+            # (no CI-V frames yet); the watchdog's hand-off on the 5 s
+            # rebuild-owed deadline is the next rebuild of the CI-V port.
             rig.civ_answering = False
-            await radio._force_cleanup_civ()
-            await radio.soft_reconnect()
+            await _drive(virtual_clock, radio._force_cleanup_civ())
+            await _drive(virtual_clock, radio.soft_reconnect())
+            # This rebuild went through ``soft_reconnect()`` directly, not
+            # ``_watchdog_recover``: apply the flag hygiene its ``finally``
+            # owes once no recovery runs (C6). Left set, ``_civ_recovering``
+            # keeps the probe refused for the whole episode.
+            assert not radio._civ_runtime._recovery_running()
+            radio._civ_recovering = False
             # Clear background identity task so the probe itself owns asking.
             radio._cancel_identity_read()
             radio._last_civ_send_monotonic = virtual_clock() - 5.0
@@ -775,6 +930,10 @@ async def test_r3_ping_only_stall_after_recovery_uses_short_rebuild_deadline(
 
             t_rebuild = virtual_clock()
             connects_after_first_rebuild = rig.soft_civ_connects
+            # The radio talks CI-V again on the rebuilt port from its first
+            # frame: the rebuild sends its identity read in the very loop turn
+            # it connects in, before this test could observe the connect.
+            rig.resume_answers_on_rebuild = True
 
             while virtual_clock() - t_rebuild < 12.0:
                 await virtual_clock.elapse(0.2)
@@ -789,8 +948,10 @@ async def test_r3_ping_only_stall_after_recovery_uses_short_rebuild_deadline(
             assert radio.radio_ready is True
             assert virtual_clock() - t_rebuild < 12.0
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -808,17 +969,24 @@ async def test_probe_silent_on_standby_from_start(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             assert radio.last_valid_frame_monotonic is None
             assert radio.radio_ready is False
             logins_after_connect = rig.login_count
             assert logins_after_connect == 1
 
-            # Wait past the initial bounded LAN identity retry loop (~15 s), then
+            # Wait past the initial bounded LAN identity retry loop, then
             # reset counters to prove the watchdog itself sends ZERO probes and
-            # triggers ZERO logins across another 45 s of quiet standby.
-            await virtual_clock.elapse(20.0)
-            assert radio._identity_read_task is None or radio._identity_read_task.done()
+            # triggers ZERO logins across another 35 s of quiet standby. The
+            # loop re-reads after 1, 2, 4 and 8 s, each with the 2.0 s answer
+            # window, so it ends 23.0 s after connect() returned.
+            identity_read = radio._identity_read_task
+            assert identity_read is not None
+            waited = 0.0
+            while not identity_read.done() and waited < 30.0:
+                await virtual_clock.elapse(0.5)
+                waited += 0.5
+            assert identity_read.done(), "LAN identity retry loop never ended"
             rig.probe_sends.clear()
 
             await virtual_clock.elapse(35.0)
@@ -826,8 +994,10 @@ async def test_probe_silent_on_standby_from_start(
             assert rig.login_count == logins_after_connect
             assert radio._civ_runtime._liveness_probe_task is None
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 # ---------------------------------------------------------------------------
@@ -846,7 +1016,7 @@ async def test_one_probe_per_idle_window_and_zero_while_poller_sends(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             rig.probe_sends.clear()
 
             # Three ~3 s quiet windows on a healthy answering link -> 1 probe each.
@@ -885,8 +1055,10 @@ async def test_one_probe_per_idle_window_and_zero_while_poller_sends(
 
             assert rig.probe_sends == []
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -900,8 +1072,10 @@ async def test_queued_ptt_suppresses_probe_and_ptt_off_never_waits_behind_probe(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
-            await virtual_clock.elapse(2.5)
+            await _connect_lan(virtual_clock, radio)
+            # Park the clock where a probe is due, so the refusal below is the
+            # queued command's doing and not a link that is merely not idle.
+            await _probe_due_window(virtual_clock, rig)
             rig.probe_sends.clear()
             rig.ptt_writes.clear()
 
@@ -914,7 +1088,7 @@ async def test_queued_ptt_suppresses_probe_and_ptt_off_never_waits_behind_probe(
             assert radio._civ_runtime.request_liveness_probe() is False
             gate.set()
             rig.send_gate = None
-            await ptt_task
+            await _drive(virtual_clock, ptt_task)
             await virtual_clock.elapse(0.05)
             assert rig.probe_sends == []
             assert len(rig.ptt_writes) == 1 and rig.ptt_writes[0][1] is False
@@ -936,7 +1110,7 @@ async def test_queued_ptt_suppresses_probe_and_ptt_off_never_waits_behind_probe(
             t_ptt = virtual_clock()
             actuate_task = asyncio.create_task(
                 radio.actuate(
-                    EffectToken(1),
+                    EffectToken(1, 1, "c24-force-receive"),
                     ActuationOperation.FORCE_RECEIVE,
                     is_current=lambda: True,
                 )
@@ -949,11 +1123,13 @@ async def test_queued_ptt_suppresses_probe_and_ptt_off_never_waits_behind_probe(
             # Settle the force-release waits cleanly.
             rig.civ_answering = True
             await virtual_clock.elapse(2.5)
-            await actuate_task
+            await _drive(virtual_clock, actuate_task)
         finally:
             rig.send_gate = None
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -969,8 +1145,10 @@ async def test_no_probe_during_identity_hold_or_recovery_and_no_identity_mutatio
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
-            await virtual_clock.elapse(2.5)
+            await _connect_lan(virtual_clock, radio)
+            # Park the clock where a probe is due, so each refusal below is the
+            # gate's doing and not a link that is merely not idle.
+            await _probe_due_window(virtual_clock, rig)
             rig.probe_sends.clear()
 
             # Active LAN identity read task blocks probe.
@@ -1016,22 +1194,28 @@ async def test_no_probe_during_identity_hold_or_recovery_and_no_identity_mutatio
             assert radio.last_valid_frame_monotonic != before_frame
             assert radio.connection_identity == before_identity
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
-    # Serial identity hold: connect while silent -> hold owns open link -> 0 probes.
+    # Serial identity hold: connect while silent -> the hold keeps the link
+    # open and owns it, the state short of CONNECTED, and its re-read task
+    # alive; the probe is refused there. The silent connect spends the
+    # identity read's answer window inside connect(), hence the budget.
     fake = CivSerialFake(model="IC-7300")
     fake.silence(120.0)
     s_radio = _build_serial_radio("IC-7300", fake)
     try:
-        await s_radio.connect()
+        await _drive(virtual_clock, s_radio.connect(), budget_s=90.0)
         assert s_radio._identity_phase_owns_open_link() is True
-        # Pretend a past frame existed so ONLY the identity-hold gate blocks it.
+        # Pretend a past frame existed so the session's frame history is no
+        # reason to refuse.
         s_radio._civ_runtime._last_valid_frame_epoch = s_radio._civ_epoch
         s_radio._civ_runtime._last_valid_frame_owner_epoch = s_radio._owner_stop_epoch
         assert s_radio._civ_runtime.request_liveness_probe() is False
     finally:
-        await s_radio.disconnect()
+        await _drive(virtual_clock, s_radio.disconnect())
 
 
 @pytest.mark.timeout(30)
@@ -1047,7 +1231,7 @@ async def test_stop_during_probe_sends_nothing_after_stop(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             # Give pacing a large window so the probe parks pre-wire inside
             # ``_execute_civ_raw`` before touching the transport.
             radio._civ_min_interval = 0.5
@@ -1062,7 +1246,7 @@ async def test_stop_during_probe_sends_nothing_after_stop(
             )
             await asyncio.sleep(0)
             sent_before_stop = len(rig.probe_sends)
-            await radio._civ_runtime.stop_data_watchdog()
+            await _drive(virtual_clock, radio._civ_runtime.stop_data_watchdog())
             await virtual_clock.elapse(2.0)
             assert len(rig.probe_sends) == sent_before_stop
             assert radio._civ_runtime._liveness_probe_task is None
@@ -1085,13 +1269,15 @@ async def test_stop_during_probe_sends_nothing_after_stop(
             await asyncio.sleep(0)
             civ_t = rig.current_civ_transport
             assert civ_t is not None
-            await radio.disconnect()
+            await _drive(virtual_clock, radio.disconnect())
             packets_at_disconnect = len(civ_t.sent_packets)
             await virtual_clock.elapse(5.0)
             assert len(civ_t.sent_packets) == packets_at_disconnect
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -1101,18 +1287,20 @@ async def test_no_probe_for_profile_without_get_transceiver_id(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Profile without ``get_transceiver_id`` sends zero probes and logs once."""
-    import logging
-
     _install_virtual_time(virtual_clock, monkeypatch)
-    from dataclasses import replace
 
     base_profile = resolve_radio_profile(model="IC-7610")
+    base_map = base_profile.command_map or CommandMap({})
+    # ``CommandMap`` is not a dict: it iterates its names and answers ``get``.
     entries = {
-        k: v
-        for k, v in (base_profile.command_map or CommandMap({})).items()
-        if k != "get_transceiver_id"
+        name: base_map.get(name) for name in base_map if name != "get_transceiver_id"
     }
-    profile_no_id = replace(base_profile, command_map=CommandMap(entries))
+    no_id_map = CommandMap(entries)
+    profile_no_id = replace(
+        base_profile,
+        command_map=no_id_map,
+        reverse_index=ReverseCommandIndex(no_id_map),
+    )
 
     rig = _MockLanRig(virtual_clock)
     with _patched_lan_stack(rig), caplog.at_level(logging.WARNING):
@@ -1133,8 +1321,8 @@ async def test_no_probe_for_profile_without_get_transceiver_id(
                 )
 
             seed_task = asyncio.create_task(_seed_frame_after_open())
-            await radio.connect()
-            await seed_task
+            await _connect_lan(virtual_clock, radio)
+            await _drive(virtual_clock, seed_task)
             assert radio.radio_ready is True
 
             undeclared_at_connect = [
@@ -1153,8 +1341,10 @@ async def test_no_probe_for_profile_without_get_transceiver_id(
             ]
             assert len(undeclared_after_idle) == 1
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -1168,7 +1358,7 @@ async def test_stale_generation_or_foreign_address_frame_does_not_set_ready(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
             civ_t = rig.current_civ_transport
             assert civ_t is not None
 
@@ -1214,7 +1404,7 @@ async def test_stale_generation_or_foreign_address_frame_does_not_set_ready(
             # 6) soft_reconnect fast noop path does not fake ready or re-stamp.
             stamp_before = radio._last_civ_data_received
             await virtual_clock.elapse(1.0)
-            await radio.soft_reconnect()
+            await _drive(virtual_clock, radio.soft_reconnect())
             assert radio._civ_stream_ready is False
             assert radio._last_civ_data_received == stamp_before
 
@@ -1229,8 +1419,10 @@ async def test_stale_generation_or_foreign_address_frame_does_not_set_ready(
             assert radio._civ_recovering is False
             assert radio.radio_ready is True
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
 
 
 @pytest.mark.timeout(30)
@@ -1246,7 +1438,7 @@ async def test_c6_leftover_recovering_flag_cleared_and_next_notice_accepted(
     with _patched_lan_stack(rig):
         radio = _build_lan_radio(rig)
         try:
-            await radio.connect()
+            await _connect_lan(virtual_clock, radio)
 
             async def _noop_cleanup() -> None:
                 radio._conn_state = RadioConnectionState.RECONNECTING
@@ -1288,5 +1480,7 @@ async def test_c6_leftover_recovering_flag_cleared_and_next_notice_accepted(
             assert accepted is True
             assert len(spawned) == 1
         finally:
-            await radio.disconnect()
-            await rig.stop_all()
+            try:
+                await _drive(virtual_clock, radio.disconnect())
+            finally:
+                await rig.stop_all()
