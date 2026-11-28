@@ -22,7 +22,6 @@ in ``tests/test_audio_recovery.py``.
 
 from __future__ import annotations
 
-import asyncio
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,10 +29,12 @@ from _audio_stream_fake import FakeAudioStream
 from _order_sensitive_radios import ExclusiveUsbRadio, LanLikeRadio
 
 from rigplane.audio import AudioPacket, AudioState
+from rigplane.audio.bus import AudioBus
 from rigplane.audio.session import AudioSession, AudioSessionState
 from rigplane.audio.usb_driver import AudioAlreadyStartedError
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock
 from rigplane_testkit.leaked_radio_guard import fake_connected
 
 _PACKET = AudioPacket(ident=0x0080, send_seq=1, data=b"\x01\x00" * 160)
@@ -140,7 +141,9 @@ async def test_reestablish_rearms_rx_only_from_live_demand() -> None:
     assert session.state is AudioSessionState.RX_ONLY
     assert session.bus.subscriber_count == 1  # no leaked/dropped subscription
     radio.rx_callback(_PACKET)  # type: ignore[operator]
-    assert await sub.get(timeout=1.0) == _PACKET
+    # The re-armed callback fans out synchronously (put_nowait under the
+    # direct call above), so no wall-clock wait is needed to observe it.
+    assert sub.get_nowait() == _PACKET
     await session.reestablish()  # idempotent — already-live legs left alone
     assert radio.state == "receiving"
     await sub.release()
@@ -189,16 +192,21 @@ async def test_reestablish_with_idle_demand_arms_nothing() -> None:
     assert session._watchdog_task is None  # noqa: SLF001
 
 
-async def test_reestablish_returns_recovering_session_to_demand_state() -> None:
+async def test_reestablish_returns_recovering_session_to_demand_state(
+    virtual_clock: VirtualClock,
+) -> None:
     radio = LanLikeRadio()
-    session = AudioSession(radio, watchdog_interval=0.02, rx_liveness_timeout=0.06)
+    # Liveness compares the session clock against the bus heartbeat, so both
+    # read the same virtual clock (see the AudioSession `monotonic` caveat).
+    session = AudioSession(
+        radio,
+        bus=AudioBus(radio, monotonic=virtual_clock),
+        monotonic=virtual_clock,
+        watchdog_interval=0.02,
+        rx_liveness_timeout=0.06,
+    )
     sub = await session.subscribe_rx("web")
-    deadline = asyncio.get_running_loop().time() + 2.0
-    while (
-        session.state is not AudioSessionState.RECOVERING
-        and asyncio.get_running_loop().time() < deadline
-    ):
-        await asyncio.sleep(0.005)
+    await virtual_clock.elapse(0.5)
     assert session.state is AudioSessionState.RECOVERING
     _wipe(radio)
     await session.reestablish()
