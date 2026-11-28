@@ -1,3 +1,4 @@
+# mypy: disable-error-code=untyped-decorator
 """Web RX broadcaster routes through the radio-owned AudioSession (MOR-608).
 
 Falsification-first (ADR §3.2 option a): browser-only listening (one WS
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
 from _order_sensitive_radios import LanLikeRadio
 
 from rigplane.audio import AudioPacket
@@ -35,10 +37,10 @@ from rigplane.audio.session import (
 from rigplane.core.radio_protocol import AudioCapable
 from rigplane.core.types import AudioCodec
 from rigplane.runtime._audio_recovery import AudioRecoveryRuntime
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers import AudioBroadcaster
 from rigplane.web.protocol import AUDIO_HEADER_SIZE, MSG_TYPE_AUDIO_RX
 from rigplane.web.runtime_helpers import runtime_capabilities
-from rigplane.testing.timing import await_until
 
 _PACKET = AudioPacket(ident=0x0080, send_seq=1, data=b"\x01\x00" * 160)
 
@@ -120,7 +122,10 @@ def _make_ws() -> Any:
 # ── 1. Session demand created by a browser-only listener ────────────────────
 
 
-async def test_web_subscribe_creates_session_rx_demand() -> None:
+@pytest.mark.timeout(30)
+async def test_web_subscribe_creates_session_rx_demand(
+    virtual_clock: VirtualClock,
+) -> None:
     """One WS client, no bridge/TX → the session leaves IDLE (RX_ONLY)."""
     radio = _SessionLanRadio()
     broadcaster = AudioBroadcaster(radio)
@@ -139,9 +144,18 @@ async def test_web_subscribe_creates_session_rx_demand() -> None:
         assert session.state is AudioSessionState.RX_ONLY
 
         # Frames still flow end-to-end through the session-routed handle.
+        # The frame arrives as a real loop-delivered event (relay task fans
+        # the bus packet out to the WS queue); wait for that delivery bounded
+        # in real time instead of parking on the virtual clock (MOR-4075).
         assert radio.rx_callback is not None
         radio.rx_callback(_PACKET)  # type: ignore[operator]
-        frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+        getter = asyncio.create_task(queue.get())
+        await await_until(
+            getter.done,
+            timeout=5.0,
+            description="first RX frame to reach the web client",
+        )
+        frame = getter.result()
         assert frame[0] == MSG_TYPE_AUDIO_RX
         assert frame[AUDIO_HEADER_SIZE:] == _PACKET.data
     finally:
@@ -230,7 +244,10 @@ async def test_ensure_relay_creates_session_demand_without_clients() -> None:
 # ── 5. No-session radios keep the legacy bus path ────────────────────────────
 
 
-async def test_radio_without_session_keeps_legacy_bus_path() -> None:
+@pytest.mark.timeout(30)
+async def test_radio_without_session_keeps_legacy_bus_path(
+    virtual_clock: VirtualClock,
+) -> None:
     """Bare doubles / not-yet-migrated backends still relay via the bus."""
     radio = _NoSessionRadio()
     broadcaster = AudioBroadcaster(radio)
@@ -240,15 +257,32 @@ async def test_radio_without_session_keeps_legacy_bus_path() -> None:
         assert callable(radio.audio_bus.subscribe)
         assert radio.audio_bus.subscriber_count == 1
         assert radio.state == "receiving"
+        # The frame arrives as a real loop-delivered event (relay task fans
+        # the bus packet out to the WS queue); wait for that delivery bounded
+        # in real time instead of parking on the virtual clock (MOR-4075).
         assert radio.rx_callback is not None
         radio.rx_callback(_PACKET)  # type: ignore[operator]
-        frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+        getter = asyncio.create_task(queue.get())
+        await await_until(
+            getter.done,
+            timeout=5.0,
+            description="first RX frame to reach the web client",
+        )
+        frame = getter.result()
         assert frame[AUDIO_HEADER_SIZE:] == _PACKET.data
     finally:
         await broadcaster.unsubscribe(queue)
     # Legacy sync stop() schedules the bus removal — poll for completion.
-    assert await await_until(lambda: radio.audio_bus.subscriber_count == 0)
-    assert await await_until(lambda: radio.state == "idle")
+    assert await await_until(
+        lambda: radio.audio_bus.subscriber_count == 0,
+        timeout=5.0,
+        description="legacy bus subscription to be removed",
+    )
+    assert await await_until(
+        lambda: radio.state == "idle",
+        timeout=5.0,
+        description="radio RX leg to disarm",
+    )
 
 
 # ── 6. Reconnect resolves the session path (not the legacy replay) ──────────
