@@ -13,9 +13,11 @@ from dataclasses import fields as dataclass_fields
 from enum import Enum, StrEnum
 from typing import Any
 
+from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE, UNKNOWN_STATUS
 from rigplane.core.state_pipeline_contracts import (
     ChangeSet,
     FieldChange,
+    FieldFamily,
     FieldPath,
     Observation,
     SourceMetadata,
@@ -36,6 +38,22 @@ __all__ = [
     "StateStore",
     "is_immutable_value",
 ]
+
+
+def _with_status_reason(observation: Observation) -> tuple[str, ...]:
+    """Add the reason token to a mode observation the backend decoded as unknown."""
+    # Check the path and the value's type before comparing it: a backend value of
+    # another type must never be compared here (equality is not trusted).
+    path = observation.path
+    if (
+        path.family == FieldFamily.FREQ_MODE
+        and path.name == "mode"
+        and isinstance(observation.value, str)
+        and observation.value == UNKNOWN_STATUS
+        and UNKNOWN_MODE_CODE not in observation.quality
+    ):
+        return (*observation.quality, UNKNOWN_MODE_CODE)
+    return observation.quality
 
 
 class FreshnessState(StrEnum):
@@ -479,7 +497,7 @@ class StateStore:
             last_observed_monotonic=observation.timestamp_monotonic,
             max_age=observation.max_age,
             source=observation.source,
-            quality=observation.quality,
+            quality=_with_status_reason(observation),
             provider_generation=self._provider_generation,
             clock_domain=observation.clock_domain,
             last_changed_monotonic=last_changed_monotonic,
