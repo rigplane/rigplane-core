@@ -13,6 +13,7 @@ from rigplane.backends.yaesu_cat.transport import CatCommandRejected
 from rigplane.exceptions import CommandError
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
+from rigplane.testing.timing import await_until
 from test_rigctld_wsjtx_split_mk2 import _client, _exchange
 
 
@@ -247,9 +248,8 @@ async def test_tcp_packet_waits_for_preceding_plain_mode(packet, base, target, i
 
 
 @pytest.mark.asyncio
-async def test_native_data_toggle_serializes_with_sideband_setter():
-    import asyncio
-
+@pytest.mark.timeout(10)
+async def test_native_data_toggle_serializes_with_sideband_setter(virtual_clock):
     radio, peer = make_radio()
     captured = asyncio.Event()
     release = asyncio.Event()
@@ -265,12 +265,22 @@ async def test_native_data_toggle_serializes_with_sideband_setter():
     radio._transport.query = AsyncMock(side_effect=pause_initial_read)
     toggle = asyncio.create_task(radio.set_data_mode(True))
     try:
-        await asyncio.wait_for(captured.wait(), 1)
+        await await_until(
+            captured.is_set,
+            timeout=5.0,
+            description="the data toggle to reach its initial mode read",
+        )
         sideband = asyncio.create_task(radio.set_mode("LSB"))
-        await asyncio.sleep(0)
+        await virtual_clock.elapse(0)
+        assert not sideband.done(), "the sideband setter must wait for the data toggle"
     finally:
         release.set()
-    await asyncio.wait_for(asyncio.gather(toggle, sideband), 2)
+    await await_until(
+        lambda: toggle.done() and sideband.done(),
+        timeout=5.0,
+        description="the toggle and sideband setters to settle",
+    )
+    await asyncio.gather(toggle, sideband)
     assert peer.modes == {0: "1", 1: "B"}
     assert peer.writes == ["MD0C;", "MD01;"]
 
