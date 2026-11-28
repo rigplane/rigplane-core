@@ -17,6 +17,7 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.profiles import get_radio_profile
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import Mode
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
@@ -102,9 +103,7 @@ async def _request(web, protocol, name, params):
                 + body
             )
             await writer.drain()
-            status, _headers, response = await asyncio.wait_for(
-                _read_http_response(reader), 2
-            )
+            status, _headers, response = await _read_http_response(reader)
             return status, json.loads(response)
         finally:
             writer.close()
@@ -123,18 +122,22 @@ async def _request(web, protocol, name, params):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize("name,params,expected,required", CASES)
 async def test_web_split_descriptor_writes_physical_tuple(
-    model, protocol, name, params, expected, required
+    virtual_clock: VirtualClock, model, protocol, name, params, expected, required
 ):
     async with _web_peer(model) as (web, peer, entries, executed, _rigctld):
         before = dict(peer.slots)
         status, result = await _request(web, protocol, name, params)
         assert status == (200 if protocol == "http" else None)
         assert result["ok"] is True
-        await asyncio.wait_for(executed.wait(), 2)
+        await await_until(
+            lambda: executed.is_set(),
+            description="command consumer to execute the split write",
+        )
         assert len(entries) == 1
         assert entries[0].command.name == name
         assert peer.slots["B"] == expected
@@ -143,6 +146,7 @@ async def test_web_split_descriptor_writes_physical_tuple(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize(
@@ -159,7 +163,7 @@ async def test_web_split_descriptor_writes_physical_tuple(
     ],
 )
 async def test_web_split_invalid_argument_never_queues_or_writes(
-    model, protocol, name, field, value
+    virtual_clock: VirtualClock, model, protocol, name, field, value
 ):
     params = (
         {"mode": 1, "filter_width": 2, "data": False}
@@ -183,11 +187,12 @@ async def test_web_split_invalid_argument_never_queues_or_writes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize("change", ["provider", "connection"])
 async def test_web_direct_frequency_currency_change_while_commander_queued_never_sets(
-    monkeypatch, model, protocol, change
+    virtual_clock: VirtualClock, monkeypatch, model, protocol, change
 ):
     async with _web_peer(model) as (web, peer, entries, _executed, rigctld):
         radio, _reader, _writer = rigctld
@@ -216,7 +221,10 @@ async def test_web_direct_frequency_currency_change_while_commander_queued_never
         ):
             reply = asyncio.create_task(_request(web, protocol, "set_vfo_freq", params))
             try:
-                await asyncio.wait_for(queued.wait(), 1)
+                await await_until(
+                    lambda: queued.is_set(),
+                    description="commander to queue the split write before the set",
+                )
                 assert radio._commander._queue.qsize() == 1
                 assert len(entries) == 1
                 if change == "provider":
@@ -224,7 +232,7 @@ async def test_web_direct_frequency_currency_change_while_commander_queued_never
                 else:
                     radio._civ_epoch += 1
                 release.set()
-                status, result = await asyncio.wait_for(reply, 2)
+                status, result = await reply
                 assert status == (500 if protocol == "http" else None)
                 assert result["ok"] is False
                 assert result["error"] == "command_failed"
@@ -243,6 +251,7 @@ async def test_web_direct_frequency_currency_change_while_commander_queued_never
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize(
@@ -250,7 +259,7 @@ async def test_web_direct_frequency_currency_change_while_commander_queued_never
     [(name, params, key) for name, params, _expected, keys in CASES for key in keys],
 )
 async def test_web_split_missing_profile_command_refuses_before_io(
-    model, protocol, name, params, missing
+    virtual_clock: VirtualClock, model, protocol, name, params, missing
 ):
     profile = get_radio_profile(model)
     commands = profile.command_map
@@ -281,10 +290,11 @@ async def test_web_split_missing_profile_command_refuses_before_io(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 async def test_web_select_after_rigctld_preservation_never_sets(
-    monkeypatch, model, protocol
+    virtual_clock: VirtualClock, monkeypatch, model, protocol
 ):
     async with _web_peer(model) as (web, peer, entries, executed, rigctld):
         radio, reader, writer = rigctld
@@ -292,11 +302,17 @@ async def test_web_select_after_rigctld_preservation_never_sets(
         read_done, release = _pause_mode_preservation(monkeypatch, radio)
         reply = asyncio.create_task(_exchange(writer, reader, b"X USB\n"))
         try:
-            await asyncio.wait_for(read_done.wait(), 1)
+            await await_until(
+                lambda: read_done.is_set(),
+                description="rigctld read to reach the preservation gate",
+            )
             status, result = await _request(web, protocol, "select_vfo", {"vfo": "B"})
             assert status == (200 if protocol == "http" else None)
             assert result["ok"] is True
-            await asyncio.wait_for(executed.wait(), 2)
+            await await_until(
+                lambda: executed.is_set(),
+                description="command consumer to execute the vfo selection",
+            )
             assert len(entries) == 1
             assert peer.selected == "B"
             release.set()
