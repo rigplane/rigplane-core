@@ -23,7 +23,9 @@ from rigplane.audio.route import AudioConfigSource
 from rigplane.profiles import RadioProfile
 from rigplane.runtime._control_phase import ControlPhaseRuntime, _session_reject_hint
 from rigplane.runtime import _control_phase as _control_phase_module
+from rigplane.runtime import radio as radio_runtime_module
 from rigplane.runtime import session_lifecycle as session_lifecycle_module
+from rigplane.runtime import startup_checks as startup_checks_module
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.runtime.session_lifecycle import (
     AttemptOutcome,
@@ -646,12 +648,25 @@ class TestReceiveCivPort:
         mt.queue_response(_build_status(0, 50003))
         mt.queue_response(_build_status(0, 50003))
 
-        # The 2.0 s deadline loop reads this module's clock; both zero
-        # statuses are already queued, so the return must cost no virtual
-        # time — the same "returns quickly" property, without the wall clock.
+        # The 2.0 s deadline loop reads this module's clock while the queued
+        # receives park on this loop's own timers: both follow the shared
+        # virtual clock. Driving it halfway to the 1.0 s bound must finish
+        # the call with no waiting. A regression that waits the deadline out
+        # (e.g. a lost early exit) leaves the task pending instead of hanging
+        # this test: the assert below then fails bounded, and the finally
+        # cancels the leftover task.
         virtual_clock.scope_to(monkeypatch, _control_phase_module)
         start = virtual_clock()
-        port = await radio._control_phase._receive_civ_port()
+        task = asyncio.ensure_future(radio._control_phase._receive_civ_port())
+        try:
+            await virtual_clock.elapse(0.5)
+            assert task.done()
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        port = task.result()
         elapsed = virtual_clock() - start
 
         assert port == 0
@@ -2170,6 +2185,12 @@ class TestStartupBusyLiveHolder:
         The second client raises the honest error after exactly four logins
         and never logs in again; the owner still holds its session.
         """
+        # The shared virtual clock for the lifecycle module below. It is
+        # deliberately NOT installed on the loop for the whole test: the
+        # owner connect and the simulator run on real loop timers, and only
+        # the lifecycle module's own clock and cooldown sleep are virtual.
+        # The window after the stop installs it briefly (see below).
+        clock = VirtualClock(start=1_000.0)
         sim = MockIcomRadio(single_owner=True, keepalive_hold_s=30.0)
         await sim.start()
         owner = IcomRadio(**self._client_args(sim))  # type: ignore[arg-type]
@@ -2187,7 +2208,7 @@ class TestStartupBusyLiveHolder:
             # run on the shared virtual clock, which moves only by the
             # cooldowns, so the starts are exactly +0/+0.5/+1.0/+1.5 s; the
             # sockets stay real.
-            VirtualClock(start=1_000.0).scope_to(monkeypatch, session_lifecycle_module)
+            clock.scope_to(monkeypatch, session_lifecycle_module)
             with (
                 patch.object(ControlPhaseRuntime, "_STATUS_REJECT_COOLDOWN", 0.5),
                 patch.object(
@@ -2207,12 +2228,22 @@ class TestStartupBusyLiveHolder:
             assert "stop one of them" not in message
             assert sim.login_count - logins_before == 4
             assert sim.busy_rejects - busy_before == 4
-            # None after the stop: the live-holder raise emitted DISCONNECTED
-            # before raising, so no task remains that could log in again.
-            # Confirm through the sim's real counters (real sockets) instead
-            # of a wall-clock wait — past one scaled cooldown, counts frozen.
+            # None after the stop: the live-holder path emits DISCONNECTED
+            # before raising, so no cooldown wait remains that could log in
+            # again. Hold the observation open 0.1 s past another full 0.5 s
+            # lifecycle cooldown on the shared virtual clock — briefly
+            # installed on the loop so the elapse also settles real socket
+            # delivery — then confirm through the sim's real counters that
+            # nothing logged in again. If a stray retry did, the counts move
+            # and the await_until below fails bounded instead of passing.
             assert second is not None
             assert second._session_lifecycle.state is LifecycleState.DISCONNECTED
+            loop = asyncio.get_running_loop()
+            clock.install(loop)
+            try:
+                await clock.elapse(0.6)
+            finally:
+                clock.uninstall(loop)
             await await_until(
                 lambda: (
                     sim.login_count - logins_before == 4
@@ -2742,7 +2773,7 @@ class _FakeSocket:
 class TestWifiBindBehavior:
     @pytest.mark.asyncio
     async def test_connect_uses_routed_local_bind_host_for_control_and_civ(
-        self,
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         radio = IcomRadio("192.168.2.1", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
@@ -2756,15 +2787,24 @@ class TestWifiBindBehavior:
         mt._udp_transport = object()
         fake_civ_transport._udp_transport = object()
 
+        # Every clock this connect reads lives in one of three modules: the
+        # control phase (deadlines, the 0.3 s handshake sleep), the startup
+        # readiness wait (deadline, poll sleep), and the radio itself
+        # (radio_ready's freshness check). Scoping all three to one shared
+        # virtual clock puts the readiness stamp below on exactly the clock
+        # its consumer reads, and drives the handshake sleep on virtual time
+        # instead of the wall. The loop itself stays real: the TX-arm and
+        # disconnect paths in this straight-line connect park on real loop
+        # timers with no concurrent driver, so installing the clock on the
+        # loop would freeze them instead of converting them.
+        clock = VirtualClock()
+        clock.scope_to(monkeypatch, _control_phase_module)
+        clock.scope_to(monkeypatch, startup_checks_module)
+        clock.scope_to(monkeypatch, radio_runtime_module)
+
         async def _mark_ready(_transport: object) -> int:
             radio._civ_stream_ready = True
-            # Loop time, not a wall-clock read: on this loop it is the same
-            # instant time.monotonic() returns, so radio_ready's freshness
-            # check during connect behaves exactly as before. A virtual
-            # install is deliberately avoided here — it would freeze the
-            # production 0.3 s handshake sleep below with nothing to
-            # elapse it.
-            radio._last_civ_data_received = asyncio.get_running_loop().time()
+            radio._last_civ_data_received = clock()
             return 0
 
         with (
@@ -2813,6 +2853,11 @@ class TestWifiBindBehavior:
             ),
         ):
             await radio.connect()
+
+        # The production 0.3 s handshake sleep ran on the shared virtual
+        # clock (recorded there, advancing it) rather than the wall: the
+        # readiness stamp above and radio_ready's freshness check shared it.
+        assert 0.3 in clock.sleeps
 
         assert probe_sock.connected == ("192.168.2.1", 50001)
         assert civ_sock.bound == ("192.168.2.194", 0)
