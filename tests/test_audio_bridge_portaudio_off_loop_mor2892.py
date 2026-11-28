@@ -33,6 +33,7 @@ from rigplane.audio.bridge import AudioBridge
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError
 
 from _portaudio_pool_helpers import drain_pool
+from rigplane.testing.timing import VirtualClock, await_until
 
 # The pool lives in usb_driver, so its warnings carry that logger name —
 # the shared pool's voice, whichever consumer submitted the stuck call.
@@ -217,27 +218,58 @@ async def test_playback_start_timeout_keeps_loop_free_and_fails_start(
 @pytest.mark.timeout(10)
 async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
     caplog: pytest.LogCaptureFixture,
+    virtual_clock: VirtualClock,
 ) -> None:
-    """A stuck TX-capture open must fail the bridge start, not the server."""
+    """A stuck TX-capture open must fail the bridge start, not the server.
+
+    On the shared virtual clock (MOR-4946): the old real 0.05 s budget
+    raced other PortAudio worker calls on a busy xdist worker, so a
+    different operation's warning landed first. Here the capture open
+    is proved entered before virtual time crosses its deadline, so the
+    only warning that can fire is its own.
+    """
+    from rigplane.audio.usb_driver import bounded_portaudio_pool
+
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
+    entered = threading.Event()
     backend = FakeAudioBackend([_RP_DEVICE])
-    backend.block_rx_open = gate.wait  # blocks a WORKER thread, never the loop
+
+    def _blocked_rx_open() -> None:
+        entered.set()
+        gate.wait()
+
+    backend.block_rx_open = _blocked_rx_open  # blocks a WORKER thread
     bridge = _make_bridge(backend)
+    before = bounded_portaudio_pool.inflight
 
     ticker = _Ticker()
     ticker_task = ticker.start()
+    task = asyncio.create_task(bridge.start())
     try:
-        started = time.monotonic()
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="capture open to reach its gate",
+        )
+        started = virtual_clock()
+        await virtual_clock.elapse(_TEST_TIMEOUT_S + 0.01)
         with pytest.raises(AudioCaptureOpenTimeoutError):
-            await bridge.start()
-        elapsed = time.monotonic() - started
+            await task
+        elapsed = virtual_clock() - started
     finally:
         await ticker.stop()
+        await virtual_clock.elapse(0.01)
         await ticker_task
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     assert ticker.progressed >= 3, (
         "event loop should keep making progress while the open is stuck"
+    )
+    assert elapsed == pytest.approx(_TEST_TIMEOUT_S + 0.01), (
+        "bridge start must fail at the virtual bound, not a real-time race"
     )
     assert elapsed < 0.5, "bridge start must fail within the bound (plus margin)"
     assert bridge.bridge_state == BridgeState.IDLE
@@ -249,7 +281,11 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
     # Release LAST: the abandoned open's late-handle close logs its own
     # warning, which must land after the assertions above (mor1438 shape).
     gate.set()
-    await drain_pool()
+    await await_until(
+        lambda: bounded_portaudio_pool.inflight == before,
+        timeout=5.0,
+        description="abandoned capture worker to drain",
+    )
 
 
 @pytest.mark.timeout(10)

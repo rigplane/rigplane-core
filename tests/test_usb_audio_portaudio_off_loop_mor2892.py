@@ -847,38 +847,78 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
 
 @pytest.mark.timeout(10)
 async def test_windows_selection_has_one_deadline_and_no_late_cache(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    monkeypatch: pytest.MonkeyPatch,
+    windows_selection: None,
+    virtual_clock: VirtualClock,
 ) -> None:
-    from rigplane.audio.usb_driver import audio_start_failure_reason
+    """One shared deadline for enumeration + mapping, on virtual time.
+
+    Enumeration burns 0.055 of the 0.08 budget on the virtual clock, then
+    the mapping blocks on a worker. A fresh per-stage budget would let
+    the mapping run another 0.08; the shared deadline must expire it at
+    0.08 total. No real sleep: the old ``time.monotonic() - started <
+    0.12`` around a real 0.055 s sleep measured 0.168 s on a busy xdist
+    worker (MOR-4946).
+    """
+    from rigplane.audio.usb_driver import (
+        audio_start_failure_reason,
+        bounded_portaudio_pool,
+    )
 
     gate = threading.Event()
-    driver, backend = _make_driver(capture_open_timeout=0.08)
+    entered = threading.Event()
+    backend = FakeAudioBackend(_fake_devices())
+    driver = UsbAudioDriver(
+        backend=backend,
+        capture_open_timeout=0.08,
+        monotonic=virtual_clock,
+    )
     driver.set_serial_port("COM3")
     devices = _fake_devices()
+    before = bounded_portaudio_pool.inflight
 
     def delayed_list():
-        time.sleep(0.055)
+        virtual_clock.advance(0.055)
         return devices
 
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     original = driver._select_topology_devices
 
     def delayed_mapping(*args):
+        entered.set()
         gate.wait()
         return original(*args)
 
     monkeypatch.setattr(driver, "_select_topology_devices", delayed_mapping)
-    started = time.monotonic()
+    started = virtual_clock()
+    task = asyncio.create_task(driver.start_rx(lambda _frame: None))
     try:
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="topology mapping to reach its gate",
+        )
+        assert virtual_clock() - started == pytest.approx(0.055)
+        await virtual_clock.elapse(0.026)
         with pytest.raises(AudioCaptureOpenTimeoutError) as raised:
-            await driver.start_rx(lambda _frame: None)
-        assert time.monotonic() - started < 0.12
+            await task
+        # One deadline: 0.055 enumeration + 0.026 into the mapping crosses
+        # the single 0.08 budget, well under a fresh-budget 0.055 + 0.08.
+        assert virtual_clock() - started == pytest.approx(0.081)
+        assert virtual_clock() - started < 0.12
         assert audio_start_failure_reason(raised.value) == "open_timeout"
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
     finally:
         gate.set()
-        await drain_pool()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="abandoned mapping worker to drain",
+        )
     assert driver.selected_rx_device is None
 
 
