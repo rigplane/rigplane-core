@@ -13,13 +13,13 @@ import asyncio
 import json
 import statistics
 import sys
-import time
 from pathlib import Path
 
 import pytest
 from aiohttp import ClientSession
 
 from rigplane.commands import parse_civ_frame
+from rigplane.testing.timing import VirtualClock
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial.civ_serial import ScopeSource
 from rigplane_testkit.serial.endpoints import TcpEndpoint
@@ -182,20 +182,26 @@ async def test_fake_starts_in_the_profile_state() -> None:
         writer.close()
 
 
-async def test_replies_arrive_after_the_profile_latency() -> None:
+@pytest.mark.timeout(30)
+async def test_replies_arrive_after_the_profile_latency(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = ic7300_profile_fake()
     reader, writer = await fake.opener(url="socket://p", baudrate=19200)
     try:
-        started = time.monotonic()
+        started = virtual_clock()
         writer.write(IDENTITY)
         await writer.drain()
-        assert await _read_frames(reader, 0.015) == []  # nothing before ~30 ms
-        frame = await asyncio.wait_for(reader.readuntil(b"\xfd"), 1.0)
-        elapsed = time.monotonic() - started
+        pending = asyncio.create_task(reader.readuntil(b"\xfd"))
+        await virtual_clock.elapse(0.015)
+        assert not pending.done()  # nothing before ~30 ms
+        await virtual_clock.elapse(0.03)
+        assert pending.done()  # the profile latency has passed
+        frame = bytes(pending.result())
     finally:
         writer.close()
-    assert bytes(frame) == _recorded_reply(IDENTITY.hex())
-    assert 0.025 <= elapsed < 0.25
+    assert frame == _recorded_reply(IDENTITY.hex())
+    assert 0.025 <= virtual_clock() - started < 0.25
 
 
 async def test_latency_keeps_pipelined_replies_in_request_order() -> None:
@@ -278,6 +284,33 @@ async def _stream_sweeps(reader, seconds: float) -> list[tuple[float, bytes]]:
     return packets
 
 
+async def _read_ready(reader) -> list[bytes]:
+    """Every complete frame already delivered, without waiting for more."""
+    frames: list[bytes] = []
+    while True:
+        pending = asyncio.create_task(reader.readuntil(b"\xfd"))
+        await asyncio.sleep(0)
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            return frames
+        frames.append(bytes(pending.result()))
+
+
+async def _stream_sweeps_virtual(
+    reader, clock: VirtualClock, seconds: float
+) -> list[tuple[float, bytes]]:
+    """Wave packets delivered over ``seconds`` of virtual time."""
+    packets: list[tuple[float, bytes]] = []
+    end = clock() + seconds
+    while clock() < end:
+        await clock.elapse(min(0.05, end - clock()))
+        for frame in await _read_ready(reader):
+            if frame.startswith(WAVE_PREFIX):
+                packets.append((clock(), frame))
+    return packets
+
+
 async def test_wave_output_streams_the_recorded_sweeps_at_the_recorded_cadence() -> (
     None
 ):
@@ -331,17 +364,20 @@ async def test_a_link_without_a_baud_streams_the_scope() -> None:
         writer.close()
 
 
-async def test_usb_vanish_ends_the_stream() -> None:
+@pytest.mark.timeout(30)
+async def test_usb_vanish_ends_the_stream(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = ic7300_profile_fake(baud=115200)
     reader, writer = await fake.opener(url="socket://p", baudrate=115200)
     try:
         writer.write(bytes.fromhex("fefe94e0271101fd"))
         await writer.drain()
-        assert await _stream_sweeps(reader, 0.4)
+        assert await _stream_sweeps_virtual(reader, virtual_clock, 0.4)
         fake.usb_vanish()
-        await asyncio.sleep(0.05)  # the vanish lands on the next loop turn
+        await virtual_clock.elapse(0.0)  # the vanish lands on the next loop turn
         with pytest.raises(OSError):
-            await asyncio.wait_for(reader.readuntil(b"\xfd"), 0.5)
+            await reader.readuntil(b"\xfd")
     finally:
         writer.close()
 
@@ -398,21 +434,24 @@ async def test_native_handlers_answer_the_recorded_bytes(request_hex: str) -> No
     assert reply == _recorded_reply(request_hex)
 
 
-async def _loop_errors_during(seconds: float, body) -> list[dict]:
-    """Run ``body`` and wait ``seconds``; return what the loop's handler caught."""
+async def _loop_errors_during(clock: VirtualClock, seconds: float, body) -> list[dict]:
+    """Run ``body`` and elapse ``seconds``; return what the loop's handler caught."""
     loop = asyncio.get_running_loop()
     caught: list[dict] = []
     previous = loop.get_exception_handler()
     loop.set_exception_handler(lambda _loop, context: caught.append(context))
     try:
         await body()
-        await asyncio.sleep(seconds)
+        await clock.elapse(seconds)
     finally:
         loop.set_exception_handler(previous)
     return caught
 
 
-async def test_closing_with_a_reply_pending_tears_down_cleanly() -> None:
+@pytest.mark.timeout(30)
+async def test_closing_with_a_reply_pending_tears_down_cleanly(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = ic7300_profile_fake()
     reader, writer = await fake.opener(url="socket://p", baudrate=19200)
 
@@ -420,11 +459,14 @@ async def test_closing_with_a_reply_pending_tears_down_cleanly() -> None:
         writer.write(IDENTITY)
         writer.close()  # before the 30 ms reply is due
 
-    assert await _loop_errors_during(0.12, body) == []
+    assert await _loop_errors_during(virtual_clock, 0.12, body) == []
     assert await reader.read() == b""  # EOF, and the late reply never arrived
 
 
-async def test_a_tcp_client_leaving_with_a_reply_pending_tears_down_cleanly() -> None:
+@pytest.mark.timeout(30)
+async def test_a_tcp_client_leaving_with_a_reply_pending_tears_down_cleanly(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = ic7300_profile_fake()
     endpoint = TcpEndpoint(fake)
     await endpoint.start()
@@ -437,27 +479,33 @@ async def test_a_tcp_client_leaving_with_a_reply_pending_tears_down_cleanly() ->
             await client.drain()
             client.close()
 
-        assert await _loop_errors_during(0.15, body) == []
+        assert await _loop_errors_during(virtual_clock, 0.15, body) == []
     finally:
         await endpoint.stop()
 
 
-async def test_repeating_wave_enable_never_restarts_a_running_sweep() -> None:
+@pytest.mark.timeout(30)
+async def test_repeating_wave_enable_never_restarts_a_running_sweep(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = ic7300_profile_fake(baud=115200)
     reader, writer = await fake.opener(url="socket://p", baudrate=115200)
     _, other = await fake.opener(url="socket://p", baudrate=115200)
     enable = bytes.fromhex("fefe94e0271101fd")
     try:
         writer.write(enable)
-
-        async def repeat() -> None:
-            for turn in range(14):  # every 100 ms: shorter than one 219 ms sweep
-                await asyncio.sleep(0.1)
-                (writer if turn % 2 else other).write(enable)
-
-        repeater = asyncio.create_task(repeat())
-        packets = await _stream_sweeps(reader, 1.5)
-        await repeater
+        await writer.drain()
+        packets: list[tuple[float, bytes]] = []
+        for turn in range(14):  # every 100 ms: shorter than one 219 ms sweep
+            await virtual_clock.elapse(0.1)
+            (writer if turn % 2 else other).write(enable)
+            for frame in await _read_ready(reader):
+                if frame.startswith(WAVE_PREFIX):
+                    packets.append((virtual_clock(), frame))
+        await virtual_clock.elapse(0.1)
+        for frame in await _read_ready(reader):
+            if frame.startswith(WAVE_PREFIX):
+                packets.append((virtual_clock(), frame))
     finally:
         writer.close()
         other.close()
