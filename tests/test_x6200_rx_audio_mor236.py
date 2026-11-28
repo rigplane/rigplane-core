@@ -31,6 +31,7 @@ from rigplane.backends.config import SerialBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.backends.ic705.serial import Ic705SerialRadio
 from rigplane.exceptions import CommandError
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.types import AudioCodec
 from rigplane.web.handlers import AudioBroadcaster
 from rigplane.web.protocol import AUDIO_CODEC_PCM16, AUDIO_HEADER_SIZE
@@ -196,14 +197,19 @@ async def test_usb_driver_rx_mono_capture_feeds_callback() -> None:
     assert not driver.rx_running
 
 
-@pytest.mark.asyncio
-async def test_x6200_serial_capture_feeds_broadcaster() -> None:
+@virtual_clock
+async def test_x6200_serial_capture_feeds_broadcaster(clock: VirtualClock) -> None:
     """End-to-end: X6200 mono capture reaches a broadcaster client queue.
 
     Uses the real ``Ic705SerialRadio`` resolved against the X6200 profile so
     the RX channel count is whatever the profile produces. With the mono
     backend, a regression back to a stereo codec would raise inside
     ``start_audio_rx_opus`` and the client would receive no frames.
+
+    Runs on the shared virtual clock (MOR-4075): the frame reaches the
+    client queue through the background relay task, so the test waits for
+    that real event with ``await_until`` instead of a wall-clock
+    ``asyncio.wait_for`` bound.
     """
     backend = _MonoUsbAudioBackend()
     audio_driver = UsbAudioDriver(serial_port=None, backend=backend)
@@ -221,7 +227,12 @@ async def test_x6200_serial_capture_feeds_broadcaster() -> None:
         assert len(backend.rx_streams) == 1, "RX capture did not open"
         pcm_frame = b"\xab\xcd" * 480
         backend.rx_streams[0].inject_frame(pcm_frame)
-        web_frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+        await await_until(
+            lambda: not queue.empty(),
+            timeout=5.0,
+            description="the injected frame to reach the broadcaster client queue",
+        )
+        web_frame = queue.get_nowait()
         assert web_frame[1] == AUDIO_CODEC_PCM16
         assert web_frame[AUDIO_HEADER_SIZE:] == pcm_frame
     finally:
