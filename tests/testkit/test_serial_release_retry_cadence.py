@@ -43,6 +43,7 @@ import logging
 import re
 from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypeVar
 
 import pytest
@@ -129,10 +130,15 @@ def _virtual_backend_time(
             civ_serial_module,
             authority_module,
             effect_lane_module,
-            state_store_module,
         ):
             clock.scope_to(scoped, module)
             scoped.setattr(module, "asyncio", asyncio)
+        # rigplane.core.state_store imports time but has no asyncio name, so
+        # scope_to (which sets both) would raise AttributeError here. Scope
+        # only its time view onto the shared clock instead; the module reads
+        # nothing else from time (FreshnessClock.now/advance use monotonic
+        # only), and it keeps the real asyncio (which it never imported).
+        scoped.setattr(state_store_module, "time", SimpleNamespace(monotonic=clock))
         yield
 
 
@@ -201,17 +207,27 @@ async def _poll_loop(radio: Ic7300SerialRadio, stop: asyncio.Event) -> None:
 
 
 class _AttemptRecorder(logging.Handler):
-    """Stamp authority release-attempt records with the virtual clock."""
+    """Stamp authority release-attempt records with the virtual clock.
 
-    def __init__(self, clock: VirtualClock) -> None:
+    Each record also captures the authority's provider generation at emission:
+    ``elapse`` can settle an attempt log and the subsequent provider retirement
+    without advancing the clock, so a later sample at the same timestamp would
+    misjudge an attempt that was valid when logged. Judging each attempt by
+    the generation live at its own emission keeps that ordering.
+    """
+
+    def __init__(
+        self, clock: VirtualClock, current_generation: Callable[[], int | None]
+    ) -> None:
         super().__init__(level=logging.INFO)
         self._clock = clock
-        self.records: list[tuple[float, str]] = []
+        self._current_generation = current_generation
+        self.records: list[tuple[float, int | None, str]] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         message = record.getMessage()
         if message.startswith(_ATTEMPT_PREFIX):
-            self.records.append((self._clock(), message))
+            self.records.append((self._clock(), self._current_generation(), message))
 
 
 def _attempt_id(message: str) -> int | None:
@@ -300,7 +316,10 @@ async def test_release_retry_cadence_bounded_across_silent_link_down(
 
         radio._stop_serial_audio_driver = _recording_stop_audio  # type: ignore[method-assign]
 
-        recorder = _AttemptRecorder(virtual_clock)
+        recorder = _AttemptRecorder(
+            virtual_clock,
+            lambda: composition.authority.snapshot_nowait().provider_generation,
+        )
         authority_logger = logging.getLogger(_AUTHORITY_LOGGER)
         authority_logger.addHandler(recorder)
         stop = asyncio.Event()
@@ -352,15 +371,15 @@ async def test_release_retry_cadence_bounded_across_silent_link_down(
                     )
 
             window_attempts = [
-                (stamp, message)
-                for stamp, message in recorder.records
+                (stamp, generation, message)
+                for stamp, generation, message in recorder.records
                 if window_start <= stamp <= window_end
             ]
             attempt_ids = sorted(
                 {
                     attempt_id
                     for attempt_id in (
-                        _attempt_id(message) for _, message in window_attempts
+                        _attempt_id(message) for _, _, message in window_attempts
                     )
                     if attempt_id is not None
                 }
@@ -387,12 +406,13 @@ async def test_release_retry_cadence_bounded_across_silent_link_down(
             ]
 
             # Desired bound, part 1 (MOR-3300): no release attempt while the
-            # provider is unavailable. Each in-window attempt is judged against
-            # the latest generation sample at or before its stamp.
-            for stamp, message in window_attempts:
-                prior = [gen for at, gen in samples if at <= stamp]
-                assert prior and prior[-1] is not None, (
-                    f"release attempt logged while the provider was sampled "
+            # provider is unavailable. Each in-window attempt is judged by the
+            # generation captured live at its own log emission, not by a later
+            # sample at the same virtual timestamp (a same-stamp retirement
+            # settles after the log without advancing the clock).
+            for stamp, generation, message in window_attempts:
+                assert generation is not None, (
+                    f"release attempt logged while the provider was "
                     f"unavailable: {message!r} at window+"
                     f"{stamp - window_start:.2f}s"
                 )
@@ -416,7 +436,7 @@ async def test_release_retry_cadence_bounded_across_silent_link_down(
             assert len(teardown_samples) == 1, (
                 f"link-down did not reach audio teardown exactly once: {teardown_samples}"
             )
-            evidence_lines = [message for _, message in window_attempts]
+            evidence_lines = [message for _, _, message in window_attempts]
             shown = (
                 evidence_lines
                 if len(evidence_lines) <= 6
