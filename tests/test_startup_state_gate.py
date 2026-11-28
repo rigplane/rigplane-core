@@ -4765,6 +4765,80 @@ async def test_station_survives_ftx1_mode_zero(
         await fake.stop()
 
 
+def _mode_quality(server: WebServer) -> list[str]:
+    return list(server.build_public_state()["fieldStatus"]["main.mode"]["quality"])
+
+
+@pytest.mark.asyncio
+async def test_ftx1_unknown_mode_field_status_names_the_reason_until_a_valid_read() -> (
+    None
+):
+    from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
+    from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE
+
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
+    fake._mode_code = "0"
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            assert server.command_state_store.field(_MAIN_MODE).value == "UNKNOWN"
+            assert server.build_public_state()["main"]["mode"] == "UNKNOWN"
+            assert UNKNOWN_MODE_CODE in _mode_quality(server)
+
+            fake._mode_code = "2"
+            assert await await_until(
+                lambda: server.command_state_store.field(_MAIN_MODE).value == "USB",
+                timeout=10.0,
+            )
+            assert UNKNOWN_MODE_CODE not in _mode_quality(server)
+            assert server.build_public_state()["main"]["mode"] == "USB"
+    finally:
+        await fake.stop()
+
+
+def test_civ_unassigned_mode_byte_satisfies_startup_with_the_reason() -> None:
+    """An IC-7300 answering an unassigned CI-V mode byte (0x0A) still starts.
+
+    The mode path counts as observed for the start-up gate, the state shows
+    ``UNKNOWN`` with the ``unknown_mode_code`` reason, and a later valid
+    mode answer clears the reason.
+    """
+
+    from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE
+
+    radio = IcomRadio("192.168.1.100", model="IC-7300")
+    server = WebServer(radio, _gated_config())
+    scheduler = _acquisition_scheduler(server)
+    assert scheduler is not None
+    assert MODE in scheduler.unobserved_startup_paths(())
+    store_mode = FieldPath.active("0", "freq_mode", "mode")
+
+    def mode_answer(raw: int) -> None:
+        radio._civ_runtime._apply_state_store_observations(
+            CivFrame(
+                to_addr=0xE0,
+                from_addr=0x94,
+                command=0x04,
+                sub=None,
+                data=bytes([raw, 0x01]),
+            )
+        )
+
+    mode_answer(0x0A)
+    assert MODE not in scheduler.unobserved_startup_paths(
+        _observed_paths(server, scheduler)
+    )
+    field = server.command_state_store.field(store_mode)
+    assert field.value == "UNKNOWN"
+    assert UNKNOWN_MODE_CODE in field.quality
+
+    mode_answer(0x01)
+    field = server.command_state_store.field(store_mode)
+    assert field.value == "USB"
+    assert UNKNOWN_MODE_CODE not in field.quality
+
+
 @pytest.mark.asyncio
 async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> None:
     from rigplane.rigctld.contract import ClientSession, HamlibError, RigctldConfig

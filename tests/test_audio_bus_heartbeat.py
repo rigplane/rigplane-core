@@ -8,7 +8,6 @@ liveness becomes observable. Purely additive observability — no watchdog.
 from __future__ import annotations
 
 import json
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,7 +15,7 @@ import pytest
 
 from rigplane.audio import AudioPacket
 from rigplane.audio_bus import AudioBus
-from rigplane.testing.timing import ManualClock
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 
 
@@ -69,32 +68,43 @@ def test_heartbeat_is_none_before_any_packet(bus):
     assert bus.stats["last_rx_frame_monotonic"] is None
 
 
-def test_gap_placeholders_do_not_advance_real_frame_heartbeat(bus):
-    clock = ManualClock(start=1000.0)
-    bus._monotonic = clock
+@pytest.mark.timeout(5)
+async def test_gap_placeholders_do_not_advance_real_frame_heartbeat(
+    mock_radio, virtual_clock: VirtualClock
+):
+    # Branch re-arm intent (MOR-4921): gap (None) packets never stamp the
+    # real-frame heartbeat. Rewritten in main's virtual-clock style: the
+    # shared virtual_clock fixture, no private clock, no time.monotonic.
+    bus = AudioBus(mock_radio, monotonic=virtual_clock)
+    t0 = virtual_clock.now
     bus._on_opus_packet(None)
     assert bus.last_rx_frame_monotonic is None
     bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=1, data=b"real"))
-    assert bus.last_rx_frame_monotonic == clock()
-    clock.advance(1.0)
+    assert bus.last_rx_frame_monotonic == t0
+    virtual_clock.advance(1.0)
     bus._on_opus_packet(None)
-    assert bus.last_rx_frame_monotonic == 1000.0
+    assert bus.last_rx_frame_monotonic == t0
 
 
-async def test_heartbeat_stamps_and_advances_on_each_packet(bus, mock_radio):
+@pytest.mark.timeout(5)
+async def test_heartbeat_stamps_and_advances_on_each_packet(
+    mock_radio, virtual_clock: VirtualClock
+):
+    bus = AudioBus(mock_radio, monotonic=virtual_clock)
     sub = bus.subscribe(name="s1")
     await sub.start()
 
-    before = time.monotonic()
+    t0 = virtual_clock.now
     bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=1, data=b"a"))
     first = bus.last_rx_frame_monotonic
-    after = time.monotonic()
-    assert first is not None
-    assert before <= first <= after
+    assert first == t0
 
+    virtual_clock.advance(0.5)
     bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=2, data=b"b"))
     second = bus.last_rx_frame_monotonic
     assert second is not None
+    assert first is not None
+    assert second == t0 + 0.5
     assert second >= first
     assert bus.stats["last_rx_frame_monotonic"] == second
 
