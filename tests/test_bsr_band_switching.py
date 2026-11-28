@@ -12,7 +12,6 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +28,7 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rig_loader import load_rig
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import CivFrame, Mode, bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -114,6 +114,7 @@ def _make_poller(
     radio: MagicMock,
     events: list | None = None,
     model: str = "IC-7610",
+    clock: Callable[[], float] | None = None,
 ) -> RadioPoller:
     state = RadioState()
     poller = RadioPoller(
@@ -124,6 +125,7 @@ def _make_poller(
         if events is not None
         else None,
         radio_state=state,
+        **({"clock": clock} if clock is not None else {}),
     )
     return poller
 
@@ -143,8 +145,8 @@ def _bsr_response_frame(
     )
 
 
-def _bootstrap_selected_unselected(poller: RadioPoller) -> None:
-    observed_at = time.monotonic()
+def _bootstrap_selected_unselected(poller: RadioPoller, *, now: float) -> None:
+    observed_at = now
     source = SourceMetadata(
         source="poll_response",
         provider="test",
@@ -208,18 +210,25 @@ class TestSetBandBSRRecall:
         radio.set_mode.assert_awaited_once_with("USB", 1)
 
     @pytest.mark.asyncio
-    async def test_bsr_recall_updates_state(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_bsr_recall_updates_state(self, virtual_clock: VirtualClock) -> None:
         """BSR recall should update StateStore and legacy RadioState immediately."""
         radio = _make_radio(model="IC-7300")
         freq_bcd = b"\x00\x70\x20\x07\x00"  # 7207000 in BCD
         bsr_resp = _bsr_response_frame(0x03, 0x01, freq_bcd, 0x00, 0x01)
         radio.send_civ = AsyncMock(return_value=bsr_resp)
 
-        poller = _make_poller(radio, model="IC-7300")
-        _bootstrap_selected_unselected(poller)
+        poller = _make_poller(radio, model="IC-7300", clock=virtual_clock)
+        _bootstrap_selected_unselected(poller, now=virtual_clock())
         snapshot_before = poller._state_store.snapshot()  # noqa: SLF001
 
-        await poller._execute(SetBand(band=3))  # noqa: SLF001
+        # The BSR path paces set_freq/set_mode with a gap sleep; on the
+        # virtual loop that sleep only fires when the clock moves.
+        execute_task = asyncio.ensure_future(
+            poller._execute(SetBand(band=3))  # noqa: SLF001
+        )
+        await virtual_clock.elapse(poller._gap + 0.5)  # noqa: SLF001
+        await execute_task
 
         snapshot_after = poller._state_store.snapshot()  # noqa: SLF001
         assert snapshot_after.state_revision > snapshot_before.state_revision
@@ -241,18 +250,27 @@ class TestSetBandBSRRecall:
         assert poller._radio_state.main.mode == "LSB"  # noqa: SLF001
 
     @pytest.mark.asyncio
-    async def test_bsr_readback_stages_until_initial_pair_is_complete(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_bsr_readback_stages_until_initial_pair_is_complete(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         radio = _make_radio(model="IC-7300")
         freq_bcd = b"\x00\x70\x20\x07\x00"  # 7207000 in BCD
         radio.send_civ = AsyncMock(
             return_value=_bsr_response_frame(0x03, 0x01, freq_bcd, 0x00, 0x01)
         )
-        poller = _make_poller(radio, model="IC-7300")
+        poller = _make_poller(radio, model="IC-7300", clock=virtual_clock)
 
-        await poller._execute(SetBand(band=3))  # noqa: SLF001
+        # The BSR path paces set_freq/set_mode with a gap sleep; on the
+        # virtual loop that sleep only fires when the clock moves.
+        execute_task = asyncio.ensure_future(
+            poller._execute(SetBand(band=3))  # noqa: SLF001
+        )
+        await virtual_clock.elapse(poller._gap + 0.5)  # noqa: SLF001
+        await execute_task
 
         assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
-        observed_at = time.monotonic()
+        observed_at = virtual_clock()
         source = SourceMetadata(
             source="poll_response",
             provider="test",
@@ -792,6 +810,7 @@ class TestSetBandProductionComposition:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
         ("model", "band", "expected_hz", "expected_mode"),
         [
@@ -804,7 +823,12 @@ class TestSetBandProductionComposition:
         ],
     )
     async def test_icom_bsr_miss_fallback_reaches_wire_and_radio_state(
-        self, model: str, band: int, expected_hz: int, expected_mode: str
+        self,
+        virtual_clock: VirtualClock,
+        model: str,
+        band: int,
+        expected_hz: int,
+        expected_mode: str,
     ) -> None:
         profile = resolve_radio_profile(model=model)
         hardware = _FakeIcomHardware(profile.civ_addr)
@@ -813,6 +837,7 @@ class TestSetBandProductionComposition:
         radio._ctrl_transport = hardware  # noqa: SLF001
         radio._connected = True  # noqa: SLF001
         radio._civ_get_timeout = 0.5  # noqa: SLF001
+        radio._civ_min_interval = 0.0  # noqa: SLF001  # MOR-4075: no hardware pacing sleep on fake transport
         # MOR-3591 (#4415): plain 0x05/0x06 writes on a dual-receiver
         # profile (IC-9700) are admitted only for the selected receiver.
         # The connect flow learns it from the radio's 0x07 0xD2 answer;
@@ -820,7 +845,10 @@ class TestSetBandProductionComposition:
         observe_selected_receiver(radio, 0)
         srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
         poller = RadioPoller(
-            radio, srv.command_queue, state_store=srv.command_state_store
+            radio,
+            srv.command_queue,
+            state_store=srv.command_state_store,
+            clock=virtual_clock,
         )
         radio._civ_runtime.start_pump()  # noqa: SLF001
 
@@ -832,15 +860,15 @@ class TestSetBandProductionComposition:
 
         consumer = asyncio.create_task(drain_one())
         try:
-            writer = await asyncio.wait_for(
-                _post_json(
-                    srv,
-                    "/api/v1/commands",
-                    {"id": "bsr-miss", "name": "set_band", "params": {"band": band}},
-                ),
-                timeout=10.0,
+            # Completion is event-driven (queue entry → poller → CI-V pump),
+            # so no wall-clock timeout: the @pytest.mark.timeout watchdog
+            # above bounds a stuck run instead.
+            writer = await _post_json(
+                srv,
+                "/api/v1/commands",
+                {"id": "bsr-miss", "name": "set_band", "params": {"band": band}},
             )
-            await asyncio.wait_for(consumer, timeout=10.0)
+            await consumer
             assert writer.response_status == 200
             assert writer.response_body["ok"] is True
             assert writer.response_body["result"] == {"band": band}
@@ -860,12 +888,15 @@ class TestSetBandProductionComposition:
 
             # What the radio itself reports afterwards: its echo of the new
             # frequency and mode went through the real CI-V receive path.
-            async with asyncio.timeout(5.0):
-                while True:
-                    vfo = radio.radio_state.main.vfo_a  # type: ignore[union-attr]
-                    if vfo.freq_hz == expected_hz and vfo.mode == expected_mode:
-                        break
-                    await asyncio.sleep(0.01)
+            def _settled_on_fallback() -> bool:
+                vfo = radio.radio_state.main.vfo_a  # type: ignore[union-attr]
+                return bool(vfo.freq_hz == expected_hz and vfo.mode == expected_mode)
+
+            await await_until(
+                _settled_on_fallback,
+                timeout=30.0,
+                description="radio state settles on the fallback freq/mode",
+            )
         finally:
             consumer.cancel()
             await asyncio.gather(consumer, return_exceptions=True)
