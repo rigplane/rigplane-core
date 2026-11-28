@@ -29,6 +29,7 @@ from rigplane.radio import IcomRadio
 from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import webrtc_available
+from rigplane.ws import WS_OP_BINARY
 
 
 class _FakeWriter:
@@ -216,7 +217,7 @@ async def test_full_session_negotiates_control_scope_audio() -> None:
     # A real SCTP/DTLS event over loopback: await it, never sleep the wall clock.
     await await_until(
         lambda: all(c.is_alive() for c in client_conn.values()),
-        timeout=15.0,
+        timeout=10.0,
         description="all three data channels open",
     )
 
@@ -245,22 +246,52 @@ async def test_full_session_negotiates_control_scope_audio() -> None:
     # A real frame over the negotiated session: await it, never sleep the wall clock.
     await await_until(
         lambda: list(control_hello) or None,
-        timeout=10.0,
+        timeout=5.0,
         description="control hello over the negotiated session",
     )
     hello = json.loads(control_hello[0])
     assert hello["type"] == "hello"
 
     # scope + audio: client→server frames must reach the server-side seam.
-    # We can observe arrival via the server session's wrapped connections by
-    # driving traffic and confirming the channels stay open under load.
+    # Neither handler fires an observable for these payloads (ScopeHandler
+    # consumes binary via recv() but only acts on text; AudioHandler drops
+    # TX audio while TX is idle), so their shared seam is arrival in the
+    # server-side connection queue, whatever the handler then does with the
+    # frame. Record every queued frame behind the handlers' backs: the
+    # handlers are already blocked in recv(), so wrapping recv() itself
+    # would miss exactly the frames the pending calls consume.
+    manager = server._webrtc_sessions  # type: ignore[union-attr]
+    session = manager._sessions[session_id]  # noqa: SLF001
+    # All three attaches must be served before the recorders go on: a scope
+    # or audio attach still in flight would otherwise miss its recorder.
+    await await_until(
+        lambda: len(session.controller_owners) >= 3,
+        timeout=10.0,
+        description="scope and audio attaches served",
+    )
+    arrived: list[tuple[int, bytes]] = []
+    for _server_conn in session.controller_owners:
+        _put = _server_conn._queue.put_nowait  # noqa: SLF001
+
+        def _recording_put(item: Any, *, _put: Any = _put) -> None:
+            if isinstance(item, tuple):
+                arrived.append((item[0], item[1]))
+            _put(item)
+
+        _server_conn._queue.put_nowait = _recording_put  # type: ignore[method-assign]  # noqa: SLF001
     await scope_conn.send_binary(b"\xaa\xbb")
     await audio_conn.send_binary(b"\x01\x02\x03\x04")
-    # Let the loop flush the in-flight SCTP datagrams. Plain zero-yields
-    # pump callbacks without reading the wall clock; liveness below is the
-    # assertion, as before.
-    for _ in range(10):
-        await asyncio.sleep(0)
+    # Both exact binary payloads must reach the server-side handler seam:
+    # delayed delivery stalls here instead of passing early, and dropped
+    # delivery fails the test instead of tearing down unexercised.
+    await await_until(
+        lambda: (
+            (WS_OP_BINARY, b"\xaa\xbb") in arrived
+            and (WS_OP_BINARY, b"\x01\x02\x03\x04") in arrived
+        ),
+        timeout=10.0,
+        description="scope and audio binary frames at the server-side seam",
+    )
     assert scope_conn.is_alive()
     assert audio_conn.is_alive()
 
