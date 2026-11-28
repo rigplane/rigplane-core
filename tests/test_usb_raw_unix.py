@@ -174,18 +174,34 @@ async def test_coreaudio_timeout_is_unavailable_without_blocking_loop(
 ) -> None:
     """A stuck CoreAudio load ends unavailable without stalling the loop.
 
-    Virtual-clock (MOR-4075): the 0.15 s production bound elapses on a real
-    pool worker (``run_bounded_sync`` parks that thread in a real wait, which
-    no virtual ``elapse`` can fire), so the test awaits it as a real event
-    with ``await_until`` instead of ``asyncio.wait_for``. The loader reaching
-    its block and the bounded read settling are worker-thread events awaited
-    the same way; ``inline_threads=False`` keeps those thread hops real so a
-    blocking gate inlined onto the loop thread can never wedge it. Every
-    assertion keeps its meaning: empty audio devices, the ``TimeoutError``
-    unavailable entry, and ``inflight`` still counting the abandoned call.
+    Virtual-clock (MOR-4075): both modules on the deadline path read the
+    shared clock — ``scope_to`` points ``usb_driver`` (the pool's bounded
+    wait) at it, and the same views reach ``_usb_raw_macos`` (the capture
+    deadline, which imports ``time`` but not ``asyncio``) through the probe
+    pattern from ``test_radio_poller_coverage``. A reader descheduled past
+    the real 0.15 s can therefore no longer shrink ``remaining`` to zero
+    before the CoreAudio call is even submitted: the deadline only moves
+    when the test advances it. The pool worker itself parks in a real OS
+    wait no virtual ``elapse`` can fire, so the loader reaching its block
+    and the bounded read settling are awaited as real worker-thread events
+    with ``await_until`` (original 2 s / 1 s bounds kept), with
+    ``clock.elapse`` moving virtual time past the production deadline in
+    between so the wait bound and the post-wait deadline check agree.
+    ``inline_threads=False`` keeps those thread hops real so a blocking
+    gate inlined onto the loop thread can never wedge it. Every assertion
+    keeps its meaning: empty audio devices, the ``TimeoutError`` unavailable
+    entry, and ``inflight`` still counting the abandoned call.
     """
+    from types import SimpleNamespace
+
     from rigplane.audio import _usb_raw_macos as raw
+    from rigplane.audio import usb_driver
     from rigplane.audio.usb_driver import bounded_portaudio_pool
+
+    clock.scope_to(monkeypatch, usb_driver)
+    probe = SimpleNamespace(time=None, asyncio=None)
+    clock.scope_to(monkeypatch, probe)
+    monkeypatch.setattr(raw, "time", probe.time)
 
     entered, release = Event(), Event()
     caller = get_ident()
@@ -198,7 +214,7 @@ async def test_coreaudio_timeout_is_unavailable_without_blocking_loop(
     def blocked():
         assert get_ident() != caller
         entered.set()
-        release.wait()
+        assert release.wait(5)
         return object()
 
     monkeypatch.setattr(raw, "_load_coreaudio", blocked)
@@ -206,12 +222,13 @@ async def test_coreaudio_timeout_is_unavailable_without_blocking_loop(
     try:
         await await_until(
             entered.is_set,
-            timeout=5.0,
+            timeout=2.0,
             description="CoreAudio loader to block on the pool worker",
         )
+        await clock.elapse(0.2)
         await await_until(
             task.done,
-            timeout=5.0,
+            timeout=1.0,
             description="bounded CoreAudio read to time out",
         )
         result = await task
