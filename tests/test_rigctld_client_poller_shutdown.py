@@ -63,10 +63,13 @@ async def test_stop_when_connection_completes(
     try:
         await await_until(
             stopping.done,
+            timeout=1,
             description="the completing connection to schedule the stop",
         )
         stop_task = stopping.result()
-        await await_until(stop_task.done, description="the scheduled stop to finish")
+        await await_until(
+            stop_task.done, timeout=1, description="the scheduled stop to finish"
+        )
         await stop_task
         assert poller._tasks == []
         assert all(task.done() for task in tasks)
@@ -106,11 +109,15 @@ async def test_stop_and_restart(virtual_clock: VirtualClock, in_poll, monkeypatc
         tasks = tuple(poller._tasks)
         try:
             await await_until(
-                entered.is_set, description="the restarted poller to enter its poll"
+                entered.is_set,
+                timeout=1,
+                description="the restarted poller to enter its poll",
             )
             stopping_poll = asyncio.ensure_future(poller.stop())
             await await_until(
-                stopping_poll.done, description="the restarted poller to stop"
+                stopping_poll.done,
+                timeout=1,
+                description="the restarted poller to stop",
             )
             await stopping_poll
             assert all(task.done() for task in tasks)
