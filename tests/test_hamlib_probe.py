@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import pytest
 
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
 from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+from rigplane.backends.rigctld_client import RigctldTransport
 from rigplane.discovery import (
     HamlibProbeTarget,
     ProbeOptions,
@@ -163,10 +165,57 @@ async def test_probe_timeout_audit_is_redacted() -> None:
     assert "PRIVATE" not in audit_text
 
 
+async def _drive_until(
+    condition: Callable[[], object],
+    description: str,
+    clock: VirtualClock,
+    deadline: float,
+    *,
+    step: float = 0.005,
+) -> None:
+    """Step virtual time forward until a real socket delivery lands.
+
+    `await_until` alone cannot release a condition parked behind a virtual
+    timer (it never advances the clock); one upfront `elapse` cannot cover
+    socket progress that arrives later (a later stale-drain poll would be
+    scheduled past the frozen clock and hang). Stepping stops at the first
+    delivery, so a configured response delay past that point and the probe's
+    own command/target timeouts never fire. `deadline` is an absolute virtual
+    time inside the probe's target bound; passing it is a plain bound for a
+    stuck run, not a retry of the operation.
+    """
+    while not condition():
+        if clock() >= deadline:
+            raise AssertionError(
+                f"stalled waiting for {description} "
+                f"(virtual deadline {deadline}); "
+                "something awaits an event only clock.elapse() could release"
+            )
+        await clock.elapse(step)
+
+
 async def test_probe_cancellation_closes_transport(
-    virtual_clock: VirtualClock,
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     behavior = FakeRigctldBehavior(command_delays={"f": 1.0})
+
+    # Each probe read parks once in the transport's 1 ms stale-drain poll (a
+    # virtual timer). Count entries so a poll is only ever advanced after the
+    # probe has entered it: advancing earlier would schedule a later poll past
+    # the frozen clock, and a bare delivery wait would never release it.
+    drain_entries: list[str] = []
+    original_drain_stale = RigctldTransport._drain_stale
+
+    async def _counting_drain_stale(
+        self: RigctldTransport,
+        command: str,
+        reader: asyncio.StreamReader | None,
+        writer: asyncio.StreamWriter | None,
+    ) -> None:
+        drain_entries.append(command)
+        await original_drain_stale(self, command, reader, writer)
+
+    monkeypatch.setattr(RigctldTransport, "_drain_stale", _counting_drain_stale)
 
     async with FakeRigctldServer(behavior=behavior) as server:
         task = asyncio.ensure_future(
@@ -176,20 +225,50 @@ async def test_probe_cancellation_closes_transport(
                 catalog=_catalog(),
             )
         )
-        # The transport's 1 ms stale-drain poll and the server's 1 s scripted
-        # delay are virtual timers: advance past the polls so the probe parks
-        # waiting for the delayed frequency answer, then wait for the real
-        # delivery (the server logging the read) before cancelling.
-        await virtual_clock.elapse(0.01)
-        await await_until(
-            lambda: "f" in server.commands_seen,
-            timeout=10.0,
-            description="the probe to send its frequency read",
-        )
-        task.cancel()
+        # Shared virtual budget for all four stages: it stays under the 1 s
+        # target bound, while the 2 s command bound, the 1 s scripted server
+        # delay and the 60 s real watchdog never fire on this path.
+        stop_by = virtual_clock() + 0.9
+        try:
+            # Info read: drive until its drain is entered (past the real
+            # connect), expire that 1 ms poll, then wait for the real
+            # delivery (the server logging the command).
+            await _drive_until(
+                lambda: len(drain_entries) >= 1,
+                "the probe to enter its info stale-drain",
+                virtual_clock,
+                stop_by,
+            )
+            await _drive_until(
+                lambda: r"\get_info" in server.commands_seen,
+                "the probe to send its info read",
+                virtual_clock,
+                stop_by,
+            )
+            # Frequency read: same staging, then the probe parks in the
+            # server's 1 s scripted delay (virtual, never fired) mid-read.
+            await _drive_until(
+                lambda: len(drain_entries) >= 2,
+                "the probe to enter its frequency stale-drain",
+                virtual_clock,
+                stop_by,
+            )
+            await _drive_until(
+                lambda: "f" in server.commands_seen,
+                "the probe to send its frequency read",
+                virtual_clock,
+                stop_by,
+            )
+            assert drain_entries == [r"\get_info", "f"]
+            assert not task.done()
+            task.cancel()
 
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     assert set(server.commands_seen) <= _ALLOWED_PROBE_COMMANDS
 
