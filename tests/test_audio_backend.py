@@ -1244,11 +1244,11 @@ class TestPortAudioBackendDeps:
         pre-MOR-4013 behaviour, byte-identical. The adaptive variant of this
         test lives in TestPortAudioTxFillTargetAndDrift.
 
-        The enqueue bound is virtual: writes enqueue into the ring without
-        parking on a timer, so the 0.25 s budget can only be spent by code
-        that awaits virtual time (a blocking-write regression hangs the
-        virtual loop and trips the real watchdog instead of flaking on a
-        loaded runner).
+        The enqueue path never parks on a timer (writes enqueue into the
+        ring synchronously), so the test requires completion without
+        advancing the clock at all: a blocking-write regression leaves the
+        task pending and fails here instead of passing on a frozen
+        deadline. The real watchdog stays only as a hang guard.
         """
         created: list[object] = []
 
@@ -1294,7 +1294,21 @@ class TestPortAudioBackendDeps:
             for pcm in input_frames:
                 await stream.write(pcm)
 
-        await asyncio.wait_for(enqueue_one_second(), timeout=0.25)
+        enqueue_task = asyncio.ensure_future(enqueue_one_second())
+        try:
+            # Settle without advancing the clock, then require completion:
+            # the old wall-clock 0.25 s bound cannot expire on a virtual
+            # loop nobody advances, so only an explicit done-check enforces
+            # the nonblocking contract.
+            await virtual_clock.elapse(0)
+            assert enqueue_task.done(), (
+                "enqueue parked instead of completing without waiting"
+            )
+            await enqueue_task
+        finally:
+            if not enqueue_task.done():
+                enqueue_task.cancel()
+            await asyncio.gather(enqueue_task, return_exceptions=True)
         assert stream.write_health.buffered_audio_ms == pytest.approx(1000.0)
 
         for _ in range(50):
@@ -1522,11 +1536,11 @@ class TestPortAudioBackendDeps:
     async def test_portaudio_tx_stop_closes_without_drain_wait(
         self, virtual_clock: VirtualClock
     ) -> None:
-        # The stop bound is virtual: stop() closes the handle synchronously
-        # without parking on a timer, so the 0.05 s budget can only be spent
-        # by code that awaits virtual time (a drain-wait regression hangs
-        # the virtual loop and trips the real watchdog instead of flaking
-        # on a loaded runner).
+        # stop() closes the handle synchronously without parking on a
+        # timer, so the test requires completion without advancing the
+        # clock at all: a drain-wait regression leaves the task pending
+        # and fails here instead of passing on a frozen deadline. The
+        # real watchdog stays only as a hang guard.
         created: list[object] = []
 
         class FakeSd:
@@ -1550,7 +1564,19 @@ class TestPortAudioBackendDeps:
         await stream.start()
         await stream.write(b"x" * (320 * 16 * 2))
 
-        await asyncio.wait_for(stream.stop(), timeout=0.05)
+        stop_task = asyncio.ensure_future(stream.stop())
+        try:
+            # Settle without advancing the clock, then require completion:
+            # the old wall-clock 0.05 s bound cannot expire on a virtual
+            # loop nobody advances, so only an explicit done-check enforces
+            # the no-drain-wait contract.
+            await virtual_clock.elapse(0)
+            assert stop_task.done(), "stop parked instead of closing without waiting"
+            await stop_task
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
 
         output = created[0]
         assert output.stopped is True  # type: ignore[attr-defined]
