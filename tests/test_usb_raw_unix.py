@@ -13,6 +13,27 @@ from unittest.mock import Mock
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
+
+
+async def _settle_shared_pool() -> None:
+    """Wait until the module-singleton pool has settled every tracked operation.
+
+    Virtual-clock replacement for ``_portaudio_pool_helpers.drain_pool``
+    (MOR-4075): ``drain_pool`` parks on ``asyncio.sleep``, a virtual timer
+    nobody advances here, so it would hang to the watchdog. Pool completions
+    arrive from real worker threads, so this waits on the real event with
+    ``await_until`` instead of advancing the clock. The ``inflight``-zero
+    guarantee is the same one ``drain_pool`` documents.
+    """
+    from rigplane.audio.usb_driver import bounded_portaudio_pool
+
+    await await_until(
+        lambda: bounded_portaudio_pool.inflight == 0,
+        timeout=5.0,
+        description="PortAudio pool to drain",
+    )
+
 
 def test_macos_records_tree_serial_ancestry_and_audio_uid(monkeypatch):
     raw = import_module("rigplane.audio._usb_raw_macos")
@@ -146,8 +167,23 @@ def test_macos_malformed_plist_does_not_discard_other_sources(monkeypatch):
     assert [item["part"] for item in result.unavailable] == ["macos:usb"]
 
 
-async def test_coreaudio_timeout_is_unavailable_without_blocking_loop(monkeypatch):
-    from _portaudio_pool_helpers import drain_pool
+@pytest.mark.timeout(10)
+@virtual_clock(inline_threads=False)
+async def test_coreaudio_timeout_is_unavailable_without_blocking_loop(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stuck CoreAudio load ends unavailable without stalling the loop.
+
+    Virtual-clock (MOR-4075): the 0.15 s production bound elapses on a real
+    pool worker (``run_bounded_sync`` parks that thread in a real wait, which
+    no virtual ``elapse`` can fire), so the test awaits it as a real event
+    with ``await_until`` instead of ``asyncio.wait_for``. The loader reaching
+    its block and the bounded read settling are worker-thread events awaited
+    the same way; ``inline_threads=False`` keeps those thread hops real so a
+    blocking gate inlined onto the loop thread can never wedge it. Every
+    assertion keeps its meaning: empty audio devices, the ``TimeoutError``
+    unavailable entry, and ``inflight`` still counting the abandoned call.
+    """
     from rigplane.audio import _usb_raw_macos as raw
     from rigplane.audio.usb_driver import bounded_portaudio_pool
 
@@ -162,14 +198,23 @@ async def test_coreaudio_timeout_is_unavailable_without_blocking_loop(monkeypatc
     def blocked():
         assert get_ident() != caller
         entered.set()
-        assert release.wait(5)
+        release.wait()
         return object()
 
     monkeypatch.setattr(raw, "_load_coreaudio", blocked)
     task = asyncio.create_task(asyncio.to_thread(raw.read_raw_macos, 0.15))
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        result = await asyncio.wait_for(task, 1)
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="CoreAudio loader to block on the pool worker",
+        )
+        await await_until(
+            task.done,
+            timeout=5.0,
+            description="bounded CoreAudio read to time out",
+        )
+        result = await task
         assert result.audio_devices == ()
         assert result.unavailable == (
             {"part": "macos:coreaudio", "reason": "TimeoutError"},
@@ -178,7 +223,7 @@ async def test_coreaudio_timeout_is_unavailable_without_blocking_loop(monkeypatc
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
-        await drain_pool()
+        await _settle_shared_pool()
 
 
 async def test_coreaudio_reservation_cannot_leave_rejected_open_dirty(monkeypatch):
