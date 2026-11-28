@@ -610,7 +610,9 @@ async def test_force_off_is_quiet_only_on_the_lost_bindings_fresh_radio_off(
 ) -> None:
     """MOR-4927: positive, binding-bound evidence; everything else queues the release."""
     actuator = RecordingActuator()
-    composition = ManagedTxComposition(actuator, config_path=tmp_path / "managed-tx.json")
+    composition = ManagedTxComposition(
+        actuator, config_path=tmp_path / "managed-tx.json"
+    )
     radio = LegacyRadio()
     install_managed_tx_composition(radio, composition)
     clock = FreshnessClock(start=1000.0)
@@ -626,7 +628,9 @@ async def test_force_off_is_quiet_only_on_the_lost_bindings_fresh_radio_off(
                 path=OBSERVED_PTT_PATH,
                 value=ObservedPtt.ON if sample == "fresh_on" else ObservedPtt.OFF,
                 source=SourceMetadata(
-                    source="command_echo" if sample == "echo_off" else "poll_response",
+                    source="local_reconcile"
+                    if sample == "echo_off"
+                    else "poll_response",
                     provider="test",
                 ),
                 timestamp_monotonic=now - 5.0 if sample == "stale_off" else now,

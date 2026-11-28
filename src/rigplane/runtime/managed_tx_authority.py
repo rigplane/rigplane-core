@@ -1020,7 +1020,9 @@ class ManagedTxAuthority:
             self._provider_generation,
         )
 
-    def start_provider_unavailable(self, *, rx_confirmed: bool = False) -> asyncio.Task[None]:
+    def start_provider_unavailable(
+        self, *, rx_confirmed: bool = False
+    ) -> asyncio.Task[None]:
         """Invalidate provider authority before returning and own cleanup.
 
         ``rx_confirmed`` (MOR-4927): the lost binding's last PTT reading was

@@ -215,7 +215,9 @@ def test_force_off_without_rx_evidence_is_unchanged(generation) -> None:
     result = reduce_managed_tx(ManagedTxState(), ForceOff(generation, "off"))
     assert result.state.release_plan is ReleasePlan.FORCE_RELEASE
     assert result.force_off_outcome is None
-    with_radio = reduce_managed_tx(ManagedTxState(), ForceOff(9, "off", rx_confirmed=True))
+    with_radio = reduce_managed_tx(
+        ManagedTxState(), ForceOff(9, "off", rx_confirmed=True)
+    )
     assert with_radio.state.release_plan is ReleasePlan.FORCE_RELEASE
     assert with_radio.effects == (with_radio.state.pending_effect,)
 

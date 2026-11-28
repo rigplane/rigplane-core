@@ -247,8 +247,10 @@ class ManagedTxComposition:
             or sample.max_age <= 0
         ):
             return False
-        age = store.snapshot().generated_at_monotonic - sample.timestamp_monotonic
-        return 0 <= age < sample.max_age
+        age = (
+            float(store.snapshot().generated_at_monotonic) - sample.timestamp_monotonic
+        )
+        return bool(0 <= age < sample.max_age)
 
     def _provider_generation_changed(self, generation: int) -> None:
         # The store has already dropped the lost binding's fields; the

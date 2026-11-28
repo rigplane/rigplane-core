@@ -434,7 +434,9 @@ async def test_command_body_accepts_only_latched_transmit_and_force_off(
     "evidence",
     ["rx_confirmed", "no_evidence", "core_restart"],
 )
-async def test_force_off_reports_nothing_to_release_only_on_rx_evidence(evidence) -> None:
+async def test_force_off_reports_nothing_to_release_only_on_rx_evidence(
+    evidence,
+) -> None:
     """MOR-4927: the typed outcome is on THIS command's reply, never in the document.
 
     Only positive evidence (the lost binding last read a fresh radio OFF) and
