@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import time
+from collections.abc import Callable
 
 import pytest
 
@@ -18,11 +19,37 @@ from rigplane.core.acquisition_scheduler import (
 )
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane_testkit.serial.endpoints import PtyEndpoint, pty_supported
 from testkit.ic7300_fakes import ic7300_profile_fake
 from testkit.ic7610_fakes import ic7610_usb_fake
 
 pytestmark = pytest.mark.mock_integration
+
+
+async def _elapse_until(
+    clock: VirtualClock,
+    condition: Callable[[], bool],
+    *,
+    description: str,
+    step_s: float,
+    budget_s: float,
+) -> None:
+    """Advance virtual time in fixed steps until a real event lands.
+
+    Every timer the stack sleeps on (fake reply latency, CI-V pacing, the
+    lost-answer window) fires via ``clock.elapse``; every real delivery
+    (PTY pump bytes, TCP loopback) settles in the loop turns between those
+    timers. Nothing is re-issued: a condition that never becomes true fails
+    the closing ``await_until`` with an ``AssertionError`` naming it, never
+    with a raised timeout.
+    """
+    steps = max(1, int(budget_s / step_s))
+    for _ in range(steps):
+        if condition():
+            break
+        await clock.elapse(step_s)
+    await await_until(condition, timeout=5.0, description=description)
 
 
 async def _finish_poll_tasks(tasks, cleanups):
@@ -206,7 +233,9 @@ _SERIAL_RADIOS = {
 
 @pytest.mark.skipif(not pty_supported(), reason="requires a PTY")
 @pytest.mark.parametrize("model", sorted(_SERIAL_RADIOS))
-async def test_write_does_not_wait_out_a_lost_read_answer(model: str) -> None:
+async def test_write_does_not_wait_out_a_lost_read_answer(
+    model: str, virtual_clock: VirtualClock
+) -> None:
     """MOR-3888: a client read whose answer is lost must not hold up a write.
 
     WSJT-X polls ``s`` every second and rigctld answers it with a live
@@ -214,6 +243,12 @@ async def test_write_does_not_wait_out_a_lost_read_answer(model: str) -> None:
     commander kept its single in-flight slot for the whole 2 s answer
     window, and a spot-click ``F`` from a second client queued behind it
     reached the radio only after ~1.9 s (bench harness, IC-7610 USB fake).
+
+    Virtual time (MOR-4075): the ``< 1.0`` bound below reads virtual
+    seconds. Only a timer the write waits out can move it — loop turns and
+    real PTY/TCP delivery settle for free — so on a regressed build the
+    write parks behind the 2 s lost-answer window and fails the bound
+    exactly as the wall clock did.
     """
     make_fake, radio_cls = _SERIAL_RADIOS[model]
     fake = make_fake()
@@ -223,7 +258,15 @@ async def test_write_does_not_wait_out_a_lost_read_answer(model: str) -> None:
     server = RigctldServer(radio, RigctldConfig(host="127.0.0.1", port=0))
     writers = []
     try:
-        await asyncio.wait_for(radio.connect(), 30)
+        connect_task = asyncio.create_task(radio.connect())
+        await _elapse_until(
+            virtual_clock,
+            connect_task.done,
+            description="the radio to connect",
+            step_s=0.2,
+            budget_s=30.0,
+        )
+        await connect_task
         await server.start()
         port = server._server.sockets[0].getsockname()[1]
         poll_reader, poll_writer = await asyncio.open_connection("127.0.0.1", port)
@@ -243,30 +286,49 @@ async def test_write_does_not_wait_out_a_lost_read_answer(model: str) -> None:
         for task in producers:
             task.cancel()
         await asyncio.gather(*producers, return_exceptions=True)
-        deadline = time.monotonic() + 5
-        quiet_since, last_count = time.monotonic(), len(fake.commands)
-        while time.monotonic() - quiet_since < 0.4:
-            assert time.monotonic() < deadline, "the wire never went quiet"
-            await asyncio.sleep(0.05)
-            if len(fake.commands) != last_count:
-                quiet_since, last_count = time.monotonic(), len(fake.commands)
+        # A cancelled producer may still have one frame in flight: let its
+        # reply timers fire, then require a quiet wire for 0.4 virtual
+        # seconds — the same 0.4 s criterion as the old wall-clock wait.
+        await virtual_clock.elapse(0.5)
+        quiet_count = len(fake.commands)
+        await virtual_clock.elapse(0.4)
+        assert len(fake.commands) == quiet_count, "the wire never went quiet"
 
         fake.lose_next_answer(0x0F)
         seen = len(fake.commands)
         poll_writer.write(b"s\n")
         await poll_writer.drain()
-        while not any(frame.command == 0x0F for frame in fake.commands[seen:]):
-            await asyncio.sleep(0.005)
+        await _elapse_until(
+            virtual_clock,
+            lambda: any(frame.command == 0x0F for frame in fake.commands[seen:]),
+            description="the client's s read to reach the wire",
+            step_s=0.1,
+            budget_s=10.0,
+        )
 
         target = fake.frequency_hz + 1_000
-        start = time.monotonic()
+        start = virtual_clock.now
         set_writer.write(f"F {target}\n".encode())
         await set_writer.drain()
-        while fake.frequency_hz != target and time.monotonic() - start < 5:
-            await asyncio.sleep(0.005)
-        applied_after = time.monotonic() - start
-        reply = await asyncio.wait_for(set_reader.readline(), 5)
-        poll_reply = await asyncio.wait_for(poll_reader.readline(), 5)
+        await _elapse_until(
+            virtual_clock,
+            lambda: fake.frequency_hz == target,
+            description="the F write to reach the radio",
+            step_s=0.01,
+            budget_s=5.0,
+        )
+        applied_after = virtual_clock.now - start
+        set_reply_task = asyncio.create_task(set_reader.readline())
+        poll_reply_task = asyncio.create_task(poll_reader.readline())
+        await _elapse_until(
+            virtual_clock,
+            lambda: set_reply_task.done() and poll_reply_task.done(),
+            description="both rigctld replies to arrive",
+            step_s=0.1,
+            budget_s=10.0,
+        )
+        reply = await set_reply_task
+        poll_reply = await poll_reply_task
 
         # The client's own read must have been the one that lost its answer.
         assert poll_reply == b"RPRT -11\n", poll_reply
@@ -279,12 +341,22 @@ async def test_write_does_not_wait_out_a_lost_read_answer(model: str) -> None:
         # Attempt every teardown step even when an earlier one raises.
         for writer in writers:
             writer.close()
-        results = await asyncio.gather(
-            *(writer.wait_closed() for writer in writers),
-            server.stop(),
-            radio.disconnect(),
-            return_exceptions=True,
+        teardown = asyncio.ensure_future(
+            asyncio.gather(
+                *(writer.wait_closed() for writer in writers),
+                server.stop(),
+                radio.disconnect(),
+                return_exceptions=True,
+            )
         )
+        await _elapse_until(
+            virtual_clock,
+            teardown.done,
+            description="teardown to finish",
+            step_s=0.2,
+            budget_s=30.0,
+        )
+        results = await teardown
         await endpoint.stop()
         for result in results:
             if isinstance(result, BaseException) and not isinstance(
