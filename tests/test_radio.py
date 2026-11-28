@@ -997,6 +997,7 @@ class TestPtt:
         radio: IcomRadio,
         invalidation: str,
         virtual_clock: VirtualClock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         # The ``rebind``/``poison`` paths hold the authoritative read open
         # across a whole second command -- including that command's own
@@ -1011,6 +1012,12 @@ class TestPtt:
         # (bounded by the 2 s body timeout above), and it is tighter than
         # both this window and that bound.
         radio._civ_get_timeout = 2.0
+        # The runtime's own ``time`` and ``asyncio`` read the shared
+        # virtual clock through a module-local view: pacing sleeps jump
+        # the clock, and the held-send event gates below override only
+        # that view, leaving the process-wide ``asyncio`` that
+        # ``await_until`` yields through untouched.
+        virtual_clock.scope_to(monkeypatch, _civ_rx)
         sent: list[bytes] = []
         responses: asyncio.Queue[bytes] = asyncio.Queue()
         send_release, disconnect_release = asyncio.Event(), asyncio.Event()
@@ -1109,13 +1116,24 @@ class TestPtt:
 
         read = radio._request_authoritative_ptt_read
         send_release.set()
+        stamp_before = radio._last_civ_send_monotonic
         pending_read = asyncio.create_task(read(11, observer))
         await await_until(
             lambda: len(sent) > 0,
             description="the authoritative read to send",
         )
+        # The send stamp lands when the first send's task finishes handing
+        # the frame over; wait for it so the competing command below always
+        # observes the fresh stamp and takes its pacing branch.
+        await await_until(
+            lambda: radio._last_civ_send_monotonic != stamp_before,
+            description="the first send to complete",
+        )
         send_release.clear()
         pending_write = asyncio.create_task(radio._write_managed_ptt(11, True))
+        # Drive the competing command's pacing gap on the shared clock,
+        # then wait for it to reach the link held by the cleared release.
+        await virtual_clock.elapse(radio._civ_min_interval)
         await await_until(
             lambda: link.send_written.await_count >= 2,
             description="the competing write to reach the link",
@@ -1871,11 +1889,11 @@ class TestCapturedExecuteLifetime:
         tracker = radio._civ_request_tracker
         replacement = MockTransport()
         entered, release = asyncio.Event(), asyncio.Event()
-        # The runtime's own ``time`` reads the shared virtual clock; only
-        # the real ``asyncio`` module keeps the sleeps, so the pacing sleep
-        # below stays an event-gated hold like before.
+        # The runtime's own ``time`` and ``asyncio`` read the shared
+        # virtual clock through a module-local view, so the ``sleep``
+        # patch below gates only that view while the process-wide
+        # ``asyncio`` that ``await_until`` yields through stays real.
         virtual_clock.scope_to(monkeypatch, _civ_rx)
-        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
         last_send = virtual_clock()
         radio._last_civ_send_monotonic = last_send
         radio._civ_last_waiter_gc_monotonic = last_send
@@ -2089,11 +2107,11 @@ class TestCapturedExecuteLifetime:
         runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
         replacement = MockTransport()
         entered, release = asyncio.Event(), asyncio.Event()
-        # The runtime's own ``time`` reads the shared virtual clock; only
-        # the real ``asyncio`` module keeps the sleeps, so the pacing
-        # hold below still gates on an event.
+        # The runtime's own ``time`` and ``asyncio`` read the shared
+        # virtual clock through a module-local view, so the pacing hold
+        # below gates only that view while the process-wide ``asyncio``
+        # that ``await_until`` yields through stays real.
         virtual_clock.scope_to(monkeypatch, _civ_rx)
-        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
         radio._last_civ_send_monotonic = virtual_clock()
         radio._civ_min_interval = 10.0 if pause == "pacing" else 0.0
         frame = build_civ_frame(
@@ -2110,7 +2128,7 @@ class TestCapturedExecuteLifetime:
             entered.set()
             await release.wait()
 
-        target = asyncio if pause == "pacing" else mock_transport
+        target = _civ_rx.asyncio if pause == "pacing" else mock_transport
         method = "sleep" if pause == "pacing" else "send_tracked"
         try:
             with patch.object(runtime, "start_pump"):
@@ -2191,11 +2209,11 @@ class TestCapturedExecuteLifetime:
         entered, release = asyncio.Event(), asyncio.Event()
         runtime = radio._civ_runtime
         tracker = radio._civ_request_tracker
-        # The runtime's own ``time`` reads the shared virtual clock; only
-        # the real ``asyncio`` module keeps the sleeps, so the pacing
-        # hold below still gates on an event.
+        # The runtime's own ``time`` and ``asyncio`` read the shared
+        # virtual clock through a module-local view, so the pacing hold
+        # below gates only that view while the process-wide ``asyncio``
+        # that ``await_until`` yields through stays real.
         virtual_clock.scope_to(monkeypatch, _civ_rx)
-        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
         radio._last_civ_send_monotonic = virtual_clock()
         radio._civ_min_interval = 10.0 if pause == "pacing" else 0.0
         frame = build_civ_frame(
@@ -2207,7 +2225,7 @@ class TestCapturedExecuteLifetime:
             entered.set()
             await release.wait()
 
-        target = asyncio if pause == "pacing" else mock_transport
+        target = _civ_rx.asyncio if pause == "pacing" else mock_transport
         method = "sleep" if pause == "pacing" else "send_tracked"
         try:
             with (
@@ -2259,6 +2277,7 @@ class TestResponseDeadlineOpensAtSend:
         radio: IcomRadio,
         mock_transport: MockTransport,
         virtual_clock: VirtualClock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         # A frame went out just now, so this one is held back a full
         # ``_civ_min_interval``.  Making that gap outlast the whole answer
@@ -2267,10 +2286,15 @@ class TestResponseDeadlineOpensAtSend:
         # goes out, so the window is never spent waiting for the radio.
         # The loop runs on the shared virtual clock, so the gap passes
         # without wall-clock time and the handover of the queued response
-        # costs no scheduling margin at all.
+        # costs no scheduling margin at all.  The runtime's own clock is
+        # scoped to that same clock, so the 0.8 s gap is spent on the clock
+        # an entry-stamped answer window would read: mis-charged code runs
+        # that 0.5 s window out during the gap and fails here.
+        virtual_clock.scope_to(monkeypatch, _civ_rx)
         radio._civ_get_timeout = 0.5
         radio._civ_min_interval = 0.8
         radio._last_civ_send_monotonic = virtual_clock()
+        gap_start = virtual_clock()
 
         mock_transport.queue_response_on_send(1, _freq_response(14_074_000))
         cmd = build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, 0x03)
@@ -2293,6 +2317,9 @@ class TestResponseDeadlineOpensAtSend:
 
         assert frame is not None
         assert frame.command == 0x03
+        # The send proves the gap was charged to the runtime's own clock:
+        # it went out a full interval after the previous send.
+        assert radio._last_civ_send_monotonic - gap_start >= 0.8
 
 
 class TestRefusedReadSettlesOnNak:
