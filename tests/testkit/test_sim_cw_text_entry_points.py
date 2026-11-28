@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -43,7 +44,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.rig_loader import load_rig
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
@@ -54,6 +55,8 @@ from rigplane_testkit.sim.__main__ import build_parser
 from rigplane_testkit.sim.serve import build_stack
 from test_serial_backend_smoke import _ws_connect, _ws_recv_frame
 from testkit.test_sim_ftx1_send_cw_text import _request, _settle
+
+pytestmark = pytest.mark.timeout(30)
 
 ROOT = Path(__file__).resolve().parents[2]
 _CW_TEXT_SECTION = re.compile(r"^\[cw_text\]\n(?:(?!\[).*\n)*", re.MULTILINE)
@@ -604,7 +607,14 @@ async def _send_outcome(
             + data
         )
         await writer.drain()
-        raw = await asyncio.wait_for(reader.read(), 10)
+        # A real-event wait with a real deadline: on a virtual loop a
+        # ``wait_for`` bound never expires, so a missing reply would stall
+        # to the watchdog instead of failing here.
+        read_task = asyncio.create_task(reader.read())
+        await await_until(
+            read_task.done, timeout=10, description="the CW send HTTP response"
+        )
+        raw = read_task.result()
     finally:
         writer.close()
     if not raw:
@@ -616,9 +626,15 @@ async def _send_outcome(
 async def _ws_send_outcome(port: int, text: str) -> dict | None:
     """A WebSocket ``send_cw_text``; ``None`` when no response ever comes."""
     try:
-        return await asyncio.wait_for(
-            _ws_command(port, "send_cw_text", {"text": text}), 10
+        response_task = asyncio.create_task(
+            _ws_command(port, "send_cw_text", {"text": text})
         )
+        await await_until(
+            response_task.done,
+            timeout=10,
+            description="the WebSocket send_cw_text response",
+        )
+        return response_task.result()
     except (TimeoutError, asyncio.IncompleteReadError, ConnectionError, AssertionError):
         return None
 
@@ -636,14 +652,17 @@ _OUTCOME = {
 
 
 async def _pending_sends(
-    s: SimpleNamespace, entry: str = "http"
+    s: SimpleNamespace, entry: str, virtual_clock: VirtualClock
 ) -> tuple[asyncio.Task, asyncio.Task]:
     """Two sends (HTTP or WebSocket) left pending behind a held radio reply."""
     outcome = _OUTCOME[entry]
     s.wire.armed = True
-    await asyncio.wait_for(s.wire.held.wait(), 5)
+    await await_until(s.wire.held.is_set, timeout=5, description="the held radio reply")
     first = asyncio.create_task(outcome(s.port, "AAA"))
-    await asyncio.sleep(0.05)
+    # A settle, not a wall sleep: let the first send start toward the radio.
+    # Both sends being parked is awaited below through the shared real-event
+    # waiter (``await_until``), never assumed after a fixed delay.
+    await virtual_clock.elapse(0)
     second = asyncio.create_task(outcome(s.port, "BBB"))
 
     # Observation only: both sends parked inside send_cw_text, KM not yet
@@ -709,8 +728,11 @@ def _ended_unsent(entry: str, how: str, message: str | None = None) -> object:
     }
 
 
-async def _end_pending_sends(s: SimpleNamespace, how: str) -> tuple[int, dict]:
+async def _end_pending_sends(
+    s: SimpleNamespace, how: str, virtual_clock: VirtualClock
+) -> tuple[int, dict]:
     """A CW stop or a managed force-off over HTTP while the sends wait."""
+    stop: asyncio.Task[tuple[int, dict[Any, Any]]]
     if how == "stop":
         stop = asyncio.create_task(
             _request(s.port, "POST", "/api/v1/radio/cw/stop", {})
@@ -724,26 +746,38 @@ async def _end_pending_sends(s: SimpleNamespace, how: str) -> tuple[int, dict]:
                 {"operation": "force_off"},
             )
         )
-    await asyncio.sleep(0.05)
+    # A settle, not a wall sleep: let the stop/force-off request reach the
+    # server (loopback I/O and callbacks, no timers) before the held reply
+    # is released. The sends it must end are already parked (both_parked).
+    await virtual_clock.elapse(0)
     s.wire.release.set()
-    return await asyncio.wait_for(stop, 10)
+    await await_until(stop.done, timeout=10, description="the stop response")
+    return await stop
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["http", "commands", "websocket"])
 @pytest.mark.parametrize("how", ["stop", "force_off"])
 async def test_stop_ends_pending_sends_before_they_play(
-    tmp_path: Path, how: str, entry: str
+    virtual_clock: VirtualClock, tmp_path: Path, how: str, entry: str
 ) -> None:
     rigs = _rigs_dir(tmp_path, ENABLED, cw_tag=True)
     async with _managed_web(rigs, tmp_path, wire=True) as s:
-        first, second = await _pending_sends(s, entry)
-        stopped = await _end_pending_sends(s, how)
+        first, second = await _pending_sends(s, entry, virtual_clock)
+        stopped = await _end_pending_sends(s, how, virtual_clock)
         expected = _ended_unsent(entry, how)
-        assert await asyncio.wait_for(first, 15) == expected
-        assert await asyncio.wait_for(second, 15) == expected
+        await await_until(
+            first.done, timeout=15, description="the first pending send's refusal"
+        )
+        assert first.result() == expected
+        await await_until(
+            second.done, timeout=15, description="the second pending send's refusal"
+        )
+        assert second.result() == expected
         assert stopped[0] in (200, 202), stopped
-        await _settle()
+        # The virtual equivalent of the 0.3 s wall settle: fire due timers
+        # and settle the loop so sim-side effects land, with no wall time.
+        await virtual_clock.elapse(0.3)
         # Neither earlier send wrote its memory or played; only the stop.
         assert s.model.keying_memory == {}
         assert s.model.keyer_play_requests == ((0, 0),)
@@ -807,6 +841,7 @@ async def test_a_km_refused_after_a_stop_is_the_stop_refusal(
 
 @pytest.mark.asyncio
 async def test_cli_send_a_stop_ends_exits_1_with_the_reason(
+    virtual_clock: VirtualClock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -843,22 +878,44 @@ async def test_cli_send_a_stop_ends_exits_1_with_the_reason(
     monkeypatch.setattr("rigplane.cli.create_radio", capture_radio)
     async with _sim() as sim, _HoldingWire(sim.device) as wire:
         cli = asyncio.create_task(_cli(wire.device, "cw", "AAA"))
-        await asyncio.wait_for(reached_send.wait(), 20)
+        await await_until(
+            reached_send.is_set,
+            timeout=20,
+            description="the CLI send reaching send_cw_text",
+        )
         (radio,) = built
         wire.armed = True
         query = asyncio.create_task(radio.get_freq())
-        await asyncio.wait_for(wire.held.wait(), 5)
+        await await_until(
+            wire.held.is_set, timeout=5, description="the held radio reply"
+        )
         go.set()
-        await asyncio.sleep(0.05)
+        # The send is admitted once it holds the send lock (its generation
+        # is captured before the lock): a real parked state, not a sleep.
+        await await_until(
+            radio._cw_text_lock.locked,  # noqa: SLF001
+            timeout=5,
+            description="the CLI send parked behind the held reply",
+        )
         assert not cli.done()
+        generation = radio._cw_text_generation  # noqa: SLF001
         stop = asyncio.create_task(radio.stop_cw_text())
-        await asyncio.sleep(0.05)
+        # stop_cw_text ends earlier sends synchronously before its KY write:
+        # the bump, not a fixed sleep, proves the stop was admitted first.
+        await await_until(
+            lambda: radio._cw_text_generation != generation,  # noqa: SLF001
+            timeout=5,
+            description="the CW stop ending earlier sends",
+        )
         wire.release.set()
-        assert await asyncio.wait_for(cli, 15) == 1
+        await await_until(cli.done, timeout=15, description="the CLI refusal")
+        assert cli.result() == 1
         # The stop's own KY queues behind the send and may find the CLI
         # already disconnected; only the send's outcome matters here.
         await asyncio.gather(stop, query, return_exceptions=True)
-        await _settle()
+        # The virtual equivalent of the 0.3 s wall settle: fire due timers
+        # and settle the loop so sim-side effects land, with no wall time.
+        await virtual_clock.elapse(0.3)
         assert sim.model.keying_memory == {}
         assert (0, 5) not in sim.model.keyer_play_requests
     err = capsys.readouterr().err
