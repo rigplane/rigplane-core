@@ -33,8 +33,8 @@ pytestmark = pytest.mark.mock_integration
 from rigplane.audio.lan_stream import AudioStream  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
 from rigplane.runtime import radio_reconnect  # noqa: E402
-from rigplane.runtime.tx_interlock import RfState  # noqa: E402
-from rigplane.testing.timing import VirtualClock  # noqa: E402
+from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
+from rigplane.testing.timing import VirtualClock, await_until  # noqa: E402
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
     MSG_TYPE_AUDIO_RX,
@@ -66,7 +66,7 @@ from test_tx_under_fault_matrix import (  # noqa: E402
 
 from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
 
-_FRAME_MS = 20  # one WS TX frame per 20 ms of PCM, paced in real time
+_FRAME_MS = 20  # one WS TX frame per 20 ms of PCM, paced by the virtual clock
 
 # Latency bounds, measured on the Mac mini and set at ~4x the observed
 # values, with a 250 ms floor for loaded runners (observed: WS frame sent -> sink 0.004 s; simulator PTT-on ->
@@ -94,11 +94,10 @@ async def _send_pcm_virtual(
 ) -> tuple[float, float]:
     """Stream ``pcm`` as 20 ms TX frames paced by virtual time (MOR-4214).
 
-    Identical to :func:`_send_pcm` except the pacing: wall-clock sleeps would
-    let a loaded host deschedule the loop between the send and the sink
-    delivery (the 0.348 s flake); ``clock.elapse`` advances frame-times with
-    no wall exposure while still settling the real socket callbacks each
-    step.
+    The pacing is the point: wall-clock sleeps would let a loaded host
+    deschedule the loop between the send and the sink delivery (the
+    0.348 s flake); ``clock.elapse`` advances frame-times with no wall
+    exposure while still settling the real socket callbacks each step.
 
     Returns ``(sent_first, arrived_first)``: when the first frame left the
     client and when it was first seen in the sink, BOTH read on the virtual
@@ -188,63 +187,33 @@ async def _collect_rx_audio(mic: _WsKeyClient, frames: list[bytes]) -> None:
             frames.append(payload)
 
 
-async def _send_pcm(mic: _WsKeyClient, pcm: bytes, sample_rate: int) -> float:
-    """Stream ``pcm`` as 20 ms MSG_TYPE_AUDIO_TX PCM16 frames paced in real
-    time; return the monotonic time the first nonzero-payload frame went out."""
-    frame_bytes = sample_rate * 2 * _FRAME_MS // 1000
-    first_nonzero_at = 0.0
-    start = time.monotonic()
-    seq = 0
-    for index, offset in enumerate(range(0, len(pcm), frame_bytes)):
-        chunk = pcm[offset : offset + frame_bytes]
-        if not first_nonzero_at and any(chunk):
-            first_nonzero_at = time.monotonic()
-        await mic.send_binary(
-            encode_audio_frame(
-                MSG_TYPE_AUDIO_TX,
-                AUDIO_CODEC_PCM16,
-                seq,
-                sample_rate // 100,
-                1,
-                _FRAME_MS,
-                chunk,
-            )
-        )
-        seq = (seq + 1) & 0xFFFF
-        await asyncio.sleep(
-            max(0.0, start + (index + 1) * _FRAME_MS / 1000 - time.monotonic())
-        )
-    return first_nonzero_at
-
-
 async def _wait_sink_bytes(sim: MockIcomRadio, payload_bytes: int) -> None:
     """Wait until the sink holds ``payload_bytes`` captured payload bytes.
 
     The radio's TX path chunks each WS frame to MAX_AUDIO_PAYLOAD (1364
     bytes; ``src/rigplane/audio/lan_stream.py``: ``push_tx``), so the sink
     frame count is not the WS frame count — the byte count is the exact
-    one. Delivery of the last datagrams takes a loop tick; a fixed sleep
-    would hope.
+    one. The sink fills over real sockets, so this is a real-event wait
+    (``await_until``), not clock time.
     """
-    end = time.monotonic() + _GATE_TIMEOUT_S
-    while sum(frame.payload_len for frame in sim.audio_tx_frames) < payload_bytes:
-        assert time.monotonic() < end, (
-            f"TX sink stuck at "
-            f"{sum(frame.payload_len for frame in sim.audio_tx_frames)}"
-            f"/{payload_bytes} bytes"
-        )
-        await asyncio.sleep(0.02)
+    await await_until(
+        lambda: sum(frame.payload_len for frame in sim.audio_tx_frames)
+        >= payload_bytes,
+        timeout=_GATE_TIMEOUT_S,
+        description=f"TX sink holding {payload_bytes} captured payload bytes",
+    )
 
 
 async def _assert_session_held(sim: MockIcomRadio) -> None:
     """The radio session must have lasted the whole keyed window (MOR-4331).
 
     A loop stall longer than the simulator's keepalive hold expires the
-    session: its timer is due the moment the loop runs again. One tick lets
-    that timer fire, so a release is observed here instead of surfacing later
-    as a reset TX audio socket, depending on how recovery races the test.
+    session: its timer is due the moment the loop runs again. One yielded
+    tick (no wall time) lets that timer fire, so a release is observed here
+    instead of surfacing later as a reset TX audio socket, depending on how
+    recovery races the test.
     """
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
     assert sim.released_count == 0, (
         f"radio session released while keyed: {sim.last_release_reason}"
     )
@@ -307,15 +276,39 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
         rx_collector = asyncio.create_task(_collect_rx_audio(mic, rx_frames))
 
         # PTT-gated: with nobody keyed, the WS gate drops every TX frame.
-        probe_frames = 5
-        await _send_pcm(mic, pcm[: probe_frames * rate * 2 * _FRAME_MS // 1000], rate)
-        await asyncio.sleep(0.3)
+        # Paced by a virtual clock, like the keyed stream below: no wall
+        # time passes, and the paced elapse settles the real socket callbacks
+        # each step, so a leaked frame would reach the sink before the
+        # assertion below.
+        loop = asyncio.get_running_loop()
+        probe_clock = VirtualClock(start=loop.time())
+        probe_clock.install(loop)
+        try:
+            probe_frames = 5
+            await _send_pcm_virtual(
+                mic,
+                pcm[: probe_frames * rate * 2 * _FRAME_MS // 1000],
+                rate,
+                probe_clock,
+                sim,
+            )
+        finally:
+            probe_clock.uninstall(loop)
         assert not sim.audio_tx_frames
 
         assert await session.primary.key("marker")
-        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        await await_until(
+            lambda: sim.ptt_on is True,
+            timeout=_KEY_DEADLINE_S,
+            description="simulator PTT on",
+        )
         # The audio gate opens on the observed TX; wait for it explicitly.
-        await _wait_rf(arena.web, RfState.TX, _GATE_TIMEOUT_S)
+        await await_until(
+            lambda: resolve_rf_state(arena.web.command_state_store.snapshot())
+            is RfState.TX,
+            timeout=_GATE_TIMEOUT_S,
+            description="radio observed TX",
+        )
         t_ptt_on = next(t for t, on in reversed(sim.ptt_transitions) if on)
 
         rx_before = len(rx_frames)
@@ -327,7 +320,6 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
         # depth. The stack's session machinery (login handshakes, ping
         # keepalive, control watchdog) stays on real time throughout:
         # full virtualization races those handshakes and skews the hold.
-        loop = asyncio.get_running_loop()
         clock = VirtualClock(start=loop.time())
         clock.install(loop)
         try:
@@ -340,12 +332,11 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
         # RX audio must keep flowing at THIS client for the whole TX
         # stream: the captured marker is exactly the tone (asserted
         # below), so contamination from the active RX path would fail it.
-        end = time.monotonic() + _GATE_TIMEOUT_S
-        while len(rx_frames) == rx_before:
-            assert time.monotonic() < end, (
-                "no RX audio frames reached the client during the TX stream"
-            )
-            await asyncio.sleep(0.02)
+        await await_until(
+            lambda: len(rx_frames) > rx_before,
+            timeout=_GATE_TIMEOUT_S,
+            description="RX audio frames reaching the client during the TX stream",
+        )
         rx_collector.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await rx_collector
@@ -376,9 +367,25 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
         # test_multi_session_tx_lanes path4), so the freeze is pinned from
         # the observed RX, not from the unkey reply.
         await arena.unkey(session)
-        await _wait_rf(arena.web, RfState.RX, _GATE_TIMEOUT_S)
+        await await_until(
+            lambda: resolve_rf_state(arena.web.command_state_store.snapshot())
+            is RfState.RX,
+            timeout=_GATE_TIMEOUT_S,
+            description="radio observed RX",
+        )
         frozen = len(sim.audio_tx_frames)
-        await _send_pcm(mic, pcm[:rate], rate)  # 0.5 s more tone
+        # 0.5 s more tone, paced by a second virtual clock like the streams
+        # above: the gate is closed (RX observed), so nothing may arrive, and
+        # the paced elapse settles the real socket callbacks each step, so a
+        # leaked frame would reach the sink before the assertion below.
+        # The stream's arrival stamp reflects the earlier keyed frames and is
+        # ignored here — only the sink count matters.
+        freeze_clock = VirtualClock(start=loop.time())
+        freeze_clock.install(loop)
+        try:
+            await _send_pcm_virtual(mic, pcm[:rate], rate, freeze_clock, sim)
+        finally:
+            freeze_clock.uninstall(loop)
         assert len(sim.audio_tx_frames) == frozen
 
     # The analysis is CPU-heavy and blocks the event loop the simulator and the
@@ -404,12 +411,36 @@ async def test_marker_check_catches_a_wrong_tone(
         sent = render_marker_pcm16(replace(spec, freq_hz=spec.freq_hz + 200.0))
 
         assert await session.primary.key("broken")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
-        await _wait_rf(arena.web, RfState.TX, _GATE_TIMEOUT_S)
-        await _send_pcm(mic, sent, rate)
+        await await_until(
+            lambda: arena.sim.ptt_on is True,
+            timeout=_KEY_DEADLINE_S,
+            description="simulator PTT on",
+        )
+        await await_until(
+            lambda: resolve_rf_state(arena.web.command_state_store.snapshot())
+            is RfState.TX,
+            timeout=_GATE_TIMEOUT_S,
+            description="radio observed TX",
+        )
+        # Paced by the virtual clock (MOR-4214), as in
+        # test_marker_streamed_while_keyed_lands_clean_in_the_sink: no wall
+        # time passes between the paced sends. The stack's session machinery
+        # stays on real time throughout; the clock is removed right after.
+        loop = asyncio.get_running_loop()
+        clock = VirtualClock(start=loop.time())
+        clock.install(loop)
+        try:
+            await _send_pcm_virtual(mic, sent, rate, clock, arena.sim)
+        finally:
+            clock.uninstall(loop)
         await _wait_sink_bytes(arena.sim, len(sent))
 
         captured = arena.sim.audio_tx_pcm()
+        # Defuse the uninstall shift (MOR-4214): the clock advanced ~0.5 s
+        # past real time, so every pending loop timer fires that late in real
+        # seconds. All audio evidence is secured, so cancel the watchdog now;
+        # the teardown below releases the demand anyway.
+        await _cancel_session_watchdog(arena)
         await _assert_session_held(arena.sim)
         await arena.unkey(session)
 
@@ -584,10 +615,11 @@ async def test_real_client_negotiated_tx_format_is_learned() -> None:
 
         await radio.start_tx()
         await radio.push_tx(b"\x01\x00" * 320)  # 20 ms of 16 kHz mono s16le
-        end = time.monotonic() + _GATE_TIMEOUT_S
-        while not sim.audio_tx_frames:
-            assert time.monotonic() < end, "TX frame never reached the sink"
-            await asyncio.sleep(0.02)
+        await await_until(
+            lambda: sim.audio_tx_frames,
+            timeout=_GATE_TIMEOUT_S,
+            description="TX frame reaching the sink",
+        )
         assert sim.audio_tx_frames[0].tx_format == learned
         assert sim.tx_capture_format() == learned
     finally:
