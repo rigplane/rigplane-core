@@ -15,7 +15,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.protocol import decode_json
 from rigplane.web.server import WebConfig, WebServer
 from test_managed_tx_http_route import _Authority as _HttpAuthority
@@ -51,7 +51,18 @@ async def _request(
                 + body
             )
             await writer.drain()
-            response = await asyncio.wait_for(reader.read(), timeout=5)
+            read_task = asyncio.ensure_future(reader.read())
+            try:
+                await await_until(
+                    read_task.done,
+                    timeout=5,
+                    description="the HTTP response",
+                )
+            except BaseException:
+                read_task.cancel()
+                await asyncio.gather(read_task, return_exceptions=True)
+                raise
+            response = read_task.result()
         finally:
             writer.close()
             await writer.wait_closed()
