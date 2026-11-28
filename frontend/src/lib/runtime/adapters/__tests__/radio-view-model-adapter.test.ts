@@ -18,6 +18,7 @@ import { fixtureById } from '../../../../../fixtures/catalog';
 import { describe, expect, it } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { FieldStatus, ServerState } from '$lib/types/state';
+import { getLocale, setLocale } from '$lib/i18n';
 import {
   validateRadioViewModel, type RadioViewModel,
 } from '../../../../semantic/radio-view-model';
@@ -357,6 +358,43 @@ function indicatorState(overrides: Partial<ServerState> = {}): ServerState {
 }
 
 describe('receiver indicators are structural-receiver addressed (MOR-2299 slice 1)', () => {
+  it('withholds notch mode when toggle values lack readback evidence', () => {
+    const state = indicatorState();
+    const fieldStatus = { ...state.fieldStatus };
+    delete fieldStatus['main.autoNotch'];
+    const view = model(indicatorState({
+      main: { ...state.main!, autoNotch: true, manualNotch: false },
+      fieldStatus,
+    }), INDICATOR_CAPS);
+    expect(view.dsp?.notchMode.reading).toEqual({ status: 'unknown' });
+  });
+
+  it.each([
+    ['en-US', 'Not available in FM on this radio'],
+    ['ru-RU', 'В режиме FM на этом радио недоступно'],
+    ['ja-JP', 'このトランシーバーのFMモードでは使用できません'],
+  ] as const)('keeps notch disabled and localizes its mode condition in %s', (locale, message) => {
+    const previousLocale = getLocale();
+    try {
+      setLocale(locale);
+      const state = indicatorState();
+      const status: FieldStatus = {
+        ...fresh, observed: false, availability: 'unavailable', freshness: 'unknown',
+        unavailableMode: 'FM', message: 'Control is unavailable in FM mode.',
+      };
+      const view = model(indicatorState({
+        main: { ...state.main!, autoNotch: true, manualNotch: false },
+        fieldStatus: { ...state.fieldStatus, 'main.autoNotch': status, 'main.manualNotch': status },
+      }), INDICATOR_CAPS);
+      expect(view.dsp?.notchMode).toEqual({
+        availability: { structural: true, operational: false, message },
+        reading: { status: 'unknown' },
+      });
+    } finally {
+      setLocale(previousLocale);
+    }
+  });
+
   it.each([
     ['1/single', ['MAIN']],
     ['1/ab', ['MAIN']],

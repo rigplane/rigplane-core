@@ -936,32 +936,24 @@ function deriveDsp(
   // same "never derive from a half-observed input" discipline `filterPassband`'s
   // `ifShift` uses for `pbtInner`/`pbtOuter` (MOR-1284 F2 lesson) — both must
   // be honestly observed before a definitive 'off'/'auto'/'manual' is reported.
-  const autoNotchObserved = topFieldAvailable(state, `${base}autoNotch`);
-  const manualNotchObserved = topFieldAvailable(state, `${base}manualNotch`);
+  const autoNotchObserved = strictFieldAvailable(state, `${base}autoNotch`);
+  const manualNotchObserved = strictFieldAvailable(state, `${base}manualNotch`);
   const autoNotchRaw = boolOrUndef(rx?.autoNotch);
   const manualNotchRaw = boolOrUndef(rx?.manualNotch);
   const notchModeValue = autoNotchRaw !== undefined && manualNotchRaw !== undefined
     ? (autoNotchRaw ? 'auto' as const : manualNotchRaw ? 'manual' as const : 'off' as const)
     : undefined;
 
-  // Manual-notch readback (MOR-2475). The Yaesu CAT poller writes
-  // `main.manualNotchFreq` while Icom profiles publish no `manual_notch_freq`
-  // control at all, so source selection is capability-driven: when the radio
-  // publishes a `manual_notch_freq` domain AND the field's status is usable,
-  // read that field and decode it to its display unit; otherwise read
-  // `notchFilter` exactly as before.
+  // Manual-notch readback (MOR-2475) matches the command's source selection:
+  // a published frequency domain uses
+  // manualNotchFreq in display units. Profiles without it use raw notchFilter.
   const manualNotchFreqContract = resolveControlContract(caps, 'manual_notch_freq');
-  const manualNotchFreqRaw = numOrUndef(rx?.manualNotchFreq);
-  const manualNotchFreqReadable = topFieldAvailable(state, `${base}manualNotchFreq`);
-  const preferManualNotchFreq = manualNotchFreqContract.displayDomain !== null
-    && manualNotchFreqReadable && manualNotchFreqRaw !== undefined;
-  const notchFreqObserved = preferManualNotchFreq
-    ? manualNotchFreqReadable
-    : topFieldAvailable(state, `${base}notchFilter`);
-  const notchFreqValue = preferManualNotchFreq && manualNotchFreqRaw !== undefined
-    ? manualNotchFreqContract.rawToDisplay(manualNotchFreqRaw) ?? undefined
-    : numOrUndef(rx?.notchFilter);
   const notchFreqDomain = manualNotchFreqContract.displayDomain;
+  const manualNotchFreqRaw = numOrUndef(rx?.manualNotchFreq);
+  const notchFreqPath = `${base}${notchFreqDomain === null ? 'notchFilter' : 'manualNotchFreq'}`;
+  const notchFreqValue = notchFreqDomain === null ? numOrUndef(rx?.notchFilter)
+    : manualNotchFreqRaw === undefined ? undefined
+      : manualNotchFreqContract.rawToDisplay(manualNotchFreqRaw) ?? undefined;
   const rawAgcMode = numOrUndef(rx?.agc);
   const agcReadable = topFieldAvailable(state, `${base}agc`);
   const agcProjection = projectAgcReadback(caps, agcReadable ? rawAgcMode : undefined);
@@ -979,8 +971,8 @@ function deriveDsp(
     // notchFilter / manualNotchFreq are both receiver-scoped (MOR-1548
     // reclassified notchFilter), matching the ic7610.toml cmd29 route's own
     // per-receiver rationale — same pattern as manualNotchWidth below.
-    notchFreq: txAuxField(hasNotchCap, notchFreqObserved, notchFreqValue,
-      fieldMessage(state, `${base}${preferManualNotchFreq ? "manualNotchFreq" : "notchFilter"}`)),
+    notchFreq: txAuxField(hasNotchCap, topFieldAvailable(state, notchFreqPath), notchFreqValue,
+      fieldMessage(state, notchFreqPath)),
     ...(notchFreqDomain !== null ? { notchFreqDomain } : {}),
     // MOR-2726: `notch` alone is not proof of a notch-width control — the
     // FTX-1 has a manual notch but no width. Same declared-field gate as

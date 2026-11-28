@@ -435,7 +435,8 @@ export interface AudioDeviceCandidatePublic {
  *
  * Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
  * ``source`` and ``quality``. A declared read failure adds a
- * ``message`` to its unobserved entry.
+ * ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
+ * that contradicts a profile availability condition.
  *
  * ``available`` and ``stale`` come from an observed entry's freshness
  * (``runtime_helpers._freshness_availability``). ``missing``,
@@ -454,6 +455,7 @@ export interface FieldStatusPublic {
   freshness: "unknown" | "fresh" | "stale";
   availability: "missing" | "available" | "stale" | "unavailable" | "undeclared";
   message?: string | null;
+  unavailableMode?: string | null;
   lastObservedMonotonic?: number | null;
   maxAge?: number | null;
   source?: {
