@@ -111,8 +111,9 @@ def _scope_virtual(
     pacings stay on wall time.  The reconnect loop's backoff sleeps jump
     the same clock forward, but only when they run on the loop task itself:
     every other sleep in the module (watchdog checks, discovery waits)
-    keeps real time.  Socket delivery, protocol timeouts and watchdog
-    checks stay real throughout.
+    keeps real time, and the module's ``time`` stays real so the watchdog
+    measures idle in wall time like production.  Socket delivery, protocol
+    timeouts and watchdog checks stay real throughout.
     """
     real_sleep = asyncio.sleep
 
@@ -125,6 +126,7 @@ def _scope_virtual(
     clock.scope_to(monkeypatch, simulator)
     monkeypatch.setattr(simulator, "asyncio", asyncio)
     clock.scope_to(monkeypatch, radio_reconnect)
+    monkeypatch.setattr(radio_reconnect, "time", time)
     monkeypatch.setattr(radio_reconnect.asyncio, "sleep", reconnect_sleep)
 
 
@@ -365,6 +367,11 @@ async def test_user_disconnect_during_reconnect_ends_loop(
             finally:
                 radio_reconnect.logger.removeHandler(failure_handler)
 
+            # The loop is mid-backoff (its first dark attempt just failed),
+            # so its task is still the resident one; hold it to await its
+            # end below rather than trusting a synchronous done() probe.
+            loop_task = radio._reconnect_task
+            assert loop_task is not None
             await radio.disconnect()  # the user's disconnect, mid-backoff
 
             n_status = len(statuses)
@@ -374,6 +381,24 @@ async def test_user_disconnect_during_reconnect_ends_loop(
             # on the virtual clock and the settle is real probe traffic,
             # not wall time (see _settle_after_window).
             await _settle_after_window(sim, clock)
+            # Barriers before the verdicts: the stopped loop task must have
+            # ended (a surviving loop would log back in during the probes
+            # above) and the simulator must have handled the session-end
+            # datagram.  Probe traffic proves liveness, not completion.
+            await await_until(
+                loop_task.done,
+                timeout=5.0,
+                description="the stopped reconnect loop task ends",
+            )
+            if not loop_task.cancelled():
+                loop_task.result()
+            released_task = asyncio.ensure_future(sim.wait_session_released())
+            await await_until(
+                released_task.done,
+                timeout=5.0,
+                description="the simulator observes the session release",
+            )
+            released_task.result()
             assert statuses[n_status:] == [], statuses[n_status:]
             assert radio.conn_state is RadioConnectionState.DISCONNECTED
             assert radio._reconnect_task is None or radio._reconnect_task.done()
@@ -444,10 +469,28 @@ async def _assert_user_disconnect_ends_loop(
                     # settle is real probe traffic, not wall time
                     # (see _settle_after_window).
                     await _settle_after_window(server, clock)
+                # Barriers before the verdicts: the stopped loop task must
+                # have ended (a surviving loop would log back in during the
+                # probes above) and the simulator must have handled the
+                # session-end datagram.  Probe traffic proves liveness, not
+                # completion.
+                assert loop_task is not None
+                await await_until(
+                    loop_task.done,
+                    timeout=5.0,
+                    description="the stopped reconnect loop task ends",
+                )
+                if not loop_task.cancelled():
+                    loop_task.result()
+                released_task = asyncio.ensure_future(server.wait_session_released())
+                await await_until(
+                    released_task.done,
+                    timeout=5.0,
+                    description="the simulator observes the session release",
+                )
+                released_task.result()
                 assert statuses[n_status:] == [], statuses[n_status:]
                 assert radio.conn_state is RadioConnectionState.DISCONNECTED
-                assert loop_task is not None
-                assert loop_task.done()
                 # No new login after the user's stop, and none holds the
                 # simulator's session.
                 assert server.login_count == logins_at_stop
