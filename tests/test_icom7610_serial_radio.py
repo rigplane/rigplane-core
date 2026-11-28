@@ -16,6 +16,7 @@ from rigplane import IcomRadio, RadioConnectionState
 from rigplane.backends._icom_serial_base import (
     _IcomSerialRadioBase,
     _derive_reconnect_glob,
+    icom_civ_wake_preamble_fe_count,
 )
 from rigplane.backends.discovery import SerialPortCandidate
 from rigplane.backends.ic705 import Ic705SerialRadio
@@ -2836,7 +2837,12 @@ async def test_soft_reconnect_onto_silent_port_never_latches_or_reopens() -> Non
 
 @pytest.mark.asyncio
 async def test_power_on_in_no_response_sends_one_frame_without_reopen() -> None:
-    """Ticket test 5: POWER ON stays available in no_response (MOR-2841)."""
+    """Ticket test 5: POWER ON stays available in no_response (MOR-2841).
+
+    MOR-4964: the one POWER ON write goes out behind the baud-keyed FE
+    wake run in a single write — one write, no ACK wait, no reopen, and
+    nothing else on the wire.
+    """
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     await radio.connect()
@@ -2844,12 +2850,18 @@ async def test_power_on_in_no_response_sends_one_frame_without_reopen() -> None:
     assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
 
     def power_frames() -> list[bytes]:
-        # POWER ON is cmd 0x18 with the 0x01 payload (build: ``18 01``).
-        return [frame for frame in link.sent_frames if frame[4] == 0x18]
+        # POWER ON is cmd 0x18 with the 0x01 payload (build: ``18 01``),
+        # behind the MOR-4964 FE wake run: match on the frame tail.
+        expected_tail = radio._commands.power_on(to_addr=radio._radio_addr)
+        return [frame for frame in link.sent_frames if frame.endswith(expected_tail)]
 
     assert power_frames() == []
     await radio.set_powerstat(True)
-    assert len(power_frames()) == 1  # exactly one POWER ON frame, no ACK wait
+    assert len(power_frames()) == 1  # exactly one POWER ON write, no ACK wait
+    expected = radio._commands.power_on(to_addr=radio._radio_addr)
+    assert power_frames()[0] == (
+        b"\xfe" * icom_civ_wake_preamble_fe_count(radio._serial_baudrate) + expected
+    )
     assert link.connect_calls == 1  # no reopen
 
     # Everything else stays refused while the connect is held.
@@ -3378,7 +3390,8 @@ async def test_power_on_in_no_response_requires_ready_owned_hold() -> None:
     assert radio._serial_identity_reread_task is not None  # the hold has an owner
 
     await radio.set_powerstat(True)  # allowed: ready link owned by the hold
-    assert any(frame[4] == 0x18 for frame in link.sent_frames)
+    expected_tail = radio._commands.power_on(to_addr=radio._radio_addr)
+    assert any(frame.endswith(expected_tail) for frame in link.sent_frames)
 
     # The fake keeps ready/healthy as independent attributes (the real
     # link derives ready from them), so both flip explicitly: connected
