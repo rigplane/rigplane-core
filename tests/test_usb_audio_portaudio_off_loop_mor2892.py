@@ -294,7 +294,7 @@ async def test_abandoned_probe_logs_actual_native_terminal_with_same_id(
 
         release.set()
         await await_until(
-            lambda: pool.inflight == 0,
+            lambda: pool.inflight == 0 and len(lifecycle()) >= 2,
             timeout=5.0,
             description="abandoned probe worker to report its terminal state",
         )
@@ -590,7 +590,9 @@ async def test_probe_timeout_keeps_http_and_ws_answering(
     server = TestServer(app)
     await server.start_server()
     session = ClientSession()
-    ws = await session.ws_connect(str(server.make_url("/api/v1/ws")))
+    ws = await session.ws_connect(
+        str(server.make_url("/api/v1/ws")), autoping=False
+    )
     try:
         start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
         await await_until(
@@ -604,7 +606,13 @@ async def test_probe_timeout_keeps_http_and_ws_answering(
         await resp.release()
 
         await ws.ping()
-        pong = await ws.receive()
+        pong_task = asyncio.create_task(ws.receive())
+        await await_until(
+            pong_task.done,
+            timeout=5.0,
+            description="websocket PONG to arrive",
+        )
+        pong = pong_task.result()
         assert pong.type == WSMsgType.PONG
 
         await clock.elapse(_TEST_TIMEOUT_S)
