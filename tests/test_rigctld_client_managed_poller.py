@@ -133,7 +133,9 @@ async def test_rich_intent_shared_leaf_rechecks_currency(managed, monkeypatch, c
     # old wall-clock jump covered). It is deliberately NOT installed on the
     # loop: the rigctld transport fires a 1 ms wait_for probe on every
     # exchange (_drain_stale / resync), which a frozen loop clock would hang.
-    poller_clock = VirtualClock(start=time.monotonic())
+    poller_clock = VirtualClock(
+        start=time.monotonic()  # real-time: epoch seed shared with the production wait_for bound
+    )
     rig.poller._clock = poller_clock
     intent, reply = _enqueue_intent(rig, poller_clock)
     seen = []
@@ -180,11 +182,19 @@ async def test_rich_intent_shared_leaf_rechecks_currency(managed, monkeypatch, c
 )
 async def test_positive_submission_uses_current_shared_executor(managed, change):
     rig = managed
-    # Same standalone-clock arrangement as above: the poller currency seam
-    # and the submission expiry share one anchored virtual clock, while real
-    # socket I/O stays on the real loop (see the note in the test above).
-    poller_clock = VirtualClock(start=time.monotonic())
+    # Same standalone-clock arrangement as above, extended to the authority:
+    # the poller currency seam, the authority expiry check
+    # (_begin_positive_operation reads self._clock) and the submission expiry
+    # share one anchored virtual clock, while real socket I/O stays on the
+    # real loop (see the note in the test above). The anchor is required
+    # because the server's production wait_for bound reads the real loop
+    # clock; the authority's wakeup keeps its original real clock, which
+    # stays a valid duration source since both share the epoch origin.
+    poller_clock = VirtualClock(
+        start=time.monotonic()  # real-time: epoch seed shared with the production wait_for bound
+    )
     rig.poller._clock = poller_clock
+    rig.authority._clock = poller_clock
     loop = asyncio.get_running_loop()
     ready = loop.create_future()
     expiry = poller_clock() + 10
