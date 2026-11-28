@@ -38,8 +38,9 @@ from rigplane.radio import IcomRadio
 from rigplane.exceptions import CommandError
 from rigplane.runtime import _civ_rx
 from rigplane.runtime._civ_rx import CIV_HEADER_SIZE
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import bcd_encode
+from rigplane.web import runtime_helpers
 from rigplane.web.runtime_helpers import (
     build_public_state_payload_from_snapshot,
 )
@@ -144,17 +145,21 @@ def _radio_freq_response() -> bytes:
     )
 
 
-async def test_civ_valid_frame_advances_the_stamp(civ_radio: IcomRadio) -> None:
+async def test_civ_valid_frame_advances_the_stamp(
+    civ_radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
     civ_radio.last_valid_frame_monotonic = None  # noqa: SLF001
     frame = parse_civ_frame(_radio_freq_response())
-    before = time.monotonic()
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, _civ_rx)
+    before = clock.now
     await civ_radio._civ_runtime._route_civ_frame(  # noqa: SLF001
         frame,
         generation=civ_radio._civ_epoch,  # noqa: SLF001
     )
     stamp = civ_radio.last_valid_frame_monotonic  # noqa: SLF001
     assert stamp is not None
-    assert before <= stamp <= time.monotonic()
+    assert before <= stamp <= clock.now
 
 
 async def test_civ_frame_not_from_the_radio_never_stamps(
@@ -175,7 +180,7 @@ async def test_civ_frame_not_from_the_radio_never_stamps(
 
 
 async def test_civ_malformed_traffic_does_not_advance_the_stamp(
-    civ_radio: IcomRadio,
+    civ_radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Raw bytes on the wire (garbage CI-V) count for
     ``_last_civ_data_received`` but never for liveness: nothing decoded."""
@@ -186,14 +191,29 @@ async def test_civ_malformed_traffic_does_not_advance_the_stamp(
     pkt[CIV_HEADER_SIZE:] = garbage
     civ_radio._civ_transport.queue_response(bytes(pkt))  # noqa: SLF001
 
-    civ_radio._civ_runtime.start_pump()  # noqa: SLF001
-    await asyncio.sleep(0.15)
-    if civ_radio._civ_rx_task:  # noqa: SLF001
-        civ_radio._civ_rx_task.cancel()  # noqa: SLF001
-        try:
-            await civ_radio._civ_rx_task  # noqa: SLF001
-        except asyncio.CancelledError:
-            pass
+    # The pump's per-packet cleanup runs only after the queued garbage has
+    # been consumed and (not) routed, so it proves the packet was processed.
+    runtime = civ_radio._civ_runtime  # noqa: SLF001
+    consumed = asyncio.Event()
+    cleanup = runtime._cleanup_stale_civ_waiters  # noqa: SLF001
+
+    def observe_cleanup() -> None:
+        cleanup()
+        consumed.set()
+
+    monkeypatch.setattr(runtime, "_cleanup_stale_civ_waiters", observe_cleanup)
+    runtime.start_pump()  # noqa: SLF001
+    try:
+        await await_until(
+            consumed.is_set, description="the pump consuming the malformed packet"
+        )
+    finally:
+        if civ_radio._civ_rx_task:  # noqa: SLF001
+            civ_radio._civ_rx_task.cancel()  # noqa: SLF001
+            try:
+                await civ_radio._civ_rx_task  # noqa: SLF001
+            except asyncio.CancelledError:
+                pass
 
     assert civ_radio._last_civ_data_received is not None  # noqa: SLF001
     assert civ_radio.last_valid_frame_monotonic is None  # noqa: SLF001
@@ -259,7 +279,7 @@ async def test_civ_retired_generation_cannot_stamp(
 
 
 def test_civ_connection_generation_resets_the_stamp(civ_radio: IcomRadio) -> None:
-    civ_radio.last_valid_frame_monotonic = time.monotonic()  # noqa: SLF001
+    civ_radio.last_valid_frame_monotonic = 1.0  # noqa: SLF001
     civ_radio._civ_runtime.advance_generation("test reconnect")  # noqa: SLF001
     assert civ_radio.last_valid_frame_monotonic is None  # noqa: SLF001
 
@@ -318,17 +338,22 @@ async def test_cat_query_match_stamps_liveness(
 @pytest.mark.parametrize("receiver", [0, 1])
 @pytest.mark.parametrize("code", range(7))
 async def test_cat_agc_readback_is_valid_liveness(
-    cat_transport: YaesuCatTransport, receiver: int, code: int
+    cat_transport: YaesuCatTransport,
+    receiver: int,
+    code: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cat_transport._reader = FakeStreamReader([f"GT{receiver}{code};".encode()])  # type: ignore[assignment]  # noqa: SLF001
     cat_transport._writer = FakeStreamWriter()  # type: ignore[assignment]  # noqa: SLF001
     radio = YaesuCatRadio("/dev/test")
     radio._transport = cat_transport  # noqa: SLF001
-    before = time.monotonic()
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, yaesu_cat_radio)
+    before = clock.now
     assert await radio.get_agc(receiver=receiver) == code
     stamp = radio.last_valid_frame_monotonic
     assert stamp is not None
-    assert before <= stamp <= time.monotonic()
+    assert before <= stamp <= clock.now
 
 
 @pytest.mark.parametrize("receiver", [0, 1])
@@ -401,7 +426,7 @@ async def test_cat_close_clears_stamp_before_waiting(
     cat_transport.last_valid_frame_monotonic = 1.0
     task = asyncio.create_task(cat_transport.close())
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await await_until(entered.is_set, description="close reaching wait_closed")
         assert cat_transport.last_valid_frame_monotonic is None
     finally:
         release.set()
@@ -453,7 +478,7 @@ async def test_cat_retired_inflight_query_cannot_stamp(
     monkeypatch.setattr(cat_transport, "query", pending_query)
     task = asyncio.create_task(radio.get_freq())
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await await_until(entered.is_set, description="the query going inflight")
         await cat_transport.close()
         release.set()
         await task
@@ -517,7 +542,7 @@ async def test_cat_reconnect_resets_the_stamp(
     transport = YaesuCatTransport(device="/dev/test", baudrate=38400, timeout=0.2)
     await transport.connect()
     assert await transport.query("ID;") == "ID0840"
-    transport.last_valid_frame_monotonic = time.monotonic()
+    transport.last_valid_frame_monotonic = 1.0
 
     await transport.close()
     mock.open_serial_connection = AsyncMock(
@@ -603,7 +628,7 @@ async def test_rigctld_reconnect_resets_the_stamp() -> None:
         transport = RigctldTransport(host=server.host, port=server.port)
         await transport.connect()
         assert await transport.query("f", response_lines=1) == ["14074000"]
-        transport.last_valid_frame_monotonic = time.monotonic()
+        transport.last_valid_frame_monotonic = 1.0
         await transport.close()
         assert transport.last_valid_frame_monotonic is None
 
@@ -649,7 +674,7 @@ async def test_rigctld_cancellation_clears_stamp_before_generation(
 
         monkeypatch.setattr(transport, "_read_line", pending_read)
         task = asyncio.create_task(transport.query("f", response_lines=1))
-        await asyncio.wait_for(entered.wait(), 1)
+        await await_until(entered.is_set, description="the read going inflight")
         task.cancel()
         try:
             with pytest.raises(asyncio.CancelledError):
@@ -1002,8 +1027,12 @@ async def test_api_info_liveness_stays_null_until_a_real_read() -> None:
             await radio.disconnect()
 
 
-def test_ws_state_payload_carries_liveness_next_to_connection() -> None:
-    radio = _StampRadio(stamp=time.monotonic() - 0.25, stale_after_ms=2_000)
+def test_ws_state_payload_carries_liveness_next_to_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock(start=100.0)
+    clock.scope_to(monkeypatch, runtime_helpers)
+    radio = _StampRadio(stamp=clock.now - 0.25, stale_after_ms=2_000)
     payload = build_public_state_payload_from_snapshot(
         StateStore().snapshot(),
         radio=radio,
@@ -1098,7 +1127,7 @@ async def test_civ_invalid_bcd_att_preserves_stamp(civ_radio: IcomRadio) -> None
 
 
 async def test_civ_valid_scope_frame_stamps_liveness(
-    civ_radio: IcomRadio,
+    civ_radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Valid counterpart: a complete single-packet LAN scope frame (sequence
     1 of 1 with metadata and pixels) still advances the stamp."""
@@ -1117,14 +1146,16 @@ async def test_civ_valid_scope_frame_stamps_liveness(
     frame = parse_civ_frame(
         build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x27, sub=0x00, data=payload)
     )
-    before = time.monotonic()
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, _civ_rx)
+    before = clock.now
     await civ_radio._civ_runtime._route_civ_frame(  # noqa: SLF001
         frame,
         generation=civ_radio._civ_epoch,  # noqa: SLF001
     )
     stamp = civ_radio.last_valid_frame_monotonic  # noqa: SLF001
     assert stamp is not None
-    assert before <= stamp <= time.monotonic()
+    assert before <= stamp <= clock.now
 
 
 @pytest.mark.parametrize(
@@ -1196,7 +1227,7 @@ async def test_civ_invalid_bcd_level_preserves_stamp(
 
 
 async def test_civ_identity_reply_advances_the_stamp(
-    civ_radio: IcomRadio,
+    civ_radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A validated 19/00 transceiver-ID reply is decoded radio information:
     identity-only traffic must advance the stamp without touching the store."""
@@ -1205,14 +1236,16 @@ async def test_civ_identity_reply_advances_the_stamp(
     frame = parse_civ_frame(
         build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x19, sub=0x00, data=b"\x01\x06")
     )
-    before = time.monotonic()
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, _civ_rx)
+    before = clock.now
     await civ_radio._civ_runtime._route_civ_frame(  # noqa: SLF001
         frame,
         generation=civ_radio._civ_epoch,  # noqa: SLF001
     )
     stamp = civ_radio.last_valid_frame_monotonic  # noqa: SLF001
     assert stamp is not None
-    assert before <= stamp <= time.monotonic()
+    assert before <= stamp <= clock.now
     after_store = civ_radio._state_store.snapshot()  # noqa: SLF001
     assert after_store.state_revision == before_store.state_revision
     assert after_store.observation_seq == before_store.observation_seq
@@ -1248,7 +1281,7 @@ async def test_civ_retired_identity_reply_cannot_stamp(
 
 
 async def test_cat_identity_answer_advances_the_stamp(
-    cat_transport: YaesuCatTransport,
+    cat_transport: YaesuCatTransport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The connect-time ``ID;`` read decodes ``ID0840;`` — that validated
     identity reply must stamp liveness like any other decoded read."""
@@ -1256,11 +1289,13 @@ async def test_cat_identity_answer_advances_the_stamp(
     cat_transport._writer = FakeStreamWriter()  # type: ignore[assignment]  # noqa: SLF001
     radio = YaesuCatRadio("/dev/test")
     radio._transport = cat_transport  # noqa: SLF001
-    before = time.monotonic()
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, yaesu_cat_radio)
+    before = clock.now
     assert await radio._read_identity_answer() == "0840"  # noqa: SLF001
     stamp = cat_transport.last_valid_frame_monotonic
     assert stamp is not None
-    assert before <= stamp <= time.monotonic()
+    assert before <= stamp <= clock.now
 
 
 async def test_cat_malformed_identity_answer_preserves_stamp(
