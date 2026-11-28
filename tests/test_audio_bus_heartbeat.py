@@ -69,6 +69,24 @@ def test_heartbeat_is_none_before_any_packet(bus):
 
 
 @pytest.mark.timeout(5)
+async def test_gap_placeholders_do_not_advance_real_frame_heartbeat(
+    mock_radio, virtual_clock: VirtualClock
+):
+    # Branch re-arm intent (MOR-4921): gap (None) packets never stamp the
+    # real-frame heartbeat. Rewritten in main's virtual-clock style: the
+    # shared virtual_clock fixture, no private clock, no time.monotonic.
+    bus = AudioBus(mock_radio, monotonic=virtual_clock)
+    t0 = virtual_clock.now
+    bus._on_opus_packet(None)
+    assert bus.last_rx_frame_monotonic is None
+    bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=1, data=b"real"))
+    assert bus.last_rx_frame_monotonic == t0
+    virtual_clock.advance(1.0)
+    bus._on_opus_packet(None)
+    assert bus.last_rx_frame_monotonic == t0
+
+
+@pytest.mark.timeout(5)
 async def test_heartbeat_stamps_and_advances_on_each_packet(
     mock_radio, virtual_clock: VirtualClock
 ):
