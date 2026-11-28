@@ -240,6 +240,9 @@ async def test_silence_fault_then_recovery(
     assert fake.frequency_hz == 14_074_000
     await virtual_clock.elapse(0.25)
     assert await client.ask("FA;") == "FA014074000"
+    # Ordered barrier: a stale FA reply from a broken mute would shift every
+    # later line, so the distinct PS; answer cannot be a masquerading FA echo.
+    assert await client.ask("PS;") == "PS1"
 
 
 @pytest.mark.asyncio
@@ -380,6 +383,15 @@ async def test_silence_fault_drives_the_backend_timeout_path(
         # The backend's single read attempt times out on the virtual clock;
         # no retry loop hides behind it (transport raises first attempt).
         pending = asyncio.ensure_future(radio.get_freq())
+        # The request must reach the fake while time is frozen: otherwise the
+        # timeout could fire before the request is processed, instead of
+        # because the silence fault swallowed it (elapse() settles loop
+        # callbacks, not kernel delivery).
+        request_count = len(fake.commands)
+        await await_until(
+            lambda: len(fake.commands) > request_count,
+            description="fake receives the frequency request",
+        )
         await virtual_clock.elapse(1.0)
         with pytest.raises(CatTimeoutError):
             await pending
