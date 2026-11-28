@@ -10,7 +10,7 @@ from rigplane.commands import parse_civ_frame
 from rigplane.core.exceptions import BackgroundSendDropped
 from rigplane.core.state_store import FreshnessState
 from rigplane.runtime._state_queries import build_state_queries
-from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
+from rigplane.runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxState
 from scripts.soak import soak_driver
 from rigplane.testing.timing import await_until
 
@@ -149,15 +149,21 @@ async def _poll_active_and_check_sink(stack: soak_driver._SimulatorStack) -> Non
             if query.command == 0x07 and query.data == b"\xd2"
         )
         assert stack.web._radio_poller is not None
-        async with asyncio.timeout(10):
-            while True:
-                try:
-                    await stack.web._radio_poller._send_one_state_query(query)
-                except BackgroundSendDropped:
-                    await asyncio.sleep(0.01)
-                else:
-                    break
-            token, removed = await retired
+        while True:
+            try:
+                await stack.web._radio_poller._send_one_state_query(query)
+            except BackgroundSendDropped:
+                # The commander is at its cap: yield a loop turn so its pump
+                # can drain before the next attempt (zero delay, no wall time).
+                await asyncio.sleep(0)
+            else:
+                break
+        await await_until(
+            lambda: retired.done(),
+            timeout=10.0,
+            description="active poll reply routed and response sink retired",
+        )
+        token, removed = retired.result()
         assert token is not None, "active poll reply had no keyed response sink"
         assert removed, "active poll reply left its response sink pending"
     finally:
@@ -186,28 +192,40 @@ async def test_poll_then_web_ptt_unkey_allows_rekey_without_fault(model: str) ->
                 await _poll_active_and_check_sink(stack)
                 assert await client.command("ptt_on")
                 await await_until(lambda: stack.sim.ptt_on)
-                async with asyncio.timeout(10):
-                    while True:
-                        keyed = (await stack.composition.authority.snapshot()).state
-                        if (
-                            keyed.intent.kind is ManagedTxIntentKind.PTT
-                            and keyed.pending_effect is None
-                        ):
-                            break
-                        await asyncio.sleep(0.01)
+
+                def keyed_settled() -> ManagedTxState | None:
+                    state = stack.composition.authority.snapshot_nowait().state
+                    if (
+                        state.intent.kind is ManagedTxIntentKind.PTT
+                        and state.pending_effect is None
+                    ):
+                        return state
+                    return None
+
+                keyed = await await_until(
+                    keyed_settled,
+                    timeout=10.0,
+                    description="PTT key settles with no pending effect",
+                )
                 assert keyed.last_error is None
                 await _poll_active_and_check_sink(stack)
                 assert await client.command("ptt_off")
-                async with asyncio.timeout(10):
-                    while True:
-                        state = (await stack.composition.authority.snapshot()).state
-                        if (
-                            state.intent.kind is ManagedTxIntentKind.RX
-                            and not state.release_required
-                            and state.pending_effect is None
-                        ):
-                            break
-                        await asyncio.sleep(0.01)
+
+                def released_settled() -> ManagedTxState | None:
+                    state = stack.composition.authority.snapshot_nowait().state
+                    if (
+                        state.intent.kind is ManagedTxIntentKind.RX
+                        and not state.release_required
+                        and state.pending_effect is None
+                    ):
+                        return state
+                    return None
+
+                state = await await_until(
+                    released_settled,
+                    timeout=10.0,
+                    description="PTT release settles to clean RX",
+                )
                 assert stack.sim.ptt_on is False
                 assert state.last_error is None
                 view = await _get(session, base, "/api/v1/managed-transmit")
