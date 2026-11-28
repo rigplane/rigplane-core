@@ -40,7 +40,10 @@ LEVELS = (
 # Stuck-run bound for waits on same-loop coroutine rendezvous (admission,
 # held-write entry, drain/request settlement). The wait returns as soon as
 # the event fires; the timeout only fails a stuck run, never paces it.
-_EVENT_TIMEOUT = 5.0
+# Kept at the original 1.0s bound from main (command_queue.wait / wait_for /
+# asyncio.wait); these rendezvous involve no timer scheduling, so no virtual
+# clock is needed.
+_EVENT_TIMEOUT = 1.0
 
 
 def _path(monkeypatch, backend="yaesu", config="ftx1"):
