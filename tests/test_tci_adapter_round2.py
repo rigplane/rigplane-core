@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
 from rigplane.runtime.managed_tx_fence import TxAbortFence
+from rigplane.testing.timing import VirtualClock, await_until
 from test_managed_tx_authority import FakeConfigStore, FakeLane
 
 from tci_adapter_stub import (
@@ -176,10 +179,11 @@ async def test_channel_b_from_unselected_path() -> None:
     assert outcome.to_sender == ("vfo:0,1,14078000;",)
 
 
-async def test_notification_cache_reemits_return_to_false() -> None:
+@pytest.mark.timeout(30)
+async def test_notification_cache_reemits_return_to_false(
+    virtual_clock: VirtualClock,
+) -> None:
     """Gate notifier:481 / bot notifier:485 — keys replace, not accumulate."""
-    import time
-
     from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
 
     def _obs(path, value):  # type: ignore[no-untyped-def]
@@ -192,14 +196,14 @@ async def test_notification_cache_reemits_return_to_false() -> None:
                 transport="fake",
                 native_id="tci",
             ),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=virtual_clock(),
             max_age=60.0,
         )
 
-    from rigplane.core.state_store import StateStore
+    from rigplane.core.state_store import FreshnessClock, StateStore
     from rigplane.tci_adapter.notifier import TciNotifier
 
-    store = StateStore()
+    store = StateStore(freshness_clock=FreshnessClock(start=virtual_clock()))
     radio = StubIcomRadio()
     notifier = TciNotifier(radio=radio, store=store, managed_present=False)
     await notifier.init_burst()
@@ -308,16 +312,23 @@ async def test_rtty_raw_refused_at_key() -> None:
     await authority.close()
 
 
-async def test_queued_tuple_change_refused_without_ptt() -> None:
+@pytest.mark.timeout(30)
+async def test_queued_tuple_change_refused_without_ptt(
+    virtual_clock: VirtualClock,
+) -> None:
     """Gate P0 handler:489 — the check runs inside admission (before_on)."""
+    # The virtual_clock fixture owns this test's loop time, so the handler's
+    # command_timeout and the authority's attempt timeout can never fire
+    # spuriously mid-test; all progress is event-driven via await_until.
     handler, authority, lane, queue = _seam()
     queue.hold_ready = True
     await _program_digu(handler)
     key_task = asyncio.ensure_future(handler.on_command("trx", ("0", "true")))
     try:
-        async with asyncio.timeout(5.0):
-            while not queue.entries:
-                await asyncio.sleep(0.01)
+        await await_until(
+            lambda: queue.entries,
+            description="the queued key intent to arrive",
+        )
         # A queued mode change lands after the early look, before admission.
         from tci_adapter_stub import observe as _observe
 
@@ -327,8 +338,11 @@ async def test_queued_tuple_change_refused_without_ptt() -> None:
             "LSB",
         )
         queue.release_ready()
-        async with asyncio.timeout(5.0):
-            outcome = await key_task
+        await await_until(
+            lambda: key_task.done(),
+            description="the refused key to settle",
+        )
+        outcome = key_task.result()
     finally:
         if not key_task.done():
             key_task.cancel()
