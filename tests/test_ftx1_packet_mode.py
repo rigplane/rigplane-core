@@ -267,7 +267,7 @@ async def test_native_data_toggle_serializes_with_sideband_setter(virtual_clock)
     try:
         await await_until(
             captured.is_set,
-            timeout=5.0,
+            timeout=1.0,
             description="the data toggle to reach its initial mode read",
         )
         sideband = asyncio.create_task(radio.set_mode("LSB"))
@@ -277,7 +277,7 @@ async def test_native_data_toggle_serializes_with_sideband_setter(virtual_clock)
         release.set()
     await await_until(
         lambda: toggle.done() and sideband.done(),
-        timeout=5.0,
+        timeout=2.0,
         description="the toggle and sideband setters to settle",
     )
     await asyncio.gather(toggle, sideband)
