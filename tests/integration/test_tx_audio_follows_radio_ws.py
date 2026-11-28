@@ -20,7 +20,6 @@ FAKE RADIO ONLY — the simulator; nothing here can key a real radio.
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 
 import pytest
@@ -28,6 +27,7 @@ import pytest
 pytestmark = pytest.mark.mock_integration
 
 from rigplane.runtime.tx_interlock import RfState  # noqa: E402
+from rigplane.testing.timing import VirtualClock, await_until  # noqa: E402
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
     AUDIO_HEADER_SIZE,
@@ -67,14 +67,38 @@ def _air_sizes(arena: _Arena, mark: int = 0) -> set[int]:
     return {frame.payload_len for frame in arena.sim.audio_tx_frames[mark:]}
 
 
+# Virtual-time pacing step (MOR-4075). Small enough that virtual time tracks
+# real time to within an order of magnitude, so every ``asyncio.wait_for``
+# bound on the path keeps about its real meaning and timer order (radio
+# ping 0.5 s ahead of the simulator keepalive hold) matches the wall-clock
+# run; large enough that settle sleeps and poll passes complete in a
+# handful of iterations.
+_PUMP_STEP_S = 0.001
+
+
+async def _pump_virtual_time(clock: VirtualClock, stop: asyncio.Event) -> None:
+    """Advance the shared virtual clock until ``stop`` is set.
+
+    The stack parks this test's task inside calls gated by loop timers
+    (connect-time PTT readback settle, poller/acquisition ticks, the
+    imported wait loops' own ``asyncio.sleep``), which never complete on
+    a frozen loop. One background pumper for the whole test keeps them
+    moving; every expiry that matters on this path reads the real
+    monotonic clock, so running ahead is harmless. ``stop`` plus gather
+    in the test's ``finally`` ends it; the ``timeout`` mark bounds a
+    stuck run.
+    """
+    while not stop.is_set():
+        await clock.elapse(_PUMP_STEP_S)
+
+
 async def _wait_air_sizes(arena: _Arena, expected: set[int], mark: int = 0) -> None:
     """Wait until exactly ``expected`` new payload sizes sit in the TX sink."""
-    end = time.monotonic() + _GATE_TIMEOUT_S
-    while _air_sizes(arena, mark) != expected:
-        assert time.monotonic() < end, (
-            f"TX sink never saw {expected}: {_air_sizes(arena, mark)}"
-        )
-        await asyncio.sleep(0.05)
+    await await_until(
+        lambda: _air_sizes(arena, mark) == expected,
+        timeout=_GATE_TIMEOUT_S,
+        description=f"TX sink holding exactly {sorted(expected)} new payload sizes",
+    )
 
 
 async def _flush_mic(mic: _WsKeyClient) -> None:
@@ -89,58 +113,70 @@ async def _flush_mic(mic: _WsKeyClient) -> None:
     await mic._until(lambda message: message.get("type") == "audio_tx_format")  # noqa: SLF001
 
 
-async def test_tx_audio_follows_the_radio_whoever_keyed_it(tmp_path: Path) -> None:
-    async with _Arena(tmp_path, enable_audio=True) as arena:
-        session = await arena.session()
-        pro = await _open_mic(arena, session.key)  # a local controller ticket
-        sessionless = await _open_mic(arena, None)
-        sim = arena.sim
+@pytest.mark.timeout(120)
+async def test_tx_audio_follows_the_radio_whoever_keyed_it(
+    tmp_path: Path, virtual_clock: VirtualClock
+) -> None:
+    # Runs on the shared virtual clock (MOR-4075): the pumper below keeps
+    # loop-timer-paced stack code moving while ``await_until`` waits carry
+    # the original real-time bounds. Every assertion keeps its meaning.
+    stop = asyncio.Event()
+    pumper = asyncio.create_task(_pump_virtual_time(virtual_clock, stop))
+    try:
+        async with _Arena(tmp_path, enable_audio=True) as arena:
+            session = await arena.session()
+            pro = await _open_mic(arena, session.key)  # a local controller ticket
+            sessionless = await _open_mic(arena, None)
+            sim = arena.sim
 
-        # Nothing transmits: client audio is held.
-        mark = len(sim.audio_tx_frames)
-        await pro.send_binary(_pcm_tx_frame(MSG_TYPE_AUDIO_TX, _PRO_SAMPLES))
-        await _flush_mic(pro)
-        assert _air_sizes(arena, mark) == set()
+            # Nothing transmits: client audio is held.
+            mark = len(sim.audio_tx_frames)
+            await pro.send_binary(_pcm_tx_frame(MSG_TYPE_AUDIO_TX, _PRO_SAMPLES))
+            await _flush_mic(pro)
+            assert _air_sizes(arena, mark) == set()
 
-        # The operator keys the radio itself (footswitch, hand mic, another
-        # program: no Core client, no wire write). The radio reports TX, so
-        # plain 0x11 client audio goes on air.
-        sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
-        await _wait_rf(arena.web, RfState.TX, _GATE_TIMEOUT_S)
-        mark = len(sim.audio_tx_frames)
-        await pro.send_binary(_pcm_tx_frame(MSG_TYPE_AUDIO_TX, _PRO_SAMPLES))
-        await _wait_air_sizes(arena, {_PRO_SAMPLES * 2}, mark)
+            # The operator keys the radio itself (footswitch, hand mic, another
+            # program: no Core client, no wire write). The radio reports TX, so
+            # plain 0x11 client audio goes on air.
+            sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
+            await _wait_rf(arena.web, RfState.TX, _GATE_TIMEOUT_S)
+            mark = len(sim.audio_tx_frames)
+            await pro.send_binary(_pcm_tx_frame(MSG_TYPE_AUDIO_TX, _PRO_SAMPLES))
+            await _wait_air_sizes(arena, {_PRO_SAMPLES * 2}, mark)
 
-        # The retired 0x12 frame is dropped fail-closed, even now.
-        mark = len(sim.audio_tx_frames)
-        await pro.send_binary(_pcm_tx_frame(_RETIRED_TX_OUTSIDE, _RETIRED_SAMPLES))
-        await _flush_mic(pro)
-        assert _air_sizes(arena, mark) == set()
+            # The retired 0x12 frame is dropped fail-closed, even now.
+            mark = len(sim.audio_tx_frames)
+            await pro.send_binary(_pcm_tx_frame(_RETIRED_TX_OUTSIDE, _RETIRED_SAMPLES))
+            await _flush_mic(pro)
+            assert _air_sizes(arena, mark) == set()
 
-        # RigPlane refuses to key while the radio already transmits.
-        rig = await arena.tcp()
-        writes = len(sim.ptt_set_writes)
-        assert await arena.tcp_line(rig, "T 1") == _CAT_REFUSED
-        assert sim.ptt_set_writes[writes:] == [] and arena.holder() is None
+            # RigPlane refuses to key while the radio already transmits.
+            rig = await arena.tcp()
+            writes = len(sim.ptt_set_writes)
+            assert await arena.tcp_line(rig, "T 1") == _CAT_REFUSED
+            assert sim.ptt_set_writes[writes:] == [] and arena.holder() is None
 
-        # The operator lets go; a direct rigctld client keys, Core-managed.
-        sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
-        await _wait_rf(arena.web, RfState.RX, _GATE_TIMEOUT_S)
-        assert await rig.key()
-        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
-        holder = arena.holder()
-        assert holder is not None and holder.startswith("rigctld-client-"), holder
+            # The operator lets go; a direct rigctld client keys, Core-managed.
+            sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+            await _wait_rf(arena.web, RfState.RX, _GATE_TIMEOUT_S)
+            assert await rig.key()
+            await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+            holder = arena.holder()
+            assert holder is not None and holder.startswith("rigctld-client-"), holder
 
-        # Keyed by RigPlane: 0x11 audio flows; 0x12 stays dropped.
-        mark = len(sim.audio_tx_frames)
-        await sessionless.send_binary(
-            _pcm_tx_frame(_RETIRED_TX_OUTSIDE, _RETIRED_SAMPLES)
-        )
-        await sessionless.send_binary(
-            _pcm_tx_frame(MSG_TYPE_AUDIO_TX, _DEFAULT_SAMPLES)
-        )
-        await _wait_air_sizes(arena, {_DEFAULT_SAMPLES * 2}, mark)
+            # Keyed by RigPlane: 0x11 audio flows; 0x12 stays dropped.
+            mark = len(sim.audio_tx_frames)
+            await sessionless.send_binary(
+                _pcm_tx_frame(_RETIRED_TX_OUTSIDE, _RETIRED_SAMPLES)
+            )
+            await sessionless.send_binary(
+                _pcm_tx_frame(MSG_TYPE_AUDIO_TX, _DEFAULT_SAMPLES)
+            )
+            await _wait_air_sizes(arena, {_DEFAULT_SAMPLES * 2}, mark)
 
-        assert await arena.tcp_line(rig, "T 0") == "RPRT 0\n"
-        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
-        await _wait_released(arena.stack.composition)
+            assert await arena.tcp_line(rig, "T 0") == "RPRT 0\n"
+            await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+            await _wait_released(arena.stack.composition)
+    finally:
+        stop.set()
+        await asyncio.gather(pumper, return_exceptions=True)
