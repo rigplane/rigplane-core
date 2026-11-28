@@ -26,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import struct
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +37,7 @@ pytestmark = pytest.mark.mock_integration
 from rigplane.core.state_pipeline_contracts import FieldPath  # noqa: E402
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind  # noqa: E402
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
+from rigplane.testing.timing import VirtualClock, await_until  # noqa: E402
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
     AUDIO_HEADER_SIZE,
@@ -45,21 +45,19 @@ from rigplane.web.protocol import (  # noqa: E402
 )
 
 from test_tx_under_fault_matrix import (  # noqa: E402
+    _AUDIO_FRAMES,
     _GATE_TIMEOUT_S,
     _KEY_DEADLINE_S,
     _LEASE_BUDGET_S,
     _LINK_FAULT_TOT_S,
+    _RELEASE_DEBT_GRACE_S,
     _TX_STARTS,
-    _FrozenClock,
     _http_json,
     _RigctldKeyClient,
     _Stack,
     _stand_up_stack,
     _tear_down_stack,
     _wait_ptt,
-    _wait_ptt_observed,
-    _wait_released,
-    _wait_rf,
     _WsKeyClient,
 )
 from test_web_server import _ws_recv_frame, _ws_send_text  # noqa: E402
@@ -120,10 +118,14 @@ class _Arena:
         self.web = self.stack.web
         self.authority = self.stack.composition.authority
         self.controller = self.web._controller  # noqa: SLF001
-        self.clock = _FrozenClock()
+        # The shared virtual clock drives the controller's session leases: a
+        # session expires only when a test advances it. It is NOT installed on
+        # the event loop (plain seam object): real sockets keep real time and
+        # every real event below is awaited with await_until.
+        self.clock = VirtualClock()
         self.controller._clock = self.clock  # noqa: SLF001
         self.port = self.web.port
-        await _wait_ptt_observed(self.web, _GATE_TIMEOUT_S)
+        await _await_ptt_observed(self.web, _GATE_TIMEOUT_S)
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
@@ -179,7 +181,7 @@ class _Arena:
         return self.authority.tx_holder_nowait()
 
     async def released(self) -> None:
-        await _wait_released(self.stack.composition)
+        await _await_released(self)
         assert self.holder() is None
 
     def on_writes(self) -> list[tuple[float, bool]]:
@@ -187,8 +189,61 @@ class _Arena:
 
     async def unkey(self, session: _Session) -> None:
         assert (await session.primary.command("unkey", "ptt_off")).get("ok")
-        await _wait_ptt(self.sim, False, _LEASE_BUDGET_S)
+        await _await_ptt(self, False, _LEASE_BUDGET_S)
         await self.released()
+
+
+async def _await_ptt(arena: _Arena, expected: bool, budget: float) -> None:
+    """Wait until the simulated PTT equals ``expected`` (a real LAN event)."""
+    await await_until(
+        lambda: arena.sim.ptt_on is expected,
+        timeout=budget,
+        description=(
+            f"simulator PTT stayed {not expected} "
+            f"(transitions={arena.sim.ptt_transitions})"
+        ),
+    )
+
+
+async def _await_released(arena: _Arena) -> None:
+    """Wait until Core holds and owes no TX (same predicate as _wait_released)."""
+    await await_until(
+        lambda: (
+            (state := arena.stack.composition.authority.snapshot_nowait().state)
+            .intent.kind is ManagedTxIntentKind.RX
+            and not state.release_required
+        ),
+        timeout=_RELEASE_DEBT_GRACE_S,
+        description="release still owed: intent RX with no release debt",
+    )
+
+
+async def _await_rf(arena: _Arena, expected: RfState, budget: float) -> None:
+    """Wait until the poller's PTT readback resolves to ``expected``."""
+    await await_until(
+        lambda: resolve_rf_state(arena.web.command_state_store.snapshot())
+        is expected,
+        timeout=budget,
+        description=f"radio never observed {expected} PTT",
+    )
+
+
+async def _await_ptt_observed(web: Any, budget: float) -> None:
+    """Wait until the poller has observed the PTT field at least once."""
+    path = FieldPath.global_("tx_state", "ptt")
+
+    def _seen() -> bool:
+        try:
+            web.command_state_store.snapshot().field(path)
+            return True
+        except KeyError:
+            return False
+
+    await await_until(
+        _seen,
+        timeout=budget,
+        description=f"poller never observed {path}",
+    )
 
 
 def _tx_start_writes(frames: list[bytes]) -> list[bytes]:
@@ -312,25 +367,31 @@ async def test_path2_slow_loris_holder_and_a_chatty_auxiliary_do_not_renew_the_l
         a, b = await arena.session(), await arena.session()
         aux = await arena.ws(a.key, _AUX)
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         frame = _masked_text_frame('{"type":"controller_heartbeat"' + " " * 200 + "}")
         writer = a.primary._writer  # noqa: SLF001
         writer.write(frame[:6])  # header and mask, no payload yet
         await writer.drain()
-        arena.clock.now += 4.0
+        arena.clock.advance(4.0)
         await b.primary.heartbeat()
-        arena.clock.now += 3.0  # past a's deadline, inside b's renewed one
+        arena.clock.advance(3.0)  # past a's deadline, inside b's renewed one
+        # The holder dribbles its heartbeat frame a byte at a time, never
+        # finishing it, while its auxiliary channel talks: neither renews the
+        # lease. Dribbling is paced by b's heartbeat round-trips (real server
+        # events), then the release itself is a real event awaited with a bound.
         dribbled = 6
-        end = time.monotonic() + _LEASE_BUDGET_S + arena.controller.HEARTBEAT_MS / 1000
-        while arena.sim.ptt_on:
-            assert time.monotonic() < end, "slow-loris holder kept the lease"
+        while arena.sim.ptt_on and dribbled < len(frame) - 1:
             with contextlib.suppress(Exception):  # the server closes the socket
-                if dribbled < len(frame) - 1:
-                    writer.write(frame[dribbled : dribbled + 1])
-                    dribbled += 1
-                    await writer.drain()
+                writer.write(frame[dribbled : dribbled + 1])
+                dribbled += 1
+                await writer.drain()
                 await aux.send({"type": "controller_heartbeat"})
-            await asyncio.sleep(0.1)
+            await b.primary.heartbeat()
+        await await_until(
+            lambda: not arena.sim.ptt_on,
+            timeout=_LEASE_BUDGET_S + arena.controller.HEARTBEAT_MS / 1000,
+            description="slow-loris holder kept the lease",
+        )
         await arena.released()
         await b.primary.heartbeat()
         assert len(arena.on_writes()) == 1
@@ -364,9 +425,9 @@ async def test_path3_latched_mox_holder_loss_releases(
         if cut:
             cut.primary.kill()
         elif loss == "expiry":
-            arena.clock.now += 4.0
+            arena.clock.advance(4.0)
             await b.primary.heartbeat()
-            arena.clock.now += 3.0
+            arena.clock.advance(3.0)
         else:
             assert (await _http_json(port, "DELETE", "/api/v1/controller", key=key))[
                 0
@@ -409,20 +470,24 @@ async def _stream(
     for _ in range(frames):
         for samples, mic in mics.items():
             await mic.send_binary(_pcm_tx_frame(samples))
-    await asyncio.sleep(0.5)
 
 
 def _air_sizes(arena: _Arena) -> set[int]:
     return {frame.payload_len for frame in arena.sim.audio_tx_frames}
 
 
-async def _wait_air(arena: _Arena) -> None:
-    """Wait until the holder's audio has reached the simulator's TX sink."""
-    end = time.monotonic() + _GATE_TIMEOUT_S
-    while not arena.sim.audio_tx_frames:
-        assert time.monotonic() < end, "the holder's audio never reached the air"
-        await asyncio.sleep(0.05)
-    await asyncio.sleep(0.3)  # the other clients' frames had the same chance
+async def _wait_air(arena: _Arena, minimum: int = _AUDIO_FRAMES) -> None:
+    """Wait until the holder's whole streamed round reached the TX sink.
+
+    ``_stream`` sends ``minimum`` frames per mic, so waiting for that many
+    sink frames gives a refused client's frames the same chance to arrive:
+    anything still missing afterwards never goes out.
+    """
+    await await_until(
+        lambda: len(arena.sim.audio_tx_frames) >= minimum,
+        timeout=_GATE_TIMEOUT_S,
+        description="the holder's audio never reached the air",
+    )
 
 
 async def test_path4_a_refused_clients_audio_never_reaches_the_air(
@@ -437,10 +502,13 @@ async def test_path4_a_refused_clients_audio_never_reaches_the_air(
         }
         # Nobody holds the transmitter: no client's audio goes out.
         await _stream(arena, mics)
+        # A control round-trip proves the server pumped the audio sockets
+        # after those sends, so the gate had its chance to leak.
+        await a.primary.heartbeat()
         assert not arena.sim.audio_tx_frames
         # b is refused the key; a keys. Only a's frames reach the air.
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         assert not await b.primary.key("b")
         await _stream(arena, mics)
         await _wait_air(arena)
@@ -448,7 +516,7 @@ async def test_path4_a_refused_clients_audio_never_reaches_the_air(
         # a unkeys: once the poller reads RX again, nothing goes out for
         # anybody (the audio gate also opens on a fresh observed TX).
         await arena.unkey(a)
-        await _wait_rf(arena.web, RfState.RX, _GATE_TIMEOUT_S)
+        await _await_rf(arena, RfState.RX, _GATE_TIMEOUT_S)
         before = len(arena.sim.audio_tx_frames)
         await _stream(arena, mics)
         assert len(arena.sim.audio_tx_frames) == before
@@ -463,14 +531,21 @@ async def _tx_start_on_wire(
     arena: _Arena, mark: int, *, seen: bool, what: str = ""
 ) -> None:
     """Wait for a TX-start write after ``mark`` to appear (``seen``), or prove
-    over a settle window that none does."""
-    end = time.monotonic() + (5.0 if seen else 0.7)
-    while time.monotonic() < end:
-        if _tx_start_writes(arena.sim.civ_frames_received[mark:]):
-            assert seen, _tx_start_writes(arena.sim.civ_frames_received[mark:])
-            return
-        await asyncio.sleep(0.05)
-    assert not seen, (what, [f.hex() for f in arena.sim.civ_frames_received[mark:]])
+    that none does.
+
+    CIV writes only accumulate, so for ``seen=False`` the caller first runs a
+    control round-trip (giving the server its chance to write), and a final
+    scan proves nothing reached the wire.
+    """
+    if seen:
+        await await_until(
+            lambda: _tx_start_writes(arena.sim.civ_frames_received[mark:]),
+            timeout=5.0,
+            description=f"TX start never reached the wire ({what})",
+        )
+        return
+    found = _tx_start_writes(arena.sim.civ_frames_received[mark:])
+    assert not found, (what, [f.hex() for f in arena.sim.civ_frames_received[mark:]])
 
 
 async def test_path5_tx_starts_from_a_non_holder_are_refused_on_every_surface(
@@ -496,7 +571,7 @@ async def test_path5_tx_starts_from_a_non_holder_are_refused_on_every_surface(
             if name in undo:
                 assert (await b.primary.command("undo", name, undo[name])).get("ok")
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         mark = len(arena.sim.civ_frames_received)
         for name, params in _TX_STARTS:
             for who, ws in (("session", b.primary), ("sessionless", legacy)):
@@ -512,6 +587,9 @@ async def test_path5_tx_starts_from_a_non_holder_are_refused_on_every_surface(
         for line in ("U VOX 1", "T 1"):
             assert await b.cat.rigctl(line + "\n") == _CAT_REFUSED, line
             assert await arena.tcp_line(tcp, line) == _CAT_REFUSED, line
+        # A control round-trip gives the server its chance to write before
+        # the wire scan proves nothing got through.
+        await b.primary.heartbeat()
         await _tx_start_on_wire(arena, mark, seen=False)
         assert arena.holder() == a.owner and arena.sim.ptt_on
         await arena.unkey(a)
@@ -527,18 +605,27 @@ async def test_path5_tx_starts_from_a_non_holder_are_refused_on_every_surface(
 
 async def _wait_tx_read_after_unkey(arena: _Arena) -> None:
     """Wait for a poll that read TX after Core's unkey was acknowledged."""
-    since = time.monotonic()
     ptt = FieldPath.global_("tx_state", "ptt")
-    end = since + _GATE_TIMEOUT_S
-    while True:
-        snapshot = arena.web.command_state_store.snapshot()
-        if (
+    try:
+        before = arena.web.command_state_store.snapshot().field(ptt).last_observed_monotonic
+    except KeyError:
+        before = float("-inf")
+
+    def _fresh_tx() -> bool:
+        try:
+            snapshot = arena.web.command_state_store.snapshot()
+        except KeyError:
+            return False
+        return (
             resolve_rf_state(snapshot) is RfState.TX
-            and snapshot.field(ptt).last_observed_monotonic > since
-        ):
-            return
-        assert time.monotonic() < end, "no poll after the unkey read TX"
-        await asyncio.sleep(0.05)
+            and snapshot.field(ptt).last_observed_monotonic > before
+        )
+
+    await await_until(
+        _fresh_tx,
+        timeout=_GATE_TIMEOUT_S,
+        description="no poll after the unkey read TX",
+    )
 
 
 async def test_path6_operator_ptt_refuses_every_remote_surface_then_one_key_wins(
@@ -551,7 +638,7 @@ async def test_path6_operator_ptt_refuses_every_remote_surface_then_one_key_wins
         writes, mark = len(arena.sim.ptt_set_writes), len(arena.sim.civ_frames_received)
         # The operator keys the radio's own mic: no session, no wire write.
         arena.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
-        await _wait_rf(arena.web, RfState.TX, _GATE_TIMEOUT_S)
+        await _await_rf(arena, RfState.TX, _GATE_TIMEOUT_S)
         for ws in (a.primary, b.primary, legacy):
             response = await ws.command("key", "ptt_on")
             assert (response.get("ok"), response.get("message")) == (
@@ -571,14 +658,17 @@ async def test_path6_operator_ptt_refuses_every_remote_surface_then_one_key_wins
             409,
             {"error": "radio_tx_unowned", "code": "other"},
         )
+        # A control round-trip gives the server its chance to write before
+        # the wire scan proves nothing got through.
+        await a.primary.heartbeat()
         await _tx_start_on_wire(arena, mark, seen=False)
         assert arena.sim.ptt_set_writes[writes:] == [] and arena.holder() is None
         # The operator lets go; two sessions then key at once: one wins.
         arena.sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
-        await _wait_rf(arena.web, RfState.RX, _GATE_TIMEOUT_S)
+        await _await_rf(arena, RfState.RX, _GATE_TIMEOUT_S)
         outcomes = await asyncio.gather(a.primary.key("a"), b.primary.key("b"))
         assert sorted(outcomes) == [False, True], outcomes
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         winner = a if outcomes[0] else b
         assert arena.holder() == winner.owner and len(arena.on_writes()) == 1
         await arena.unkey(winner)
@@ -591,20 +681,20 @@ async def test_path6_operator_mic_held_through_a_remote_unkey_blocks_until_it_le
         a, b = await arena.session(), await arena.session()
         legacy, tcp = await arena.ws(), await arena.tcp()
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         # The operator holds the mic too: from here the radio ACKs every
         # de-key write but stays keyed (the simulator's PTT is the radio).
         honour = arena.sim._set_simulated_ptt  # noqa: SLF001
 
         def acked_but_kept(on: bool, *, wire_set: bool) -> None:
             if wire_set and not on:
-                arena.sim.ptt_set_writes.append((time.monotonic(), False))
+                arena.sim.ptt_set_writes.append((arena.clock(), False))
                 return
             honour(on, wire_set=wire_set)
 
         arena.sim._set_simulated_ptt = acked_but_kept  # type: ignore[method-assign]  # noqa: SLF001
         assert (await a.primary.command("unkey", "ptt_off")).get("ok")
-        await _wait_released(arena.stack.composition)
+        await arena.released()
         await _wait_tx_read_after_unkey(arena)
         writes = len(arena.sim.ptt_set_writes)
         for ws in (a.primary, b.primary, legacy):
@@ -615,29 +705,27 @@ async def test_path6_operator_mic_held_through_a_remote_unkey_blocks_until_it_le
         # The operator lets go: the radio reads RX and the next key is applied.
         arena.sim._set_simulated_ptt = honour  # type: ignore[method-assign]  # noqa: SLF001
         arena.sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
-        await _wait_rf(arena.web, RfState.RX, _GATE_TIMEOUT_S)
+        await _await_rf(arena, RfState.RX, _GATE_TIMEOUT_S)
         assert await b.primary.key("b")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         assert arena.holder() == b.owner
         await arena.unkey(b)
 
 
 # ---------------------------------------------------------------------------
-# Path 7: reconnect storm (20 reconnects/s) -> no leaked session, no PTT replay
+# Path 7: reconnect storm (60 at once) -> no leaked session, no PTT replay
 # ---------------------------------------------------------------------------
 
-_STORM_TICK_S = 0.05  # 20 reconnects per second
 _STORM_TICKS = 60
 
 
-async def _ticks(count: int) -> Any:
-    """Yield ``0..count-1`` on a fixed schedule, one per ``_STORM_TICK_S``."""
-    start = time.monotonic()
-    for i in range(count):
-        yield i
-        await asyncio.sleep(
-            max(0.0, start + (i + 1) * _STORM_TICK_S - time.monotonic())
-        )
+def _ticks(count: int) -> range:
+    """Yield ``0..count-1`` back-to-back: storm size without wall pacing.
+
+    The storm's stress is its size (all ``count`` reconnects at once), not a
+    wall-clock rate; spawning needs no sleep between iterations.
+    """
+    return range(count)
 
 
 async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
@@ -646,7 +734,7 @@ async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
     async with _Arena(tmp_path) as arena:
         a, b = await arena.session(), await arena.session()
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         keyed, tasks_before = arena.on_writes(), len(arena.web._client_tasks)  # noqa: SLF001
 
         async def new_session(i: int) -> None:
@@ -673,22 +761,23 @@ async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
             ws.kill()
 
         storm = []
-        async for i in _ticks(_STORM_TICKS):
+        for i in _ticks(_STORM_TICKS):
             storm.append(asyncio.ensure_future(new_session(i)))
             if i % 3 == 0:
                 storm.append(asyncio.ensure_future(holder_audio_channel()))
         await asyncio.gather(*storm)
 
-        end = time.monotonic() + 5.0
-        while (
-            set(arena.controller._sessions) != {a.owner, b.owner}  # noqa: SLF001
-            or len(arena.web._client_tasks) > tasks_before  # noqa: SLF001
-        ):
-            assert time.monotonic() < end, (
-                f"leaked: sessions={len(arena.controller._sessions)} "  # noqa: SLF001
-                f"tasks={len(arena.web._client_tasks)} (was {tasks_before})"  # noqa: SLF001
-            )
-            await asyncio.sleep(0.1)
+        await await_until(
+            lambda: (
+                set(arena.controller._sessions) == {a.owner, b.owner}  # noqa: SLF001
+                and len(arena.web._client_tasks) <= tasks_before  # noqa: SLF001
+            ),
+            timeout=5.0,
+            description=(
+                "leaked controller session or web client task "
+                f"(sessions drain to the two holders, tasks to {tasks_before})"
+            ),
+        )
         await arena.controller.settle()
         scopes = {scope for scope, _ in arena.web._conn_manager._connections}  # noqa: SLF001
         assert scopes == {a.owner, b.owner}, scopes
@@ -707,13 +796,13 @@ async def test_path7_closing_an_auxiliary_control_channel_keeps_the_holders_tx(
     async with _Arena(tmp_path) as arena:
         a = await arena.session()
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         (await arena.ws(a.key, _AUX)).kill()
-        # Wait for the release to show (or the lease budget, which is longer
-        # than one force-off attempt, to pass) instead of sleeping a guess.
-        end = time.monotonic() + _LEASE_BUDGET_S
-        while arena.sim.ptt_on and time.monotonic() < end:
-            await asyncio.sleep(0.05)
+        # The session survives its auxiliary channel: a control round-trip
+        # proves the server processed traffic after the close, and the TX the
+        # (live) primary channel keyed must still hold — the frozen lease
+        # cannot expire on its own, so any release here would be the bug.
+        await a.primary.heartbeat()
         assert arena.sim.ptt_on and arena.holder() == a.owner
         await a.primary.heartbeat()  # the session itself is alive throughout
 
@@ -745,13 +834,14 @@ async def test_path7_closing_the_holders_rigctl_channel_keeps_the_tx_it_did_not_
         a = await arena.session(cat=True)
         assert (await a.cat.rigctl("f\n")).strip().isdigit()
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         a.cat.kill()
         # rigctld drops the owner only once the channel's teardown has run.
-        end = time.monotonic() + _LEASE_BUDGET_S
-        while a.owner in arena.stack.rigctld._channel_owners:  # noqa: SLF001
-            assert time.monotonic() < end, "the rigctl channel never retired"
-            await asyncio.sleep(0.05)
+        await await_until(
+            lambda: a.owner not in arena.stack.rigctld._channel_owners,  # noqa: SLF001
+            timeout=_LEASE_BUDGET_S,
+            description="the rigctl channel never retired",
+        )
         assert arena.sim.ptt_on and arena.holder() == a.owner
         await a.primary.heartbeat()
         await arena.unkey(a)
@@ -763,9 +853,9 @@ async def test_path7_stale_key_reconnect_storm_never_replays_the_released_ptt(
     async with _Arena(tmp_path) as arena:
         a, b = await arena.session(), await arena.session()
         assert await a.primary.key("a")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         a.primary.kill()
-        await _wait_ptt(arena.sim, False, _LEASE_BUDGET_S)
+        await _await_ptt(arena, False, _LEASE_BUDGET_S)
         await arena.released()
         writes = list(arena.sim.ptt_set_writes)
 
@@ -788,7 +878,7 @@ async def test_path7_stale_key_reconnect_storm_never_replays_the_released_ptt(
                 writer.close()
 
         heads = []
-        async for i in _ticks(_STORM_TICKS):
+        for i in _ticks(_STORM_TICKS):
             path = ("/api/v1/ws", "/api/v1/rigctl", _AUX)[i % 3]
             heads.append(asyncio.ensure_future(reconnect(path)))
         refused = await asyncio.gather(*heads)
@@ -804,7 +894,7 @@ async def test_path7_stale_key_reconnect_storm_never_replays_the_released_ptt(
         assert arena.sim.ptt_set_writes == writes and not arena.sim.ptt_on
         await b.primary.heartbeat()
         assert await b.primary.key("b")
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         await arena.unkey(b)
 
 
@@ -869,7 +959,7 @@ async def test_path12_rigctld_client_cap_refuses_newcomers_and_keeps_the_holder(
     async with _Arena(tmp_path) as arena:
         a, b = await arena.session(cat=True), await arena.session()
         assert await a.cat_key()
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         cap = arena.stack.rigctld._config.max_clients  # noqa: SLF001
         rigs = [await arena.tcp() for _ in range(cap - 1)]  # a's channel is the cap-th
         # At the cap a TCP newcomer and b's rigctl channel are both turned away.
@@ -886,19 +976,22 @@ async def test_path12_rigctld_client_cap_refuses_newcomers_and_keeps_the_holder(
         assert await a.cat.rigctl("f\n")
         # A TCP client leaves; b's channel is served now (and still cannot key).
         await rigs.pop().close()
-        end = time.monotonic() + 5.0
-        while True:  # the freed slot opens once the server retires that client
-            b_cat = await arena.ws(b.key, "/api/v1/rigctl")
-            await _ws_send_text(b_cat._writer, "T 1\n")  # noqa: SLF001
-            opcode, payload = await _ws_recv_frame(b_cat._reader, timeout=5.0)  # noqa: SLF001
-            if opcode == 0x1:
-                assert payload.decode() == _CAT_REFUSED
-                break
-            assert time.monotonic() < end, (opcode, payload)
-            await asyncio.sleep(0.1)
+        # The freed slot opens once the server retires that client: the same
+        # counter the admit path checks, awaited as one real event, then a
+        # single connect that must be served (no retry loop).
+        await await_until(
+            lambda: arena.stack.rigctld._client_count < cap,  # noqa: SLF001
+            timeout=5.0,
+            description="the freed rigctld slot never opened",
+        )
+        b_cat = await arena.ws(b.key, "/api/v1/rigctl")
+        await _ws_send_text(b_cat._writer, "T 1\n")  # noqa: SLF001
+        opcode, payload = await _ws_recv_frame(b_cat._reader, timeout=5.0)  # noqa: SLF001
+        assert opcode == 0x1, (opcode, payload)
+        assert payload.decode() == _CAT_REFUSED
         assert arena.holder() == a.owner
         assert await a.cat.rigctl("T 0\n") == _CAT_OK
-        await _wait_ptt(arena.sim, False, _LEASE_BUDGET_S)
+        await _await_ptt(arena, False, _LEASE_BUDGET_S)
         await arena.released()
 
 
@@ -918,9 +1011,9 @@ async def test_path12_web_connection_cap_does_not_stop_the_holder_lease_ending(
         assert arena.holder() == a.owner and arena.sim.ptt_on
         await b.primary.heartbeat()
         # At the cap, the lease of a silent holder still ends on its deadline.
-        arena.clock.now += 4.0
+        arena.clock.advance(4.0)
         await b.primary.heartbeat()
-        arena.clock.now += 3.0
+        arena.clock.advance(3.0)
         await _wait_ptt(
             arena.sim, False, arena.controller.HEARTBEAT_MS / 1000 + _LEASE_BUDGET_S
         )
@@ -944,7 +1037,7 @@ async def test_path13_wsjtx_path_second_client_is_refused_on_rigctl_audio_and_tc
             _REFUSED_SAMPLES: await _open_mic(arena, b.key),
         }
         assert await a.cat_key()
-        await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
+        await _await_ptt(arena, True, _KEY_DEADLINE_S)
         assert arena.holder() == a.owner
         # The second client is refused on every surface it has, and its
         # unkeys are not the holder's release.
@@ -957,6 +1050,6 @@ async def test_path13_wsjtx_path_second_client_is_refused_on_rigctl_audio_and_tc
         assert arena.holder() == a.owner and arena.sim.ptt_on
         assert _air_sizes(arena) == {_HOLDER_SAMPLES * 2}
         assert await a.cat.rigctl("T 0\n") == _CAT_OK
-        await _wait_ptt(arena.sim, False, _LEASE_BUDGET_S)
+        await _await_ptt(arena, False, _LEASE_BUDGET_S)
         await arena.released()
         assert len(arena.on_writes()) == 1
