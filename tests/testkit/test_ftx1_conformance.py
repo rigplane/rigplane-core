@@ -8,6 +8,11 @@ sent over the real TCP/``socket://`` path. Every request whose reply
 differs from the recorded bytes is a divergence and must be listed in
 ``conformance_ledger.json`` — and a ledger entry that no longer diverges
 must be deleted (the ratchet works in both directions).
+
+The live round trip runs on the shared virtual clock
+(``rigplane.testing.timing``): each reply is read off the real socket while
+the clock advances in slices, and ``await_until`` keeps a real deadline for
+a reply that never comes.
 """
 
 from __future__ import annotations
@@ -19,13 +24,22 @@ from pathlib import Path
 import pytest
 
 from rigplane.core.serial_open import open_serial_port
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.fixture_rows import read_cat_rows
 from rigplane_testkit.yaesu import FakeCatRadio
 from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable
 
+pytestmark = pytest.mark.timeout(30)
+
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "ftx1"
 LEDGER = FIXTURES / "conformance_ledger.json"
+
+# Virtual budget for one request's reply; the trailing ``await_until`` keeps
+# a real deadline past it, so a reply that never comes reads as silence
+# instead of stalling to the pytest watchdog.
+_ROUND_TRIP_BUDGET_S = 1.0
+_CLOCK_SLICE_S = 0.005
 
 
 def _table() -> RecordedCatAnswerTable:
@@ -34,16 +48,46 @@ def _table() -> RecordedCatAnswerTable:
     )
 
 
-async def _ask(reader, writer, request: str) -> str | None:
+async def _ask(
+    clock: VirtualClock,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    request: str,
+) -> str | None:
+    """Send one request; return the fake's reply, None when it stays silent.
+
+    The socket is a real event: the clock advances in slices while the reply
+    task runs, so a caller measuring virtual time still measures the round
+    trip. The trailing ``await_until`` keeps a REAL deadline past the virtual
+    budget, so a reply that never comes reads as silence instead of stalling
+    to the pytest watchdog. An EOF mid-reply still raises, as before.
+    """
     writer.write(request.encode())
     await writer.drain()
+    read_task = asyncio.create_task(reader.readuntil(b";"))
     try:
-        return (await asyncio.wait_for(reader.readuntil(b";"), timeout=0.5)).decode()
-    except asyncio.TimeoutError:
-        return None
+        elapsed = 0.0
+        while not read_task.done() and elapsed < _ROUND_TRIP_BUDGET_S:
+            step = min(_CLOCK_SLICE_S, _ROUND_TRIP_BUDGET_S - elapsed)
+            await clock.elapse(step)
+            elapsed += step
+        try:
+            await await_until(
+                read_task.done, description=f"the fake's reply to {request}"
+            )
+        except AssertionError:
+            return None
+        return read_task.result().decode()
+    finally:
+        if not read_task.done():
+            read_task.cancel()
+            try:
+                await read_task
+            except BaseException:
+                pass
 
 
-async def _live_divergences() -> dict[str, dict[str, str | None]]:
+async def _live_divergences(clock: VirtualClock) -> dict[str, dict[str, str | None]]:
     table = _table()
     frequency = int(table.lookup("FA;").reply[2:-1])  # type: ignore[union-attr]
     mode = table.lookup("MD0;").reply[3:-1]  # type: ignore[union-attr]
@@ -55,7 +99,7 @@ async def _live_divergences() -> dict[str, dict[str, str | None]]:
         for request in table.requests():
             recorded = table.lookup(request)
             assert recorded is not None
-            got = await _ask(reader, writer, request)
+            got = await _ask(clock, reader, writer, request)
             if got != recorded.reply:
                 found[request] = {"recorded": recorded.reply, "fake": got}
     finally:
@@ -64,8 +108,10 @@ async def _live_divergences() -> dict[str, dict[str, str | None]]:
     return found
 
 
-async def test_fake_diverges_from_the_recording_only_where_the_ledger_says() -> None:
-    live = await _live_divergences()
+async def test_fake_diverges_from_the_recording_only_where_the_ledger_says(
+    virtual_clock: VirtualClock,
+) -> None:
+    live = await _live_divergences(virtual_clock)
     ledger = json.loads(LEDGER.read_text())
     new = {k: v for k, v in live.items() if k not in ledger}
     stale = sorted(k for k in ledger if k not in live)
