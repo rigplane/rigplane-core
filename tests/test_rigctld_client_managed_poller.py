@@ -29,6 +29,7 @@ from rigplane.core.command_dispatch import (
 from rigplane.exceptions import CommandError
 from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 async def test_external_provider_managed_web_startup(tmp_path):
@@ -93,7 +94,7 @@ async def managed(tmp_path):
             await radio.disconnect()
 
 
-def _enqueue_intent(rig):
+def _enqueue_intent(rig, clock):
     intent = replace(
         prepare_command_intent(
             rig.radio,
@@ -115,7 +116,7 @@ def _enqueue_intent(rig):
         session_id="operator",
         command_service=rig.server.command_service,
         timeout=intent.timeout,
-        expires_at_monotonic=time.monotonic() + 10,
+        expires_at_monotonic=clock() + 10,
         provider_generation=rig.server.command_state_store.provider_generation,
         connection_generation=rig.queue.capture_connection_generation(),
     )
@@ -127,7 +128,14 @@ def _enqueue_intent(rig):
 )
 async def test_rich_intent_shared_leaf_rechecks_currency(managed, monkeypatch, change):
     rig = managed
-    intent, reply = _enqueue_intent(rig)
+    # Standalone shared virtual clock, anchored at the real clock: it drives
+    # only the poller currency seam and the entry expiry (the two things the
+    # old wall-clock jump covered). It is deliberately NOT installed on the
+    # loop: the rigctld transport fires a 1 ms wait_for probe on every
+    # exchange (_drain_stale / resync), which a frozen loop clock would hang.
+    poller_clock = VirtualClock(start=time.monotonic())
+    rig.poller._clock = poller_clock
+    intent, reply = _enqueue_intent(rig, poller_clock)
     seen = []
     leaf = provider_module.execute_command_intent
     admit = rig.authority.admit_managed_write
@@ -142,7 +150,7 @@ async def test_rich_intent_shared_leaf_rechecks_currency(managed, monkeypatch, c
         elif change == "session":
             rig.queue.unregister_session("operator")
         elif change == "expiry":
-            rig.poller._clock = lambda: time.monotonic() + 20
+            poller_clock.advance(20)
         return False if change == "deny" else await admit(received)
 
     async def observed_leaf(radio, received, **kwargs):
@@ -172,9 +180,14 @@ async def test_rich_intent_shared_leaf_rechecks_currency(managed, monkeypatch, c
 )
 async def test_positive_submission_uses_current_shared_executor(managed, change):
     rig = managed
+    # Same standalone-clock arrangement as above: the poller currency seam
+    # and the submission expiry share one anchored virtual clock, while real
+    # socket I/O stays on the real loop (see the note in the test above).
+    poller_clock = VirtualClock(start=time.monotonic())
+    rig.poller._clock = poller_clock
     loop = asyncio.get_running_loop()
     ready = loop.create_future()
-    expiry = loop.time() + 10
+    expiry = poller_clock() + 10
     submission = rig.authority.start_ptt_submission(
         True, "operator", ready=ready, expires_at_monotonic=expiry
     )
@@ -188,7 +201,10 @@ async def test_positive_submission_uses_current_shared_executor(managed, change)
             connection_generation=rig.queue.capture_connection_generation(),
         )
     )
-    await rig.queue.wait(1)
+    await await_until(
+        lambda: rig.queue.has_commands,
+        description="positive-TX entry reaches the shared queue",
+    )
     if change == "provider":
         rig.server.command_state_store.begin_provider_generation()
     elif change == "connection":
@@ -197,7 +213,7 @@ async def test_positive_submission_uses_current_shared_executor(managed, change)
     elif change == "session":
         rig.queue.unregister_session("operator")
     elif change == "expiry":
-        rig.poller._clock = lambda: time.monotonic() + 20
+        poller_clock.advance(20)
     elif change == "poison":
         await rig.authority.provider_unavailable()
         await rig.composition.transport_unavailable(rig.radio)
