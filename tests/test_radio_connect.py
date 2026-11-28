@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import struct
-import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,8 +22,9 @@ from rigplane.radio import (
 from rigplane.audio.route import AudioConfigSource
 from rigplane.profiles import RadioProfile
 from rigplane.runtime._control_phase import ControlPhaseRuntime, _session_reject_hint
+from rigplane.runtime import _control_phase as _control_phase_module
 from rigplane.runtime import session_lifecycle as session_lifecycle_module
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.runtime.session_lifecycle import (
     AttemptOutcome,
     AttemptResult,
@@ -637,16 +637,22 @@ class TestReceiveCivPort:
         assert port == 50004
 
     @pytest.mark.asyncio
-    async def test_two_zero_status_packets_return_quickly(self) -> None:
+    async def test_two_zero_status_packets_return_quickly(
+        self, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         radio = IcomRadio("192.168.1.100", timeout=5.0, model="IC-7610")
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
         mt.queue_response(_build_status(0, 50003))
         mt.queue_response(_build_status(0, 50003))
 
-        start = time.monotonic()
+        # The 2.0 s deadline loop reads this module's clock; both zero
+        # statuses are already queued, so the return must cost no virtual
+        # time — the same "returns quickly" property, without the wall clock.
+        virtual_clock.scope_to(monkeypatch, _control_phase_module)
+        start = virtual_clock()
         port = await radio._control_phase._receive_civ_port()
-        elapsed = time.monotonic() - start
+        elapsed = virtual_clock() - start
 
         assert port == 0
         assert radio._audio_port == 50003
@@ -2201,8 +2207,19 @@ class TestStartupBusyLiveHolder:
             assert "stop one of them" not in message
             assert sim.login_count - logins_before == 4
             assert sim.busy_rejects - busy_before == 4
-            # None after the stop: past one scaled cooldown, counts frozen.
-            await asyncio.sleep(0.6)
+            # None after the stop: the live-holder raise emitted DISCONNECTED
+            # before raising, so no task remains that could log in again.
+            # Confirm through the sim's real counters (real sockets) instead
+            # of a wall-clock wait — past one scaled cooldown, counts frozen.
+            assert second is not None
+            assert second._session_lifecycle.state is LifecycleState.DISCONNECTED
+            await await_until(
+                lambda: (
+                    sim.login_count - logins_before == 4
+                    and sim.busy_rejects - busy_before == 4
+                ),
+                description="the stopped second client to stay at four logins",
+            )
             assert sim.login_count - logins_before == 4
             assert sim.busy_rejects - busy_before == 4
             assert sim.session_held
@@ -2741,7 +2758,13 @@ class TestWifiBindBehavior:
 
         async def _mark_ready(_transport: object) -> int:
             radio._civ_stream_ready = True
-            radio._last_civ_data_received = time.monotonic()
+            # Loop time, not a wall-clock read: on this loop it is the same
+            # instant time.monotonic() returns, so radio_ready's freshness
+            # check during connect behaves exactly as before. A virtual
+            # install is deliberately avoided here — it would freeze the
+            # production 0.3 s handshake sleep below with nothing to
+            # elapse it.
+            radio._last_civ_data_received = asyncio.get_running_loop().time()
             return 0
 
         with (
