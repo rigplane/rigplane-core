@@ -26,6 +26,7 @@ from rigplane.backends.icom7610.drivers.serial_session import (
     _wrap_civ_frame,
 )
 from rigplane.exceptions import CommandError
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 def _build_openclose_packet(*, open_stream: bool) -> bytes:
@@ -69,7 +70,9 @@ class _RecordingCivLink:
 
 
 @pytest.mark.asyncio
-async def test_send_tracked_waits_for_actual_serial_drain() -> None:
+async def test_send_tracked_waits_for_actual_serial_drain(
+    virtual_clock: VirtualClock,
+) -> None:
     gate = asyncio.Event()
     link, _, writer = await _make_link(writer=_FakeWriter(drain_gate=gate))
     transport = SerialCivTransport(link)
@@ -80,19 +83,24 @@ async def test_send_tracked_waits_for_actual_serial_drain() -> None:
             transport.send_tracked(_wrap_civ_frame(frame, seq=0))
         )
         tasks.append(pending)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            writer.drain_started.is_set, description="the serial drain to start"
+        )
         assert writer.writes == [frame]
         assert not pending.done(), "send_tracked returned at enqueue, before drain"
         assert transport.send_seq == 0
         gate.set()
-        await asyncio.wait_for(pending, timeout=1)
+        await await_until(pending.done, description="the tracked send to drain")
+        await pending
         assert transport.send_seq == 1
     finally:
         await _cleanup_writes(link, tasks, writer)
 
 
 @pytest.mark.asyncio
-async def test_cancelled_disconnect_retains_close_error_and_writer_lifetime() -> None:
+async def test_cancelled_disconnect_retains_close_error_and_writer_lifetime(
+    virtual_clock: VirtualClock,
+) -> None:
     gate, close_gate = asyncio.Event(), asyncio.Event()
     failure = OSError("serial close failed")
     writer = _FakeWriter(
@@ -108,11 +116,16 @@ async def test_cancelled_disconnect_retains_close_error_and_writer_lifetime() ->
     )
     tasks = [operation]
     try:
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            writer.drain_started.is_set, description="the serial drain to start"
+        )
         caller = asyncio.create_task(transport.disconnect())
         tasks.append(caller)
-        await asyncio.wait_for(writer.close_called.wait(), timeout=1)
-        done, _ = await asyncio.wait({caller, operation, worker}, timeout=0.05)
+        await await_until(
+            writer.close_called.is_set, description="the serial close to be called"
+        )
+        await virtual_clock.elapse(0.05)
+        done = {task for task in (caller, operation, worker) if task.done()}
         assert not done, "close error ended teardown before the active writer"
         assert link._retirement is not None
         cleanup = link._retirement[1]
@@ -125,13 +138,17 @@ async def test_cancelled_disconnect_retains_close_error_and_writer_lifetime() ->
         assert not cleanup.done()
         joiner = asyncio.create_task(transport.disconnect())
         tasks.append(joiner)
-        done, _ = await asyncio.wait({joiner}, timeout=0.05)
-        assert not done, "cancelled teardown caller erased writer retirement"
+        await virtual_clock.elapse(0.05)
+        assert not joiner.done(), "cancelled teardown caller erased writer retirement"
         gate.set()
-        await asyncio.wait_for(writer.wait_closed_started.wait(), timeout=1)
-        result = await asyncio.wait_for(
-            asyncio.gather(operation, return_exceptions=True), timeout=1
+        await await_until(
+            writer.wait_closed_started.is_set,
+            description="the retirement to reach wait_closed",
         )
+        await await_until(
+            operation.done, description="the retired send to fail on disconnect"
+        )
+        result = await asyncio.gather(operation, return_exceptions=True)
         assert isinstance(result[0], ConnectionError)
         assert worker.done()
         assert not cleanup.done()
@@ -139,9 +156,10 @@ async def test_cancelled_disconnect_retains_close_error_and_writer_lifetime() ->
         assert transport.send_seq == 0
         assert writer.writes == [frame]
         close_gate.set()
-        result = await asyncio.wait_for(
-            asyncio.gather(joiner, return_exceptions=True), timeout=1
+        await await_until(
+            joiner.done, description="the joined disconnect to surface the close error"
         )
+        result = await asyncio.gather(joiner, return_exceptions=True)
         assert result[0] is failure
         assert cleanup.done()
         assert not transport.ready
@@ -153,6 +171,7 @@ async def test_cancelled_disconnect_retains_close_error_and_writer_lifetime() ->
 @pytest.mark.parametrize("failure_at", ["write", "drain"])
 async def test_send_tracked_propagates_actual_serial_io_failure(
     failure_at: str,
+    virtual_clock: VirtualClock,
 ) -> None:
     failure = OSError(f"serial {failure_at} failed")
     writer = _FakeWriter(
@@ -168,10 +187,13 @@ async def test_send_tracked_propagates_actual_serial_io_failure(
             transport.send_tracked(_wrap_civ_frame(frame, seq=0))
         )
         tasks.append(pending)
-        result = await asyncio.wait_for(
-            asyncio.gather(pending, return_exceptions=True), timeout=1
+        await await_until(
+            pending.done, description="the tracked send to surface the serial failure"
         )
-        await asyncio.wait_for(writer.write_started.wait(), timeout=1)
+        result = await asyncio.gather(pending, return_exceptions=True)
+        await await_until(
+            writer.write_started.is_set, description="the serial write to start"
+        )
         assert writer.writes == ([] if failure_at == "write" else [frame])
         assert result[0] is failure, "serial I/O failure was lost after enqueue"
         assert transport.send_seq == 0
@@ -181,7 +203,9 @@ async def test_send_tracked_propagates_actual_serial_io_failure(
 
 
 @pytest.mark.asyncio
-async def test_send_tracked_forwards_currency_to_serial_writer() -> None:
+async def test_send_tracked_forwards_currency_to_serial_writer(
+    virtual_clock: VirtualClock,
+) -> None:
     gate = asyncio.Event()
     link, _, writer = await _make_link(writer=_FakeWriter(drain_gate=gate))
     transport = SerialCivTransport(link)
@@ -196,7 +220,9 @@ async def test_send_tracked_forwards_currency_to_serial_writer() -> None:
 
     try:
         await link.send(query)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            writer.drain_started.is_set, description="the serial drain to start"
+        )
         pending = asyncio.create_task(
             transport.send_tracked(_wrap_civ_frame(frame, seq=0), is_current=is_current)
         )
@@ -206,17 +232,21 @@ async def test_send_tracked_forwards_currency_to_serial_writer() -> None:
         assert not pending.done()
         current = False
         gate.set()
-        result = await asyncio.wait_for(
-            asyncio.gather(pending, return_exceptions=True), timeout=1
+        await await_until(
+            pending.done, description="the stale tracked send to be refused"
         )
+        result = await asyncio.gather(pending, return_exceptions=True)
         assert writer.writes == [query], "transport dropped final-write currency"
         assert isinstance(result[0], CommandError)
         assert transport._udp_error_count == 0
         assert not writer.closed
         assert link.ready
-        await asyncio.wait_for(
-            transport.send_tracked(_wrap_civ_frame(off, seq=0)), timeout=1
+        off_send = asyncio.create_task(
+            transport.send_tracked(_wrap_civ_frame(off, seq=0))
         )
+        tasks.append(off_send)
+        await await_until(off_send.done, description="the follow-up send to drain")
+        await off_send
         assert writer.writes == [query, off]
     finally:
         await _cleanup_writes(link, tasks, writer)
