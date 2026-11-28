@@ -283,6 +283,8 @@ export interface ConnectionPublic {
   liveness?: ConnectionLivenessPublic | null;
   identity?: ConnectionIdentityPublic | null;
   session?: ConnectionSessionPublic | null;
+  instanceId?: string | null;
+  bindingGeneration?: number | null;
 }
 /**
  * MOR-3845: decode-point radio liveness (additive).

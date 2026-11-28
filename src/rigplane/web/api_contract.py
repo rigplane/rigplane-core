@@ -227,10 +227,10 @@ class ManagedTxBindingRecord(TypedDict):
     keyed that binding (MOR-4927).
 
     ``instanceId`` is random per Core process. ``bindingGeneration`` is the
-    managed-TX authority's own provider generation; ``GET /api/v1/info``
-    sends ``null`` while no binding is live, the force_off reply sends the
-    latest binding. ``keyedOnBinding`` is true once Core itself keyed that
-    binding. Receivers treat an absent field as "unknown".
+    managed-TX authority's own provider generation; the state ``connection``
+    record sends ``null`` while no binding is live, the force_off reply sends
+    the latest binding. ``keyedOnBinding`` is true once Core itself keyed
+    that binding. Receivers treat an absent field as "unknown".
     """
 
     instanceId: str
@@ -416,9 +416,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "model",
             "capabilities",
             "connection",
-        ),
-        # MOR-4927: ManagedTxBindingRecord; binding fields need the authority.
-        "optional": ("instanceId", "bindingGeneration", "keyedOnBinding"),
+        )
     },
     "/api/v1/state": {"required": ("revision", "updatedAt")},
     "/api/v1/capabilities": {

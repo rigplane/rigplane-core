@@ -351,6 +351,12 @@ class ConnectionPublic(_Strict):
     # built without a web server (the serverless helper paths).
     identity: ConnectionIdentityPublic | None = None
     session: ConnectionSessionPublic | None = None
+    # MOR-4927: additive server-injected binding ids, on the same record as
+    # ``radioReady``: the Core process and the managed-TX authority's live
+    # binding (``null`` while none is live). Absent without a web server;
+    # ``bindingGeneration`` absent without a managed-TX authority.
+    instanceId: str | None = None
+    bindingGeneration: int | None = None
 
 
 class RadioHealthPublic(_Strict):

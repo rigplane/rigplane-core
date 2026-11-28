@@ -1535,6 +1535,8 @@ class WebServer:
         # a document builder finishing behind a newer notification drops
         # its (stale) document instead of queueing it.
         self._managed_tx_document_seq: int = 0
+        # MOR-4927: the binding ids of the last built state ``connection`` record.
+        self._announced_binding_payload: dict[str, str | int | None] | None = None
         self._cached_public_state_key: tuple[object, ...] | None = None
         self._cached_public_state_payload: dict[str, Any] | None = None
         self._public_state_seq: int = 0
@@ -2220,6 +2222,16 @@ class WebServer:
             # No loop (a synchronous caller): nothing can be spawned or
             # delivered; the next change re-announces.
             return
+        announced = self._announced_binding_payload
+        if (
+            announced is not None
+            and self._control_event_queues
+            and self._connection_binding_payload() != announced
+        ):
+            # MOR-4927: a binding that went live or away since the last built
+            # state changes the ``connection`` record. Spawned: this listener
+            # runs under the authority's lock.
+            self._spawn(self._delayed_state_broadcast(0.0))
         self._managed_tx_document_seq += 1
         self._spawn(self._publish_managed_tx_document(self._managed_tx_document_seq))
 
@@ -2531,8 +2543,10 @@ class WebServer:
         identity = self._connection_identity_payload()
         session = self._connection_session_payload()
         audio_receive = self._audio_broadcaster.rx_start_status()
+        binding = self._connection_binding_payload()
         return PublicStateDeliveryKey(
             content=(
+                _stable_record_key(binding),
                 self.monitor_mute.on,
                 tuple(sorted(self.monitor_mute.saved_af.items())),
                 _stable_record_key(identity),
@@ -2677,6 +2691,9 @@ class WebServer:
         # unchanged inside the cached payload.
         payload["connection"]["identity"] = self._connection_identity_payload()
         payload["connection"]["session"] = self._connection_session_payload()
+        binding = self._connection_binding_payload()
+        payload["connection"].update(binding)
+        self._announced_binding_payload = binding
         payload["audioReceive"] = self._audio_broadcaster.rx_start_status()
         if updated_at is None:
             self._cached_public_state_key = cache_key
@@ -4388,7 +4405,6 @@ class WebServer:
                     **_serialize_max_power(profile, self._radio),
                 }
             )
-        binding_record = self._managed_tx_binding_record(live_only=True)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -4415,8 +4431,6 @@ class WebServer:
                     # MOR-3845: additive; computed at request time.
                     "liveness": connection_liveness_payload(self._radio),
                 },
-                "instanceId": PROCESS_INSTANCE_ID,
-                **(binding_record or {}),
             },
             separators=(",", ":"),
         ).encode()
@@ -5710,6 +5724,20 @@ class WebServer:
             if binding.live or not live_only
             else None,
             "keyedOnBinding": binding.keyed,
+        }
+
+    def _connection_binding_payload(self) -> dict[str, str | int | None]:
+        """MOR-4927: the binding ids carried on the state ``connection`` record.
+
+        They travel with ``radioReady`` so a client reads the ids of the
+        binding that is ready in the same message, never from a later read.
+        """
+        record = self._managed_tx_binding_record(live_only=True)
+        if record is None:
+            return {"instanceId": PROCESS_INSTANCE_ID}
+        return {
+            "instanceId": record["instanceId"],
+            "bindingGeneration": record["bindingGeneration"],
         }
 
     def _managed_tx_authority(self) -> Any | None:

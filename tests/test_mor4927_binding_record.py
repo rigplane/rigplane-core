@@ -305,16 +305,10 @@ async def test_explicit_force_off_on_an_unkeyed_binding_still_owes_the_release()
 
 
 @pytest.mark.asyncio
-async def test_info_and_force_off_reply_name_the_binding() -> None:
+async def test_force_off_reply_names_the_latest_binding() -> None:
     managed, *_ = make_authority(generation=4)
     server = _server(managed)
-    info = await _info(server)
-    assert info["instanceId"] == PROCESS_INSTANCE_ID
-    assert info["bindingGeneration"] == 4
-    assert info["keyedOnBinding"] is False
-
     await managed.provider_unavailable()
-    assert (await _info(server))["bindingGeneration"] is None
     status, reply = await _force_off_reply(server)
     assert status == 202
     assert reply == {
@@ -347,8 +341,8 @@ async def test_station_status_names_this_process() -> None:
     server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
     assert server._station_status_payload()["instanceId"] == PROCESS_INSTANCE_ID  # noqa: SLF001
     info = await _info(server)
-    assert info["instanceId"] == PROCESS_INSTANCE_ID
-    assert "bindingGeneration" not in info
+    # The decision ids travel on the ready signal, not on /api/v1/info.
+    assert "instanceId" not in info and "bindingGeneration" not in info
 
 
 # ---------------------------------------------------------------------------
@@ -400,8 +394,8 @@ async def test_icom_simulator_link_loss_with_uncertain_release(
     authority = composition.authority
     server = _server(authority)
     try:
-        captured = await _info(server)
-        assert captured["keyedOnBinding"] is False
+        ready_binding = authority.binding()
+        assert ready_binding.live and not ready_binding.keyed
         if keyed:
             assert await authority.ptt_down("seat") is ManagedTxOutcome.ACCEPTED
             assert sim.ptt_on is True
@@ -418,8 +412,8 @@ async def test_icom_simulator_link_loss_with_uncertain_release(
         status, reply = await _force_off_reply(server)
         assert status == 202
         assert (reply["instanceId"], reply["bindingGeneration"]) == (
-            captured["instanceId"],
-            captured["bindingGeneration"],
+            PROCESS_INSTANCE_ID,
+            ready_binding.generation,
         )
         assert reply["keyedOnBinding"] is keyed
     finally:
@@ -482,3 +476,90 @@ async def test_ftx1_link_loss_and_reconnect(tmp_path: Path, keyed: bool) -> None
         await rekey.wait_settlement()
     finally:
         await composition.shutdown(asyncio.Event())
+
+
+# ---------------------------------------------------------------------------
+# The ready signal: the state ``connection`` record carries the binding ids
+# ---------------------------------------------------------------------------
+
+
+def _radio_server(managed: object | None) -> WebServer:
+    from types import SimpleNamespace
+
+    from rigplane.profiles import resolve_radio_profile
+
+    profile = resolve_radio_profile(model="IC-7300")
+    radio = SimpleNamespace(
+        model=profile.model,
+        profile=profile,
+        capabilities=set(profile.capabilities),
+        connected=True,
+        control_connected=True,
+        radio_ready=True,
+    )
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    if managed is not None:
+        server._production_managed_tx_port = type(  # noqa: SLF001
+            "_Port", (), {"authority": managed}
+        )()
+    return server
+
+
+def _state_connection(server: WebServer) -> dict[str, Any]:
+    _snapshot, body = server._build_public_state_for_delivery()  # noqa: SLF001
+    return body["connection"]
+
+
+@pytest.mark.asyncio
+async def test_state_connection_record_carries_the_live_binding_ids() -> None:
+    managed, *_ = make_authority(generation=6)
+    server = _radio_server(managed)
+    connection = _state_connection(server)
+    assert connection["instanceId"] == PROCESS_INSTANCE_ID
+    assert connection["bindingGeneration"] == 6
+    assert "radioReady" in connection
+
+    await managed.provider_unavailable()
+    assert _state_connection(server)["bindingGeneration"] is None
+    await managed.provider_available(7)
+    assert _state_connection(server)["bindingGeneration"] == 7
+    await _dispose(managed)
+
+
+@pytest.mark.asyncio
+async def test_state_connection_record_without_an_authority_has_no_binding() -> None:
+    server = _radio_server(None)
+    connection = _state_connection(server)
+    assert connection["instanceId"] == PROCESS_INSTANCE_ID
+    assert "bindingGeneration" not in connection
+
+
+@pytest.mark.asyncio
+async def test_a_binding_change_pushes_the_state_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    managed, *_ = make_authority(generation=6)
+    server = _radio_server(managed)
+    managed.subscribe_changes(server._on_managed_tx_changed)  # noqa: SLF001
+    pushed: list[object] = []
+    monkeypatch.setattr(
+        server,
+        "_broadcast_state_update",
+        lambda: pushed.append(_state_connection(server)["bindingGeneration"]),
+    )
+    server._control_event_queues.add(object())  # type: ignore[arg-type]  # noqa: SLF001
+    assert _state_connection(server)["bindingGeneration"] == 6  # a delivered baseline
+
+    await managed.provider_unavailable()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    await managed.provider_available(7)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    # A change with the same binding (a key) pushes nothing new.
+    assert await managed.ptt_down("seat") is ManagedTxOutcome.ACCEPTED
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert pushed == [None, 7]
+    server._control_event_queues.clear()  # noqa: SLF001
+    await _dispose(managed)
