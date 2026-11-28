@@ -109,6 +109,7 @@ async def test_cancelled_conn_close_does_not_poison_pc_close() -> None:
     assert pc.teardown_completed
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.asyncio
 async def test_cancelled_session_close_still_completes_pc_teardown(
     virtual_clock: VirtualClock,
@@ -121,8 +122,13 @@ async def test_cancelled_session_close_still_completes_pc_teardown(
 
     # The shield detaches pc teardown from the cancelled close: it finishes
     # in the background, so a subsequent pc.close() resolves instead of
-    # hanging on the poisoned internal future.
-    await asyncio.wait_for(pc.close(), timeout=2.0)
+    # hanging on the poisoned internal future. The bound runs on the frozen
+    # virtual clock, so drive it through the unchanged deadline: a
+    # reintroduced poisoning still fails here (TimeoutError) instead of
+    # hanging until the real-time watchdog above.
+    bounded_close = asyncio.ensure_future(asyncio.wait_for(pc.close(), timeout=2.0))
+    await virtual_clock.elapse(2.0)
+    await bounded_close
     assert pc.teardown_completed
 
 
