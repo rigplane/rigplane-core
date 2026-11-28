@@ -247,7 +247,7 @@
     const unavailable = new Map<string, string>();
     if (rigConnected) {
       for (const field of Object.values(runtime.state?.fieldStatus ?? {})) {
-        if (field.message) unavailable.set(field.storePath, field.message);
+        if (field.message && !field.unavailableMode) unavailable.set(field.storePath, field.message);
       }
     }
     return [summary, ...unavailable.values()].join('\n');

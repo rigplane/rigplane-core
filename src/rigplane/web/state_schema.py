@@ -239,7 +239,8 @@ class FieldStatusPublic(_Strict):
 
     Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
     ``source`` and ``quality``. A declared read failure adds a
-    ``message`` to its unobserved entry.
+    ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
+    that contradicts a profile availability condition.
 
     ``available`` and ``stale`` come from an observed entry's freshness
     (``runtime_helpers._freshness_availability``). ``missing``,
@@ -258,6 +259,7 @@ class FieldStatusPublic(_Strict):
     freshness: Literal["unknown", "fresh", "stale"]
     availability: Literal["missing", "available", "stale", "unavailable", "undeclared"]
     message: str | None = None
+    unavailableMode: str | None = None
     lastObservedMonotonic: float | None = None
     maxAge: float | None = None
     source: dict[str, object] | None = None

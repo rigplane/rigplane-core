@@ -116,6 +116,7 @@ class FieldSnapshot:
     quality: tuple[str, ...] = ("confirmed",)
     provider_generation: int = 0
     clock_domain: str | None = None
+    last_changed_monotonic: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -226,6 +227,7 @@ class _FieldEntry:
     quality: tuple[str, ...]
     provider_generation: int
     clock_domain: str | None
+    last_changed_monotonic: float
     # This entry as snapshot() projects it, shared by every snapshot until the
     # entry changes (MOR-4212). Never set for a mutable value: that one is
     # still copied per snapshot.
@@ -466,6 +468,10 @@ class StateStore:
         previous_value = None if previous_entry is None else previous_entry.value
         semantic_changed = previous_entry is None or previous_value != observation.value
         changes: tuple[FieldChange, ...]
+        if previous_entry is None or semantic_changed:
+            last_changed_monotonic = observation.timestamp_monotonic
+        else:
+            last_changed_monotonic = previous_entry.last_changed_monotonic
         if semantic_changed:
             self._state_revision += 1
             changes = (
@@ -491,6 +497,7 @@ class StateStore:
             quality=_with_status_reason(observation),
             provider_generation=self._provider_generation,
             clock_domain=observation.clock_domain,
+            last_changed_monotonic=last_changed_monotonic,
         )
         changeset = ChangeSet(
             revision=self._state_revision,
@@ -1174,6 +1181,7 @@ def _field_snapshot(path: FieldPath, entry: _FieldEntry) -> FieldSnapshot:
         quality=entry.quality,
         provider_generation=entry.provider_generation,
         clock_domain=entry.clock_domain,
+        last_changed_monotonic=entry.last_changed_monotonic,
     )
 
 
