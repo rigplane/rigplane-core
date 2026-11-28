@@ -172,7 +172,7 @@ describe('deriveFilterWidthDisplay truth table (MOR-3677)', () => {
       expect(deriveFilterWidthDisplay(excluded, withNarrow, 'MAIN'))
         .toEqual({ state: 'unknown', reason: 'not-observed' });
       expect(getFieldAvailabilityMessage(excluded, 'main.filterWidth'))
-        .toBe('В режиме FM-N на этой радиостанции недоступно');
+        .toBe('В режиме FM-N на этом радио недоступно');
     } finally {
       setLocale(previousLocale);
     }

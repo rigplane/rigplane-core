@@ -371,7 +371,7 @@ describe('receiver indicators are structural-receiver addressed (MOR-2299 slice 
 
   it.each([
     ['en-US', 'Not available in FM on this radio'],
-    ['ru-RU', 'В режиме FM на этой радиостанции недоступно'],
+    ['ru-RU', 'В режиме FM на этом радио недоступно'],
     ['ja-JP', 'このトランシーバーのFMモードでは使用できません'],
   ] as const)('keeps notch disabled and localizes its mode condition in %s', (locale, message) => {
     const previousLocale = getLocale();
