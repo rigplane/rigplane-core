@@ -9,22 +9,21 @@ timeout would take somebody else's over down.
 
 **Vacuity trap, read before adding a test here.** ``StateStore.mark_stale_due``
 is the store's *sole* freshness-decay entry point: "If nothing calls this,
-fields never go STALE". A test that only advances a ``FreshnessClock`` leaves
+fields never go STALE". A test that only advances the virtual clock leaves
 the field FRESH forever and can pass without ever reaching the branch it claims
 to cover. Any test asserting decay must call ``store.mark_stale_due(now=...)``
 explicitly; any test asserting a *fresh* RX must seed an ``Observation`` whose
-``max_age`` is wider than the elapsed wall time.
+``max_age`` is wider than the elapsed virtual time.
 """
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import logging
-import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +32,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
-from rigplane.core.state_store import StateStore
+from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.core.tx_safety import BACKEND_MAX_KEY_DOWN_SECONDS
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rigctld import handler as handler_mod
@@ -43,6 +42,7 @@ from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime import tx_interlock
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
+from rigplane.testing.timing import VirtualClock
 from test_web_recovery_durable_off import _Provider
 
 # Test-scale stand-in for BACKEND_MAX_KEY_DOWN_SECONDS, wide enough that a
@@ -93,28 +93,44 @@ class _Seat:
 _Make = Callable[..., _Seat]
 
 
-def _observe(store: StateStore, ptt: bool, *, at: float | None = None) -> None:
-    """Seed a FRESH ``global.tx_state.ptt`` observed at ``at`` (default: now).
+def _pin_clocks_to_virtual(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Put the arm/deadline reads and the store clock on virtual time.
 
-    Real ``time.monotonic()`` throughout, because the RX veto compares the
+    Only the handler module's ``time`` view is swapped: its ``asyncio`` stays
+    real, so ``asyncio.sleep`` remains a timer on the virtual loop that only
+    ``elapse`` fires and the test — not the ticker — moves time. (Pointing the
+    module's ``asyncio.sleep`` at the clock instead would jump time forward on
+    every tick and fire the bound inside the first settle.) ``FreshnessClock``
+    is patched at the class so ``snapshot().generated_at_monotonic`` stays on
+    the same scale as the virtual observation stamps.
+    """
+    monkeypatch.setattr(handler_mod, "time", SimpleNamespace(monotonic=virtual_clock))
+    monkeypatch.setattr(FreshnessClock, "now", lambda self: virtual_clock.now)
+
+
+def _observe(store: StateStore, ptt: bool, *, at: float) -> None:
+    """Seed a FRESH ``global.tx_state.ptt`` observed at virtual ``at``.
+
+    Virtual ``clock.now`` throughout, because the RX veto compares the
     observation time against the arm instant and production stamps both from
-    that same clock (``core/observation_adapter.py``). A manual
-    ``FreshnessClock`` would put the two on unrelated scales and quietly
-    disable the veto.
+    the same clock (``core/observation_adapter.py``). A stamp from a second
+    domain would put the two on unrelated scales and quietly disable the veto.
     """
     store.apply(
         Observation(
             path=_PTT,
             value=ptt,
             source=SourceMetadata(source="test", provider="tests"),
-            timestamp_monotonic=time.monotonic() if at is None else at,
+            timestamp_monotonic=at,
             max_age=_MAX_AGE,
         )
     )
 
 
-async def _past_the_bound() -> None:
-    await asyncio.sleep(_BOUND * 1.6)
+async def _past_the_bound(clock: VirtualClock) -> None:
+    await clock.elapse(_BOUND * 1.6)
 
 
 def _logged(
@@ -136,13 +152,20 @@ def seat(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> _
     caplog.set_level(logging.DEBUG, logger=handler_mod.__name__)
     built: list[_Seat] = []
 
-    def _make(*, ptt: bool | None = None, fail_on: bool | None = None) -> _Seat:
+    def _make(
+        *,
+        ptt: bool | None = None,
+        fail_on: bool | None = None,
+        at: float | None = None,
+    ) -> _Seat:
         radio = _Radio(fail_on=fail_on)
         store = StateStore()
         if ptt is not None:
             # Seeded BEFORE the handler exists, so it always predates the arm —
-            # which is the ordering a real key produces.
-            _observe(store, ptt)
+            # which is the ordering a real key produces. The stamp is virtual:
+            # with the clocks pinned, real time is a second domain here.
+            assert at is not None
+            _observe(store, ptt, at=at)
         built.append(
             _Seat(
                 radio, store, RigctldHandler(radio, RigctldConfig(), state_store=store)
@@ -180,80 +203,106 @@ async def managed_seat(
     await runtime.shutdown(release_provider=_noop)
 
 
+@pytest.mark.timeout(30)
 async def test_an_unmanaged_key_that_is_never_unkeyed_is_forced_off(
-    seat: _Make, caplog: pytest.LogCaptureFixture
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The whole ticket, in the ordering a real key produces: the store holds
     the pre-key ``ptt=False``, our key starts the over, nothing observes it
     afterwards, and no unkey ever comes."""
-    rig = seat(ptt=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
 
     await rig.route(True)
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True, False]
     assert _logged(caplog, logging.ERROR, "max key-down")
 
 
-async def test_an_unknown_rf_state_still_fires(seat: _Make) -> None:
+@pytest.mark.timeout(30)
+async def test_an_unknown_rf_state_still_fires(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """No RF truth at the deadline must not mean "assume the rig is idle".
 
     This is the branch, not the production route to it: ``PttOn`` is
     BLOCK-classified, so against a canonical store a rig with no PTT field is
     refused the key before it can arm. The route that reaches this in
     production is decay after a successful arm — pinned below."""
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
     rig = seat()
 
     assert rig.rf is tx_interlock.RfState.UNKNOWN
     await rig.route(True)
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True, False]
 
 
-async def test_the_bound_survives_the_socket_that_keyed_it(seat: _Make) -> None:
+@pytest.mark.timeout(30)
+async def test_the_bound_survives_the_socket_that_keyed_it(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The central case. ``release_session_tx`` still writes nothing on an
     unmanaged radio — a standing decision — so the bound is what fires."""
-    rig = seat(ptt=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
 
     await rig.route(True)
     await rig.handler.release_session_tx(_S1)
     assert rig.radio.writes == [True]
 
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True, False]
 
 
+@pytest.mark.timeout(30)
 async def test_a_failed_backstop_unkey_is_logged_and_not_retried(
-    seat: _Make, caplog: pytest.LogCaptureFixture
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """One attempt: retrying at a rig that is refusing writes is a second
     failure mode, not a recovery."""
-    rig = seat(ptt=False, fail_on=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now, fail_on=False)
 
     await rig.route(True)
-    await asyncio.sleep(_BOUND * 3)
+    await virtual_clock.elapse(_BOUND * 3)
 
     assert rig.radio.writes == [True, False]
     assert _logged(caplog, logging.ERROR, "forced unkey failed", tb=True)
 
 
+@pytest.mark.timeout(30)
 async def test_a_pre_key_rx_observation_does_not_void_the_bound(
     seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The regression this suite was blind to. At the instant of a client
     ``T 1`` the store still holds the pre-key ``ptt=False``, FRESH for its whole
     TTL — our key made that observation wrong, not stale (MOR-1892). A veto that
     only asked "is RF RX?" voided the bound one tick after arming on every rig
     whose PTT is observable, i.e. exactly the rigs this ticket is about."""
-    rig = seat(ptt=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
 
     await rig.route(True)
-    await asyncio.sleep(_TICK * 4)
+    await virtual_clock.elapse(_TICK * 4)
     assert rig.armed  # the pre-key sample must not have vetoed
 
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     # Not vacuous: the field is still FRESH and still reads RX at fire time, so
     # causality is the only thing that stopped the veto.
@@ -261,25 +310,32 @@ async def test_a_pre_key_rx_observation_does_not_void_the_bound(
     assert rig.radio.writes == [True, False]
 
 
+@pytest.mark.timeout(30)
 async def test_an_rx_observation_older_than_the_arm_never_voids(
     seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The gate is the observation's own timestamp, not when it was applied: a
     sample taken before our key describes the rig before our key, however late
     it lands."""
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
     rig = seat()  # empty at the arm, so the store's own ordering guard is idle
-    before = time.monotonic()
+    before = virtual_clock.now
 
     await rig.route(True)
     _observe(rig.store, False, at=before - 0.01)  # sampled before the arm
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.rf is tx_interlock.RfState.RX
     assert rig.radio.writes == [True, False]
 
 
+@pytest.mark.timeout(30)
 async def test_rf_truth_that_decays_after_the_arm_still_fires(
     seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The production route to ``UNKNOWN``: we observed TX after our own key,
     then the field went STALE with the rig still keyed — polling stopped, the
@@ -287,114 +343,152 @@ async def test_rf_truth_that_decays_after_the_arm_still_fires(
     (that observation *is* newer than the arm), so a veto written as "not TX"
     rather than "RX" would void here and abandon the bound at exactly the
     moment nothing else is watching."""
-    rig = seat(ptt=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
 
     await rig.route(True)
-    _observe(rig.store, True)  # the rig confirms it is transmitting
-    await asyncio.sleep(_TICK * 4)
-    rig.store.mark_stale_due(now=time.monotonic() + _MAX_AGE * 2)  # SOLE decay entry
+    _observe(rig.store, True, at=virtual_clock.now)  # the rig confirms TX
+    await virtual_clock.elapse(_TICK * 4)
+    rig.store.mark_stale_due(now=virtual_clock.now + _MAX_AGE * 2)  # SOLE decay
     assert rig.rf is tx_interlock.RfState.UNKNOWN
     assert rig.armed
 
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True, False]
 
 
-async def test_an_rx_observed_after_the_arm_voids_the_bound(seat: _Make) -> None:
+@pytest.mark.timeout(30)
+async def test_an_rx_observed_after_the_arm_voids_the_bound(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Observed RX is the discriminator the disconnect path lacks: the rig came
     off the air by some other route, so this is no longer our over. Only an
     observation taken after the arm can say that."""
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
     rig = seat()
 
     await rig.route(True)
-    _observe(rig.store, False)
-    await _past_the_bound()
+    # Virtual time must move for "after the arm" to exist on this clock.
+    await virtual_clock.elapse(_TICK)
+    _observe(rig.store, False, at=virtual_clock.now)
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True]
     assert not rig.armed
 
 
+@pytest.mark.timeout(30)
 async def test_an_rx_seen_once_stays_voided_after_the_field_goes_unknown(
     seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The void latches. RF truth decays, so an implementation that only looks
     at the deadline would find UNKNOWN there and fire on a rig already down."""
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
     rig = seat()
 
     await rig.route(True)
-    _observe(rig.store, False)
-    await asyncio.sleep(_TICK * 4)
+    # Virtual time must move for "after the arm" to exist on this clock.
+    await virtual_clock.elapse(_TICK)
+    _observe(rig.store, False, at=virtual_clock.now)
+    await virtual_clock.elapse(_TICK * 4)
     assert not rig.armed
 
-    rig.store.mark_stale_due(now=time.monotonic() + _MAX_AGE * 2)  # SOLE decay entry
+    rig.store.mark_stale_due(now=virtual_clock.now + _MAX_AGE * 2)  # SOLE decay
     assert rig.rf is tx_interlock.RfState.UNKNOWN
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True]
 
 
-async def test_a_client_unkey_disarms_the_bound(seat: _Make) -> None:
-    rig = seat(ptt=False)
+@pytest.mark.timeout(30)
+async def test_a_client_unkey_disarms_the_bound(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
 
     await rig.route(True)
     await rig.route(False)
     assert not rig.armed
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True, False]
 
 
-async def test_a_lost_client_unkey_keeps_the_bound_armed(seat: _Make) -> None:
+@pytest.mark.timeout(30)
+async def test_a_lost_client_unkey_keeps_the_bound_armed(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Why the disarm sits BELOW the write and never in a ``finally``: an unkey
     that RAISED never reached the rig, so dropping the bound on it would strand
     a keyed transmitter. Mirrors the web precedent MOR-1220 already pins."""
-    rig = seat(ptt=True, fail_on=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=True, at=virtual_clock.now, fail_on=False)
 
     await rig.route(True)
     with pytest.raises(ConnectionError):
         await rig.route(False)
     assert rig.armed
 
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True, False, False]
 
 
+@pytest.mark.timeout(30)
 async def test_a_second_sessions_unkey_disarms_the_first_sessions_bound(
     seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Either polarity, any session: the rig has one PTT, not one per socket."""
-    rig = seat(ptt=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
 
     await rig.route(True)
     await rig.route(False, _S2)
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True, False]
 
 
+@pytest.mark.timeout(30)
 async def test_a_second_sessions_key_replaces_the_first_sessions_deadline(
-    seat: _Make, caplog: pytest.LogCaptureFixture
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """One slot, restart-on-key: a later key supersedes the earlier deadline,
     and the fire must name the session that is actually transmitting."""
-    rig = seat(ptt=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
 
     await rig.route(True)
-    await asyncio.sleep(_BOUND * 0.5)
+    await virtual_clock.elapse(_BOUND * 0.5)
     await rig.route(True, _S2)
 
-    await asyncio.sleep(_BOUND * 0.75)  # past s1's original deadline
+    await virtual_clock.elapse(_BOUND * 0.75)  # past s1's original deadline
     assert rig.radio.writes == [True, True]
 
-    await asyncio.sleep(_BOUND * 0.75)  # past s2's
+    await virtual_clock.elapse(_BOUND * 0.75)  # past s2's
     assert rig.radio.writes == [True, True, False]
     assert _logged(caplog, logging.ERROR, _S2)
 
 
+@pytest.mark.timeout(30)
 async def test_a_managed_radio_arms_no_bound(
     managed_seat: tuple[RigctldHandler, _Radio],
+    virtual_clock: VirtualClock,
 ) -> None:
     """The supervisor keeps its own watchdog; a second bound behind its back
     would de-key an over it believes it still owns."""
@@ -402,46 +496,63 @@ async def test_a_managed_radio_arms_no_bound(
 
     await handler._route_ptt(True, session_id=_S1)  # noqa: SLF001
     assert handler._key_down_backstop_task is None  # noqa: SLF001
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert radio.writes == []
 
 
-async def test_a_key_this_seat_never_issued_arms_no_bound(seat: _Make) -> None:
+@pytest.mark.timeout(30)
+async def test_a_key_this_seat_never_issued_arms_no_bound(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The rig is keyed — by the front panel, or another ingress. A key this
     seat never issued is not its to time out (MOR-1175)."""
-    rig = seat(ptt=True)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=True, at=virtual_clock.now)
 
     assert not rig.armed
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == []
 
 
-async def test_a_key_write_that_raises_arms_no_bound(seat: _Make) -> None:
+@pytest.mark.timeout(30)
+async def test_a_key_write_that_raises_arms_no_bound(
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Arm below the write: a key that never reached the rig started no over."""
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
     rig = seat(fail_on=True)
 
     with pytest.raises(ConnectionError):
         await rig.route(True)
     assert not rig.armed
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True]
 
 
+@pytest.mark.timeout(30)
 async def test_server_stop_cancels_an_outstanding_bound(
-    seat: _Make, caplog: pytest.LogCaptureFixture
+    seat: _Make,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Shutdown adds no write path (owner question 1): it cancels and says so."""
-    rig = seat(ptt=False)
+    _pin_clocks_to_virtual(virtual_clock, monkeypatch)
+    rig = seat(ptt=False, at=virtual_clock.now)
     server = RigctldServer(rig.radio, RigctldConfig(), _handler=rig.handler)  # type: ignore[arg-type]
 
     await rig.route(True)
     await server.stop()
 
     assert not rig.armed
-    await _past_the_bound()
+    await _past_the_bound(virtual_clock)
 
     assert rig.radio.writes == [True]
     assert _logged(caplog, logging.WARNING, "shutdown cancelled")
