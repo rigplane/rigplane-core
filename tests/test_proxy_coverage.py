@@ -156,9 +156,15 @@ async def test_session_watchdog_clears_stale_client(
         # forgotten on that first iteration, with no wall-clock wait.
         await virtual_clock.elapse(SESSION_TIMEOUT / 2 + 1.0)
         assert relay.client_addr is None
+        # The watchdog survived its iteration: a watchdog that raised
+        # instead of checking must not read as PASS.
+        assert not task.done()
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 @pytest.mark.asyncio
@@ -174,16 +180,27 @@ async def test_session_watchdog_does_not_clear_active_client(
     relay.datagram_received(b"hello", ("10.0.0.1", 11111))
     # Recent activity: the activity stamp the datagram just wrote is virtual
     # time, so the session is fresh with no clock jump.
+    stale = _make_relay()
+    stale.connection_made(_FakeTransport())  # type: ignore[arg-type]
+    stale.datagram_received(b"hello", ("10.0.0.9", 99999))
+    stale.last_activity = virtual_clock() - (SESSION_TIMEOUT + 1.0)
 
-    task = asyncio.create_task(_session_watchdog([relay]))
+    task = asyncio.create_task(_session_watchdog([relay, stale]))
     try:
         # A full watchdog period passes with no traffic; the session is still
-        # within SESSION_TIMEOUT, so the client must survive it.
+        # within SESSION_TIMEOUT, so the client must survive it. The stale
+        # witness proves the watchdog actually iterated on that same tick: a
+        # watchdog that never checked would leave the stale client behind.
         await virtual_clock.elapse(SESSION_TIMEOUT / 2 + 1.0)
+        assert stale.client_addr is None
         assert relay.client_addr == ("10.0.0.1", 11111)
+        assert not task.done()
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 async def test_session_watchdog_cancellable() -> None:
