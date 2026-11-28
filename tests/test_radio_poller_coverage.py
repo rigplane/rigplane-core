@@ -358,7 +358,14 @@ def _scope_virtual_time(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) ->
     """
     clock.scope_to(monkeypatch, radio_poller_module)
     clock.scope_to(monkeypatch, acquisition_drain_module)
-    clock.scope_to(monkeypatch, state_store_module)
+    # ``state_store`` imports ``time`` but not ``asyncio``, so the public
+    # ``scope_to`` cannot target it directly (it sets both names with
+    # ``raising=True``). Build the shared views on a probe, then install
+    # only the ``time`` view the module has — the same pattern as
+    # ``test_web_recovery_real_path_order._scope_module``.
+    probe = SimpleNamespace(time=None, asyncio=None)
+    clock.scope_to(monkeypatch, probe)
+    monkeypatch.setattr(state_store_module, "time", probe.time)
 
 
 def _make_radio(active: str = "MAIN", *, model: str = "IC-7610") -> MagicMock:
@@ -758,7 +765,6 @@ async def test_scheduler_due_request_timeout_is_terminal_not_resent_each_tick(
     policy = AcquisitionPolicy(cadence_seconds=1.0, freshness_ttl_seconds=1.0)
     scheduler = AcquisitionScheduler(profile=_acquisition_profile(path, policy=policy))
     radio._acquisition_scheduler = scheduler
-    poller = RadioPoller(radio, CommandQueue(), radio_state=RadioState())
 
     # How many clock readings one cycle takes is an implementation detail of
     # the drain -- it changed twice while MOR-2280 was in flight. Drive a
@@ -767,6 +773,7 @@ async def test_scheduler_due_request_timeout_is_terminal_not_resent_each_tick(
     from rigplane.web.radio_poller import _ACQUISITION_ANSWER_WINDOW_SECONDS
 
     clock = VirtualClock(start=100.0)
+    poller = RadioPoller(radio, CommandQueue(), radio_state=RadioState(), clock=clock)
     _scope_virtual_time(monkeypatch, clock)
     window = _ACQUISITION_ANSWER_WINDOW_SECONDS
     for cycle_now in (100.0, 100.0 + window + 0.1, 100.0 + window + 0.2):
@@ -957,12 +964,15 @@ async def test_healthy_link_false_timeout_does_not_decay_freq_mode_cadence(
     scheduler = AcquisitionScheduler(profile=_acquisition_profile(path, policy=policy))
     radio._acquisition_scheduler = scheduler
     executor = _InjectedAcquisitionExecutor()
+    clock = VirtualClock(start=700.0)
     poller = RadioPoller(
         radio,
         CommandQueue(),
         radio_state=RadioState(),
         acquisition_executor=executor,
+        clock=clock,
     )
+    _scope_virtual_time(monkeypatch, clock)
 
     # Cycle 1 sends the request. Cycle 2 advances past the short
     # send-relative answer window so the deadline fires — but the CI-V link
@@ -977,9 +987,6 @@ async def test_healthy_link_false_timeout_does_not_decay_freq_mode_cadence(
         SourceMetadata,
     )
     from rigplane.web.radio_poller import _ACQUISITION_ANSWER_WINDOW_SECONDS
-
-    clock = VirtualClock(start=700.0)
-    _scope_virtual_time(monkeypatch, clock)
 
     # Cycle 1: send.
     radio._last_civ_data_received = clock() - 0.1
@@ -1089,14 +1096,15 @@ async def test_lost_answer_is_repolled_before_freshness_ttl_expires(
     )
     radio._acquisition_scheduler = scheduler
     executor = _InjectedAcquisitionExecutor()
+    clock = VirtualClock(start=1000.0)
     poller = RadioPoller(
         radio,
         CommandQueue(),
         radio_state=RadioState(),
         state_store=store,
         acquisition_executor=executor,
+        clock=clock,
     )
-    clock = VirtualClock(start=1000.0)
     _scope_virtual_time(monkeypatch, clock)
 
     deadline = _ACQUISITION_ANSWER_WINDOW_SECONDS
@@ -1259,13 +1267,14 @@ async def test_late_answer_inside_bounded_grace_still_credits_without_resend(
     scheduler = AcquisitionScheduler(profile=_acquisition_profile(path, policy=policy))
     radio._acquisition_scheduler = scheduler
     executor = _InjectedAcquisitionExecutor()
+    clock = VirtualClock(start=700.0)
     poller = RadioPoller(
         radio,
         CommandQueue(),
         radio_state=RadioState(),
         acquisition_executor=executor,
+        clock=clock,
     )
-    clock = VirtualClock(start=700.0)
     _scope_virtual_time(monkeypatch, clock)
 
     radio._last_civ_data_received = clock() - 0.1
@@ -1318,13 +1327,14 @@ async def test_lost_answer_on_unhealthy_link_is_terminal_immediately(
     policy = AcquisitionPolicy(cadence_seconds=0.3, freshness_ttl_seconds=2.0)
     scheduler = AcquisitionScheduler(profile=_acquisition_profile(path, policy=policy))
     radio._acquisition_scheduler = scheduler
+    clock = VirtualClock(start=900.0)
     poller = RadioPoller(
         radio,
         CommandQueue(),
         radio_state=RadioState(),
         acquisition_executor=_InjectedAcquisitionExecutor(),
+        clock=clock,
     )
-    clock = VirtualClock(start=900.0)
     _scope_virtual_time(monkeypatch, clock)
 
     _tick_cadence(poller)
@@ -1372,19 +1382,20 @@ async def test_healthy_link_uncredited_request_is_resent_and_eventually_fails(
     scheduler = AcquisitionScheduler(profile=_acquisition_profile(path, policy=policy))
     radio._acquisition_scheduler = scheduler
     executor = _InjectedAcquisitionExecutor()
+    clock = VirtualClock(start=900.0)
     poller = RadioPoller(
         radio,
         CommandQueue(),
         radio_state=RadioState(),
         acquisition_executor=executor,
+        clock=clock,
     )
+    _scope_virtual_time(monkeypatch, clock)
 
     # The answer is NEVER credited. The link reads healthy every cycle. The
     # clock advances past the grace window each lap, so each in-flight request
     # eventually exceeds grace, falls back to a real timeout, is dropped, and
     # the scheduler re-queues + re-sends it on a later cycle.
-    clock = VirtualClock(start=900.0)
-    _scope_virtual_time(monkeypatch, clock)
 
     # Step well past the (class-bounded, at most 6.0 s) grace window per
     # cycle so the bound is provably crossed within a small, bounded number
@@ -2248,6 +2259,7 @@ async def test_scheduler_polling_does_not_starve_user_command_queue() -> None:
 @pytest.mark.asyncio
 async def test_finite_command_turn_composes_with_acquisition_error_backoff(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queue, radio = CommandQueue(), _make_radio(active="MAIN")
     loop = asyncio.get_running_loop()
@@ -2303,12 +2315,15 @@ async def test_finite_command_turn_composes_with_acquisition_error_backoff(
     assert len(scheduler.pending_requests()) == 2
     queue.put_ordered(SetFreq(14_074_000), future=first)
     queue.wait = AsyncMock(side_effect=asyncio.CancelledError)  # type: ignore[method-assign]
-    with (
-        patch(
-            "rigplane.web.radio_poller.asyncio.sleep", new_callable=AsyncMock
-        ) as sleep,
-        caplog.at_level(logging.INFO, logger="rigplane.web.radio_poller"),
-    ):
+    # The acquisition backoff sleeps through the poller module's own
+    # ``asyncio`` name: scope it at the shared virtual clock so the 0.5 s
+    # backoff jumps virtual time and yields once, while the real event loop
+    # keeps scheduling the finite turn (a process-wide ``asyncio.sleep``
+    # patch would also swallow the ``await_until`` poll below, starving the
+    # task it waits for).
+    clock = VirtualClock()
+    clock.scope_to(monkeypatch, radio_poller_module)
+    with caplog.at_level(logging.INFO, logger="rigplane.web.radio_poller"):
         task = asyncio.create_task(poller._run())  # noqa: SLF001
         try:
             assert await await_until(
@@ -2331,7 +2346,7 @@ async def test_finite_command_turn_composes_with_acquisition_error_backoff(
     radio.set_freq.assert_awaited_once_with(14_074_000)
     assert first.result() is None
     assert executor.execute.await_count == 2
-    assert sleep.await_args_list.count(call(0.5)) == 1
+    assert clock.sleeps.count(0.5) == 1
     assert "radio disconnected, backing off 0.5s" in caplog.text
     reported = [
         event.details
