@@ -430,15 +430,28 @@ async def test_command_body_accepts_only_latched_transmit_and_force_off(
 
 
 @pytest.mark.asyncio
-async def test_force_off_with_no_radio_and_no_debt_reports_nothing_to_release() -> None:
-    """MOR-4927: a public force-off while the radio link is down owes nothing."""
+@pytest.mark.parametrize(
+    "evidence",
+    ["rx_confirmed", "no_evidence", "core_restart"],
+)
+async def test_force_off_reports_nothing_to_release_only_on_rx_evidence(evidence) -> None:
+    """MOR-4927: the typed outcome is on THIS command's reply, never in the document.
+
+    Only positive evidence (the lost binding last read a fresh radio OFF) and
+    no debt make the public force_off skip its deferred release. Without it,
+    including a Core that restarted with no radio, the release is queued.
+    """
     from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
     from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
     from rigplane.runtime.managed_tx_fence import TxAbortFence
+    from rigplane.runtime.managed_tx_state import ActuationResult
+
+    actuated: list[object] = []
 
     class _Actuator:
         async def actuate(self, token, operation, *, is_current):
-            raise AssertionError("no radio provider: nothing may be actuated")
+            actuated.append(operation)
+            return ActuationResult.ACCEPTED
 
     class _Config:
         config = ManagedTxTotConfig(180.0)
@@ -447,9 +460,13 @@ async def test_force_off_with_no_radio_and_no_debt_reports_nothing_to_release() 
         ManagedTxEffectLane(_Actuator()),
         _Config(),  # type: ignore[arg-type]
         TxAbortFence(),
-        provider_generation=None,
+        provider_generation=None if evidence == "core_restart" else 7,
     )
     try:
+        if evidence != "core_restart":
+            await authority.start_provider_unavailable(
+                rx_confirmed=evidence == "rx_confirmed"
+            )
         server = _server(authority)  # type: ignore[arg-type]
         reader, headers = _reader({"operation": "force_off"})
         writer = _Writer()
@@ -461,19 +478,41 @@ async def test_force_off_with_no_radio_and_no_debt_reports_nothing_to_release() 
             reader=reader,
         )
         assert writer.status == 202
-        writer = _Writer()
+        reply = writer.payload
+        document_writer = _Writer()
         await server._handle_http(  # noqa: SLF001
-            writer,  # type: ignore[arg-type]
+            document_writer,  # type: ignore[arg-type]
             "GET",
             "/api/v1/managed-transmit",
         )
-        managed = writer.payload["managedTransmit"]
+        managed = document_writer.payload["managedTransmit"]
         assert isinstance(managed, dict)
-        assert managed["releaseRequired"] is False
-        assert managed["intent"] == {"kind": "rx"}
-        assert managed["lastForceOff"] == "nothing_to_release"
-        assert writer.payload["txObservation"] == {"observedPtt": "unknown"}
-        # The HTTP admission returns before settlement; settle before disposal.
+        # The document keeps its exact pre-MOR-4927 shape for strict readers.
+        assert set(managed) == {
+            "status",
+            "intent",
+            "releaseRequired",
+            "lastError",
+            "lastActuation",
+            "abortErrors",
+            "tot",
+        }
+        if evidence == "rx_confirmed":
+            assert reply == {
+                "ok": True,
+                "operation": "force_off",
+                "result": "accepted",
+                "forceOffOutcome": "nothing_to_release",
+            }
+            assert managed["releaseRequired"] is False
+        else:
+            assert reply == {"ok": True, "operation": "force_off", "result": "pending"}
+            assert managed["releaseRequired"] is True
         await asyncio.gather(*tuple(authority._settlement_tasks))  # noqa: SLF001
+        # A returning radio clears the evidence; the queued release reaches it.
+        await authority.provider_available(8)
+        assert not (await authority.snapshot()).state.release_required
+        assert len(actuated) == (0 if evidence == "rx_confirmed" else 1)
+        assert authority._rx_confirmed_at_loss is False  # noqa: SLF001
     finally:
         await authority.close()

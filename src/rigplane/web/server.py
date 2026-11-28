@@ -6057,6 +6057,13 @@ class WebServer:
             }
             if not accepted:
                 reply["code"] = refusal_reason
+            force_off_outcome = (
+                getattr(submission, "force_off_outcome", None)
+                if accepted and operation == "force_off"
+                else None
+            )
+            if force_off_outcome is not None:
+                reply["forceOffOutcome"] = force_off_outcome
             await self._send_json(
                 writer,
                 202 if accepted else 409,

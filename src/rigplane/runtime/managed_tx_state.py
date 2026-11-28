@@ -70,12 +70,13 @@ class ActuationResult(StrEnum):
 class ForceOffOutcome(StrEnum):
     """What the latest force-off found (MOR-4927).
 
-    Closed producer vocabulary for ``managedTransmit.lastForceOff``.
+    Closed producer vocabulary for the ``forceOffOutcome`` field of the
+    ``force_off`` command reply (``web/api_contract.py``).
     Receivers must keep or ignore unknown values.
     """
 
-    #: No radio provider to command and no release owed: nothing can be
-    #: keyed through this authority, so the force-off creates no debt.
+    #: No radio provider, no release owed, and the lost radio binding's last
+    #: PTT reading was a fresh OFF: the force-off creates no debt.
     NOTHING_TO_RELEASE = "nothing_to_release"
 
 
@@ -137,7 +138,6 @@ class ManagedTxState:
     last_actuation: ActuationDiagnostic | None = None
     last_error: str | None = None
     abort_errors: tuple[AbortError, ...] = ()
-    last_force_off: ForceOffOutcome | None = None
 
     def __post_init__(self) -> None:
         active = self.intent.kind is not ManagedTxIntentKind.RX
@@ -184,11 +184,11 @@ class TransmitOn:
 class ForceOff:
     provider_generation: int | None
     attempt_id: str
-    #: Release only what this authority owes (MOR-4927). With no provider and
-    #: no debt, record ``NOTHING_TO_RELEASE`` instead of new debt. Internal
-    #: callers that hold evidence of a keyed rig (the MOR-4186 startup
-    #: release) keep the default and record the debt.
-    owed_only: bool = False
+    #: The caller holds positive evidence that the lost radio was receiving
+    #: (MOR-4927): its binding's last PTT reading was a fresh radio OFF. With
+    #: no provider and no debt the force-off then records no debt. Without
+    #: it (every internal caller, and any other case) debt is recorded.
+    rx_confirmed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +241,8 @@ class ManagedTxTransition:
     outcome: ManagedTxOutcome
     effects: tuple[ManagedTxEffect, ...] = ()
     reason: ManagedTxRefusalReason | None = None
+    #: What this force-off found (MOR-4927); ``None`` for every other event.
+    force_off_outcome: ForceOffOutcome | None = None
 
 
 def submission_refusal_reason(
@@ -317,7 +319,6 @@ def _on(
         pending_effect=effect,
         current_abort_token=None,
         last_error=None,
-        last_force_off=None,
     )
     return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
 
@@ -454,20 +455,16 @@ def reduce_managed_tx(
 
     if isinstance(event, ForceOff):
         if (
-            event.owed_only
+            event.rx_confirmed
             and event.provider_generation is None
             and state.release_plan is None
         ):
-            # No radio to command and nothing owed (MOR-4927): a release debt
-            # here could only be cleared by a radio that is not there. A rig
-            # found keyed when it returns is released by the startup release.
+            # Positive evidence and nothing owed (MOR-4927): a release debt
+            # here could only be cleared by a radio known to be receiving.
             return ManagedTxTransition(
-                replace(
-                    state,
-                    last_force_off=ForceOffOutcome.NOTHING_TO_RELEASE,
-                    abort_errors=(),
-                ),
+                replace(state, abort_errors=()),
                 ManagedTxOutcome.ACCEPTED,
+                force_off_outcome=ForceOffOutcome.NOTHING_TO_RELEASE,
             )
         epoch = state.effect_epoch + 1
         force_effect = (
@@ -488,7 +485,6 @@ def reduce_managed_tx(
             pending_effect=force_effect,
             current_abort_token=None if force_effect is None else force_effect.token,
             abort_errors=(),
-            last_force_off=None,
         )
         effects = () if force_effect is None else (force_effect,)
         return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, effects)

@@ -46,6 +46,7 @@ class _Authority:
         self.calls: list[tuple[bool, str]] = []
         self.next_outcome = ManagedTxOutcome.ACCEPTED
         self.force_off_calls = 0
+        self.force_off_owed_only: list[bool] = []
         self.disconnect_calls: list[str] = []
         self.intent: str = "rx"
         self.tot_deadline = 120.0
@@ -79,8 +80,9 @@ class _Authority:
             self.intent = f"ptt:{owner}" if on else "rx"
         return submission
 
-    async def submit_force_off(self) -> _Submission:
+    async def submit_force_off(self, *, owed_only: bool = False) -> _Submission:
         self.force_off_calls += 1
+        self.force_off_owed_only.append(owed_only)
         return _Submission(self.next_outcome)
 
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
@@ -439,6 +441,8 @@ async def test_managed_force_off_remains_available_while_generic_ptt_is_closed()
 
     assert writer.status == 202
     assert authority.force_off_calls == 1
+    # The public command asks to release only what is owed (MOR-4927).
+    assert authority.force_off_owed_only == [True]
     assert not server.command_queue.drain()
 
 

@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A `force_off` sent while the radio is unplugged or switched off, with nothing keyed, no longer leaves a release debt that only the missing radio could clear (clients saw "TX release unconfirmed" and could not reconnect). `GET /api/v1/managed-transmit` now reports `managedTransmit.lastForceOff: "nothing_to_release"` for that case (additive field). (MOR-4927)
+- A `force_off` sent after the radio was unplugged or switched off, while its last PTT reading was a fresh OFF and nothing was owed, no longer queues a release only the missing radio could clear (clients saw "TX release unconfirmed" and could not reconnect). The command reply says so with the additive field `forceOffOutcome: "nothing_to_release"`; in every other case the release is queued as before. (MOR-4927)
 
 ## [3.3.0] — 2026-11-21
 

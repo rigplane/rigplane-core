@@ -1595,6 +1595,16 @@ controller refusals retain `controller_*` in `error`, and missing authority
 remains `503` with `error: "managed_tx_unavailable"`. An existing
 `radio_tx_unowned` refusal uses `other`; it is not a radio NAK.
 
+An accepted `force_off` reply may add `forceOffOutcome` (MOR-4927, additive):
+`"nothing_to_release"` when no radio provider is bound, no release is owed,
+and the lost radio binding's last PTT reading was a fresh radio OFF. That
+`force_off` then queues no deferred release (`result` stays `accepted`, not
+`pending`). In every other case — PTT unknown or ON before the loss, no
+reading since a Core restart, a key outside the managed authority — the
+field is absent and the deferred release is queued as before. The
+managed-transmit document (GET and WS) is unchanged. Producer vocabulary:
+`runtime/managed_tx_state.py: ForceOffOutcome`.
+
 Receivers must tolerate unknown codes, show a generic refusal, and retain the
 original code for support reports. The frontend maps known codes to localized
 toasts and keeps the raw code in browser diagnostics. Older responses without
@@ -1633,15 +1643,6 @@ types live in `rigplane.web.api_contract` (`ManagedTransmitDocument`,
   `{}` before MOR-4279) keep working: the extra fields are additive. The
   event is coalesced: only the latest queued document is delivered per
   change burst.
-- `managedTransmit.lastForceOff` (MOR-4927, additive, present only with an
-  outcome) is `"nothing_to_release"` when the latest `force_off` command
-  found no radio provider (the radio link is down) and no release owed. Such
-  a `force_off` records no release debt, so `releaseRequired` stays `false`;
-  `txObservation.observedPtt` is then usually `unknown`. A radio that answers
-  keyed when its link returns is still released by the startup release
-  (MOR-4186). Any later key or force-off with a radio clears the field. The
-  producer vocabulary is `runtime/managed_tx_state.py: ForceOffOutcome`;
-  receivers keep or ignore unknown values.
 - The public state payload's `connection` object carries `identity` and
   `session` — the same records `GET /api/v1/info` serves in its
   `connection` block (`web/server.py: WebServer._connection_identity_payload`

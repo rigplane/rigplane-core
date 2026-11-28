@@ -28,17 +28,14 @@ from rigplane.runtime.managed_tx_state import (
     ActuationDiagnostic,
     ActuationOperation,
     ActuationResult,
-    ForceOff,
     ManagedTxIntent,
     ManagedTxIntentKind,
     ManagedTxState,
     ReleasePlan,
-    reduce_managed_tx,
 )
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.managed_tx_view import build_managed_tx_view
 from rigplane.web.server import WebConfig, WebServer
-from rigplane.web.state_schema import ManagedTransmitDocumentPublic
 
 
 _SAMPLED_AT = datetime(2026, 9, 4, 12, 34, 56, 789_000, tzinfo=UTC)
@@ -119,24 +116,6 @@ def test_rx_release_debt_is_not_inferred_from_observed_ptt() -> None:
             "expiresAt": None,
         },
     }
-
-
-def test_force_off_without_radio_reports_nothing_to_release() -> None:
-    """MOR-4927: the typed outcome is additive; documents without it keep their shape."""
-    state = reduce_managed_tx(
-        ManagedTxState(), ForceOff(None, "1", owed_only=True)
-    ).state
-    view = build_managed_tx_view(
-        _projection(state), ObservedPtt.UNKNOWN, sampled_at=_SAMPLED_AT
-    )
-    assert view["managedTransmit"]["lastForceOff"] == "nothing_to_release"
-    assert view["managedTransmit"]["releaseRequired"] is False
-    assert ManagedTransmitDocumentPublic.model_validate(view)
-    plain = build_managed_tx_view(
-        _projection(), ObservedPtt.UNKNOWN, sampled_at=_SAMPLED_AT
-    )
-    assert "lastForceOff" not in plain["managedTransmit"]
-    assert ManagedTransmitDocumentPublic.model_validate(plain)
 
 
 @pytest.mark.parametrize("observed_ptt", list(ObservedPtt))

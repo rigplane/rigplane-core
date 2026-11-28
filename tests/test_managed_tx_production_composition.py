@@ -583,3 +583,69 @@ def test_every_managed_enqueue_stamps_the_consumer_connection_generation() -> No
         "rigctld tuner",
     ):
         assert "capture_connection_generation" in sources[ingress], ingress
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sample", "owed_only", "quiet"),
+    [
+        ("fresh_off", True, True),
+        ("fresh_on", True, False),
+        ("none", True, False),
+        ("stale_off", True, False),
+        ("echo_off", True, False),
+        ("fresh_off", False, False),
+    ],
+    ids=[
+        "observed-off",
+        "observed-on",
+        "no-sample-after-restart",
+        "stale-off",
+        "not-a-radio-readback",
+        "internal-force-off",
+    ],
+)
+async def test_force_off_is_quiet_only_on_the_lost_bindings_fresh_radio_off(
+    tmp_path, sample, owed_only, quiet
+) -> None:
+    """MOR-4927: positive, binding-bound evidence; everything else queues the release."""
+    actuator = RecordingActuator()
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "managed-tx.json")
+    radio = LegacyRadio()
+    install_managed_tx_composition(radio, composition)
+    clock = FreshnessClock(start=1000.0)
+    store = StateStore(freshness_clock=clock)
+    store.begin_provider_generation()
+    await composition.transport_ready(radio)
+    await composition.bind_state_store(store)
+    assert composition._active_provider is not None
+    now = clock.now()
+    if sample != "none":
+        store.apply(
+            Observation(
+                path=OBSERVED_PTT_PATH,
+                value=ObservedPtt.ON if sample == "fresh_on" else ObservedPtt.OFF,
+                source=SourceMetadata(
+                    source="command_echo" if sample == "echo_off" else "poll_response",
+                    provider="test",
+                ),
+                timestamp_monotonic=now - 5.0 if sample == "stale_off" else now,
+                max_age=1.0 if sample == "stale_off" else 60.0,
+                provider_generation=store.provider_generation,
+            )
+        )
+    # The radio's link is lost: the store starts a new provider generation.
+    store.begin_provider_generation()
+    await composition._join_transition_locked()
+    submission = await composition.authority.submit_force_off(owed_only=owed_only)
+    await submission.wait_settlement()
+    state = (await composition.authority.snapshot()).state
+    if quiet:
+        assert submission.force_off_outcome == "nothing_to_release"
+        assert not state.release_required
+    else:
+        assert submission.force_off_outcome is None
+        assert state.release_required
+    termination = asyncio.Event()
+    termination.set()
+    await composition.shutdown(termination)

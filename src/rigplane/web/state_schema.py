@@ -485,7 +485,6 @@ class ManagedTransmitBlockPublic(_Strict):
     lastError: str | None = None
     lastActuation: ManagedTxActuationPublic | None = None
     abortErrors: list[ManagedTxAbortErrorPublic] = Field(default_factory=list)
-    lastForceOff: Literal["nothing_to_release"] | None = None
     tot: ManagedTxTotPublic | None = None
 
 

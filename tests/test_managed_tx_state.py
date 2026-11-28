@@ -182,18 +182,16 @@ def test_force_off_always_fences_debt_and_repeated_call_replaces_effect() -> Non
     assert second.state.current_abort_token == second.effects[0].token
 
 
-def test_force_off_without_radio_or_debt_creates_no_debt() -> None:
-    """MOR-4927: no radio and nothing owed is nothing to release, not new debt."""
+def test_force_off_with_rx_evidence_and_no_debt_creates_no_debt() -> None:
+    """MOR-4927: positive RX evidence, no radio, nothing owed: no new debt."""
     error = AbortError(AbortOperation.STOP_CW, "cw")
     state = replace(ManagedTxState(effect_epoch=3), abort_errors=(error,))
-    result = reduce_managed_tx(state, ForceOff(None, "no-radio", owed_only=True))
+    result = reduce_managed_tx(state, ForceOff(None, "no-radio", rx_confirmed=True))
     assert result.outcome is ManagedTxOutcome.ACCEPTED
     assert result.effects == ()
-    assert result.state == replace(
-        state, last_force_off=ForceOffOutcome.NOTHING_TO_RELEASE, abort_errors=()
-    )
+    assert result.state == replace(state, abort_errors=())
+    assert result.force_off_outcome is ForceOffOutcome.NOTHING_TO_RELEASE
     assert not result.state.release_required
-    assert result.state.intent == ManagedTxIntent.rx()
 
 
 @pytest.mark.parametrize(
@@ -205,33 +203,21 @@ def test_force_off_without_radio_or_debt_creates_no_debt() -> None:
     ],
     ids=["keyed", "force-release-debt", "unkey-pending"],
 )
-def test_force_off_without_radio_keeps_owed_release(owed) -> None:
-    result = reduce_managed_tx(owed(), ForceOff(None, "no-radio", owed_only=True))
+def test_force_off_with_rx_evidence_keeps_owed_release(owed) -> None:
+    result = reduce_managed_tx(owed(), ForceOff(None, "no-radio", rx_confirmed=True))
     assert result.state.release_plan is ReleasePlan.FORCE_RELEASE
-    assert result.state.last_force_off is None
+    assert result.force_off_outcome is None
 
 
-def test_internal_force_off_without_radio_still_records_debt() -> None:
-    """The MOR-4186 startup release records debt for a rig it saw keyed."""
-    result = reduce_managed_tx(ManagedTxState(), ForceOff(None, "startup"))
+@pytest.mark.parametrize("generation", [None, 9], ids=["no-radio", "radio"])
+def test_force_off_without_rx_evidence_is_unchanged(generation) -> None:
+    """Without evidence (and with a radio) ForceOff records debt as before."""
+    result = reduce_managed_tx(ManagedTxState(), ForceOff(generation, "off"))
     assert result.state.release_plan is ReleasePlan.FORCE_RELEASE
-    assert result.state.last_force_off is None
-
-
-def test_nothing_to_release_is_cleared_by_the_next_key_or_radio_force_off() -> None:
-    idle = reduce_managed_tx(
-        ManagedTxState(), ForceOff(None, "no-radio", owed_only=True)
-    ).state
-    assert idle.last_force_off is ForceOffOutcome.NOTHING_TO_RELEASE
-    assert reduce_managed_tx(idle, ptt_down()).state.last_force_off is None
-    assert (
-        reduce_managed_tx(idle, TransmitOn(7, "tx", 1.0, None)).state.last_force_off
-        is None
-    )
-    assert reduce_managed_tx(idle, ForceOff(9, "radio")).state.last_force_off is None
-    # Repeating the radio-less force-off is idempotent.
-    again = reduce_managed_tx(idle, ForceOff(None, "again", owed_only=True))
-    assert again.state == idle and again.effects == ()
+    assert result.force_off_outcome is None
+    with_radio = reduce_managed_tx(ManagedTxState(), ForceOff(9, "off", rx_confirmed=True))
+    assert with_radio.state.release_plan is ReleasePlan.FORCE_RELEASE
+    assert with_radio.effects == (with_radio.state.pending_effect,)
 
 
 def test_retry_force_receive_advances_epoch_for_force_release_debt() -> None:

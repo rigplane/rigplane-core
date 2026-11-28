@@ -30,6 +30,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationSettled,
     EffectToken,
     ForceOff,
+    ForceOffOutcome,
     ManagedTxEffect,
     ManagedTxEvent,
     ManagedTxIntent,
@@ -119,6 +120,11 @@ class ManagedTxSubmission:
         return self._completion.done()
 
     @property
+    def force_off_outcome(self) -> ForceOffOutcome | None:
+        """What an accepted force-off found (MOR-4927), else ``None``."""
+        return self.transition.force_off_outcome
+
+    @property
     def pending_release(self) -> bool:
         """Release debt was admitted without an available provider effect."""
         return (
@@ -206,6 +212,9 @@ class ManagedTxAuthority:
         # both); unkeying, settlement, scheduler and shutdown never take it.
         self._tx_admission_lock = asyncio.Lock()
         self._state = ManagedTxState()
+        # MOR-4927: positive evidence that the lost provider's radio was
+        # receiving; set only by start_provider_unavailable, never inferred.
+        self._rx_confirmed_at_loss = False
         self._latest_on_epoch = 0
         self._change_listeners: set[ManagedTxChangeListener] = set()
         self._provider_generation = provider_generation
@@ -795,9 +804,11 @@ class ManagedTxAuthority:
     async def submit_force_off(self, *, owed_only: bool = False) -> ManagedTxSubmission:
         """Advance the abort fence and return before provider settlement.
 
-        ``owed_only`` (the public command, MOR-4927): with no provider and no
-        release owed, report ``ForceOffOutcome.NOTHING_TO_RELEASE`` instead of
-        recording a debt only a radio that is not there could clear.
+        ``owed_only`` (the public HTTP command only, MOR-4927): with no
+        provider, no release owed, and positive evidence that the lost radio
+        binding last read a fresh PTT OFF (``start_provider_unavailable``),
+        report ``ForceOffOutcome.NOTHING_TO_RELEASE`` and record no debt. In
+        every other case the deferred release is queued exactly as before.
         """
         return await self._submit_ingress("force_off", owed_only=owed_only)
 
@@ -1009,14 +1020,21 @@ class ManagedTxAuthority:
             self._provider_generation,
         )
 
-    def start_provider_unavailable(self) -> asyncio.Task[None]:
-        """Invalidate provider authority before returning and own cleanup."""
+    def start_provider_unavailable(self, *, rx_confirmed: bool = False) -> asyncio.Task[None]:
+        """Invalidate provider authority before returning and own cleanup.
+
+        ``rx_confirmed`` (MOR-4927): the lost binding's last PTT reading was
+        a fresh radio OFF. Kept only while this authority owes nothing, and
+        only until the next provider; it lets the public force-off report
+        "nothing to release" instead of queueing an unclearable release.
+        """
         self._require_open_locked()
         self._require_provider_change_locked()
         task = self._provider_unavailable_task
         if self._provider_generation is None and task is not None:
             return task
 
+        self._rx_confirmed_at_loss = rx_confirmed and self._state_is_clean_locked()
         self._provider_generation = None
         self._retry_due = None
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
@@ -1053,6 +1071,7 @@ class ManagedTxAuthority:
                 raise ValueError("provider generation must increase")
             self._generation_high_water = generation
             self._provider_generation = generation
+            self._rx_confirmed_at_loss = False
             if self._release_is_retryable_locked():
                 transition = self._reduce_locked(
                     RetryForceReceive(generation, self._attempt_id_locked())
@@ -1340,12 +1359,16 @@ class ManagedTxAuthority:
             ForceOff(
                 self._provider_generation,
                 self._attempt_id_locked(),
-                owed_only=owed_only,
+                rx_confirmed=owed_only
+                and self._provider_generation is None
+                and self._rx_confirmed_at_loss,
             )
         )
 
     def _reduce_locked(self, event: ManagedTxEvent) -> ManagedTxTransition:
         transition = reduce_managed_tx(self._state, event)
+        if transition.state.release_plan is not None:
+            self._rx_confirmed_at_loss = False
         changed = transition.state != self._state
         was_clean = self._state_is_clean_locked()
         self._state = transition.state

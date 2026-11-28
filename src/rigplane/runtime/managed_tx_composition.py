@@ -10,8 +10,13 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from rigplane.core.radio_protocol import ManagedTxSupervisor, TransmitStateReadable
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_pipeline_contracts import FieldPath, Observation
 from rigplane.core.state_store import StateStore
+from rigplane.core.tx_observation import (
+    OBSERVED_PTT_PATH,
+    RADIO_READBACK_SOURCES,
+    ObservedPtt,
+)
 from rigplane.core.tx_safety import (
     RadioTx,
     TxOutcome,
@@ -152,6 +157,10 @@ class ManagedTxComposition:
         self._legacy_supervisor = _LegacyManagedTxCutoverGate(self._authority)
         self._state_store: StateStore | None = None
         self._unsubscribe: Callable[[], None] | None = None
+        self._unsubscribe_observations: Callable[[], None] | None = None
+        # MOR-4927: the latest accepted observed-PTT sample, for the
+        # positive "receiving at loss" evidence of the provider it belongs to.
+        self._last_observed_ptt: Observation | None = None
         self._observation_generation: int | None = None
         self._live_transport_identity: object | None = None
         self._stale_transport_identities: list[object] = []
@@ -187,6 +196,9 @@ class ManagedTxComposition:
             self._unsubscribe = store.subscribe_provider_generation(
                 self._provider_generation_changed
             )
+            self._unsubscribe_observations = store.subscribe_observations(
+                self._observation_accepted
+            )
             await self._ensure_current_locked()
 
     def radio_tx_since(self, since: float) -> bool:
@@ -209,13 +221,45 @@ class ManagedTxComposition:
             return False
         return True
 
+    def _observation_accepted(self, observation: Observation) -> None:
+        if observation.path == OBSERVED_PTT_PATH:
+            self._last_observed_ptt = observation
+
+    def _rx_confirmed_at_loss(self) -> bool:
+        """MOR-4927: the active binding's last PTT reading is a fresh radio OFF.
+
+        Positive evidence only: a radio readback of OFF, from the observation
+        generation the active provider stands on, younger than its own
+        max_age. Unknown, stale, ON, another binding's sample, or no sample
+        at all (a restarted Core) is not evidence.
+        """
+        event = self._active_provider
+        store = self._state_store
+        sample = self._last_observed_ptt
+        if event is None or store is None or sample is None:
+            return False
+        if (
+            type(sample.value) is not ObservedPtt
+            or sample.value is not ObservedPtt.OFF
+            or sample.source.source not in RADIO_READBACK_SOURCES
+            or sample.provider_generation != event.observation_generation
+            or sample.max_age is None
+            or sample.max_age <= 0
+        ):
+            return False
+        age = store.snapshot().generated_at_monotonic - sample.timestamp_monotonic
+        return 0 <= age < sample.max_age
+
     def _provider_generation_changed(self, generation: int) -> None:
+        # The store has already dropped the lost binding's fields; the
+        # evidence comes from the sample retained when it was accepted.
+        rx_confirmed = self._rx_confirmed_at_loss()
         self._observation_generation = int(generation)
         identity = self._live_transport_identity
         if identity is not None:
             self._stale_transport_identities.append(identity)
         self._live_transport_identity = None
-        self._poison_active()
+        self._poison_active(rx_confirmed=rx_confirmed)
 
     async def transport_ready(self, identity: object) -> None:
         async with self._transition_lock:
@@ -244,7 +288,7 @@ class ManagedTxComposition:
                 await submission.wait_settlement()
             self._stale_transport_identities.append(identity)
             self._live_transport_identity = None
-            self._poison_active()
+            self._poison_active(rx_confirmed=self._rx_confirmed_at_loss())
             await self._join_transition_locked()
 
     def validate_state_store(
@@ -507,11 +551,11 @@ class ManagedTxComposition:
             and int(store.provider_generation) == event.observation_generation
         )
 
-    def _poison_active(self) -> None:
+    def _poison_active(self, *, rx_confirmed: bool = False) -> None:
         event = self._active_provider
         if event is None:
             return
-        cleanup = self._authority.start_provider_unavailable()
+        cleanup = self._authority.start_provider_unavailable(rx_confirmed=rx_confirmed)
         self._active_provider = None
         previous = self._transition_task
 
@@ -605,6 +649,12 @@ class ManagedTxComposition:
                 recovery.cancel()
                 await asyncio.gather(recovery, return_exceptions=True)
             unsubscribe, self._unsubscribe = self._unsubscribe, None
+            if unsubscribe is not None:
+                unsubscribe()
+            unsubscribe, self._unsubscribe_observations = (
+                self._unsubscribe_observations,
+                None,
+            )
             if unsubscribe is not None:
                 unsubscribe()
 

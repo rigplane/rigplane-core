@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Final, Literal, NotRequired, TypedDict
 
-from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
+from rigplane.runtime.managed_tx_state import ForceOffOutcome, ManagedTxRefusalReason
 
 WEB_API_CONTRACT_VERSION: Final[int] = 1
 
@@ -178,10 +178,6 @@ class ManagedTransmitBlockRecord(TypedDict):
     lastError: NotRequired[str | None]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]
     abortErrors: NotRequired[list[ManagedTxAbortErrorRecord]]
-    #: ``ForceOffOutcome`` of the latest force-off (MOR-4927): ``"nothing_to_release"``
-    #: when it found no radio provider and no release owed, so it created no
-    #: release debt. Absent otherwise. Receivers keep or ignore unknown values.
-    lastForceOff: NotRequired[str]
     tot: NotRequired[ManagedTxTotRecord]
 
 
@@ -220,6 +216,12 @@ class ManagedTransmitCommandReply(TypedDict):
     operation: Literal["transmit_on", "force_off"]
     result: Literal["accepted", "pending", "rejected"]
     code: NotRequired[ManagedTxRefusalReason]
+    #: MOR-4927, additive: ``ForceOffOutcome`` of THIS accepted ``force_off``.
+    #: ``"nothing_to_release"``: no radio provider, no release owed, and the
+    #: lost radio binding last read a fresh PTT OFF, so no deferred release
+    #: was queued. Absent in every other case. Receivers that do not read it
+    #: keep today's behaviour; receivers keep or ignore unknown values.
+    forceOffOutcome: NotRequired[ForceOffOutcome]
 
 
 STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
