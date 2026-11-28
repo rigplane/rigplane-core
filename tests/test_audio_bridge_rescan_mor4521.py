@@ -27,6 +27,7 @@ recover after the refresh.
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import numpy as np
 import pytest
@@ -472,6 +473,169 @@ async def test_cancel_during_quiesce_restores_the_partially_quiesced_bridge(
     finally:
         resume.set()
         await asyncio.gather(rescan, return_exceptions=True)
+        await bridge.stop()
+
+
+@pytest.mark.timeout(30)
+async def test_tx_loop_schedules_rescan_and_is_quiesced_and_restored(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rescan requested by the bridge's own TX loop must not deadlock.
+
+    The TX loop schedules the rescan and returns; the rescan task then
+    quiesces the bridge from outside (cancelling that same TX loop),
+    re-scans, and restores the loops. On the round-3 code the TX task
+    awaits the shielded transaction while the transaction awaits the TX
+    task, so the refresh below is never reached.
+    """
+    monkeypatch.setattr("rigplane.audio.usb_driver.platform.system", lambda: "Windows")
+    sd = _PowerCycleSd([_codec_device(0), _cable_device(1)])
+    backend = PortAudioBackend(dependency_loader=lambda: (sd, np))
+    driver = UsbAudioDriver(
+        config=AudioDeviceConfig(rx_device=_CODEC, tx_device=_CODEC), backend=backend
+    )
+    radio = _UsbRxHarness(driver)
+    bus = AudioBus(radio, monotonic=virtual_clock)
+    radio.audio_bus = bus
+    session = AudioSession(radio, bus=bus, monotonic=virtual_clock)
+    radio.audio_session = session
+    bridge = AudioBridge(radio, device_name=_CABLE, backend=backend)
+    sd.bridge = bridge
+    await bridge.start()
+    refresh_entered = threading.Event()
+    refresh_resume = threading.Event()
+    try:
+        assert bridge.bridge_state is BridgeState.RUNNING
+        assert session.state is AudioSessionState.RX_TX
+
+        # Outage: the radio vanishes and both radio legs stop; the bridge
+        # playback/capture on the healthy cable stay open.
+        sd.set_current([_cable_device(1)])
+        await radio.stop_audio_rx_opus()
+        await radio.stop_tx()
+        await virtual_clock.elapse(session._rx_liveness_timeout)
+        assert session.state is AudioSessionState.RECOVERING
+
+        # The radio returns, renumbered; the scan is still stale. Pause
+        # the re-scan's PortAudio restart so the rescan stays in flight.
+        sd.set_current([_cable_device(1), _codec_device(2)])
+        terminate = sd._terminate
+
+        def paused_terminate() -> None:
+            refresh_entered.set()
+            refresh_resume.wait()
+            terminate()
+
+        monkeypatch.setattr(sd, "_terminate", paused_terminate)
+
+        # A non-silent cable frame reaches the actual bridge TX loop,
+        # whose lease push re-arms the dead radio legs and hits the
+        # declined-refresh path.
+        cable_capture = sd.input_callbacks[-1]
+        cable_capture(b"\x05\x06" * 960, 960, None, None)
+
+        # The rescan runs (scheduled, not awaited by the TX loop): it
+        # quiesced the bridge and reached the refresh. The awaited
+        # round-3 transaction deadlocks before this point.
+        await await_until(
+            refresh_entered.is_set,
+            description="scheduled rescan to reach the refresh",
+        )
+        assert driver._rescan_task is not None and not driver._rescan_task.done()
+        assert bridge._tx_task is None
+        assert bridge._rx_stream is bridge._tx_stream is None
+
+        refresh_resume.set()
+        await await_until(
+            lambda: (
+                bridge._tx_task is not None
+                and not bridge._tx_task.done()
+                and bridge._tx_stream is not None
+                and bridge._tx_stream.running
+            ),
+            description="scheduled rescan to restore the bridge loops",
+        )
+        assert sd.calls == ["terminate", "initialize"]
+        assert sd.terminated_while_idle == [True]
+        assert bridge.bridge_state is BridgeState.RUNNING
+
+        # The restored TX loop re-arms the radio legs on the next frame
+        # and the frame reaches the radio.
+        cable_capture = sd.input_callbacks[-1]
+        cable_capture(b"\x05\x06" * 960, 960, None, None)
+        await await_until(lambda: radio.pushed, description="TX after the rescan")
+        assert radio.pushed[-1] == b"\x05\x06" * 960
+        assert driver.tx_running
+        assert session.state is AudioSessionState.RX_TX
+
+        stop = asyncio.create_task(bridge.stop())
+        await await_until(stop.done, description="bridge stop after the rescan")
+        await stop
+    finally:
+        refresh_resume.set()
+        await bridge.stop()
+
+
+async def test_rescan_requests_coalesce_to_one_followup() -> None:
+    """Requests while a rescan runs give one follow-up, never a second run."""
+    backend = _RescanningCableBackend()
+    bridge = AudioBridge(LanLikeRadio(), device_name=_CABLE, backend=backend)
+    await bridge.start()
+    driver = UsbAudioDriver(backend=backend)
+    refresh_entered = threading.Event()
+    refresh_resume = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    refresh_devices = backend.refresh_devices
+
+    def paused_refresh() -> bool:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            first = backend.refreshes == 0
+        try:
+            if first:
+                refresh_entered.set()
+                refresh_resume.wait()
+            return refresh_devices()
+        finally:
+            with lock:
+                active -= 1
+
+    backend.refresh_devices = paused_refresh  # type: ignore[method-assign]
+    try:
+        driver._schedule_rescan_with_quiesced_streams(backend, direction="rx")
+        await await_until(
+            refresh_entered.is_set, description="first rescan to reach the refresh"
+        )
+
+        # Two further requests from TX-loop tasks while the first runs.
+        async def request() -> None:
+            driver._schedule_rescan_with_quiesced_streams(backend, direction="rx")
+
+        requests = [asyncio.create_task(request()) for _ in range(2)]
+        # The schedule call itself returns at once; it never awaits.
+        driver._schedule_rescan_with_quiesced_streams(backend, direction="rx")
+        await await_until(
+            lambda: all(task.done() for task in requests),
+            description="coalesced rescan requests to return",
+        )
+        refresh_resume.set()
+        await await_until(
+            lambda: driver._rescan_task is not None and driver._rescan_task.done(),
+            description="scheduled rescans to finish",
+        )
+        await driver._rescan_task
+        # The running rescan plus exactly one coalesced follow-up.
+        assert backend.refreshes == 2
+        assert max_active == 1
+        assert bridge._rx_stream is not None and bridge._rx_stream.running
+        assert bridge._tx_task is not None and not bridge._tx_task.done()
+    finally:
+        refresh_resume.set()
         await bridge.stop()
 
 

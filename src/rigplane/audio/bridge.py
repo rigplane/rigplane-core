@@ -63,7 +63,11 @@ from .backend import (
 )
 from .loop_handoff import CoalescedLoopHandoff
 from .session import AudioSession, AudioSessionState, RxSubscription, TxLease
-from .usb_driver import bounded_portaudio_pool
+from .usb_driver import (
+    _is_rescan_scheduled,
+    _schedule_rescan_only,
+    bounded_portaudio_pool,
+)
 
 if TYPE_CHECKING:
     from concurrent.futures import Executor
@@ -1503,21 +1507,35 @@ class AudioBridge:
                     if lease is not None:
                         # Session-managed TX lease (MOR-577); only acquired
                         # when the negotiated TX codec is raw PCM — see the
-                        # guard in _setup_streams.
-                        await lease.push(pcm_bytes)
+                        # guard in _setup_streams. A re-arm from here may
+                        # need a device re-scan: this loop is a task the
+                        # re-scan's quiesce cancels and awaits, so the push
+                        # schedules the re-scan and returns instead of
+                        # awaiting it (MOR-4521).
+                        with _schedule_rescan_only():
+                            await lease.push(pcm_bytes)
                     else:
                         await self._radio.push_audio_tx_pcm(pcm_bytes)
                 except (RuntimeError, NotImplementedError) as exc:
-                    # The radio cannot accept PCM TX frames (TX path not armed).
-                    # Degrade to RX-only and stop the loop instead of rejecting
-                    # — and logging — every captured frame (MOR-242).
-                    self._tx_enabled = False
-                    logger.warning(
-                        "%s: radio rejected TX frame (%s); switching to RX-only",
-                        self._label,
-                        exc,
-                    )
-                    return
+                    if _is_rescan_scheduled(exc):
+                        # A device re-scan is scheduled and will quiesce
+                        # and restore this loop; the failed re-arm is
+                        # transient, not the radio rejecting TX (MOR-4521).
+                        logger.debug(
+                            "%s: TX re-arm deferred to a scheduled device re-scan",
+                            self._label,
+                        )
+                    else:
+                        # The radio cannot accept PCM TX frames (TX path not armed).
+                        # Degrade to RX-only and stop the loop instead of rejecting
+                        # — and logging — every captured frame (MOR-242).
+                        self._tx_enabled = False
+                        logger.warning(
+                            "%s: radio rejected TX frame (%s); switching to RX-only",
+                            self._label,
+                            exc,
+                        )
+                        return
                 except Exception:
                     if self._tx_frames <= 5:
                         logger.warning("%s: TX push error", self._label, exc_info=True)

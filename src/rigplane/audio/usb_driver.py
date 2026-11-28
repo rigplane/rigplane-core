@@ -65,6 +65,52 @@ _retry_epoch: contextvars.ContextVar[int | None] = contextvars.ContextVar(
 
 Local to each start's task context, so overlapping RX/TX retries never clear
 or inherit each other's value (MOR-4338)."""
+
+_rescan_schedule_only: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "usb_audio_rescan_schedule_only", default=False
+)
+"""Whether a declined-refresh re-scan must be scheduled, not awaited.
+
+Set by the audio bridge's TX loop around its lease push (MOR-4521): that
+loop is a task the re-scan's quiesce cancels and awaits, so awaiting the
+re-scan from inside it deadlocks. Scheduling hands the re-scan to the
+driver's single task slot and lets the push return; the quiesce then runs
+from outside the loop exactly as for any other requester."""
+
+
+@contextmanager
+def _schedule_rescan_only() -> Iterator[None]:
+    """Mark re-scan requests in this context as scheduled, never awaited."""
+    token = _rescan_schedule_only.set(True)
+    try:
+        yield
+    finally:
+        _rescan_schedule_only.reset(token)
+
+
+class _RescanScheduledError(Exception):
+    """A declined-refresh re-scan was scheduled instead of awaited.
+
+    Raised in place of the original start failure so the bridge TX loop
+    can tell a transient re-scan apart from the radio rejecting TX
+    (MOR-4521); the original failure is the ``__cause__``.
+    """
+
+
+def _is_rescan_scheduled(exc: BaseException) -> bool:
+    """Whether *exc*'s chain carries a scheduled re-scan (bus wraps errors)."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, _RescanScheduledError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
+    return False
+
+
 _PORTAUDIO_OPERATION_IDS = count(1)
 
 _SILENCE_WARN_SECONDS = 10
@@ -1536,6 +1582,12 @@ class UsbAudioDriver:
 
         self._rx_lock = asyncio.Lock()
         self._tx_lock = asyncio.Lock()
+        # Single slot for re-scans scheduled by the bridge TX loop
+        # (MOR-4521): at most one runs, and requests arriving while one
+        # is pending/running coalesce into one follow-up in
+        # ``_rescan_followup``.
+        self._rescan_task: asyncio.Task[None] | None = None
+        self._rescan_followup: tuple[DeviceRefreshingBackend, str] | None = None
 
     @property
     def rx_silent(self) -> bool:
@@ -2320,6 +2372,15 @@ class UsbAudioDriver:
         re-scan, restore, retry. The original failure is raised unchanged
         when nobody volunteered, when the re-scan stays declined, or when
         the stop epoch moved.
+
+        One exception, same quiesce mechanism: a start requested from the
+        bridge TX loop (the ``_schedule_rescan_only`` context) only
+        schedules that transaction in the driver's single slot and raises
+        :class:`_RescanScheduledError` (chaining the original failure) at
+        once. That loop is a task the quiesce cancels and awaits, so
+        awaiting the transaction from inside it would deadlock; the
+        scheduled task quiesces it from outside, and the loop's next
+        frame retries the start on the fresh scan.
         """
         epoch = self._stop_epoch
         try:
@@ -2346,9 +2407,22 @@ class UsbAudioDriver:
                 logger.warning("usb-audio: device refresh failed", exc_info=True)
                 raise first from None
             if not refreshed and self._stop_epoch == epoch:
-                refreshed = await self._rescan_with_quiesced_streams(
-                    backend, direction=direction
-                )
+                if _rescan_schedule_only.get():
+                    # The bridge TX loop asked for this start: schedule
+                    # the re-scan and let the start fail as before — the
+                    # loop returns, the scheduled task quiesces it from
+                    # outside, and its next frame re-arms on the fresh
+                    # scan. Awaiting here would deadlock (MOR-4521).
+                    self._schedule_rescan_with_quiesced_streams(
+                        backend, direction=direction
+                    )
+                    raise _RescanScheduledError(
+                        "device re-scan scheduled for a declined refresh"
+                    ) from first
+                else:
+                    refreshed = await self._rescan_with_quiesced_streams(
+                        backend, direction=direction
+                    )
             if not refreshed or self._stop_epoch != epoch:
                 raise first
             logger.info(
@@ -2421,6 +2495,50 @@ class UsbAudioDriver:
         # through quiesce. Finish the streams-only transaction before
         # propagating cancellation, including repeated cancellation.
         transaction = asyncio.create_task(rescan(), name="audio-device-rescan")
+        return await self._await_rescan_transaction(transaction)
+
+    def _schedule_rescan_with_quiesced_streams(
+        self, backend: DeviceRefreshingBackend, *, direction: str
+    ) -> None:
+        """Schedule a quiesced re-scan without awaiting it (MOR-4521).
+
+        Single task slot: while a scheduled re-scan is pending or
+        running, further requests coalesce into one follow-up recorded
+        in ``_rescan_followup`` — never a second concurrent re-scan.
+        Returns at once; the re-scan quiesces its requester (the bridge
+        TX loop) from outside, exactly as the awaited path does.
+        """
+        task = self._rescan_task
+        if task is not None and not task.done():
+            self._rescan_followup = (backend, direction)
+            return
+        self._rescan_followup = None
+        self._rescan_task = asyncio.create_task(
+            self._run_scheduled_rescans(backend, direction=direction),
+            name="audio-device-rescan-scheduled",
+        )
+
+    async def _run_scheduled_rescans(
+        self, backend: DeviceRefreshingBackend, *, direction: str
+    ) -> None:
+        """Run scheduled re-scans, plus one coalesced follow-up if queued."""
+        # This task was created in the requester's context; its own
+        # transaction (and any task the restore spawns) must not inherit
+        # the schedule-only marker.
+        _rescan_schedule_only.set(False)
+        current_backend, current_direction = backend, direction
+        while True:
+            await self._rescan_with_quiesced_streams(
+                current_backend, direction=current_direction
+            )
+            followup = self._rescan_followup
+            self._rescan_followup = None
+            if followup is None:
+                return
+            current_backend, current_direction = followup
+
+    async def _await_rescan_transaction(self, transaction: asyncio.Task[bool]) -> bool:
+        """Await a re-scan transaction to settlement under cancellation."""
         try:
             return await asyncio.shield(transaction)
         except asyncio.CancelledError:
