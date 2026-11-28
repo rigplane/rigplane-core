@@ -8,8 +8,8 @@ a dispatch. The field then sat stale for max_age plus the healthy-link grace.
 These tests drive the real executor and the real drain against a real
 commander sitting at the cap. The commander and the poller's sender are not
 mocked. All clock-dependent code runs on the shared ``VirtualClock``
-(``rigplane.testing.timing``); the commander's gate is a real worker-thread
-event awaited with ``await_until``.
+(``rigplane.testing.timing``); the commander's gate is a real asyncio-task
+event awaited with ``await_until`` (1.0 s bound, as before).
 """
 
 from __future__ import annotations
@@ -167,7 +167,9 @@ async def test_a_poll_dropped_at_the_commander_cap_is_not_dispatched(
     try:
         gate = asyncio.create_task(commander.send(b"gate", priority=Priority.NORMAL))
         await await_until(
-            started.is_set, description="the gate send to reach the executor"
+            started.is_set,
+            timeout=1.0,
+            description="the gate send to reach the executor",
         )
         await _fill_background_cap(commander)
 
@@ -294,7 +296,9 @@ async def test_a_later_path_dropped_at_the_cap_is_not_dispatched(
     try:
         gate = asyncio.create_task(commander.send(b"gate", priority=Priority.NORMAL))
         await await_until(
-            started.is_set, description="the gate send to reach the executor"
+            started.is_set,
+            timeout=1.0,
+            description="the gate send to reach the executor",
         )
         for index in range(_MAX_BG_INFLIGHT - 1):
             queued = await commander.send(
