@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rigplane.backends.discovery import probe_lan_radio
 from rigplane.radio import IcomRadio
 from rigplane.runtime import _control_phase, radio_reconnect
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -97,6 +98,57 @@ async def _wait_usable(radio: IcomRadio, deadline_s: float) -> None:
         timeout=deadline_s,
         description="the reconnect identity gate",
     )
+
+
+def _scope_virtual(
+    monkeypatch: pytest.MonkeyPatch, radio: IcomRadio, clock: VirtualClock
+) -> None:
+    """Drive simulator windows and reconnect backoff with a virtual clock.
+
+    The simulator reads its outage windows (reboot dark, busy, keepalive
+    silence) from its own ``time.monotonic``: point that name at the clock
+    while leaving its ``asyncio`` real, so socket delivery and protocol
+    pacings stay on wall time.  The reconnect loop's backoff sleeps jump
+    the same clock forward, but only when they run on the loop task itself:
+    every other sleep in the module (watchdog checks, discovery waits)
+    keeps real time.  Socket delivery, protocol timeouts and watchdog
+    checks stay real throughout.
+    """
+    real_sleep = asyncio.sleep
+
+    async def reconnect_sleep(delay: float) -> None:
+        if asyncio.current_task() is radio._reconnect_task:
+            await clock.sleep(delay)
+        else:
+            await real_sleep(delay)
+
+    clock.scope_to(monkeypatch, simulator)
+    monkeypatch.setattr(simulator, "asyncio", asyncio)
+    clock.scope_to(monkeypatch, radio_reconnect)
+    monkeypatch.setattr(radio_reconnect.asyncio, "sleep", reconnect_sleep)
+
+
+async def _settle_after_window(server: MockIcomRadio, clock: VirtualClock) -> None:
+    """Expire every simulator outage window, then pump real I/O past it.
+
+    ``clock.advance`` ends the dark / busy / silence windows deterministically
+    instead of sleeping out their wall time.  A reconnect loop that survived
+    the user's disconnect uses virtual (hence instant) backoff, so any ghost
+    login races the probes below instead of hiding behind seconds of wall
+    time.  Each unicast discovery probe is a real round trip through the
+    simulator's packet path that opens no session and disturbs no state
+    (``discovery.py: probe_lan_radio``); ten of them give a ghost handshake
+    an order of magnitude more turns than it needs, while the correct run
+    just collects ten instant answers.  The final answer being True also
+    keeps the watch non-vacuous: the simulator observably serves traffic
+    again, so "no login happened" cannot pass merely because the radio
+    stayed dark.
+    """
+    # Past any outage this file schedules (22 s max) plus backoff margins.
+    clock.advance(30.0)
+    for _ in range(10):
+        answered = await probe_lan_radio("127.0.0.1", server.control_port, timeout=2.0)
+        assert answered, "the simulator answers discovery once the window expired"
 
 
 async def test_states_until_observes_events_without_advancing_clock() -> None:
@@ -269,27 +321,30 @@ async def test_keepalive_silence_longer_than_watchdog_fires_link_down() -> None:
 
 async def test_user_disconnect_during_reconnect_ends_loop(
     sim: MockIcomRadio,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A user ``disconnect()`` during RECONNECTING ends the reconnect loop.
 
-    The disconnect lands during the backoff sleep that follows a failed
-    attempt: by then the lifecycle is already released and unclaimed and
-    ``conn_state`` is RECONNECTING, so neither the lifecycle disconnect
-    nor the CONNECTED-gated control-phase teardown stops the loop —
+    The disconnect lands while the loop is retrying against the dark radio
+    (first backoff or next attempt — backoff is virtual, hence instant): by
+    then the lifecycle is already released and unclaimed and ``conn_state``
+    is RECONNECTING, so neither the lifecycle disconnect nor the
+    CONNECTED-gated control-phase teardown stops the loop —
     ``disconnect()`` must stop it explicitly, or the client logs back in
     after the user has disconnected.
     """
     radio = _client(sim, reconnect_delay=3.0, reconnect_max_delay=3.0)
+    clock = VirtualClock()
     statuses: list[dict] = []
     radio.set_reconnect_status_callback(statuses.append)
     with fast_connect():
         await radio.connect()
         try:
+            _scope_virtual(monkeypatch, radio, clock)
             # Long outage: the attempt fails against a radio that is
             # off, so the failure is a discovery timeout, not a busy
             # reject.
             sim.reboot(at=0.1, down_for=22.0, busy_for=0.0)
-            radio_back_at = time.monotonic() + 0.1 + 22.0
 
             attempt_failed = asyncio.Event()
 
@@ -302,7 +357,11 @@ async def test_user_disconnect_during_reconnect_ends_loop(
             failure_handler = _FailureHandler(level=logging.WARNING)
             radio_reconnect.logger.addHandler(failure_handler)
             try:
-                await asyncio.wait_for(attempt_failed.wait(), timeout=40.0)
+                await await_until(
+                    attempt_failed.is_set,
+                    timeout=40.0,
+                    description="the first dark reconnect attempt fails",
+                )
             finally:
                 radio_reconnect.logger.removeHandler(failure_handler)
 
@@ -311,8 +370,10 @@ async def test_user_disconnect_during_reconnect_ends_loop(
             n_status = len(statuses)
             # Watch past the radio's return: a loop that survived the
             # user's disconnect logs back in as soon as the radio answers
-            # again, so the window must cover it.
-            await asyncio.sleep(max(0.0, radio_back_at - time.monotonic()) + 5.0)
+            # again, so the window must cover it.  The outage is expired
+            # on the virtual clock and the settle is real probe traffic,
+            # not wall time (see _settle_after_window).
+            await _settle_after_window(sim, clock)
             assert statuses[n_status:] == [], statuses[n_status:]
             assert radio.conn_state is RadioConnectionState.DISCONNECTED
             assert radio._reconnect_task is None or radio._reconnect_task.done()
@@ -322,7 +383,9 @@ async def test_user_disconnect_during_reconnect_ends_loop(
             await radio.disconnect()
 
 
-async def _assert_user_disconnect_ends_loop(inject_at: str) -> None:
+async def _assert_user_disconnect_ends_loop(
+    inject_at: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Start the user's ``disconnect()`` from inside the reconnect loop task
     the first time the loop calls ``inject_at`` (a ``CivRuntime`` method, or
     ``connect`` on the radio), then assert the loop ends with no new login.
@@ -331,6 +394,7 @@ async def _assert_user_disconnect_ends_loop(inject_at: str) -> None:
     await server.start()
     try:
         radio = _client(server)
+        clock = VirtualClock()
         statuses: list[dict] = []
         radio.set_reconnect_status_callback(statuses.append)
         user_task: asyncio.Task[None] | None = None
@@ -338,6 +402,7 @@ async def _assert_user_disconnect_ends_loop(inject_at: str) -> None:
         logins_at_stop = -1
         with fast_connect():
             await radio.connect()
+            _scope_virtual(monkeypatch, radio, clock)
             target: object = radio if inject_at == "connect" else radio._civ_runtime
             original = getattr(target, inject_at)
 
@@ -353,19 +418,32 @@ async def _assert_user_disconnect_ends_loop(inject_at: str) -> None:
             try:
                 with patch.object(target, inject_at, spy):
                     server.keepalive_silence(at=0.1, for_seconds=3.0)
-                    deadline = time.monotonic() + 15.0
-                    while user_task is None and time.monotonic() < deadline:
-                        await asyncio.sleep(0.02)
+                    await await_until(
+                        lambda: user_task is not None,
+                        timeout=15.0,
+                        description=(
+                            f"the user's disconnect injected at the loop's {inject_at}"
+                        ),
+                    )
                     assert user_task is not None, (
                         f"disconnect never injected at the loop's {inject_at}",
                         statuses,
                     )
-                    await asyncio.wait_for(user_task, timeout=10.0)
+                    await await_until(
+                        user_task.done,
+                        timeout=10.0,
+                        description="the user's disconnect finishes",
+                    )
+                    # Propagate a disconnect failure as wait_for did.
+                    await user_task
                     n_status = len(statuses)
                     # Watch past the silence window: a loop that survived
                     # the user's disconnect logs back in as soon as the
                     # radio answers again, so the window must cover it.
-                    await asyncio.sleep(7.0)
+                    # The silence is expired on the virtual clock and the
+                    # settle is real probe traffic, not wall time
+                    # (see _settle_after_window).
+                    await _settle_after_window(server, clock)
                 assert statuses[n_status:] == [], statuses[n_status:]
                 assert radio.conn_state is RadioConnectionState.DISCONNECTED
                 assert loop_task is not None
@@ -386,7 +464,9 @@ async def _assert_user_disconnect_ends_loop(inject_at: str) -> None:
 
 
 @pytest.mark.parametrize("helper", ["stop_data_watchdog", "stop_pump"])
-async def test_user_disconnect_inside_loop_release_ends_loop(helper: str) -> None:
+async def test_user_disconnect_inside_loop_release_ends_loop(
+    helper: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A user ``disconnect()`` landing inside the loop's own release ends it.
 
     The reconnect loop awaits ``CoreRadioSessionLifecycle.disconnect()`` at
@@ -398,18 +478,21 @@ async def test_user_disconnect_inside_loop_release_ends_loop(helper: str) -> Non
     ``CoreRadio._owner_stop_epoch``, which the loop re-reads when the
     release returns.
     """
-    await _assert_user_disconnect_ends_loop(helper)
+    await _assert_user_disconnect_ends_loop(helper, monkeypatch)
 
 
-async def test_user_disconnect_at_loop_connect_entry_ends_loop() -> None:
+async def test_user_disconnect_at_loop_connect_entry_ends_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A user ``disconnect()`` started as the loop enters ``connect()``
     ends the loop with no new login."""
-    await _assert_user_disconnect_ends_loop("connect")
+    await _assert_user_disconnect_ends_loop("connect", monkeypatch)
 
 
 @pytest.mark.parametrize("failure_point", ["startup_readiness"])
 async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
     failure_point: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failure inside the loop's own connect attempt is one failed round.
 
@@ -422,6 +505,7 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
     await server.start()
     try:
         radio = _client(server)
+        clock = VirtualClock()
         statuses: list[dict] = []
         radio.set_reconnect_status_callback(statuses.append)
         failed_in: list[asyncio.Task[None]] = []
@@ -450,6 +534,7 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
         handler = _FailedRound(level=logging.WARNING)
         with fast_connect():
             await radio.connect()
+            _scope_virtual(monkeypatch, radio, clock)
 
             async def readiness(*args: object, **kwargs: object) -> None:
                 if failure_point == "startup_readiness" and take_injection():
@@ -464,9 +549,11 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
                     ),
                 ):
                     server.keepalive_silence(at=0.1, for_seconds=3.0)
-                    deadline = time.monotonic() + 15.0
-                    while not failed_in and time.monotonic() < deadline:
-                        await asyncio.sleep(0.02)
+                    await await_until(
+                        lambda: failed_in,
+                        timeout=15.0,
+                        description="the injected failure striking the loop round",
+                    )
                     assert failed_in, ("no failure injected in the loop", statuses)
                     loop_task = failed_in[0]
 
@@ -477,10 +564,14 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
                             and statuses[-1]["state"] == "connected"
                         )
 
-                    seen = await _states_until(radio, 10.0, recovered)
+                    seen = await _states_until(radio, 10.0, recovered, clock=clock)
                     assert recovered(seen), (seen, statuses)
                     assert radio._reconnect_task is loop_task
-                    await asyncio.wait_for(loop_task, timeout=5.0)
+                    await await_until(
+                        loop_task.done,
+                        timeout=5.0,
+                        description="the reconnect loop task ends after recovery",
+                    )
                     assert not loop_task.cancelled()
                     assert loop_task.cancelling() == 0
                     assert identity_after_failure == [None]
@@ -491,7 +582,13 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
                 await radio.disconnect()
                 # The token-remove is a datagram: wait for the simulator to
                 # handle it rather than assuming next-iteration delivery.
-                released = await asyncio.wait_for(server.wait_session_released(), 5.0)
+                released_task = asyncio.ensure_future(server.wait_session_released())
+                await await_until(
+                    released_task.done,
+                    timeout=5.0,
+                    description="the simulator observes the session release",
+                )
+                released = released_task.result()
                 # A client end (never a hold expiry).
                 assert released in MockIcomRadio.CLIENT_END_REASONS, released
                 assert server.session_held is False
@@ -510,6 +607,7 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
 
 async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
     sim: MockIcomRadio,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A busy window spanning several reconnect rounds still recovers.
 
@@ -536,11 +634,23 @@ async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
         audio_codec=AudioCodec.PCM_2CH_16BIT,
         audio_codec_explicit=True,
     )
-    statuses: list[dict] = []
-    radio.set_reconnect_status_callback(statuses.append)
+    clock = VirtualClock()
+    statuses: list[dict[str, Any]] = []
+
+    def on_status(status: dict[str, Any]) -> None:
+        statuses.append(status)
+        if status["state"] == "reconnecting":
+            # Keep the simulator dark only until the real watchdog reports
+            # the loss: skip the powered-off wait on the virtual clock, so
+            # every attempt the test observes hits the busy window (or the
+            # recovery) instead of burning a real discovery timeout each.
+            clock.advance(max(0.0, sim._down_until - clock()))
+
+    radio.set_reconnect_status_callback(on_status)
     with fast_connect():
         await radio.connect()
         try:
+            _scope_virtual(monkeypatch, radio, clock)
             old_token = radio._token
             assert old_token == sim.token
 
@@ -550,11 +660,13 @@ async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
             # announces itself — the first attempt's release has already
             # run by then, so the handle is only non-None if that release
             # preserved it.
-            deadline = time.monotonic() + 20.0
-            while time.monotonic() < deadline and not any(
-                s["state"] == "reconnecting" and s["attempt"] >= 2 for s in statuses
-            ):
-                await asyncio.sleep(0.02)
+            await await_until(
+                lambda: any(
+                    s["state"] == "reconnecting" and s["attempt"] >= 2 for s in statuses
+                ),
+                timeout=20.0,
+                description="the reconnect loop reaching its second attempt",
+            )
             assert any(
                 s["state"] == "reconnecting" and s["attempt"] >= 2 for s in statuses
             ), statuses
@@ -569,10 +681,14 @@ async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
                     and statuses[-1]["state"] == "connected"
                 )
 
-            seen = await _states_until(radio, 20.0, recovered)
+            seen = await _states_until(radio, 20.0, recovered, clock=clock)
             assert recovered(seen), seen
             assert radio._reconnect_task is loop_task
-            await asyncio.wait_for(loop_task, timeout=5.0)
+            await await_until(
+                loop_task.done,
+                timeout=5.0,
+                description="the reconnect loop task ends after recovery",
+            )
             assert sim.busy_rejects >= 2, sim.busy_rejects
             assert sum(1 for s in statuses if s["state"] == "reconnecting") >= 2, (
                 statuses
