@@ -158,7 +158,15 @@ class _RefusedTransmitRadio:
         return None
 
 
+class _FakeSocket:
+    def getsockname(self) -> tuple[str, int]:
+        return ("127.0.0.1", 4242)
+
+
 class _FakeAsyncServer:
+    def __init__(self) -> None:
+        self.sockets = [_FakeSocket()]
+
     def close(self) -> None:
         return None
 
