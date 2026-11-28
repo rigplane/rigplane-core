@@ -135,6 +135,17 @@ async def test_silence_consumes_lines_without_answering_or_applying(
             # answer again.
             port.timeout = 3
             await _write(port, b"FB;ID;")
+            # TCP delivery is a real event: wait until the server side has
+            # enqueued both replies before advancing the reply timer's clock,
+            # or the timer would be scheduled relative to an already-advanced
+            # clock and never fire.
+            await await_until(
+                lambda: (
+                    sum(len(connection._pending) for connection in fake._connections)
+                    >= 2
+                ),
+                description="the fake to enqueue both replies",
+            )
             await virtual_clock.elapse(0.05)
             assert await _read_line(port) == b"FB052900000;"
             assert await _read_line(port) == b"ID0840;"
@@ -182,6 +193,14 @@ async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear(
         writer2.write(b"ID;")
         await writer2.drain()
         reply = asyncio.create_task(reader2.readuntil(b";"))
+        # TCP delivery is a real event: wait until the server side has
+        # enqueued the reply before advancing the reply timer's clock,
+        # or the timer would be scheduled relative to an already-advanced
+        # clock and never fire.
+        await await_until(
+            lambda: any(connection._pending for connection in fake._connections),
+            description="the fake to enqueue the ID reply",
+        )
         await virtual_clock.elapse(0.05)
         await await_until(reply.done, description="the ID reply to arrive")
         assert await reply == b"ID0840;"
