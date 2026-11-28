@@ -1857,6 +1857,8 @@ def declared_field_paths(
 def snapshot_field_status_inputs(
     acquisition: RadioAcquisitionProfile,
     snapshot: StateSnapshot,
+    *,
+    mode_blocked_fields: dict[FieldPath, str | None] | None = None,
 ) -> tuple[dict[FieldPath, bool | None], frozenset[FieldPath]]:
     """Return the ``availability`` / ``declared`` pair for one profile.
 
@@ -1866,8 +1868,11 @@ def snapshot_field_status_inputs(
     which covers both ``unsupported`` and ``unknown``).
     """
 
-    return resolve_available_when(acquisition, snapshot), declared_field_paths(
-        acquisition
+    return (
+        resolve_available_when(
+            acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
+        ),
+        declared_field_paths(acquisition),
     )
 
 
@@ -1879,6 +1884,7 @@ def build_public_state_payload_from_snapshot(
     availability: Mapping[FieldPath, bool | None] | None = None,
     declared: Collection[FieldPath] | None = None,
     read_refusals: Mapping[FieldPath, str] | None = None,
+    mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
     updated_at: str | None = None,
     scope_clients: int = 0,
     control_clients: int = 0,
@@ -1895,14 +1901,20 @@ def build_public_state_payload_from_snapshot(
         for path, message in (read_refusals or {}).items()
         for public_path in _snapshot_field_public_paths(path)
     }
-    if refused_public_fields:
-        # A refusal supersedes the last good reading, including snapshot
-        # aliases that project to the same public leaf.
+    mode_restricted_fields = {
+        public_path: (path, mode)
+        for path, mode in (mode_blocked_fields or {}).items()
+        for public_path in _snapshot_field_public_paths(path)
+    }
+    if refused_public_fields or mode_restricted_fields:
+        # Withhold readings superseded by a refusal or a mode change,
+        # including aliases that project to the same public leaf.
         fields = tuple(
             field
             for field in fields
             if not any(
                 public_path in refused_public_fields
+                or public_path in mode_restricted_fields
                 for public_path in _snapshot_field_public_paths(field.path)
             )
         )
@@ -1918,6 +1930,14 @@ def build_public_state_payload_from_snapshot(
         statuses[public_path] = {
             **_missing_field_status(path, "unavailable"),
             "message": message,
+        }
+    for public_path, (path, mode) in mode_restricted_fields.items():
+        if mode is None:
+            continue  # Field-status seeds already describe the missing reading.
+        statuses[public_path] = {
+            **_missing_field_status(path, "unavailable"),
+            "message": f"Control is unavailable in {mode} mode.",
+            "unavailableMode": mode,
         }
     state["field_status"] = statuses
     return _build_public_state_payload_from_dict(
