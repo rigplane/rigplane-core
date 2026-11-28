@@ -22,6 +22,7 @@ from rigplane.runtime.managed_tx_state import (
     RetryForceReceive,
     reduce_managed_tx,
 )
+from rigplane.testing.timing import VirtualClock
 
 _Action = Callable[[], Awaitable[ActuationResult]]
 _Operation = ActuationOperation | AbortOperation
@@ -238,6 +239,44 @@ async def test_force_receive_cancels_and_joins_inflight_on_without_poison() -> N
     assert actuator.calls[-2:] == [(force.token, force.operation)] * 2
     await asyncio.sleep(0)
     assert poisoned == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", [ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON]
+)
+async def test_force_receive_does_not_repeat_for_drained_provider(
+    virtual_clock: VirtualClock,
+    operation: ActuationOperation,
+) -> None:
+    actuator = FakeActuator()
+    started, release = asyncio.Event(), asyncio.Event()
+    actuator.actions[operation] = blocking_action(started, release)
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    on = effect(operation)
+    force = effect(ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="off")
+    on_task = asyncio.create_task(settle(lane, on))
+    forced_task = None
+    try:
+        await virtual_clock.elapse(0)
+        assert started.is_set()
+        provider = lane._claims[(on.token, on.operation)].provider
+        assert provider is not None
+        forced_task = asyncio.create_task(settle(lane, force))
+        await virtual_clock.elapse(0)
+        assert provider.cancelled()
+        forced = await forced_task
+        assert forced.result is ActuationResult.ACCEPTED
+        assert (await on_task).result is ActuationResult.UNCERTAIN
+        assert actuator.calls == [(on.token, operation), (force.token, force.operation)]
+    finally:
+        release.set()
+        tasks = [on_task] if forced_task is None else [on_task, forced_task]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if lane._isolation is not None:
+            await lane._isolation[1]
 
 
 @pytest.mark.asyncio
