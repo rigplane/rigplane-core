@@ -42,11 +42,14 @@ __all__ = [
 
 def _with_status_reason(observation: Observation) -> tuple[str, ...]:
     """Add the reason token to a mode observation the backend decoded as unknown."""
+    # Check the path and the value's type before comparing it: a backend value of
+    # another type must never be compared here (equality is not trusted).
     path = observation.path
     if (
-        observation.value == UNKNOWN_STATUS
-        and path.family == FieldFamily.FREQ_MODE
+        path.family == FieldFamily.FREQ_MODE
         and path.name == "mode"
+        and isinstance(observation.value, str)
+        and observation.value == UNKNOWN_STATUS
         and UNKNOWN_MODE_CODE not in observation.quality
     ):
         return (*observation.quality, UNKNOWN_MODE_CODE)
