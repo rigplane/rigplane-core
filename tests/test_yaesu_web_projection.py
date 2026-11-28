@@ -632,8 +632,11 @@ async def test_nb_nr_notch_project_available() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["FM", "FM-N", "DATA-FM", "DATA-FM-N"])
 @pytest.mark.parametrize("next_mode", ["USB", "CW-U"])
-async def test_ftx1_notch_is_unavailable_in_fm_and_recovers(next_mode: str) -> None:
+async def test_ftx1_notch_is_unavailable_in_fm_and_recovers(
+    mode: str, next_mode: str
+) -> None:
     store = StateStore()
     radio = _make_radio()
     radio._state_store = store
@@ -662,15 +665,15 @@ async def test_ftx1_notch_is_unavailable_in_fm_and_recovers(next_mode: str) -> N
     assert reading["main"]["autoNotch"] is True
     assert reading["main"]["manualNotch"] is True
 
-    observe_mode("FM", _clock() + 1)
+    observe_mode(mode, _clock() + 1)
     reading = _profile_payload(store.snapshot(), acquisition, 2)
     for leaf in ("autoNotch", "manualNotch", "manualNotchFreq"):
         assert reading["main"][leaf] is None
         status = reading["fieldStatus"][f"main.{leaf}"]
         assert status["observed"] is False
         assert status["availability"] == "unavailable"
-        assert status["message"] == "Control is unavailable in FM mode."
-        assert status["unavailableMode"] == "FM"
+        assert status["message"] == f"Control is unavailable in {mode} mode."
+        assert status["unavailableMode"] == mode
     ServerStatePublic.model_validate(reading)
 
     radio.read_auto_notch.reset_mock()
@@ -693,6 +696,61 @@ async def test_ftx1_notch_is_unavailable_in_fm_and_recovers(next_mode: str) -> N
     reading = _profile_payload(store.snapshot(), acquisition, 2)
     assert reading["main"]["autoNotch"] is True
     assert reading["main"]["manualNotch"] is True
+
+
+@pytest.mark.parametrize("receiver", ["main", "sub"])
+@pytest.mark.parametrize(
+    ("mode", "fixed_width", "rf_gain_blocked"),
+    [
+        ("AM", True, False),
+        ("AM-N", True, False),
+        ("FM", True, True),
+        ("FM-N", True, True),
+        ("DATA-FM", True, True),
+        ("DATA-FM-N", True, True),
+        ("C4FM-DN", False, False),
+        ("C4FM-VW", False, False),
+    ],
+)
+def test_ftx1_manual_mode_restrictions_reach_web_state(
+    receiver: str, mode: str, fixed_width: bool, rf_gain_blocked: bool
+) -> None:
+    store = StateStore()
+    source = SourceMetadata(source="poll_response", provider="yaesu_cat")
+    width = FieldPath.active(receiver, "freq_mode", "filter_width")
+    default = FieldPath.active(receiver, "freq_mode", "filter_width_radio_default")
+    rf_gain = FieldPath.receiver(receiver, "operator_controls", "rf_gain")
+    for path, value in (
+        (FieldPath.active(receiver, "freq_mode", "mode"), mode),
+        (FieldPath.receiver(receiver, "operator_toggles", "narrow"), fixed_width),
+        (width, 2400),
+        (default, False),
+        (rf_gain, 0.5),
+    ):
+        store.apply(
+            Observation(
+                path=path, value=value, source=source, timestamp_monotonic=_clock()
+            )
+        )
+
+    payload = _profile_payload(store.snapshot(), _profile_state_acquisition(), 2)
+    for leaf, blocked, observed in (
+        ("filterWidth", fixed_width, 2400),
+        ("filterWidthRadioDefault", fixed_width, False),
+        ("rfGain", rf_gain_blocked, 0.5),
+    ):
+        status = payload["fieldStatus"][f"{receiver}.{leaf}"]
+        if blocked:
+            assert payload[receiver][leaf] is None
+            assert status["observed"] is False
+            assert status["availability"] == "unavailable"
+            assert status["unavailableMode"] == mode
+            assert status["message"] == f"Control is unavailable in {mode} mode."
+        else:
+            assert payload[receiver][leaf] == observed
+            assert status["availability"] == "available"
+            assert "unavailableMode" not in status
+    ServerStatePublic.model_validate(payload)
 
 
 @pytest.mark.parametrize("mode", ["FM", "USB", "CW"])

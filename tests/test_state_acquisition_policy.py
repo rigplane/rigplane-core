@@ -2132,7 +2132,7 @@ def test_ic705_declares_fm_absent_reads() -> None:
         assert acquisition.policy_for(path).available_when == (clause,), path
 
 
-def test_available_when_is_declared_only_where_a_probe_established_it() -> None:
+def test_available_when_is_declared_only_for_documented_fields() -> None:
     """Loading every shipped profile turns up exactly these declarations."""
 
     declared: set[tuple[str, str]] = set()
@@ -2158,6 +2158,9 @@ def test_available_when_is_declared_only_where_a_probe_established_it() -> None:
         ("FTX-1", "receiver.main.active.freq_mode.filter_width_radio_default"),
         ("FTX-1", "receiver.main.operator_controls.att"),
         ("FTX-1", "receiver.main.operator_controls.manual_notch_freq"),
+        # FTX-1 OM 2506E p.9 excludes RF gain in analog FM modes.
+        ("FTX-1", "receiver.main.operator_controls.rf_gain"),
+        ("FTX-1", "receiver.sub.operator_controls.rf_gain"),
         # MOR-4875: BC00 left BC0 reporting ON in FM and toggled in USB.
         ("FTX-1", "receiver.main.operator_toggles.auto_notch"),
         # Each BP toggle shares the FM restriction of its receiver's

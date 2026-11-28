@@ -11,6 +11,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isFieldAvailable } from '$lib/state/field-status';
 import type { Capabilities, FilterModeConfig } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
@@ -3528,6 +3529,33 @@ describe('MOR-1679 FTX-1 Table 5 filter-width write path', () => {
 
     expect(exactCalls()).toEqual([['set_filter_width', { width: 3200, receiver: 0 }]]);
     expectIntentTransport();
+  });
+
+  it('sends neither a width adjustment nor an RF gain write in DATA-FM-N', async () => {
+    const { isFieldAvailable: realIsFieldAvailable } =
+      await vi.importActual<typeof import('$lib/state/field-status')>('$lib/state/field-status');
+    const current = ftx1State('DATA-FM-N');
+    const unavailable = {
+      observed: false, freshness: 'unknown', availability: 'unavailable',
+      unavailableMode: 'DATA-FM-N', message: 'Control is unavailable in DATA-FM-N mode.',
+    } as const;
+    h.state = {
+      ...current,
+      main: { ...current.main!, filterWidth: null, rfGain: null },
+      fieldStatus: {
+        ...current.fieldStatus,
+        'main.filterWidth': { ...unavailable, storePath: 'receiver.main.active.freq_mode.filter_width' },
+        'main.rfGain': { ...unavailable, storePath: 'receiver.main.operator_controls.rf_gain' },
+      },
+    };
+
+    vi.mocked(isFieldAvailable).withImplementation(realIsFieldAvailable, () => {
+      makeFilterHandlers().onFilterWidthCommit(9000, 0, 31);
+      makeRfFrontEndHandlers().onRfGainChange(100);
+    });
+
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    expect(getCommandLifecycles()).toHaveLength(0);
   });
 });
 

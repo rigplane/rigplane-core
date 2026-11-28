@@ -1121,6 +1121,10 @@ async def test_set_manual_notch_freq_sub_sends_bp11(connected_radio):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("mode", "mode_code"),
+    [("FM", "4"), ("FM-N", "B"), ("DATA-FM", "A"), ("DATA-FM-N", "F")],
+)
+@pytest.mark.parametrize(
     ("receiver", "setter", "value"),
     [
         (0, "set_auto_notch", True),
@@ -1135,11 +1139,15 @@ async def test_set_manual_notch_freq_sub_sends_bp11(connected_radio):
         (1, "set_notch_filter", 120),
     ],
 )
-async def test_notch_write_refused_in_fm(connected_radio, receiver, setter, value):
-    connected_radio._transport.query = AsyncMock(return_value=f"MD{receiver}4")
+async def test_notch_write_refused_in_fm(
+    connected_radio, receiver, setter, value, mode, mode_code
+):
+    connected_radio._transport.query = AsyncMock(
+        return_value=f"MD{receiver}{mode_code}"
+    )
     connected_radio._transport.write = AsyncMock()
 
-    with pytest.raises(CommandError, match="Control is unavailable in FM mode"):
+    with pytest.raises(CommandError, match=f"Control is unavailable in {mode} mode"):
         await getattr(connected_radio, setter)(value, receiver=receiver)
 
     connected_radio._transport.query.assert_awaited_once_with(f"MD{receiver};")
