@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 import serial
 
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane_testkit.fixture_rows import CatPairRow, Direction, dump_rows
 from rigplane_testkit.serial.endpoints import PtyEndpoint, TcpEndpoint, pty_supported
 from rigplane_testkit.sim.adapters import yaesu_cat as adapter
@@ -55,14 +55,6 @@ async def _read_line(port, timeout: float = 3.0) -> bytes:
     return bytes(
         await asyncio.wait_for(asyncio.to_thread(port.read_until, b";"), timeout)
     )
-
-
-async def _until(condition, timeout: float = 5.0) -> None:
-    async def _poll() -> None:
-        while not condition():
-            await asyncio.sleep(0.01)
-
-    await asyncio.wait_for(_poll(), timeout)
 
 
 async def test_tcp_wire_identity_chunking_set_and_refusal() -> None:
@@ -121,7 +113,11 @@ async def test_tcp_oversize_run_answers_refusal_once_and_recovers() -> None:
         await endpoint.stop()
 
 
-async def test_silence_consumes_lines_without_answering_or_applying() -> None:
+@pytest.mark.timeout(30)
+async def test_silence_consumes_lines_without_answering_or_applying(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    virtual_clock.scope_to(monkeypatch, adapter)
     fake = _fake()
     endpoint = TcpEndpoint(fake)
     await endpoint.start()
@@ -133,11 +129,13 @@ async def test_silence_consumes_lines_without_answering_or_applying() -> None:
             # Nothing answers inside the window (bounded negative read).
             port.timeout = 0.3
             assert await _read_line(port) == b""
-            await _until(lambda: time.monotonic() >= fake._silent_until)
+            await virtual_clock.elapse(1.0)
+            assert virtual_clock.now >= fake._silent_until
             # The silenced SET never applied (FB stays as seeded); reads
             # answer again.
             port.timeout = 3
             await _write(port, b"FB;ID;")
+            await virtual_clock.elapse(0.05)
             assert await _read_line(port) == b"FB052900000;"
             assert await _read_line(port) == b"ID0840;"
         finally:
@@ -146,30 +144,47 @@ async def test_silence_consumes_lines_without_answering_or_applying() -> None:
         await endpoint.stop()
 
 
-async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear() -> None:
+@pytest.mark.timeout(30)
+async def test_tcp_vanish_drops_clients_and_closes_new_opens_until_reappear(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = _fake()
     endpoint = TcpEndpoint(fake)
     await endpoint.start()
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", endpoint.port)
         fake.usb_vanish()  # at=0: fires on the next loop tick
+        await virtual_clock.elapse(0)
+        assert fake._vanished
         # The live connection drops: EOF, never data, never a hang.
-        assert await asyncio.wait_for(reader.read(), 5.0) == b""
+        dropped = asyncio.create_task(reader.read())
+        await await_until(
+            dropped.done, description="the dropped connection to report EOF"
+        )
+        assert await dropped == b""
         writer.close()
 
         # While vanished, a new client is accepted then closed at once.
         gone_reader, gone_writer = await asyncio.open_connection(
             "127.0.0.1", endpoint.port
         )
-        assert await asyncio.wait_for(gone_reader.read(), 5.0) == b""
+        refused = asyncio.create_task(gone_reader.read())
+        await await_until(
+            refused.done, description="the refused connection to close at once"
+        )
+        assert await refused == b""
         gone_writer.close()
 
         fake.usb_reappear(after=0.05)
-        await _until(lambda: not fake._vanished)
+        await virtual_clock.elapse(0.05)
+        assert not fake._vanished
         reader2, writer2 = await asyncio.open_connection("127.0.0.1", endpoint.port)
         writer2.write(b"ID;")
         await writer2.drain()
-        assert await asyncio.wait_for(reader2.readuntil(b";"), 5.0) == b"ID0840;"
+        reply = asyncio.create_task(reader2.readuntil(b";"))
+        await virtual_clock.elapse(0.05)
+        await await_until(reply.done, description="the ID reply to arrive")
+        assert await reply == b"ID0840;"
         writer2.close()
     finally:
         await endpoint.stop()
