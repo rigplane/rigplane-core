@@ -72,9 +72,11 @@ FAKE RADIO ONLY — the simulator; nothing here can key a real radio.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import struct
+import time
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import TypeVar
 
@@ -86,6 +88,8 @@ from rigplane.testing.timing import VirtualClock, await_until
 # The virtual-clock fixture below parks every loop timer; the real-time
 # timeout is only the last-resort watchdog for a test that stops making
 # progress (all bounded waits use await_until on real events instead).
+# Arena setup/teardown pump the clock (``_PumpedArena``); the scenario
+# bodies run frozen.
 pytestmark = [pytest.mark.mock_integration, pytest.mark.timeout(120)]
 
 _T = TypeVar("_T")
@@ -116,10 +120,14 @@ _WIRE_WAIT_S = 5.0
 # before a scenario starts: polls already dispatched when the pause hit
 # drain within this window, so the first asserted frame is never theirs.
 # The drain below polls the capture every ``_DRAIN_POLL_S`` and needs this
-# many consecutive unchanged polls to cover the window.
+# many consecutive unchanged polls to cover the window. ``await_until``
+# evaluates the condition immediately, so the first poll is the initial
+# sample at t=0 and each further poll follows one interval later: 9 polls
+# span 8 x 0.02 s = 0.16 s, covering the window above (8 polls would span
+# only 0.14 s and could let a late poll into the scenario).
 _WIRE_QUIET_S = 0.15
 _DRAIN_POLL_S = 0.02
-_DRAIN_QUIET_POLLS = 8  # 8 * 0.02 s covers the quiet window above
+_DRAIN_QUIET_POLLS = 9
 
 # FE FE <addr> E0 26 01 FD — the unselected-receiver mode GET.
 _GET_LEN = 7
@@ -271,6 +279,67 @@ async def _drain_in_flight_polls(arena: _Arena) -> None:
             "the simulator wire never went quiet after the "
             f"acquisition pause; {_frames_debug(sim)}"
         ) from None
+
+
+# The connect tail the arena stands up needs loop-timer expiry even when
+# every handshake packet arrives: ``_receive_guid`` drains the control
+# queue on a 0.1 s ``receive_packet`` bound and ``_flush_queue`` on a
+# 0.01 s one (``runtime/_control_phase.py``), and ``_wait_ptt_observed``
+# polls on a 0.05 s ``asyncio.sleep``. The virtual-clock fixture parks
+# those timers for the whole test, so setup and teardown run with a
+# pumper stepping the clock while every completion stays event-based —
+# socket delivery, queue drains, observed state. The pumper paces itself
+# near wall-clock rate so background deadlines (reconnect backoff, TOT)
+# behave as on a real loop; no test outcome waits on the pumped time
+# itself. The scenario bodies need no pumping: every choreography wait
+# there resolves on a real event under a real-time ``await_until``
+# deadline, and frozen background timers simply never fire mid-test.
+_PUMP_STEP_S = 0.01
+_PUMP_PAUSE_S = 0.002
+
+
+@contextlib.asynccontextmanager
+async def _advance_timers(clock: VirtualClock) -> AsyncIterator[None]:
+    """Step the frozen loop clock until the block ends.
+
+    A background task advances ``clock`` while the block awaits real
+    events; the block's own waits stay event-based, the steps only let
+    loop-timer bounds expire. Cancelled (never left running) when the
+    block ends, including on failure.
+    """
+
+    async def _pump() -> None:
+        while True:
+            await clock.elapse(_PUMP_STEP_S)
+            time.sleep(_PUMP_PAUSE_S)
+
+    task = asyncio.create_task(_pump())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+class _PumpedArena:
+    """An ``_Arena`` whose setup and teardown run with the clock pumped.
+
+    ``__aenter__``/``__aexit__`` wrap the inner arena's with
+    :func:`_advance_timers`; the yielded stack is the plain ``_Arena``,
+    and the scenario body in between runs on the frozen clock.
+    """
+
+    def __init__(self, tmp_path: Path, clock: VirtualClock) -> None:
+        self._arena = _Arena(tmp_path)
+        self._clock = clock
+
+    async def __aenter__(self) -> _Arena:
+        async with _advance_timers(self._clock):
+            return await self._arena.__aenter__()
+
+    async def __aexit__(self, *exc: object) -> None:
+        async with _advance_timers(self._clock):
+            await self._arena.__aexit__(*exc)
 
 
 class _SplitModeFrameHold:
@@ -523,7 +592,7 @@ async def test_two_rigctld_clients_composing_write_keeps_bs_newer_fields(
     DATA/filter; the test reduces to the stale-overwrite assertion on
     the final receiver state and on A's SET bytes.
     """
-    async with _Arena(tmp_path) as arena:
+    async with _PumpedArena(tmp_path, virtual_clock) as arena:
         _pause_acquisition(arena)
         await _drain_in_flight_polls(arena)
         addr = arena.stack.radio.profile.civ_addr
@@ -593,7 +662,7 @@ async def test_http_raw_transaction_competitor_keeps_bs_newer_fields(
     SET is refused before the wire, the retry re-reads, and B's
     DATA/filter survive (MOR-3743).
     """
-    async with _Arena(tmp_path) as arena:
+    async with _PumpedArena(tmp_path, virtual_clock) as arena:
         _pause_acquisition(arena)
         await _drain_in_flight_polls(arena)
         addr = arena.stack.radio.profile.civ_addr
@@ -670,7 +739,7 @@ async def test_competitor_during_a_held_set_ack_never_buys_a_second_set(
     that behind-the-send error and sent a second SET, buying ``RPRT 0``
     with the competitor's DATA/filter.
     """
-    async with _Arena(tmp_path) as arena:
+    async with _PumpedArena(tmp_path, virtual_clock) as arena:
         _pause_acquisition(arena)
         await _drain_in_flight_polls(arena)
         addr = arena.stack.radio.profile.civ_addr
@@ -756,7 +825,7 @@ async def test_persistent_interference_fails_the_write_without_a_stale_set(
     not a success bought by overwriting B — and the simulator keeps B's
     last change.
     """
-    async with _Arena(tmp_path) as arena:
+    async with _PumpedArena(tmp_path, virtual_clock) as arena:
         _pause_acquisition(arena)
         await _drain_in_flight_polls(arena)
         addr = arena.stack.radio.profile.civ_addr
@@ -828,7 +897,7 @@ async def test_unopposed_split_write_reads_once_and_sets_once(
     ``_control_write``; with acquisition stood down the count is the
     write's own.
     """
-    async with _Arena(tmp_path) as arena:
+    async with _PumpedArena(tmp_path, virtual_clock) as arena:
         _pause_acquisition(arena)
         await _drain_in_flight_polls(arena)
         _seed_unselected(arena.sim, Mode.USB.value, 0x00, 0x03)
@@ -861,7 +930,7 @@ async def test_ptt_off_keeps_plain_dispatch_order_across_a_held_split_write(
     PTT-off marks the scope (detection, never delay), so the owner still
     finishes cleanly on its retry.
     """
-    async with _Arena(tmp_path) as arena:
+    async with _PumpedArena(tmp_path, virtual_clock) as arena:
         _pause_acquisition(arena)
         await _drain_in_flight_polls(arena)
         addr = arena.stack.radio.profile.civ_addr
