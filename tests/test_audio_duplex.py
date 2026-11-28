@@ -20,6 +20,7 @@ import asyncio
 import struct
 import threading
 import types
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -36,6 +37,10 @@ from rigplane.audio.backend import (
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError, UsbAudioDriver
 from rigplane.audio_bridge import AudioBridge
 from rigplane.testing.timing import await_until
+
+if TYPE_CHECKING:
+    from rigplane.audio import AudioPacket
+    from rigplane.audio.session import RxSubscription
 
 DUPLEX_DEVICE = AudioDeviceInfo(
     id=AudioDeviceId(0),
@@ -722,6 +727,27 @@ def test_yaesu_offline_transport_has_open_cat_stream(
     assert radio.connected is True
 
 
+async def _next_packet(sub: RxSubscription) -> AudioPacket:
+    """Wait for the next packet the session bus delivers (MOR-4075).
+
+    Event-driven replacement for ``sub.get`` with a tight per-call timeout:
+    that form is a ``thread-timeout`` the shared virtual clock does
+    not cover, so the wait polls the subscription queue with
+    :func:`await_until` instead — it returns as soon as the injected frame
+    lands, with a generous bound only for a stuck run. A packet that never
+    arrives fails here (an ``AssertionError`` naming the wait), so callers
+    only assert on the packet's content.
+    """
+
+    def _poll() -> AudioPacket | None:
+        try:
+            return sub.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
+    return await await_until(_poll, timeout=5.0, description="RX packet to arrive")
+
+
 class TestYaesuExclusiveDuplexTx:
     """MOR-546: on an exclusive radio (RX and TX on the SAME physical USB
     device, macOS) arming TX audio over a live RX must move BOTH legs to ONE
@@ -767,8 +793,8 @@ class TestYaesuExclusiveDuplexTx:
             assert backend.duplex_streams == [] and backend.tx_streams == []
             # RX frames reach the bus BEFORE the TX arm.
             backend.rx_streams[0].inject_frame(b"\x01\x02")
-            pkt = await sub.get(timeout=1.0)
-            assert pkt is not None and pkt.data == b"\x01\x02"
+            pkt = await _next_packet(sub)
+            assert pkt.data == b"\x01\x02"
 
             lease = await session.acquire_tx("web-tx")
             try:
@@ -780,8 +806,8 @@ class TestYaesuExclusiveDuplexTx:
                 # RX frames keep flowing DURING the TX arm — the bus
                 # callback survived the RX → duplex handoff.
                 backend.duplex_streams[0].inject_frame(b"\x03\x04")
-                pkt = await sub.get(timeout=1.0)
-                assert pkt is not None and pkt.data == b"\x03\x04"
+                pkt = await _next_packet(sub)
+                assert pkt.data == b"\x03\x04"
                 # TX frames ride the duplex stream's TX queue.
                 await lease.push(b"\x05\x06")
                 assert backend.duplex_streams[0].written_frames == [b"\x05\x06"]
@@ -794,8 +820,8 @@ class TestYaesuExclusiveDuplexTx:
             running_rx = [s for s in backend.rx_streams if s.running]
             assert len(running_rx) == 1
             running_rx[0].inject_frame(b"\x07\x08")
-            pkt = await sub.get(timeout=1.0)
-            assert pkt is not None and pkt.data == b"\x07\x08"
+            pkt = await _next_packet(sub)
+            assert pkt.data == b"\x07\x08"
         finally:
             await sub.release()
 
@@ -843,8 +869,8 @@ class TestYaesuExclusiveDuplexTx:
                 assert len(backend.rx_streams) == 1
                 assert backend.rx_streams[0].running
                 backend.rx_streams[0].inject_frame(b"\x09\x0a")
-                pkt = await sub.get(timeout=1.0)
-                assert pkt is not None and pkt.data == b"\x09\x0a"
+                pkt = await _next_packet(sub)
+                assert pkt.data == b"\x09\x0a"
                 await lease.push(b"\x0b\x0c")
                 assert backend.tx_streams[0].written_frames == [b"\x0b\x0c"]
             finally:
@@ -1113,11 +1139,21 @@ def _assert_rx_alive(
 
 
 async def _settle_native_audio() -> None:
+    """Wait until the module-singleton pool has settled every tracked operation.
+
+    Event-driven replacement for the ``asyncio.sleep`` poll loop (MOR-4075):
+    pool completions arrive from real worker threads, so this waits on the
+    real event with :func:`await_until` instead of a wall-clock sleep. The
+    ``inflight``-zero guarantee is the same one the old loop documented (the
+    uncount callback is registered first).
+    """
     from rigplane.audio.usb_driver import bounded_portaudio_pool
 
-    async with asyncio.timeout(5):
-        while bounded_portaudio_pool.inflight:
-            await asyncio.sleep(0.005)
+    await await_until(
+        lambda: bounded_portaudio_pool.inflight == 0,
+        timeout=5.0,
+        description="PortAudio pool to drain",
+    )
 
 
 class TestExclusiveFailedDuplexOpen:
@@ -1215,9 +1251,10 @@ class TestExclusiveFailedDuplexOpen:
         backend.block_duplex_open = blocked_open
         arm = asyncio.create_task(driver.start_tx())
         try:
-            async with asyncio.timeout(2):
-                while not entered.is_set():
-                    await asyncio.sleep(0.005)
+            # Real event: the worker thread reached the blocked duplex open.
+            await await_until(
+                entered.is_set, timeout=5.0, description="duplex open to block"
+            )
             arm.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await arm
@@ -1260,7 +1297,7 @@ class TestExclusiveFailedDuplexOpen:
             running = [s for s in backend.rx_streams if s.running]
             assert len(running) == 1
             running[0].inject_frame(b"\x13\x14")
-            pkt = await sub.get(timeout=1.0)
-            assert pkt is not None and pkt.data == b"\x13\x14"
+            pkt = await _next_packet(sub)
+            assert pkt.data == b"\x13\x14"
         finally:
             await sub.release()
