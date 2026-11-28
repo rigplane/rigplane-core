@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import time
 from collections.abc import Callable
 from dataclasses import replace
 from types import SimpleNamespace
@@ -48,6 +47,7 @@ from rigplane.core.civ import (
     read_identity_from_frame,
 )
 from rigplane.radio import IcomRadio
+from rigplane.runtime import _civ_rx
 from rigplane.types import (
     AgcMode,
     AudioCodec,
@@ -993,7 +993,10 @@ class TestPtt:
     @pytest.mark.timeout(2, func_only=True)
     @pytest.mark.parametrize("invalidation", ["rebind", "poison", "reconnect"])
     async def test_managed_ptt_port_token_safety(
-        self, radio: IcomRadio, invalidation: str
+        self,
+        radio: IcomRadio,
+        invalidation: str,
+        virtual_clock: VirtualClock,
     ) -> None:
         # The ``rebind``/``poison`` paths hold the authoritative read open
         # across a whole second command -- including that command's own
@@ -1003,9 +1006,10 @@ class TestPtt:
         # read's own window, not the behaviour under test, decided the
         # verdict.  The shipped default (``CoreRadio.__init__``:
         # ``min(timeout, 2.0)``) takes it out of the race without hiding a
-        # read that never answers: the ``asyncio.wait_for(pending_read,
-        # 0.5)`` below is this test's real guard for that, and it is
-        # tighter than both this window and the body bound above.
+        # read that never answers: the direct ``await`` on
+        # ``pending_read`` below is this test's real guard for that
+        # (bounded by the 2 s body timeout above), and it is tighter than
+        # both this window and that bound.
         radio._civ_get_timeout = 2.0
         sent: list[bytes] = []
         responses: asyncio.Queue[bytes] = asyncio.Queue()
@@ -1055,10 +1059,10 @@ class TestPtt:
                     "_managed_tx_port_is_current",
                     reconnect_after_validation,
                 ):
-                    await asyncio.wait_for(radio._write_managed_ptt(11, True), 0.5)
+                    await radio._write_managed_ptt(11, True)
                 if radio._civ_transport is not replacement:
                     radio._civ_transport = replacement
-                await asyncio.wait_for(radio._retire_managed_tx_port(11), 0.5)
+                await radio._retire_managed_tx_port(11)
                 assert link.send_written.await_count == 1
                 assert replacement.sent_packets == []
                 assert not replacement.disconnected
@@ -1067,7 +1071,7 @@ class TestPtt:
 
                 assert radio._capture_managed_tx_port(12, observer)
                 paced_token = runtime._managed_tx_ports[12]
-                radio._last_civ_send_monotonic = asyncio.get_running_loop().time()
+                radio._last_civ_send_monotonic = virtual_clock()
                 radio._civ_min_interval = 1.0
                 frame = build_civ_frame(
                     IC_7610_ADDR,
@@ -1080,11 +1084,18 @@ class TestPtt:
                     pending = asyncio.create_task(
                         runtime._send_civ_frame_now(frame, owner=paced_token)
                     )
-                    await asyncio.wait_for(paced.wait(), 0.2)
+                    await await_until(
+                        paced.is_set,
+                        description="the paced send to reach its gap",
+                    )
                     runtime._poison_managed_tx_port(paced_token)
                     release.set()
                     with pytest.raises(ConnectionError, match="before dispatch"):
-                        await asyncio.wait_for(pending, 0.5)
+                        await await_until(
+                            lambda: pending.done(),
+                            description="the poisoned paced send to refuse",
+                        )
+                        await pending
                 assert replacement.sent_packets == []
             finally:
                 release.set()
@@ -1092,19 +1103,23 @@ class TestPtt:
                     pending.cancel()
                     await asyncio.gather(pending, return_exceptions=True)
                 if 12 in runtime._managed_tx_ports:
-                    await asyncio.wait_for(radio._retire_managed_tx_port(12), 0.5)
+                    await radio._retire_managed_tx_port(12)
                 await runtime.stop_pump()
             return
 
         read = radio._request_authoritative_ptt_read
         send_release.set()
         pending_read = asyncio.create_task(read(11, observer))
-        while not sent:
-            await asyncio.sleep(0)
+        await await_until(
+            lambda: len(sent) > 0,
+            description="the authoritative read to send",
+        )
         send_release.clear()
         pending_write = asyncio.create_task(radio._write_managed_ptt(11, True))
-        while link.send_written.await_count < 2:
-            await asyncio.sleep(0)
+        await await_until(
+            lambda: link.send_written.await_count >= 2,
+            description="the competing write to reach the link",
+        )
         if invalidation == "poison":
             assert runtime._managed_tx_port_is_current(token)
             runtime._poison_managed_tx_port(token)
@@ -1113,20 +1128,30 @@ class TestPtt:
             runtime.bind_ptt_observer(provider_generation=12, observer=lambda _: None)
         send_release.set()
         with pytest.raises(ConnectionError):
-            await asyncio.wait_for(pending_write, 0.5)
+            await await_until(
+                lambda: pending_write.done(),
+                description="the competing write to refuse",
+            )
+            await pending_write
         assert len(sent) == 1
         responses.put_nowait(serial._unwrap_civ_frame(_ptt_response(True)))
         with pytest.raises(CommandError, match="authoritative"):
-            await asyncio.wait_for(pending_read, 0.5)
+            await await_until(
+                lambda: pending_read.done(),
+                description="the authoritative read to refuse",
+            )
+            await pending_read
         assert not observations
         replacement = MockTransport()
         radio._civ_transport = replacement
         with pytest.raises(OSError, match="pre-disconnect"):
-            await asyncio.wait_for(radio._retire_managed_tx_port(11), 0.5)
+            await radio._retire_managed_tx_port(11)
         link.disconnect.side_effect = disconnect_release.wait
         retry = asyncio.create_task(radio._retire_managed_tx_port(11))
-        while link.disconnect.await_count < 2:
-            await asyncio.sleep(0)
+        await await_until(
+            lambda: link.disconnect.await_count >= 2,
+            description="the retire and its retry to reach the link",
+        )
         duplicate = asyncio.create_task(radio._retire_managed_tx_port(11))
         await asyncio.sleep(0)
         retry.cancel()
@@ -1134,7 +1159,11 @@ class TestPtt:
             await retry
         assert not duplicate.done() and link.disconnect.await_count == 2
         disconnect_release.set()
-        await asyncio.wait_for(duplicate, 0.5)
+        await await_until(
+            lambda: duplicate.done(),
+            description="the duplicate retire to finish",
+        )
+        await duplicate
         assert not replacement.disconnected and radio._civ_transport is replacement
         with pytest.raises(ConnectionError):
             radio._capture_managed_tx_port(11, observer)
@@ -1256,8 +1285,12 @@ class TestPtt:
         assert supervisor.snapshot.phase is tx.TxPhase.IDLE
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_ptt_authority_rejects_old_rx_pump_generation(
-        self, radio: IcomRadio, mock_transport: MockTransport
+        self,
+        radio: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         observations: list[tx.ProviderPttObservation] = []
         radio._civ_runtime.start_pump()
@@ -1266,13 +1299,19 @@ class TestPtt:
             provider_generation=8, observer=observations.append
         )
         mock_transport.queue_response(_ptt_response(False))
-        await asyncio.sleep(0.01)
+        # The pump takes the queued packet on the virtual loop's own
+        # turns; no wall-clock time passes either way.
+        await virtual_clock.elapse(0.05)
+        assert mock_transport._responses.empty()
         assert observations == []
 
         await radio._civ_runtime.stop_pump()
         radio._civ_runtime.start_pump()
         mock_transport.queue_response(_ptt_response(False, seq=2))
-        await asyncio.sleep(0.01)
+        await await_until(
+            lambda: len(observations) == 1,
+            description="the current-generation read to be observed",
+        )
         try:
             assert len(observations) == 1
             assert observations[0].value is tx.RadioTx.OFF
@@ -1516,8 +1555,12 @@ class TestAckSinkRobustness:
                 await pump
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_refused_background_read_does_not_settle_a_waiting_write(
-        self, radio: IcomRadio, mock_transport: MockTransport
+        self,
+        radio: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         """MOR-2748: a background read's refusal is not the write's answer.
 
@@ -1547,13 +1590,16 @@ class TestAckSinkRobustness:
             try:
                 await asyncio.sleep(0)  # the write runs up to its first wait
                 await runtime._route_civ_frame(refusal, generation=radio._civ_epoch)
-                for _ in range(1000):
-                    if len(mock_transport.sent_packets) == 2:
-                        break
-                    await asyncio.sleep(0.001)
-                assert len(mock_transport.sent_packets) == 2, "the write never went out"
+                await await_until(
+                    lambda: len(mock_transport.sent_packets) == 2,
+                    description="the write never went out",
+                )
                 await runtime._route_civ_frame(ack, generation=radio._civ_epoch)
-                result = await asyncio.wait_for(write_task, timeout=2.0)
+                await await_until(
+                    lambda: write_task.done(),
+                    description="the write to settle on its own acknowledgement",
+                )
+                result = write_task.result()
             finally:
                 write_task.cancel()
                 await asyncio.gather(write_task, return_exceptions=True)
@@ -1561,8 +1607,12 @@ class TestAckSinkRobustness:
         assert result is ack
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_write_still_gets_its_own_refusal_after_an_answered_read(
-        self, radio: IcomRadio, mock_transport: MockTransport
+        self,
+        radio: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         """MOR-2748: a write's own refusal still settles that write.
 
@@ -1589,13 +1639,16 @@ class TestAckSinkRobustness:
             await runtime._route_civ_frame(answer, generation=radio._civ_epoch)
             write_task = asyncio.create_task(runtime._execute_civ_raw(write))
             try:
-                for _ in range(1000):
-                    if len(mock_transport.sent_packets) == 2:
-                        break
-                    await asyncio.sleep(0.001)
-                assert len(mock_transport.sent_packets) == 2, "the write never went out"
+                await await_until(
+                    lambda: len(mock_transport.sent_packets) == 2,
+                    description="the write never went out",
+                )
                 await runtime._route_civ_frame(refusal, generation=radio._civ_epoch)
-                result = await asyncio.wait_for(write_task, timeout=2.0)
+                await await_until(
+                    lambda: write_task.done(),
+                    description="the write to settle on its own refusal",
+                )
+                result = write_task.result()
             finally:
                 write_task.cancel()
                 await asyncio.gather(write_task, return_exceptions=True)
@@ -1750,12 +1803,21 @@ class TestAckSinkRobustness:
         assert radio._civ_request_tracker.pending_count == 0
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_cancelled_execute_cleans_pending_waiter(
-        self, radio: IcomRadio, mock_transport: MockTransport
+        self,
+        radio: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         cmd = build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, 0x03)
         task = asyncio.create_task(radio._execute_civ_raw(cmd))
-        await asyncio.sleep(0.01)
+        # The send proves the waiter is registered (registration runs
+        # before the frame goes out); cancelling then must drop it.
+        await await_until(
+            lambda: len(mock_transport.sent_packets) == 1,
+            description="the execute to send before it is cancelled",
+        )
         task.cancel()
 
         with pytest.raises(asyncio.CancelledError):
@@ -1788,6 +1850,7 @@ class TestAckSinkRobustness:
 
 class TestCapturedExecuteLifetime:
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
         "pause,wait_response",
         [("pacing", False), ("pacing", True)],
@@ -1798,6 +1861,8 @@ class TestCapturedExecuteLifetime:
         self,
         radio: IcomRadio,
         mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
+        monkeypatch: pytest.MonkeyPatch,
         pause: str,
         wait_response: bool,
         change: str,
@@ -1806,10 +1871,14 @@ class TestCapturedExecuteLifetime:
         tracker = radio._civ_request_tracker
         replacement = MockTransport()
         entered, release = asyncio.Event(), asyncio.Event()
-        now = time.monotonic()
-        last_send = now
-        radio._last_civ_send_monotonic = now
-        radio._civ_last_waiter_gc_monotonic = now
+        # The runtime's own ``time`` reads the shared virtual clock; only
+        # the real ``asyncio`` module keeps the sleeps, so the pacing sleep
+        # below stays an event-gated hold like before.
+        virtual_clock.scope_to(monkeypatch, _civ_rx)
+        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
+        last_send = virtual_clock()
+        radio._last_civ_send_monotonic = last_send
+        radio._civ_last_waiter_gc_monotonic = last_send
         radio._civ_min_interval = 10.0 if pause == "pacing" else 0.0
         frame = build_civ_frame(
             IC_7610_ADDR, CONTROLLER_ADDR, _CMD_PTT, sub=_SUB_PTT, data=b"\x00"
@@ -1824,10 +1893,6 @@ class TestCapturedExecuteLifetime:
             with (
                 patch.object(runtime, "start_pump"),
                 patch.object(runtime, "_wrap_civ", wraps=runtime._wrap_civ) as wrap,
-                patch(
-                    "rigplane.runtime._civ_rx.time",
-                    SimpleNamespace(monotonic=lambda: now),
-                ),
             ):
                 with patch("rigplane.runtime._civ_rx.asyncio.sleep", hold):
                     stale = asyncio.create_task(
@@ -1842,9 +1907,14 @@ class TestCapturedExecuteLifetime:
                     if change == "transport-and-tracker":
                         radio._civ_request_tracker = CivRequestTracker()
                         radio._civ_request_tracker.register_ack(wait=False)
-                    now += 20.0
+                    virtual_clock.advance(20.0)
                     release.set()
-                    _, pending = await asyncio.wait({stale}, timeout=1)
+                    # Settling here proves the refusal without waiting: the
+                    # wait below advances no virtual time of its own.
+                    await await_until(
+                        lambda: stale.done(),
+                        description="the stale execute to refuse without sending",
+                    )
                     assert mock_transport.sent_packets == [], (
                         "stale execute wrote old transport"
                     )
@@ -1852,7 +1922,6 @@ class TestCapturedExecuteLifetime:
                         "stale execute wrote replacement"
                     )
                     assert wrap.call_count == 0, "stale execute reached the formatter"
-                    assert not pending, "stale execute waited for a response"
                     result = await asyncio.gather(stale, return_exceptions=True)
                     assert isinstance(result[0], ConnectionError)
                     assert tracker.timeout_count == 0
@@ -1882,8 +1951,10 @@ class TestCapturedExecuteLifetime:
                 assert current_tracker.resolve(
                     CivEvent(type=CivEventType.ACK, frame=ack)
                 )
-                _, pending = await asyncio.wait({current}, timeout=1)
-                assert not pending, "current command failed after stale refusal"
+                await await_until(
+                    lambda: current.done(),
+                    description="the current command to settle after stale refusal",
+                )
                 result = current.result()
                 assert result is (ack if wait_response else None)
                 assert current_tracker.pending_count == 0
@@ -1898,16 +1969,23 @@ class TestCapturedExecuteLifetime:
             radio._civ_request_tracker.fail_all(ConnectionError("test cleanup"))
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("pause", ["send-return", "response-timeout"])
     async def test_retired_execute_does_not_account_against_replacement(
         self,
         radio: IcomRadio,
         mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
+        monkeypatch: pytest.MonkeyPatch,
         pause: str,
     ) -> None:
         runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
         replacement, current_tracker = MockTransport(), CivRequestTracker()
         entered, release = asyncio.Event(), asyncio.Event()
+        # The runtime's own ``time`` reads the shared virtual clock; only
+        # the real ``asyncio`` module keeps the sleeps.
+        virtual_clock.scope_to(monkeypatch, _civ_rx)
+        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
         radio._civ_min_interval = 0.0
         frame = build_civ_frame(
             IC_7610_ADDR, CONTROLLER_ADDR, _CMD_PTT, sub=_SUB_PTT, data=b"\x00"
@@ -1952,13 +2030,17 @@ class TestCapturedExecuteLifetime:
                     radio._civ_epoch += 1
                     radio._civ_request_tracker = current_tracker
                     current_tracker.register_ack(wait=False)
-                    last_send = time.monotonic() + 100.0
+                    last_send = virtual_clock() + 100.0
                     radio._last_civ_send_monotonic = last_send
                     release.set()
-                    _, pending = await asyncio.wait({stale}, timeout=1)
+                    # Settling here proves the retirement without waiting:
+                    # the wait below advances no virtual time of its own.
+                    await await_until(
+                        lambda: stale.done(),
+                        description="the retired execute to settle",
+                    )
                     assert len(mock_transport.sent_packets) == 1
                     assert replacement.sent_packets == [], "retired execute resent"
-                    assert not pending, "retired execute did not settle"
                     result = await asyncio.gather(stale, return_exceptions=True)
                     assert isinstance(result[0], ConnectionError), (
                         "retired completion was not a connection refusal"
@@ -1977,8 +2059,10 @@ class TestCapturedExecuteLifetime:
                 assert current_tracker.resolve(
                     CivEvent(type=CivEventType.ACK, frame=ack)
                 )
-                _, pending = await asyncio.wait({current}, timeout=1)
-                assert not pending, "current command failed after retired completion"
+                await await_until(
+                    lambda: current.done(),
+                    description="the current command to settle after retirement",
+                )
                 assert current.result() is ack
                 assert current_tracker.pending_count == 0
                 assert not replacement.disconnected
@@ -1992,17 +2076,25 @@ class TestCapturedExecuteLifetime:
             current_tracker.fail_all(ConnectionError("test cleanup"))
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("pause", ["pacing", "send"])
     async def test_generation_retirement_retrieves_detached_blocking_exception(
         self,
         radio: IcomRadio,
         mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
+        monkeypatch: pytest.MonkeyPatch,
         pause: str,
     ) -> None:
         runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
         replacement = MockTransport()
         entered, release = asyncio.Event(), asyncio.Event()
-        radio._last_civ_send_monotonic = time.monotonic()
+        # The runtime's own ``time`` reads the shared virtual clock; only
+        # the real ``asyncio`` module keeps the sleeps, so the pacing
+        # hold below still gates on an event.
+        virtual_clock.scope_to(monkeypatch, _civ_rx)
+        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
+        radio._last_civ_send_monotonic = virtual_clock()
         radio._civ_min_interval = 10.0 if pause == "pacing" else 0.0
         frame = build_civ_frame(
             IC_7610_ADDR, CONTROLLER_ADDR, _CMD_PTT, sub=_SUB_PTT, data=b"\x00"
@@ -2036,13 +2128,17 @@ class TestCapturedExecuteLifetime:
                     assert tracker.pending_count == 0
                     radio._civ_transport = replacement
                     tracker.register_ack(wait=False)
-                    last_send = time.monotonic() + 100.0
+                    last_send = virtual_clock() + 100.0
                     radio._last_civ_send_monotonic = last_send
                     release.set()
-                    _, waiting = await asyncio.wait({stale}, timeout=1)
+                    # Settling here proves the retirement without waiting:
+                    # the wait below advances no virtual time of its own.
+                    await await_until(
+                        lambda: stale.done(),
+                        description="the retired blocking execute to settle",
+                    )
                     assert len(mock_transport.sent_packets) == (pause == "send")
                     assert replacement.sent_packets == []
-                    assert not waiting, "retired blocking executor did not settle"
                     result = await asyncio.gather(stale, return_exceptions=True)
                     assert isinstance(result[0], ConnectionError)
                     assert radio._last_civ_send_monotonic == last_send
@@ -2061,8 +2157,10 @@ class TestCapturedExecuteLifetime:
                 assert len(replacement.sent_packets) == 1
                 ack = CivFrame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_ACK, None, b"")
                 assert tracker.resolve(CivEvent(type=CivEventType.ACK, frame=ack))
-                _, waiting = await asyncio.wait({current}, timeout=1)
-                assert not waiting, "current command failed after real retirement"
+                await await_until(
+                    lambda: current.done(),
+                    description="the current command to settle after retirement",
+                )
                 assert current.result() is ack
                 assert tracker.pending_count == 0
                 assert not replacement.disconnected
@@ -2080,17 +2178,25 @@ class TestCapturedExecuteLifetime:
                     pending_response.exception()
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("pause", ["pacing", "send"])
     async def test_cancelled_fire_and_forget_cleans_captured_ack_sink(
         self,
         radio: IcomRadio,
         mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
+        monkeypatch: pytest.MonkeyPatch,
         pause: str,
     ) -> None:
         entered, release = asyncio.Event(), asyncio.Event()
         runtime = radio._civ_runtime
         tracker = radio._civ_request_tracker
-        radio._last_civ_send_monotonic = time.monotonic()
+        # The runtime's own ``time`` reads the shared virtual clock; only
+        # the real ``asyncio`` module keeps the sleeps, so the pacing
+        # hold below still gates on an event.
+        virtual_clock.scope_to(monkeypatch, _civ_rx)
+        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
+        radio._last_civ_send_monotonic = virtual_clock()
         radio._civ_min_interval = 10.0 if pause == "pacing" else 0.0
         frame = build_civ_frame(
             IC_7610_ADDR, CONTROLLER_ADDR, _CMD_PTT, sub=_SUB_PTT, data=b"\x00"
@@ -2112,8 +2218,12 @@ class TestCapturedExecuteLifetime:
                 await entered.wait()
                 assert tracker.ack_sink_count == 1
                 task.cancel()
-                _, pending = await asyncio.wait({task}, timeout=1)
-                assert not pending
+                # Cancelling while parked settles without virtual time
+                # passing: the wait below advances none of its own.
+                await await_until(
+                    lambda: task.done(),
+                    description="the cancelled fire-and-forget to settle",
+                )
                 assert task.cancelled()
                 assert tracker.pending_count == 0, (
                     "cancelled fire-and-forget leaked ACK sink"
@@ -2143,28 +2253,43 @@ class TestResponseDeadlineOpensAtSend:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_pacing_gap_is_not_charged_to_the_answer_window(
-        self, radio: IcomRadio, mock_transport: MockTransport
+        self,
+        radio: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         # A frame went out just now, so this one is held back a full
         # ``_civ_min_interval``.  Making that gap outlast the whole answer
         # budget is what makes the mis-charge decisive rather than a matter
         # of scheduling luck: the response is already queued when the frame
         # goes out, so the window is never spent waiting for the radio.
-        # The window sits an order of magnitude above the handover it does
-        # wait for, and the outbound gap above the window, deliberately.  At 0.05/0.08 this test still caught the
-        # mis-charge it exists for, but the 50 ms left for the RX
-        # pump to hand over an already-queued response was the same margin
-        # this change exists to stop relying on, and it reddened on correct
-        # code about once in 27 loaded runs.
+        # The loop runs on the shared virtual clock, so the gap passes
+        # without wall-clock time and the handover of the queued response
+        # costs no scheduling margin at all.
         radio._civ_get_timeout = 0.5
         radio._civ_min_interval = 0.8
-        radio._last_civ_send_monotonic = time.monotonic()
+        radio._last_civ_send_monotonic = virtual_clock()
 
         mock_transport.queue_response_on_send(1, _freq_response(14_074_000))
         cmd = build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, 0x03)
 
-        frame = await radio._execute_civ_raw(cmd)
+        task = asyncio.create_task(radio._execute_civ_raw(cmd))
+        try:
+            # Release the pacing sleep, then let the queued answer settle
+            # the command: on mis-charged code the 0.5 s window stamped at
+            # entry has already run out during the 0.8 s gap.
+            await virtual_clock.elapse(0.8)
+            await await_until(
+                lambda: task.done(),
+                description="the paced command to settle on its queued answer",
+            )
+            frame = task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
         assert frame is not None
         assert frame.command == 0x03
@@ -2182,12 +2307,20 @@ class TestRefusedReadSettlesOnNak:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_refused_get_raises_command_rejected_without_waiting(
         self,
         radio: IcomRadio,
         mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
+        monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
+        # The runtime's own ``time`` reads the shared virtual clock; a
+        # refusal must settle the read at once, spending none of the
+        # 2 s answer window.
+        virtual_clock.scope_to(monkeypatch, _civ_rx)
+        monkeypatch.setattr(_civ_rx, "asyncio", asyncio)
         radio._civ_get_timeout = 2.0
         mock_transport.queue_response_on_send(1, _nak_response())
         cmd = build_civ_frame(
@@ -2195,11 +2328,11 @@ class TestRefusedReadSettlesOnNak:
         )
         timeouts_before = radio._civ_request_tracker.timeout_count
 
-        started = time.monotonic()
+        started = virtual_clock()
         with caplog.at_level(logging.DEBUG, logger="rigplane.runtime._civ_rx"):
             with pytest.raises(CommandRejectedError, match="refused \\(NAK\\)"):
                 await radio._execute_civ_raw(cmd)
-        elapsed = time.monotonic() - started
+        elapsed = virtual_clock() - started
 
         assert elapsed < 0.5, f"refused read took {elapsed:.3f}s to settle"
         messages = [
