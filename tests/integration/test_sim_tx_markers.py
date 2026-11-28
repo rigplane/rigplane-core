@@ -155,11 +155,12 @@ def _assert_forwarding_latency(sent_first: float, arrived_first: float) -> None:
 
 
 async def _cancel_session_watchdog(arena: _Arena) -> None:
-    """Stop the audio-session watchdog after a virtual-clock stream (MOR-4214).
+    """Stop the audio-session watchdog around a virtual-clock stream (MOR-4214).
 
-    The virtual clock ran ahead of real time, so once it is uninstalled every
-    pending loop timer is that late in real seconds and the watchdog would
-    trip mid-teardown. The audio evidence is already secured by then.
+    The virtual clock runs ahead of real time, so once it is uninstalled
+    every pending loop timer fires that late in real seconds and the
+    watchdog would trip mid-teardown. Cancel it while the clock is still
+    installed — before the hold barrier, which fires every due timer.
     """
     watchdog = arena.stack.radio.audio_session._watchdog_task  # noqa: SLF001
     if watchdog is not None and not watchdog.done():
@@ -204,16 +205,22 @@ async def _wait_sink_bytes(sim: MockIcomRadio, payload_bytes: int) -> None:
     )
 
 
-async def _assert_session_held(sim: MockIcomRadio) -> None:
+async def _assert_session_held(sim: MockIcomRadio, clock: VirtualClock) -> None:
     """The radio session must have lasted the whole keyed window (MOR-4331).
 
     A loop stall longer than the simulator's keepalive hold expires the
-    session: its timer is due the moment the loop runs again. One yielded
-    tick (no wall time) lets that timer fire, so a release is observed here
-    instead of surfacing later as a reset TX audio socket, depending on how
-    recovery races the test.
+    session: its timer is due the moment the loop runs again. ``elapse(0)``
+    moves no time and only settles the loop, firing every timer already
+    due — so an expired hold releases here, deterministically, instead of
+    surfacing later as a reset TX audio socket, depending on how recovery
+    races the test. A bare ``sleep(0)`` cannot do this: the resumed task is
+    already ready when due timers are appended, so it can run ahead of the
+    just-expired hold callback and read the counter too early. Call this
+    while ``clock`` is still installed; an already-overdue hold expiry then
+    fails the assertion below (``released_count`` becomes 1), which is what
+    a negative control must observe.
     """
-    await asyncio.sleep(0)
+    await clock.elapse(0)
     assert sim.released_count == 0, (
         f"radio session released while keyed: {sim.last_release_reason}"
     )
@@ -238,7 +245,10 @@ def analysis_stall_s(
     real_analyze = analyze_marker_pcm16
 
     def stalling_analyze(pcm: bytes, spec: MarkerSpec) -> MarkerReport:
-        time.sleep(stall_s)
+        # Intentional fault injection (MOR-4331): block the loop thread the
+        # way the CPU-heavy analysis does. A virtual advance would fire
+        # timers instead of silencing the loop — the opposite of the fault.
+        time.sleep(stall_s)  # real-time: deliberate loop-thread block stands in for the CPU-heavy analysis
         return real_analyze(pcm, spec)
 
     if stall_s:
@@ -294,7 +304,15 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
             )
         finally:
             probe_clock.uninstall(loop)
-        assert not sim.audio_tx_frames
+        # No absence assertion here on purpose (MOR-4075 round 2): these
+        # frames are still real sockets away from the server, and no
+        # counter here proves they were handled yet. The pre-key leak
+        # check is the exact-length assertion after the keyed stream
+        # instead: one WS connection plus the server's sequential reader
+        # mean every probe frame was received and gate-decided before the
+        # first keyed frame was pushed, and that first keyed frame's sink
+        # arrival is awaited below — so a leaked probe byte would show up
+        # in the captured payload.
 
         assert await session.primary.key("marker")
         await await_until(
@@ -326,6 +344,15 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
             sent_first, arrived_first = await _send_pcm_virtual(
                 mic, pcm, rate, clock, sim
             )
+            # Defuse the uninstall shift (MOR-4214): the clock advanced ~3 s
+            # past real time, so once it is removed every pending loop timer
+            # fires that late in real seconds — including the audio-session
+            # watchdog, which would trip mid-teardown and stall the stream
+            # for ~3 s. The watchdog must already be dead before the hold
+            # barrier below: ``elapse(0)`` fires every due timer, and a due
+            # watchdog check must not run here.
+            await _cancel_session_watchdog(arena)
+            await _assert_session_held(sim, clock)
         finally:
             clock.uninstall(loop)
         await _wait_sink_bytes(sim, len(pcm))
@@ -343,7 +370,11 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
 
         frames = sim.audio_tx_frames
         captured = sim.audio_tx_pcm()
-        assert len(captured) == len(pcm)  # exactly the marker, nothing else
+        # Exactly the keyed marker, nothing else — this is also the pre-key
+        # leak check (see above): the probe frames were gate-decided before
+        # the first keyed frame was pushed, and that frame's sink arrival
+        # was awaited, so a leaked probe byte would lengthen this payload.
+        assert len(captured) == len(pcm)
         assert all(frame.ptt for frame in frames)
         seqs = [frame.inner_seq for frame in frames]
         assert all((b - a) & 0xFFFF == 1 for a, b in zip(seqs, seqs[1:]))
@@ -353,14 +384,6 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
         # Real-clock stamps against real-clock stamps only (both are the
         # simulator's and the test's own ``time.monotonic()``).
         assert first.received_at - t_ptt_on <= _PTT_ON_TO_SINK_BOUND_S
-        # Defuse the uninstall shift (MOR-4214): the clock advanced ~3 s
-        # past real time, so every pending loop timer fires that late in
-        # real seconds — including the RX burst loop, which would stall
-        # the stream for ~3 s and trip the session watchdog mid-teardown.
-        # All audio evidence is secured, so cancel the watchdog now; the
-        # teardown below releases the demand anyway.
-        await _cancel_session_watchdog(arena)
-        await _assert_session_held(sim)
 
         # PTT off -> frames stop. The audio gate follows the OBSERVED RF
         # state (the poller must read RX first, as in
@@ -373,20 +396,59 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
             timeout=_GATE_TIMEOUT_S,
             description="radio observed RX",
         )
-        frozen = len(sim.audio_tx_frames)
+        frozen_bytes = len(sim.audio_tx_pcm())
         # 0.5 s more tone, paced by a second virtual clock like the streams
-        # above: the gate is closed (RX observed), so nothing may arrive, and
-        # the paced elapse settles the real socket callbacks each step, so a
-        # leaked frame would reach the sink before the assertion below.
-        # The stream's arrival stamp reflects the earlier keyed frames and is
-        # ignored here — only the sink count matters.
+        # above, while the gate is closed (RX observed) — so nothing may
+        # arrive. The absence assertion below is barriered by the re-keyed
+        # sentinel that follows it: one WS connection plus the server's
+        # sequential reader mean every freeze frame was already
+        # gate-decided before the sentinel is pushed, and the sentinel's
+        # awaited sink arrival proves downstream delivery still works. A
+        # frozen count below then means dropped at the gate — not a dead
+        # pipeline, and not frames still in flight.
         freeze_clock = VirtualClock(start=loop.time())
         freeze_clock.install(loop)
         try:
             await _send_pcm_virtual(mic, pcm[:rate], rate, freeze_clock, sim)
         finally:
             freeze_clock.uninstall(loop)
-        assert len(sim.audio_tx_frames) == frozen
+        # Gate-open control for the freeze absence assertion (MOR-4075
+        # round 2): the same stream with the gate open (keyed) lands in the
+        # sink — so the frozen count above would fail on a gating defect
+        # instead of passing vacuously.
+        assert await session.primary.key("marker-post-freeze")
+        await await_until(
+            lambda: sim.ptt_on is True,
+            timeout=_KEY_DEADLINE_S,
+            description="simulator PTT on (sentinel)",
+        )
+        await await_until(
+            lambda: resolve_rf_state(arena.web.command_state_store.snapshot())
+            is RfState.TX,
+            timeout=_GATE_TIMEOUT_S,
+            description="radio observed TX (sentinel)",
+        )
+        sentinel = pcm[: 5 * rate * 2 * _FRAME_MS // 1000]
+        sentinel_clock = VirtualClock(start=loop.time())
+        sentinel_clock.install(loop)
+        try:
+            await _send_pcm_virtual(mic, sentinel, rate, sentinel_clock, sim)
+            # Idempotent: the re-key may have re-armed a fresh watchdog,
+            # which must die before the barrier for the same uninstall-shift
+            # reason as the first stream.
+            await _cancel_session_watchdog(arena)
+            await _assert_session_held(sim, sentinel_clock)
+        finally:
+            sentinel_clock.uninstall(loop)
+        await _wait_sink_bytes(sim, frozen_bytes + len(sentinel))
+        assert len(sim.audio_tx_pcm()) == frozen_bytes + len(sentinel)
+        await arena.unkey(session)
+        await await_until(
+            lambda: resolve_rf_state(arena.web.command_state_store.snapshot())
+            is RfState.RX,
+            timeout=_GATE_TIMEOUT_S,
+            description="radio observed RX (after sentinel)",
+        )
 
     # The analysis is CPU-heavy and blocks the event loop the simulator and the
     # client share: it runs after the arena is torn down, never while keyed
@@ -431,17 +493,19 @@ async def test_marker_check_catches_a_wrong_tone(
         clock.install(loop)
         try:
             await _send_pcm_virtual(mic, sent, rate, clock, arena.sim)
+            # Defuse the uninstall shift (MOR-4214): the clock advanced
+            # ~0.5 s past real time, so once it is removed every pending
+            # loop timer fires that late in real seconds. The watchdog must
+            # already be dead before the hold barrier below: ``elapse(0)``
+            # fires every due timer, and a due watchdog check must not run
+            # here.
+            await _cancel_session_watchdog(arena)
+            await _assert_session_held(arena.sim, clock)
         finally:
             clock.uninstall(loop)
         await _wait_sink_bytes(arena.sim, len(sent))
 
         captured = arena.sim.audio_tx_pcm()
-        # Defuse the uninstall shift (MOR-4214): the clock advanced ~0.5 s
-        # past real time, so every pending loop timer fires that late in real
-        # seconds. All audio evidence is secured, so cancel the watchdog now;
-        # the teardown below releases the demand anyway.
-        await _cancel_session_watchdog(arena)
-        await _assert_session_held(arena.sim)
         await arena.unkey(session)
 
     # Analysis after the arena (MOR-4331): it blocks the shared event loop.
