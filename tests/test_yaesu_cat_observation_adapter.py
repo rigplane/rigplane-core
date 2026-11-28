@@ -2820,70 +2820,68 @@ async def test_split_malformed_records_no_defect_and_files_malformed_note() -> N
     note = radio._startup_read_notes[_SPLIT]
     assert note.command == "ST{mode};"
     assert note.outcome == "malformed"
-    refusal = scheduler.declared_read_refusals()[_SPLIT]
+    refusal = scheduler.diagnostics()["readRefusals"][str(_SPLIT)]
     assert "invalid reply" in refusal["message"]
 
 
 @pytest.mark.asyncio
-async def test_ptt_malformed_and_refused_through_real_primitive_preserve_outcome() -> None:
-    """MOR-4481: real YaesuCatRadio + adapter keeps malformed distinct from refused."""
+async def test_ptt_malformed_and_refused_through_real_primitive_preserve_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4481: real YaesuCatRadio + adapter keeps malformed distinct from refused.
+
+    The wire double is the profile-driven CAT simulator (the shipped FTX-1
+    rig profile plus its sim profile), so every read the medium lane sends —
+    FA;/MD0;/FB;/MD1;/FT;/SH0;/SH1; — is answered because the profile
+    declares it. Only the TX; line under test is overridden: a truncated
+    frame once (malformed), a refusal once.
+    """
     from rigplane.backends.yaesu_cat.observations import _PTT
-    from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 
     profile = _profile_state_acquisition()
 
-    malformed_scheduler = AcquisitionScheduler(profile=profile)
-    malformed_radio = YaesuCatRadio("/dev/null", profile="ftx1")
-    malformed_radio._transport._connected = True
-    malformed_radio._acquisition_scheduler = malformed_scheduler  # type: ignore[attr-defined]
-
-    async def _malformed_query(cmd: str, *args: object, **kwargs: object) -> str:
-        if cmd == "TX;":
-            return "TX"
-        if cmd == "FA;":
-            return "FA014074000"
-        if cmd == "MD0;":
-            return "MD02"
-        if cmd == "SH0;":
-            return "SH0015"
-        raise AssertionError(f"unexpected command {cmd!r}")
-
-    malformed_radio._transport.query = _malformed_query  # type: ignore[method-assign]
-    await YaesuObservationAdapter(
-        malformed_radio,
-        profile=profile,
-        clock=_clock,
-    ).poll_medium()
+    malformed_radio, _, malformed_wire = _mor4828_bad_wire(
+        monkeypatch, {"TX;": ("TX;", Ok())}
+    )
+    malformed_scheduler = _mor4828_scheduler(malformed_radio)
+    await malformed_radio._transport.connect()
+    try:
+        await YaesuObservationAdapter(
+            malformed_radio,
+            profile=profile,
+            clock=_clock,
+        ).poll_medium()
+    finally:
+        await malformed_radio._transport.close()
+    assert malformed_wire.index("FB;") < malformed_wire.index("TX;")
+    assert malformed_wire.index("MD1;") < malformed_wire.index("TX;")
+    assert malformed_wire.index("FT;") < malformed_wire.index("TX;")
     malformed_note = malformed_radio._startup_read_notes[_PTT]  # type: ignore[attr-defined]
     assert malformed_note.outcome == "malformed"
-    assert "invalid reply" in malformed_scheduler.declared_read_refusals()[_PTT]["message"]
+    malformed_refusal = malformed_scheduler.diagnostics()["readRefusals"][str(_PTT)]
+    assert "invalid reply" in malformed_refusal["message"]
 
-    refused_scheduler = AcquisitionScheduler(profile=profile)
-    refused_radio = YaesuCatRadio("/dev/null", profile="ftx1")
-    refused_radio._transport._connected = True
-    refused_radio._acquisition_scheduler = refused_scheduler  # type: ignore[attr-defined]
-
-    async def _refused_query(cmd: str, *args: object, **kwargs: object) -> str:
-        if cmd == "TX;":
-            raise CatCommandRejected("?;", command="TX;")
-        if cmd == "FA;":
-            return "FA014074000"
-        if cmd == "MD0;":
-            return "MD02"
-        if cmd == "SH0;":
-            return "SH0015"
-        raise AssertionError(f"unexpected command {cmd!r}")
-
-    refused_radio._transport.query = _refused_query  # type: ignore[method-assign]
-    await YaesuObservationAdapter(
-        refused_radio,
-        profile=profile,
-        clock=_clock,
-    ).poll_medium()
+    refused_radio, _, refused_wire = _mor4828_bad_wire(
+        monkeypatch, {"TX;": (REFUSAL, Refused("native_refusal"))}
+    )
+    refused_scheduler = _mor4828_scheduler(refused_radio)
+    await refused_radio._transport.connect()
+    try:
+        await YaesuObservationAdapter(
+            refused_radio,
+            profile=profile,
+            clock=_clock,
+        ).poll_medium()
+    finally:
+        await refused_radio._transport.close()
+    assert refused_wire.index("FB;") < refused_wire.index("TX;")
+    assert refused_wire.index("MD1;") < refused_wire.index("TX;")
+    assert refused_wire.index("FT;") < refused_wire.index("TX;")
     refused_note = refused_radio._startup_read_notes[_PTT]  # type: ignore[attr-defined]
     assert refused_note.outcome == "refused"
     assert refused_note.command == "TX;"
-    assert "refused" in refused_scheduler.declared_read_refusals()[_PTT]["message"]
+    refused_refusal = refused_scheduler.diagnostics()["readRefusals"][str(_PTT)]
+    assert "refused" in refused_refusal["message"]
 
 
 @pytest.mark.asyncio
