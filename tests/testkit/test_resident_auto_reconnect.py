@@ -11,7 +11,11 @@ fixture makes the test loop's own timers virtual, the LAN modules that read
 the monotonic clock directly are scoped to it (see
 ``_virtual_backend_time``), and the serve task is driven with
 ``clock.elapse`` while the simulator and the radio talk over real loopback
-sockets. No wall-clock sleep bounds the scenario.
+sockets. The command body parks instead of spinning: the initial login is
+confirmed with a real-deadline ``await_until`` before the reboot, the
+reconnection is awaited with a virtual-bounded ``await_until`` on the shared
+clock, and the settle window is a virtual-loop timer. No wall-clock sleep
+bounds the scenario.
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from rigplane import cli
 from rigplane.core import transport
 from rigplane.runtime import _civ_rx, _control_phase, radio_reconnect, session_lifecycle
 from rigplane.runtime._connection_state import RadioConnectionState
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.icom import MockIcomRadio
 from rigplane_testkit.icom import simulator as sim_engine
@@ -42,6 +46,10 @@ from _perf_helpers import fast_connect
 _DOWN_FOR_S = 45.0
 _RECOVERY_BUDGET_S = 15.0
 _SETTLE_S = 3.0
+# Real-time bound for waits that need no virtual time (the initial login is
+# recorded before the command body runs, so confirming it needs no timer to
+# fire): generous, a stuck run fails here instead of hanging.
+_REAL_DELIVERY_S = 30.0
 # Stuck-run guard for the whole serve task (initial connect, the outage, the
 # recovery, the settle window and the session teardown): a frozen clock with
 # nothing advancing it fails here instead of hanging on ``elapse``.
@@ -99,6 +107,18 @@ async def _drive(run: asyncio.Task[int], clock: VirtualClock) -> int:
     failure — cancels the run task and awaits it (suppressing
     ``CancelledError``) before raising, so no radio operation keeps running
     into teardown.
+
+    This driver deliberately advances the clock without awaiting real
+    delivery itself: it is the only task that may advance the clock, and a
+    clock-bound ``await_until`` needs a concurrent elapser (its deadline only
+    moves when the clock does), while a real-deadline wait for a predicate
+    that still needs virtual time — the outage, the reconnect backoff —
+    would fail spuriously. Real delivery is synchronized where it is
+    observable instead: the command body confirms the initial login with a
+    real-deadline wait before scheduling the reboot, then awaits the
+    reconnection with a virtual-bounded real-polled wait before the settle
+    window, so no recovery timer the assertions depend on fires on assumed
+    delivery.
     """
     spent = 0.0
     try:
@@ -194,28 +214,52 @@ async def test_serve_reconnects_a_lan_radio_after_a_power_cycle(
         claims_before = sim.session_claims
         logins_before = sim.login_count
         busy_before = sim.busy_rejects
+        # The serve handshake above ran on virtual advancement; confirm its
+        # real delivery — the simulator recorded the login — before the
+        # dependent outage/recovery timers run. This needs no virtual time
+        # (connect already returned), so a real deadline is correct; it
+        # returns at once once the login is recorded.
+        await await_until(
+            lambda: sim.login_count >= 1,
+            timeout=_REAL_DELIVERY_S,
+            description="the simulator recording the initial login",
+        )
         sim.reboot(at=0.1, down_for=_DOWN_FOR_S, busy_for=0.0)
-        # The outer driver (``_drive``) advances the virtual clock; this
-        # loop only yields to the loop so timers fire and loopback I/O
-        # settles. The virtual budget mirrors the old wall-clock deadline:
-        # past it the run records the miss and the assertions below fail.
-        started = virtual_clock()
-        while virtual_clock() - started < _DOWN_FOR_S + _RECOVERY_BUDGET_S:
-            if statuses and statuses[-1]["state"] == "connected" and radio.connected:
-                break
-            await asyncio.sleep(0)
+
+        def _reconnected() -> bool:
+            return (
+                bool(statuses)
+                and statuses[-1]["state"] == "connected"
+                and radio.connected
+            )
+
+        # Park on the shared event-wait helper instead of spinning: with
+        # ``clock=`` the wait polls in real time (so it observes the
+        # reconnected session as soon as real delivery lands) while only
+        # the virtual budget bounds it, and the concurrent ``_drive``
+        # elapse can settle the loop — a ``sleep(0)`` spin here would keep
+        # the ready queue busy and ``elapse`` could never advance. On a
+        # virtual-budget miss the wait is suppressed and the run records
+        # the miss, so the assertions below fail with counts and timeline
+        # instead of a bare timeout.
+        with contextlib.suppress(AssertionError):
+            await await_until(
+                _reconnected,
+                timeout=_DOWN_FOR_S + _RECOVERY_BUDGET_S,
+                description="the resident client reconnecting after the power-cycle",
+                clock=virtual_clock,
+            )
         facts["conn_state"] = radio.conn_state
         facts["connected"] = radio.connected
         facts["logins"] = sim.login_count - logins_before
         facts["claims"] = sim.session_claims - claims_before
         facts["busy"] = sim.busy_rejects - busy_before
         facts["owner"] = sim.owner
-        # The settle window used to be a wall-clock sleep; elapsing the same
-        # virtual seconds fires every timer a spurious second login could
-        # ride on, so the counters below still prove none happened.
-        settle_until = virtual_clock() + _SETTLE_S
-        while virtual_clock() < settle_until:
-            await asyncio.sleep(0)
+        # The settle window used to be a wall-clock sleep; a virtual-loop
+        # timer parks this task while ``_drive`` elapses the same seconds,
+        # firing every timer a spurious second login could ride on, so the
+        # counters below still prove none happened.
+        await asyncio.sleep(_SETTLE_S)
         facts["settled_logins"] = sim.login_count - logins_before
         facts["settled_busy"] = sim.busy_rejects - busy_before
         facts["token"] = radio._token
