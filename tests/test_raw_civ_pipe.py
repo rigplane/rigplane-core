@@ -147,7 +147,15 @@ async def test_fire_and_forget_transmits_without_waiting(
 
     # No response is ever queued; this must still return promptly (no matcher,
     # no timeout) rather than blocking on a response that never comes.
+    # The original wall-clock bound (wait_for timeout=1.0) is preserved as
+    # a virtual-time assertion: a regression that sleeps before returning
+    # advances the shared clock and fails here.
+    started = virtual_clock.now
     await radio.send_civ_raw_fire_and_forget(frame)
+    elapsed = virtual_clock.now - started
+    assert elapsed <= 1.0, (
+        f"fire-and-forget took {elapsed:.3f}s of virtual time (budget 1.0s)"
+    )
 
     await await_until(
         lambda: transport.sent_packets,
