@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 from test_radio import MockTransport
 
 from rigplane import IC_7610_ADDR
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.core import civ as civ_module
 from rigplane.core.civ import (
     CivEvent,
     CivEventType,
@@ -20,7 +20,9 @@ from rigplane.core.civ import (
 from rigplane.core import tx_safety as tx
 from rigplane.core.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.radio import IcomRadio
+from rigplane.runtime import _civ_rx as civ_rx_module
 from rigplane.runtime._civ_rx import _CivDataTransaction
+from rigplane.testing.timing import VirtualClock
 from rigplane.types import bcd_encode
 
 
@@ -502,8 +504,12 @@ async def test_refused_managed_ptt_write_leaves_the_next_read_authoritative(
     assert [o.value for o in observations] == [tx.RadioTx.OFF]
 
 
+@pytest.mark.timeout(30)
 async def test_authoritative_ptt_read_waits_out_its_own_refusal(
-    radio: IcomRadio, transport: MockTransport
+    radio: IcomRadio,
+    transport: MockTransport,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The price of owning no NAK waiter, stated so it cannot drift silently.
 
@@ -512,6 +518,8 @@ async def test_authoritative_ptt_read_waits_out_its_own_refusal(
     the read spends its whole ``_civ_get_timeout`` and then fails as a
     timeout rather than failing fast on the refusal.
     """
+    virtual_clock.scope_to(monkeypatch, civ_rx_module)
+    virtual_clock.scope_to(monkeypatch, civ_module)
     radio._civ_min_interval = 0.0
     radio._civ_get_timeout = 0.05
     observations: list[tx.ProviderPttObservation] = []
@@ -519,16 +527,22 @@ async def test_authoritative_ptt_read_waits_out_its_own_refusal(
     assert radio._capture_managed_tx_port(11, observer)
     transport.queue_response_on_send(1, _wrap(_nak()))
 
-    started = time.monotonic()
+    started = virtual_clock()
+    task = asyncio.ensure_future(radio._request_authoritative_ptt_read(11, observer))
+    await virtual_clock.elapse(radio._civ_get_timeout + 0.05)
     with pytest.raises(asyncio.TimeoutError):
-        await radio._request_authoritative_ptt_read(11, observer)
+        await task
 
-    assert time.monotonic() - started >= radio._civ_get_timeout
+    assert virtual_clock() - started >= radio._civ_get_timeout
     assert observations == []
 
 
+@pytest.mark.timeout(30)
 async def test_pacing_gap_is_not_charged_to_the_answer_window(
-    radio: IcomRadio, transport: MockTransport
+    radio: IcomRadio,
+    transport: MockTransport,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``timeout`` bounds the radio's answer, not this side's send pacing.
 
@@ -543,8 +557,10 @@ async def test_pacing_gap_is_not_charged_to_the_answer_window(
     ``test_radio.py: TestResponseDeadlineOpensAtSend`` records; that test
     pins the same mis-charge in ``_execute_civ_raw``.
     """
+    virtual_clock.scope_to(monkeypatch, civ_rx_module)
+    virtual_clock.scope_to(monkeypatch, civ_module)
     radio._civ_min_interval = 0.8
-    radio._last_civ_send_monotonic = time.monotonic()
+    radio._last_civ_send_monotonic = virtual_clock()
     response = build_civ_frame(
         CONTROLLER_ADDR,
         IC_7610_ADDR,
@@ -553,7 +569,11 @@ async def test_pacing_gap_is_not_charged_to_the_answer_window(
     )
     transport.queue_response_on_send(1, _wrap(response))
 
-    result = await radio.send_civ_transaction(0x03, expect="data", timeout=0.5)
+    task = asyncio.ensure_future(
+        radio.send_civ_transaction(0x03, expect="data", timeout=0.5)
+    )
+    await virtual_clock.elapse(1.0)
+    result = await task
 
     assert result.status == "response"
     assert result.frame is not None
