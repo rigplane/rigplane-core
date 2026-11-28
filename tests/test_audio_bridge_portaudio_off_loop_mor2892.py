@@ -218,6 +218,7 @@ async def test_playback_start_timeout_keeps_loop_free_and_fails_start(
 @pytest.mark.timeout(10)
 async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     virtual_clock: VirtualClock,
 ) -> None:
     """A stuck TX-capture open must fail the bridge start, not the server.
@@ -232,12 +233,14 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
     failed start's teardown first waits one more bound for the still
     blocked capture open to settle (that branch raises without a
     warning), then stops the healthy playback leg on a worker. Virtual
-    time is therefore driven in small slices until the start task
-    settles, with a real-time poll between slices so the playback stop
-    finishes on its worker before its own virtual deadline can fire.
-    Every assertion sits inside the ``try`` whose ``finally`` releases
-    the blocked worker and drains the pool, so a failed assertion can
-    never leave a parked worker or ticker behind.
+    time is therefore driven through those two deadlines only and then
+    held fixed while the healthy stop finishes in real time. The stop
+    is gated and released only after a real delay, so advancing the
+    clock while waiting for it would cross its own virtual deadline
+    and fire a second warning. Every assertion sits inside the ``try``
+    whose ``finally`` releases the blocked workers and drains the
+    pool, so a failed assertion can never leave a parked worker or
+    ticker behind.
     """
     from rigplane.audio.usb_driver import bounded_portaudio_pool
 
@@ -253,6 +256,8 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
     backend.block_rx_open = _blocked_rx_open  # blocks a WORKER thread
     bridge = _make_bridge(backend)
     before = bounded_portaudio_pool.inflight
+    playback_stop_gate = threading.Event()
+    playback_stop_entered = threading.Event()
 
     ticker = _Ticker()
     ticker_task = ticker.start()
@@ -263,24 +268,56 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
             timeout=5.0,
             description="capture open to reach its gate",
         )
+        # Gate the healthy playback stop: its worker cannot finish until
+        # released, a delayed completion that must not move virtual time.
+        playback = backend.tx_streams[0]
+        real_playback_stop = playback.stop
+
+        async def _gated_playback_stop() -> None:
+            playback_stop_entered.set()
+            playback_stop_gate.wait()
+            await real_playback_stop()
+
+        monkeypatch.setattr(playback, "stop", _gated_playback_stop)
+
         started = virtual_clock()
-        for _ in range(100):
-            if task.done():
-                break
-            await virtual_clock.elapse(0.01)
-            if not task.done():
-                try:
-                    await await_until(
-                        task.done,
-                        timeout=0.05,
-                        description="bridge start to settle",
-                    )
-                except AssertionError:
-                    pass
-        assert task.done(), "bridge start must settle in virtual time"
+        # Advance through the two intended deadlines only: the capture
+        # open's bound, then teardown's settle bound for that blocked
+        # open. After that the healthy playback stop is submitted.
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
+        await await_until(
+            playback_stop_entered.is_set,
+            timeout=5.0,
+            description="healthy playback stop to be submitted",
+        )
+        held_at = virtual_clock()
+        # Hold virtual time fixed and await the healthy teardown in real
+        # time. The gated stop is released after a real delay; a wait
+        # that elapsed the clock here would cross the stop's virtual
+        # deadline (held_at + the bound) and log a second warning.
+        release = threading.Timer(0.3, playback_stop_gate.set)
+        release.daemon = True
+        release.start()
+        try:
+            await await_until(
+                task.done,
+                timeout=5.0,
+                description="bridge start to settle",
+            )
+        finally:
+            release.cancel()
+            playback_stop_gate.set()
+        assert task.done(), "bridge start must settle once the stop finishes"
         with pytest.raises(AudioCaptureOpenTimeoutError):
             await task
         elapsed = virtual_clock() - started
+        assert virtual_clock() == held_at, (
+            "virtual time must hold while the healthy teardown finishes"
+        )
+        assert playback.stopped_count == 1, (
+            "the healthy playback leg must still stop after the stuck leg"
+        )
 
         assert ticker.progressed >= 3, (
             "event loop should keep making progress while the open is stuck"
@@ -301,6 +338,7 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
         # logs its own warning, which lands after the assertions above
         # (mor1438 shape) and is drained here, never left parked.
         gate.set()
+        playback_stop_gate.set()
         ticker_task.cancel()
         await asyncio.gather(ticker_task, return_exceptions=True)
         if not task.done():
