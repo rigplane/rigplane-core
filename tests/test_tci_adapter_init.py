@@ -368,6 +368,7 @@ async def test_multi_client_sync_and_unknown_silence(tcp_available: None) -> Non
         listener_b, params_b = await _connect(server.bound_port)
         try:
             count_b = len(params_b)
+            count_a0 = len(params_a)
             await listener_a.send("vfo:0,0;")
             await await_until(
                 lambda: len(params_b) > count_b,
@@ -375,19 +376,31 @@ async def test_multi_client_sync_and_unknown_silence(tcp_available: None) -> Non
                 description="the broadcast VFO reply",
             )
             assert params_b[-1][0] == "VFO"
+            # Drain the first request on the sender as well: its own reply
+            # can otherwise land after the baseline below and satisfy the
+            # barrier wait meant for the second request.
+            await await_until(
+                lambda: ("VFO", 0, 0, 14074000) in params_a[count_a0:],
+                timeout=5.0,
+                description="the sender's own VFO reply",
+            )
+            assert params_a[count_a0:] == [("VFO", 0, 0, 14074000)]
             count_a = len(params_a)
             await listener_a.send("frobnicate:1;")
-            # Sync past the unknown frame with a known command: the server
-            # answers frames in order, so the VFO reply proves the unknown
-            # frame was processed, and anything it emitted would precede it.
-            await listener_a.send("vfo:0,0;")
+            # Sync past the unknown frame with a distinguishable known
+            # command: one client's frames are dispatched in order, so the
+            # sub-channel-1 VFO reply proves the unknown frame was
+            # processed, and anything the unknown frame emitted would
+            # precede it in the slice below. A rogue VFO reply to the
+            # unknown command cannot satisfy this wait and would fail the
+            # exact-slice assertion.
+            await listener_a.send("vfo:0,1;")
             await await_until(
-                lambda: len(params_a) > count_a,
+                lambda: ("VFO", 0, 1, 14074000) in params_a[count_a:],
                 timeout=5.0,
-                description="the vfo reply after the unknown command",
+                description="the sub-channel-1 vfo reply after the unknown command",
             )
-            assert len(params_a) == count_a + 1
-            assert params_a[-1][0] == "VFO"
+            assert params_a[count_a:] == [("VFO", 0, 1, 14074000)]
         finally:
             await _close(listener_a)
             await _close(listener_b)
