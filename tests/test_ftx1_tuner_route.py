@@ -12,6 +12,7 @@ from rigplane.core.acquisition_scheduler import AcquisitionScheduler
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.local_tx_work import LocalTxWorkRunner
+from rigplane.backends.yaesu_cat import poller as yaesu_poller_module
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.backends.yaesu_cat.transport import CatTransportError
@@ -72,8 +73,17 @@ async def test_same_route_off_readback_restore(src: int, path: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_managed_handler_admits_off_and_rejects_positive_during_tx(
-    virtual_clock: VirtualClock,
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # MOR-4075: the enqueue stamps expiry with ``loop.time()`` (this virtual
+    # clock, frozen until ``elapse``) while the Yaesu drain validates it with
+    # the module's ``time.monotonic()`` (real). Without one shared domain a
+    # real scheduling pause of 10 s before enqueue expires a fresh command
+    # before dispatch. Scope the drain's TTL reader to the same clock; the
+    # 10 s expiry itself is still validated and every assertion is unchanged.
+    virtual_clock.scope_to(monkeypatch, yaesu_poller_module)
+    # Keep sleeps timer-driven on this loop; only monotonic reads need a view.
+    monkeypatch.setattr(yaesu_poller_module, "asyncio", asyncio)
     radio = radio_with_answer("AC101")
     managed, *_ = make_authority()
     handler, _ = _make_handler(radio=radio, authority=managed)
