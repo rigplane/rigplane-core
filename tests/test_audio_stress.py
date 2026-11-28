@@ -1,7 +1,8 @@
 """Stress tests for audio pipeline: high-frequency RX with slow consumer, clean teardown.
 
-- Feed many RX audio frames back-to-back on a virtual clock; assert jitter
-  buffer / queue does not grow without bound.
+- Feed many RX audio frames back-to-back on a virtual clock, each callback
+  consuming its processing time on the shared clock; assert jitter buffer /
+  queue does not grow without bound.
 - Run for a bounded duration; assert jitter buffer / queue does not grow without bound.
 - After stop_rx(), assert background task is cancelled and no lingering work.
 Uses mock transport and controlled frame source; no real hardware.
@@ -84,6 +85,7 @@ class QueuedAudioTransport:
 async def test_audio_stress_slow_consumer_jitter_bounded(clock: VirtualClock) -> None:
     """High-frequency RX packets with slow consumer; jitter buffer pending must not grow unbounded."""
     num_packets = 400
+    slow_delay_s = 0.02
     run_duration_s = 3.0
     jitter_depth = 5
     # JitterBuffer caps at depth * 4
@@ -95,12 +97,19 @@ async def test_audio_stress_slow_consumer_jitter_bounded(clock: VirtualClock) ->
 
     received: list = []
     max_pending_seen = 0
+    started_at = clock.now
 
     def slow_callback(pkt: object) -> None:
-        # The old blocking delay held the loop thread and is invisible to a
-        # virtual clock (advancing here would also overshoot the elapse target
-        # below); the cap invariant under back-to-back delivery is what is asserted.
+        # Model the original 20 ms blocking consumer delay on the shared
+        # virtual clock: every delivered packet consumes slow_delay_s of
+        # virtual time. A bare advance moves the clock without firing timers,
+        # so the drain below stays loop-turn driven while virtual time prices
+        # each packet's processing cost. No elapse() may own the window while
+        # callbacks advance it (its fixed target would go backwards), so the
+        # bounded observation is the drain itself: a 400-deep backlog consumed
+        # packet by packet, with pending sampled on every callback under load.
         nonlocal max_pending_seen
+        clock.advance(slow_delay_s)
         received.append(pkt)
         stats = stream.get_audio_stats()
         pending = stats.get("jitter_buffer_pending_packets", 0)
@@ -109,17 +118,24 @@ async def test_audio_stress_slow_consumer_jitter_bounded(clock: VirtualClock) ->
 
     await stream.start_rx(slow_callback)
     try:
-        # The bounded run duration now passes on the virtual clock: every
-        # parked 1 s receive timeout fires from elapse, nothing waits wall time.
-        await clock.elapse(run_duration_s)
+        # Unpaced polling: delivery needs only loop turns (the backlog is
+        # pre-queued, no timer gates it), and ~2 loop passes per packet would
+        # take ~8 s of default 10 ms poll sleeps against a 5 s bound.
+        # interval=0 pumps loop turns without real-time pacing; the 5 s
+        # deadline below stays the bound for a stuck run.
         await await_until(
             lambda: len(received) >= num_packets,
             timeout=5.0,
+            interval=0,
             description="all stress packets delivered",
         )
     finally:
         await stream.stop_rx()
 
+    assert clock.now - started_at >= run_duration_s, (
+        f"Slow-consumer work under observation too short: "
+        f"consumed={clock.now - started_at:.3f}s, bound={run_duration_s:.3f}s"
+    )
     assert max_pending_seen <= max_pending_cap, (
         f"Jitter buffer pending grew beyond cap: max_seen={max_pending_seen}, cap={max_pending_cap}"
     )
