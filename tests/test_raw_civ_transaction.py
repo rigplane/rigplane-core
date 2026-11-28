@@ -529,7 +529,17 @@ async def test_authoritative_ptt_read_waits_out_its_own_refusal(
 
     started = virtual_clock()
     task = asyncio.ensure_future(radio._request_authoritative_ptt_read(11, observer))
-    await virtual_clock.elapse(radio._civ_get_timeout + 0.05)
+    # Stop short of the answer deadline: the refusal aimed at this read is
+    # an orphan (the read owns no NAK waiter), so the read must still be
+    # waiting even though the refusal has already reached the tracker. A
+    # regression that fails fast on the refusal -- or that shortens the
+    # answer window -- completes the task before the deadline and fails
+    # the pending check below.
+    await virtual_clock.elapse(radio._civ_get_timeout - 0.01)
+    assert not task.done()
+    assert radio._civ_request_tracker.snapshot_stats()["ack_orphans"] >= 1
+    # Cross the deadline: the read spends its whole answer window, then fails.
+    await virtual_clock.elapse(0.02)
     with pytest.raises(asyncio.TimeoutError):
         await task
 
