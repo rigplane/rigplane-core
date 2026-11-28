@@ -31,6 +31,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
@@ -111,15 +112,27 @@ async def _managed_civ_web(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("entry", ["http", "commands", "websocket"])
 async def test_force_off_mid_send_answers_command_cancelled(
-    tmp_path: Path, entry: str
+    tmp_path: Path, entry: str, virtual_clock: VirtualClock
 ) -> None:
     async with _managed_civ_web(tmp_path) as s:
+        sent_before = len(s.fake.frame_bauds)
         sending = asyncio.create_task(_OUTCOME[entry](s.port, TEXT))
-        await asyncio.wait_for(s.table.holding.wait(), 5)
-        # The second frame goes out and waits for its ACK.
-        await asyncio.sleep(0.1)
+        await await_until(
+            s.table.holding.is_set,
+            timeout=5,
+            description="first CW frame to reach the fake",
+        )
+        # The second frame goes out and waits for its ACK: the fake went
+        # quiet in the first frame's lookup, so the frame is accepted but
+        # never answered (frame_bauds still counts every inbound frame).
+        await await_until(
+            lambda: len(s.fake.frame_bauds) >= sent_before + 2,
+            timeout=5,
+            description="second CW frame to reach the fake",
+        )
         assert not sending.done()
         status, body = await _request(
             s.port,
@@ -129,7 +142,12 @@ async def test_force_off_mid_send_answers_command_cancelled(
         )
         assert status == 202, body
         expected = _ended_unsent(entry, "force_off", ABORTED)
-        assert await asyncio.wait_for(sending, 15) == expected
+        await await_until(
+            sending.done,
+            timeout=15,
+            description="cancelled send to answer command_cancelled",
+        )
+        assert sending.result() == expected
         # Only the first frame was answered; the send never completed.
         assert s.table.payloads == [b"A" * 30]
         assert s.fake.ptt is False
