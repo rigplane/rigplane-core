@@ -111,7 +111,7 @@ async def test_lines_run_as_the_session_and_each_reply_is_one_message(
     # One message, several lines: CRLF, a blank line, no final newline.
     ws.inbox.put_nowait((WS_OP_TEXT, b"f\r\n\nf"))
     await await_until(
-        lambda: len(ws.sent) == 2, timeout=10.0, description="both replies sent"
+        lambda: len(ws.sent) == 2, timeout=2.0, description="both replies sent"
     )
     assert ws.sent == ["14074000\n", "14074000\n"]
     owners = [call.kwargs["session_id"] for call in handler.execute.call_args_list]
@@ -150,7 +150,7 @@ async def test_close_releases_the_session_tx_only_after_the_channels_own_key(
     ws.inbox.put_nowait((WS_OP_TEXT, lines.encode()))
     await await_until(
         lambda: len(ws.sent) == len(lines.split("\n")),
-        timeout=10.0,
+        timeout=2.0,
         description="every line answered",
     )
     ws.inbox.put_nowait(None)
@@ -274,7 +274,7 @@ async def test_one_channel_per_session_and_max_clients_refuse(
     first_run = _channel(server, first)
     await await_until(
         lambda: _OWNER in server._channel_owners,  # noqa: SLF001
-        timeout=10.0,
+        timeout=2.0,
         description="the first channel registers",
     )
 
@@ -286,7 +286,7 @@ async def test_one_channel_per_session_and_max_clients_refuse(
     other_run = _channel(server, other, "controller-session-fedcba9876543210")
     await await_until(
         lambda: len(server._client_tasks) == 2,  # noqa: SLF001
-        timeout=10.0,
+        timeout=2.0,
         description="both channels run",
     )
     over_cap = _FakeWs()
@@ -314,7 +314,7 @@ async def test_cancelled_channel_releases_and_stays_cancelled(
     run = _channel(server, ws)
     ws.inbox.put_nowait((WS_OP_TEXT, b"T 1"))
     await await_until(
-        lambda: len(ws.sent) == 1, timeout=10.0, description="the key is answered"
+        lambda: len(ws.sent) == 1, timeout=2.0, description="the key is answered"
     )
     await virtual_clock.elapse(0)
     run.cancel()
