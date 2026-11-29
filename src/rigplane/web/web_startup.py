@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
 from ..core.acquisition_scheduler import (
+    AcquisitionQuery,
     AcquisitionScheduler,
     DeclaredCommandDefect,
     resolve_available_when,
@@ -41,6 +42,7 @@ from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
 )
+from ..runtime.selected_read_fallback import SelectedReadFallback, query_wire_text
 from ..startup_abort import StartupAbortReason, startup_abort_reason_token
 from ..startup_checks import assert_radio_startup_ready
 from .discovery import DiscoveryResponder, RadioInfo  # noqa: TID251
@@ -473,31 +475,30 @@ def _serve_without_port(server: WebServer) -> None:
     )
 
 
-def _startup_path_command(server: WebServer, path: FieldPath) -> str:
-    """Return the CI-V wire form the radio would read *path* with.
+def _startup_path_query(server: WebServer, path: FieldPath) -> AcquisitionQuery | None:
+    """Return the query the radio would read *path* with, or ``None``.
 
     Reuses :func:`acquisition_query_resolver_for_profile` — the single
     path-to-query mapping the poller's executor already reads through —
-    over the radio's own profile, so the defect names the exact command
-    the radio never answered. Radios without a resolvable profile (no
-    ``_profile``, or no declared getter for the path) get an empty
-    command.
+    over the radio's own profile. Radios without a resolvable profile (no
+    ``_profile``, or no declared getter for the path) get ``None``.
     """
 
     profile = getattr(server._radio, "_profile", None)
     if not isinstance(profile, RadioProfile):
-        return ""
-    query = acquisition_query_resolver_for_profile(profile)(path)
-    if query is None:
-        return ""
-    if query.receiver is not None:
-        parts = [f"29 {query.receiver:02X}", f"{query.command:02X}"]
-    else:
-        parts = [f"{query.command:02X}"]
-    if query.sub is not None:
-        parts.append(f"{query.sub:02X}")
-    parts.extend(f"{byte:02X}" for byte in query.data)
-    return " ".join(parts)
+        return None
+    return acquisition_query_resolver_for_profile(profile)(path)
+
+
+def _startup_path_command(server: WebServer, path: FieldPath) -> str:
+    """Return the CI-V wire form the radio would read *path* with.
+
+    The defect names the exact command the radio never answered; empty when
+    :func:`_startup_path_query` has none.
+    """
+
+    query = _startup_path_query(server, path)
+    return "" if query is None else query_wire_text(query)
 
 
 def _record_critical_startup_defect(
@@ -531,6 +532,17 @@ def _record_critical_startup_defect(
             f"{_STARTUP_GATE_CRITICAL_ATTEMPTS} failed reads of its "
             f"request group"
         )
+    fallback_command = ""
+    fallback = getattr(server._radio, "_selected_read_fallback", None)
+    if isinstance(fallback, SelectedReadFallback):
+        # MOR-5004: name the plain read too when it was tried, and add the
+        # profile's firmware hint when the selected-VFO read stayed silent.
+        plain = fallback.used_for(path)
+        if plain is not None:
+            fallback_command = query_wire_text(plain)
+        note = fallback.firmware_note(_startup_path_query(server, path))
+        if note and reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED:
+            detail = f"{detail}; {note.rstrip('.')}"
     defect = DeclaredCommandDefect(
         label="startup gate",
         paths=(path,),
@@ -538,6 +550,7 @@ def _record_critical_startup_defect(
         frame="",
         detail=detail,
         reason_code=reason_code,
+        fallback_command=fallback_command,
     )
     scheduler.record_startup_defect(defect)
 

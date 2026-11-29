@@ -93,6 +93,8 @@ from rigplane.profiles import (
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
+    SELECTED_VFO_READ_FALLBACK_PAIRS,
+    SelectedVfoReadFallback,
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
@@ -932,6 +934,9 @@ class RigConfig:
     power_on_by_command: PowerOnByCommandByTransport = field(
         default_factory=PowerOnByCommandByTransport
     )
+    # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; see
+    # ``SelectedVfoReadFallback``.
+    selected_vfo_read_fallback: SelectedVfoReadFallback | None = None
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
@@ -1197,6 +1202,7 @@ class RigConfig:
             min_watts=self.min_watts,
             power_write_quantum=self.power_write_quantum,
             power_on_by_command=self.power_on_by_command,
+            selected_vfo_read_fallback=self.selected_vfo_read_fallback,
             att_values=self.att_values,
             att_labels=self.att_labels,
             pre_values=self.pre_values,
@@ -2841,6 +2847,61 @@ def _parse_power_on_by_command(
     return PowerOnByCommandByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
+
+
+def _parse_selected_vfo_read_fallback(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    protocol_type: str,
+    commands: dict[str, CommandSpec],
+) -> SelectedVfoReadFallback | None:
+    """Parse ``[vfo.selected_vfo_read_fallback]`` (MOR-5004).
+
+    Absent: ``None``. Otherwise each key is a selected-VFO getter and its
+    value the plain getter that may stand in for it; only the pairs in
+    ``SELECTED_VFO_READ_FALLBACK_PAIRS`` are allowed, both getters must be
+    declared CI-V commands, and ``firmware_note`` is optional plain text.
+    """
+    where = f"{filename}: [vfo.selected_vfo_read_fallback]"
+    raw = vfo.get("selected_vfo_read_fallback")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table")
+    if protocol_type != "civ":
+        raise RigLoadError(f"{where} needs a CI-V profile")
+    _reject_unknown_keys(
+        filename,
+        "[vfo.selected_vfo_read_fallback]",
+        raw,
+        frozenset(SELECTED_VFO_READ_FALLBACK_PAIRS)
+        | {_SELECTED_VFO_READ_FALLBACK_NOTE},
+    )
+    note = raw.get(_SELECTED_VFO_READ_FALLBACK_NOTE, "")
+    if not isinstance(note, str):
+        raise RigLoadError(
+            f"{where}.{_SELECTED_VFO_READ_FALLBACK_NOTE} must be a string"
+        )
+    reads: list[tuple[str, str]] = []
+    for primary, allowed in SELECTED_VFO_READ_FALLBACK_PAIRS.items():
+        if primary not in raw:
+            continue
+        fallback = raw[primary]
+        if fallback != allowed:
+            raise RigLoadError(
+                f"{where}.{primary} must be {allowed!r}, got {fallback!r}"
+            )
+        for name in (primary, fallback):
+            if not isinstance(commands.get(name), CivCommandSpec):
+                raise RigLoadError(f"{where}.{primary} needs the CI-V command {name}")
+        reads.append((primary, fallback))
+    if not reads:
+        raise RigLoadError(f"{where} names no read")
+    return SelectedVfoReadFallback(reads=tuple(reads), firmware_note=note.strip())
+
+
 # KM P1 is one digit, keyer memory channel 1-5 (FTX-1 CAT 2508-C printed p.17).
 _YAESU_KEYER_MEMORY_CHANNELS = range(1, 6)
 # KM P2 stores up to 50 characters (FTX-1 CAT 2508-C printed p.17).
@@ -4402,6 +4463,9 @@ def load_rig(path: Path) -> RigConfig:
         state_acquisition=state_acquisition,
         has_lan=bool(radio["has_lan"]),
     )
+    selected_vfo_read_fallback = _parse_selected_vfo_read_fallback(
+        filename, vfo, protocol_type=protocol_type, commands=commands
+    )
     tx_policy = _parse_tx_policy(filename, data.get("tx_policy"))
     iq_lan = _parse_iq_lan(filename, data.get("iq_lan"))
     expected_identity_ids = _parse_identity(filename, data.get("identity"))
@@ -4471,6 +4535,7 @@ def load_rig(path: Path) -> RigConfig:
         min_watts=min_watts,
         power_write_quantum=power_write_quantum,
         power_on_by_command=power_on_by_command,
+        selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         tx_receiver_rule=tx_receiver_rule,
