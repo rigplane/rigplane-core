@@ -47,6 +47,7 @@
   } from '../../lib/runtime/scope-view';
   import { ScopeRenderScheduler } from '../../lib/canvas/scope-render-scheduler';
   import { CanvasSurface } from '../../lib/canvas/canvas-surface.svelte';
+  import { bindPanoramaSnapshotSource, type PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
   import { getStageScale } from '../../primitives/stage/stage-scale';
   import { followScopePreset, scopeOverlayTargets, scopePresets, type ScopePreset } from '../../lib/runtime/scope-presets';
   import SpectrumZoomOverlay from './SpectrumZoomOverlay.svelte';
@@ -196,6 +197,7 @@
   // frame with retained pixels stays live content (SDR TX freeze).
   let scopeContentState = $derived(frameGeometry?.outOfRange === true && frameGeometry.hasPixels === false
     ? 'out-of-range' as const : undefined);
+  let waterfallHidden = $derived(managedUnavailable || scopeContentState === 'out-of-range');
   // R53: the sample plane (window, mode, coverage) clears when the trace is
   // not live; the geometry store itself keeps the last facts for the store's
   // own consumers.
@@ -240,6 +242,8 @@
   let colorScheme = $state<ColorSchemeName>('classic');
   let spectrumPush: ((data: Uint8Array, token?: TraceToken | null) => void) | null = null;
   let waterfallPush: ((data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) | null = null;
+  let spectrumSnapshot: (() => PanoramaLayer | null) | null = null;
+  let waterfallSnapshot: (() => PanoramaLayer | null) | null = null;
   const traceCandidate = import.meta.env.VITE_SCOPE_TRACE_CANDIDATE === '1';
   let trace: ScopeRenderTrace | null = $state(null);
   let traceStatus: 'idle' | TraceStatus = $state('idle');
@@ -332,7 +336,16 @@
     }
   }
 
+  // MOR-5011: the panes as shown, spectrum above waterfall; a hidden pane
+  // is left out.
+  const unbindPanoramaSnapshot = bindPanoramaSnapshotSource({
+    receiver: () => scopeSubscriptionValue.receiver,
+    layers: () => [spectrumSnapshot?.() ?? null, waterfallHidden ? null : waterfallSnapshot?.() ?? null]
+      .filter((layer): layer is PanoramaLayer => layer !== null),
+  });
+
   onDestroy(() => {
+    unbindPanoramaSnapshot();
     unsubscribeTrace?.();
     trace?.dispose();
     panoramaScheduler.dispose();
@@ -1962,7 +1975,7 @@
           ? runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware')
             .latest(scopeSlotKey(geometry.sourceId, geometry.receiver)) : null;
         if (frame?.pixels) fn(frame.pixels);
-      }} {colorScheme} />
+      }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} />
       {/if}
       {#if scopeTraceLive && scopeContentState !== 'out-of-range'}
       {#each coverageHatched as hatched (hatched.reason + hatched.start)}
@@ -2026,11 +2039,12 @@
     <div class="waterfall-scale"></div>
     <div class="waterfall-content" class:panning={dragging} class:draggable={canPan} bind:this={waterfallContent} onpointerdown={handleDragStart} onlostpointercapture={handleDragLostCapture} role="presentation">
       {#key runtime.state?.providerGeneration}
-      <div class="waterfall-history" style:visibility={managedUnavailable || scopeContentState === 'out-of-range' ? 'hidden' : 'visible'} aria-hidden={managedUnavailable || scopeContentState === 'out-of-range'}>
+      <div class="waterfall-history" style:visibility={waterfallHidden ? 'hidden' : 'visible'} aria-hidden={waterfallHidden}>
         <WaterfallCanvas
           options={waterfallOptions}
           trace={traceStatus === 'recording' ? trace : null}
           onFreqClick={audioFft || managedUnavailable ? undefined : handleTune}
+          onRegisterSnapshot={(fn) => { waterfallSnapshot = fn; }}
           onRegisterPush={(fn) => {
             // MOR-4206: backlog handling is consolidated into the canvas's
             // latest-wins rAF pump — every delivery reaches the pump

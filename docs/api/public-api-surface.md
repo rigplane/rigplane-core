@@ -286,6 +286,25 @@ Level requests in MUTE are refused; mode changes remain available.
 Mode changes retain the UI's mute/unmute and resource-demand behavior;
 these booleans do not acknowledge radio completion.
 
+`getPanoramaSnapshot(options?)` was added within v3 without a version change,
+so an extension feature-detects it (`typeof host.getPanoramaSnapshot ===
+'function'`). It serves a local extension (for example a Pro panel) that
+needs a picture of the panorama. It resolves to `{ blob, width, height,
+capturedAt, receiver? }`: the spectrum pane above the waterfall at their
+on-screen proportions, scaled down to `options.maxWidth` (default 1024, never
+upscaled) and encoded as `options.format` (`image/jpeg`, the default, or
+`image/png`). `capturedAt` is the ISO 8601 readback time; `receiver` is the
+receiver index the panorama shows and is omitted for audio FFT and SDR
+sources. The first mounted panorama with a visible pane is captured; a hidden
+pane is left out. The picture holds what the panes paint on their canvases —
+the spectrum trace with its grid, passband and tune marker. Overlays drawn as
+page elements (band plan, DX spots, the waterfall passband shading and status
+banners) are not in it. The promise never rejects: no visible panorama,
+invalid options, a failed readback or a failed encode resolve to `null` with a
+`console.warn` whose first argument is `panorama_snapshot.<reason>`
+(`no_panorama`, `invalid_options`, `capture_failed`, `encode_failed`). These
+paths are exercised by `frontend/src/lib/canvas/__tests__/panorama-snapshot.test.ts`.
+
 The embedding host can supply report, language and health controls using the exported
 `LocalExtensionHostDeclaration` from `local-extensions/host-ui.ts`:
 

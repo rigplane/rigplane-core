@@ -12,6 +12,10 @@ import {
   type HostSnapshot, type ListeningSnapshot,
 } from './host-ui';
 import { readListeningSnapshot } from './host-listening';
+import {
+  capturePanoramaSnapshot, type PanoramaSnapshot, type PanoramaSnapshotOptions,
+} from '../canvas/panorama-snapshot';
+export type { PanoramaSnapshot, PanoramaSnapshotOptions } from '../canvas/panorama-snapshot';
 export type { HostSnapshot, ListeningSnapshot, LocalExtensionHostDeclaration } from './host-ui';
 import {
   resetLocalExtensionKeyboardScope,
@@ -52,6 +56,12 @@ export interface LocalExtensionHostApiV3 extends Omit<LocalExtensionHostApiV2, '
   setListeningMode(mode: ListeningSnapshot['mode']): boolean;
   setListeningLevel(level: number): boolean;
   subscribeListening(handler: (snapshot: Readonly<ListeningSnapshot>) => void): () => void;
+  /**
+   * A still picture of the visible panorama, spectrum above waterfall. Resolves
+   * to null when no panorama is visible or the capture fails; never rejects.
+   * Added within v3: feature-detect it before calling.
+   */
+  getPanoramaSnapshot(options?: PanoramaSnapshotOptions): Promise<PanoramaSnapshot | null>;
 }
 
 export interface LocalExtensionHostDependencies {
@@ -119,6 +129,7 @@ export function createLocalExtensionHostApi(
     subscribeHostSnapshot,
     getListening,
     subscribeListening,
+    getPanoramaSnapshot: (options) => capturePanoramaSnapshot(options),
     setListeningMode(mode) {
       const listening = getListening();
       if (!listening.enabled || !['local', 'live', 'mute'].includes(mode)) return false;

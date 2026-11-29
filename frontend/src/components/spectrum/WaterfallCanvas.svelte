@@ -14,15 +14,18 @@
   import { ScopeRenderScheduler } from '../../lib/canvas/scope-render-scheduler';
   import { getStageScale } from '../../primitives/stage/stage-scale';
   import type { ScopeRenderTrace, TraceToken } from '../../lib/runtime/scope-render-trace';
+  import type { PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
 
   interface Props {
     options?: WaterfallOptions;
     onFreqClick?: (hz: number) => void;
     trace?: ScopeRenderTrace | null;
     onRegisterPush?: (fn: (data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) => void;
+    /** Receives the panorama-snapshot reader of this pane (MOR-5011). */
+    onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
 
-  let { options = defaultWaterfallOptions, onFreqClick, onRegisterPush, trace = null }: Props = $props();
+  let { options = defaultWaterfallOptions, onFreqClick, onRegisterPush, onRegisterSnapshot, trace = null }: Props = $props();
 
   let canvas: HTMLCanvasElement;
   let renderer: WaterfallRenderer | null = null;
@@ -127,6 +130,14 @@
     },
   };
 
+  function snapshot(): PanoramaLayer | null {
+    if (!renderer || !surface.visible || !surface.sized) return null;
+    try {
+      const frame = renderer.snapshot();
+      return frame ? { width: frame.width, height: frame.height, images: [frame] } : null;
+    } catch (error) { failed(error); return null; }
+  }
+
   function contextLost(event: Event): void {
     event.preventDefault(); restorationView = renderer?.paintedView ?? null;
     failed(new WaterfallRenderError());
@@ -167,6 +178,7 @@
     initializeRenderer();
     rendererReady = true;
     onRegisterPush?.(directPush);
+    onRegisterSnapshot?.(snapshot);
     return () => {
       canvas.removeEventListener('webglcontextlost', contextLost);
       canvas.removeEventListener('webglcontextrestored', initializeRenderer);

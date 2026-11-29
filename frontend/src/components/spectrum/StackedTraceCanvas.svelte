@@ -11,6 +11,7 @@
   import { stackedTraceTunables } from '../../lib/renderers/stacked-trace-geometry';
   import { setStackedTraceSettings, stackedTraceSettings } from '../../lib/stores/stacked-trace.svelte';
   import { t } from '$lib/i18n';
+  import type { PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
 
   interface Props {
     options: SpectrumOptions;
@@ -21,9 +22,11 @@
     trace?: ScopeRenderTrace | null;
     /** The browser gave no usable WebGL2 context; the host falls back to the flat view. */
     onUnavailable: () => void;
+    /** Receives the panorama-snapshot reader of this view (MOR-5011). */
+    onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
 
-  let { options, colorScheme, surface, onRegisterPush, onUnavailable, trace = null }: Props = $props();
+  let { options, colorScheme, surface, onRegisterPush, onUnavailable, onRegisterSnapshot, trace = null }: Props = $props();
 
   let scene: HTMLCanvasElement;
   let chrome: HTMLCanvasElement;
@@ -152,6 +155,15 @@
     scheduler.wake('size');
   }
 
+  /** The scene read back in this task, with the chrome canvas above it. */
+  function snapshot(): PanoramaLayer | null {
+    if (!renderer || !surface.visible || !surface.sized) return null;
+    try {
+      const frame = renderer.snapshot(performance.now());
+      return frame ? { width: frame.width, height: frame.height, images: [frame, chrome] } : null;
+    } catch (error) { failed(error); return null; }
+  }
+
   /** A lost context ends the view like any other renderer failure. */
   function contextLost(): void {
     failed(new StackedTraceRenderError());
@@ -170,6 +182,7 @@
     paintChrome();
     const stopSize = surface.onSizeChanged(() => { paintChrome(); scheduler.wake('size'); });
     onRegisterPush(push);
+    onRegisterSnapshot?.(snapshot);
     return () => {
       scene.removeEventListener('webglcontextlost', contextLost);
       unbindScene(); unbindChrome(); stopSize();
