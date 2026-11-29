@@ -149,6 +149,22 @@ def test_link_cutting_and_calibration_commands_are_forbidden(name: str) -> None:
     assert command_metadata(name).effect_class is EffectClass.FORBIDDEN
 
 
+@pytest.mark.parametrize(
+    ("name", "effect"),
+    [
+        ("set_powerstat", EffectClass.POWER),
+        ("set_rf_power", EffectClass.POWER),
+        ("set_power", EffectClass.POWER),
+        ("set_drive_gain", EffectClass.POWER),
+        ("set_scope_span", EffectClass.FORBIDDEN),
+        ("stop_cw_text", EffectClass.SWITCH),
+        ("cw_auto_tune", EffectClass.SWITCH),
+    ],
+)
+def test_pinned_effect_classes(name: str, effect: EffectClass) -> None:
+    assert command_metadata(name).effect_class is effect
+
+
 def test_value_dependent_keying_matches_starts_transmission() -> None:
     """Every non-forbidden command keys only for its published values.
 

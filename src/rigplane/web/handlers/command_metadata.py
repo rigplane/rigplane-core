@@ -25,7 +25,8 @@ State field
 
 Effect class
     ``read`` reads without changing the radio; ``switch`` changes an
-    operating control; ``power`` switches the radio on or off;
+    operating control; ``power`` switches the radio on or off or changes
+    the transmitted power (RF power, drive gain);
     ``radio_write`` stores configuration or memory contents in the radio;
     ``forbidden`` is for commands a client must not send on its own:
     commands that start a transmission, commands that can cut the control
@@ -202,8 +203,10 @@ def _dataclass_params(cls: type[Any]) -> tuple[CommandParam, ...]:
     return tuple(params)
 
 
+# ``set_power`` is the backward-compatible alias of ``set_rf_power``: both
+# names reach the same ``SetPower`` write (``control.py: _enqueue_rc_power``).
 _RF_POWER = _cmd(
-    _SWITCH,
+    _POWER,
     _p("level", "number"),
     _p("level_unit", "normalized-unit", required=False),
     state="powerLevel",
@@ -284,7 +287,7 @@ _TABLE: dict[str, CommandMetadata] = {
     "set_rf_power": _RF_POWER,
     "set_power": _RF_POWER,
     "set_powerstat": _on(_POWER, state="powerOn"),
-    "set_drive_gain": _int("level", state="driveGain"),
+    "set_drive_gain": _int("level", _POWER, state="driveGain"),
     # Receiver DSP.
     "set_nb": _on_rx("nb"),
     "set_nr": _on_rx("nr"),
@@ -358,7 +361,10 @@ _TABLE: dict[str, CommandMetadata] = {
     "set_scope_rbw": _int("rbw", state="scopeControls.rbw"),
     "set_scope_dual": _cmd(_SWITCH, _p("dual", "boolean"), state="scopeControls.dual"),
     "set_scope_mode": _int("mode", state="scopeControls.mode"),
-    # The server always refuses it: the span is a per-client scope view.
+    # Always refused: ``_enqueue_rc_scope`` raises ``CommandUnsupportedError``
+    # before anything is queued, because the span is a per-client scope view
+    # set through a scope follow subscription. It never keys and never cuts
+    # the link; it is forbidden only because no request can succeed.
     "set_scope_span": _int("span", _FORBIDDEN, state="scopeControls.span"),
     "set_scope_speed": _int("speed", state="scopeControls.speed"),
     "set_scope_ref": _int("ref", state="scopeControls.refDb"),
@@ -458,6 +464,9 @@ _TABLE: dict[str, CommandMetadata] = {
     ),
     "send_cw_text": _cmd(_FORBIDDEN, _p("text", "string")),
     "stop_cw_text": _cmd(_SWITCH),
+    # Reads RX audio through an FFT tap (``runtime/cw_auto_tuner.py`` has no
+    # radio access) and at most queues one ``SetFreq`` on the active
+    # receiver (``control.py: ControlHandler._cw_auto_tune``): it never keys.
     "cw_auto_tune": _cmd(_SWITCH),
     # Reads.
     "get_af_mute": _cmd(_READ, _rx(required=False)),

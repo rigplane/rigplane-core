@@ -1017,7 +1017,7 @@
       "state_field": "{receiver}.digiselShift"
     },
     "set_drive_gain": {
-      "effect_class": "switch",
+      "effect_class": "power",
       "params": [
         {
           "kind": "integer",
@@ -1548,7 +1548,7 @@
       "state_field": "{receiver}.pbtOuter"
     },
     "set_power": {
-      "effect_class": "switch",
+      "effect_class": "power",
       "params": [
         {
           "kind": "number",
@@ -1704,7 +1704,7 @@
       "state_field": "{receiver}.rfGain"
     },
     "set_rf_power": {
-      "effect_class": "switch",
+      "effect_class": "power",
       "params": [
         {
           "kind": "number",
