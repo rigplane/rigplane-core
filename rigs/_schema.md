@@ -741,22 +741,25 @@ These optional sections provide detailed configuration for specific capabilities
 
 ### `[power]` `power_on_by_command`
 
-How a client can turn the radio on by command (MOR-5021), published as
-`powerOnByCommand` in `GET /api/v1/capabilities`. One of:
+Whether a power-on command turns the radio back on, per control transport
+(MOR-5021): an inline table `{ serial = "...", lan = "..." }`, published as
+`powerOnByCommand` (active transport) and `powerOnByCommandByTransport` in
+`GET /api/v1/capabilities`. Values:
 
-- `"supported"`: the power-on command alone turns the radio on;
-- `"wake_preamble"`: CI-V `power_on` (0x18 0x01); on a serial link, while the
-  radio does not answer, Core sends a run of FE bytes sized by the baud rate
-  ahead of the frame so a sleeping radio can wake
-  (`backends/_icom_serial_base.py: icom_civ_wake_preamble_fe_count`);
-- `"unsupported"` (the default when absent): Core cannot power the radio on.
+- `"from_standby"`: the command turns the radio back on, but only from
+  standby: the radio stays powered and its control link (USB serial port,
+  LAN server) stays up after power-off. On radios with a "Power OFF Setting
+  (for Remote Control)" menu (IC-7610, IC-9700) LAN power-on also needs that
+  menu set to Standby;
+- `"unsupported"`: the radio cannot be turned back on by command (for
+  example an IC-7300, whose USB serial port goes away when it is off).
 
-Every shipped profile declares it. Any other value is a load error. A value
-other than `"unsupported"` needs the `power_control` capability, a writable
-power-on command (CI-V `power_on`, CAT `set_powerstat`) and
-`global.tx_state.power_on` not listed in `[state_acquisition.capabilities]`
-`unsupported`; `"wake_preamble"` also needs a CI-V profile. See
-`profiles/rig_loader.py: _parse_power_on_by_command`.
+A transport left out, or the whole key left out, is `"unsupported"`. Every
+shipped profile declares it. Any other key or value is a load error.
+`"from_standby"` needs the `power_control` capability, a writable power-on
+command (CI-V `power_on`, CAT `set_powerstat`) and `global.tx_state.power_on`
+not listed in `[state_acquisition.capabilities]` `unsupported`; `lan` also
+needs `has_lan = true`. See `profiles/rig_loader.py: _parse_power_on_by_command`.
 
 ### `[iq_lan]`
 

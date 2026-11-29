@@ -49,7 +49,7 @@ address = 0xA4
 [power]
 # Power-on by command (MOR-5021): no power_on command (power_control is the
 # RF-power level only) and global.tx_state.power_on is unsupported.
-power_on_by_command = "unsupported"
+power_on_by_command = { serial = "unsupported" }
 
 [audio]
 # The Xiegu X6200 exposes a standard mono USB Audio Class CODEC (C-Media

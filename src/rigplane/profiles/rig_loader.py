@@ -89,6 +89,7 @@ from rigplane.profiles import (
     MeterCalibrationPoint,
     ModeEntry,
     PowerOnByCommand,
+    PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
@@ -928,7 +929,9 @@ class RigConfig:
     # other power facts. ``None`` for every radio that declares none.
     power_write_quantum: PowerWriteQuantum | None = None
     # MOR-5021: ``[power].power_on_by_command``; see ``PowerOnByCommand``.
-    power_on_by_command: PowerOnByCommand = "unsupported"
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport
+    )
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
@@ -2769,6 +2772,9 @@ def _is_writable(spec: CommandSpec | None, protocol_type: str) -> bool:
     return isinstance(spec, CatCommandSpec) and spec.write is not None
 
 
+_POWER_ON_TRANSPORTS = ("serial", "lan")
+
+
 def _parse_power_on_by_command(
     filename: str,
     power_section: Any,
@@ -2777,47 +2783,62 @@ def _parse_power_on_by_command(
     commands: dict[str, CommandSpec],
     features: list[str],
     state_acquisition: RadioAcquisitionProfile | None,
-) -> PowerOnByCommand:
+    has_lan: bool,
+) -> PowerOnByCommandByTransport:
     """Parse ``[power].power_on_by_command`` (MOR-5021).
 
-    A closed value set: an unknown value is a load error. Absent means
-    ``unsupported``. A value other than ``unsupported`` must agree with the
-    profile's other power-on facts, so the two can never disagree: the
-    ``power_control`` capability, a writable power-on command (CI-V
-    ``power_on``, CAT ``set_powerstat``) and ``global.tx_state.power_on``
-    not marked unsupported in ``[state_acquisition.capabilities]``.
-    ``wake_preamble`` is the CI-V serial mechanism, so it needs a CI-V
-    profile. The other direction stays open on purpose: a radio may bind a
-    power command and still not be powered on by it from off.
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out is ``unsupported``, and so is the whole table when
+    absent. A closed value set: an unknown key or value is a load error.
+    ``from_standby`` must agree with the profile's other power-on facts, so
+    they can never disagree: the ``power_control`` capability, a writable
+    power-on command (CI-V ``power_on``, CAT ``set_powerstat``) and
+    ``global.tx_state.power_on`` not marked unsupported in
+    ``[state_acquisition.capabilities]``; ``lan`` needs ``has_lan``. The other
+    direction stays open on purpose: a radio may bind the command and still
+    not come back on by it (a radio whose USB port goes away when it is off).
     """
-    raw: Any = "unsupported"
-    if isinstance(power_section, dict):
-        raw = power_section.get("power_on_by_command", "unsupported")
     where = f"{filename}: [power].power_on_by_command"
-    if not isinstance(raw, str) or raw not in VALID_POWER_ON_BY_COMMAND:
-        raise RigLoadError(
-            f"{where} must be one of {sorted(VALID_POWER_ON_BY_COMMAND)}, got {raw!r}"
-        )
-    value = cast(PowerOnByCommand, raw)
-    if value == "unsupported":
-        return value
-    if "power_control" not in features:
-        raise RigLoadError(f"{where} = {value!r} requires the power_control capability")
-    command = "power_on" if protocol_type == "civ" else "set_powerstat"
-    if not _is_writable(commands.get(command), protocol_type):
-        raise RigLoadError(f"{where} = {value!r} requires a writable {command} command")
-    if (
-        state_acquisition is not None
-        and state_acquisition.capability_for(_POWER_ON_STATE_PATH).availability
-        is FieldAvailability.UNSUPPORTED
-    ):
-        raise RigLoadError(
-            f"{where} = {value!r} contradicts [state_acquisition.capabilities]"
-            f".unsupported {_POWER_ON_STATE_PATH}"
-        )
-    if value == "wake_preamble" and protocol_type != "civ":
-        raise RigLoadError(f"{where} = 'wake_preamble' requires a CI-V profile")
-    return value
+    raw: Any = {}
+    if isinstance(power_section, dict):
+        raw = power_section.get("power_on_by_command", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename, "[power].power_on_by_command", raw, frozenset(_POWER_ON_TRANSPORTS)
+    )
+    values: dict[str, PowerOnByCommand] = {}
+    for transport in _POWER_ON_TRANSPORTS:
+        value = raw.get(transport, "unsupported")
+        key = f"{where}.{transport}"
+        if not isinstance(value, str) or value not in VALID_POWER_ON_BY_COMMAND:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_POWER_ON_BY_COMMAND)}, got {value!r}"
+            )
+        values[transport] = cast(PowerOnByCommand, value)
+        if value == "unsupported":
+            continue
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        if "power_control" not in features:
+            raise RigLoadError(
+                f"{key} = {value!r} requires the power_control capability"
+            )
+        command = "power_on" if protocol_type == "civ" else "set_powerstat"
+        if not _is_writable(commands.get(command), protocol_type):
+            raise RigLoadError(
+                f"{key} = {value!r} requires a writable {command} command"
+            )
+        if (
+            state_acquisition is not None
+            and state_acquisition.capability_for(_POWER_ON_STATE_PATH).availability
+            is FieldAvailability.UNSUPPORTED
+        ):
+            raise RigLoadError(
+                f"{key} = {value!r} contradicts [state_acquisition.capabilities]"
+                f".unsupported {_POWER_ON_STATE_PATH}"
+            )
+    return PowerOnByCommandByTransport(serial=values["serial"], lan=values["lan"])
 
 
 # KM P1 is one digit, keyer memory channel 1-5 (FTX-1 CAT 2508-C printed p.17).
@@ -4379,6 +4400,7 @@ def load_rig(path: Path) -> RigConfig:
         commands=commands,
         features=features,
         state_acquisition=state_acquisition,
+        has_lan=bool(radio["has_lan"]),
     )
     tx_policy = _parse_tx_policy(filename, data.get("tx_policy"))
     iq_lan = _parse_iq_lan(filename, data.get("iq_lan"))

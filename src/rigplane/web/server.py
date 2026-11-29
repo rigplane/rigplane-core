@@ -89,6 +89,7 @@ from ..core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from ..core.radio_transport import control_transport_of
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
@@ -5112,10 +5113,18 @@ class WebServer:
                     # leaving ``power_on`` undeclared (a level-only profile, see
                     # ``RadioProfile.infers_power_on_from_liveness``).
                     "powerOnCommand": profile.supports_command("power_on"),
-                    # MOR-5021: ``[power].power_on_by_command``: whether and how
-                    # a client can turn the radio on by command. Receivers must
-                    # tolerate values they do not know.
-                    "powerOnByCommand": profile.power_on_by_command,
+                    # MOR-5021: ``[power].power_on_by_command``: whether the
+                    # power-on command turns the radio back on, for the active
+                    # connection's transport and per transport. Unlike
+                    # ``powerOnCommand`` (the command exists) this says it
+                    # works. Receivers treat unknown values as unsupported.
+                    "powerOnByCommand": profile.power_on_by_command.for_transport(
+                        control_transport_of(self._radio)
+                    ),
+                    "powerOnByCommandByTransport": {
+                        "serial": profile.power_on_by_command.serial,
+                        "lan": profile.power_on_by_command.lan,
+                    },
                     "cwText": _serialize_cw_text(profile, self._radio),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": profile.vfo_readback,

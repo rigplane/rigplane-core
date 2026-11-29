@@ -593,7 +593,7 @@ max_power_w = 90  # preliminary vendor spec: 90 W ±1 dB on 50 MHz
 [power]
 # Power-on by command (MOR-5021): no power_on command and global.tx_state.power_on is
 # unsupported.
-power_on_by_command = "unsupported"
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 max_watts = 100
 
 # ── Meter calibration — piecewise-linear lookup, same [meters.<key>] +

@@ -39,7 +39,7 @@ variant = "lab599"
 [power]
 # Power-on by command (MOR-5021): no power on/off command; power_control here is
 # the PC/TP output-power level only.
-power_on_by_command = "unsupported"
+power_on_by_command = { serial = "unsupported" }
 
 [capabilities]
 # NOTE: ``notch`` KEEPS the capability tag but intentionally declares NO

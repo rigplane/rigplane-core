@@ -573,10 +573,10 @@ width_min = 0
 width_max = 255
 
 [power]
-# Power-on by command (MOR-5021): CI-V 0x18 0x01, sent on a serial link
-# behind the baud-keyed FE wake run while the radio does not answer
-# (_icom_serial_base.set_powerstat).
-power_on_by_command = "wake_preamble"
+# Power-on by command (MOR-5021): CI-V 18 01 turns the radio back on only
+# from standby; over LAN also only with "Power OFF Setting (for Remote
+# Control)" = Standby, so the LAN server stays up after power-off.
+power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 max_watts = 100
 
 [modes]
