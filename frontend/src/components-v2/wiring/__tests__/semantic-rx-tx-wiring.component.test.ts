@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
+import { t } from '$lib/i18n';
 import { setLocale, _resetLocale } from '$lib/i18n/store.svelte';
 
 type Snapshot = {
@@ -346,6 +347,34 @@ describe('managed TX intent boundary', () => {
     render();
     expect(q('[data-testid="tx-fault-reset"]')).toBeNull();
     expect(q('[data-testid="tx-fault-reset-blocked"]')).not.toBeNull();
+  });
+
+  // MOR-4978 round 4: a drained TOT cut is a completed, clean release —
+  // the recovery note must not claim recovery is pending once the state
+  // is settled back in RX. The line still names the cut, through the
+  // same `faultMessage` the TX panel uses (the narrow layout's only
+  // sentence since MOR-2816 removed its fault line). Kill-mutation: gate
+  // the recovery note on `phase === 'failed'` alone.
+  it('shows no recovery-pending note for a settled TOT cut, only its sentence', () => {
+    h.snapshot = { ...IDLE, phase: 'failed', fault: 'tot_expired' };
+    render();
+    const recovery = q('[data-testid="tx-fault-recovery"]');
+    expect(recovery).not.toBeNull();
+    expect(recovery!.querySelector('[data-testid="tx-fault-reset-blocked"]')).toBeNull();
+    expect(recovery!.textContent).not.toContain(t('core.rxTx.fault.recoveryPending'));
+    expect(recovery!.querySelector('[data-testid="tx-fault-note"]')?.textContent)
+      .toBe(t('core.toast.txTotExpired'));
+  });
+
+  // The suppression above is the settled state only: while the cut's
+  // release is still in flight, recovery genuinely is pending.
+  it('keeps the recovery-pending note while a TOT cut release is not yet settled', () => {
+    h.snapshot = {
+      ...IDLE, phase: 'failed', fault: 'tot_expired', radioTx: 'on', txRisk: 'confirmed-on',
+    };
+    render();
+    expect(q('[data-testid="tx-fault-reset-blocked"]')).not.toBeNull();
+    expect(q('[data-testid="tx-fault-note"]')).toBeNull();
   });
 
   it('keeps canonical unknown fail-closed without optimistic browser truth', () => {
