@@ -662,8 +662,7 @@ async def _await_initial_state_acquisition(
                 >= _STARTUP_GATE_CRITICAL_ATTEMPTS
             )
             refused = (
-                scheduler.consecutive_refusals(path)
-                >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+                scheduler.consecutive_refusals(path) >= _STARTUP_GATE_CRITICAL_ATTEMPTS
             )
             if not (unanswered or refused):
                 continue
