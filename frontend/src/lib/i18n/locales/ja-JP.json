@@ -19,6 +19,7 @@
   "core.rxTx.holdToTalk": "押している間送信",
   "core.rxTx.fault.reset.action": "TX フォルトを閉じる",
   "core.rxTx.fault.reset.note": "フォルトを消去してキー操作を再度有効にします。送信は行いません。",
+  "core.rxTx.fault.recoveryPending": "TXの回復はサーバー側で保留中です。強制オフは引き続き利用できます。",
   "core.rxTx.fault.reset.blocked": "この TX フォルトはまだ閉じられません: {reason}。無線機が送信機のオフを確認すると閉じられるようになります。",
   "core.rxTx.fault.reset.reason.dekeyPending": "キーオフコマンドは無線機によってまだ確認されていません",
   "core.rxTx.fault.reset.reason.keyHeld": "このセッションがまだキーを押し下げている可能性があります",

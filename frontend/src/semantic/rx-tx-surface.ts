@@ -14,7 +14,7 @@ import { t } from '$lib/i18n';
 import { BLOCKED_REASON_KEY } from '$lib/i18n/blocked-reasons';
 import type { DisabledReason, DisabledReasonCode, RadioViewModel, TxTargetViewModel } from './radio-view-model';
 import { isSourcelessPermitUnknown } from '$lib/utils/tx-permit';
-import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES } from './rx-tx-codes';
+import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, isCompletedCutFault } from './rx-tx-codes';
 
 /**
  * The subset of the managed server projection this surface reads. `fault` stays `string | null`
@@ -150,7 +150,7 @@ export const targetUnknownMessage = (reason: TxTargetUnknownReason): string =>
  * `rx-tx-codes.ts` (MOR-2718) so the page guard's scan can import them;
  * re-exported here to keep this module's surface unchanged.
  */
-export { FAULT_REASON_CODES } from './rx-tx-codes';
+export { FAULT_REASON_CODES, isCompletedCutFault } from './rx-tx-codes';
 export type TxIneligibilityReason = (typeof FAULT_REASON_CODES)[number];
 /**
  * Per-leg catalog keys. Same F4 doctrine as `TARGET_REASON_KEY` above: each
@@ -190,7 +190,7 @@ export function faultMessage(tx: TxAuthoritySnapshot): string {
   if (tx.fault === 'radio_refused') {
     return t('core.toast.txRadioRefused');
   }
-  if (tx.fault === 'tot_expired') {
+  if (isCompletedCutFault(tx.fault)) {
     return t('core.toast.txTotExpired');
   }
   const reasons = faultReasons(tx);
@@ -249,7 +249,12 @@ export function keyBlockedReasons(
   // MOR-1906. A 'failed' phase is a FAULT, not a session — and it blocks on the
   // phase itself, not on `fault` being non-null, so the verdict cannot go
   // missing should a future state ever reach 'failed' without a code.
-  if (tx.fault !== null || tx.phase === 'failed') add('tx-fault');
+  // MOR-4978 round 4. A drained TOT cut (`tot_expired`, see
+  // `isCompletedCutFault` in `rx-tx-codes.ts`) is an informational
+  // completed-cut notice, not a blocking fault: the bench keyed a new
+  // over at once while `lastError` still named the cut. It must not
+  // appear in the key-blocked hint.
+  if (!isCompletedCutFault(tx.fault) && (tx.fault !== null || tx.phase === 'failed')) add('tx-fault');
   if (tx.phase !== 'idle' && tx.phase !== 'failed') add('tx-busy');
   /**
    * MOR-1906. `txRisk` used to collapse into `tx-busy`, which renders as "a TX

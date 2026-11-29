@@ -378,6 +378,7 @@
   "core.rxTx.holdToTalk": "Hold to talk",
   "core.rxTx.fault.reset.action": "Dismiss TX fault",
   "core.rxTx.fault.reset.note": "Clears the fault and re-enables the key. It does not transmit.",
+  "core.rxTx.fault.recoveryPending": "TX recovery is pending on the server. Force Off remains available.",
   "core.rxTx.fault.reset.blocked": "This TX fault cannot be dismissed yet: {reason}. It becomes dismissable once the radio confirms the transmitter is off.",
   "core.rxTx.fault.reset.reason.dekeyPending": "the unkey command has not been confirmed by the radio",
   "core.rxTx.fault.reset.reason.keyHeld": "this session may still be holding the key down",
