@@ -1809,8 +1809,7 @@ class AcquisitionScheduler:
             if mark is not None and mark.retry_at > now:
                 mark.retry_at = now
         logger.info(
-            "acquisition: startup fallback activated for %s "
-            "answering_command=pending",
+            "acquisition: startup fallback activated for %s answering_command=pending",
             path,
         )
         return True

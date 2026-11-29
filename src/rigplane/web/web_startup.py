@@ -247,7 +247,9 @@ def _activate_startup_fallback(
         activate(path)
 
 
-def _clear_startup_gate_state(server: WebServer, scheduler: AcquisitionScheduler) -> None:
+def _clear_startup_gate_state(
+    server: WebServer, scheduler: AcquisitionScheduler
+) -> None:
     clear = getattr(scheduler, "clear_startup_fallbacks", None)
     if callable(clear):
         clear()
@@ -700,6 +702,23 @@ async def _await_initial_state_acquisition(
         blocking = tuple(path for path in outstanding if path not in expired)
         if not blocking:
             break
+        # MOR-2841, decoupled from the attempt budget (MOR-4995): the
+        # silent-port release is checked on every gate pass while a
+        # safety-critical path is still blocking, not only when that
+        # path's failed-read budget is exhausted. Counting only real
+        # sends otherwise delays the decision until after the wider
+        # gate answer window, by which time unrelated auto-answered
+        # reads (identity, scope state) can land in the store and make
+        # a silent radio look like an answering one, so the abort won.
+        # A radio that answers anything breaks the silence in
+        # _link_answers_nothing and still gets the full budget and the
+        # fallback below before any abort.
+        if any(startup_critical_path(path) for path in blocking) and (
+            _link_answers_nothing(server)
+        ):
+            _serve_with_silent_link(server)
+            _clear_startup_gate_state(server, scheduler)
+            return
         for path in blocking:
             # MOR-4058: a refused read is a failed read too; the refusals
             # include the initial fetch's own read, the timeouts do not.
@@ -720,9 +739,8 @@ async def _await_initial_state_acquisition(
             # that fetch actually ran for this link; otherwise only
             # real sends count, so the full budget is real attempts.
             unanswered = (
-                (1 if initial_fetch_ran else 0) + timeouts
-                >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-            )
+                1 if initial_fetch_ran else 0
+            ) + timeouts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
             refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS
             if not (unanswered or refused):
                 continue
@@ -730,19 +748,10 @@ async def _await_initial_state_acquisition(
                 reason_code = StartupAbortReason.DECLARED_READ_REFUSED
             else:
                 reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
-            # MOR-2841 (owner decision, 2026-09-28 09:00 EDT, option
-            # (a)): a link that answers NOTHING — zero fields
-            # observed and the backend's link-down detector fired —
-            # is a powered-off radio, not a half-working server. The
-            # gate releases with one WARNING naming the state instead
-            # of recording the MOR-2749 defect; the watchdog keeps
-            # retrying and the poller keeps asking, so when the radio
-            # starts answering acquisition completes normally. A
-            # radio that answered SOME reads still fails below.
-            if _link_answers_nothing(server):
-                _serve_with_silent_link(server)
-                _clear_startup_gate_state(server, scheduler)
-                return
+            # MOR-2841's silent-port release is handled at the top
+            # of this gate pass, before the budget is consulted; a
+            # path that reaches here is on a link that answered
+            # something, so it fails through the MOR-2749 defect.
             _record_critical_startup_defect(
                 server, scheduler, path, reason_code=reason_code
             )

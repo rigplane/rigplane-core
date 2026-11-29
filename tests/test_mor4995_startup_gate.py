@@ -29,7 +29,6 @@ import pytest
 from rigplane.commands.command_map import CommandMap
 from rigplane.core.acquisition_scheduler import (
     AcquisitionPriority,
-    AcquisitionQuery,
     AcquisitionScheduler,
 )
 from rigplane.core.state_acquisition_policy import (
@@ -37,10 +36,15 @@ from rigplane.core.state_acquisition_policy import (
     FieldCapability,
     RadioAcquisitionProfile,
 )
-from rigplane.core.state_pipeline_contracts import FieldPath, Observation, SourceMetadata
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.profiles import get_radio_profile, resolve_radio_profile
 from rigplane.radio_state import RadioState
 from rigplane.runtime._state_queries import (
+    acquisition_query_from_wire_tuple,
     acquisition_query_resolver_for_profile,
     startup_fallback_query_for_profile,
 )
@@ -186,24 +190,39 @@ def _answer_via_fallback(server: WebServer, scheduler: AcquisitionScheduler) -> 
 @pytest.mark.parametrize("model", ["IC-705", "IC-9700", "IC-7300"])
 def test_fallback_query_is_the_declared_get_freq(model: str) -> None:
     profile = get_radio_profile(model)
+    assert profile.command_map is not None
+    # Expected shapes come from the profile's own declared wire tuples
+    # through the same decoder the resolver uses: ``25 00`` decodes to
+    # command 0x25 with data b"\x00" and sub None, not sub=0.
+    expected_fallback = acquisition_query_from_wire_tuple(
+        profile.command_map.get("get_freq")
+    )
+    expected_primary = acquisition_query_from_wire_tuple(
+        profile.command_map.get("get_selected_freq")
+    )
+    assert expected_fallback != expected_primary
 
-    assert startup_fallback_query_for_profile(profile, FREQ) == AcquisitionQuery(0x03)
+    assert startup_fallback_query_for_profile(profile, FREQ) == expected_fallback
     resolve = acquisition_query_resolver_for_profile(
         profile, startup_fallback_active=lambda path: path == FREQ
     )
-    assert resolve(FREQ) == AcquisitionQuery(0x03)
+    assert resolve(FREQ) == expected_fallback
     primary = acquisition_query_resolver_for_profile(profile)
-    assert primary(FREQ) == AcquisitionQuery(0x25, sub=0x00)
+    assert primary(FREQ) == expected_primary
 
 
 def test_profile_without_get_freq_has_no_fallback() -> None:
     profile = _profile_without_get_freq("IC-705")
+    assert profile.command_map is not None
+    expected_primary = acquisition_query_from_wire_tuple(
+        profile.command_map.get("get_selected_freq")
+    )
 
     assert startup_fallback_query_for_profile(profile, FREQ) is None
     resolve = acquisition_query_resolver_for_profile(
         profile, startup_fallback_active=lambda _path: True
     )
-    assert resolve(FREQ) == AcquisitionQuery(0x25, sub=0x00)
+    assert resolve(FREQ) == expected_primary
 
 
 def test_non_icom_profile_has_no_civ_fallback() -> None:
