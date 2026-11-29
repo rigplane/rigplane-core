@@ -779,6 +779,9 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/.github/scripts
           RIGPLANE_WORKER_DIAG_DIR: ${{ runner.temp }}/pytest-worker-diagnostics
+          # MOR-4924: the durable failures file, next to the tee'd terminal
+          # summary and the junit XML below; the upload step ships all three.
+          RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt
           SHARD: ${{ matrix.shard }}
         run: |
           # Without pipefail the pipe's exit status is tee's (always 0), so
@@ -787,7 +790,12 @@ jobs:
           # pytest's code so failing tests fail the step.
           # Several quick jobs share one CI host; uncapped workers
           # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
+          # MOR-4924: -p pytest_junit_durable records every failed test id
+          # to RIGPLANE_FAILURES_FILE as it happens and, on SIGTERM, flushes
+          # a partial junit XML to the --junitxml path naming the failures so
+          # far -- so a killed or timed-out shard still leaves the names
+          # behind. The full XML lands at session end on a clean finish.
+          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -p pytest_junit_durable --junitxml="pytest-junit-$SHARD.xml" -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
             | tee pytest-output.txt
           rc=${PIPESTATUS[0]}
           exit "$rc"
@@ -796,6 +804,29 @@ jobs:
         if: always() && needs.classify.outputs.core == 'true'
         continue-on-error: true
         run: uv run --no-sync python .github/scripts/pytest_worker_diagnostics.py --finalize "${{ runner.temp }}/pytest-worker-diagnostics" || true
+
+      # MOR-4924: the web UI truncates a long step log, so a red shard (or a
+      # shard killed by the job timeout, when `failure()` is false and the
+      # diagnostics upload below is skipped) needs an artifact naming its
+      # failures. The Run tests step already tees the terminal summary into
+      # pytest-output.txt; pytest writes the full junit XML at session end
+      # (the durable plugin flushes a partial one on SIGTERM); the failures
+      # file lists every failed test id incrementally. Uploaded
+      # unconditionally: these are small text logs (unlike the diagnostics).
+      - name: Upload shard pytest output
+        if: always() && needs.classify.outputs.core == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-pytest-output-${{ matrix.shard }}
+          path: |
+            pytest-output.txt
+            pytest-junit-*.xml
+            pytest-failures-*.txt
+          if-no-files-found: ignore
+          # MOR-4718 (owner rule: do not store big artifacts in GitHub): a
+          # shard's failure record is kept for one day.
+          retention-days: 1
 
       - name: Upload worker diagnostics
         if: failure() && needs.classify.outputs.core == 'true'
