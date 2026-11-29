@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- IC-9700 with firmware older than 1.10, which never answers the selected-VFO reads CI-V `25 00` (frequency) and `26 00` (mode), now starts: after such a read goes unanswered, and only while it has never answered since the radio connected, Core reads the plain `03` / `04` instead, but only while that answer can only be MAIN's (the radio's own `07 D2` answer says MAIN is selected, and split is observed off). After one unanswered plain read it goes back to `25 00` / `26 00`. If start-up still stops, the error names both commands (`command '25 00' (fallback '03')`) and adds the hint "IC-9700 firmware older than 1.10 does not answer this read; updating the radio firmware fixes it". New profile key `[vfo.selected_vfo_read_fallback]`; only the IC-9700 declares it. (MOR-5004)
+
 ## [3.5.0] — 2026-11-29
 
 First release candidate of 3.5.0. It contains everything merged to main after 3.4.0 (up to #5028, the commit this candidate was cut from after a green release rehearsal).

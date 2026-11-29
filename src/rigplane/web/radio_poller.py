@@ -125,6 +125,7 @@ from ..runtime._state_queries import (
     wire_parts_for_query,
 )
 from ..runtime.managed_tx_ingress import bind_managed_tx
+from ..runtime.selected_read_fallback import SelectedReadFallback
 from ..runtime.managed_tx_state import submission_refused_for_release_debt
 from ..types import AudioCodec
 from ..runtime.tx_interlock import (
@@ -630,19 +631,33 @@ class RadioPoller:
             self._acquisition_executor is None
             and self._acquisition_scheduler is not None
         ):
+            # MOR-4387: the periodic fixed-edge read addresses the slot
+            # of the scope receiver's CURRENT band and the observed edge,
+            # re-resolved per poll against the live store — never the
+            # 01/01 default that published an unrelated slot's bounds.
+            profile_resolve = acquisition_query_resolver_for_profile(
+                self._profile,
+                fixed_edge_slot=lambda: scope_fixed_edge_slot(
+                    self._profile, self._state_store.snapshot()
+                ),
+            )
+            raw_fallback = getattr(radio, "_selected_read_fallback", None)
+            fallback = (
+                raw_fallback if isinstance(raw_fallback, SelectedReadFallback) else None
+            )
+
+            def resolve_query(path: FieldPath) -> AcquisitionQuery | None:
+                # MOR-5004: the radio's fallback owner picks 25 00/26 00 or
+                # the plain 03/04 right before each send.
+                query = profile_resolve(path)
+                if fallback is None:
+                    return query
+                return fallback.query_to_send(path, query)
+
             self._acquisition_executor = civ_acquisition_executor_for_provider(
                 self._acquisition_scheduler.provider,
                 self._send_one_state_query,
-                # MOR-4387: the periodic fixed-edge read addresses the slot
-                # of the scope receiver's CURRENT band and the observed edge,
-                # re-resolved per poll against the live store — never the
-                # 01/01 default that published an unrelated slot's bounds.
-                resolve_query=acquisition_query_resolver_for_profile(
-                    self._profile,
-                    fixed_edge_slot=lambda: scope_fixed_edge_slot(
-                        self._profile, self._state_store.snapshot()
-                    ),
-                ),
+                resolve_query=resolve_query,
                 supports_cmd29=self._profile.supports_cmd29,
             )
         # Set by default — cleared at _run() start, re-set after initial fetch.

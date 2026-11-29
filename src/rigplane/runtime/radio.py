@@ -73,6 +73,7 @@ from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
+from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -581,6 +582,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._receiver_select_inflight: int = 0
         self._selection_known_since: float | None = None
         self._vfo_selection_epoch: int = 1
+        # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
+        self._selected_read_fallback = SelectedReadFallback(self)
         self._token_task: asyncio.Task[None] | None = None
         self._auto_reconnect = auto_reconnect
         self._reconnect_delay = reconnect_delay
