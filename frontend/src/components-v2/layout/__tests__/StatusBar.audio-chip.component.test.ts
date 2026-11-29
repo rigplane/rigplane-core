@@ -148,8 +148,8 @@ describe('StatusBar audio chip honesty (MOR-3753)', () => {
 
   it.each<[LocaleCode, string, string]>([
     ['en-US', 'RX audio could not be restored', 'Retry'],
-    ['ru-RU', 'Не удалось восстановить звук приёма', 'Повторить'],
-    ['ja-JP', '受信音声を復旧できませんでした', '再試行'],
+    ['ru-RU', 'Не удалось восстановить звук приёма (RX)', 'Повторить'],
+    ['ja-JP', 'RX 音声を復旧できませんでした', '再試行'],
   ])('renders and clears the server restoration failure in %s', (locale, message, retry) => {
     const chip = renderAudioChip({ rxEnabled: true, audioConnected: true });
     expect(target?.querySelector('[data-testid="rx-audio-restore-failed"] button')).toBeNull();

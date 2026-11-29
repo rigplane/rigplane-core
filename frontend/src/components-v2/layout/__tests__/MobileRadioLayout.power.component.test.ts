@@ -171,8 +171,8 @@ describe('MOR-4920 mobile RX audio restoration status', () => {
 
   const locales: [LocaleCode, string, string][] = [
     ['en-US', 'RX audio could not be restored', 'Retry'],
-    ['ru-RU', 'Не удалось восстановить звук приёма', 'Повторить'],
-    ['ja-JP', '受信音声を復旧できませんでした', '再試行'],
+    ['ru-RU', 'Не удалось восстановить звук приёма (RX)', 'Повторить'],
+    ['ja-JP', 'RX 音声を復旧できませんでした', '再試行'],
   ];
 
   describe.each([false, true])('landscape=%s', (landscape) => {
