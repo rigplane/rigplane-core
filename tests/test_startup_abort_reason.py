@@ -3,6 +3,13 @@
 Each test drives the real producer — never a hand-written message — and
 asserts the code it emits, the ``[reason=<code>]`` token in the abort
 text, and the round-trip through :func:`parse_startup_abort_reason`.
+``test_gate_refused_critical_path_aborts_with_refused_code`` hands the
+code in: it pins the refused wording of
+``_record_critical_startup_defect`` given
+``reason_code=DECLARED_READ_REFUSED``, while the gate-level twin in
+``tests/test_startup_state_gate.py``
+(``test_refused_critical_path_fails_startup_as_refused_after_three_attempts``)
+drives the real gate choice that selects that code.
 """
 
 from __future__ import annotations

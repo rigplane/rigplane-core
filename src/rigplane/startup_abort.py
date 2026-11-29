@@ -31,9 +31,11 @@ __all__ = [
 class StartupAbortReason(StrEnum):
     """Closed set of start-up abort causes (MOR-4972).
 
-    Each member has exactly one producer — the abort site that appends
-    the ``[reason=<code>]`` token. No per-radio codes: a defect seen on
-    one radio is labelled with the shared mechanism's code.
+    Each member names its producer — the abort site that appends
+    the ``[reason=<code>]`` token; some codes have two (the declared-read
+    failure path and the gate's matching branch). No per-radio codes:
+    a defect seen on one radio is labelled with the shared mechanism's
+    code.
     """
 
     #: The web start-up gate's safety-critical path went unanswered

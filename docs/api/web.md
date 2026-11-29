@@ -1219,9 +1219,11 @@ reason = parse_startup_abort_reason(exit_detail)
 | `radio_not_ready` | radio not ready at the instant of the check (`runtime/startup_checks.py`) |
 | `radio_not_fully_ready` | radio never fully ready within the wait (`runtime/startup_checks.py`) |
 
-The set is closed: one code per abort site that exists today, no
-per-radio codes. The human text around the token is unchanged, so
-prefix/wording fallbacks keep working.
+The set is closed: one code per abort cause that exists today, no
+per-radio codes. The human text around the token is stable per cause —
+the gate's refused abort reads "read refused ..." where its unanswered
+abort reads "still unanswered ..." — so prefix/wording fallbacks must
+match per cause, and supervisors should map the cause from the code.
 
 ---
 

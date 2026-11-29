@@ -3926,7 +3926,63 @@ async def test_never_answered_critical_path_fails_startup_after_three_attempts()
     assert message.endswith("Refusing to start a half-working server.")
     assert "receiver.main.active.freq_mode.freq_hz" in message
     assert "still unanswered after 3 failed reads of its request group" in message
+    assert "[reason=critical_path_unanswered]" in message
     assert scheduler.startup_defect is not None
+    assert (
+        parse_startup_abort_reason(message)
+        is StartupAbortReason.CRITICAL_PATH_UNANSWERED
+    )
+
+
+@pytest.mark.asyncio
+async def test_refused_critical_path_fails_startup_as_refused_after_three_attempts() -> (
+    None
+):
+    """MOR-4972: three refused reads on a critical path abort as refused.
+
+    Gate-level twin of the unanswered proof above, with the same
+    ``IcomRadio``, ``_critical_wait_profile(path=FREQ)``, ``_GateClock``
+    and ``_fake_gate_clock`` setup. Its ``on_tick`` calls
+    ``scheduler.record_read_refusal((FREQ,), now=now)`` — what
+    ``_civ_rx.py`` does on an ``FA`` (recording no defect) — instead of
+    letting reads time out. The gate's own refused-vs-unanswered choice
+    (``web_startup.py``) picks ``DECLARED_READ_REFUSED`` here, so
+    dropping ``reason_code=reason_code`` at the call site would turn
+    this red.
+    """
+
+    FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
+    radio = IcomRadio("192.168.1.100", model="IC-7300")
+    server = WebServer(radio, _gated_config())
+    scheduler = AcquisitionScheduler(profile=_critical_wait_profile(path=FREQ))
+    radio._acquisition_scheduler = scheduler
+    radio._INITIAL_STATE_GAP_LAN = radio._INITIAL_STATE_GAP_SERIAL = 0.05
+    assert scheduler.unobserved_startup_paths(()) == (FREQ,)
+
+    def _re_read_with_refusal(now: float) -> None:
+        # What the drain does with a refused cadence group: the CI-V
+        # layer answers ``FA`` and records the refusal without a defect;
+        # the gate counts the refusals toward the attempt budget.
+        scheduler.record_read_refusal((FREQ,), now=now)
+
+    clock = _GateClock(stop_at=6.0)
+    clock.on_tick = _re_read_with_refusal
+    with _fake_gate_clock(clock):
+        with pytest.raises(RuntimeError) as caught:
+            await _await_initial_state_acquisition(server, sweep=True)
+
+    message = str(caught.value)
+    assert message.startswith("web startup aborted: ")
+    assert message.endswith("Refusing to start a half-working server.")
+    assert "receiver.main.active.freq_mode.freq_hz" in message
+    assert scheduler.startup_defect is not None
+    assert scheduler.startup_defect.label == "startup gate"
+    assert "read refused after 3 failed reads of its request group" in message
+    assert "[reason=declared_read_refused]" in message
+    assert (
+        parse_startup_abort_reason(message)
+        is StartupAbortReason.DECLARED_READ_REFUSED
+    )
 
 
 @pytest.mark.asyncio
