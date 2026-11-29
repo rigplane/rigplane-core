@@ -27,6 +27,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH, normalize_observed_ptt
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
+from rigplane.startup_abort import StartupAbortReason
 
 Clock = Callable[[], float]
 _T = TypeVar("_T")
@@ -545,6 +546,10 @@ class RigctldClientObservationAdapter:
             command=command,
             frame="",
             detail=str(exc),
+            # MOR-4972: an unanswered read is the "timeout" member of the
+            # closed abort set (same mechanism ``record_declared_read_failure``
+            # maps ``reason="timeout"`` to).
+            reason_code=StartupAbortReason.DECLARED_READ_TIMEOUT,
         )
         scheduler = getattr(self.radio, "_acquisition_scheduler", None)
         if isinstance(scheduler, AcquisitionScheduler):

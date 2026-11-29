@@ -51,6 +51,7 @@ from rigplane.core.state_store import (
     StateSnapshot,
     StateStore,
 )
+from rigplane.startup_abort import StartupAbortReason
 
 __all__ = [
     "AcquisitionMethod",
@@ -96,6 +97,9 @@ class DeclaredCommandDefect(RuntimeError):
     and ``Refusing to start a half-working server.``; it names the declared
     paths and, for a refusal or a parse failure, the command or parse template
     and the frame received verbatim.
+
+    ``reason_code`` is the typed start-up abort cause (MOR-4972); the gate
+    renders it as the ``[reason=<code>]`` token its abort message carries.
     """
 
     def __init__(
@@ -106,12 +110,16 @@ class DeclaredCommandDefect(RuntimeError):
         command: str,
         frame: str,
         detail: str,
+        reason_code: StartupAbortReason | None = None,
     ) -> None:
         self.label = label
         self.paths = paths
         self.command = command
         self.frame = frame
         self.detail = detail
+        #: Typed start-up abort cause (MOR-4972), set by the producer
+        #: that builds the defect — never sniffed out of the text.
+        self.reason_code = reason_code
         parts = [f"declared read {label!r} ({', '.join(str(p) for p in paths)})"]
         if command:
             parts.append(f"command {command!r}")
@@ -121,6 +129,14 @@ class DeclaredCommandDefect(RuntimeError):
 
 
 DeclaredReadFailure = Literal["refused", "malformed", "timeout"]
+
+#: Closed map from a declared-read failure to its start-up abort code
+#: (MOR-4972) — the only place this mapping lives.
+_DECLARED_FAILURE_REASON_CODES: dict[DeclaredReadFailure, StartupAbortReason] = {
+    "refused": StartupAbortReason.DECLARED_READ_REFUSED,
+    "malformed": StartupAbortReason.DECLARED_READ_MALFORMED,
+    "timeout": StartupAbortReason.DECLARED_READ_TIMEOUT,
+}
 
 
 AcquisitionMethod = Literal["poll", "command_response", "wait_for_unsolicited"]
@@ -1691,6 +1707,11 @@ class AcquisitionScheduler:
     ) -> None:
         """Retain critical failures for startup and back off optional reads."""
 
+        # MOR-4972: the typed abort code comes from the producer's typed
+        # ``reason``, never from the message text. Backfill it when the
+        # producer did not stamp the defect itself.
+        if defect.reason_code is None:
+            defect.reason_code = _DECLARED_FAILURE_REASON_CODES[reason]
         critical = tuple(path for path in defect.paths if startup_critical_path(path))
         optional = tuple(path for path in defect.paths if path not in critical)
         if critical:
@@ -1702,6 +1723,7 @@ class AcquisitionScheduler:
                         command=defect.command,
                         frame=defect.frame,
                         detail=defect.detail,
+                        reason_code=defect.reason_code,
                     )
                 )
             else:

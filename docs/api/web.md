@@ -1233,6 +1233,42 @@ line as the startup contract instead of parsing the human-readable banner:
 }
 ```
 
+### Start-up abort reason codes
+
+When Core refuses to start a half-working server, the process exits with
+an error detail ending in the fixed sentence
+`Refusing to start a half-working server.` Immediately before that
+sentence the detail carries one stable token naming the cause:
+
+`[reason=<code>]`
+
+The `<code>` is a member of the closed `StartupAbortReason` enum
+(`src/rigplane/startup_abort.py`). Supervisors map the cause from the
+code instead of guessing from the English words; `parse_startup_abort_reason`
+extracts it from an exit-detail string and returns `None` when the token
+is absent (a message from before this scheme) or the code is unknown:
+
+```python
+from rigplane import StartupAbortReason, parse_startup_abort_reason
+
+reason = parse_startup_abort_reason(exit_detail)
+```
+
+| Code | Producer |
+|------|----------|
+| `critical_path_unanswered` | start-up gate: safety-critical path unanswered after its attempt budget (`web/web_startup.py`, `_record_critical_startup_defect` default) |
+| `declared_read_refused` | declared read the radio refused (`acquisition_scheduler.record_declared_read_failure`, `reason="refused"`; also the start-up gate when a safety-critical path's refusals reach its attempt budget — refusal wins over unanswered) |
+| `declared_read_malformed` | declared read answered in another shape (`reason="malformed"`) |
+| `declared_read_timeout` | declared read never answered (`reason="timeout"`, incl. the rigctld client's unanswered critical read) |
+| `radio_not_ready` | radio not ready at the instant of the check (`runtime/startup_checks.py`) |
+| `radio_not_fully_ready` | radio never fully ready within the wait (`runtime/startup_checks.py`) |
+
+The set is closed: one code per abort cause that exists today, no
+per-radio codes. The human text around the token is stable per cause —
+the gate's refused abort reads "read refused ..." where its unanswered
+abort reads "still unanswered ..." — so prefix/wording fallbacks must
+match per cause, and supervisors should map the cause from the code.
+
 ---
 
 ## `GET /api/v1/info`
