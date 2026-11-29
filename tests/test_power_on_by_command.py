@@ -37,7 +37,7 @@ _S = "from_standby"
 
 #: (serial, lan) per shipped profile.
 _EXPECTED: dict[str, tuple[str, str]] = {
-    "IC-705": (_S, _S),
+    "IC-705": (_U, _U),
     "IC-7610": (_S, _S),
     "IC-905": (_S, _S),
     "IC-9700": (_S, _S),
@@ -127,7 +127,7 @@ def _variant(tmp_path: Path, rig: str, old: str, new: str) -> Path:
     return path
 
 
-_IC705_LINE = 'power_on_by_command = { serial = "from_standby", lan = "from_standby" }'
+_IC9700_LINE = 'power_on_by_command = { serial = "from_standby", lan = "from_standby" }'
 
 
 @pytest.mark.parametrize(
@@ -144,17 +144,20 @@ _IC705_LINE = 'power_on_by_command = { serial = "from_standby", lan = "from_stan
 def test_unknown_key_or_value_is_a_load_error(
     tmp_path: Path, new: str, match: str
 ) -> None:
-    path = _variant(tmp_path, "ic705", _IC705_LINE, new)
+    path = _variant(tmp_path, "ic9700", _IC9700_LINE, new)
     with pytest.raises(RigLoadError, match=match):
         load_rig(path)
 
 
 def test_left_out_transport_and_key_default_to_unsupported(tmp_path: Path) -> None:
     path = _variant(
-        tmp_path, "ic705", _IC705_LINE, 'power_on_by_command = { lan = "from_standby" }'
+        tmp_path,
+        "ic9700",
+        _IC9700_LINE,
+        'power_on_by_command = { lan = "from_standby" }',
     )
     assert load_rig(path).power_on_by_command == PowerOnByCommandByTransport(_U, _S)
-    path = _variant(tmp_path, "ic705", _IC705_LINE, "")
+    path = _variant(tmp_path, "ic9700", _IC9700_LINE, "")
     assert load_rig(path).power_on_by_command == PowerOnByCommandByTransport()
 
 
@@ -199,7 +202,7 @@ def test_claim_against_unsupported_power_on_state_is_a_load_error(
 ) -> None:
     path = _variant(
         tmp_path,
-        "ic705",
+        "ic9700",
         "[state_acquisition.capabilities]\n",
         '[state_acquisition.capabilities]\nunsupported = ["global.tx_state.power_on"]\n',
     )
@@ -225,7 +228,9 @@ async def _capabilities(model: str, backend_id: str | None) -> dict:
     "model, backend_id, expected",
     [
         ("IC-9700", "rigplane", _S),  # LAN backend
-        ("IC-705", "icom_serial", _S),  # USB serial backend
+        ("IC-9700", "icom_serial", _S),  # USB serial backend
+        ("IC-705", "icom_serial", _U),
+        ("IC-705", "rigplane", _U),
         ("IC-7300", "icom_serial", _U),
         ("FTX-1", "yaesu_cat", _U),
         ("IC-9700", "rigctld", _U),  # no entry for a remote backend

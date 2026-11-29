@@ -594,10 +594,12 @@ width_min = 0
 width_max = 255
 
 [power]
-# Power-on by command (MOR-5021): CI-V 18 01 turns the radio back on only
-# from standby, while it stays powered and its USB serial port / LAN server
-# stays up after power-off.
-power_on_by_command = { serial = "from_standby", lan = "from_standby" }
+# Power-on by command (MOR-5021): unsupported. No source shows that 18 01
+# brings a powered-off IC-705 back: it has no "Power OFF Setting (for Remote
+# Control)" menu, power-off is full off and the Wi-Fi LAN goes off with it,
+# and its USB is the same built-in device as the IC-7300's, which did not
+# come back by command on the bench.
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 max_watts = 10
 
 # ── Memory channels (MOR-3627) ───────────────────────────────────
