@@ -2411,11 +2411,12 @@ class CivRuntime:
                             response_kwargs: dict[str, Any] = {}
                             if isinstance(pkt, SerialResponse):
                                 response_kwargs["record_response"] = pkt.record_response
+                            if routed_readiness:
+                                response_kwargs["mark_stream_ready"] = True
                             await self._route_civ_frame(
                                 frame,
                                 generation=source_generation,
                                 store_provider_generation=store_provider_generation,
-                                mark_stream_ready=routed_readiness,
                                 **response_kwargs,
                             )
                         except Exception:
