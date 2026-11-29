@@ -263,11 +263,13 @@ def _silent_release_has_evidence(
     (answer-window timeout or refusal); or the initial fetch really sent
     the main-frequency read and that path is still unanswered — that
     fetch read is itself a failed read, so a silent link whose fetch
-    sent it needs no further timeout before release. This is the leg
-    that keeps ``test_present_but_silent_port_still_serves_not_answering``
-    (durable record set, attempt budget patched to 1, fetch sent the
-    frequency read over the silent link) releasing promptly; without
-    any leg the release does not fire at all.
+    sent it needs no further timeout before release. Without any leg
+    the release does not fire at all. A link whose budget is exhausted
+    without any leg firing here (a serial radio, which never runs the
+    fetch, with only the historical link-down record) is released at
+    budget exhaustion instead, where the failed gate read is the
+    evidence — see the abort branch in
+    ``_await_initial_state_acquisition``.
     """
 
     if _link_currently_down(server):
@@ -775,11 +777,20 @@ async def _await_initial_state_acquisition(
                     reason_code = StartupAbortReason.DECLARED_READ_REFUSED
                 else:
                     reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
-                # MOR-2841's silent-port release is handled at the top
-                # of this gate pass, before the budget is consulted; a
-                # path that reaches here is on a link that answered
-                # something, or has no evidence of silence, so it fails
-                # through the MOR-2749 defect.
+                # MOR-2841, restored at budget exhaustion as on main:
+                # the failed gate read that reached this budget is itself
+                # the evidence, so _link_answers_nothing alone decides —
+                # no _silent_release_has_evidence leg is needed here. A
+                # serial radio never runs the initial fetch and its
+                # link-down record may be historical only, so the per-pass
+                # evidence check above can miss this case on the pass
+                # that exhausts the budget. A radio that answers anything
+                # has a radio observation, breaks the silence in
+                # _link_answers_nothing, and still fails through the
+                # MOR-2749 defect below.
+                if _link_answers_nothing(server):
+                    _serve_with_silent_link(server)
+                    return
                 _record_critical_startup_defect(
                     server, scheduler, path, reason_code=reason_code
                 )
@@ -824,9 +835,7 @@ async def _await_initial_state_acquisition(
                         paths,
                     )
                 else:
-                    logger.info(
-                        "initial state acquisition still waiting on %s", paths
-                    )
+                    logger.info("initial state acquisition still waiting on %s", paths)
         logger.info("initial state acquisition complete")
     finally:
         if poller is not None:

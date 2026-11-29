@@ -304,9 +304,7 @@ class _FetchRadio:
         self._initial_state_fetched = False
         self._initial_main_freq_read_sent = False
         self._state_store = StateStore()
-        self.radio_state = SimpleNamespace(
-            scope_controls=SimpleNamespace(receiver=0)
-        )
+        self.radio_state = SimpleNamespace(scope_controls=SimpleNamespace(receiver=0))
         self.sent: list[tuple[int, int | None, bytes]] = []
         self._fail_freq = fail_freq
         resolve = acquisition_query_resolver_for_profile(profile)
@@ -338,9 +336,7 @@ async def _run_fetch(*, include_freq: bool, fail_freq: bool = False) -> _FetchRa
     queries = [freq_query, mode_query] if include_freq else [mode_query]
     radio = _FetchRadio(profile, fail_freq=fail_freq)
     with (
-        patch.object(
-            state_queries_module, "build_state_queries", return_value=queries
-        ),
+        patch.object(state_queries_module, "build_state_queries", return_value=queries),
         patch.object(
             state_queries_module, "availability_source_queries", return_value=[]
         ),
