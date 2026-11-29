@@ -40,6 +40,7 @@ from ..runtime._civ_rx import _profile_path_for_observation
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
+    startup_fallback_query_for_profile,
 )
 from ..startup_abort import StartupAbortReason, startup_abort_reason_token
 from ..startup_checks import assert_radio_startup_ready
@@ -110,6 +111,9 @@ _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS = 10.0
 #: ``backends/rigctld_client/observations.py``, MOR-2757); on the legacy
 #: ``StatePollable`` branch an unanswered critical path still waits — that
 #: gap is MOR-2757.
+#: MOR-4995: the initial fetch counts as one of these attempts only when
+#: it actually ran for the link (``_initial_fetch_ran``); a link without
+#: it (USB serial) gets the full budget as real sends.
 _STARTUP_GATE_CRITICAL_ATTEMPTS = 3
 
 
@@ -214,6 +218,45 @@ def _observed_paths(
         _profile_path_for_observation(profile, field.path)
         for field in server.command_state_store.snapshot().fields
     )
+
+
+def _initial_fetch_ran(server: WebServer) -> bool:
+    """Whether the initial-state fetch actually ran for this link (MOR-4995).
+
+    ``CoreRadio._fetch_initial_state`` sets ``_initial_state_fetched`` on
+    exit; the USB serial backend never runs that fetch, so on USB the flag
+    stays unset and the gate must count only real sends. A radio without
+    the surface never ran the fetch.
+    """
+
+    return bool(getattr(server._radio, "_initial_state_fetched", False))
+
+
+def _startup_fallback_available(server: WebServer, path: FieldPath) -> bool:
+    profile = getattr(server._radio, "_profile", None)
+    if not isinstance(profile, RadioProfile):
+        return False
+    return startup_fallback_query_for_profile(profile, path) is not None
+
+
+def _activate_startup_fallback(
+    scheduler: AcquisitionScheduler, path: FieldPath
+) -> None:
+    activate = getattr(scheduler, "activate_startup_fallback", None)
+    if callable(activate):
+        activate(path)
+
+
+def _clear_startup_gate_state(server: WebServer, scheduler: AcquisitionScheduler) -> None:
+    clear = getattr(scheduler, "clear_startup_fallbacks", None)
+    if callable(clear):
+        clear()
+    poller = getattr(server, "_radio_poller", None)
+    if poller is not None:
+        try:
+            poller._startup_gate_open = False
+        except Exception:
+            pass
 
 
 def _startup_gap_seconds(radio: object) -> float:
@@ -619,6 +662,14 @@ async def _await_initial_state_acquisition(
     outstanding = unobserved()
     if not outstanding:
         return
+    # MOR-4995: gate reads get the wider answer window while we wait.
+    poller = getattr(server, "_radio_poller", None)
+    if poller is not None:
+        try:
+            poller._startup_gate_open = True
+        except Exception:
+            pass
+    initial_fetch_ran = _initial_fetch_ran(server)
     logger.info(
         "waiting for initial state acquisition: %d fields outstanding",
         len(outstanding),
@@ -657,13 +708,22 @@ async def _await_initial_state_acquisition(
             # because the radio is answering.
             if not startup_critical_path(path):
                 continue
+            timeouts = scheduler.consecutive_request_timeouts(path)
+            refusals = scheduler.consecutive_refusals(path)
+            # MOR-4995: after the first failed primary read, a declared
+            # fallback query takes over the remaining attempts.
+            if (timeouts >= 1 or refusals >= 1) and _startup_fallback_available(
+                server, path
+            ):
+                _activate_startup_fallback(scheduler, path)
+            # MOR-4995: the +1 stands for the initial fetch only when
+            # that fetch actually ran for this link; otherwise only
+            # real sends count, so the full budget is real attempts.
             unanswered = (
-                1 + scheduler.consecutive_request_timeouts(path)
+                (1 if initial_fetch_ran else 0) + timeouts
                 >= _STARTUP_GATE_CRITICAL_ATTEMPTS
             )
-            refused = (
-                scheduler.consecutive_refusals(path) >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-            )
+            refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS
             if not (unanswered or refused):
                 continue
             if refused:
@@ -681,6 +741,7 @@ async def _await_initial_state_acquisition(
             # radio that answered SOME reads still fails below.
             if _link_answers_nothing(server):
                 _serve_with_silent_link(server)
+                _clear_startup_gate_state(server, scheduler)
                 return
             _record_critical_startup_defect(
                 server, scheduler, path, reason_code=reason_code
@@ -727,6 +788,7 @@ async def _await_initial_state_acquisition(
                 )
             else:
                 logger.info("initial state acquisition still waiting on %s", paths)
+    _clear_startup_gate_state(server, scheduler)
     logger.info("initial state acquisition complete")
 
 

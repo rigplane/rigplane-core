@@ -281,6 +281,13 @@ _ACQUISITION_HEALTHY_GRACE_SECONDS: float = 6.0
 # answer's field stale past its TTL.
 _ACQUISITION_ANSWER_WINDOW_SECONDS: float = 0.5
 
+# MOR-4995: while the start-up gate is open, one read gets this wider
+# answer window — a cold radio (USB wake-up, LAN session start) answers
+# its first reads slowly, and the normal 0.5 s window aborted start-up
+# before the radio had a fair chance. Normal polling after start-up
+# keeps ``_ACQUISITION_ANSWER_WINDOW_SECONDS``.
+_STARTUP_GATE_ANSWER_WINDOW_SECONDS: float = 2.0
+
 # MOR-615: per-DATA-group MOD-input source fields (IC-7610 0x1A 05 00
 # 0x91-0x94). Field name == ``get_<name>`` / ``set_<name>`` radio method
 # suffix == legacy RadioState attribute == StateStore slow_state leaf.
@@ -583,6 +590,9 @@ class RadioPoller:
         # Entries are cleared when a request leaves flight (credited or dropped)
         # so the map never leaks.
         self._acquisition_healthy_grace_started: dict[str, float] = {}
+        # MOR-4995: set by the web start-up gate while it waits; gate
+        # reads then use the wider answer window. Cleared when it closes.
+        self._startup_gate_open = False
         self._queue = queue
         self._connection_generation_capture: Callable[[], int | None] = lambda: getattr(
             self._radio, "_civ_epoch", None
@@ -631,6 +641,14 @@ class RadioPoller:
                     self._profile,
                     fixed_edge_slot=lambda: scope_fixed_edge_slot(
                         self._profile, self._state_store.snapshot()
+                    ),
+                    startup_fallback_active=(
+                        lambda path: (
+                            self._acquisition_scheduler is not None
+                            and self._acquisition_scheduler.startup_fallback_active(
+                                path
+                            )
+                        )
                     ),
                 ),
                 supports_cmd29=self._profile.supports_cmd29,
@@ -3278,6 +3296,20 @@ class RadioPoller:
         self._request_post_write_readback(cmd)
         return None
 
+    def _answer_window_seconds(self, request: AcquisitionRequest) -> float:
+        """The answer window for *request* right now (MOR-4995).
+
+        An explicit ``timeout`` always wins. Otherwise the wider start-up
+        gate window applies while the gate is open, and the normal window
+        after it closes.
+        """
+
+        if request.timeout is not None:
+            return request.timeout
+        if self._startup_gate_open:
+            return _STARTUP_GATE_ANSWER_WINDOW_SECONDS
+        return _ACQUISITION_ANSWER_WINDOW_SECONDS
+
     def _acquisition_request_expired(
         self,
         request: AcquisitionRequest,
@@ -3299,12 +3331,7 @@ class RadioPoller:
         # answer. Waiting the whole TTL before even starting the grace is
         # what kept a lost answer's field stale past its TTL.
         if sent_at > 0.0:
-            window: float = (
-                request.timeout
-                if request.timeout is not None
-                else _ACQUISITION_ANSWER_WINDOW_SECONDS
-            )
-            return bool(now >= sent_at + window)
+            return bool(now >= sent_at + self._answer_window_seconds(request))
         return bool(now >= request.deadline_monotonic)
 
     def _civ_link_healthy(self, *, now: float) -> bool:
@@ -3377,11 +3404,7 @@ class RadioPoller:
         ttl = request.policy.freshness_ttl_seconds
         if ttl is None or cadence is None:
             return _ACQUISITION_HEALTHY_GRACE_SECONDS
-        deadline: float = (
-            request.timeout
-            if request.timeout is not None
-            else _ACQUISITION_ANSWER_WINDOW_SECONDS
-        )
+        deadline: float = self._answer_window_seconds(request)
         bounded: float = (ttl - cadence) / 2.0
         if bounded < deadline:
             return deadline
