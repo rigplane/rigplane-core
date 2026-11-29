@@ -266,6 +266,7 @@
   "core.toast.txAuthorityUnavailable": "送信制御を利用できません。再接続して再試行してください。",
   "core.toast.txControllerRefused": "コントローラーが送信要求を拒否しました。",
   "core.toast.txRadioRefused": "無線機が送信を拒否しました。",
+  "core.toast.txTotExpired": "送信が停止しました: タイムアウトタイマーが作動しました。",
   "core.toast.txAudioDeviceLost": "マイクが切断されました — TX オーディオを停止しました",
   "core.toast.txAudioEncoderFailed": "TX オーディオのエンコーダーが失敗しました — 送信を中断しました",
   "core.toast.txAudioSampleRateUnsupported": "このマイクのサンプリングレートには対応していません — TX オーディオを開始できません",

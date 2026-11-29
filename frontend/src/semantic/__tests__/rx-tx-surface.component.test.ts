@@ -200,6 +200,26 @@ describe('fault display without a second authority', () => {
     } finally { setLocale(previous); }
   });
 
+  it.each([
+    ['en-US', 'Transmit stopped: the time-out timer was reached.'],
+    ['ru-RU', 'Передача остановлена: сработал таймер ограничения времени.'],
+    ['ja-JP', '送信が停止しました: タイムアウトタイマーが作動しました。'],
+  ] as const)('renders the TOT cut notice in %s, never the raw code', (locale, message) => {
+    // MOR-4978 round 2: a TOT cut lands in `lastError` as `tot_expired`;
+    // the notice path shows its own sentence, not the wire code.
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      withSurface(topologyFixtures['1/single'], snap({
+        phase: 'failed', fault: 'tot_expired',
+      }), () => {
+        const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+        expect(fault.textContent).toBe(message);
+        expect(fault.textContent).not.toContain('tot_expired');
+      });
+    } finally { setLocale(previous); }
+  });
+
   it('renders an unknown diagnostic generically and retains the code for support', () => {
     withSurface(topologyFixtures['1/single'], snap({ phase: 'failed', fault: 'future_refusal' }), () => {
       const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;

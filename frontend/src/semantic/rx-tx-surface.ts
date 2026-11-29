@@ -180,13 +180,18 @@ export const faultReasons = (tx: TxAuthoritySnapshot): readonly TxIneligibilityR
 /**
  * The operator-legible fault line (MOR-1792, per the MOR-1783 owner decision
  * that fault text names the CAUSE). A fault the authority annotated with legs
- * reads as the causes; anything else keeps showing its raw code, because a
- * code this surface has never heard of must still reach the operator rather
- * than being swallowed by a friendly generic sentence.
+ * reads as the causes; a named cut with its own sentence (`radio_refused`,
+ * the MOR-4978 TOT cut `tot_expired`) reads as that sentence, never the raw
+ * code. Anything else keeps showing its raw code, because a code this surface
+ * has never heard of must still reach the operator rather than being
+ * swallowed by a friendly generic sentence.
  */
 export function faultMessage(tx: TxAuthoritySnapshot): string {
   if (tx.fault === 'radio_refused') {
     return t('core.toast.txRadioRefused');
+  }
+  if (tx.fault === 'tot_expired') {
+    return t('core.toast.txTotExpired');
   }
   const reasons = faultReasons(tx);
   return reasons.length > 0
