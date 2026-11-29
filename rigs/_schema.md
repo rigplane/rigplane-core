@@ -735,9 +735,28 @@ These optional sections provide detailed configuration for specific capabilities
 | `[rit]`        | RIT range in Hz                                |
 | `[cw]`         | CW pitch, speed, dash ratio ranges             |
 | `[nb]`         | Noise blanker depth and width ranges            |
-| `[power]`      | Maximum TX power in watts                      |
+| `[power]`      | Maximum TX power in watts; power-on by command |
 | `[memory]`     | How stored memory channels are addressed       |
 | `[iq_lan]`     | Radio-owned LAN IQ wire protocol and rates     |
+
+### `[power]` `power_on_by_command`
+
+How a client can turn the radio on by command (MOR-5021), published as
+`powerOnByCommand` in `GET /api/v1/capabilities`. One of:
+
+- `"supported"`: the power-on command alone turns the radio on;
+- `"wake_preamble"`: CI-V `power_on` (0x18 0x01); on a serial link, while the
+  radio does not answer, Core sends a run of FE bytes sized by the baud rate
+  ahead of the frame so a sleeping radio can wake
+  (`backends/_icom_serial_base.py: icom_civ_wake_preamble_fe_count`);
+- `"unsupported"` (the default when absent): Core cannot power the radio on.
+
+Every shipped profile declares it. Any other value is a load error. A value
+other than `"unsupported"` needs the `power_control` capability, a writable
+power-on command (CI-V `power_on`, CAT `set_powerstat`) and
+`global.tx_state.power_on` not listed in `[state_acquisition.capabilities]`
+`unsupported`; `"wake_preamble"` also needs a CI-V profile. See
+`profiles/rig_loader.py: _parse_power_on_by_command`.
 
 ### `[iq_lan]`
 

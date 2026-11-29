@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `GET /api/v1/capabilities` publishes `powerOnByCommand` (`"supported"`, `"wake_preamble"` or `"unsupported"`): whether and how a client can turn the radio on by command, from the new profile key `[power].power_on_by_command`. The Icom profiles (IC-705, IC-7300, IC-7300MK2, IC-7610, IC-905, IC-9700) report `wake_preamble`; the other shipped profiles report `unsupported`. Clients must treat a value they do not know as `unsupported`. (MOR-5021)
+
 ## [3.4.0] — 2026-11-27
 
 This is the first release candidate of 3.4.0. It contains everything merged to main after 3.3.0 (up to #4828, the commit this candidate was tested on by the green release rehearsal).

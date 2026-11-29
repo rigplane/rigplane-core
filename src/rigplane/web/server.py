@@ -5112,6 +5112,10 @@ class WebServer:
                     # leaving ``power_on`` undeclared (a level-only profile, see
                     # ``RadioProfile.infers_power_on_from_liveness``).
                     "powerOnCommand": profile.supports_command("power_on"),
+                    # MOR-5021: ``[power].power_on_by_command``: whether and how
+                    # a client can turn the radio on by command. Receivers must
+                    # tolerate values they do not know.
+                    "powerOnByCommand": profile.power_on_by_command,
                     "cwText": _serialize_cw_text(profile, self._radio),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": profile.vfo_readback,

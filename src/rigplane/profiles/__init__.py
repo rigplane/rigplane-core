@@ -46,6 +46,7 @@ from rigplane.core.types import (
 from rigplane.core.usb_identity import UsbAudioIdentity
 
 __all__ = [
+    "PowerOnByCommand",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -421,6 +422,15 @@ class CwTextSpec:
 # full display width (the Xiegu G7250, MOR-4436).
 SpanPresetSemantics: TypeAlias = Literal["half_width", "full_width"]
 
+# MOR-5021: ``[power].power_on_by_command`` -- how a client can turn this radio
+# on by command. ``supported``: the power-on command alone does it.
+# ``wake_preamble``: on a serial CI-V link Core sends a baud-keyed run of FE
+# bytes ahead of the power-on frame while the radio does not answer
+# (``icom_civ_wake_preamble_fe_count``). ``unsupported``: Core cannot power
+# the radio on by command. A closed set for profiles; API receivers must
+# tolerate values they do not know.
+PowerOnByCommand: TypeAlias = Literal["supported", "wake_preamble", "unsupported"]
+
 
 @dataclass(frozen=True, slots=True)
 class IqLanSpec:
@@ -581,6 +591,9 @@ class RadioProfile:
     # like every field appended after the positional-contract freeze
     # (tests/test_discovery_probe_baud_order.py).
     power_write_quantum: PowerWriteQuantum | None = field(default=None, kw_only=True)
+    # MOR-5021: ``[power].power_on_by_command`` (see ``PowerOnByCommand``).
+    # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
+    power_on_by_command: PowerOnByCommand = field(default="unsupported", kw_only=True)
     att_values: tuple[int, ...] | None = None
     att_labels: dict[str, str] | None = None
     pre_values: tuple[int, ...] | None = None

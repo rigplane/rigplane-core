@@ -573,6 +573,10 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): CI-V 0x18 0x01, sent on a serial link
+# behind the baud-keyed FE wake run while the radio does not answer
+# (_icom_serial_base.set_powerstat).
+power_on_by_command = "wake_preamble"
 max_watts = 100
 
 [modes]

@@ -36,6 +36,11 @@ type = "kenwood_cat"
 # / ID505 (TX-500 MP) in native mode, or ID019 in TS-2000-compat mode.
 variant = "lab599"
 
+[power]
+# Power-on by command (MOR-5021): no power on/off command; power_control here is
+# the PC/TP output-power level only.
+power_on_by_command = "unsupported"
+
 [capabilities]
 # NOTE: ``notch`` KEEPS the capability tag but intentionally declares NO
 # ``[notch] width_values`` domain (MOR-1551). Per the Lab599 CAT Protocol
