@@ -66,6 +66,18 @@ last_channel = 99
 # declares — this comment records the provenance, it does not change
 # behavior. Closing evidence: a CAT manual revision or wfview update that
 # documents an FTX-1 notch-width register.
+#
+# NOTE: ``power_control`` is intentionally NOT declared (MOR-5028). RF power
+# already works without it: the web ``set_rf_power`` path checks only that
+# the backend implements PowerControlCapable (web/handlers/control.py), the
+# Yaesu poller writes ``SetPower`` with no capability gate, and the PC pair
+# under ``[commands]`` (PC{head}{watts:03d}, head 2, 5-100 W per [power])
+# carries the write and the ``power_level`` read. The tag also gates the
+# power switch: web ``set_powerstat``, the CLI ``power-on``/``power-off``
+# commands and the frontend power toggle all key on it, and this profile
+# binds ``set_powerstat`` (PS). Declaring it would expose PS0 power-off by
+# command, which the radio cannot undo over USB. Declare it only after the
+# power switch has its own gate separate from the RF-power level.
 features = [
     "audio",
     "dual_rx",
