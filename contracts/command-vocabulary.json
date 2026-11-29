@@ -284,5 +284,2008 @@
     "vfo_swap": null
   },
   "generator": ".github/scripts/gen-command-vocabulary.py",
+  "metadata": {
+    "audio_retry": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": null
+    },
+    "cw_auto_tune": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": null
+    },
+    "get_acc1_mod_level": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_af_mute": {
+      "effect_class": "read",
+      "params": [
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": null
+    },
+    "get_band_edge_freq": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_break_in_delay": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_civ_output_ant": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_civ_transceive": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_dash_ratio": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_data1_mod_input": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_data2_mod_input": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_data3_mod_input": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_data_off_mod_input": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_dual_watch": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_lan_mod_level": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_quick_dual_watch": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_quick_split": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_ref_adjust": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_system_date": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_system_time": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_tuner_status": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_tuning_step": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_usb_mod_level": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_utc_offset": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "get_xfc_status": {
+      "effect_class": "read",
+      "params": [],
+      "state_field": null
+    },
+    "memory_clear": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "channel",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "group",
+          "required": false
+        }
+      ],
+      "state_field": null
+    },
+    "memory_to_vfo": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "channel",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "memory_write": {
+      "effect_class": "radio_write",
+      "params": [],
+      "state_field": null
+    },
+    "ptt": {
+      "effect_class": "forbidden",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "state",
+          "required": true
+        }
+      ],
+      "state_field": "ptt"
+    },
+    "ptt_off": {
+      "effect_class": "forbidden",
+      "params": [],
+      "state_field": "ptt"
+    },
+    "ptt_on": {
+      "effect_class": "forbidden",
+      "params": [],
+      "state_field": "ptt"
+    },
+    "quick_dualwatch": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": null
+    },
+    "quick_split": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": null
+    },
+    "reset_filter_width": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.filterWidth"
+    },
+    "scan_set_df_span": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "span",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "scan_set_resume": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        }
+      ],
+      "state_field": "scanResumeMode"
+    },
+    "scan_start": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "type",
+          "required": true
+        }
+      ],
+      "state_field": "scanning"
+    },
+    "scan_stop": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": "scanning"
+    },
+    "select_vfo": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "vfo",
+          "name": "vfo",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "send_civ": {
+      "effect_class": "forbidden",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "command",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "sub",
+          "required": false
+        },
+        {
+          "kind": "string",
+          "name": "data",
+          "required": false
+        },
+        {
+          "kind": "boolean",
+          "name": "wait_response",
+          "required": false
+        }
+      ],
+      "state_field": null
+    },
+    "send_cw_text": {
+      "effect_class": "forbidden",
+      "params": [
+        {
+          "kind": "string",
+          "name": "text",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_acc1_mod_level": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_af_level": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "normalized",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        },
+        {
+          "kind": "normalized-unit",
+          "name": "level_unit",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.afLevel"
+    },
+    "set_af_mute": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.afMute"
+    },
+    "set_agc": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.agc"
+    },
+    "set_agc_time_constant": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.agcTimeConstant"
+    },
+    "set_antenna_1": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "rxAntenna1"
+    },
+    "set_antenna_2": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "rxAntenna2"
+    },
+    "set_anti_vox_gain": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "antiVoxGain"
+    },
+    "set_apf": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.apfTypeLevel"
+    },
+    "set_att": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "db",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.att"
+    },
+    "set_attenuator": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "db",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.att"
+    },
+    "set_audio_peak_filter": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.audioPeakFilter"
+    },
+    "set_auto_notch": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.autoNotch"
+    },
+    "set_band": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "band",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_break_in": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true,
+          "safe_values": [
+            0
+          ]
+        }
+      ],
+      "state_field": "breakIn"
+    },
+    "set_break_in_delay": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "breakInDelay"
+    },
+    "set_bsr": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "band",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "register",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "frequency_hz",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "filter",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_civ_output_ant": {
+      "effect_class": "forbidden",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_civ_transceive": {
+      "effect_class": "forbidden",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_comp": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "compressorOn"
+    },
+    "set_compressor": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "compressorOn"
+    },
+    "set_compressor_level": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "compressorLevel"
+    },
+    "set_cw_pitch": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        }
+      ],
+      "state_field": "cwPitch"
+    },
+    "set_dash_ratio": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        }
+      ],
+      "state_field": "dashRatio"
+    },
+    "set_data1_mod_input": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "source",
+          "required": true
+        }
+      ],
+      "state_field": "data1ModInput"
+    },
+    "set_data2_mod_input": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "source",
+          "required": true
+        }
+      ],
+      "state_field": "data2ModInput"
+    },
+    "set_data3_mod_input": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "source",
+          "required": true
+        }
+      ],
+      "state_field": "data3ModInput"
+    },
+    "set_data_mode": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.dataMode"
+    },
+    "set_data_off_mod_input": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "source",
+          "required": true
+        }
+      ],
+      "state_field": "dataOffModInput"
+    },
+    "set_dial_lock": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "dialLock"
+    },
+    "set_digisel": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.digisel"
+    },
+    "set_digisel_shift": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.digiselShift"
+    },
+    "set_drive_gain": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "driveGain"
+    },
+    "set_dual_watch": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "dualWatch"
+    },
+    "set_filter": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "filter",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.filter"
+    },
+    "set_filter_shape": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "shape",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.filterShape"
+    },
+    "set_filter_width": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "width",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.filterWidth"
+    },
+    "set_freq": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "freq",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.freqHz"
+    },
+    "set_if_shift": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "offset",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.ifShift"
+    },
+    "set_ip_plus": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.ipplus"
+    },
+    "set_ipplus": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.ipplus"
+    },
+    "set_key_speed": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "speed",
+          "required": true
+        }
+      ],
+      "state_field": "keySpeed"
+    },
+    "set_lan_mod_level": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_main_sub_tracking": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "mainSubTracking"
+    },
+    "set_manual_notch": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.manualNotch"
+    },
+    "set_manual_notch_width": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.manualNotchWidth"
+    },
+    "set_memory_contents": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "channel",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "frequency_hz",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "filter",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "scan",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "datamode",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "tonemode",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "tone_freq_hz",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "tsql_freq_hz",
+          "required": false
+        },
+        {
+          "kind": "string",
+          "name": "name",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "group",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "duplex",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "tone_centihz",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "tsql_centihz",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "duplex_offset_hz",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "dtcs_code",
+          "required": false
+        },
+        {
+          "kind": "integer",
+          "name": "dtcs_polarity",
+          "required": false
+        }
+      ],
+      "state_field": null
+    },
+    "set_memory_mode": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "channel",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "group",
+          "required": false
+        }
+      ],
+      "state_field": null
+    },
+    "set_mic_gain": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "micGain"
+    },
+    "set_mode": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "string",
+          "name": "mode",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "filter",
+          "required": false
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "{receiver}.mode"
+    },
+    "set_monitor": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "monitorOn"
+    },
+    "set_monitor_gain": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "monitorGain"
+    },
+    "set_monitor_mute": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "monitorMute.on"
+    },
+    "set_narrow": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.narrow"
+    },
+    "set_nb": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.nb"
+    },
+    "set_nb_depth": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "nbDepth"
+    },
+    "set_nb_level": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.nbLevel"
+    },
+    "set_nb_width": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "nbWidth"
+    },
+    "set_notch_filter": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.notchFilter"
+    },
+    "set_nr": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.nr"
+    },
+    "set_nr_level": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.nrLevel"
+    },
+    "set_pbt_inner": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.pbtInner"
+    },
+    "set_pbt_outer": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.pbtOuter"
+    },
+    "set_power": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "number",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "normalized-unit",
+          "name": "level_unit",
+          "required": false
+        }
+      ],
+      "state_field": "powerLevel"
+    },
+    "set_powerstat": {
+      "effect_class": "power",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "powerOn"
+    },
+    "set_preamp": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.preamp"
+    },
+    "set_quick_dual_watch": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_quick_split": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_ref_adjust": {
+      "effect_class": "forbidden",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        }
+      ],
+      "state_field": "refAdjust"
+    },
+    "set_repeater_offset": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "offset_hz",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.repeaterOffsetHz"
+    },
+    "set_repeater_shift": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "direction",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.repeaterShift"
+    },
+    "set_repeater_tone": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.repeaterTone"
+    },
+    "set_repeater_tsql": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.repeaterTsql"
+    },
+    "set_rf_gain": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.rfGain"
+    },
+    "set_rf_power": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "number",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "normalized-unit",
+          "name": "level_unit",
+          "required": false
+        }
+      ],
+      "state_field": "powerLevel"
+    },
+    "set_rit_frequency": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "freq",
+          "required": true
+        }
+      ],
+      "state_field": "ritFreq"
+    },
+    "set_rit_status": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "ritOn"
+    },
+    "set_rit_tx_status": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "ritTx"
+    },
+    "set_rx_antenna": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "antenna",
+          "required": true
+        },
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_rx_antenna_ant1": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "rxAntenna1"
+    },
+    "set_rx_antenna_ant2": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "rxAntenna2"
+    },
+    "set_scope_center_type": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "center_type",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.centerType"
+    },
+    "set_scope_dual": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "dual",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.dual"
+    },
+    "set_scope_during_tx": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.duringTx"
+    },
+    "set_scope_edge": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "edge",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.edge"
+    },
+    "set_scope_fixed_edge": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "edge",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "start_hz",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "end_hz",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.fixedEdge"
+    },
+    "set_scope_hold": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.hold"
+    },
+    "set_scope_mode": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.mode"
+    },
+    "set_scope_rbw": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "rbw",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.rbw"
+    },
+    "set_scope_ref": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "ref",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.refDb"
+    },
+    "set_scope_span": {
+      "effect_class": "forbidden",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "span",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.span"
+    },
+    "set_scope_speed": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "speed",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.speed"
+    },
+    "set_scope_vbw": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "narrow",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.vbwNarrow"
+    },
+    "set_split": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "split"
+    },
+    "set_split_freq": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "freq_hz",
+          "required": true
+        }
+      ],
+      "state_field": "main.unselectedVfo.freqHz"
+    },
+    "set_split_mode": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "filter_width",
+          "required": false
+        },
+        {
+          "kind": "boolean",
+          "name": "data",
+          "required": false
+        }
+      ],
+      "state_field": "main.unselectedVfo.mode"
+    },
+    "set_sql": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.squelch"
+    },
+    "set_squelch": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.squelch"
+    },
+    "set_ssb_tx_bw": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        }
+      ],
+      "state_field": "ssbTxBandwidth"
+    },
+    "set_system_date": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "year",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "month",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "day",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_system_time": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "hour",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "minute",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_tone_freq": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "freq",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.toneFreq"
+    },
+    "set_tsql_freq": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "freq",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.tsqlFreq"
+    },
+    "set_tuner_status": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "forbidden_values": [
+            2
+          ],
+          "kind": "integer",
+          "name": "value",
+          "required": true
+        }
+      ],
+      "state_field": "tunerStatus"
+    },
+    "set_tuning_step": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "step",
+          "required": true
+        }
+      ],
+      "state_field": "tuningStep"
+    },
+    "set_twin_peak": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "{receiver}.twinPeakFilter"
+    },
+    "set_usb_mod_level": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_utc_offset": {
+      "effect_class": "radio_write",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "hours",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "minutes",
+          "required": true
+        },
+        {
+          "kind": "boolean",
+          "name": "is_negative",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_vfo": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "vfo",
+          "name": "vfo",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_vfo_freq": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "freq",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        },
+        {
+          "kind": "vfo-slot",
+          "name": "slot",
+          "required": true
+        },
+        {
+          "kind": "vfo-slot",
+          "name": "expected_active_slot",
+          "required": true
+        },
+        {
+          "kind": "integer",
+          "name": "provider_generation",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "set_vox": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "forbidden_values": [
+            true
+          ],
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": "voxOn"
+    },
+    "set_vox_delay": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "voxDelay"
+    },
+    "set_vox_gain": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "level",
+          "required": true
+        }
+      ],
+      "state_field": "voxGain"
+    },
+    "set_xfc_status": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "on",
+          "required": true
+        }
+      ],
+      "state_field": null
+    },
+    "speak": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "integer",
+          "name": "mode",
+          "required": false
+        }
+      ],
+      "state_field": null
+    },
+    "stop_cw_text": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": null
+    },
+    "switch_scope_receiver": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": true
+        }
+      ],
+      "state_field": "scopeControls.receiver"
+    },
+    "vfo_equalize": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": null
+    },
+    "vfo_swap": {
+      "effect_class": "switch",
+      "params": [],
+      "state_field": null
+    }
+  },
   "source": "rigplane.web.handlers.control.ControlHandler._COMMANDS"
 }

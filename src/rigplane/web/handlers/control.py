@@ -853,6 +853,9 @@ class ControlHandler:
             decisions; defaults to ``time.monotonic``.
     """
 
+    # Each name's client metadata (params, state path, effect class) lives
+    # in ``command_metadata.py``; an unclassified name is published as
+    # ``forbidden`` (``contracts/command-vocabulary.json``).
     _COMMANDS = frozenset(
         [
             "set_freq",
