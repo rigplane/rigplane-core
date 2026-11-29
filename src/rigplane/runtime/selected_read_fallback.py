@@ -9,6 +9,11 @@ owner of what Core does with that declaration.
 
 What it does, for MAIN's frequency and mode reads only:
 
+* **Only for firmware that never answers.** A path may use the plain read
+  only while its selected-VFO read has never answered in the current CI-V
+  generation. After the first reply to it, that path never falls back again
+  in that generation, so a healthy radio that loses one 25 00 frame keeps
+  reading 25 00.
 * **When.** After a selected-VFO read went unanswered (nothing answered the
   path between that read and the next one), the next read of that path is
   the plain read the profile names (25 00 -> 03, 26 00 -> 04). While the
@@ -59,6 +64,8 @@ logger = logging.getLogger(__name__)
 _SPLIT_PATH = FieldPath.global_("tx_state", "split")
 #: The plain frequency (03) and mode (04) replies; 00/01 are transceive.
 _PLAIN_REPLY_COMMANDS = frozenset((0x03, 0x04))
+#: The selected-VFO frequency (25) and mode (26) reads; selector 00.
+_SELECTED_REPLY_COMMANDS = frozenset((0x25, 0x26))
 _MAIN = 0
 
 
@@ -105,6 +112,9 @@ class SelectedReadFallback:
         #: Paths whose plain read was sent at least once in this generation.
         self._used: dict[FieldPath, AcquisitionQuery] = {}
         self._answered_by: dict[FieldPath, str] = {}
+        #: Selected-VFO commands (25, 26) the radio answered with selector 00
+        #: in this generation: their paths never fall back again.
+        self._selected_answered: set[int] = set()
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -112,6 +122,7 @@ class SelectedReadFallback:
         self._attempts.clear()
         self._used.clear()
         self._answered_by.clear()
+        self._selected_answered.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -151,7 +162,11 @@ class SelectedReadFallback:
         """
 
         fallback = self.fallback_for(primary)
-        if fallback is None:
+        if fallback is None or primary is None:
+            return primary
+        if primary.command in self._selected_answered:
+            # The firmware answers this read: no fallback in this generation.
+            self._attempts.pop(path, None)
             return primary
         now = time.monotonic()
         previous = self._attempts.get(path)
@@ -171,7 +186,7 @@ class SelectedReadFallback:
             logger.info(
                 "selected-VFO read %s unanswered for %s; reading %s instead "
                 "(MAIN selected, split off)",
-                query_wire_text(primary) if primary is not None else "",
+                query_wire_text(primary),
                 path,
                 query_wire_text(fallback),
             )
@@ -228,10 +243,14 @@ class SelectedReadFallback:
         the decoder's own path match (receiver aliases included).
         """
 
-        if (
-            frame.to_addr != CONTROLLER_ADDR
-            or frame.command not in _PLAIN_REPLY_COMMANDS
-        ):
+        if frame.to_addr != CONTROLLER_ADDR:
+            return
+        if frame.command in _SELECTED_REPLY_COMMANDS:
+            selector = frame.sub if frame.sub is not None else frame.data[:1]
+            if selector in (0x00, b"\x00"):
+                self._selected_answered.add(frame.command)
+            return
+        if frame.command not in _PLAIN_REPLY_COMMANDS:
             return
         for path, attempt in self._attempts.items():
             fallback = attempt.fallback

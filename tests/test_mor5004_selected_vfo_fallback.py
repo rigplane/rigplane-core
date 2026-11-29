@@ -16,7 +16,9 @@ what the drain's expiry reports.
 from __future__ import annotations
 
 import asyncio
+import shutil
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -25,6 +27,7 @@ from rigplane.core.acquisition_scheduler import AcquisitionScheduler
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import bcd_encode
 from rigplane.profiles import SelectedVfoReadFallback
+from rigplane.profiles.rig_loader import RigLoadError, load_rig
 from rigplane.runtime._state_queries import (
     acquisition_query_from_wire_tuple,
     acquisition_query_resolver_for_profile,
@@ -450,3 +453,112 @@ async def test_frame_not_addressed_to_core_never_labels_the_answer(
 
     assert _store_value(radio, FREQ) == MAIN_HZ
     assert fallback.answered_by(FREQ) is None
+
+
+# ---------------------------------------------------------------------------
+# Only firmware that never answers falls back
+# ---------------------------------------------------------------------------
+
+
+async def test_healthy_radio_that_loses_one_25_00_frame_never_sends_03() -> None:
+    """25 00 answered once in this generation: a lost frame keeps 25 00."""
+
+    radio, _scheduler = await _admissible_ic9700()
+    fake = _Radio(radio, silent=())
+    await fake.send_civ(0x25, sub=0x00)
+    assert _store_value(radio, FREQ) == MAIN_HZ
+    fallback = radio._selected_read_fallback
+    primary = acquisition_query_resolver_for_profile(radio._profile)(FREQ)
+
+    # Two reads with nothing in between: the second 25 00 frame was lost.
+    assert fallback.query_to_send(FREQ, primary) == primary
+    assert fallback.query_to_send(FREQ, primary) == primary
+    assert fallback.used_for(FREQ) is None
+
+
+async def test_new_generation_on_old_firmware_still_falls_back() -> None:
+    """The answered mark is per CI-V generation, like the selection."""
+
+    radio, _scheduler = await _admissible_ic9700()
+    await _Radio(radio, silent=()).send_civ(0x25, sub=0x00)
+    fallback = radio._selected_read_fallback
+    primary = acquisition_query_resolver_for_profile(radio._profile)(FREQ)
+
+    radio._civ_runtime.advance_generation("reconnect")
+    old_firmware = _Radio(radio)
+    await old_firmware.send_civ(0x07, sub=0xD2)
+    await old_firmware.send_civ(0x0F)
+    await old_firmware.send_civ(0x25, sub=0x00)  # silent
+
+    assert fallback.query_to_send(FREQ, primary) == primary
+    plain = fallback.query_to_send(FREQ, primary)
+    assert plain is not None and plain.command == 0x03
+
+
+# ---------------------------------------------------------------------------
+# Loader: closed key and value set
+# ---------------------------------------------------------------------------
+
+_RIGS_DIR = Path(__file__).parents[1] / "rigs"
+_IC9700_FREQ_LINE = 'get_selected_freq = "get_freq"\n'
+
+
+def _rig_variant(tmp_path: Path, rig: str, old: str, new: str) -> Path:
+    for shared in _RIGS_DIR.glob("_*.toml"):
+        shutil.copy(shared, tmp_path / shared.name)
+    text = (_RIGS_DIR / f"{rig}.toml").read_text()
+    assert text.count(old) == 1, (rig, old)
+    path = tmp_path / f"{rig}.toml"
+    path.write_text(text.replace(old, new))
+    return path
+
+
+_IC9700_NOTE_LINE = (
+    'firmware_note = "IC-9700 firmware older than 1.10 does not answer this read; '
+    'updating the radio firmware fixes it."\n'
+)
+
+
+@pytest.mark.parametrize(
+    "old, new, match",
+    [
+        (
+            _IC9700_FREQ_LINE,
+            _IC9700_FREQ_LINE + 'get_band = "get_freq"\n',
+            "unknown key 'get_band'",
+        ),
+        (
+            _IC9700_FREQ_LINE,
+            'get_selected_freq = "get_mode"\n',
+            "get_selected_freq must be 'get_freq'",
+        ),
+        (_IC9700_NOTE_LINE, "firmware_note = 110\n", "firmware_note must be a string"),
+    ],
+    ids=["unknown-key", "wrong-pair", "non-string-note"],
+)
+def test_bad_fallback_declaration_is_a_load_error(
+    tmp_path: Path, old: str, new: str, match: str
+) -> None:
+    with pytest.raises(RigLoadError, match=match):
+        load_rig(_rig_variant(tmp_path, "ic9700", old, new))
+
+
+def test_shipped_ic9700_declaration_loads(tmp_path: Path) -> None:
+    """Not vacuous: the unchanged copy the variants start from loads."""
+
+    path = _rig_variant(tmp_path, "ic9700", _IC9700_NOTE_LINE, _IC9700_NOTE_LINE)
+    assert load_rig(path).selected_vfo_read_fallback == replace(
+        _FALLBACK, firmware_note=_IC9700_NOTE_LINE.split('"')[1]
+    )
+
+
+def test_non_civ_profile_is_a_load_error(tmp_path: Path) -> None:
+    for shared in _RIGS_DIR.glob("_*.toml"):
+        shutil.copy(shared, tmp_path / shared.name)
+    path = tmp_path / "ftx1.toml"
+    path.write_text(
+        (_RIGS_DIR / "ftx1.toml").read_text()
+        + '\n[vfo.selected_vfo_read_fallback]\nget_selected_freq = "get_freq"\n'
+    )
+    with pytest.raises(RigLoadError, match="needs a CI-V profile"):
+        load_rig(path)

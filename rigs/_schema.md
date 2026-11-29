@@ -623,7 +623,8 @@ declared in `[commands]`:
 Declare it only where a source documents the firmware gap, and cite that
 source in a comment. The plain read answers for the selected receiver and,
 in split, can carry the TX side, so Core sends it only after the
-selected-VFO read failed, and only while the answer can only be MAIN's: one
+selected-VFO read failed, only while that read has never answered since
+the CI-V link came up, and only while the answer can only be MAIN's: one
 receiver, or the radio's own `07 D2` answer says MAIN is selected (fresh),
 and split is observed off. After one failed plain read the next read is the
 selected-VFO read again.
