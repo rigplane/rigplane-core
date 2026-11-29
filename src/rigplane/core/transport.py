@@ -1376,3 +1376,7 @@ class IcomCivTransport(IcomTransport):
     """
 
     ordered_ingress: ClassVar[bool] = True
+    #: Read by the CI-V receive pump (``CivRuntime._civ_rx_loop``): stream
+    #: readiness on this transport comes from a routed frame of the
+    #: configured radio, not from any received packet (MOR-4930).
+    routed_frame_readiness: ClassVar[bool] = True

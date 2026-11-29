@@ -189,6 +189,7 @@ from rigplane.core.env_config import get_managed_tx_enabled
 from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
+    ConnectionError,
     RadioNotReadyError,
     ReceiverNotSelectedError,
     StaleBeforeWireError,
@@ -2207,12 +2208,52 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 "rigplane (%s): identity read failed", self.model, exc_info=True
             )
 
-    async def _read_lan_identity_payload(self) -> bytes | None:
+    async def _read_lan_identity_payload(
+        self,
+        *,
+        is_current: "Callable[[], bool] | None" = None,
+        pre_wire_is_current: "Callable[[], bool] | None" = None,
+    ) -> bytes | None:
         """Read through the request tracker; None on silence/malformed reply.
 
         Empty bytes preserve compatibility for profiles without an ID command.
+        The currency checks are passed through to ``_execute_civ_raw`` only
+        when given (the idle liveness probe, ``CivRuntime._run_liveness_probe``).
         """
-        return await self._civ_runtime.read_identity_payload()
+        builder = getattr(self._commands, "get_transceiver_id", None)
+        if not callable(builder):
+            return b""
+        try:
+            request = builder(to_addr=self._radio_addr)
+        except CommandError:
+            return b""
+        guards: dict[str, Callable[[], bool]] = {}
+        if is_current is not None:
+            guards["is_current"] = is_current
+        if pre_wire_is_current is not None:
+            guards["pre_wire_is_current"] = pre_wire_is_current
+        try:
+            resp = await self._execute_civ_raw(request, wait_response=True, **guards)
+        except (
+            CommandRejectedError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            OSError,
+        ):
+            return None
+        if resp is None:
+            return None
+        # Only a well-formed 19 00 reply from the addressed radio counts:
+        # never an ACK, an address or a session network id.
+        if (
+            resp.from_addr != self._radio_addr
+            or resp.command != 0x19
+            or resp.sub != 0x00
+            or not resp.data
+        ):
+            return None
+        return resp.data
 
     def _classify_lan_identity_answer(self, payload: bytes) -> RadioIdentity:
         """Classify a raw ``19 00`` payload: empty/no expected → UNVERIFIED;
@@ -2329,12 +2370,20 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         wait_response: bool = True,
         *,
         is_current: "Callable[[], bool] | None" = None,
+        pre_wire_is_current: "Callable[[], bool] | None" = None,
     ) -> CivFrame | None:
         """Delegate to CI-V runtime (for tests and internal callers)."""
+        if pre_wire_is_current is None:
+            return await self._civ_runtime.execute_civ_raw(
+                civ_frame,
+                wait_response=wait_response,
+                is_current=is_current,
+            )
         return await self._civ_runtime.execute_civ_raw(
             civ_frame,
             wait_response=wait_response,
             is_current=is_current,
+            pre_wire_is_current=pre_wire_is_current,
         )
 
     def _update_state_cache_from_frame(self, frame: CivFrame) -> None:

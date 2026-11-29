@@ -103,6 +103,13 @@ class CivRuntimeHost(Protocol):
 
     async def soft_reconnect(self) -> None: ...
 
+    async def _read_lan_identity_payload(
+        self,
+        *,
+        is_current: Callable[[], bool] | None = None,
+        pre_wire_is_current: Callable[[], bool] | None = None,
+    ) -> bytes | None: ...
+
     async def _force_cleanup_civ(self) -> None: ...
 
     async def _send_open_close(self, *, open_stream: bool) -> None: ...

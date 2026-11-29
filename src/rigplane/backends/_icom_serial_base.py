@@ -25,7 +25,10 @@ from ..core.serial_health import SerialLinkHealth
 from ..core.serial_open import serial_open_diagnostic
 from ..exceptions import (
     AudioFormatError,
+    CommandError,
+    CommandRejectedError,
     ConnectionError,
+    TimeoutError as RigplaneTimeoutError,
 )
 from ..radio import CoreRadio
 from ..types import AudioCodec, ScopeCompletionPolicy, get_audio_capabilities
@@ -639,9 +642,6 @@ class _IcomSerialRadioBase(CoreRadio):
         await self.disconnect()
 
     async def disconnect(self) -> None:
-        # C24: close idle-probe admission before the first yield, so no
-        # watchdog tick can put a probe on the writer during this teardown.
-        self._civ_runtime.fence_liveness_probe()
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._advance_civ_generation("serial-disconnect")
         self.serial_open_error = None
@@ -957,20 +957,52 @@ class _IcomSerialRadioBase(CoreRadio):
     async def _read_serial_identity_payload(self) -> bytes | None:
         """Send the profile's ``get_transceiver_id`` read; ``None`` = silence.
 
-        Delegates to :meth:`CivRuntime.read_identity_payload` while keeping
-        ``_serial_identity_read_refused`` ("heard, not silent") and letting
-        port-level ``OSError`` propagate to the serial gate / hold owner.
+        Runs on the direct request-tracker path (``_execute_civ_raw``), not
+        ``_send_civ_raw``: the latter's recovery wait would soft_reconnect
+        and reopen the port while CONNECTED is deliberately not latched.
+        The answer window is the existing CI-V answer timeout
+        (``_civ_get_timeout``). Returns ``b""`` when the profile declares
+        no identity read (connects as today, MOR-3064 part 4), the raw
+        payload bytes after the ``19 00`` echo when the addressed radio
+        answers, and ``None`` when nothing answered.
         """
         self._serial_identity_read_refused = False
-
-        def mark_refused() -> None:
-            self._serial_identity_read_refused = True
-
-        result: bytes | None = await self._civ_runtime.read_identity_payload(
-            on_refused=mark_refused,
-            catch_os_error=False,
-        )
-        return result
+        builder = getattr(self._commands, "get_transceiver_id", None)
+        if not callable(builder):
+            return b""
+        try:
+            request = builder(to_addr=self._radio_addr)
+        except CommandError:
+            # This profile's command map declares no identity read
+            # (shipped Icom profiles all do): connects as today.
+            return b""
+        try:
+            resp = await self._execute_civ_raw(request, wait_response=True)
+        except CommandRejectedError:
+            self._serial_identity_read_refused = True  # heard, not silent
+            return None
+        except (RigplaneTimeoutError, asyncio.TimeoutError):
+            # ``_execute_civ_raw`` raises rigplane's TimeoutError (not
+            # asyncio's) when the answer window runs out — both are caught
+            # so a silent link reads as silence, never as a connect crash.
+            # A refused 19 00 read counts as no answer the same way: a
+            # ``CommandRejectedError`` escaping here would become "Failed
+            # to read the radio identity" out of ``connect`` and abandon
+            # the hold in ``_serial_identity_reread_loop`` (its edge
+            # catches only ``Exception``), handing the link to the
+            # watchdog's port reopen.
+            return None
+        except ConnectionError:
+            return None
+        if resp is None:
+            return None
+        # Only a well-formed reply from the addressed radio counts: the
+        # request tracker keys the answer to our own ``19 00`` request, and
+        # the source address must be the configured CI-V address (never
+        # compared the other way — the payload is not the address).
+        if resp.from_addr != self._radio_addr or not resp.data:
+            return None
+        return resp.data
 
     def _record_serial_identity_payload(self, payload: bytes | None) -> bool:
         """Compare this link's native ID with the selected profile only."""
@@ -1189,11 +1221,8 @@ class _IcomSerialRadioBase(CoreRadio):
         self._cancel_serial_identity_reread()
         self._serial_identity_answer_epoch = self._civ_epoch
         self._conn_state = RadioConnectionState.CONNECTED
-        # C24: stream readiness comes only from a routed current-generation
-        # frame (``CivRuntime._route_civ_frame``); a profile without an
-        # identity read still connects, and turns ready on its first frame.
-        self._civ_stream_ready = self._civ_stream_ready and self._serial_session.ready
-        self._civ_recovering = not self._serial_session.ready
+        self._civ_stream_ready = self._serial_session.ready
+        self._civ_recovering = not self._civ_stream_ready
         self._capture_serial_identity()
         self._civ_watchdog_rebaseline()
         if self._serial_baudrate != self._serial_configured_baudrate:
@@ -1942,7 +1971,6 @@ class _IcomSerialRadioBase(CoreRadio):
         )
 
     async def _stop_civ_data_watchdog(self) -> None:
-        self._civ_runtime.fence_liveness_probe()
         task = getattr(self, "_civ_data_watchdog_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -1989,17 +2017,12 @@ class _IcomSerialRadioBase(CoreRadio):
                     # ready-branch must not latch CONNECTED without an
                     # identity answer.
                     continue
-                if self._conn_state == RadioConnectionState.CONNECTED:
-                    if self._civ_runtime.request_liveness_probe():
-                        await asyncio.sleep(0)
-                        if (
-                            self._conn_state != RadioConnectionState.CONNECTED
-                            or self._identity_phase_owns_open_link()
-                        ):
-                            continue
-                    if self._serial_civ_timeout_evidence_crossed_threshold():
-                        await self._declare_serial_link_down()
-                        continue
+                if (
+                    self._conn_state == RadioConnectionState.CONNECTED
+                    and self._serial_civ_timeout_evidence_crossed_threshold()
+                ):
+                    await self._declare_serial_link_down()
+                    continue
                 if (
                     self._serial_session.ready
                     and self._serial_identity_answered_for_current_link()
@@ -2010,8 +2033,8 @@ class _IcomSerialRadioBase(CoreRadio):
                     # (an abandoned hold, a crashed gate, any RECONNECTING
                     # leftover) falls through to soft_reconnect below,
                     # which re-opens and runs the identity gate — it must
-                    # never latch here. Stream readiness stays with the
-                    # routed-frame gate (C24): this branch never sets it.
+                    # never latch here.
+                    self._civ_stream_ready = True
                     self._civ_recovering = False
                     self._conn_state = RadioConnectionState.CONNECTED
                     # MOR-2861: do NOT re-stamp ``_last_civ_data_received``
@@ -2090,11 +2113,10 @@ class _IcomSerialRadioBase(CoreRadio):
         N = two answer windows (``_civ_get_timeout``) + one watchdog tick
         (``_SERIAL_WATCHDOG_INTERVAL_S``) — about 4.2 s at the 2.0 s answer
         window. No cadence term: the silence clock only runs while a waiter
-        younger than one answer window is outstanding, or while the idle
-        liveness probe of this window is unanswered
-        (``CivRuntime.liveness_probe_unanswered``); otherwise nothing
-        outstanding clears it, so a slow poll cadence — with idle gaps
-        between polls — can never run the clock. Two full windows of continuously
+        younger than one answer window is outstanding (nothing outstanding
+        clears it; ``CivRequestTracker.response_pending_count`` ignores
+        older waiters), so a slow poll cadence — with idle gaps between
+        polls — can never run the clock. Two full windows of continuously
         fresh polls outstanding without a qualified radio reply means the
         link is down; the extra tick covers watchdog-tick phase against the
         asynchronous RX pump.
@@ -2136,7 +2158,7 @@ class _IcomSerialRadioBase(CoreRadio):
         )
         crossed = self._serial_link_health.observe_poll(
             now=now,
-            pending=pending > 0 or self._civ_runtime.liveness_probe_unanswered(),
+            pending=pending > 0,
             timeout_delta=max(0, total - self._civ_watchdog_last_seen_timeouts),
             received=received,
             answer_window=self._civ_get_timeout,
@@ -2180,10 +2202,6 @@ class _IcomSerialRadioBase(CoreRadio):
         self._civ_stream_ready = False
         self._civ_recovering = True
         self._civ_consecutive_timeouts = 0
-        # C24: fence probe admission only. The probe is never cancelled here:
-        # cancelling its started write would retire the writer ahead of the
-        # managed TX park below.
-        self._civ_runtime.fence_liveness_probe()
         # MOR-3071 round 4: the identity answer belonged to the link that
         # just died — the recovery soft_reconnect re-answers before
         # CONNECTED may latch again.

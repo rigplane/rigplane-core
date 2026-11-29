@@ -789,14 +789,11 @@ class CivRuntime:
         self._managed_tx_sends: dict[int, set[asyncio.Task[None]]] = {}
         self._managed_tx_retirements: dict[int, asyncio.Task[None]] = {}
         self._liveness_probe_task: asyncio.Task[None] | None = None
-        #: Probes left to finish on their own after a stop: never cancelled,
-        #: because cancelling a started serial write retires the writer.
+        #: Probes left to finish on their own after a stop (never cancelled,
+        #: see :meth:`fence_liveness_probe`).
         self._detached_liveness_probes: set[asyncio.Task[None]] = set()
         #: CI-V generation in which a stop closed probe admission.
         self._liveness_probe_fence_epoch: int | None = None
-        #: (generation, payload stamp at admission) of the probe that passed
-        #: its last pre-wire check; see :meth:`liveness_probe_unanswered`.
-        self._liveness_probe_written: tuple[int, float] | None = None
         #: Routed-frame history: (generation, owner-stop epoch) of the last
         #: frame from the configured radio, stamped at routed ingress only.
         self._last_valid_frame_epoch: int | None = None
@@ -1114,8 +1111,7 @@ class CivRuntime:
         Called at stop entry, before the first yield. An in-flight probe is
         detached, never cancelled: its pre-wire checks now refuse it, the
         generation advance or the tracker's ``fail_all`` ends its answer
-        wait, and a write it already started finishes or fails with the
-        writer the session teardown retires after the TX release.
+        wait, and a write it already started finishes or fails on its own.
         """
         self._liveness_probe_fence_epoch = self._host._civ_epoch
         self.detach_liveness_probe()
@@ -1261,12 +1257,18 @@ class CivRuntime:
         wait_response: bool = True,
         *,
         is_current: Callable[[], bool] | None = None,
+        pre_wire_is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
-        """Execute one CI-V command via request tracker (public API)."""
+        """Execute one CI-V command via request tracker (public API).
+
+        ``pre_wire_is_current`` is consulted only by the checks before the
+        frame is written; ``None`` leaves the call as without it.
+        """
         return await self._execute_civ_raw(
             civ_frame,
             wait_response=wait_response,
             is_current=is_current,
+            pre_wire_is_current=pre_wire_is_current,
         )
 
     async def execute_civ_transaction(
@@ -1617,56 +1619,6 @@ class CivRuntime:
         if self._host._commander is not None:
             await self._host._commander.stop()
 
-    async def read_identity_payload(
-        self,
-        *,
-        on_refused: Callable[[], None] | None = None,
-        catch_os_error: bool = True,
-        is_current: Callable[[], bool] | None = None,
-        pre_wire_is_current: Callable[[], bool] | None = None,
-    ) -> bytes | None:
-        """Read ``get_transceiver_id`` through the request tracker.
-
-        Returns ``b""`` when the profile declares no identity read, the raw
-        payload bytes of a well-formed ``19 00`` reply from the addressed
-        radio, and ``None`` on silence, refusal or malformed reply.
-        """
-        commands = getattr(self._host, "_commands", None)
-        builder = getattr(commands, "get_transceiver_id", None)
-        if not callable(builder):
-            return b""
-        try:
-            request = builder(to_addr=self._host._radio_addr)
-        except CommandError:
-            return b""
-        try:
-            resp = await self._execute_civ_raw(
-                request,
-                wait_response=True,
-                is_current=is_current,
-                pre_wire_is_current=pre_wire_is_current,
-            )
-        except CommandRejectedError:
-            if on_refused is not None:
-                on_refused()
-            return None
-        except (TimeoutError, asyncio.TimeoutError, ConnectionError):
-            return None
-        except OSError:
-            if catch_os_error:
-                return None
-            raise
-        if resp is None:
-            return None
-        if (
-            resp.from_addr != self._host._radio_addr
-            or resp.command != 0x19
-            or resp.sub != 0x00
-            or not resp.data
-        ):
-            return None
-        return bytes(resp.data)
-
     def _session_had_valid_frame(self) -> bool:
         """Whether this owner session has had a routed frame from the radio.
 
@@ -1705,16 +1657,9 @@ class CivRuntime:
         return False
 
     def _identity_owner_active(self) -> bool:
-        lan_task = getattr(self._host, "_identity_read_task", None)
-        if lan_task is not None and not lan_task.done():
-            return True
-        owns_serial = getattr(self._host, "_identity_phase_owns_open_link", None)
-        if callable(owns_serial) and bool(owns_serial()):
-            return True
-        if bool(getattr(self._host, "_serial_identity_gate_running", False)):
-            return True
-        reread = getattr(self._host, "_serial_identity_reread_task", None)
-        return reread is not None and not reread.done()
+        """The LAN identity read (``_identity_read_task``) owns the link."""
+        task = getattr(self._host, "_identity_read_task", None)
+        return task is not None and not task.done()
 
     def _has_foreign_send_queued_or_active(
         self, *, allow_self_direct: bool = False
@@ -1795,23 +1740,6 @@ class CivRuntime:
             return False
         return not self._has_outstanding_civ_activity(now)
 
-    def liveness_probe_unanswered(self) -> bool:
-        """The probe of this idle window was written and nothing came back.
-
-        Outstanding-poll evidence for the serial silence clock: one probe's
-        answer window is shorter than the silence limit, so the clock keeps
-        running on it until the radio sends any payload (which moves
-        ``_last_civ_data_received``) or the generation changes.
-        """
-        written = self._liveness_probe_written
-        if written is None or written[0] != self._host._civ_epoch:
-            return False
-        admitted_payload = written[1]
-        return bool(
-            self._host._last_civ_data_received == admitted_payload
-            and self._host._last_civ_send_monotonic > admitted_payload
-        )
-
     def request_liveness_probe(self) -> bool:
         """Start one ``get_transceiver_id`` read when the link is quiet and idle."""
         if not self._liveness_probe_due(time.monotonic()):
@@ -1826,7 +1754,6 @@ class CivRuntime:
         epoch = self._host._civ_epoch
         owner_stop_epoch = getattr(self._host, "_owner_stop_epoch", 0)
         transport = self._host._civ_transport
-        admitted_payload = float(self._host._last_civ_data_received)
 
         def session_current() -> bool:
             return (
@@ -1845,19 +1772,18 @@ class CivRuntime:
         def pre_wire_current() -> bool:
             # Last check before the write: a queued or owed TX command wins
             # the writer, so a PTT-off never waits behind this read.
-            current = (
+            return (
                 session_current()
                 and not self._tx_active()
                 and not self._has_foreign_send_queued_or_active(allow_self_direct=True)
             )
-            if current:
-                self._liveness_probe_written = (epoch, admitted_payload)
-            return current
 
         try:
             if not pre_wire_current():
                 return
-            await self.read_identity_payload(
+            # The LAN identity read (``CoreRadio._read_lan_identity_payload``):
+            # this watchdog runs on the LAN link only.
+            await self._host._read_lan_identity_payload(
                 is_current=session_current,
                 pre_wire_is_current=pre_wire_current,
             )
@@ -2426,6 +2352,13 @@ class CivRuntime:
         try:
             while self._host._civ_transport is not None:
                 receiving_transport = self._host._civ_transport
+                # C24: on the LAN CI-V transport, stream readiness comes only
+                # from a routed current-generation frame of the configured
+                # radio (``_route_civ_frame``); any other transport (USB
+                # serial) keeps readiness on every received packet.
+                routed_readiness = bool(
+                    getattr(receiving_transport, "routed_frame_readiness", False)
+                )
                 try:
                     packet = await receiving_transport.receive_packet(timeout=0.2)
                 except asyncio.TimeoutError:
@@ -2448,6 +2381,9 @@ class CivRuntime:
                         continue
                     self._host._last_civ_data_received = time.monotonic()
                     self._soft_recovery_epoch = None
+                    if not routed_readiness:
+                        self._host._civ_stream_ready = True
+                        self._host._civ_recovering = False
                     payload = pkt[CIV_HEADER_SIZE:]
                     frames: list[tuple[bytes, CivFrame]] = []
                     for frame_bytes in iter_civ_frames(payload):
@@ -2479,6 +2415,7 @@ class CivRuntime:
                                 frame,
                                 generation=source_generation,
                                 store_provider_generation=store_provider_generation,
+                                mark_stream_ready=routed_readiness,
                                 **response_kwargs,
                             )
                         except Exception:
@@ -2499,8 +2436,14 @@ class CivRuntime:
         generation: int,
         store_provider_generation: int | None = None,
         record_response: Callable[[], None] | None = None,
+        mark_stream_ready: bool = False,
     ) -> None:
-        """Route one parsed CI-V frame into command/scope event paths."""
+        """Route one parsed CI-V frame into command/scope event paths.
+
+        ``mark_stream_ready`` (the LAN receive pump): a frame that passes the
+        generation and address checks below sets ``_civ_stream_ready`` and
+        clears ``_civ_recovering``.
+        """
         if is_directed_ptt_reply(frame, self._host._radio_addr):
             # Owed-reply accounting is generation-independent (a stale-generation
             # answer still settles its debt); liveness below is not.
@@ -2511,8 +2454,9 @@ class CivRuntime:
             return
         if frame.to_addr not in (CONTROLLER_ADDR, 0x00):
             return
-        self._host._civ_stream_ready = True
-        self._host._civ_recovering = False
+        if mark_stream_ready:
+            self._host._civ_stream_ready = True
+            self._host._civ_recovering = False
         if frame.command != 0x27:
             logger.debug(
                 "civ-rx: cmd=0x%02X sub=0x%02X to=0x%02X data=%s",

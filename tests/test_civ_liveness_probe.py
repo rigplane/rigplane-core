@@ -1,15 +1,18 @@
-"""Virtual-clock acceptance tests for the CI-V idle liveness probe (MOR-4930 / C24).
+"""Virtual-clock acceptance tests for the LAN CI-V idle liveness probe (MOR-4930 / C24).
+
+LAN only, by decision: the USB serial link keeps its own silent-link
+detector (``SerialLinkHealth``) and is not exercised here.
 
 Each test says in its docstring how it relates to ``main``:
 
 - **RED on main** — the assertion that fails on ``main`` is a wire or
-  lifecycle assertion (a ``19 00`` on the wire, ``radio_ready``, a link-down
-  instant, a rebuild count), reached through public or pre-existing entry
-  points; no test calls a C24-only method before its behavioural assertions.
-- **Guard** — ``main`` has no probe, so it passes there; the test pins a
-  rule the probe must not break (standby silence, PTT-off first, nothing on
-  the wire after stop entry). Where round 1 (``aab28c0dc7``) broke the rule,
-  the docstring says so.
+  lifecycle assertion (a ``19 00`` on the wire, ``radio_ready``, a rebuild
+  count, an elapsed recovery time), reached through public or pre-existing
+  entry points; no test calls a C24-only method or reads a C24-only
+  attribute before its behavioural assertions.
+- **Guard** — passes on ``main`` too; the test pins a rule the probe must
+  not break (standby silence, one recovery login). Where round 1
+  (``aab28c0dc7``) broke the rule, the docstring says so.
 
 Harness: the loop clock is frozen (``virtual_clock`` fixture) while the driven
 modules read ``time.monotonic`` from it and keep the real ``asyncio.sleep``.
@@ -32,9 +35,6 @@ from unittest.mock import patch
 
 import pytest
 
-from rigplane.backends.ic705 import Ic705SerialRadio
-from rigplane.backends.ic7300 import Ic7300SerialRadio
-from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.commands.commander import Priority
@@ -52,7 +52,6 @@ from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._control_phase import CONNINFO_SIZE, STATUS_SIZE
 from rigplane.runtime.radio import IcomRadio
 from rigplane.testing.timing import VirtualClock
-from rigplane_testkit.serial import CivSerialFake
 
 _IC7610_ADDR = 0x98
 _IC7610_ID = b"\x98"
@@ -64,32 +63,11 @@ _OWNER = TxOwner(TxSource.WEBSOCKET, "ws-c24")
 #: inside ``connect()``; it never fails the connect at once.
 _DISCOVERY_BUDGET_S = 10.0
 
-#: Adviser ruling for C24 round 2: with nobody polling, a silent USB link
-#: is declared down at most this long after its last frame (2 s idle before
-#: the probe, the 4.2 s serial silence limit, watchdog-tick phase).
-_ADVISER_SERIAL_LINK_DOWN_BOUND_S = 6.8
-
 _T = TypeVar("_T")
 
 
 def _is_probe_frame(frame: CivFrame) -> bool:
     return frame.command == 0x19 and frame.sub == 0x00 and not frame.data
-
-
-def _spy_serial_wire(
-    fake: CivSerialFake, clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-) -> list[tuple[float, CivFrame]]:
-    """Record every host frame the fake radio sees, silent or not, with its time."""
-    wire: list[tuple[float, CivFrame]] = []
-    original = fake._on_wire_frame
-
-    def _spy(connection: Any, frame: bytes) -> None:
-        with contextlib.suppress(ValueError):
-            wire.append((clock(), parse_civ_frame(frame)))
-        original(connection, frame)
-
-    monkeypatch.setattr(fake, "_on_wire_frame", _spy)
-    return wire
 
 
 def _no_id_profile(model: str) -> Any:
@@ -164,7 +142,7 @@ def _scope_module_time_only(
 
 
 def _install_virtual_time(clock: VirtualClock, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind ``time.monotonic`` across every runtime/serial/testkit module used."""
+    """Bind ``time.monotonic`` across every runtime module the LAN path uses."""
     for mod_name in (
         "rigplane.core.civ",
         "rigplane.runtime._civ_rx",
@@ -175,9 +153,6 @@ def _install_virtual_time(clock: VirtualClock, monkeypatch: pytest.MonkeyPatch) 
         "rigplane.runtime.managed_radio_runtime",
         "rigplane.runtime.session_lifecycle",
         "rigplane.runtime.startup_checks",
-        "rigplane.backends._icom_serial_base",
-        "rigplane.backends.icom7610.drivers.serial_civ_link",
-        "rigplane_testkit.serial.civ_serial",
     ):
         _scope_module_time_only(clock, monkeypatch, importlib.import_module(mod_name))
 
@@ -416,6 +391,8 @@ class _MockCivTransport:
         self.send_seq = 0
         self.rx_packet_count = 0
         self.ordered_ingress = True
+        # As ``IcomCivTransport``: readiness comes from a routed frame.
+        self.routed_frame_readiness = True
         self._udp_transport: object | None = None
         self._packet_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._scope_shed_callback: Callable[[], None] | None = None
@@ -621,33 +598,8 @@ def _build_lan_radio(rig: _MockLanRig, *, profile: Any = None) -> IcomRadio:
     return radio
 
 
-def _build_serial_radio(
-    model: str,
-    fake: CivSerialFake,
-    *,
-    profile: Any = None,
-    link: SerialCivLink | None = None,
-) -> Ic705SerialRadio | Ic7300SerialRadio:
-    if link is None:
-        link = SerialCivLink(
-            device="civ-serial-fake",
-            open_serial_connection=fake.open_serial_connection,
-        )
-    cls = Ic705SerialRadio if model == "IC-705" else Ic7300SerialRadio
-    kwargs: dict[str, Any] = {}
-    if profile is not None:
-        kwargs["profile"] = profile
-    radio = cls(
-        device="civ-serial-fake",
-        civ_link=link,
-        _enumerate_serial_ports_fn=lambda: [],
-        **kwargs,
-    )
-    return radio
-
-
 # ---------------------------------------------------------------------------
-# Section 3: ORIGINAL R3 (LAN) and Serial twin
+# Section 3: ORIGINAL R3 (LAN)
 # ---------------------------------------------------------------------------
 
 
@@ -661,6 +613,9 @@ async def test_probe_healthy_link_goes_silent(
     Not ready <= 7 s, holds the 60 s standby patience (no early hand-off),
     hands off <= 62 s after going unready, and becomes ready again once the
     mock answers CI-V.
+
+    RED on main: nothing asks the radio, so ``radio_ready`` stays True on
+    the silent link (``t_unready`` assertion).
     """
     _install_virtual_time(virtual_clock, monkeypatch)
     rig = _MockLanRig(virtual_clock)
@@ -720,118 +675,6 @@ async def test_probe_healthy_link_goes_silent(
                 await rig.stop_all()
 
 
-@pytest.mark.timeout(30)
-@pytest.mark.parametrize("model", ["IC-7300", "IC-705"])
-async def test_serial_probe_pulled_cable_no_io_error(
-    model: str,
-    virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Serial twin of ORIGINAL R3: the USB link really idles (no poller at all)
-    and goes silent with no OSError.
-
-    RED on main: nothing asks the radio, so the link stays CONNECTED and no
-    link-down is declared. With C24: exactly one ``19 00`` probe in the idle
-    window, none after its own answer window ran out, and link-down within
-    the adviser's 6.8 s of the last frame.
-    """
-    _install_virtual_time(virtual_clock, monkeypatch)
-    fake = (
-        CivSerialFake(model="IC-705", model_id=b"\xa4")
-        if model == "IC-705"
-        else CivSerialFake(model="IC-7300")
-    )
-    wire = _spy_serial_wire(fake, virtual_clock, monkeypatch)
-    radio = _build_serial_radio(model, fake)
-    # Read the link-down instant off the clock inside the watchdog's own
-    # declaration, not at the next poll of the connection state.
-    link_down_at: list[float] = []
-    declare_link_down = radio._declare_serial_link_down
-
-    async def _declare_link_down_stamped() -> None:
-        link_down_at.append(virtual_clock())
-        await declare_link_down()
-
-    try:
-        with patch.object(
-            radio, "_declare_serial_link_down", _declare_link_down_stamped
-        ):
-            await _drive(virtual_clock, radio.connect())
-            assert radio.connected is True
-            assert radio.radio_ready is True
-            # One frame slightly into the first watchdog tick so the last
-            # frame is not aligned with a tick, then silence the wire with no
-            # OSError. Nothing polls from here on.
-            await virtual_clock.elapse(0.05)
-            assert await _drive(virtual_clock, radio.get_freq()) > 0
-            t_silent = virtual_clock()
-            fake.silence(120.0)
-
-            while (
-                virtual_clock() - t_silent <= _ADVISER_SERIAL_LINK_DOWN_BOUND_S + 1.0
-                and not link_down_at
-            ):
-                await virtual_clock.elapse(0.1)
-
-            assert link_down_at, "serial link stayed CONNECTED with pulled cable"
-            t_down = link_down_at[0]
-            assert t_down - t_silent <= _ADVISER_SERIAL_LINK_DOWN_BOUND_S
-            probes = [
-                at
-                for at, frame in wire
-                if t_silent <= at <= t_down and _is_probe_frame(frame)
-            ]
-            assert len(probes) == 1, f"probes in the idle window: {probes}"
-            # The single probe carried the silence clock past its own answer
-            # window: no second probe was sent when it timed out.
-            assert t_down - probes[0] > radio._civ_get_timeout
-            assert radio.connected is False
-            assert radio.radio_ready is False
-
-        # Restore wire replies: watchdog + identity re-read bring ready back.
-        fake.silence(0.0)
-        t_restore = virtual_clock()
-        while virtual_clock() - t_restore < 25.0 and not radio.radio_ready:
-            await virtual_clock.elapse(0.2)
-        assert radio.connected is True
-        assert radio.radio_ready is True
-    finally:
-        await _drive(virtual_clock, radio.disconnect())
-
-
-@pytest.mark.timeout(30)
-async def test_serial_no_identity_profile_is_not_ready_without_a_frame(
-    virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """USB readiness only from a routed current-generation frame (finding 6).
-
-    RED on main: ``_latch_serial_connected`` and the serial watchdog set
-    stream readiness from the open session, so a silent link reports
-    ``radio_ready=True`` with zero frames. The no-ID connection contract
-    holds either way: the link connects without an identity answer.
-    """
-    _install_virtual_time(virtual_clock, monkeypatch)
-    fake = CivSerialFake(model="IC-7300")
-    fake.silence(120.0)
-    radio = _build_serial_radio("IC-7300", fake, profile=_no_id_profile("IC-7300"))
-    try:
-        await _drive(virtual_clock, radio.connect(), budget_s=90.0)
-        assert radio.connected is True
-        assert radio.radio_ready is False
-        # Watchdog ticks on the open, silent link do not make it ready.
-        await virtual_clock.elapse(3.0)
-        assert radio.connected is True
-        assert radio.radio_ready is False
-
-        # The first routed frame from the radio does.
-        fake.silence(0.0)
-        assert await _drive(virtual_clock, radio.get_freq()) > 0
-        assert radio.radio_ready is True
-    finally:
-        await _drive(virtual_clock, radio.disconnect())
-
-
 # ---------------------------------------------------------------------------
 # Section 3: R1, R1b, R2, R3, R9
 # ---------------------------------------------------------------------------
@@ -849,6 +692,10 @@ async def test_r1_and_r1b_c24_notice_loss_ping_only_recovers_and_delivers_owed_o
     Rebuild with no frame triggers the 5 s rebuild-owed deadline (not 60 s),
     escalates SOFT -> FULL, keeps the same ``managed_tx`` supervisor, delivers
     the owed PTT OFF, and restores ``radio_ready``.
+
+    RED on main (expected; not run on main in round 3): the login that lands
+    on the ping-only session waits out the 60 s non-silent deadline, so the
+    elapsed-time assertion (< 28 s) fails.
     """
     _install_virtual_time(virtual_clock, monkeypatch)
     rig = _MockLanRig(virtual_clock)
@@ -924,7 +771,12 @@ async def test_r2_reboot_hold_single_login_and_owed_off_after_answer(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R2: reboot hold with held TX — 1 recovery login, owed OFF after radio answers."""
+    """R2: reboot hold with held TX — 1 recovery login, owed OFF after radio answers.
+
+    Guard: the radio answers CI-V on its first post-reboot login, so main
+    passes too. It pins that the probe and the 5 s rebuild deadline add no
+    second login to a clean reboot.
+    """
     _install_virtual_time(virtual_clock, monkeypatch)
     rig = _MockLanRig(virtual_clock)
     with _patched_lan_stack(rig):
@@ -987,8 +839,10 @@ async def test_r3_ping_only_stall_after_recovery_uses_short_rebuild_deadline(
     first frame hands off on the 5 s deadline, and the next rebuild (which
     answers) brings the radio back.
 
-    Expected RED on main if main keeps the 60 s non-silent deadline on the
-    ping-only rebuild; the dispatcher's main run decides (see NOTES.md).
+    RED on main (expected; not run on main in round 3): the ping-only
+    rebuild keeps the 60 s non-silent deadline there, so no second rebuild
+    comes within 12 s. If main's ``_soft_recovery_epoch`` already selects the
+    5 s deadline after a watchdog SOFT, this is a guard; NOTES.md says which.
     """
     _install_virtual_time(virtual_clock, monkeypatch)
     rig = _MockLanRig(virtual_clock)
@@ -1098,7 +952,7 @@ async def test_r9_standby_after_stop_during_recovery_has_no_frame_history(
 ) -> None:
     """R9 extended: owner stop during a recovery, then a connect to standby.
 
-    Guard on main (no probe there); RED on round 1, which credited the
+    Guard (main never probes); RED on round 1, which credited the
     interrupted session's frame history to the next owner and so probed a
     standby radio that never sent a frame on the new session. Frame history
     belongs to the owner that received it: the new session stays silent.
@@ -1113,16 +967,21 @@ async def test_r9_standby_after_stop_during_recovery_has_no_frame_history(
             assert radio.last_valid_frame_monotonic is not None
 
             # The radio frees the session and drops off the network: the
-            # notice starts a recovery that waits in discovery.
+            # notice starts a recovery whose login waits in discovery
+            # (CONNECTING for a full login, RECONNECTING for a soft one).
+            recovering_states = (
+                RadioConnectionState.CONNECTING,
+                RadioConnectionState.RECONNECTING,
+            )
             rig.network_down = True
             rig.emit_busy_zero_notice()
             t_notice = virtual_clock()
             while (
                 virtual_clock() - t_notice < 5.0
-                and radio.conn_state is not RadioConnectionState.RECONNECTING
+                and radio.conn_state not in recovering_states
             ):
                 await virtual_clock.elapse(0.1)
-            assert radio.conn_state is RadioConnectionState.RECONNECTING
+            assert radio.conn_state in recovering_states
 
             # The owner stops mid-recovery.
             await _drive(virtual_clock, radio.disconnect())
@@ -1221,11 +1080,14 @@ async def test_queued_ptt_suppresses_probe_and_ptt_off_never_waits_behind_probe(
 ) -> None:
     """Hard req #2 (LAN): a queued or owed TX command keeps the probe off the wire.
 
-    Guard: main never probes, so this passes on main. Driven by the real
-    watchdog ticks only. (a) A PTT-off held at the transport through an
-    idle window: no ``19 00`` goes out, and the OFF is first on the wire
-    when the transport frees. (b) Managed TX keyed through an idle window:
-    no probe while keyed, and the release's OFF reaches the wire at once.
+    Driven by the real watchdog ticks only, entered where the next tick owes
+    a probe. (a) A PTT-off held at the transport through that window: no
+    ``19 00`` goes out, and the OFF is first on the wire when the transport
+    frees. (b) Managed TX keyed through an idle window: no probe while
+    keyed, and the release's OFF reaches the wire at once.
+
+    RED on main: the helper's wire assertion (``_probe_due_window``: main
+    sends no ``19 00`` on a quiet link). The two no-probe legs are guards.
     """
     _install_virtual_time(virtual_clock, monkeypatch)
     rig = _MockLanRig(virtual_clock)
@@ -1233,10 +1095,12 @@ async def test_queued_ptt_suppresses_probe_and_ptt_off_never_waits_behind_probe(
         radio = _build_lan_radio(rig)
         try:
             await _connect_lan(virtual_clock, radio)
+            await _probe_due_window(virtual_clock, rig)
             rig.probe_sends.clear()
             rig.ptt_writes.clear()
 
-            # (a) The OFF is in flight at the transport across an idle window.
+            # (a) The OFF is in flight at the transport across the window in
+            # which the next watchdog tick would otherwise ask.
             gate = asyncio.Event()
             rig.send_gate = gate
             ptt_task = asyncio.create_task(radio.set_ptt(False))
@@ -1278,89 +1142,6 @@ async def test_queued_ptt_suppresses_probe_and_ptt_off_never_waits_behind_probe(
                 await _drive(virtual_clock, radio.disconnect())
             finally:
                 await rig.stop_all()
-
-
-@pytest.mark.timeout(30)
-async def test_serial_keyed_link_never_parks_a_probe_ahead_of_ptt_off(
-    virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Hard req #2 (USB): a parked serial drain cannot hold the PTT-off.
-
-    The fake writer's drain parks after any ``19 00`` it writes, the way a
-    stalled USB port would hold the one serial writer. The radio is keyed
-    (decoded PTT readback) and the link idles past the probe threshold.
-
-    Guard: passes on main (no probe). RED on round 1, which admitted the
-    probe while keyed, so its parked drain held the queued OFF off the wire.
-    Then an owner stop from the keyed-then-released link: nothing goes on
-    the wire as a probe from stop entry on.
-    """
-    _install_virtual_time(virtual_clock, monkeypatch)
-    fake = CivSerialFake(model="IC-7300")
-    wire = _spy_serial_wire(fake, virtual_clock, monkeypatch)
-    link = SerialCivLink(
-        device="civ-serial-fake",
-        open_serial_connection=fake.open_serial_connection,
-    )
-    radio = _build_serial_radio("IC-7300", fake, link=link)
-    drain_released = asyncio.Event()
-    try:
-        await _drive(virtual_clock, radio.connect())
-        assert radio.radio_ready is True
-
-        writer = link._writer
-        assert writer is not None
-        original_drain = writer.drain
-
-        async def _drain_parks_after_probe() -> None:
-            if wire and _is_probe_frame(wire[-1][1]):
-                await drain_released.wait()
-            await original_drain()
-
-        monkeypatch.setattr(writer, "drain", _drain_parks_after_probe)
-
-        # Key, and let the radio's own PTT readback record it.
-        await _drive(virtual_clock, radio.set_ptt(True))
-        ptt_read = build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0x00)
-        await _drive(
-            virtual_clock,
-            radio._send_civ_raw(
-                ptt_read,
-                priority=Priority.IMMEDIATE,
-                wait_response=False,
-                wait_dispatch=False,
-            ),
-        )
-        await virtual_clock.elapse(0.2)
-        assert fake.ptt is True
-        assert radio._radio_state.ptt is True
-
-        # Idle well past the probe threshold while keyed.
-        t_idle = virtual_clock()
-        await virtual_clock.elapse(3.5)
-        assert [at for at, f in wire if at >= t_idle and _is_probe_frame(f)] == []
-
-        # The OFF reaches the wire at once: nothing holds the writer.
-        t_off = virtual_clock()
-        off_task = asyncio.create_task(radio.set_ptt(False))
-        await virtual_clock.elapse(0.1)
-        offs = [
-            at
-            for at, f in wire
-            if at >= t_off and f.command == 0x1C and f.sub == 0x00 and f.data == b"\x00"
-        ]
-        assert offs and offs[0] - t_off < 0.1
-        await _drive(virtual_clock, off_task)
-
-        # Owner stop: from its entry on, no probe reaches the wire.
-        stop_entry = len(wire)
-        await _drive(virtual_clock, radio.disconnect())
-        await virtual_clock.elapse(3.0)
-        assert [f for _, f in wire[stop_entry:] if _is_probe_frame(f)] == []
-    finally:
-        drain_released.set()
-        await _drive(virtual_clock, radio.disconnect())
 
 
 @pytest.mark.timeout(30)
@@ -1448,8 +1229,10 @@ async def test_stop_fences_probe_admission_from_stop_entry(
     inside the stop. The wire is checked from stop entry, not from when
     ``disconnect()`` returns.
 
-    Guard: passes on main (no probe). RED on round 1, whose watchdog kept
-    admitting probes while the owner awaited the managed TX teardown.
+    RED on main: the helper's wire assertion (``_probe_due_window``: main
+    sends no ``19 00`` on a quiet link). The no-probe-after-entry leg is a
+    guard; it was RED on round 1, whose watchdog kept admitting probes while
+    the owner awaited the managed TX teardown.
     """
     _install_virtual_time(virtual_clock, monkeypatch)
     rig = _MockLanRig(virtual_clock)
