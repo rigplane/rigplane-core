@@ -83,20 +83,34 @@
   } from './host-api';
   import {
     DEFAULT_LOCAL_EXTENSION_DOCK_MODE,
+    clampLocalExtensionPosition,
     getLocalExtensionDockMode,
+    getLocalExtensionPosition,
     loadLocalExtensionDockLayout,
     saveLocalExtensionDockLayout,
     setLocalExtensionDockMode,
+    setLocalExtensionPosition,
+    type LocalExtensionFloatingPosition,
     type LocalExtensionDockMode,
     type LocalExtensionDockLayoutState,
   } from './dock-layout';
 
   let extensions = $state<LocalExtensionDescriptor[]>([]);
   let renderedExtensions = $state<LocalExtensionDescriptor[]>([]);
-  let dockLayout = $state<LocalExtensionDockLayoutState>({
-    version: 1,
-    extensions: {},
-  });
+  let dockLayout = $state<LocalExtensionDockLayoutState>(loadLocalExtensionDockLayout(null));
+  let hostElement = $state<HTMLElement | undefined>();
+  let viewport = $state({ width: 0, height: 0 });
+  let dragPosition = $state<(LocalExtensionFloatingPosition & { id: string }) | null>(null);
+  let frontOrder = $state<string[]>([]);
+  let dragSession: {
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origin: LocalExtensionFloatingPosition;
+  } | null = null;
+  /** Below this width the host lays panels out as a full-width sheet; free placement is off. */
+  const FREE_PLACEMENT_MIN_WIDTH = 761;
   const disposers = new Map<string, () => void>();
   const registrations = new Map<string, LocalExtensionRegistration>();
   const dockModes: LocalExtensionDockMode[] = [
@@ -182,6 +196,95 @@
     return renderedExtensions.filter((extension) => modeFor(extension.id) === mode);
   }
 
+  function measureViewport(): void {
+    viewport = {
+      width: window.innerWidth,
+      height: hostElement?.clientHeight || window.innerHeight,
+    };
+  }
+
+  /** Where a floating panel sits when the user has moved it; undefined = default stack. */
+  function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
+    if (modeFor(id) !== 'floating' || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
+      return undefined;
+    }
+    if (dragPosition?.id === id) {
+      return { x: dragPosition.x, y: dragPosition.y };
+    }
+    const stored = getLocalExtensionPosition(dockLayout, id);
+    return stored ? clampLocalExtensionPosition(stored, viewport) : undefined;
+  }
+
+  function panelStyle(id: string): string | undefined {
+    const position = freePositionFor(id);
+    if (!position) {
+      return undefined;
+    }
+    return `--lx-x:${position.x}px;--lx-y:${position.y}px;z-index:${frontOrder.indexOf(id) + 2}`;
+  }
+
+  function bringToFront(id: string): void {
+    if (frontOrder[frontOrder.length - 1] !== id) {
+      frontOrder = [...frontOrder.filter((candidate) => candidate !== id), id];
+    }
+  }
+
+  function onHeaderPointerDown(event: PointerEvent, id: string): void {
+    if (event.button !== 0 || modeFor(id) !== 'floating') {
+      return;
+    }
+    if ((event.target as Element | null)?.closest('button')) {
+      return;
+    }
+    measureViewport();
+    if (viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
+      return;
+    }
+    const header = event.currentTarget as HTMLElement;
+    let origin = freePositionFor(id);
+    if (!origin) {
+      const rect = header.closest('section')?.getBoundingClientRect();
+      const hostTop = hostElement?.getBoundingClientRect().top ?? 0;
+      origin = { x: rect?.left ?? 0, y: (rect?.top ?? 0) - hostTop };
+    }
+    dragSession = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, origin };
+    header.setPointerCapture?.(event.pointerId);
+    event.preventDefault();
+  }
+
+  function onHeaderPointerMove(event: PointerEvent): void {
+    if (!dragSession || event.pointerId !== dragSession.pointerId) {
+      return;
+    }
+    const next = clampLocalExtensionPosition(
+      {
+        x: dragSession.origin.x + event.clientX - dragSession.startX,
+        y: dragSession.origin.y + event.clientY - dragSession.startY,
+      },
+      viewport,
+    );
+    dragPosition = { id: dragSession.id, ...next };
+  }
+
+  function endHeaderDrag(event: PointerEvent): void {
+    if (!dragSession || event.pointerId !== dragSession.pointerId) {
+      return;
+    }
+    (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+    if (dragPosition) {
+      dockLayout = setLocalExtensionPosition(dockLayout, dragPosition.id, dragPosition);
+      saveLocalExtensionDockLayout(dockLayout);
+    }
+    dragSession = null;
+    dragPosition = null;
+  }
+
+  /** The Float button returns a moved panel to its default place in the stack. */
+  function floatPanel(id: string): void {
+    dockLayout = setLocalExtensionPosition(dockLayout, id, null);
+    setDockMode(id, 'floating');
+  }
+
   function setDockMode(id: string, mode: LocalExtensionDockMode): void {
     dockLayout = setLocalExtensionDockMode(dockLayout, id, mode);
     saveLocalExtensionDockLayout(dockLayout);
@@ -228,6 +331,8 @@
     let disposed = false;
     const uninstallApi = installLocalExtensionHostApi(window, api);
     dockLayout = loadLocalExtensionDockLayout();
+    measureViewport();
+    window.addEventListener('resize', measureViewport);
 
     // Public host boundary: this component only mounts generic same-origin
     // extension URLs from the local manifest. Extension implementations stay
@@ -246,6 +351,7 @@
       renderedExtensions = [];
       registrations.clear();
       uninstallApi();
+      window.removeEventListener('resize', measureViewport);
     };
   });
 </script>
@@ -259,7 +365,7 @@
 </BottomSheet>
 
 {#if renderedExtensions.length > 0}
-  <aside class="local-extension-host" aria-label="Local extensions">
+  <aside class="local-extension-host" aria-label="Local extensions" bind:this={hostElement}>
     {#each dockModes as dockMode}
       {@const dockedExtensions = extensionsForMode(dockMode)}
       {#if dockedExtensions.length > 0}
@@ -270,8 +376,12 @@
             <section
               class="local-extension-panel"
               class:local-extension-panel--collapsed={currentMode === 'collapsed'}
+              class:local-extension-panel--free={freePositionFor(extension.id) !== undefined}
               data-local-extension-mount={extension.mount}
               data-local-extension-dock-mode={currentMode}
+              style={panelStyle(extension.id)}
+              onpointerdowncapture={() => bringToFront(extension.id)}
+              onfocusin={() => bringToFront(extension.id)}
             >
               {#if currentMode === 'collapsed'}
                 <button
@@ -285,7 +395,17 @@
                   <span>{title}</span>
                 </button>
               {:else}
-                <header class="local-extension-header">
+                <!-- Pointer drag is a mouse/touch enhancement; keyboard users move panels with the dock buttons. -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <header
+                  class="local-extension-header"
+                  class:local-extension-header--draggable={currentMode === 'floating'}
+                  data-local-extension-drag-handle
+                  onpointerdown={(event) => onHeaderPointerDown(event, extension.id)}
+                  onpointermove={onHeaderPointerMove}
+                  onpointerup={endHeaderDrag}
+                  onpointercancel={endHeaderDrag}
+                >
                   <div class="local-extension-title">{title}</div>
                   <div class="local-extension-tools" aria-label={`${title} dock placement`}>
                     <button
@@ -293,7 +413,7 @@
                       aria-label={`Float ${title}`}
                       aria-pressed={currentMode === 'floating'}
                       title="Float"
-                      onclick={() => setDockMode(extension.id, 'floating')}
+                      onclick={() => floatPanel(extension.id)}
                     >
                       <Move size={14} aria-hidden="true" />
                     </button>
@@ -446,6 +566,16 @@
     border-bottom: 1px solid var(--v2-border-panel, var(--panel-border));
   }
 
+  .local-extension-header--draggable {
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .local-extension-header--draggable:active {
+    cursor: grabbing;
+  }
+
   .local-extension-title {
     min-width: 0;
     padding: 6px 8px;
@@ -518,6 +648,17 @@
 
   .local-extension-content--collapsed {
     display: none;
+  }
+
+  @media (min-width: 761px) {
+    /* Moved by the user (MOR-5015): placed inside the host area, below the app chrome. */
+    .local-extension-panel--free {
+      position: fixed;
+      top: calc(var(--rp-chrome-top, 0px) + var(--lx-y, 0px));
+      left: var(--lx-x, 0px);
+      width: min(420px, calc(100vw - 24px));
+      flex: none;
+    }
   }
 
   @media (max-width: 760px) {
