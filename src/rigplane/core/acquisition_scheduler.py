@@ -132,9 +132,7 @@ DeclaredReadFailure = Literal["refused", "malformed", "timeout"]
 
 #: Closed map from a declared-read failure to its start-up abort code
 #: (MOR-4972) — the only place this mapping lives.
-_DECLARED_FAILURE_REASON_CODES: dict[
-    DeclaredReadFailure, StartupAbortReason
-] = {
+_DECLARED_FAILURE_REASON_CODES: dict[DeclaredReadFailure, StartupAbortReason] = {
     "refused": StartupAbortReason.DECLARED_READ_REFUSED,
     "malformed": StartupAbortReason.DECLARED_READ_MALFORMED,
     "timeout": StartupAbortReason.DECLARED_READ_TIMEOUT,

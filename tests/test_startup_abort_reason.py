@@ -58,12 +58,9 @@ def _profile(paths: tuple[FieldPath, ...]) -> RadioAcquisitionProfile:
                 path=path,
                 polling=True,
                 stream_like=path.family.value == "meters",
-                command_response_observable=path.family.value
-                == "operator_controls",
+                command_response_observable=path.family.value == "operator_controls",
                 supported_controls=(
-                    ("set_level",)
-                    if path.family.value == "operator_controls"
-                    else ()
+                    ("set_level",) if path.family.value == "operator_controls" else ()
                 ),
             )
             for path in paths
@@ -174,9 +171,12 @@ def test_yaesu_refused_producer_emits_refused_code() -> None:
         profile=_profile((MODE,)),
         clock=lambda: 10.0,
     )
-    assert adapter._record_declared_failure(
-        "main.mode", CatCommandRejected("rej", command="MD0;"), (MODE,)
-    ) is True
+    assert (
+        adapter._record_declared_failure(
+            "main.mode", CatCommandRejected("rej", command="MD0;"), (MODE,)
+        )
+        is True
+    )
 
     defect = scheduler.startup_defect
     assert defect is not None
@@ -198,9 +198,12 @@ def test_yaesu_malformed_producer_emits_malformed_code() -> None:
         clock=lambda: 10.0,
     )
     parse_error = CatParseError("MD0;", "??;", "bad reply")
-    assert adapter._record_declared_failure(
-        "main.mode", CatReadParseError("MD0;", parse_error), (MODE,)
-    ) is True
+    assert (
+        adapter._record_declared_failure(
+            "main.mode", CatReadParseError("MD0;", parse_error), (MODE,)
+        )
+        is True
+    )
 
     assert scheduler.startup_defect is not None
     assert scheduler.startup_defect.reason_code is (
@@ -220,9 +223,12 @@ def test_yaesu_timeout_producer_emits_timeout_code() -> None:
         profile=_profile((MODE,)),
         clock=lambda: 10.0,
     )
-    assert adapter._record_declared_failure(
-        "main.mode", CatTimeoutError("no answer", command="MD0;"), (MODE,)
-    ) is True
+    assert (
+        adapter._record_declared_failure(
+            "main.mode", CatTimeoutError("no answer", command="MD0;"), (MODE,)
+        )
+        is True
+    )
 
     assert scheduler.startup_defect is not None
     assert scheduler.startup_defect.reason_code is (
