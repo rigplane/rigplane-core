@@ -60,6 +60,11 @@ export interface LocalExtensionHostApiV3 extends Omit<LocalExtensionHostApiV2, '
    * A still picture of the visible panorama, spectrum above waterfall. Resolves
    * to null when no panorama is visible or the capture fails; never rejects.
    * Added within v3: feature-detect it before calling.
+   *
+   * An on-demand picture, not a stream: each capture repaints the WebGL panes
+   * and encodes an image on the UI thread. Call it on a user action or a slow
+   * timer, not per animation frame. Calls made while a capture with the same
+   * options is in flight share it and resolve to the same result object.
    */
   getPanoramaSnapshot(options?: PanoramaSnapshotOptions): Promise<PanoramaSnapshot | null>;
 }

@@ -10,7 +10,8 @@ import { webglFixture } from './webgl-fixture';
 const options = { ...defaultWaterfallOptions, centerHz: 14_050_000, spanHz: 100_000 };
 
 function readbackFollowsDraw(f: ReturnType<typeof webglFixture>, from: number): void {
-  const names = f.calls.slice(from).map(call => call.name);
+  // isContextLost only queries; it cannot change the buffer.
+  const names = f.calls.slice(from).map(call => call.name).filter(name => name !== 'isContextLost');
   const read = names.lastIndexOf('readPixels');
   expect(read).toBeGreaterThan(names.lastIndexOf('drawArrays'));
   expect(names.lastIndexOf('drawArrays')).toBeGreaterThanOrEqual(0);
@@ -29,6 +30,14 @@ describe('waterfall renderer snapshot', () => {
     expect(f.named('readPixels').at(-1)!.args.slice(0, 6)).toEqual([0, 0, 4, 3, f.gl.RGBA, f.gl.UNSIGNED_BYTE]);
     expect(frame).not.toBeNull();
     expect([frame!.width, frame!.height, frame!.data.length]).toEqual([4, 3, 4 * 3 * 4]);
+  });
+
+  it('refuses a lost context instead of returning a black picture', () => {
+    const f = webglFixture(4, 3);
+    const r = new WaterfallRenderer(f.canvas, options);
+    Object.defineProperty(f.gl, 'isContextLost', { value: () => true });
+    expect(() => r.snapshot()).toThrow(expect.objectContaining({ reason: 'context_lost' }));
+    expect(f.named('readPixels')).toHaveLength(0);
   });
 
   it('reads nothing while unsized or after destroy', () => {
@@ -54,5 +63,13 @@ describe('stacked-trace renderer snapshot', () => {
     expect([frame!.width, frame!.height]).toEqual([200, 100]);
     r.destroy();
     expect(r.snapshot(20)).toBeNull();
+  });
+
+  it('refuses a lost context instead of returning a black picture', () => {
+    const f = webglFixture(200, 100);
+    const r = new StackedTraceRenderer(f.canvas, options, { ...defaultStackedTraceSettings, rows: 4 });
+    Object.defineProperty(f.gl, 'isContextLost', { value: () => true });
+    expect(() => r.snapshot(10)).toThrow(expect.objectContaining({ reason: 'context_lost' }));
+    expect(f.named('readPixels')).toHaveLength(0);
   });
 });

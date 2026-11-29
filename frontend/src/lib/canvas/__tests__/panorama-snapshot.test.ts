@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  PANORAMA_SNAPSHOT_JPEG_QUALITY, bindPanoramaSnapshotSource, capturePanoramaSnapshot, composePanorama,
+  PANORAMA_SNAPSHOT_JPEG_QUALITY, PanoramaSnapshotError, bindPanoramaSnapshotSource, capturePanoramaSnapshot, composePanorama,
   fitToWidth, readDrawingBuffer,
   type PanoramaLayer, type PanoramaSnapshotEnvironment, type PanoramaSnapshotSource, type PixelFrame,
 } from '../panorama-snapshot';
@@ -55,7 +55,7 @@ describe('fitToWidth', () => {
 describe('readDrawingBuffer', () => {
   it('turns the bottom-first WebGL rows into top-first RGBA', () => {
     const gl = {
-      RGBA: 11, UNSIGNED_BYTE: 12,
+      RGBA: 11, UNSIGNED_BYTE: 12, isContextLost: () => false,
       readPixels: vi.fn((_x: number, _y: number, width: number, height: number, _f: number, _t: number, out: Uint8Array) => {
         // Row r (counted from the bottom) is filled with r.
         for (let row = 0; row < height; row++) out.fill(row, row * width * 4, (row + 1) * width * 4);
@@ -64,6 +64,20 @@ describe('readDrawingBuffer', () => {
     const result = readDrawingBuffer(gl, 2, 3);
     expect(gl.readPixels).toHaveBeenCalledWith(0, 0, 2, 3, 11, 12, expect.any(Uint8Array));
     expect([result.data[0], result.data[8], result.data[16]]).toEqual([2, 1, 0]);
+  });
+});
+
+describe('readDrawingBuffer on a lost context', () => {
+  it('refuses with context_lost instead of returning the zeroed buffer', () => {
+    const readPixels = vi.fn();
+    const lost = { RGBA: 11, UNSIGNED_BYTE: 12, isContextLost: () => true, readPixels } as unknown as WebGL2RenderingContext;
+    expect(() => readDrawingBuffer(lost, 2, 2)).toThrow(expect.objectContaining({ reason: 'context_lost' }));
+    expect(readPixels).not.toHaveBeenCalled();
+    // Lost between the draw and the end of the read: the read gave zeros.
+    let checks = 0;
+    const losing = { RGBA: 11, UNSIGNED_BYTE: 12, isContextLost: () => checks++ > 0, readPixels } as unknown as WebGL2RenderingContext;
+    expect(() => readDrawingBuffer(losing, 2, 2)).toThrow(PanoramaSnapshotError);
+    expect(readPixels).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -126,6 +140,31 @@ describe('capturePanoramaSnapshot', () => {
     expect(warn.mock.calls.map(call => call[0])).toEqual([
       'panorama_snapshot.invalid_options', 'panorama_snapshot.invalid_options',
       'panorama_snapshot.encode_failed', 'panorama_snapshot.capture_failed']);
+  });
+
+  it('reports a lost context as context_lost', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    bind({ receiver: () => 0, layers: () => { throw new PanoramaSnapshotError('context_lost'); } });
+    expect(await capturePanoramaSnapshot({}, environment().env)).toBeNull();
+    expect(warn.mock.calls.map(call => call[0])).toEqual(['panorama_snapshot.context_lost']);
+  });
+
+  it('shares one in-flight capture between concurrent callers with the same options', async () => {
+    const { env } = environment();
+    const layers = vi.fn(() => [pane(100, 50)]);
+    bind({ receiver: () => 0, layers });
+    const first = capturePanoramaSnapshot({}, env);
+    const second = capturePanoramaSnapshot({ maxWidth: 1024, format: 'image/jpeg' }, env);
+    const other = capturePanoramaSnapshot({ format: 'image/png' }, env);
+    expect(second).toBe(first);
+    const [a, b, c] = await Promise.all([first, second, other]);
+    expect(b).toBe(a);
+    expect(c).not.toBe(a);
+    expect(layers).toHaveBeenCalledTimes(2);
+    // Once settled, the next call captures afresh.
+    const later = await capturePanoramaSnapshot({}, env);
+    expect(later).not.toBe(a);
+    expect(layers).toHaveBeenCalledTimes(3);
   });
 
   it('forgets a panorama once it is unbound', async () => {

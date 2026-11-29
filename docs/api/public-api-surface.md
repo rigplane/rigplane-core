@@ -302,7 +302,13 @@ page elements (band plan, DX spots, the waterfall passband shading and status
 banners) are not in it. The promise never rejects: no visible panorama,
 invalid options, a failed readback or a failed encode resolve to `null` with a
 `console.warn` whose first argument is `panorama_snapshot.<reason>`
-(`no_panorama`, `invalid_options`, `capture_failed`, `encode_failed`). These
+(`no_panorama`, `invalid_options`, `context_lost`, `capture_failed`,
+`encode_failed`); `context_lost` means a WebGL pane lost its context, which
+would otherwise read back as a black picture. A failed capture leaves the
+live panes running. It is an on-demand picture, not a stream: call it on a
+user action or a slow timer, not per animation frame. Calls made while a
+capture with the same options is in flight share it and resolve to the same
+result object. These
 paths are exercised by `frontend/src/lib/canvas/__tests__/panorama-snapshot.test.ts`.
 
 The embedding host can supply report, language and health controls using the exported

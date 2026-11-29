@@ -130,12 +130,12 @@
     },
   };
 
+  // A snapshot error goes to the capture, which reports it; it never ends the
+  // live pane through failed().
   function snapshot(): PanoramaLayer | null {
     if (!renderer || !surface.visible || !surface.sized) return null;
-    try {
-      const frame = renderer.snapshot();
-      return frame ? { width: frame.width, height: frame.height, images: [frame] } : null;
-    } catch (error) { failed(error); return null; }
+    const frame = renderer.snapshot();
+    return frame ? { width: frame.width, height: frame.height, images: [frame] } : null;
   }
 
   function contextLost(event: Event): void {

@@ -155,13 +155,14 @@
     scheduler.wake('size');
   }
 
-  /** The scene read back in this task, with the chrome canvas above it. */
+  /**
+   * The scene read back in this task, with the chrome canvas above it. An
+   * error goes to the capture, which reports it; it never ends the view.
+   */
   function snapshot(): PanoramaLayer | null {
     if (!renderer || !surface.visible || !surface.sized) return null;
-    try {
-      const frame = renderer.snapshot(performance.now());
-      return frame ? { width: frame.width, height: frame.height, images: [frame, chrome] } : null;
-    } catch (error) { failed(error); return null; }
+    const frame = renderer.snapshot(performance.now());
+    return frame ? { width: frame.width, height: frame.height, images: [frame, chrome] } : null;
   }
 
   /** A lost context ends the view like any other renderer failure. */

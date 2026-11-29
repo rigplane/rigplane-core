@@ -44,7 +44,13 @@ export interface PanoramaSnapshot {
   receiver?: number;
 }
 
-export type PanoramaSnapshotFailure = 'invalid_options' | 'no_panorama' | 'capture_failed' | 'encode_failed';
+export type PanoramaSnapshotFailure =
+  'invalid_options' | 'no_panorama' | 'context_lost' | 'capture_failed' | 'encode_failed';
+
+/** A pane that cannot give a true picture; the capture resolves to null with this reason. */
+export class PanoramaSnapshotError extends Error {
+  constructor(readonly reason: PanoramaSnapshotFailure) { super(`panorama snapshot: ${reason}`); }
+}
 
 export const PANORAMA_SNAPSHOT_DEFAULT_MAX_WIDTH = 1024;
 export const PANORAMA_SNAPSHOT_JPEG_QUALITY = 0.85;
@@ -52,11 +58,15 @@ export const PANORAMA_SNAPSHOT_JPEG_QUALITY = 0.85;
 /**
  * Reads the WebGL drawing buffer back as top-first RGBA. A context created
  * without `preserveDrawingBuffer` keeps the buffer only until the browser
- * presents it, so the caller reads in the same task as its draw call.
+ * presents it, so the caller reads in the same task as its draw call. A lost
+ * context draws and reads nothing (zeros), so it throws `context_lost`
+ * instead of handing back a black picture.
  */
 export function readDrawingBuffer(gl: WebGL2RenderingContext, width: number, height: number): PixelFrame {
+  if (gl.isContextLost()) throw new PanoramaSnapshotError('context_lost');
   const raw = new Uint8Array(width * height * 4);
   gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+  if (gl.isContextLost()) throw new PanoramaSnapshotError('context_lost');
   // WebGL rows start at the bottom; a 2D canvas expects the top row first.
   const data = new Uint8ClampedArray(raw.length), stride = width * 4;
   for (let y = 0; y < height; y++) data.set(raw.subarray((height - 1 - y) * stride, (height - y) * stride), y * stride);
@@ -135,21 +145,41 @@ function refuse(reason: PanoramaSnapshotFailure, detail?: unknown): null {
   return null;
 }
 
-/** Never rejects: every failure resolves to null with a `panorama_snapshot.<reason>` warning. */
+function failure(error: unknown): null {
+  return error instanceof PanoramaSnapshotError ? refuse(error.reason) : refuse('capture_failed', error);
+}
+
+/** Captures in flight, by their options; concurrent calls with the same options share one. */
+const inFlight = new Map<string, Promise<PanoramaSnapshot | null>>();
+
+/**
+ * Never rejects: every failure resolves to null with a `panorama_snapshot.<reason>`
+ * warning. Calls made while a capture with the same options is in flight get
+ * that capture's promise, so every such caller receives the same result.
+ */
 export function capturePanoramaSnapshot(
   options?: PanoramaSnapshotOptions, env: PanoramaSnapshotEnvironment = browser,
 ): Promise<PanoramaSnapshot | null> {
-  return capture(options, env).catch(error => refuse('capture_failed', error));
+  let maxWidth: unknown, format: unknown;
+  try {
+    maxWidth = options?.maxWidth ?? PANORAMA_SNAPSHOT_DEFAULT_MAX_WIDTH;
+    format = options?.format ?? 'image/jpeg';
+  } catch (error) { return Promise.resolve(refuse('invalid_options', error)); }
+  if (!Number.isInteger(maxWidth) || (maxWidth as number) < 1 || (format !== 'image/jpeg' && format !== 'image/png')) {
+    return Promise.resolve(refuse('invalid_options'));
+  }
+  const key = `${maxWidth}|${format}`;
+  const running = inFlight.get(key);
+  if (running) return running;
+  const next = capture(maxWidth as number, format, env).catch(failure)
+    .finally(() => { if (inFlight.get(key) === next) inFlight.delete(key); });
+  inFlight.set(key, next);
+  return next;
 }
 
 async function capture(
-  options: PanoramaSnapshotOptions | undefined, env: PanoramaSnapshotEnvironment,
+  maxWidth: number, format: PanoramaSnapshotFormat, env: PanoramaSnapshotEnvironment,
 ): Promise<PanoramaSnapshot | null> {
-  const maxWidth = options?.maxWidth ?? PANORAMA_SNAPSHOT_DEFAULT_MAX_WIDTH;
-  const format = options?.format ?? 'image/jpeg';
-  if (!Number.isInteger(maxWidth) || maxWidth < 1 || (format !== 'image/jpeg' && format !== 'image/png')) {
-    return refuse('invalid_options');
-  }
   let composed: HTMLCanvasElement | null = null, receiver: number | null = null, capturedAt = '';
   try {
     for (const source of [...sources]) {
@@ -161,7 +191,7 @@ async function capture(
       break;
     }
   } catch (error) {
-    return refuse('capture_failed', error);
+    return failure(error);
   }
   if (!composed) return refuse('no_panorama');
   let blob: Blob | null;
