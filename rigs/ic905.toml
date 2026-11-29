@@ -546,7 +546,7 @@ width_max = 255
 
 [power]
 # Power-on by command (MOR-5021): 18 01 turns the radio on only from standby
-# (CI-V guide note *4, p.5).
+# (CI-V guide note *4, p.5). From Icom documentation, not bench-proven.
 power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 # Per-band ratings are on the bands below (Basic manual, Specifications:
 # 10 W on 144/430/1200 MHz, 2 W on 2400/5600 MHz, SSB/CW/FM/RTTY/DV).

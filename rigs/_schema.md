@@ -752,8 +752,12 @@ Whether a power-on command turns the radio back on, per control transport
   (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB
   as well as LAN, also needs that menu set to Standby;
 - `"unsupported"`: the radio cannot be turned back on by command (for
-  example an IC-7300, whose USB serial port goes away when it is off). A
-  value that no source or bench check proves stays `"unsupported"`.
+  example the IC-7300: two bench power cycles by command over USB passed,
+  but after a later power-off by command Windows lost USB enumeration of the
+  radio (code 43) until the cable was replugged, so it is not reliable). A
+  value that no source or bench check proves stays `"unsupported"`; the
+  IC-7610, IC-905 and IC-9700 `"from_standby"` values are from Icom
+  documentation, not bench-proven.
 
 A transport left out, or the whole key left out, is `"unsupported"`. Every
 shipped profile declares it. Any other key or value is a load error.

@@ -678,8 +678,12 @@ width_min = 0
 width_max = 255
 
 [power]
-# Power-on by command (MOR-5021): unsupported. A powered-off IC-7300 drops
-# its USB serial port, and on the bench it never came back by command.
+# Power-on by command (MOR-5021): unsupported, because it is not reliable over
+# USB. The MOR-4964 bench on an IC-7300 over USB passed two power cycles by
+# command at Core a47d3241, so the wake preamble works; but after a later
+# power-off by command (2026-11-28) Windows lost USB enumeration of the same
+# radio (code 43, "Device Descriptor Request Failed") until the cable was
+# replugged by hand. Unproven = unsupported.
 power_on_by_command = { serial = "unsupported" }
 max_watts = 100
 

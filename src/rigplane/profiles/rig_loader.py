@@ -2796,7 +2796,7 @@ def _parse_power_on_by_command(
     ``global.tx_state.power_on`` not marked unsupported in
     ``[state_acquisition.capabilities]``; ``lan`` needs ``has_lan``. The other
     direction stays open on purpose: a radio may bind the command and still
-    not come back on by it (a radio whose USB port goes away when it is off).
+    not come back on by it reliably (the IC-7300 over USB).
     """
     where = f"{filename}: [power].power_on_by_command"
     raw: Any = {}
