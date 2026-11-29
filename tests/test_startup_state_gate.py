@@ -5167,10 +5167,15 @@ async def test_present_but_silent_port_still_serves_not_answering(
     radio._SERIAL_WATCHDOG_INTERVAL_S = 3600.0
     radio._civ_link_down_ever_declared = True
 
-    # One failed read decides a critical path, so the gate reaches the
-    # MOR-2841 decision on its first pass instead of after real timeouts.
+    # Zero decides a critical path, so the gate reaches the MOR-2841
+    # decision on its first pass instead of after real timeouts. With
+    # honest counting (MOR-4995) the old value 1 worked only through the
+    # phantom +1 for the initial fetch — a serial link never runs that
+    # fetch, so 1 + 0 >= 1 fired on no real read at all. 0 means the
+    # budget is already exhausted on the first pass, and the restored
+    # abort-point MOR-2841 check decides before any read can land.
     with (
-        patch.object(web_startup, "_STARTUP_GATE_CRITICAL_ATTEMPTS", 1),
+        patch.object(web_startup, "_STARTUP_GATE_CRITICAL_ATTEMPTS", 0),
         caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"),
     ):
         async with _served_through_cli(radio) as server:
