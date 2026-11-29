@@ -255,45 +255,15 @@ def read_identity_for_query(
     return read_identity_from_frame(parse_civ_frame(frame))
 
 
-def startup_fallback_query_for_profile(
-    profile: RadioProfile, path: FieldPath
-) -> AcquisitionQuery | None:
-    """Return the declared fallback query for a start-up read (MOR-4995).
-
-    The one fallback: the main selected frequency read with
-    ``get_selected_freq`` falls back to the operating-frequency read
-    ``get_freq``. Profile data decides: both getters must be declared and
-    must name different wire commands. Anything else has no fallback.
-    """
-
-    if path.name != "freq_hz" or path.family.value != "freq_mode":
-        return None
-    receiver = _RECEIVER_IDS.get(path.receiver_id or "")
-    slot = None if path.slot is None else path.slot.value
-    if receiver != 0 or slot == "unselected" or slot in {"A", "B"}:
-        return None
-    command_map = profile.command_map
-    if command_map is None:
-        return None
-    if not command_map.has("get_selected_freq") or not command_map.has("get_freq"):
-        return None
-    primary = acquisition_query_from_wire_tuple(command_map.get("get_selected_freq"))
-    fallback = acquisition_query_from_wire_tuple(command_map.get("get_freq"))
-    return None if fallback == primary else fallback
-
-
 def acquisition_query_resolver_for_profile(
     profile: RadioProfile,
     *,
     fixed_edge_slot: Callable[[], tuple[int, int] | None] | None = None,
-    startup_fallback_active: Callable[[FieldPath], bool] | None = None,
 ) -> AcquisitionQueryResolver:
     """Bind getters; senders supply the live fixed-edge slot.
 
     Without a supplier the fixed-edge frame is only an identity template
-    for refusal mapping and startup diagnostics. ``startup_fallback_active``
-    (MOR-4995) is the scheduler's start-up fallback mark: while it holds for
-    a path, that path resolves to its declared fallback query instead.
+    for refusal mapping and startup diagnostics.
     """
 
     command_map = profile.command_map
@@ -316,14 +286,6 @@ def acquisition_query_resolver_for_profile(
             return None
         selected = receiver == 0 and slot != "unselected"
         if path.name == "freq_hz":
-            if (
-                selected
-                and startup_fallback_active is not None
-                and startup_fallback_active(path)
-            ):
-                fallback = startup_fallback_query_for_profile(profile, path)
-                if fallback is not None:
-                    return fallback
             getter = "get_selected_freq" if selected else "get_unselected_freq"
         elif path.name in {"mode", "filter_num"}:
             getter = "get_selected_mode" if selected else "get_unselected_mode"

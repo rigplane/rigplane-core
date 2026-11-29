@@ -642,14 +642,6 @@ class RadioPoller:
                     fixed_edge_slot=lambda: scope_fixed_edge_slot(
                         self._profile, self._state_store.snapshot()
                     ),
-                    startup_fallback_active=(
-                        lambda path: (
-                            self._acquisition_scheduler is not None
-                            and self._acquisition_scheduler.startup_fallback_active(
-                                path
-                            )
-                        )
-                    ),
                 ),
                 supports_cmd29=self._profile.supports_cmd29,
             )

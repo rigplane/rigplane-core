@@ -40,7 +40,6 @@ from ..runtime._civ_rx import _profile_path_for_observation
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
-    startup_fallback_query_for_profile,
 )
 from ..startup_abort import StartupAbortReason, startup_abort_reason_token
 from ..startup_checks import assert_radio_startup_ready
@@ -112,8 +111,10 @@ _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS = 10.0
 #: ``StatePollable`` branch an unanswered critical path still waits — that
 #: gap is MOR-2757.
 #: MOR-4995: the initial fetch counts as one of these attempts only when
-#: it actually ran for the link (``_initial_fetch_ran``); a link without
-#: it (USB serial) gets the full budget as real sends.
+#: it actually sent the main-frequency read
+#: (``_initial_main_freq_read_sent``); a fetch that withheld or failed to
+#: send that read, and a link with no fetch at all (USB serial), get the
+#: full budget as real sends.
 _STARTUP_GATE_CRITICAL_ATTEMPTS = 3
 
 
@@ -220,45 +221,72 @@ def _observed_paths(
     )
 
 
-def _initial_fetch_ran(server: WebServer) -> bool:
-    """Whether the initial-state fetch actually ran for this link (MOR-4995).
+def _initial_main_freq_read_sent(server: WebServer) -> bool:
+    """Whether the initial fetch really sent the main-frequency read (MOR-4995).
 
-    ``CoreRadio._fetch_initial_state`` sets ``_initial_state_fetched`` on
-    exit; the USB serial backend never runs that fetch, so on USB the flag
-    stays unset and the gate must count only real sends. A radio without
-    the surface never ran the fetch.
+    ``runtime.radio_initial_state`` sets ``_initial_main_freq_read_sent``
+    only when that read goes out; ``_initial_state_fetched`` is set on
+    every exit, including a fetch that withheld the read or failed to
+    send it, so it cannot stand for the gate's +1. The USB serial backend
+    never runs the fetch, so on USB the flag stays unset and the gate
+    counts only real sends. A radio without the surface never sent it.
     """
 
-    return bool(getattr(server._radio, "_initial_state_fetched", False))
+    return bool(getattr(server._radio, "_initial_main_freq_read_sent", False))
 
 
-def _startup_fallback_available(server: WebServer, path: FieldPath) -> bool:
-    profile = getattr(server._radio, "_profile", None)
-    if not isinstance(profile, RadioProfile):
-        return False
-    return startup_fallback_query_for_profile(profile, path) is not None
+def _link_currently_down(server: WebServer) -> bool:
+    """Whether the watchdog's current state is link-down (MOR-4995).
+
+    This is the live ``conn_state``, not the durable
+    ``_civ_link_down_ever_declared`` record: a link that recovered back to
+    connected is not currently down, however it got there.
+    """
+
+    radio = server._radio
+    conn_state = getattr(radio, "conn_state", None)
+    value = getattr(conn_state, "value", conn_state)
+    return isinstance(value, str) and value == "reconnecting"
 
 
-def _activate_startup_fallback(
-    scheduler: AcquisitionScheduler, path: FieldPath
-) -> None:
-    activate = getattr(scheduler, "activate_startup_fallback", None)
-    if callable(activate):
-        activate(path)
+def _silent_release_has_evidence(
+    server: WebServer,
+    scheduler: AcquisitionScheduler,
+    blocking: tuple[FieldPath, ...],
+) -> bool:
+    """Whether a silent-port release has any evidence behind it (MOR-4995).
 
+    The release checked at the top of each gate pass must not fire on the
+    historical link-down record alone after the link has recovered, with
+    no read ever having failed. Evidence is any one of: the link is
+    currently down; a blocking critical path has a failed gate read
+    (answer-window timeout or refusal); or the initial fetch really sent
+    the main-frequency read and that path is still unanswered — that
+    fetch read is itself a failed read, so a silent link whose fetch
+    sent it needs no further timeout before release. This is the leg
+    that keeps ``test_present_but_silent_port_still_serves_not_answering``
+    (durable record set, attempt budget patched to 1, fetch sent the
+    frequency read over the silent link) releasing promptly; without
+    any leg the release does not fire at all.
+    """
 
-def _clear_startup_gate_state(
-    server: WebServer, scheduler: AcquisitionScheduler
-) -> None:
-    clear = getattr(scheduler, "clear_startup_fallbacks", None)
-    if callable(clear):
-        clear()
-    poller = getattr(server, "_radio_poller", None)
-    if poller is not None:
-        try:
-            poller._startup_gate_open = False
-        except Exception:
-            pass
+    if _link_currently_down(server):
+        return True
+    for path in blocking:
+        if not startup_critical_path(path):
+            continue
+        if (
+            scheduler.consecutive_request_timeouts(path) >= 1
+            or scheduler.consecutive_refusals(path) >= 1
+        ):
+            return True
+        if (
+            _initial_main_freq_read_sent(server)
+            and path.name == "freq_hz"
+            and path.family.value == "freq_mode"
+        ):
+            return True
+    return False
 
 
 def _startup_gap_seconds(radio: object) -> float:
@@ -313,11 +341,8 @@ def _radio_link_down(server: WebServer) -> bool:
     fired, not the state it momentarily set.
     """
 
-    radio = server._radio
-    conn_state = getattr(radio, "conn_state", None)
-    value = getattr(conn_state, "value", conn_state)
-    return (isinstance(value, str) and value == "reconnecting") or bool(
-        getattr(radio, "_civ_link_down_ever_declared", False)
+    return _link_currently_down(server) or bool(
+        getattr(server._radio, "_civ_link_down_ever_declared", False)
     )
 
 
@@ -665,140 +690,147 @@ async def _await_initial_state_acquisition(
     if not outstanding:
         return
     # MOR-4995: gate reads get the wider answer window while we wait.
-    poller = getattr(server, "_radio_poller", None)
+    # Direct typed calls: a renamed poller flag fails loudly here, not
+    # silently in a getattr/callable guard. The flag is cleared in the
+    # finally below on every exit — normal close, silent release, abort,
+    # CancelledError and any other exception.
+    poller = server._radio_poller
     if poller is not None:
-        try:
-            poller._startup_gate_open = True
-        except Exception:
-            pass
-    initial_fetch_ran = _initial_fetch_ran(server)
-    logger.info(
-        "waiting for initial state acquisition: %d fields outstanding",
-        len(outstanding),
-    )
-    gap = _startup_gap_seconds(server._radio)
-    fewest = len(outstanding)
-    gate_started = last_progress = last_log = time.monotonic()
-    primed_at: dict[FieldPath, float] = {}
-    #: Paths whose non-critical deadline has passed (MOR-2749); they stop
-    #: blocking but stay unread — the poller keeps asking for them.
-    expired: set[FieldPath] = set()
-    while outstanding:
-        now = time.monotonic()
-        if now - gate_started >= _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS:
-            lapsed = tuple(
-                path
-                for path in outstanding
-                if path not in expired and not startup_critical_path(path)
-            )
-            if lapsed:
-                expired.update(lapsed)
-                logger.warning(
-                    "initial state acquisition: no answer for %s after %.0fs; "
-                    "serving without them",
-                    ", ".join(str(path) for path in lapsed),
-                    _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS,
+        poller._startup_gate_open = True
+    initial_main_freq_read_sent = _initial_main_freq_read_sent(server)
+    try:
+        logger.info(
+            "waiting for initial state acquisition: %d fields outstanding",
+            len(outstanding),
+        )
+        gap = _startup_gap_seconds(server._radio)
+        fewest = len(outstanding)
+        gate_started = last_progress = last_log = time.monotonic()
+        primed_at: dict[FieldPath, float] = {}
+        #: Paths whose non-critical deadline has passed (MOR-2749); they stop
+        #: blocking but stay unread — the poller keeps asking for them.
+        expired: set[FieldPath] = set()
+        while outstanding:
+            now = time.monotonic()
+            if now - gate_started >= _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS:
+                lapsed = tuple(
+                    path
+                    for path in outstanding
+                    if path not in expired and not startup_critical_path(path)
                 )
-        blocking = tuple(path for path in outstanding if path not in expired)
-        if not blocking:
-            break
-        # MOR-2841, decoupled from the attempt budget (MOR-4995): the
-        # silent-port release is checked on every gate pass while a
-        # safety-critical path is still blocking, not only when that
-        # path's failed-read budget is exhausted. Counting only real
-        # sends otherwise delays the decision until after the wider
-        # gate answer window, by which time unrelated auto-answered
-        # reads (identity, scope state) can land in the store and make
-        # a silent radio look like an answering one, so the abort won.
-        # A radio that answers anything breaks the silence in
-        # _link_answers_nothing and still gets the full budget and the
-        # fallback below before any abort.
-        if any(startup_critical_path(path) for path in blocking) and (
-            _link_answers_nothing(server)
-        ):
-            _serve_with_silent_link(server)
-            _clear_startup_gate_state(server, scheduler)
-            return
-        for path in blocking:
-            # MOR-4058: a refused read is a failed read too; the refusals
-            # include the initial fetch's own read, the timeouts do not.
-            # MOR-4972: a path the radio refused aborts as refused, not
-            # unanswered — refusal wins when both budgets are reached,
-            # because the radio is answering.
-            if not startup_critical_path(path):
-                continue
-            timeouts = scheduler.consecutive_request_timeouts(path)
-            refusals = scheduler.consecutive_refusals(path)
-            # MOR-4995: after the first failed primary read, a declared
-            # fallback query takes over the remaining attempts.
-            if (timeouts >= 1 or refusals >= 1) and _startup_fallback_available(
-                server, path
+                if lapsed:
+                    expired.update(lapsed)
+                    logger.warning(
+                        "initial state acquisition: no answer for %s after %.0fs; "
+                        "serving without them",
+                        ", ".join(str(path) for path in lapsed),
+                        _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS,
+                    )
+            blocking = tuple(path for path in outstanding if path not in expired)
+            if not blocking:
+                break
+            # MOR-2841, decoupled from the attempt budget (MOR-4995): the
+            # silent-port release is checked on every gate pass while a
+            # safety-critical path is still blocking, not only when that
+            # path's failed-read budget is exhausted. Counting only real
+            # sends otherwise delays the decision until after the wider
+            # gate answer window, by which time unrelated auto-answered
+            # reads (identity, scope state) can land in the store and make
+            # a silent radio look like an answering one, so the abort won.
+            # MOR-4995: it fires only with evidence — a failed gate read,
+            # the fetch's really-sent main-frequency read still
+            # unanswered, or a currently-down link — never on the
+            # historical link-down record alone after a recovery with
+            # zero failed reads. A radio that answers anything breaks
+            # the silence in _link_answers_nothing and still gets the
+            # full budget before any abort.
+            if (
+                any(startup_critical_path(path) for path in blocking)
+                and _link_answers_nothing(server)
+                and _silent_release_has_evidence(server, scheduler, blocking)
             ):
-                _activate_startup_fallback(scheduler, path)
-            # MOR-4995: the +1 stands for the initial fetch only when
-            # that fetch actually ran for this link; otherwise only
-            # real sends count, so the full budget is real attempts.
-            unanswered = (
-                1 if initial_fetch_ran else 0
-            ) + timeouts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-            refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-            if not (unanswered or refused):
-                continue
-            if refused:
-                reason_code = StartupAbortReason.DECLARED_READ_REFUSED
-            else:
-                reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
-            # MOR-2841's silent-port release is handled at the top
-            # of this gate pass, before the budget is consulted; a
-            # path that reaches here is on a link that answered
-            # something, so it fails through the MOR-2749 defect.
-            _record_critical_startup_defect(
-                server, scheduler, path, reason_code=reason_code
-            )
+                _serve_with_silent_link(server)
+                return
+            for path in blocking:
+                # MOR-4058: a refused read is a failed read too; the refusals
+                # include the initial fetch's own read, the timeouts do not.
+                # MOR-4972: a path the radio refused aborts as refused, not
+                # unanswered — refusal wins when both budgets are reached,
+                # because the radio is answering.
+                if not startup_critical_path(path):
+                    continue
+                timeouts = scheduler.consecutive_request_timeouts(path)
+                refusals = scheduler.consecutive_refusals(path)
+                # MOR-4995: the +1 stands for the initial fetch only when
+                # that fetch actually sent the main-frequency read;
+                # otherwise only real sends count, so the full budget is
+                # real attempts.
+                unanswered = (
+                    1 if initial_main_freq_read_sent else 0
+                ) + timeouts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+                refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+                if not (unanswered or refused):
+                    continue
+                if refused:
+                    reason_code = StartupAbortReason.DECLARED_READ_REFUSED
+                else:
+                    reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
+                # MOR-2841's silent-port release is handled at the top
+                # of this gate pass, before the budget is consulted; a
+                # path that reaches here is on a link that answered
+                # something, or has no evidence of silence, so it fails
+                # through the MOR-2749 defect.
+                _record_critical_startup_defect(
+                    server, scheduler, path, reason_code=reason_code
+                )
+                _abort_on_startup_defect(scheduler)
+            if sweep:
+                queued_at = time.monotonic()
+                withheld = tuple(
+                    path
+                    for path, at in primed_at.items()
+                    if queued_at - at < _STARTUP_GATE_REPRIME_SECONDS
+                )
+                # MOR-3630: the startup sweep honors the same conditional
+                # availability as the gate below — a contradicted field (an
+                # FM-NAKed read while the mode reads FM) is neither outstanding
+                # nor primed, and is re-primed once its clause set holds again.
+                sweep_availability = resolve_available_when(
+                    scheduler._profile, server.command_state_store.snapshot()
+                )
+                for request in scheduler.prime_unobserved(
+                    _observed_paths(server, scheduler) + withheld,
+                    reason="startup-gate",
+                    limit=_STARTUP_GATE_PRIME_LIMIT,
+                    availability=sweep_availability,
+                ):
+                    for path in request.paths:
+                        primed_at[path] = queued_at
+            await asyncio.sleep(gap)
             _abort_on_startup_defect(scheduler)
-        if sweep:
-            queued_at = time.monotonic()
-            withheld = tuple(
-                path
-                for path, at in primed_at.items()
-                if queued_at - at < _STARTUP_GATE_REPRIME_SECONDS
-            )
-            # MOR-3630: the startup sweep honors the same conditional
-            # availability as the gate below — a contradicted field (an
-            # FM-NAKed read while the mode reads FM) is neither outstanding
-            # nor primed, and is re-primed once its clause set holds again.
-            sweep_availability = resolve_available_when(
-                scheduler._profile, server.command_state_store.snapshot()
-            )
-            for request in scheduler.prime_unobserved(
-                _observed_paths(server, scheduler) + withheld,
-                reason="startup-gate",
-                limit=_STARTUP_GATE_PRIME_LIMIT,
-                availability=sweep_availability,
-            ):
-                for path in request.paths:
-                    primed_at[path] = queued_at
-        await asyncio.sleep(gap)
-        _abort_on_startup_defect(scheduler)
-        outstanding = unobserved()
-        now = time.monotonic()
-        if len(outstanding) < fewest:
-            fewest = len(outstanding)
-            last_progress = now
-        if blocking and now - last_log >= _STARTUP_GATE_LOG_INTERVAL_SECONDS:
-            last_log = now
-            paths = ", ".join(str(path) for path in blocking)
-            if now - last_progress >= _STARTUP_GATE_STALL_WARNING_SECONDS:
-                logger.warning(
-                    "initial state acquisition: no new field for %.0fs, "
-                    "still waiting on %s",
-                    now - last_progress,
-                    paths,
-                )
-            else:
-                logger.info("initial state acquisition still waiting on %s", paths)
-    _clear_startup_gate_state(server, scheduler)
-    logger.info("initial state acquisition complete")
+            outstanding = unobserved()
+            now = time.monotonic()
+            if len(outstanding) < fewest:
+                fewest = len(outstanding)
+                last_progress = now
+            if blocking and now - last_log >= _STARTUP_GATE_LOG_INTERVAL_SECONDS:
+                last_log = now
+                paths = ", ".join(str(path) for path in blocking)
+                if now - last_progress >= _STARTUP_GATE_STALL_WARNING_SECONDS:
+                    logger.warning(
+                        "initial state acquisition: no new field for %.0fs, "
+                        "still waiting on %s",
+                        now - last_progress,
+                        paths,
+                    )
+                else:
+                    logger.info(
+                        "initial state acquisition still waiting on %s", paths
+                    )
+        logger.info("initial state acquisition complete")
+    finally:
+        if poller is not None:
+            poller._startup_gate_open = False
 
 
 async def start_web_server(server: WebServer) -> None:

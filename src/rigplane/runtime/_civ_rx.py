@@ -109,7 +109,6 @@ from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     read_identity_for_query,
-    startup_fallback_query_for_profile,
     tx_target_max_age,
 )
 from rigplane.runtime.meter_cal import interpolate_meter
@@ -2639,23 +2638,6 @@ class CivRuntime:
             for observation in observations
         )
 
-        # MOR-4995: record which wire command answered the frequency read,
-        # so a support report shows whether the start-up fallback (03)
-        # or the primary selected-frequency read (25 00) answered.
-        if frame.command in (0x00, 0x03, 0x25):
-            answering_scheduler = getattr(self._host, "_acquisition_scheduler", None)
-            if isinstance(answering_scheduler, AcquisitionScheduler):
-                answering = (
-                    "get_selected_freq (25 00)"
-                    if frame.command == 0x25
-                    else "get_freq (03)"
-                )
-                for observation in observations:
-                    if observation.path.name == "freq_hz":
-                        answering_scheduler.record_answering_command(
-                            observation.path, answering
-                        )
-
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
             and getattr(self._host._profile, "vfo_readback", "none")
@@ -2945,17 +2927,12 @@ class CivRuntime:
             query = resolve(path)
             if query is None:
                 continue
-            queries = [query]
-            fallback_query = startup_fallback_query_for_profile(profile, path)
-            if fallback_query is not None and fallback_query != query:
-                queries.append(fallback_query)
             matched = {
                 identity
-                for candidate in queries
                 for receiver in receiver_candidates
                 if (
                     identity := read_identity_for_query(
-                        candidate, receiver, profile.supports_cmd29
+                        query, receiver, profile.supports_cmd29
                     )
                 )
                 is not None

@@ -645,9 +645,7 @@ class AcquisitionScheduler:
         "_prime_cursor",
         "_profile",
         "_refused_paths",
-        "_answering_command_by_path",
         "_reported_read_failures",
-        "_startup_fallback_paths",
         "_unanswered_paths",
         "_requests_by_key",
         "_startup_defect",
@@ -700,10 +698,6 @@ class AcquisitionScheduler:
         ] = {}
         self._failed_request_count = 0
         self._failure_count_by_reason: dict[str, int] = {}
-        # MOR-4995: paths whose start-up read switched to its declared
-        # fallback query, and the wire command that answered each path.
-        self._startup_fallback_paths: set[FieldPath] = set()
-        self._answering_command_by_path: dict[FieldPath, str] = {}
         self._startup_defect: DeclaredCommandDefect | None = None
         self._next_id = 1
         # Round-robin starting offset into field_policies for
@@ -1786,56 +1780,6 @@ class AcquisitionScheduler:
             default=0,
         )
 
-    def startup_fallback_active(self, path: FieldPath) -> bool:
-        """Whether *path*'s start-up read currently uses its fallback query."""
-
-        return path in self._startup_fallback_paths
-
-    def activate_startup_fallback(self, path: FieldPath) -> bool:
-        """Switch *path*'s start-up read to its fallback query (MOR-4995).
-
-        Returns True only on the first activation. The refusal / unanswered
-        retry delay for the path is released at once: that delay backs off
-        re-asking the *same* query, while the fallback is a different query
-        the radio has not refused. The refusal/timeout counts stand, so the
-        start-up gate keeps counting real failed reads across both queries.
-        """
-
-        if path in self._startup_fallback_paths:
-            return False
-        self._startup_fallback_paths.add(path)
-        now = self._clock.now()
-        for mark in (self._refused_paths.get(path), self._unanswered_paths.get(path)):
-            if mark is not None and mark.retry_at > now:
-                mark.retry_at = now
-        logger.info(
-            "acquisition: startup fallback activated for %s answering_command=pending",
-            path,
-        )
-        return True
-
-    def clear_startup_fallbacks(self) -> None:
-        """End every start-up fallback; normal polling resumes (MOR-4995)."""
-
-        self._startup_fallback_paths.clear()
-
-    def record_answering_command(self, path: FieldPath, command: str) -> None:
-        """Record the wire command that answered *path* (MOR-4995)."""
-
-        if self._answering_command_by_path.get(path) == command:
-            return
-        self._answering_command_by_path[path] = command
-        logger.info(
-            "acquisition: %s answered answering_command=%s",
-            path,
-            command,
-        )
-
-    def answering_command(self, path: FieldPath) -> str | None:
-        """Return the wire command that last answered *path*, if recorded."""
-
-        return self._answering_command_by_path.get(path)
-
     def unobserved_startup_paths(
         self,
         observed_paths: Iterable[FieldPath],
@@ -2363,13 +2307,6 @@ class AcquisitionScheduler:
                 str(path): mark.diagnostic(path)
                 for path, mark in self._refused_paths.items()
             },
-            "answeringCommandByPath": {
-                str(path): command
-                for path, command in self._answering_command_by_path.items()
-            },
-            "startupFallbackPaths": [
-                str(path) for path in sorted(self._startup_fallback_paths, key=str)
-            ],
             "cadenceByPath": cadence_by_path,
             "cadenceByGroup": cadence_by_group,
             "requestPressureByPriorityFamily": self._request_pressure(),

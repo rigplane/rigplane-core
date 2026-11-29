@@ -2593,6 +2593,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     # ------------------------------------------------------------------
 
     _initial_state_fetched: bool = False
+    # MOR-4995: True only when the latest initial fetch actually sent the
+    # main-frequency read; the startup gate's +1 counts that fetch read
+    # only then (a withheld or failed send is not a failed read).
+    _initial_main_freq_read_sent: bool = False
 
     _INITIAL_STATE_GAP_LAN: float = 0.012
     _INITIAL_STATE_GAP_SERIAL: float = 0.050
