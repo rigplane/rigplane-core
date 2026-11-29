@@ -293,6 +293,10 @@ async def test_effects_are_serviced_with_the_lifecycle_lock_released() -> None:
 _RUNTIME_LOGGER = "rigplane.runtime.managed_radio_runtime"
 
 
+@pytest.mark.realtime(
+    reason="drives the real watchdog ticker on millisecond ticks like its siblings; "
+    "the fake clock jumps past the bound, so it never sleeps 180 s"
+)
 async def test_a_max_key_down_cut_names_its_reason_and_bound(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
