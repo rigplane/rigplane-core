@@ -336,6 +336,8 @@ freshness_ttl_seconds = 2.0
 
 # CAT RI has a fixed selector. MAIN in single receive is the verified route.
 [state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CAT poll budget (MOR-4795)"
+rx_only = true
 cadence_seconds = 0.075
 freshness_ttl_seconds = 0.8
 adaptive_decay = false

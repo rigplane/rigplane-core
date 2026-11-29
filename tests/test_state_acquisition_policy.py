@@ -1826,6 +1826,9 @@ def test_ftx1_acquisition_contract() -> None:
 
     dcd = FieldPath.receiver("main", "operator_toggles", "dcd")
     assert acquisition.capability_for(dcd).can_poll
+    # MOR-4795: the RI0 squelch-open read is receive-only; polling it during
+    # TX wastes the CAT poll budget the LIVE audio path needs in receive.
+    assert acquisition.policy_for(dcd).rx_only is True
     assert acquisition.policy_for(dcd).available_when == (
         AvailabilityClause(
             field=FieldPath.global_("slow_state", "active"),
