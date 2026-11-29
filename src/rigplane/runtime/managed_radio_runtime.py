@@ -134,10 +134,13 @@ class ManagedRadioRuntime:
                         and transition.snapshot.release_reason
                         is TxReleaseReason.BACKEND_MAX_KEY_DOWN
                     ):
-                        # The only path that sets this reason is the watchdog
-                        # above, so this edge is the cut itself (MOR-4978):
-                        # name it once, with the bound it enforced. Retries
-                        # of the same OFF keep the reason and stay silent.
+                        # Release entry points also accept a caller-supplied
+                        # reason, so the reason alone does not identify the
+                        # cut; the `was_owed` check above does (MOR-4978): a
+                        # fresh edge from no owed release to this reason is
+                        # the cut itself, so name it once, with the bound it
+                        # enforced. Retries of the same OFF keep the reason
+                        # and stay silent.
                         logger.error(
                             "managed TX max key-down exceeded "
                             "(%.1fs bound); forcing unkey (reason=%s)",

@@ -499,17 +499,27 @@ async def test_live_tot_edit_persists_then_recomputes_from_original_start() -> N
 
 
 @pytest.mark.asyncio
-async def test_live_tot_edit_at_or_below_elapsed_forces_off_immediately() -> None:
+async def test_live_tot_edit_at_or_below_elapsed_forces_off_immediately(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     managed, clock, _, store, fence, lane = authority(seconds=20)
     await managed.ptt_down("owner")
     clock.now = 105
     since = len(fence.log)
-    assert (await managed.set_tot_seconds(5)).timeout_seconds == 5
+    with caplog.at_level(logging.INFO, logger=_AUTHORITY_LOGGER):
+        assert (await managed.set_tot_seconds(5)).timeout_seconds == 5
     _assert_force_off_precedes_provider_io(fence.log, since)
     projected = await managed.snapshot()
     assert store.values == [5]
     assert projected.state.intent.kind is ManagedTxIntentKind.RX
+    assert projected.state.last_error == TOT_EXPIRED_LAST_ERROR
     assert projected.remaining_tot_seconds is None
+    assert [line for line in _authority_log(caplog) if line[0] == "WARNING"] == [
+        (
+            "WARNING",
+            "managed TX TOT expired after 5.0s (limit 5.0s); forcing unkey",
+        ),
+    ]
     assert fence.calls == 1
     assert lane.effects[-1].operation is ActuationOperation.FORCE_RECEIVE
     await managed.close()
