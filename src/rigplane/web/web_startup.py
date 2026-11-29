@@ -473,27 +473,40 @@ def _record_critical_startup_defect(
     server: WebServer,
     scheduler: AcquisitionScheduler,
     path: FieldPath,
+    *,
+    reason_code: StartupAbortReason = StartupAbortReason.CRITICAL_PATH_UNANSWERED,
 ) -> None:
-    """Record the defect that ends startup for an unanswered critical path.
+    """Record the defect that ends startup for a failed critical path.
 
     The same :class:`DeclaredCommandDefect` record the Yaesu CAT and
     rigctld client backends leave on the scheduler when a declared read
     cannot answer — the gate's existing abort path
     (``_abort_on_startup_defect``) picks it up; no second failure
-    mechanism is added.
+    mechanism is added. The caller passes ``reason_code=`` for the
+    outcome it counted: a path the radio answered with a refusal aborts
+    as ``DECLARED_READ_REFUSED`` (the radio is answering), a path that
+    stayed unanswered as ``CRITICAL_PATH_UNANSWERED``.
     """
 
+    if reason_code is StartupAbortReason.DECLARED_READ_REFUSED:
+        detail = (
+            f"safety-critical path read refused after "
+            f"{_STARTUP_GATE_CRITICAL_ATTEMPTS} failed reads of its "
+            f"request group"
+        )
+    else:
+        detail = (
+            f"safety-critical path still unanswered after "
+            f"{_STARTUP_GATE_CRITICAL_ATTEMPTS} failed reads of its "
+            f"request group"
+        )
     defect = DeclaredCommandDefect(
         label="startup gate",
         paths=(path,),
         command=_startup_path_command(server, path),
         frame="",
-        detail=(
-            f"safety-critical path still unanswered after "
-            f"{_STARTUP_GATE_CRITICAL_ATTEMPTS} failed reads of its "
-            f"request group"
-        ),
-        reason_code=StartupAbortReason.CRITICAL_PATH_UNANSWERED,
+        detail=detail,
+        reason_code=reason_code,
     )
     scheduler.record_startup_defect(defect)
 
@@ -639,26 +652,41 @@ async def _await_initial_state_acquisition(
         for path in blocking:
             # MOR-4058: a refused read is a failed read too; the refusals
             # include the initial fetch's own read, the timeouts do not.
-            if startup_critical_path(path) and (
+            # MOR-4972: a path the radio refused aborts as refused, not
+            # unanswered — refusal wins when both budgets are reached,
+            # because the radio is answering.
+            if not startup_critical_path(path):
+                continue
+            unanswered = (
                 1 + scheduler.consecutive_request_timeouts(path)
                 >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-                or scheduler.consecutive_refusals(path)
+            )
+            refused = (
+                scheduler.consecutive_refusals(path)
                 >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-            ):
-                # MOR-2841 (owner decision, 2026-09-28 09:00 EDT, option
-                # (a)): a link that answers NOTHING — zero fields
-                # observed and the backend's link-down detector fired —
-                # is a powered-off radio, not a half-working server. The
-                # gate releases with one WARNING naming the state instead
-                # of recording the MOR-2749 defect; the watchdog keeps
-                # retrying and the poller keeps asking, so when the radio
-                # starts answering acquisition completes normally. A
-                # radio that answered SOME reads still fails below.
-                if _link_answers_nothing(server):
-                    _serve_with_silent_link(server)
-                    return
-                _record_critical_startup_defect(server, scheduler, path)
-                _abort_on_startup_defect(scheduler)
+            )
+            if not (unanswered or refused):
+                continue
+            if refused:
+                reason_code = StartupAbortReason.DECLARED_READ_REFUSED
+            else:
+                reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
+            # MOR-2841 (owner decision, 2026-09-28 09:00 EDT, option
+            # (a)): a link that answers NOTHING — zero fields
+            # observed and the backend's link-down detector fired —
+            # is a powered-off radio, not a half-working server. The
+            # gate releases with one WARNING naming the state instead
+            # of recording the MOR-2749 defect; the watchdog keeps
+            # retrying and the poller keeps asking, so when the radio
+            # starts answering acquisition completes normally. A
+            # radio that answered SOME reads still fails below.
+            if _link_answers_nothing(server):
+                _serve_with_silent_link(server)
+                return
+            _record_critical_startup_defect(
+                server, scheduler, path, reason_code=reason_code
+            )
+            _abort_on_startup_defect(scheduler)
         if sweep:
             queued_at = time.monotonic()
             withheld = tuple(

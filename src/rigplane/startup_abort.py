@@ -38,11 +38,17 @@ class StartupAbortReason(StrEnum):
 
     #: The web start-up gate's safety-critical path went unanswered
     #: through its attempt budget. Producer:
-    #: ``web.web_startup._record_critical_startup_defect``.
+    #: ``web.web_startup._record_critical_startup_defect`` with its
+    #: default code (the gate counts answer-window timeouts, not
+    #: refusals, for this outcome).
     CRITICAL_PATH_UNANSWERED = "critical_path_unanswered"
     #: A declared read the radio refused (``?;`` / ``FA``).
-    #: Producer: ``core.acquisition_scheduler.record_declared_read_failure``
-    #: with ``reason="refused"``.
+    #: Producers: ``core.acquisition_scheduler.record_declared_read_failure``
+    #: with ``reason="refused"``, and the web start-up gate
+    #: (``web.web_startup._record_critical_startup_defect`` with
+    #: ``reason_code=DECLARED_READ_REFUSED``) when the refusals of a
+    #: safety-critical path reach its attempt budget — refusal wins
+    #: over unanswered there, because the radio is answering.
     DECLARED_READ_REFUSED = "declared_read_refused"
     #: A declared read answered in another shape (unparseable frame).
     #: Producer: ``record_declared_read_failure`` with
@@ -81,13 +87,17 @@ def parse_startup_abort_reason(detail: str) -> StartupAbortReason | None:
 
     Returns the matching :class:`StartupAbortReason`, or ``None`` when
     the detail carries no token (a pre-scheme message) or the code is
-    not a member of the closed set.
+    not a member of the closed set. When the detail carries more than
+    one token, the last one wins: the abort text embeds radio-controlled
+    bytes (commands, frames) before the producer's own token, and the
+    producer appends its token immediately before the fixed closing
+    sentence.
     """
 
-    match = _ABORT_REASON_RE.search(detail)
-    if match is None:
+    matches = _ABORT_REASON_RE.findall(detail)
+    if not matches:
         return None
     try:
-        return StartupAbortReason(match.group(1))
+        return StartupAbortReason(matches[-1])
     except ValueError:
         return None

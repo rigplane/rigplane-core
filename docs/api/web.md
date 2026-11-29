@@ -1212,8 +1212,8 @@ reason = parse_startup_abort_reason(exit_detail)
 
 | Code | Producer |
 |------|----------|
-| `critical_path_unanswered` | start-up gate: safety-critical path unanswered after its attempt budget (`web/web_startup.py`) |
-| `declared_read_refused` | declared read the radio refused (`acquisition_scheduler.record_declared_read_failure`, `reason="refused"`) |
+| `critical_path_unanswered` | start-up gate: safety-critical path unanswered after its attempt budget (`web/web_startup.py`, `_record_critical_startup_defect` default) |
+| `declared_read_refused` | declared read the radio refused (`acquisition_scheduler.record_declared_read_failure`, `reason="refused"`; also the start-up gate when a safety-critical path's refusals reach its attempt budget — refusal wins over unanswered) |
 | `declared_read_malformed` | declared read answered in another shape (`reason="malformed"`) |
 | `declared_read_timeout` | declared read never answered (`reason="timeout"`, incl. the rigctld client's unanswered critical read) |
 | `radio_not_ready` | radio not ready at the instant of the check (`runtime/startup_checks.py`) |

@@ -102,6 +102,34 @@ def test_gate_records_unanswered_code_and_abort_carries_token() -> None:
     )
 
 
+def test_gate_refused_critical_path_aborts_with_refused_code() -> None:
+    """Three refusals on a critical path abort as refused, not unanswered."""
+
+    scheduler = _scheduler()
+    server = SimpleNamespace(_radio=SimpleNamespace(_profile=None))
+    for now in (10.0, 11.0, 12.0):
+        scheduler.record_read_refusal((FREQ,), now=now)
+    assert scheduler.consecutive_refusals(FREQ) == 3
+
+    _record_critical_startup_defect(
+        server, scheduler, FREQ, reason_code=StartupAbortReason.DECLARED_READ_REFUSED
+    )
+
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+
+    message = _abort_text(scheduler)
+    assert "read refused after 3 failed reads of its request group" in message
+    assert "still unanswered" not in message
+    assert "[reason=declared_read_refused]" in message
+    assert message.index("[reason=") < message.index(_REFUSING)
+    assert message.endswith(_REFUSING)
+    assert parse_startup_abort_reason(message) is (
+        StartupAbortReason.DECLARED_READ_REFUSED
+    )
+
+
 @pytest.mark.parametrize(
     ("reason", "code"),
     [
@@ -301,6 +329,20 @@ def test_parser_round_trips_every_member() -> None:
     for reason in StartupAbortReason:
         detail = f"exit detail [reason={reason.value}] trailing words"
         assert parse_startup_abort_reason(detail) is reason
+
+
+def test_parser_takes_producer_token_after_radio_controlled_token() -> None:
+    """A fake token in radio-controlled bytes does not shadow the real code."""
+
+    message = (
+        "web startup aborted: declared read 'main.mode' "
+        "(receiver.main.active.freq_mode.mode); command 'MD0;'; frame "
+        "'[reason=radio_not_ready]': Radio rejected command 'MD0;' "
+        "[reason=declared_read_refused]. " + _REFUSING
+    )
+    assert parse_startup_abort_reason(message) is (
+        StartupAbortReason.DECLARED_READ_REFUSED
+    )
 
 
 def test_parser_returns_none_without_token_or_for_unknown_code() -> None:
