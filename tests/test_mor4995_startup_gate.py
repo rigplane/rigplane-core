@@ -30,6 +30,7 @@ import pytest
 
 from rigplane.core.acquisition_scheduler import (
     AcquisitionPriority,
+    AcquisitionRequest,
     AcquisitionScheduler,
 )
 from rigplane.core.state_acquisition_policy import (
@@ -329,17 +330,25 @@ class _FetchRadio:
             raise OSError("send failed")
 
 
-async def _run_fetch(*, include_freq: bool, fail_freq: bool = False) -> _FetchRadio:
+async def _run_fetch(
+    *,
+    include_freq: bool,
+    fail_freq: bool = False,
+    preset_freq_read_sent: bool = False,
+    freq_as_availability_source: bool = False,
+) -> _FetchRadio:
     profile = resolve_radio_profile(model="IC-7300")
     resolve = acquisition_query_resolver_for_profile(profile)
     freq_query, mode_query = resolve(FREQ), resolve(MODE)
     assert freq_query is not None and mode_query is not None
     queries = [freq_query, mode_query] if include_freq else [mode_query]
+    sources = [freq_query] if freq_as_availability_source else []
     radio = _FetchRadio(profile, fail_freq=fail_freq)
+    radio._initial_main_freq_read_sent = preset_freq_read_sent
     with (
         patch.object(state_queries_module, "build_state_queries", return_value=queries),
         patch.object(
-            state_queries_module, "availability_source_queries", return_value=[]
+            state_queries_module, "availability_source_queries", return_value=sources
         ),
     ):
         await fetch_initial_state(radio)  # type: ignore[arg-type]
@@ -365,6 +374,28 @@ async def test_fetch_failed_freq_send_sets_no_signal() -> None:
     radio = await _run_fetch(include_freq=True, fail_freq=True)
     assert radio._initial_state_fetched is True
     assert radio._initial_main_freq_read_sent is False
+
+
+@pytest.mark.asyncio
+async def test_fetch_resets_a_preset_freq_signal_when_no_freq_read_is_sent() -> None:
+    radio = await _run_fetch(include_freq=False, preset_freq_read_sent=True)
+    assert radio._initial_state_fetched is True
+    assert radio._initial_main_freq_read_sent is False
+
+
+@pytest.mark.asyncio
+async def test_fetch_answered_availability_source_sets_the_signal() -> None:
+    # Kept, not deleted: the branch is the generic profile mechanism —
+    # a profile may declare an available_when clause on main freq_hz
+    # (shipped: rigs/ftx1.toml on receiver.main.operator_controls.att),
+    # which makes the freq read an awaited availability source. That
+    # read was really sent, so it must count as the gate's +1 exactly
+    # like a sweep send; deleting the branch would lose the +1 for any
+    # profile that gains such a clause.
+    radio = await _run_fetch(include_freq=True, freq_as_availability_source=True)
+    assert radio._initial_state_fetched is True
+    assert radio._initial_main_freq_read_sent is True
+    assert radio.sent.count(radio._freq_wire) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +436,29 @@ def test_gate_reads_get_the_wider_answer_window() -> None:
         )
         is False
     )
+    # IC-7300 LIVE class (cadence 1.5 s / TTL 3.0 s): the un-gated grace
+    # is (3.0 - 1.5) / 2 = 0.75 s, but the healthy-link grace floor
+    # follows the answer window, so an open gate lifts it to the 2.0 s
+    # gate window. Reverting the floor to the normal window keeps the
+    # 0.75 s value in both states.
+    live_request = AcquisitionRequest(
+        id="live",
+        paths=(FREQ,),
+        priority=AcquisitionPriority.BACKGROUND,
+        reason="startup-gate",
+        reasons=("startup-gate",),
+        requested_at_monotonic=0.0,
+        deadline_monotonic=3.0,
+        max_age=3.0,
+        timeout=None,
+        provider="icom_civ",
+        acquisition_method="poll",
+        policy=AcquisitionPolicy(cadence_seconds=1.5, freshness_ttl_seconds=3.0),
+        capability_ids=(str(FREQ),),
+    )
+    assert poller._healthy_grace_seconds_for(live_request) == 2.0  # noqa: SLF001
     poller._startup_gate_open = False
+    assert poller._healthy_grace_seconds_for(live_request) == 0.75  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------

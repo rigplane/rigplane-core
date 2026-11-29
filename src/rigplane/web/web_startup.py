@@ -227,9 +227,10 @@ def _initial_main_freq_read_sent(server: WebServer) -> bool:
     ``runtime.radio_initial_state`` sets ``_initial_main_freq_read_sent``
     only when that read goes out; ``_initial_state_fetched`` is set on
     every exit, including a fetch that withheld the read or failed to
-    send it, so it cannot stand for the gate's +1. The USB serial backend
-    never runs the fetch, so on USB the flag stays unset and the gate
-    counts only real sends. A radio without the surface never sent it.
+    send it, so it cannot stand for the gate's +1. The USB connect path
+    does not run the fetch, so on USB the flag stays unset at start-up
+    and the gate counts only real sends. A radio without the surface
+    never sent it.
     """
 
     return bool(getattr(server._radio, "_initial_main_freq_read_sent", False))
