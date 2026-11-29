@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress as _suppress
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -27,7 +28,7 @@ from rigplane.audio._transcoder import (
     PcmOpusTranscoder,
     create_pcm_opus_transcoder,
 )
-from rigplane.audio import AudioStats, AudioStream
+from rigplane.audio import AudioState, AudioStats, AudioStream
 from rigplane.audio.pcm import PcmFrame
 from rigplane.core.exceptions import AudioFormatError, ConnectionError
 from rigplane.core.transport import IcomTransport
@@ -61,6 +62,10 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     _pcm_ingress_transcoder_fmt: tuple[int, int, int]
     _pcm_ingress_opus_dead: bool
 
+    @cached_property
+    def _audio_tx_admission_lock(self) -> asyncio.Lock:
+        return asyncio.Lock()
+
     # ------------------------------------------------------------------
     # Neutral AudioTransport surface (MOR-532 epic, MOR-539)
     # ------------------------------------------------------------------
@@ -87,15 +92,18 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             ConnectionError: If not connected or audio port unavailable.
         """
         self._check_connected()
-        await self._ensure_audio_transport()
+        await self._ensure_audio_transport(reestablish=False)
         assert self._audio_stream is not None
         self._opus_rx_user_callback = callback
         self._opus_rx_jitter_depth = jitter_depth
         self._arm_pcm_ingress()
-        # Re-enable queueing before the RX loop starts, so the first packet
-        # of the new session is not discarded.
         audio_transport = getattr(self, "_audio_transport", None)
         if audio_transport is not None:
+            if self._audio_stream.state == AudioState.IDLE:
+                # Retire pre-arm ingress before scheduling the RX reader:
+                # queued setup audio must not stamp a recovery heartbeat.
+                # No await separates retirement from start_rx below.
+                audio_transport.discard_pending_audio()
             audio_transport._discard_data_packets = False
         await self._audio_stream.start_rx(callback, jitter_depth=jitter_depth)
 
@@ -138,15 +146,26 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             RuntimeError: If audio TX not started.
         """
         self._check_connected()
-        if self._audio_stream is None:
-            raise RuntimeError("Audio TX not started")
-        await self._audio_stream.push_tx(data)
+        async with self._audio_tx_admission_lock:
+            if self._audio_stream is None:
+                raise RuntimeError("Audio TX not started")
+            await self._audio_stream.push_tx(data)
 
     async def stop_tx(self) -> None:
         """Close the TX path (codec-neutral)."""
         if self._audio_stream is not None:
             await self._audio_stream.stop_tx()
         self._pcm_tx_fmt = None
+        from rigplane.audio.session import AudioSessionState
+
+        session = getattr(self, "_audio_session", None)
+        if session is not None and session.state is AudioSessionState.RECOVERING:
+            last = session.bus.last_rx_frame_monotonic
+            if (
+                last is None
+                or session._monotonic() - last >= session._rx_liveness_timeout
+            ):
+                self._schedule_audio_silence_repair()
 
     async def _start_tx_stream(self) -> None:
         """Raw TX stream start (the legacy ``start_audio_tx_opus`` body).
@@ -157,9 +176,25 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Raises:
             ConnectionError: If not connected or audio port unavailable.
         """
+        # Repair re-arms held TX demand while already owning admission.
+        if asyncio.current_task() is getattr(self, "_audio_silence_repair_task", None):
+            await self._start_tx_stream_locked()
+            return
+        async with self._audio_tx_admission_lock:
+            await self._start_tx_stream_locked()
+
+    async def _start_tx_stream_locked(self) -> None:
         self._check_connected()
-        await self._ensure_audio_transport()
+        previous_stream = self._audio_stream
+        await self._ensure_audio_transport(reestablish=False)
         assert self._audio_stream is not None
+        session = getattr(self, "_audio_session", None)
+        if (
+            self._audio_stream is not previous_stream
+            and session is not None
+            and session.rx_demand > 0
+        ):
+            await session._rearm_rx()
         await self._audio_stream.start_tx()
 
     # ------------------------------------------------------------------
@@ -542,10 +577,10 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Raises:
             ConnectionError: If not connected or audio port unavailable.
         """
-        await self.start_audio_rx_opus(rx_callback, jitter_depth=jitter_depth)
-        if tx_enabled:
-            assert self._audio_stream is not None
-            await self._audio_stream.start_tx()
+        async with self._audio_tx_admission_lock:
+            await self.start_audio_rx_opus(rx_callback, jitter_depth=jitter_depth)
+            if tx_enabled:
+                await self._start_tx_stream_locked()
 
     async def stop_audio_opus(self) -> None:
         """Stop all Opus audio streams (RX and TX)."""
@@ -752,8 +787,8 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         audio_stream = self._audio_stream
         if audio_stream is not None:
             try:
-                await audio_stream.stop_rx()
                 await audio_stream.stop_tx()
+                await audio_stream.stop_rx()
             except Exception:
                 logger.debug("audio teardown: stream stop failed", exc_info=True)
             self._audio_stream = None
@@ -771,7 +806,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             self._audio_resume_seq = audio_transport.send_seq
             self._audio_transport = None
 
-    async def _ensure_audio_transport(self) -> None:
+    async def _ensure_audio_transport(self, *, reestablish: bool = True) -> None:
         """Connect the audio transport if not already connected.
 
         Single flight (MOR-3400): the whole rebuild runs under
@@ -804,6 +839,11 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         test mocks/stubs) are intentionally *not* treated as stale — they fall
         through to the ``if self._audio_stream is not None: return``
         short-circuit below.
+
+        A rebuilt transport with held RX demand completes through
+        ``AudioSession.reestablish`` after releasing the ensure lock.
+        Session arming calls pass ``reestablish=False`` to avoid re-entering
+        the session lock; silence repair also owns its explicit reestablish.
 
         Raises:
             ConnectionError: Audio port unavailable; connect failed with an
@@ -915,3 +955,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
             # Start EPIPE-storm watchdog for this transport session.
             self._start_audio_watchdog()
+
+        session = getattr(self, "_audio_session", None)
+        if reestablish and session is not None and session.rx_demand > 0:
+            await session.reestablish()
