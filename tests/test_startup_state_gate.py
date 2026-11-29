@@ -3980,8 +3980,7 @@ async def test_refused_critical_path_fails_startup_as_refused_after_three_attemp
     assert "read refused after 3 failed reads of its request group" in message
     assert "[reason=declared_read_refused]" in message
     assert (
-        parse_startup_abort_reason(message)
-        is StartupAbortReason.DECLARED_READ_REFUSED
+        parse_startup_abort_reason(message) is StartupAbortReason.DECLARED_READ_REFUSED
     )
 
 
