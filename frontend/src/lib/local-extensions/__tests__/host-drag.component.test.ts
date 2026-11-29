@@ -165,4 +165,85 @@ describe('floating local extension panels can be dragged', () => {
     await drag('alpha', [100, 100], [200, 200]);
     expect(stored()).toBeNull();
   });
+
+  it('measures the host element, not the window, so a saved position cannot hide the header', async () => {
+    localStorage.setItem(LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY, JSON.stringify({
+      version: 2, extensions: { alpha: { mode: 'floating', position: { x: 100, y: 780 } } },
+    }));
+    let hostHeight = 600; // below a 40 px app title bar in an 800 px window
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('local-extension-host') ? hostHeight : 0;
+    });
+    let notify: () => void = () => {};
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { notify = callback; }
+      observe() {} unobserve() {} disconnect() {}
+    });
+    await start();
+    expect(panel('alpha').style.getPropertyValue('--lx-y')).toBe('560px');
+
+    hostHeight = 400; // the host's bounds change without a window resize
+    notify();
+    flushSync();
+    expect(panel('alpha').style.getPropertyValue('--lx-y')).toBe('360px');
+  });
+
+  it('clamps the live drag preview after a window resize', async () => {
+    await start();
+    header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 750, clientY: 320 }));
+    header('alpha').dispatchEvent(pointer('pointermove', { clientX: 1150, clientY: 700 }));
+    flushSync();
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('780px');
+
+    setViewport(600 + 161, 500);
+    window.dispatchEvent(new Event('resize'));
+    flushSync();
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('341px');
+    expect(panel('alpha').style.getPropertyValue('--lx-y')).toBe('460px');
+    header('alpha').dispatchEvent(pointer('pointerup', { clientX: 1150, clientY: 700 }));
+    expect(stored().extensions.alpha.position).toEqual({ x: 341, y: 460 });
+  });
+
+  it('lets one pointer own a drag: a second pointer cannot take over or save', async () => {
+    await start();
+    header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 750, clientY: 320, pointerId: 1 }));
+    header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 100, clientY: 100, pointerId: 2 }));
+    header('alpha').dispatchEvent(pointer('pointermove', { clientX: 650, clientY: 220, pointerId: 2 }));
+    header('alpha').dispatchEvent(pointer('pointerup', { clientX: 650, clientY: 220, pointerId: 2 }));
+    flushSync();
+    expect(stored()).toBeNull();
+    expect(panel('alpha').classList.contains('local-extension-panel--free')).toBe(false);
+
+    header('alpha').dispatchEvent(pointer('pointermove', { clientX: 650, clientY: 220, pointerId: 1 }));
+    header('alpha').dispatchEvent(pointer('pointerup', { clientX: 650, clientY: 220, pointerId: 1 }));
+    flushSync();
+    expect(stored().extensions.alpha.position).toEqual({ x: 600, y: 200 });
+  });
+
+  it('ends an unfinished drag without saving on lost capture, cancel or header removal', async () => {
+    await start();
+    header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 750, clientY: 320 }));
+    header('alpha').dispatchEvent(pointer('pointermove', { clientX: 650, clientY: 220 }));
+    header('alpha').dispatchEvent(pointer('lostpointercapture'));
+    header('alpha').dispatchEvent(pointer('pointerup', { clientX: 650, clientY: 220 }));
+    flushSync();
+    expect(stored()).toBeNull();
+    expect(panel('alpha').classList.contains('local-extension-panel--free')).toBe(false);
+
+    header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 750, clientY: 320 }));
+    header('alpha').dispatchEvent(pointer('pointermove', { clientX: 650, clientY: 220 }));
+    header('alpha').dispatchEvent(pointer('pointercancel'));
+    flushSync();
+    expect(stored()).toBeNull();
+
+    // The header disappears mid-drag (Collapse); a later restore must not resume it.
+    header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 750, clientY: 320 }));
+    header('alpha').dispatchEvent(pointer('pointermove', { clientX: 650, clientY: 220 }));
+    panel('alpha').querySelector<HTMLButtonElement>('button[aria-label="Collapse ALPHA"]')!.click();
+    flushSync();
+    panel('alpha').querySelector<HTMLButtonElement>('button[aria-label="Restore ALPHA"]')!.click();
+    flushSync();
+    expect(panel('alpha').classList.contains('local-extension-panel--free')).toBe(false);
+    expect(stored().extensions.alpha).toEqual({ mode: 'floating' });
+  });
 });

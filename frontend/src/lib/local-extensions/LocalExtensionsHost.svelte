@@ -203,13 +203,29 @@
     };
   }
 
+  // The host element appears only once a panel is registered, so the first
+  // measurement in onMount sees the whole window. Measure again when the host
+  // binds and whenever its bounds change (app chrome, window, zoom).
+  $effect(() => {
+    if (!hostElement) {
+      return;
+    }
+    measureViewport();
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(measureViewport);
+    observer.observe(hostElement);
+    return () => observer.disconnect();
+  });
+
   /** Where a floating panel sits when the user has moved it; undefined = default stack. */
   function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
     if (modeFor(id) !== 'floating' || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
       return undefined;
     }
     if (dragPosition?.id === id) {
-      return { x: dragPosition.x, y: dragPosition.y };
+      return clampLocalExtensionPosition(dragPosition, viewport);
     }
     const stored = getLocalExtensionPosition(dockLayout, id);
     return stored ? clampLocalExtensionPosition(stored, viewport) : undefined;
@@ -230,7 +246,8 @@
   }
 
   function onHeaderPointerDown(event: PointerEvent, id: string): void {
-    if (event.button !== 0 || modeFor(id) !== 'floating') {
+    // One pointer owns a drag; a second pointer cannot take it over.
+    if (dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
       return;
     }
     if ((event.target as Element | null)?.closest('button')) {
@@ -266,17 +283,41 @@
     dragPosition = { id: dragSession.id, ...next };
   }
 
+  /** Drop an unfinished drag without saving (lost capture, cancel, header removed). */
+  function cancelHeaderDrag(event?: PointerEvent): void {
+    if (!dragSession || (event && event.pointerId !== dragSession.pointerId)) {
+      return;
+    }
+    dragSession = null;
+    dragPosition = null;
+  }
+
+  /** Save only on the owning pointer's own release. */
   function endHeaderDrag(event: PointerEvent): void {
     if (!dragSession || event.pointerId !== dragSession.pointerId) {
       return;
     }
-    (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
-    if (dragPosition) {
-      dockLayout = setLocalExtensionPosition(dockLayout, dragPosition.id, dragPosition);
-      saveLocalExtensionDockLayout(dockLayout);
-    }
+    const position = dragPosition && clampLocalExtensionPosition(dragPosition, viewport);
+    const id = dragSession.id;
     dragSession = null;
     dragPosition = null;
+    (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+    if (position) {
+      dockLayout = setLocalExtensionPosition(dockLayout, id, position);
+      saveLocalExtensionDockLayout(dockLayout);
+    }
+  }
+
+  /** Svelte action: a header removed mid-drag (dock, collapse, unmount) ends its drag. */
+  function trackDragHandle(_node: HTMLElement, id: string) {
+    return {
+      destroy() {
+        if (dragSession?.id === id) {
+          dragSession = null;
+          dragPosition = null;
+        }
+      },
+    };
   }
 
   /** The Float button returns a moved panel to its default place in the stack. */
@@ -404,7 +445,9 @@
                   onpointerdown={(event) => onHeaderPointerDown(event, extension.id)}
                   onpointermove={onHeaderPointerMove}
                   onpointerup={endHeaderDrag}
-                  onpointercancel={endHeaderDrag}
+                  onpointercancel={cancelHeaderDrag}
+                  onlostpointercapture={cancelHeaderDrag}
+                  use:trackDragHandle={extension.id}
                 >
                   <div class="local-extension-title">{title}</div>
                   <div class="local-extension-tools" aria-label={`${title} dock placement`}>
