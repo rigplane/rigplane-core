@@ -10,7 +10,8 @@ Cases, all on the repo's fake gate clock (no real sleeps):
 * gate reads get the wider answer window only while the gate is open;
 * ``_startup_gate_open`` is True during the wait and False after normal
   close, silent release, abort and cancellation (real ``RadioPoller``);
-* no silent release after a recovered link-down with zero failed reads.
+* no silent release before the budget is spent (recovered link-down,
+  zero failed reads).
 
 Profiles are the real shipped ones (IC-705, IC-9700, IC-7300, plus the
 non-Icom FTX-1).
@@ -433,15 +434,18 @@ async def test_gate_flag_open_during_wait_and_closed_after_normal_close() -> Non
 
 @pytest.mark.asyncio
 async def test_gate_flag_closed_after_silent_release() -> None:
-    server, _scheduler = _gate_server("IC-7300", fetched=False)
+    server, scheduler = _gate_server("IC-7300", fetched=False)
     poller = _real_poller(server)
     radio = server._radio
     seen: list[bool] = []
 
-    def _tick(_now: float) -> None:
+    def _tick(now: float) -> None:
         seen.append(poller._startup_gate_open)
-        # The watchdog declares the link down during the wait.
+        # The watchdog declares the link down during the wait; the
+        # silent release itself waits for the budget (3 real timeouts,
+        # no fetch on this link) at the abort point, as on main.
         radio.conn_state = "reconnecting"  # type: ignore[attr-defined]
+        _record_timeout(scheduler, now)
 
     clock = _GateClock(stop_at=30.0)
     clock.on_tick = _tick
@@ -492,16 +496,18 @@ async def test_gate_flag_closed_after_cancellation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Silent release needs evidence
+# No silent release before the budget is spent
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_no_silent_release_after_recovered_link_down_no_failed_reads() -> None:
+async def test_no_silent_release_before_budget_spent_recovered_link_down() -> None:
     """Historical link-down + recovered link + zero failed reads: no release.
 
-    The gate must keep waiting (here: run out the fake clock) instead of
-    serving a silent link on the durable record alone.
+    As on main, the MOR-2841 decision exists only at budget exhaustion;
+    with zero failed reads the budget is never spent, so the gate must
+    keep waiting (here: run out the fake clock) instead of serving a
+    silent link on the durable record alone.
     """
 
     server, scheduler = _gate_server("IC-7300", fetched=True, freq_read_sent=False)

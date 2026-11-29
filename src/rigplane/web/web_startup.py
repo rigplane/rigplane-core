@@ -249,48 +249,6 @@ def _link_currently_down(server: WebServer) -> bool:
     return isinstance(value, str) and value == "reconnecting"
 
 
-def _silent_release_has_evidence(
-    server: WebServer,
-    scheduler: AcquisitionScheduler,
-    blocking: tuple[FieldPath, ...],
-) -> bool:
-    """Whether a silent-port release has any evidence behind it (MOR-4995).
-
-    The release checked at the top of each gate pass must not fire on the
-    historical link-down record alone after the link has recovered, with
-    no read ever having failed. Evidence is any one of: the link is
-    currently down; a blocking critical path has a failed gate read
-    (answer-window timeout or refusal); or the initial fetch really sent
-    the main-frequency read and that path is still unanswered — that
-    fetch read is itself a failed read, so a silent link whose fetch
-    sent it needs no further timeout before release. Without any leg
-    the release does not fire at all. A link whose budget is exhausted
-    without any leg firing here (a serial radio, which never runs the
-    fetch, with only the historical link-down record) is released at
-    budget exhaustion instead, where the failed gate read is the
-    evidence — see the abort branch in
-    ``_await_initial_state_acquisition``.
-    """
-
-    if _link_currently_down(server):
-        return True
-    for path in blocking:
-        if not startup_critical_path(path):
-            continue
-        if (
-            scheduler.consecutive_request_timeouts(path) >= 1
-            or scheduler.consecutive_refusals(path) >= 1
-        ):
-            return True
-        if (
-            _initial_main_freq_read_sent(server)
-            and path.name == "freq_hz"
-            and path.family.value == "freq_mode"
-        ):
-            return True
-    return False
-
-
 def _startup_gap_seconds(radio: object) -> float:
     """Return the per-query gap ``runtime.radio_initial_state`` uses."""
 
@@ -731,28 +689,6 @@ async def _await_initial_state_acquisition(
             blocking = tuple(path for path in outstanding if path not in expired)
             if not blocking:
                 break
-            # MOR-2841, decoupled from the attempt budget (MOR-4995): the
-            # silent-port release is checked on every gate pass while a
-            # safety-critical path is still blocking, not only when that
-            # path's failed-read budget is exhausted. Counting only real
-            # sends otherwise delays the decision until after the wider
-            # gate answer window, by which time unrelated auto-answered
-            # reads (identity, scope state) can land in the store and make
-            # a silent radio look like an answering one, so the abort won.
-            # MOR-4995: it fires only with evidence — a failed gate read,
-            # the fetch's really-sent main-frequency read still
-            # unanswered, or a currently-down link — never on the
-            # historical link-down record alone after a recovery with
-            # zero failed reads. A radio that answers anything breaks
-            # the silence in _link_answers_nothing and still gets the
-            # full budget before any abort.
-            if (
-                any(startup_critical_path(path) for path in blocking)
-                and _link_answers_nothing(server)
-                and _silent_release_has_evidence(server, scheduler, blocking)
-            ):
-                _serve_with_silent_link(server)
-                return
             for path in blocking:
                 # MOR-4058: a refused read is a failed read too; the refusals
                 # include the initial fetch's own read, the timeouts do not.
@@ -777,17 +713,15 @@ async def _await_initial_state_acquisition(
                     reason_code = StartupAbortReason.DECLARED_READ_REFUSED
                 else:
                     reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
-                # MOR-2841, restored at budget exhaustion as on main:
-                # the failed gate read that reached this budget is itself
-                # the evidence, so _link_answers_nothing alone decides —
-                # no _silent_release_has_evidence leg is needed here. A
-                # serial radio never runs the initial fetch and its
-                # link-down record may be historical only, so the per-pass
-                # evidence check above can miss this case on the pass
-                # that exhausts the budget. A radio that answers anything
-                # has a radio observation, breaks the silence in
-                # _link_answers_nothing, and still fails through the
-                # MOR-2749 defect below.
+                # MOR-2841, at budget exhaustion as on main: this is
+                # the only silent-port decision point — there is no
+                # earlier per-pass release, so nothing serves before the
+                # budget is spent. The failed gate reads that reached
+                # this budget are the evidence, so
+                # _link_answers_nothing alone decides. A radio that
+                # answers anything has a radio observation, breaks the
+                # silence in _link_answers_nothing, and still fails
+                # through the MOR-2749 defect below.
                 if _link_answers_nothing(server):
                     _serve_with_silent_link(server)
                     return
