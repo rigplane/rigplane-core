@@ -3097,8 +3097,8 @@ async def test_ftx1_refused_operating_mode_still_aborts_startup() -> None:
             assert str(caught.value) == (
                 "web startup aborted: declared read 'main.mode' "
                 "(receiver.main.active.freq_mode.mode); command 'MD0;'; frame '?;': "
-                "Radio rejected command 'MD0;' (returned '?;'). "
-                "[reason=declared_read_refused] "
+                "Radio rejected command 'MD0;' (returned '?;') "
+                "[reason=declared_read_refused]. "
                 "Refusing to start a half-working server."
             )
             assert (

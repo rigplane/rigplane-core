@@ -272,7 +272,7 @@ def test_assert_ready_abort_carries_not_ready_code() -> None:
     assert str(caught.value) == (
         "startup aborted: radio is not ready "
         "(connected=False, radio_ready=False) "
-        "[reason=radio_not_ready] " + _REFUSING
+        "[reason=radio_not_ready]. " + _REFUSING
     )
     assert parse_startup_abort_reason(str(caught.value)) is (
         StartupAbortReason.RADIO_NOT_READY
@@ -290,7 +290,7 @@ async def test_wait_ready_abort_carries_not_fully_ready_code() -> None:
     assert str(caught.value) == (
         "startup aborted: radio is not fully ready after 0.0s "
         "(connected=False, radio_ready=False) "
-        "[reason=radio_not_fully_ready] " + _REFUSING
+        "[reason=radio_not_fully_ready]. " + _REFUSING
     )
     assert parse_startup_abort_reason(str(caught.value)) is (
         StartupAbortReason.RADIO_NOT_FULLY_READY
