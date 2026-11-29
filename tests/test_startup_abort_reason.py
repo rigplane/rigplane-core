@@ -1,0 +1,309 @@
+"""Start-up aborts carry a typed reason code (MOR-4972).
+
+Each test drives the real producer — never a hand-written message — and
+asserts the code it emits, the ``[reason=<code>]`` token in the abort
+text, and the round-trip through :func:`parse_startup_abort_reason`.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from rigplane.backends.rigctld_client.observations import (
+    RigctldClientObservationAdapter,
+)
+from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
+from rigplane.backends.yaesu_cat.parser import CatParseError
+from rigplane.backends.yaesu_cat.radio import CatReadParseError
+from rigplane.backends.yaesu_cat.transport import (
+    CatCommandRejected,
+    CatTimeoutError,
+)
+from rigplane.core.acquisition_scheduler import (
+    AcquisitionScheduler,
+    DeclaredCommandDefect,
+    DeclaredReadFailure,
+)
+from rigplane.core.state_acquisition_policy import (
+    AcquisitionPolicy,
+    FieldCapability,
+    RadioAcquisitionProfile,
+)
+from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.exceptions import TimeoutError as RadioTimeoutError
+from rigplane.runtime.startup_checks import (
+    assert_radio_startup_ready,
+    wait_for_radio_startup_ready,
+)
+from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
+from rigplane.web.web_startup import (
+    _abort_on_startup_defect,
+    _record_critical_startup_defect,
+)
+
+FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
+MODE = FieldPath.active("main", "freq_mode", "mode")
+SPLIT = FieldPath.global_("tx_state", "split")
+
+_REFUSING = "Refusing to start a half-working server."
+
+
+def _profile(paths: tuple[FieldPath, ...]) -> RadioAcquisitionProfile:
+    return RadioAcquisitionProfile(
+        provider="test_provider",
+        capabilities=tuple(
+            FieldCapability(
+                path=path,
+                polling=True,
+                stream_like=path.family.value == "meters",
+                command_response_observable=path.family.value
+                == "operator_controls",
+                supported_controls=(
+                    ("set_level",)
+                    if path.family.value == "operator_controls"
+                    else ()
+                ),
+            )
+            for path in paths
+        ),
+        default_policy=AcquisitionPolicy(),
+        field_policies={},
+    )
+
+
+def _scheduler(paths: tuple[FieldPath, ...] = (FREQ, MODE)) -> AcquisitionScheduler:
+    return AcquisitionScheduler(profile=_profile(paths))
+
+
+def _abort_text(scheduler: AcquisitionScheduler) -> str:
+    with pytest.raises(RuntimeError) as caught:
+        _abort_on_startup_defect(scheduler)
+    return str(caught.value)
+
+
+def test_gate_records_unanswered_code_and_abort_carries_token() -> None:
+    """The real gate producer labels the unanswered critical path."""
+
+    scheduler = _scheduler()
+    server = SimpleNamespace(_radio=SimpleNamespace(_profile=None))
+    _record_critical_startup_defect(server, scheduler, FREQ)
+
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED
+
+    message = _abort_text(scheduler)
+    assert message.startswith("web startup aborted: ")
+    assert "still unanswered after 3 failed reads of its request group" in message
+    assert "[reason=critical_path_unanswered]" in message
+    assert message.index("[reason=") < message.index(_REFUSING)
+    assert message.endswith(_REFUSING)
+    assert parse_startup_abort_reason(message) is (
+        StartupAbortReason.CRITICAL_PATH_UNANSWERED
+    )
+
+
+@pytest.mark.parametrize(
+    ("reason", "code"),
+    [
+        ("refused", StartupAbortReason.DECLARED_READ_REFUSED),
+        ("malformed", StartupAbortReason.DECLARED_READ_MALFORMED),
+        ("timeout", StartupAbortReason.DECLARED_READ_TIMEOUT),
+    ],
+)
+def test_declared_failure_maps_typed_reason_to_code(
+    reason: DeclaredReadFailure, code: StartupAbortReason
+) -> None:
+    """The real scheduler maps each typed failure to its abort code."""
+
+    scheduler = _scheduler()
+    scheduler.record_declared_read_failure(
+        DeclaredCommandDefect(
+            label="main.mode",
+            paths=(MODE,),
+            command="MD0;",
+            frame="?;",
+            detail="boom",
+        ),
+        reason=reason,
+        now=10.0,
+    )
+
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is code
+    message = _abort_text(scheduler)
+    assert f"[reason={code.value}]" in message
+    assert message.endswith(_REFUSING)
+    assert parse_startup_abort_reason(message) is code
+
+
+def test_declared_failure_narrows_to_critical_paths_and_keeps_code() -> None:
+    """A mixed defect still aborts with the code, narrowed to critical."""
+
+    scheduler = _scheduler((FREQ, SPLIT))
+    scheduler.record_declared_read_failure(
+        DeclaredCommandDefect(
+            label="mixed",
+            paths=(FREQ, SPLIT),
+            command="MD0;",
+            frame="?;",
+            detail="boom",
+        ),
+        reason="refused",
+        now=10.0,
+    )
+
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.paths == (FREQ,)
+    assert defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+    assert parse_startup_abort_reason(_abort_text(scheduler)) is (
+        StartupAbortReason.DECLARED_READ_REFUSED
+    )
+
+
+def test_yaesu_refused_producer_emits_refused_code() -> None:
+    """A real refused CAT read ends in the refused abort code."""
+
+    scheduler = _scheduler()
+    adapter = YaesuObservationAdapter(
+        SimpleNamespace(_acquisition_scheduler=scheduler),
+        profile=_profile((MODE,)),
+        clock=lambda: 10.0,
+    )
+    assert adapter._record_declared_failure(
+        "main.mode", CatCommandRejected("rej", command="MD0;"), (MODE,)
+    ) is True
+
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+    assert defect.command == "MD0;"
+    assert defect.frame == "?;"
+    assert parse_startup_abort_reason(_abort_text(scheduler)) is (
+        StartupAbortReason.DECLARED_READ_REFUSED
+    )
+
+
+def test_yaesu_malformed_producer_emits_malformed_code() -> None:
+    """A real unparseable CAT reply ends in the malformed abort code."""
+
+    scheduler = _scheduler()
+    adapter = YaesuObservationAdapter(
+        SimpleNamespace(_acquisition_scheduler=scheduler),
+        profile=_profile((MODE,)),
+        clock=lambda: 10.0,
+    )
+    parse_error = CatParseError("MD0;", "??;", "bad reply")
+    assert adapter._record_declared_failure(
+        "main.mode", CatReadParseError("MD0;", parse_error), (MODE,)
+    ) is True
+
+    assert scheduler.startup_defect is not None
+    assert scheduler.startup_defect.reason_code is (
+        StartupAbortReason.DECLARED_READ_MALFORMED
+    )
+    assert parse_startup_abort_reason(_abort_text(scheduler)) is (
+        StartupAbortReason.DECLARED_READ_MALFORMED
+    )
+
+
+def test_yaesu_timeout_producer_emits_timeout_code() -> None:
+    """A real unanswered CAT read ends in the timeout abort code."""
+
+    scheduler = _scheduler()
+    adapter = YaesuObservationAdapter(
+        SimpleNamespace(_acquisition_scheduler=scheduler),
+        profile=_profile((MODE,)),
+        clock=lambda: 10.0,
+    )
+    assert adapter._record_declared_failure(
+        "main.mode", CatTimeoutError("no answer", command="MD0;"), (MODE,)
+    ) is True
+
+    assert scheduler.startup_defect is not None
+    assert scheduler.startup_defect.reason_code is (
+        StartupAbortReason.DECLARED_READ_TIMEOUT
+    )
+    assert parse_startup_abort_reason(_abort_text(scheduler)) is (
+        StartupAbortReason.DECLARED_READ_TIMEOUT
+    )
+
+
+def test_rigctld_unanswered_producer_emits_timeout_code() -> None:
+    """Three real unanswered rigctld reads record the timeout code."""
+
+    scheduler = _scheduler()
+    radio = SimpleNamespace(
+        _vfo_supported=True,
+        _acquisition_scheduler=scheduler,
+        _critical_read_timeouts={},
+    )
+    adapter = RigctldClientObservationAdapter(radio)
+    for _ in range(3):
+        adapter._count_unanswered_critical_reads(
+            "freq", RadioTimeoutError("no answer"), FREQ, command="f"
+        )
+
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+    assert parse_startup_abort_reason(_abort_text(scheduler)) is (
+        StartupAbortReason.DECLARED_READ_TIMEOUT
+    )
+
+
+def test_assert_ready_abort_carries_not_ready_code() -> None:
+    """The real instant check aborts with the not-ready code."""
+
+    radio = SimpleNamespace(connected=False, radio_ready=False)
+    with pytest.raises(RuntimeError) as caught:
+        assert_radio_startup_ready(radio)
+
+    assert str(caught.value) == (
+        "startup aborted: radio is not ready "
+        "(connected=False, radio_ready=False) "
+        "[reason=radio_not_ready] " + _REFUSING
+    )
+    assert parse_startup_abort_reason(str(caught.value)) is (
+        StartupAbortReason.RADIO_NOT_READY
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_ready_abort_carries_not_fully_ready_code() -> None:
+    """The real readiness wait aborts with the not-fully-ready code."""
+
+    radio = SimpleNamespace(connected=False, radio_ready=False)
+    with pytest.raises(RuntimeError) as caught:
+        await wait_for_radio_startup_ready(radio, timeout=0.0)
+
+    assert str(caught.value) == (
+        "startup aborted: radio is not fully ready after 0.0s "
+        "(connected=False, radio_ready=False) "
+        "[reason=radio_not_fully_ready] " + _REFUSING
+    )
+    assert parse_startup_abort_reason(str(caught.value)) is (
+        StartupAbortReason.RADIO_NOT_FULLY_READY
+    )
+
+
+def test_parser_round_trips_every_member() -> None:
+    for reason in StartupAbortReason:
+        detail = f"exit detail [reason={reason.value}] trailing words"
+        assert parse_startup_abort_reason(detail) is reason
+
+
+def test_parser_returns_none_without_token_or_for_unknown_code() -> None:
+    old = (
+        "web startup aborted: declared read 'main.mode' "
+        "(receiver.main.active.freq_mode.mode); command 'MD0;'; frame '?;': "
+        "Radio rejected command 'MD0;' (returned '?;'). " + _REFUSING
+    )
+    assert parse_startup_abort_reason(old) is None
+    assert parse_startup_abort_reason("") is None
+    assert parse_startup_abort_reason("aborted [reason=no_such_code] done") is None
+    assert parse_startup_abort_reason("aborted [reason=] done") is None

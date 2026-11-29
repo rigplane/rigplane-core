@@ -41,6 +41,7 @@ from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
 )
+from ..startup_abort import StartupAbortReason, startup_abort_reason_token
 from ..startup_checks import assert_radio_startup_ready
 from .discovery import DiscoveryResponder, RadioInfo  # noqa: TID251
 from .dx_cluster import DXClusterClient  # noqa: TID251
@@ -243,7 +244,9 @@ def _abort_on_startup_defect(scheduler: AcquisitionScheduler) -> None:
     if defect is None:
         return
     raise RuntimeError(
-        f"web startup aborted: {defect}. Refusing to start a half-working server."
+        f"web startup aborted: {defect}"
+        f"{startup_abort_reason_token(defect.reason_code)}"
+        ". Refusing to start a half-working server."
     )
 
 
@@ -490,6 +493,7 @@ def _record_critical_startup_defect(
             f"{_STARTUP_GATE_CRITICAL_ATTEMPTS} failed reads of its "
             f"request group"
         ),
+        reason_code=StartupAbortReason.CRITICAL_PATH_UNANSWERED,
     )
     scheduler.record_startup_defect(defect)
 

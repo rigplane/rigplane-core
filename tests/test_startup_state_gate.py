@@ -69,6 +69,7 @@ from rigplane.radio_state import RadioState
 from rigplane.runtime._civ_rx import _profile_path_for_observation
 from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.radio_initial_state import fetch_initial_state
+from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
 from rigplane.web import web_startup
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import (
@@ -3097,7 +3098,12 @@ async def test_ftx1_refused_operating_mode_still_aborts_startup() -> None:
                 "web startup aborted: declared read 'main.mode' "
                 "(receiver.main.active.freq_mode.mode); command 'MD0;'; frame '?;': "
                 "Radio rejected command 'MD0;' (returned '?;'). "
+                "[reason=declared_read_refused] "
                 "Refusing to start a half-working server."
+            )
+            assert (
+                parse_startup_abort_reason(str(caught.value))
+                is StartupAbortReason.DECLARED_READ_REFUSED
             )
         finally:
             await server.stop()

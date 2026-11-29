@@ -83,6 +83,25 @@ Or from the submodule:
 from rigplane.runtime.session_lifecycle import RadioSessionLifecycle, LifecycleState
 ```
 
+### Start-up abort reason codes (Tier 1)
+
+| Symbol | Description |
+|--------|-------------|
+| `StartupAbortReason` | Closed `str` enum of start-up abort causes (`critical_path_unanswered`, `declared_read_refused`, `declared_read_malformed`, `declared_read_timeout`, `radio_not_ready`, `radio_not_fully_ready`). See [web.md](web.md) (start-up abort reason codes). |
+| `parse_startup_abort_reason` | Extract the code from an exit-detail string; `None` when absent or unknown. |
+
+Canonical import:
+
+```python
+from rigplane import StartupAbortReason, parse_startup_abort_reason
+```
+
+Or from the submodule:
+
+```python
+from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
+```
+
 ### Exceptions
 
 | Symbol | Description |
@@ -196,6 +215,11 @@ available directly via `from rigplane import …`.
 - `LifecycleStatus` — point-in-time snapshot dataclass (D1 observable surface)
 - `LifecycleErrorReason` — structured cause-code enum
 - `RadioPresence` — scan result dataclass
+
+**Start-up abort reason codes (from `rigplane.startup_abort`, new in MOR-4972)**
+
+- `StartupAbortReason` — closed 6-member `str` enum of abort causes
+- `parse_startup_abort_reason` — code extractor, `None` when absent/unknown
 
 **Frontend extension host API (Pro-facing)**
 
