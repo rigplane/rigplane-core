@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- When a connected Icom CI-V link (LAN or USB serial) has been quiet for over 2 s with nothing else queued or in flight after at least one valid radio frame, `CivRuntime` now sends one `get_transceiver_id` (`19 00`) read so the existing LAN and serial watchdogs can detect a silent link without an active poller; `radio_ready` now latches only on a current-generation frame from the configured radio address, a post-rebuild stall with no frame yet uses the 5 s OpenClose deadline, and `_watchdog_recover` clears leftover `_civ_recovering` state whenever no recovery remains running. (MOR-4930)
+- When a connected Icom CI-V link (LAN or USB serial) has received nothing for over 2 s, nothing has been sent since the radio's last payload, nothing else is queued or in flight, TX is idle, and this owner's session has had at least one valid radio frame, `CivRuntime` sends one `get_transceiver_id` (`19 00`) read, so the existing LAN and USB serial watchdogs can detect a silent link without an active poller; on USB an unanswered probe keeps the serial silence clock running until link-down. Probe admission closes at the start of `disconnect()` and of every watchdog stop, and a probe is never cancelled mid-write. `radio_ready` now turns true only on a current-generation frame from the configured radio address, on USB as on LAN (a profile without an identity read still connects); a post-rebuild stall with no frame yet uses the 5 s OpenClose deadline; and `_watchdog_recover` clears leftover `_civ_recovering` state whenever no recovery remains running. (MOR-4930)
 
 ## [3.3.0] — 2026-11-21
 

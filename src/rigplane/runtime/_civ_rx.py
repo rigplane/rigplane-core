@@ -71,7 +71,7 @@ from rigplane.core.exceptions import (
 )
 from rigplane.core.transport import IcomTransport
 from rigplane.core.serial_health import SerialResponse
-from rigplane.core.tx_safety import ProviderPttObservation, RadioTx
+from rigplane.core.tx_safety import ProviderPttObservation, RadioTx, TxPhase
 from rigplane.core.tx_target import (
     KnownTxTarget,
     TxReceiver,
@@ -789,6 +789,16 @@ class CivRuntime:
         self._managed_tx_sends: dict[int, set[asyncio.Task[None]]] = {}
         self._managed_tx_retirements: dict[int, asyncio.Task[None]] = {}
         self._liveness_probe_task: asyncio.Task[None] | None = None
+        #: Probes left to finish on their own after a stop: never cancelled,
+        #: because cancelling a started serial write retires the writer.
+        self._detached_liveness_probes: set[asyncio.Task[None]] = set()
+        #: CI-V generation in which a stop closed probe admission.
+        self._liveness_probe_fence_epoch: int | None = None
+        #: (generation, payload stamp at admission) of the probe that passed
+        #: its last pre-wire check; see :meth:`liveness_probe_unanswered`.
+        self._liveness_probe_written: tuple[int, float] | None = None
+        #: Routed-frame history: (generation, owner-stop epoch) of the last
+        #: frame from the configured radio, stamped at routed ingress only.
         self._last_valid_frame_epoch: int | None = None
         self._last_valid_frame_owner_epoch: int = 0
         self._inflight_direct_sends: int = 0
@@ -1098,39 +1108,32 @@ class CivRuntime:
         if retired_live_transport:
             self._host._civ_resume_seq = token.transport.send_seq
 
-    def cancel_liveness_probe(self) -> None:
-        """Synchronously cancel any in-flight idle liveness probe task."""
-        probe = self._liveness_probe_task
-        if (
-            probe is not None
-            and not probe.done()
-            and probe is not asyncio.current_task()
-        ):
-            probe.cancel()
+    def fence_liveness_probe(self) -> None:
+        """Close probe admission for this CI-V generation, synchronously.
 
-    async def stop_liveness_probe(self) -> None:
-        """Cancel and await any in-flight idle liveness probe task."""
+        Called at stop entry, before the first yield. An in-flight probe is
+        detached, never cancelled: its pre-wire checks now refuse it, the
+        generation advance or the tracker's ``fail_all`` ends its answer
+        wait, and a write it already started finishes or fails with the
+        writer the session teardown retires after the TX release.
+        """
+        self._liveness_probe_fence_epoch = self._host._civ_epoch
+        self.detach_liveness_probe()
+
+    def detach_liveness_probe(self) -> None:
+        """Let an in-flight probe finish on its own (see ``fence_liveness_probe``)."""
         probe = self._liveness_probe_task
-        try:
-            if (
-                probe is not None
-                and not probe.done()
-                and probe is not asyncio.current_task()
-            ):
-                probe.cancel()
-                try:
-                    await probe
-                except asyncio.CancelledError:
-                    me = asyncio.current_task()
-                    if me is not None and me.cancelling():
-                        raise
-        finally:
-            if self._liveness_probe_task is probe and (probe is None or probe.done()):
-                self._liveness_probe_task = None
+        self._liveness_probe_task = None
+        if probe is not None and not probe.done():
+            self._detached_liveness_probes.add(probe)
+            probe.add_done_callback(self._detached_liveness_probes.discard)
+
+    def _liveness_probe_fenced(self) -> bool:
+        return bool(self._liveness_probe_fence_epoch == self._host._civ_epoch)
 
     async def stop_pump(self) -> None:
         """Stop CI-V receive pump and fail pending request futures."""
-        await self.stop_liveness_probe()
+        self.detach_liveness_probe()
         self._host._civ_request_tracker.fail_all(
             ConnectionError("CI-V RX pump stopped")
         )
@@ -1167,7 +1170,7 @@ class CivRuntime:
         disconnect during the cooldown cannot be undone by a late
         soft_reconnect.
         """
-        await self.stop_liveness_probe()
+        self.fence_liveness_probe()
         task = getattr(self._host, "_civ_data_watchdog_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -1233,14 +1236,7 @@ class CivRuntime:
     def advance_generation(self, reason: str) -> None:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
-        self.cancel_liveness_probe()
-        if reason in ("disconnect", "serial-disconnect", "soft_disconnect"):
-            self._last_valid_frame_epoch = None
-        elif getattr(self._host, "last_valid_frame_monotonic", None) is not None:
-            self._last_valid_frame_epoch = source_generation
-            self._last_valid_frame_owner_epoch = getattr(
-                self._host, "_owner_stop_epoch", 0
-            )
+        self.detach_liveness_probe()
         self._host.last_valid_frame_monotonic = None
         self._host._scope_assembler.shed_incomplete()
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
@@ -1617,7 +1613,7 @@ class CivRuntime:
 
     async def stop_worker(self) -> None:
         """Stop CI-V commander and fail pending commands."""
-        await self.stop_liveness_probe()
+        self.detach_liveness_probe()
         if self._host._commander is not None:
             await self._host._commander.stop()
 
@@ -1672,13 +1668,26 @@ class CivRuntime:
         return bytes(resp.data)
 
     def _session_had_valid_frame(self) -> bool:
-        if getattr(self._host, "last_valid_frame_monotonic", None) is not None:
-            return True
+        """Whether this owner session has had a routed frame from the radio.
+
+        The history is stamped at routed ingress (``_stamp_liveness``) with
+        the owner-stop epoch of that moment, and survives generation
+        advances, so it carries through recovery for the same owner only:
+        any owner stop moves the epoch and retires it.
+        """
         return (
             self._last_valid_frame_epoch is not None
             and self._last_valid_frame_owner_epoch
             == getattr(self._host, "_owner_stop_epoch", 0)
         )
+
+    def _tx_active(self) -> bool:
+        """TX keyed, a key pending, or a release owed (managed or readback)."""
+        snapshot = getattr(self._host, "tx_snapshot", None)
+        if snapshot is not None and snapshot.phase is not TxPhase.IDLE:
+            return True
+        radio_state = getattr(self._host, "_radio_state", None)
+        return radio_state is not None and radio_state.ptt is True
 
     def _recovery_running(self) -> bool:
         for task in (
@@ -1757,28 +1766,51 @@ class CivRuntime:
             is not RadioConnectionState.CONNECTED
         ):
             return False
-        if self._host._civ_transport is None or self._host._civ_recovering:
+        if self._host._civ_transport is None or self._liveness_probe_fenced():
             return False
         cmd_map = getattr(self._host._profile, "command_map", None)
         if cmd_map is None or not cmd_map.has("get_transceiver_id"):
             return False
         if not self._session_had_valid_frame():
             return False
-        if self._recovery_running() or self._identity_owner_active():
+        if (
+            self._recovery_running()
+            or self._identity_owner_active()
+            or self._tx_active()
+        ):
             return False
         last = getattr(self._host, "_last_civ_data_received", None)
         if not isinstance(last, (int, float)) or isinstance(last, bool):
             return False
         if not (now - float(last) > _CIV_DATA_WATCHDOG_TIMEOUT):
             return False
+        # Nothing sent since the last payload: one probe per idle window,
+        # and an unanswered one is never repeated until the radio talks.
         last_send = getattr(self._host, "_last_civ_send_monotonic", None)
         if (
             isinstance(last_send, (int, float))
             and not isinstance(last_send, bool)
-            and not (now - float(last_send) > _CIV_DATA_WATCHDOG_TIMEOUT)
+            and float(last_send) > float(last)
         ):
             return False
         return not self._has_outstanding_civ_activity(now)
+
+    def liveness_probe_unanswered(self) -> bool:
+        """The probe of this idle window was written and nothing came back.
+
+        Outstanding-poll evidence for the serial silence clock: one probe's
+        answer window is shorter than the silence limit, so the clock keeps
+        running on it until the radio sends any payload (which moves
+        ``_last_civ_data_received``) or the generation changes.
+        """
+        written = self._liveness_probe_written
+        if written is None or written[0] != self._host._civ_epoch:
+            return False
+        admitted_payload = written[1]
+        return bool(
+            self._host._last_civ_data_received == admitted_payload
+            and self._host._last_civ_send_monotonic > admitted_payload
+        )
 
     def request_liveness_probe(self) -> bool:
         """Start one ``get_transceiver_id`` read when the link is quiet and idle."""
@@ -1794,6 +1826,7 @@ class CivRuntime:
         epoch = self._host._civ_epoch
         owner_stop_epoch = getattr(self._host, "_owner_stop_epoch", 0)
         transport = self._host._civ_transport
+        admitted_payload = float(self._host._last_civ_data_received)
 
         def session_current() -> bool:
             return (
@@ -1804,15 +1837,22 @@ class CivRuntime:
                 and getattr(self._host, "_conn_state", None)
                 is RadioConnectionState.CONNECTED
                 and self._host._civ_transport is transport
-                and not self._host._civ_recovering
+                and not self._liveness_probe_fenced()
                 and not self._recovery_running()
                 and not self._identity_owner_active()
             )
 
         def pre_wire_current() -> bool:
-            return session_current() and not self._has_foreign_send_queued_or_active(
-                allow_self_direct=True
+            # Last check before the write: a queued or owed TX command wins
+            # the writer, so a PTT-off never waits behind this read.
+            current = (
+                session_current()
+                and not self._tx_active()
+                and not self._has_foreign_send_queued_or_active(allow_self_direct=True)
             )
+            if current:
+                self._liveness_probe_written = (epoch, admitted_payload)
+            return current
 
         try:
             if not pre_wire_current():
@@ -1821,8 +1861,6 @@ class CivRuntime:
                 is_current=session_current,
                 pre_wire_is_current=pre_wire_current,
             )
-        except asyncio.CancelledError:
-            pass
         except Exception:
             logger.debug("civ-data-watchdog: liveness probe failed", exc_info=True)
         finally:

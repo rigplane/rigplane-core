@@ -639,6 +639,9 @@ class _IcomSerialRadioBase(CoreRadio):
         await self.disconnect()
 
     async def disconnect(self) -> None:
+        # C24: close idle-probe admission before the first yield, so no
+        # watchdog tick can put a probe on the writer during this teardown.
+        self._civ_runtime.fence_liveness_probe()
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._advance_civ_generation("serial-disconnect")
         self.serial_open_error = None
@@ -1186,8 +1189,11 @@ class _IcomSerialRadioBase(CoreRadio):
         self._cancel_serial_identity_reread()
         self._serial_identity_answer_epoch = self._civ_epoch
         self._conn_state = RadioConnectionState.CONNECTED
-        self._civ_stream_ready = self._serial_session.ready
-        self._civ_recovering = not self._civ_stream_ready
+        # C24: stream readiness comes only from a routed current-generation
+        # frame (``CivRuntime._route_civ_frame``); a profile without an
+        # identity read still connects, and turns ready on its first frame.
+        self._civ_stream_ready = self._civ_stream_ready and self._serial_session.ready
+        self._civ_recovering = not self._serial_session.ready
         self._capture_serial_identity()
         self._civ_watchdog_rebaseline()
         if self._serial_baudrate != self._serial_configured_baudrate:
@@ -1936,7 +1942,7 @@ class _IcomSerialRadioBase(CoreRadio):
         )
 
     async def _stop_civ_data_watchdog(self) -> None:
-        await self._civ_runtime.stop_liveness_probe()
+        self._civ_runtime.fence_liveness_probe()
         task = getattr(self, "_civ_data_watchdog_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -2004,8 +2010,8 @@ class _IcomSerialRadioBase(CoreRadio):
                     # (an abandoned hold, a crashed gate, any RECONNECTING
                     # leftover) falls through to soft_reconnect below,
                     # which re-opens and runs the identity gate — it must
-                    # never latch here.
-                    self._civ_stream_ready = True
+                    # never latch here. Stream readiness stays with the
+                    # routed-frame gate (C24): this branch never sets it.
                     self._civ_recovering = False
                     self._conn_state = RadioConnectionState.CONNECTED
                     # MOR-2861: do NOT re-stamp ``_last_civ_data_received``
@@ -2084,10 +2090,11 @@ class _IcomSerialRadioBase(CoreRadio):
         N = two answer windows (``_civ_get_timeout``) + one watchdog tick
         (``_SERIAL_WATCHDOG_INTERVAL_S``) — about 4.2 s at the 2.0 s answer
         window. No cadence term: the silence clock only runs while a waiter
-        younger than one answer window is outstanding (nothing outstanding
-        clears it; ``CivRequestTracker.response_pending_count`` ignores
-        older waiters), so a slow poll cadence — with idle gaps between
-        polls — can never run the clock. Two full windows of continuously
+        younger than one answer window is outstanding, or while the idle
+        liveness probe of this window is unanswered
+        (``CivRuntime.liveness_probe_unanswered``); otherwise nothing
+        outstanding clears it, so a slow poll cadence — with idle gaps
+        between polls — can never run the clock. Two full windows of continuously
         fresh polls outstanding without a qualified radio reply means the
         link is down; the extra tick covers watchdog-tick phase against the
         asynchronous RX pump.
@@ -2129,7 +2136,7 @@ class _IcomSerialRadioBase(CoreRadio):
         )
         crossed = self._serial_link_health.observe_poll(
             now=now,
-            pending=pending > 0,
+            pending=pending > 0 or self._civ_runtime.liveness_probe_unanswered(),
             timeout_delta=max(0, total - self._civ_watchdog_last_seen_timeouts),
             received=received,
             answer_window=self._civ_get_timeout,
@@ -2173,7 +2180,10 @@ class _IcomSerialRadioBase(CoreRadio):
         self._civ_stream_ready = False
         self._civ_recovering = True
         self._civ_consecutive_timeouts = 0
-        await self._civ_runtime.stop_liveness_probe()
+        # C24: fence probe admission only. The probe is never cancelled here:
+        # cancelling its started write would retire the writer ahead of the
+        # managed TX park below.
+        self._civ_runtime.fence_liveness_probe()
         # MOR-3071 round 4: the identity answer belonged to the link that
         # just died — the recovery soft_reconnect re-answers before
         # CONNECTED may latch again.

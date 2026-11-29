@@ -1944,6 +1944,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         open — see :meth:`_shutdown_managed_tx`, which is also where the radio
         stops being managed until the next ``connect()``.
         """
+        # C24: close idle-probe admission before the first yield, so no
+        # watchdog tick can send a probe while managed TX is released.
+        self._civ_runtime.fence_liveness_probe()
         self._cancel_identity_read()
         self._cancel_connect_tail()
         # An owner stop supersedes any audio-silence repair still in flight
