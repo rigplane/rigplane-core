@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 from rigplane.core.tx_safety import (
+    BACKEND_MAX_KEY_DOWN_SECONDS,
     Clock,
     IdFactory,
     ProviderPttObservation,
@@ -126,7 +127,23 @@ class ManagedRadioRuntime:
                     if self._shutdown_pending or self.tx_snapshot.lease_id is None:
                         self._retire_ticker()
                         return
+                    was_owed = self.tx_snapshot.release_reason is not None
                     transition = self._tx_safety.tick()
+                    if (
+                        not was_owed
+                        and transition.snapshot.release_reason
+                        is TxReleaseReason.BACKEND_MAX_KEY_DOWN
+                    ):
+                        # The only path that sets this reason is the watchdog
+                        # above, so this edge is the cut itself (MOR-4978):
+                        # name it once, with the bound it enforced. Retries
+                        # of the same OFF keep the reason and stay silent.
+                        logger.error(
+                            "managed TX max key-down exceeded "
+                            "(%.1fs bound); forcing unkey (reason=%s)",
+                            BACKEND_MAX_KEY_DOWN_SECONDS,
+                            TxReleaseReason.BACKEND_MAX_KEY_DOWN.value,
+                        )
                 try:
                     await self._service_effects(transition)
                 except Exception:
