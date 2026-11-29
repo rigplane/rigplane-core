@@ -3297,7 +3297,7 @@ class RadioPoller:
         """
 
         if request.timeout is not None:
-            return request.timeout
+            return float(request.timeout)
         if self._startup_gate_open:
             return _STARTUP_GATE_ANSWER_WINDOW_SECONDS
         return _ACQUISITION_ANSWER_WINDOW_SECONDS
