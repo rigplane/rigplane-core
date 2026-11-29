@@ -46,6 +46,8 @@ from rigplane.core.types import (
 from rigplane.core.usb_identity import UsbAudioIdentity
 
 __all__ = [
+    "PowerOnByCommand",
+    "PowerOnByCommandByTransport",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -421,6 +423,16 @@ class CwTextSpec:
 # full display width (the Xiegu G7250, MOR-4436).
 SpanPresetSemantics: TypeAlias = Literal["half_width", "full_width"]
 
+# MOR-5021: ``[power].power_on_by_command`` -- whether a power-on command turns
+# this radio back on over a given transport. ``from_standby``: it does, but
+# only from standby: the radio must still be powered and its control link
+# (USB serial port, LAN server) still alive after power-off; on radios with a
+# "Power OFF Setting (for Remote Control)" menu that menu must be Standby.
+# ``unsupported``: Core cannot turn the radio back on by command. A closed
+# set for profiles; API receivers must treat values they do not know as
+# ``unsupported``.
+PowerOnByCommand: TypeAlias = Literal["from_standby", "unsupported"]
+
 
 @dataclass(frozen=True, slots=True)
 class IqLanSpec:
@@ -469,6 +481,27 @@ class TransportCapabilityGaps:
         if transport is RadioTransport.REMOTE:
             return self.remote
         return frozenset()
+
+
+@dataclass(frozen=True)
+class PowerOnByCommandByTransport:
+    """``[power].power_on_by_command`` per control transport (MOR-5021).
+
+    The typed contract the loader validates into. A transport the radio does
+    not have, and the transports with no entry (``remote``, ``unknown``),
+    are ``unsupported``.
+    """
+
+    serial: PowerOnByCommand = "unsupported"
+    lan: PowerOnByCommand = "unsupported"
+
+    def for_transport(self, transport: RadioTransport) -> PowerOnByCommand:
+        """The value for *transport* (``unsupported`` for REMOTE/UNKNOWN)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return "unsupported"
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,6 +614,11 @@ class RadioProfile:
     # like every field appended after the positional-contract freeze
     # (tests/test_discovery_probe_baud_order.py).
     power_write_quantum: PowerWriteQuantum | None = field(default=None, kw_only=True)
+    # MOR-5021: ``[power].power_on_by_command`` per transport.
+    # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport, kw_only=True
+    )
     att_values: tuple[int, ...] | None = None
     att_labels: dict[str, str] | None = None
     pre_values: tuple[int, ...] | None = None

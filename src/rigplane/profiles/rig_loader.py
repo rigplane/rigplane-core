@@ -12,7 +12,7 @@ from fractions import Fraction
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 if TYPE_CHECKING:
     from rigplane.profiles.probe_checks import ProbeCheck
@@ -88,6 +88,8 @@ from rigplane.profiles import (
     MemoryProfile,
     MeterCalibrationPoint,
     ModeEntry,
+    PowerOnByCommand,
+    PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
@@ -173,6 +175,8 @@ VALID_TX_RECEIVER_RULES = {"main_unless_split", "none"}
 # SQL max/RF max); "separate" is the default two-independent-controls model
 # every other rig uses.
 VALID_RF_SQL_CONTROL_MODELS = {"separate", "combined"}
+VALID_POWER_ON_BY_COMMAND: frozenset[str] = frozenset(get_args(PowerOnByCommand))
+_POWER_ON_STATE_PATH = FieldPath.global_("tx_state", "power_on")
 DEFAULT_KEYBOARD_PROFILE_NAME = "_keyboard-default.toml"
 DEFAULT_CTCSS_TABLES_PROFILE_NAME = "_ctcss_tables_v1.toml"
 CTCSS_TONE_MIN_CENTIHZ = 6700
@@ -924,6 +928,10 @@ class RigConfig:
     # MOR-4352: ``[controls.rf_power].write_quantum_w`` lifted beside the
     # other power facts. ``None`` for every radio that declares none.
     power_write_quantum: PowerWriteQuantum | None = None
+    # MOR-5021: ``[power].power_on_by_command``; see ``PowerOnByCommand``.
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport
+    )
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
@@ -1188,6 +1196,7 @@ class RigConfig:
             max_watts=self.max_watts,
             min_watts=self.min_watts,
             power_write_quantum=self.power_write_quantum,
+            power_on_by_command=self.power_on_by_command,
             att_values=self.att_values,
             att_labels=self.att_labels,
             pre_values=self.pre_values,
@@ -2763,6 +2772,75 @@ def _is_writable(spec: CommandSpec | None, protocol_type: str) -> bool:
     return isinstance(spec, CatCommandSpec) and spec.write is not None
 
 
+_POWER_ON_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_power_on_by_command(
+    filename: str,
+    power_section: Any,
+    *,
+    protocol_type: str,
+    commands: dict[str, CommandSpec],
+    features: list[str],
+    state_acquisition: RadioAcquisitionProfile | None,
+    has_lan: bool,
+) -> PowerOnByCommandByTransport:
+    """Parse ``[power].power_on_by_command`` (MOR-5021).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out is ``unsupported``, and so is the whole table when
+    absent. A closed value set: an unknown key or value is a load error.
+    ``from_standby`` must agree with the profile's other power-on facts, so
+    they can never disagree: the ``power_control`` capability, a writable
+    power-on command (CI-V ``power_on``, CAT ``set_powerstat``) and
+    ``global.tx_state.power_on`` not marked unsupported in
+    ``[state_acquisition.capabilities]``; ``lan`` needs ``has_lan``. The other
+    direction stays open on purpose: a radio may bind the command and still
+    not come back on by it reliably (the IC-7300 over USB).
+    """
+    where = f"{filename}: [power].power_on_by_command"
+    raw: Any = {}
+    if isinstance(power_section, dict):
+        raw = power_section.get("power_on_by_command", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename, "[power].power_on_by_command", raw, frozenset(_POWER_ON_TRANSPORTS)
+    )
+    values: dict[str, PowerOnByCommand] = {}
+    for transport in _POWER_ON_TRANSPORTS:
+        value = raw.get(transport, "unsupported")
+        key = f"{where}.{transport}"
+        if not isinstance(value, str) or value not in VALID_POWER_ON_BY_COMMAND:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_POWER_ON_BY_COMMAND)}, got {value!r}"
+            )
+        values[transport] = cast(PowerOnByCommand, value)
+        if value == "unsupported":
+            continue
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        if "power_control" not in features:
+            raise RigLoadError(
+                f"{key} = {value!r} requires the power_control capability"
+            )
+        command = "power_on" if protocol_type == "civ" else "set_powerstat"
+        if not _is_writable(commands.get(command), protocol_type):
+            raise RigLoadError(
+                f"{key} = {value!r} requires a writable {command} command"
+            )
+        if (
+            state_acquisition is not None
+            and state_acquisition.capability_for(_POWER_ON_STATE_PATH).availability
+            is FieldAvailability.UNSUPPORTED
+        ):
+            raise RigLoadError(
+                f"{key} = {value!r} contradicts [state_acquisition.capabilities]"
+                f".unsupported {_POWER_ON_STATE_PATH}"
+            )
+    return PowerOnByCommandByTransport(serial=values["serial"], lan=values["lan"])
+
+
 # KM P1 is one digit, keyer memory channel 1-5 (FTX-1 CAT 2508-C printed p.17).
 _YAESU_KEYER_MEMORY_CHANNELS = range(1, 6)
 # KM P2 stores up to 50 characters (FTX-1 CAT 2508-C printed p.17).
@@ -4315,6 +4393,15 @@ def load_rig(path: Path) -> RigConfig:
         filename,
         data.get("state_acquisition"),
     )
+    power_on_by_command = _parse_power_on_by_command(
+        filename,
+        power_section,
+        protocol_type=protocol_type,
+        commands=commands,
+        features=features,
+        state_acquisition=state_acquisition,
+        has_lan=bool(radio["has_lan"]),
+    )
     tx_policy = _parse_tx_policy(filename, data.get("tx_policy"))
     iq_lan = _parse_iq_lan(filename, data.get("iq_lan"))
     expected_identity_ids = _parse_identity(filename, data.get("identity"))
@@ -4383,6 +4470,7 @@ def load_rig(path: Path) -> RigConfig:
         max_watts=max_watts,
         min_watts=min_watts,
         power_write_quantum=power_write_quantum,
+        power_on_by_command=power_on_by_command,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         tx_receiver_rule=tx_receiver_rule,

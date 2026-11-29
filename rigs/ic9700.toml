@@ -387,6 +387,11 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): CI-V 18 01 turns the radio back on only
+# from standby, over USB and LAN, and only with "Power OFF Setting (for
+# Remote Control)" = Standby, so the radio stays reachable after power-off.
+# From Icom documentation, not bench-proven.
+power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 max_watts = 100
 
 # ── Memory channels (MOR-3627) ───────────────────────────────────

@@ -594,6 +594,12 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): unsupported. No source shows that 18 01
+# brings a powered-off IC-705 back: it has no "Power OFF Setting (for Remote
+# Control)" menu, power-off is full off and the Wi-Fi LAN goes off with it,
+# and its USB is the same built-in device as the IC-7300's, where power-on
+# by command over USB is not reliable (see rigs/ic7300.toml).
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 max_watts = 10
 
 # ── Memory channels (MOR-3627) ───────────────────────────────────

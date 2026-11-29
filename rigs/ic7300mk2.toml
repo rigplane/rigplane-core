@@ -557,6 +557,12 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): unsupported over USB, as on the IC-7300
+# (same USB device; there two bench power cycles by command passed, but a later
+# power-off by command left Windows unable to enumerate the radio until the
+# cable was replugged). LAN: not verified on a radio, so unsupported until it
+# is.
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 max_watts = 100  # HF/50 MHz SSB/CW/RTTY/FM 0.6-100 W (spec p.70)
 
 # ── Memory channels, write side only (MOR-3644) ───────────────────
