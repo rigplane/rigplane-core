@@ -336,7 +336,11 @@ async def test_t3_aborted_attempt_releases_then_resident_retry_succeeds(
             return AttemptResult(AttemptOutcome.SESSION_BUSY_REJECT)
         # Snapshot the wire state the instant the retry attempt begins: the
         # release must already have happened (no held session, no busy reject).
-        state["released_after_claim"] = (sim.released_count, sim.busy_rejects)
+        state["released_after_claim"] = (
+            sim.released_count,
+            sim.busy_rejects,
+            sim.last_release_reason,
+        )
         return await real_attempt()
 
     mech.connect_attempt = first_transient_then_real  # type: ignore[method-assign]
@@ -353,9 +357,11 @@ async def test_t3_aborted_attempt_releases_then_resident_retry_succeeds(
     # Release happened BEFORE the retry: at retry-start the sim had already freed
     # the first claim and recorded no busy reject.
     assert state["released_after_claim"] is not None
-    released_at_retry, busy_at_retry = state["released_after_claim"]
+    released_at_retry, busy_at_retry, reason_at_retry = state["released_after_claim"]
     assert released_at_retry >= 1
     assert busy_at_retry == 0
+    # The client released it; a hold expiry during the cooldown would not count.
+    assert reason_at_retry in MockIcomRadio.CLIENT_END_REASONS, reason_at_retry
 
     # The event stream proves the release-before-retry ordering:
     # CONNECTING -> COOLDOWN(busy) -> CONNECTING -> CONNECTED.
@@ -727,7 +733,9 @@ async def test_t12_connect_under_packet_loss_no_stale_session() -> None:
     A dedicated lossy simulator is used (the shared fixtures are loss-free)."""
     sim = MockIcomRadio(
         single_owner=True,
-        keepalive_hold_s=FAST_KEEPALIVE_HOLD_S * 6,  # outlive a few retries
+        # Own 3 s hold (the pre-MOR-4946 value), not the fixture constant: shorter
+        # than the 8 s connect deadline, so a keepalive gap still shows here.
+        keepalive_hold_s=3.0,
         drop_rate=0.25,
     )
     await sim.start()
