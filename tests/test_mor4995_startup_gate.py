@@ -374,4 +374,14 @@ def test_gate_reads_get_the_wider_answer_window() -> None:
         _STARTUP_GATE_ANSWER_WINDOW_SECONDS
     )
     assert _STARTUP_GATE_ANSWER_WINDOW_SECONDS > _ACQUISITION_ANSWER_WINDOW_SECONDS
+    # The expiry path uses that wider window while the gate is open: past
+    # the normal window but inside the gate window it has not expired.
+    assert (
+        poller._acquisition_request_expired(  # noqa: SLF001
+            result.request,
+            sent_at=100.0,
+            now=100.0 + _ACQUISITION_ANSWER_WINDOW_SECONDS + 0.1,
+        )
+        is False
+    )
     poller._startup_gate_open = False
