@@ -2206,12 +2206,12 @@
       "effect_class": "switch",
       "params": [
         {
-          "forbidden_values": [
-            true
-          ],
           "kind": "boolean",
           "name": "on",
-          "required": true
+          "required": true,
+          "safe_values": [
+            false
+          ]
         }
       ],
       "state_field": "voxOn"

@@ -56,7 +56,27 @@ _NEUTRAL: dict[str, Any] = {
 _PROBES: dict[str, tuple[Any, ...]] = {
     "boolean": (False, True),
     "integer": (-1, 0, 1, 2, 3, 4, 255),
+    "number": (0, 1, 2, 0.5),
+    "normalized": (0.0, 0.5, 1.0),
+    "receiver": (0, 1),
+    "string": ("", "USB", "x"),
+    "vfo": ("A", "B", "MAIN", "SUB"),
+    "vfo-slot": ("A", "B"),
 }
+# Values of the wrong JSON type a client may still send; the server coerces
+# many of them (``bool(...)``, ``int(...)``).
+_OFF_TYPE_PROBES: tuple[Any, ...] = (
+    1,
+    0,
+    2,
+    "false",
+    "true",
+    None,
+    1.0,
+    2.0,
+    True,
+    False,
+)
 # Commands whose written path depends on a parameter other than
 # ``receiver``; their metadata publishes no state path.
 _PARAM_DEPENDENT_STATE = frozenset(
@@ -76,6 +96,11 @@ def _load_generator():
 
 
 def _same(left: Any, right: Any) -> bool:
+    """JSON value equality: booleans only equal booleans, numbers compare as numbers."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, int | float) and isinstance(right, int | float):
+        return left == right
     return type(left) is type(right) and left == right
 
 
@@ -116,7 +141,7 @@ def test_fixture_publishes_metadata_for_every_command() -> None:
     set_vox = document["metadata"]["set_vox"]
     assert set_vox["effect_class"] == "switch"
     assert set_vox["params"] == [
-        {"name": "on", "kind": "boolean", "required": True, "forbidden_values": [True]}
+        {"name": "on", "kind": "boolean", "required": True, "safe_values": [False]}
     ]
     assert set_vox["state_field"] == "voxOn"
 
@@ -168,11 +193,12 @@ def test_pinned_effect_classes(name: str, effect: EffectClass) -> None:
 def test_value_dependent_keying_matches_starts_transmission() -> None:
     """Every non-forbidden command keys only for its published values.
 
-    Probes every boolean and a range of integer values of every param
-    through Core's ``starts_transmission``: a value that keys must be
-    published (``forbidden_values`` / ``safe_values``) and a published
-    value must key, so a new TX rule cannot hide behind a non-forbidden
-    class.
+    Probes every param through Core's ``starts_transmission``. For values
+    of the param's own kind the verdicts must be equal: a value that keys
+    must be published (``forbidden_values`` / ``safe_values``) and a
+    published value must key. Values of another JSON type must never be
+    published as safe while Core keys on them; publishing such a value as
+    keying when Core does not is the cautious side and allowed.
     """
     mismatches: list[str] = []
     for name, metadata in _classified():
@@ -187,6 +213,12 @@ def test_value_dependent_keying_matches_starts_transmission() -> None:
                 params = {**base, param.name: value}
                 if starts_transmission(name, params) != _keys_transmitter(param, value):
                     mismatches.append(f"{name}.{param.name}={value!r}")
+            for value in _OFF_TYPE_PROBES:
+                params = {**base, param.name: value}
+                if starts_transmission(name, params) and not _keys_transmitter(
+                    param, value
+                ):
+                    mismatches.append(f"{name}.{param.name}={value!r} (off-type)")
     assert mismatches == []
 
 

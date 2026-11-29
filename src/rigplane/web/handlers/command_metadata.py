@@ -26,7 +26,9 @@ State field
 Effect class
     ``read`` reads without changing the radio; ``switch`` changes an
     operating control; ``power`` switches the radio on or off or changes
-    the transmitted power (RF power, drive gain);
+    the transmitted power (RF power, drive gain). Power-off can cut the
+    control link (a USB-connected radio cannot be woken by command), so a
+    client treats every ``power`` command as confirm-before-run;
     ``radio_write`` stores configuration or memory contents in the radio;
     ``forbidden`` is for commands a client must not send on its own:
     commands that start a transmission, commands that can cut the control
@@ -404,7 +406,9 @@ _TABLE: dict[str, CommandMetadata] = {
     "set_dash_ratio": _int("value", state="dashRatio"),
     "set_vox": _cmd(
         _SWITCH,
-        CommandParam("on", "boolean", forbidden_values=(True,)),
+        # Core keys on anything but a literal false, and the handler
+        # coerces with bool(): ``1`` or ``"false"`` turns VOX on.
+        CommandParam("on", "boolean", safe_values=(False,)),
         state="voxOn",
     ),
     "set_vox_gain": _int("level", state="voxGain"),
