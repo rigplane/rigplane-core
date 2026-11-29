@@ -18,7 +18,7 @@ First release candidate of 3.5.0. It contains everything merged to main after 3.
 ### Added
 
 - Start-up aborts carry a typed reason code from one closed set: `StartupAbortReason` (`critical_path_unanswered`, `declared_read_refused`, `declared_read_malformed`, `declared_read_timeout`, `radio_not_ready`, `radio_not_fully_ready`) and `parse_startup_abort_reason`, public tier 1 (`from rigplane import ...`). Every abort message keeps its wording and gains a `[reason=<code>]` token before the final "Refusing to start a half-working server." sentence, so a supervising program maps the cause from the code instead of the English words; a safety-critical path the radio refused aborts with `declared_read_refused`. (MOR-4972, #5028)
-- The managed-transmit document names the time-out-timer cut: a TOT cut ends with `lastError` `"tot_expired"` (was `null`), and the fault notice reads its own sentence instead of the generic fault text. New strings `core.toast.txTotExpired` and `core.rxTx.fault.recoveryPending` in en-US, ru-RU and ja-JP; unknown future codes keep the generic fault text with the raw code retained for support. (MOR-4978, #5027)
+- The managed-transmit document names the time-out-timer cut: a TOT cut ends with `lastError` `"tot_expired"` (was `null`), and the UI shows it as an ordinary end of transmission with a plain notice ("Transmit stopped: the time-out timer was reached."), not as a fault. New strings `core.toast.txTotExpired` and `core.rxTx.fault.recoveryPending` in en-US, ru-RU and ja-JP; unknown future codes keep the generic fault text with the raw code retained for support. (MOR-4978, #5027)
 - A WebRTC offer may carry an opaque `correlation_id`; after that peer's teardown completes, the session emits one best-effort `webrtc_session_ended` event on the `events` stream with the id, the end time, a stable reason (`peer_failed`, `peer_closed`, `negotiation_failed`, `close_requested`, `all_sessions_closed`) and whether it ever connected. `WebRtcSessionEnded`, `WebRtcSessionEndReason` and `WebRtcOffer` are public (`from rigplane import ...`). (MOR-4867, #4852)
 - LAN audio can be retried without replacing the RX subscription: after the recovery `failed` event, the new `audio_retry` command (WebSocket or `POST /api/v1/commands`, allowed in read-only mode) starts or joins another bounded repair episode (`AudioRetryCapable.retry_audio`; concurrent calls join the active repair, an explicit retry renews the spent three-attempt budget). The answer reports `accepted` with a closed refusal reason (`unsupported`, `not_applicable`); a retry during TX returns `not_applicable`. (MOR-4921, #5025)
 
@@ -37,7 +37,7 @@ First release candidate of 3.5.0. It contains everything merged to main after 3.
 - An RX audio start the radio never answers for is refused as `radio_not_connected` instead of a generic failure. (MOR-4858, #4819)
 - An Icom NAK to PTT-on is a typed `radio_refused` refusal, and the key reply is awaited only for a short bound. (MOR-4846, #4819)
 - A key pressed during a link outage fails at once instead of keying when the link returns; other commands still wait and go through after recovery. (MOR-4885, #4836)
-- A managed-transmit TOT cut no longer ends silently with `lastError` null: it logs the overrun once and the fault notice names the cause. (MOR-4978, #5027)
+- A managed-transmit TOT cut no longer ends silently: it logs the cut once and the user sees why transmission stopped. The 180 s maximum key-down cut also logs one error line naming its reason. (MOR-4978, #5027)
 
 ## [3.4.0] — 2026-11-27
 
