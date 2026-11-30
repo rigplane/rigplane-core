@@ -577,6 +577,10 @@ class YaesuCatRadio:
         return self._transport.connected
 
     @property
+    def serial_no_reply(self) -> bool:
+        return getattr(self._transport, "no_reply", False) is True
+
+    @property
     def radio_ready(self) -> bool:
         """Whether the backend is ready for commands."""
         return self.connected

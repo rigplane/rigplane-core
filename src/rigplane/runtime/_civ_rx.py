@@ -105,6 +105,7 @@ from rigplane.core.types import (
 from rigplane.runtime.scope_session import ScopeSession, ScopeSetting
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
+from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
@@ -1217,6 +1218,9 @@ class CivRuntime:
         # A new generation may face a different selection: unknown until
         # the radio answers 0x07 0xD2 again (MOR-3591, fail closed).
         self._host._forget_selection()
+        fallback = self._selected_read_fallback()
+        if fallback is not None:
+            fallback.reset()
         for token in self._managed_tx_ports.values():
             if token.civ_source_generation == source_generation:
                 self._poison_managed_tx_port(token)
@@ -2637,6 +2641,10 @@ class CivRuntime:
             )
             for observation in observations
         )
+        fallback = self._selected_read_fallback()
+        if fallback is not None and observations:
+            # MOR-5004: label which plain read answered, replies only.
+            fallback.note_reply(frame, observations, matches=_field_paths_match)
 
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
@@ -2923,16 +2931,25 @@ class CivRuntime:
         }
         paths = []
         delivered = set()
+        fallback = self._selected_read_fallback()
         for path in scheduler.declared_paths():
             query = resolve(path)
             if query is None:
                 continue
+            queries = [query]
+            # MOR-5004: a refused plain 03/04 belongs to the path only while
+            # that plain read is the path's last read; otherwise it stays
+            # unmapped and is re-queued below (MOR-4384).
+            plain = None if fallback is None else fallback.refusal_query(path)
+            if plain is not None:
+                queries.append(plain)
             matched = {
                 identity
+                for candidate in queries
                 for receiver in receiver_candidates
                 if (
                     identity := read_identity_for_query(
-                        query, receiver, profile.supports_cmd29
+                        candidate, receiver, profile.supports_cmd29
                     )
                 )
                 is not None
@@ -3685,6 +3702,12 @@ class CivRuntime:
             )
             for name, value in pairs
         ]
+
+    def _selected_read_fallback(self) -> SelectedReadFallback | None:
+        """The radio's MOR-5004 fallback owner (``None`` on a host without one)."""
+
+        fallback = getattr(self._host, "_selected_read_fallback", None)
+        return fallback if isinstance(fallback, SelectedReadFallback) else None
 
     def _receiver_context(self, frame: CivFrame) -> tuple[str, str]:
         """Return receiver id and name for a frame."""

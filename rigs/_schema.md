@@ -606,6 +606,29 @@ Valid VFO schemes:
 - **`ab_shared`** — 1 VFO shared between 2 receivers (FTX-1)
 - **`single`** — 1 VFO, 1 receiver (simple QRP rigs)
 
+### `[vfo.selected_vfo_read_fallback]` (MOR-5004)
+
+Optional, CI-V only. For firmware that never answers a selected-VFO read
+(IC-9700 before firmware 1.10 leaves CI-V `25 00` and `26 00` unanswered),
+each key names a selected-VFO getter and its value the plain getter Core may
+read instead. Only these pairs are allowed, and every getter named must be
+declared in `[commands]`:
+
+| Key                 | Value        | Meaning                              |
+|---------------------|--------------|--------------------------------------|
+| `get_selected_freq` | `"get_freq"` | `25 00` may fall back to `03`        |
+| `get_selected_mode` | `"get_mode"` | `26 00` may fall back to `04`        |
+| `firmware_note`     | string       | Optional plain hint added to the start-up abort when the selected-VFO read stays silent |
+
+Declare it only where a source documents the firmware gap, and cite that
+source in a comment. The plain read answers for the selected receiver and,
+in split, can carry the TX side, so Core sends it only after the
+selected-VFO read failed, only while that read has never answered since
+the CI-V link came up, and only while the answer can only be MAIN's: one
+receiver, or the radio's own `07 D2` answer says MAIN is selected (fresh),
+and split is observed off. After one failed plain read the next read is the
+selected-VFO read again.
+
 ## `[[freq_ranges.ranges]]` — Frequency Ranges
 
 Array of tables, each defining a frequency coverage range.

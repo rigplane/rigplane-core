@@ -626,6 +626,21 @@ sub_select = [0xD1]
 swap_main_sub = [0xB0]
 equal_main_sub = [0xB1]
 
+# MOR-5004: IC-9700 firmware older than 1.10 does not answer the selected-VFO
+# reads 25 00 / 26 00. Source: Icom America IC-9700 firmware 1.10 download
+# page (Jun.07.2019), "Changes from Version 1.06": "The CI-V commands 25 and
+# 26 work correctly."; FB News 2019-06 lists "Bugs for CI-V command 25 and
+# 26" among the 1.10 fixes. Field report: two IC-9700 owners over LAN whose
+# start-up stopped on unanswered 25 00 / 26 00 reads (MOR-5004).
+# When one stays silent, Core may read the plain 03 / 04 instead, but only
+# while that answer can only be MAIN's: the radio's own 07 D2 answer says
+# MAIN is selected (fresh) and split is observed off. Otherwise start-up
+# fails as before, and the abort carries the note below.
+[vfo.selected_vfo_read_fallback]
+get_selected_freq = "get_freq"
+get_selected_mode = "get_mode"
+firmware_note = "IC-9700 firmware older than 1.10 does not answer this read; updating the radio firmware fixes it."
+
 # ── Frequency Ranges ─────────────────────────────────────────────
 # USA version: IC-9700
 # Basic Manual, Specifications, "Frequency coverage (unit: MHz)",

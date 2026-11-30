@@ -111,10 +111,14 @@ class DeclaredCommandDefect(RuntimeError):
         frame: str,
         detail: str,
         reason_code: StartupAbortReason | None = None,
+        fallback_command: str = "",
     ) -> None:
         self.label = label
         self.paths = paths
         self.command = command
+        #: MOR-5004: the plain read also tried for this path (``"03"``), or
+        #: empty when only ``command`` was sent.
+        self.fallback_command = fallback_command
         self.frame = frame
         self.detail = detail
         #: Typed start-up abort cause (MOR-4972), set by the producer
@@ -122,7 +126,8 @@ class DeclaredCommandDefect(RuntimeError):
         self.reason_code = reason_code
         parts = [f"declared read {label!r} ({', '.join(str(p) for p in paths)})"]
         if command:
-            parts.append(f"command {command!r}")
+            fallback = f" (fallback {fallback_command!r})" if fallback_command else ""
+            parts.append(f"command {command!r}{fallback}")
         if frame:
             parts.append(f"frame {frame!r}")
         super().__init__(f"{'; '.join(parts)}: {detail}")

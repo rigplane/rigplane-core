@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from ...radio_state import RadioState
     from ...core.state_pipeline_contracts import CommandSource, Observation
     from .radio import YaesuCatRadio
+    from .transport import YaesuCatTransport
 
 __all__ = ["YaesuCatPoller"]
 
@@ -131,6 +132,9 @@ class YaesuCatPoller:
         self._paused: asyncio.Event = asyncio.Event()
         self._paused.set()
         self._reconnecting = False
+        self._reopened_provider: tuple[YaesuCatTransport, object, int | None] | None = (
+            None
+        )
 
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -629,7 +633,7 @@ class YaesuCatPoller:
     # ------------------------------------------------------------------
 
     async def _try_reconnect(self) -> None:
-        """Retry a missing startup port or a transport with repeated errors.
+        """Retry a missing port or a transport with link-loss evidence.
 
         Only one reconnect runs at a time.  Other loops sleep while
         reconnect is in progress.
@@ -644,11 +648,18 @@ class YaesuCatPoller:
             not waiting_for_port
             and not getattr(transport, "_maybe_reconnect_needed", lambda: False)()
         ):
+            await self._restore_reopened_provider()
             return
         if self._reconnecting:
             return  # Another loop is already reconnecting
+        if getattr(transport, "no_reply", False) is True and (
+            self._radio._identity_hold_owns_open_link()
+            or transport._reconnect_on_cooldown(time.monotonic())
+        ):
+            return
 
         self._reconnecting = True
+        self._reopened_provider = None
         self._cancel_deferred_entry("serial reconnect")
         transport.last_valid_frame_monotonic = None
         advance = self._advance_provider_generation
@@ -672,12 +683,12 @@ class YaesuCatPoller:
             if (
                 composition is not None
                 and transport is getattr(self._radio, "_transport", None)
-                and getattr(transport, "connected", False) is True
                 and writer is not None
                 and writer is not previous_writer
                 and self._provider_generation_is_current(reconnect_generation)
             ):
-                await composition.transport_ready(writer)
+                self._reopened_provider = (transport, writer, reconnect_generation)
+                await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
                 logger.info("YaesuCatPoller: reconnected successfully")
         except RadioConnectionError:
@@ -695,6 +706,29 @@ class YaesuCatPoller:
                 self._tx_target_invalidation = None
             self._tx_target_generation = generation
             self._reconnecting = False
+
+    async def _restore_reopened_provider(self) -> None:
+        pending = self._reopened_provider
+        if pending is None:
+            return
+        transport, writer, generation = pending
+        if (
+            transport is not getattr(self._radio, "_transport", None)
+            or writer is not getattr(transport, "_writer", None)
+            or not self._provider_generation_is_current(generation)
+        ):
+            self._reopened_provider = None
+            return
+        if getattr(transport, "connected", False) is True:
+            self._reopened_provider = None
+            composition = getattr(self._radio, "_managed_tx_composition", None)
+            if composition is not None:
+                try:
+                    await composition.transport_ready(writer)
+                except Exception:
+                    logger.error(
+                        "YaesuCatPoller: provider restore failed", exc_info=True
+                    )
 
     async def _run_poll_cycle(
         self,
@@ -719,6 +753,7 @@ class YaesuCatPoller:
                     elif not self._reconnecting:
                         self._sync_tx_target_generation()
                         await coro_fn()
+                        await self._restore_reopened_provider()
                         _conn_backoff = 0.0  # reset on success
             except asyncio.CancelledError:
                 raise
