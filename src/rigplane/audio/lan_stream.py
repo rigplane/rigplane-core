@@ -870,7 +870,8 @@ class AudioStream:
         heartbeat and replay stale audio into the subscriber queues
         (MOR-4214). The next ``start_rx`` begins with a new jitter buffer.
         """
-        if self._rx_task is None:
+        task = self._rx_task
+        if task is None or self._rx_callback is None:
             return
         if self._state == AudioState.RECEIVING:
             self._state = AudioState.IDLE
@@ -882,7 +883,6 @@ class AudioStream:
         self._sync_jitter_stats()
         self._jitter_buffer = None
         self._rx_callback = None
-        task, self._rx_task = self._rx_task, None
         task.cancel()
         try:
             await task
@@ -890,6 +890,9 @@ class AudioStream:
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 raise
+        finally:
+            if self._rx_task is task:
+                self._rx_task = None
         logger.info("Audio RX stopped")
 
     def _deliver_rx(self, packet: AudioPacket | None) -> None:
@@ -1027,8 +1030,11 @@ class AudioStream:
         """
         if self._state != AudioState.TRANSMITTING:
             return
-        # If RX loop is still running, go back to RECEIVING
-        if self._rx_task is not None and not self._rx_task.done():
+        if (
+            self._rx_callback is not None
+            and self._rx_task is not None
+            and not self._rx_task.done()
+        ):
             self._state = AudioState.RECEIVING
         else:
             self._state = AudioState.IDLE

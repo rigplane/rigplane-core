@@ -1,11 +1,12 @@
 """LAN RX playout driven through the UDP ingress and the virtual event loop."""
 
+import asyncio
 import struct
 from collections import defaultdict
 
 import pytest
 
-from rigplane.audio import AudioPacket, AudioStream, build_audio_packet
+from rigplane.audio import AudioPacket, AudioState, AudioStream, build_audio_packet
 from rigplane.audio.bus import AudioBus
 from rigplane.core.transport import IcomTransport, _UdpProtocol
 from rigplane.core.types import AudioCodec
@@ -183,7 +184,7 @@ async def test_calm_lan_playout_returns_to_floor(
     fake = LanAudioFake(clock)
     delays: list[float] = []
     targets: list[float] = []
-    radio = IcomRadio("192.0.2.1")
+    radio = IcomRadio("192.0.2.1", model="IC-7610")
     radio._audio_stream = fake.stream
     bus = radio.audio_bus
 
@@ -210,7 +211,7 @@ async def test_loss_and_stop_do_not_replay_or_refresh_heartbeat(
     clock: VirtualClock,
 ) -> None:
     fake = LanAudioFake(clock)
-    radio = IcomRadio("192.0.2.1")
+    radio = IcomRadio("192.0.2.1", model="IC-7610")
     bus = AudioBus(radio, monotonic=clock)
     fake.stream.add_rx_tap(bus._on_opus_packet)
     await fake.stream.start_rx(fake.record)
@@ -252,6 +253,11 @@ async def test_stop_rx_mid_duplex_flushes_the_generation(clock: VirtualClock) ->
         fake.send(0, 1364)
         await clock.elapse(0.121)
         assert [media_index(packet) for _, packet in fake.output] == [0]
+
+        await fake.stream.start_tx()
+        await asyncio.gather(fake.stream.stop_rx(), fake.stream.stop_tx())
+        assert fake.stream.state is AudioState.IDLE
+        await fake.stream.start_rx(fake.record)
     finally:
         await fake.stream.stop_tx()
         await fake.stream.stop_rx()

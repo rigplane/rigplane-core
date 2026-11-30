@@ -775,8 +775,18 @@ async def test_genuine_rx_resumed_reopens_episode() -> None:
 
             # A new real death gets a fresh budget and is repaired again.
             _kill_client_audio_only(radio)
+            killed_at = asyncio.get_running_loop().time()
             _drain(sub)
-            assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
+            async with asyncio.timeout(RESUME_BOUND_S):
+                while True:
+                    packet = await sub.get()
+                    if (
+                        packet is not None
+                        and not packet.concealed
+                        and packet.received_at is not None
+                        and packet.received_at > killed_at
+                    ):
+                        break
             assert len(teardown_calls) > repaired_teardowns
         finally:
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
