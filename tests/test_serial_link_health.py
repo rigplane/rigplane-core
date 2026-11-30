@@ -367,13 +367,12 @@ async def test_serial_loss_reaches_public_state_and_recovers(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("profile", ["ftx1", "ft991a", "ic7300"])
+@pytest.mark.parametrize("profile", ["ftx1", "ft991a"])
 async def test_counted_serial_timeouts_reopen_and_first_reply_restores_readiness(
     profile: str, serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    icom = profile == "ic7300"
     cable, radio, link, server = _silent_radio(
-        "icom" if icom else "yaesu", monkeypatch, cat_profile=profile
+        "yaesu", monkeypatch, cat_profile=profile
     )
     poll_task: asyncio.Task[None] | None = None
     published_writers: list[_Writer] = []
@@ -394,36 +393,26 @@ async def test_counted_serial_timeouts_reopen_and_first_reply_restores_readiness
 
     try:
         # The CAT transport can already be in use without an identity record.
-        await _finish(serial_clock, radio.connect() if icom else link.connect())
+        await _finish(serial_clock, link.connect())
         assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
         _assert_public_serial_truth(server, responding=True)
         cable.respond = False
         responses = link._link_health.response_count
-        if icom:
-            for index in range(3):
-                with pytest.raises(RadioTimeoutError):
-                    await _finish(serial_clock, _read_frequency_reply(radio))
-                if index < 2:
-                    # Clear pending-poll silence while retaining the counted timeout.
-                    await serial_clock.elapse(2 * radio._SERIAL_WATCHDOG_INTERVAL_S)
-                    _assert_public_serial_truth(server, responding=True)
-        else:
-            radio._managed_tx_composition = SimpleNamespace(
-                transport_ready=publish_reopened_writer
-            )
-            poller = YaesuCatPoller(radio)
-            poll_task = asyncio.create_task(
-                poller._run_poll_cycle("medium", poll_frequency, 0.2)
-            )
+        radio._managed_tx_composition = SimpleNamespace(
+            transport_ready=publish_reopened_writer
+        )
+        poller = YaesuCatPoller(radio)
+        poll_task = asyncio.create_task(
+            poller._run_poll_cycle("medium", poll_frequency, 0.2)
+        )
 
         for _ in range(80):
             await serial_clock.elapse(0.1)
             if cable.opens == 2:
                 break
         assert cable.opens == 2
-        if not icom:
-            assert loss == [(False, "radio_not_responding")]
-            assert not published_writers
+        assert loss == [(False, "radio_not_responding")]
+        assert not published_writers
         _assert_public_serial_truth(server, responding=False)
         assert link._link_health.no_reply
         assert link._link_health.response_count == responses
@@ -440,12 +429,64 @@ async def test_counted_serial_timeouts_reopen_and_first_reply_restores_readiness
         assert not link._link_health.no_reply
         assert link._link_health.response_count == responses + 1
         assert cable.opens == 2
-        if not icom:
-            assert published_writers == [cable.writer]
+        assert published_writers == [cable.writer]
     finally:
         if poll_task is not None:
             poll_task.cancel()
             await asyncio.gather(poll_task, return_exceptions=True)
+        await _finish(serial_clock, radio.disconnect())
+
+
+@pytest.mark.asyncio
+async def test_ic7300_counted_civ_timeouts_reopen_and_recover_on_identity_reply(
+    serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The cable feeds CI-V bytes from the Icom peer into the production serial link.
+    cable, radio, link, server = _silent_radio("icom", monkeypatch)
+    assert isinstance(radio, Ic7300SerialRadio)
+    assert isinstance(link, SerialCivLink)
+    health = link._link_health
+    try:
+        await _finish(serial_clock, radio.connect())
+        assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
+        _assert_public_serial_truth(server, responding=True)
+        writer = cable.writer
+        assert writer is not None
+        responses = health.response_count
+
+        cable.respond = False
+        for miss in range(1, SerialLinkHealth.TIMEOUT_THRESHOLD + 1):
+            with pytest.raises(RadioTimeoutError):
+                await _finish(serial_clock, _read_frequency_reply(radio))
+            if miss < SerialLinkHealth.TIMEOUT_THRESHOLD:
+                # Give the watchdog time to count the miss and clear the pending window.
+                await serial_clock.elapse(2 * radio._SERIAL_WATCHDOG_INTERVAL_S)
+                assert health.consecutive_timeouts == miss
+                _assert_public_serial_truth(server, responding=True)
+                assert cable.opens == 1
+
+        for _ in range(80):
+            await serial_clock.elapse(0.1)
+            identity = radio.connection_identity
+            if identity is not None and identity.status.value == "no_response":
+                break
+        else:
+            pytest.fail("IC-7300 did not enter the reopened identity hold")
+        assert cable.opens == 2 and writer.closed
+        assert link.io_available and health.no_reply
+        assert health.response_count == responses
+        _assert_public_serial_truth(server, responding=False)
+
+        cable.respond = True
+        for _ in range(80):
+            await serial_clock.elapse(0.1)
+            if radio.radio_ready:
+                break
+        _assert_public_serial_truth(server, responding=True)
+        assert not health.no_reply
+        assert health.response_count > responses
+        assert cable.opens == 2
+    finally:
         await _finish(serial_clock, radio.disconnect())
 
 
