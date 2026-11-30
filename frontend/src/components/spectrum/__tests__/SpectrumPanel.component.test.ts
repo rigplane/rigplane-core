@@ -3966,6 +3966,91 @@ describe('managed scope projection (MOR-2367)', () => {
     flushSync();
     emitFrame({ pixels });
   }
+
+  it.each((['scope only', 'all CI-V'] as const).flatMap(leg =>
+    [500, 2_200, 2_800].map(gap => [leg, gap] as const)))(
+    'holds the panorama during a %s gap of %i ms', async (leg, gap) => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+      const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
+      try {
+        const receiver = leg === 'all CI-V' ? 1 : 0;
+        authorityHarness.state.current = authority({ receiver });
+        const { target, props } = managed(projection());
+        emitFrame({ receiver, sequence: 2, pixels: new Uint8Array([80, 81]) });
+        await vi.advanceTimersByTimeAsync(1);
+        const trace = target.querySelector('.spectrum-area canvas');
+        const history = target.querySelector<HTMLElement>('.waterfall-history')!;
+        expect(trace).not.toBeNull();
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(80);
+
+        if (leg === 'all CI-V') {
+          props.set('projection', projection('stale'));
+          authorityHarness.state.current = null;
+          refreshSpectrumAuthority();
+        }
+        await vi.advanceTimersByTimeAsync(gap - 1);
+        flushSync();
+        expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+        expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+        expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
+        expect(history.style.visibility).toBe('visible');
+        expect(push).toHaveBeenCalledTimes(1);
+
+        const { spectrum, waterfall } = prepareGeometry(target);
+        pointer(spectrum, 'pointerdown', 80, 100);
+        pointer(spectrum, 'pointerup', 80, 100);
+        pointer(spectrum, 'pointerdown', 81, 100);
+        pointer(spectrum, 'pointermove', 81, 140);
+        pointer(spectrum, 'pointerup', 81, 140);
+        const canvas = waterfall.querySelector('canvas')!;
+        pointer(canvas, 'pointerdown', 82, 150);
+        pointer(canvas, 'pointerup', 82, 150);
+        pointer(canvas, 'pointerdown', 84, 150);
+        expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+
+        props.set('projection', projection());
+        authorityHarness.state.current = authority({ receiver });
+        refreshSpectrumAuthority();
+        emitFrame({ receiver, sequence: 3, pixels: new Uint8Array([88, 89]) });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+        expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
+        expect(history.style.visibility).toBe('visible');
+        expect(push).toHaveBeenCalledTimes(2);
+        expect(push.mock.lastCall?.[0][0]).toBe(88);
+        expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(88);
+        pointer(canvas, 'pointerup', 84, 150);
+        expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+        pointer(spectrum, 'pointerdown', 83, 160);
+        pointer(spectrum, 'pointerup', 83, 160);
+        expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledOnce();
+      } finally { push.mockRestore(); vi.useRealTimers(); }
+    },
+  );
+
+  it.each(['3.5 s of silence', 'a new scope session'] as const)('clears held pixels after %s', async boundary => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    const clear = vi.spyOn(WaterfallRenderer.prototype, 'clear');
+    try {
+      const { target } = managed(projection());
+      await vi.advanceTimersByTimeAsync(500);
+      flushSync();
+      expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+      if (boundary === 'a new scope session') {
+        const channel = harnessChannels.scope!;
+        channel.sessionEpoch += 1;
+        channel.setState('connected');
+      } else await vi.advanceTimersByTimeAsync(3_000);
+      flushSync();
+      expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+      expect(target.querySelector('.spectrum-area canvas')).toBeNull();
+      expect(target.querySelector<HTMLElement>('.waterfall-history')?.style.visibility).toBe('hidden');
+      expect(target.querySelector('.scope-disconnected-overlay')).not.toBeNull();
+      expect(clear).toHaveBeenCalledOnce();
+    } finally { clear.mockRestore(); vi.useRealTimers(); }
+  });
+
   function cleared(target: HTMLElement) {
     // The static CENTER tune-line is deliberately NOT in this list: it is
     // reference-only and survives projection/demand gaps per call-site

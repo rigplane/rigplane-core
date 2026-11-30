@@ -20,12 +20,15 @@
     options?: WaterfallOptions;
     onFreqClick?: (hz: number) => void;
     trace?: ScopeRenderTrace | null;
+    waiting?: boolean;
     onRegisterPush?: (fn: (data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) => void;
+    onRegisterClear?: (clear: () => void) => void;
     /** Receives the panorama-snapshot reader of this pane (MOR-5011). */
     onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
 
-  let { options = defaultWaterfallOptions, onFreqClick, onRegisterPush, onRegisterSnapshot, trace = null }: Props = $props();
+  let { options = defaultWaterfallOptions, onFreqClick, onRegisterPush, onRegisterClear, onRegisterSnapshot,
+    trace = null, waiting = false }: Props = $props();
 
   let canvas: HTMLCanvasElement;
   let renderer: WaterfallRenderer | null = null;
@@ -66,6 +69,7 @@
 
   function paint(): void {
     if (!renderer) return;
+    if (waiting) pending = false;
     const measuring = trace?.status === 'recording';
     if (measuring) trace?.recordGeometry('waterfall', surface.cssW, surface.cssH, canvas.width, canvas.height, window.devicePixelRatio || 1);
     const optionsStart = measuring ? performance.now() : 0;
@@ -87,6 +91,17 @@
       pending = false;
       if (measuring) trace?.record('waterfall_push', frame.token, performance.now() - pushStart);
     } catch (error) { failed(error); }
+  }
+
+  $effect(() => { if (waiting) pending = false; });
+
+  function clearHistory(): void {
+    frame.pixels = null;
+    frame.options = undefined;
+    frame.token = null;
+    frame.identity = null;
+    pending = false;
+    try { renderer?.clear(); } catch (error) { failed(error); }
   }
 
   function directPush(pixels: Uint8Array, frameOptions?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity): void {
@@ -129,6 +144,11 @@
       }
     },
   };
+
+  $effect(() => {
+    if (onFreqClick === undefined || waiting) return;
+    return gesture(canvas, waterfallGestures).destroy;
+  });
 
   // A snapshot error goes to the capture, which reports it; it never ends the
   // live pane through failed().
@@ -178,6 +198,7 @@
     initializeRenderer();
     rendererReady = true;
     onRegisterPush?.(directPush);
+    onRegisterClear?.(clearHistory);
     onRegisterSnapshot?.(snapshot);
     return () => {
       canvas.removeEventListener('webglcontextlost', contextLost);
@@ -191,7 +212,7 @@
   });
 </script>
 
-<canvas bind:this={canvas} data-error={failure?.code} use:gesture={waterfallGestures}></canvas>
+<canvas bind:this={canvas} data-error={failure?.code}></canvas>
 {#if failure}<div class="waterfall-error" role="alert" data-error={failure.code}>{t('core.scope.webglRequired')}</div>{/if}
 
 <style>
@@ -202,6 +223,7 @@
     width: 100%;
     height: 100%;
     cursor: crosshair;
+    touch-action: none;
     background: #001020;
   }
 </style>

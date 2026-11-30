@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
 import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import { scopeWire } from './scope-wire-fixture';
 import type { WsChannel } from '$lib/transport/ws-client';
@@ -34,7 +35,7 @@ function fakeChannel() {
   };
 }
 
-const radioAt = (seq: number, source: 'hardware' | 'audio_fft' = 'hardware') => Array.from(new Uint8Array(scopeWire({ source: source === 'audio_fft' ? 'audio_fft' : 'radio', sourceId: source === 'audio_fft' ? 'audio_fft' : 'scope', seq, pixels: new Uint8Array([seq & 255, 64, 128, 255]) })));
+const radioAt = (seq: number, source: 'hardware' | 'audio_fft' = 'hardware', receiver = 0) => Array.from(new Uint8Array(scopeWire({ source: source === 'audio_fft' ? 'audio_fft' : 'radio', sourceId: source === 'audio_fft' ? 'audio_fft' : 'scope', receiver: source === 'audio_fft' ? null : receiver, seq, pixels: new Uint8Array([seq & 255, 64, 128, 255]) })));
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -133,8 +134,42 @@ it.each(['hardware', 'audio_fft'] as const)('expires a phased %s receipt at its 
     now = 550; vi.advanceTimersByTime(1);
     expect(geometry.mock.lastCall?.[0]).toMatchObject({ freshness: 'stale' });
     expect(controller.snapshotHealth(source).frameSeen).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    now = 3_050; vi.advanceTimersByTime(2_500);
     expect(vi.getTimerCount()).toBe(0);
   } finally { await driver.stop(handle); vi.useRealTimers(); }
+});
+
+it('ages each receiver independently and retires all slots on confirmed power-off', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const channel = fakeChannel();
+  const controller = new ScopeController(() => channel as unknown as WsChannel);
+  const stream = controller.stream('hardware');
+  const handle = await controller.hardwareScopeDriver.start();
+  try {
+    channel.receive(radioAt(1));
+    vi.advanceTimersByTime(500);
+    expect(get(stream.panorama).get('scope:0')?.phase).toBe('waiting');
+
+    channel.receive(radioAt(2, 'hardware', 1));
+    expect(get(stream.panorama).get('scope:1')?.phase).toBe('live');
+    vi.advanceTimersByTime(500);
+    expect(get(stream.panorama).get('scope:1')?.phase).toBe('waiting');
+    vi.advanceTimersByTime(2_000);
+    expect(get(stream.panorama).get('scope:0')?.phase).toBe('stalled');
+    expect(get(stream.panorama).get('scope:1')?.phase).toBe('waiting');
+    expect(stream.latest('scope:0')).toBeNull();
+    expect(stream.latest('scope:1')?.seq).toBe(2);
+
+    controller.setPoweredOff(true);
+    expect(get(stream.panorama).size).toBe(0);
+    expect(stream.latest('scope:1')).toBeNull();
+    channel.receive(radioAt(3));
+    expect(get(stream.panorama).size).toBe(0);
+    controller.setPoweredOff(false);
+    channel.receive(radioAt(4));
+    expect(get(stream.panorama).get('scope:0')?.phase).toBe('live');
+  } finally { await controller.hardwareScopeDriver.stop(handle); vi.useRealTimers(); }
 });
 
 it('keeps one pending deadline over a 100-frame burst and reschedules only when it wakes', async () => {

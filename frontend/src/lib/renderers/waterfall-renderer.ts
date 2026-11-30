@@ -530,6 +530,7 @@ export class WaterfallRenderer {
   clear(): void {
     this.head = -1; this.count = 0;
     this.smoothBins = 0; this.previousValid = false;
+    this.lastStream = null; this.lastSeq = -1;
     this.floor = null;
     this.draw();
   }
