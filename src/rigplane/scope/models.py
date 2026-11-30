@@ -9,6 +9,7 @@ from typing import Literal, Protocol, TypeAlias
 
 SourceKind: TypeAlias = Literal["radio", "audio_fft", "iq_fft"]
 ViewMode: TypeAlias = Literal["center", "fixed", "free"]
+NativeViewMode: TypeAlias = ViewMode | Literal["scroll-c", "scroll-f"]
 RequestState: TypeAlias = Literal["pending", "settled"]
 """Whether the server still works on a subscription's request (MOR-4532)."""
 
@@ -161,6 +162,8 @@ class NativeFrame:
     out_of_range: bool = False
     epoch: int = 0
     native_width: int | None = None
+    mode: NativeViewMode | None = None
+    db_per_pixel: float | None = None
 
     def __post_init__(self) -> None:
         _receiver(self.receiver)
@@ -173,6 +176,19 @@ class NativeFrame:
         _integer(self.epoch, "epoch", 2**32 - 1)
         if self.native_width is not None:
             _integer(self.native_width, "native_width", 65535, 1)
+        if self.db_per_pixel is not None:
+            _number(self.db_per_pixel, "db_per_pixel")
+            if self.db_per_pixel == 0:
+                raise ValueError("db_per_pixel must be positive")
+
+
+@dataclass(frozen=True)
+class ScopeSample:
+    """A native frame and its receipt cursor in the hub."""
+
+    frame: NativeFrame
+    marker: int
+    received_at: float
 
 
 @dataclass(frozen=True)

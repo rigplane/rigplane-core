@@ -720,7 +720,7 @@ class IqFftScope:
         lo = int(round(lo_bin))
         hi = max(int(round(hi_bin)), lo + 1)
 
-        pixels = self._pixels_from_bins(avg_db[lo:hi])
+        pixels, db_per_pixel = self._pixels_from_bins(avg_db[lo:hi])
         return ScopeFrame(
             receiver=0,
             mode=_SCOPE_MODE_CENTER,
@@ -728,6 +728,7 @@ class IqFftScope:
             end_freq_hz=int(round(center_hz + (hi - center_bin) * bin_hz)),
             pixels=pixels,
             out_of_range=False,
+            db_per_pixel=db_per_pixel,
         )
 
     @staticmethod
@@ -742,7 +743,7 @@ class IqFftScope:
             out_of_range=True,
         )
 
-    def _pixels_from_bins(self, crop: Any) -> bytes:
+    def _pixels_from_bins(self, crop: Any) -> tuple[bytes, float]:
         """Max-hold resample bins to ``pixel_width`` and adaptive-map."""
         np = self._np
         # Each output pixel takes the maximum of the bins it covers, so
@@ -750,8 +751,8 @@ class IqFftScope:
         # pixels the same indexing repeats bins.
         starts = (np.arange(self._pixel_width) * len(crop)) // self._pixel_width
         reduced = np.maximum.reduceat(crop, starts)
-        pixels: bytes = self._mapper.map(reduced)
-        return pixels
+        scaled: tuple[bytes, float] = self._mapper.map_with_scale(reduced)
+        return scaled
 
     # -- zoom path (MOR-3200) -------------------------------------------
 
@@ -884,7 +885,7 @@ class IqFftScope:
         half_bins = (chain.span_hz / 2.0) / bin_hz
         lo_bin = int(round(center_bin - half_bins))
         hi_bin = max(int(round(center_bin + half_bins)), lo_bin + 1)
-        pixels = self._pixels_from_bins(avg_db[lo_bin:hi_bin])
+        pixels, db_per_pixel = self._pixels_from_bins(avg_db[lo_bin:hi_bin])
         return ScopeFrame(
             receiver=0,
             mode=_SCOPE_MODE_CENTER,
@@ -892,6 +893,7 @@ class IqFftScope:
             end_freq_hz=int(round(chain.view_hz + chain.span_hz / 2.0)),
             pixels=pixels,
             out_of_range=False,
+            db_per_pixel=db_per_pixel,
         )
 
     def _emit(self, callback: Callable[[ScopeFrame], None], frame: ScopeFrame) -> None:

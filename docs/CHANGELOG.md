@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /api/v1/scope/summary` reports a compact numeric summary of fresh scope frames, with
+  frequency coverage, a noise floor, and relative signal peaks. (MOR-5104)
+
 - `GET /api/v1/capabilities` publishes `powerOnByCommand` (`"from_standby"` or `"unsupported"`) for the active connection's transport and `powerOnByCommandByTransport` (`serial`, `lan`): whether a power-on command turns the radio back on, from the new profile key `[power].power_on_by_command`. `from_standby` means only from standby, with the radio still powered and its USB serial port or LAN server still up; on the IC-7610 and IC-9700 power-on by command, over USB as well as LAN, also needs "Power OFF Setting (for Remote Control)" = Standby. IC-7610, IC-905 and IC-9700 report `from_standby` on serial and LAN (from Icom documentation, not bench-proven); IC-705, IC-7300, IC-7300MK2 and every non-Icom profile report `unsupported`. The IC-7300 evidence is mixed: two bench power cycles by command over USB passed, but after a later power-off by command Windows lost USB enumeration of the radio (code 43, "Device Descriptor Request Failed") until the cable was replugged, so power-on by command is not reliable over USB and stays `unsupported`. Unlike `powerOnCommand` (the command exists), this says whether it works. Clients must treat a value they do not know as `unsupported`. (MOR-5021)
 
 ### Fixed

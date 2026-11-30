@@ -131,7 +131,7 @@ from ..sdr import (
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
 from ..scope.hub import ScopeHub
-from ..scope.models import SourceKind
+from ..scope.models import ScopeTarget, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource
 from .scope_sources import WebScopePcmTap  # noqa: TID251
 from ..runtime.scope_session import ScopeSession, ScopeSessionProvider
@@ -153,12 +153,18 @@ from ._delta_encoder import (  # noqa: TID251
     top_level_delta,
 )
 from .api_contract import (  # noqa: TID251
+    SCOPE_SUMMARY_PATH,
     WEB_API_CONTRACT_VERSION,
     CivIngressPayload,
     ConnectionIdentityRecord,
     ConnectionSessionRecord,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
+)
+from .handlers.scope_summary import (  # noqa: TID251
+    ScopeSummaryQuery,
+    collect_scope_summary,
+    scope_summary_or_disconnect,
 )
 from .api_channel import ApiChannelHandler  # noqa: TID251
 from .channel_attach import (  # noqa: TID251
@@ -4157,7 +4163,9 @@ class WebServer:
         # Decode path (preserve query string separately)
         parsed = urllib.parse.urlparse(raw_path)
         path = urllib.parse.unquote(parsed.path)
-        query = urllib.parse.parse_qs(parsed.query)
+        query = urllib.parse.parse_qs(
+            parsed.query, keep_blank_values=path == SCOPE_SUMMARY_PATH
+        )
 
         headers: dict[str, str] = {}
         while True:
@@ -4896,6 +4904,54 @@ class WebServer:
             ),
         )
 
+    async def _serve_scope_summary(
+        self,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+        query: dict[str, list[str]],
+    ) -> None:
+        try:
+            params = ScopeSummaryQuery.parse(query)
+        except ValueError as exc:
+            await _send_diag_error(writer, 400, "invalid_parameters", str(exc))
+            return
+
+        hub = self.scope_hub
+        available: tuple[str, ...] = hub.source_ids()
+        source_id = self._default_scope_source(available)
+        if source_id is None or source_id not in available or self._stopping:
+            await _send_diag_error(writer, 404, "scope_unavailable", "No scope source")
+            return
+
+        receivers: tuple[int | None, ...] = hub.capabilities(source_id).receivers
+        receiver = receivers[0] if params.receiver is None else params.receiver
+        if receiver not in receivers:
+            await _send_diag_error(
+                writer,
+                400,
+                "invalid_parameters",
+                "Receiver is not supported by this source",
+            )
+            return
+
+        target = ScopeTarget(source_id, receiver)
+        try:
+            # The api data channel supplies a synthetic reader already at EOF.
+            if reader is not None and isinstance(writer, asyncio.StreamWriter):
+                payload = await scope_summary_or_disconnect(hub, target, params, reader)
+            else:
+                payload = await collect_scope_summary(hub, target, params)
+        except TimeoutError:
+            await _send_diag_error(
+                writer, 504, "scope_timeout", "No fresh scope frame received"
+            )
+            return
+        if payload is not None:
+            await _send_json(
+                writer, json.dumps(payload, separators=(",", ":")).encode(), headers
+            )
+
     async def _serve_audio_analysis(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
@@ -5000,19 +5056,20 @@ class WebServer:
             available.append("audio_fft")
         if self._config.sdr_config is not None:
             available.append("iq_fft")
-        if self._config.scope_source == "hardware":
-            facts["scopeDefaultSourceId"] = "radio"
-        elif self._config.scope_source == "audio_fft":
-            facts["scopeDefaultSourceId"] = "audio_fft"
-        elif self._config.scope_source == "sdr":
-            facts["scopeDefaultSourceId"] = "iq_fft"
-        else:
-            priority: tuple[SourceKind, ...] = ("iq_fft", "radio", "audio_fft")
-            for source_id in priority:
-                if source_id in available:
-                    facts["scopeDefaultSourceId"] = source_id
-                    break
+        facts["scopeDefaultSourceId"] = self._default_scope_source(available)
         return facts
+
+    def _default_scope_source(self, available: Collection[str]) -> SourceKind | None:
+        if self._config.scope_source == "hardware":
+            return "radio"
+        if self._config.scope_source == "audio_fft":
+            return "audio_fft"
+        if self._config.scope_source == "sdr":
+            return "iq_fft"
+        priority: tuple[SourceKind, ...] = ("iq_fft", "radio", "audio_fft")
+        return next(
+            (source_id for source_id in priority if source_id in available), None
+        )
 
     async def _serve_capabilities(
         self,
@@ -8624,6 +8681,7 @@ async def _send_diag_error(
         429: "Too Many Requests",
         500: "Internal Server Error",
         502: "Bad Gateway",
+        504: "Gateway Timeout",
     }
     reason = reason_map.get(status, "Error")
     await _send_response(

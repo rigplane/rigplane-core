@@ -169,7 +169,6 @@ class AdaptiveLevelMapper:
             ``(db_floor, db_ceil)`` — the window endpoints to map to pixels.
         """
         np = self._np
-
         estimation_db = self._estimation_slice(db)
         obs_floor = float(np.percentile(estimation_db, self._floor_pct))
         obs_ceil = float(np.percentile(estimation_db, self._ceil_pct))
@@ -221,10 +220,14 @@ class AdaptiveLevelMapper:
         Returns:
             One pixel byte per input bin (``uint8``, 0..pixel_max).
         """
+        return self.map_with_scale(db)[0]
+
+    def map_with_scale(self, db: "np.ndarray") -> tuple[bytes, float]:
+        """Return the pixels and dB per pixel for this frame's adaptive window."""
         np = self._np
 
         db_floor, db_ceil = self.window(db)
         db_range = db_ceil - db_floor
         pixels_float = (db - db_floor) / db_range * self._pixel_max
         pixels_uint8 = np.clip(pixels_float, 0, self._pixel_max).astype(np.uint8)
-        return bytes(pixels_uint8)
+        return bytes(pixels_uint8), db_range / self._pixel_max

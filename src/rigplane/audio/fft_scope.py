@@ -265,7 +265,8 @@ class AudioFftScope:
 
         # Map dB to pixel values (0-160) through the ADAPTIVE level mapper
         # (linear mapping: db_floor → 0, db_ceil → pixel max, clipped).
-        pixels_uint8 = np.frombuffer(self._mapper.map(avg_db), dtype=np.uint8)
+        pixels, db_per_pixel = self._mapper.map_with_scale(avg_db)
+        pixels_uint8 = np.frombuffer(pixels, dtype=np.uint8)
 
         # rfft produces fft_size//2 + 1 bins from DC to Nyquist.
         # Bin 0 = DC (center freq), bin N = Nyquist (+sample_rate/2).
@@ -299,6 +300,7 @@ class AudioFftScope:
             end_freq_hz=end_freq,
             pixels=bytes(symmetric),
             out_of_range=False,
+            db_per_pixel=db_per_pixel,
         )
 
         self._last_frame_time = now
