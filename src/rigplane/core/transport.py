@@ -234,6 +234,7 @@ class IcomTransport:
         # Optional callback invoked when queue pressure exceeds 75%.
         # Expected signature: () -> int (returns number of items shed).
         self._scope_shed_callback: Callable[[], int] | None = None
+        self._audio_rx_callback: Callable[[bytes], None] | None = None
         self._raw_send = self._default_raw_send
         self.rx_packet_count: int = 0  # total packets received (incl. pings)
         self._last_tracked_send: float = 0.0  # monotonic time of last tracked send
@@ -286,6 +287,10 @@ class IcomTransport:
         """Discard packets currently queued on this audio transport."""
         while not self._packet_queue.empty():
             self._packet_queue.get_nowait()
+
+    def set_audio_rx_callback(self, callback: Callable[[bytes], None] | None) -> None:
+        """Route data on the dedicated audio leg directly to its RX buffer."""
+        self._audio_rx_callback = callback
 
     def _default_raw_send(self, data: bytes) -> None:
         """Send raw bytes via UDP transport."""
@@ -1183,6 +1188,10 @@ class IcomTransport:
         # Update remote_id if needed
         if self.remote_id == 0 and sender_id != 0:
             self.remote_id = sender_id
+
+        if ptype == 0x00 and self._audio_rx_callback is not None:
+            self._audio_rx_callback(data)
+            return
 
         # Detect scope-data packets: CI-V frame cmd=0x27, sub=0x00.
         # Layout after UDP header (0x10): FE FE DST SRC CMD SUB ...

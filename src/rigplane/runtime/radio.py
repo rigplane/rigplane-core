@@ -1517,7 +1517,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if self._audio_bus is None:
             from rigplane.audio.bus import AudioBus
 
-            self._audio_bus = AudioBus(self)
+            self._audio_bus = AudioBus(self, rx_stats=self.get_audio_stats)
         return self._audio_bus
 
     @property
