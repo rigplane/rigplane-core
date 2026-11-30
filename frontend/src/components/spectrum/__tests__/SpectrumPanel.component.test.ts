@@ -5900,6 +5900,7 @@ describe('center panorama motion (MOR-2464)', () => {
     });
 
     it('drops the displayed burst reactively when a paced flush emits an already-failed lifecycle', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
       const emitted: { status: string }[] = [];
       const acc = createTuningAccumulator({
         emit: () => {
@@ -5909,22 +5910,23 @@ describe('center panorama motion (MOR-2464)', () => {
         },
         paceMs: 500, quietWindowMs: 4_000, visualHoldMs: 5_000,
       });
-      mountPanorama(panoramaProjection());
-      acc.step(0, 14_050_000, 14_051_000, 1);
-      acc.step(0, 14_050_000, 14_051_000, 1);
-      // Two rapid steps: the component chases the paced-unsent +2_000
-      // target through the real publication map (glide completes well
-      // inside the 500ms pace window).
-      await vi.waitFor(() => expect(recordedShifts().at(-1)).toBe(2_000), { timeout: 2_000 });
-      // The paced flush emits a lifecycle that is ALREADY terminal. The
-      // map must change so the panel's $derived re-reads it and falls back
-      // to the confirmed frequency — a shallow in-place mutation of the
-      // old record would leave the stale target painted.
-      await vi.waitFor(() => {
+      try {
+        const { target } = mountPanorama(panoramaProjection());
+        acc.step(0, 14_050_000, 14_051_000, 1);
+        acc.step(0, 14_050_000, 14_051_000, 1);
+        await vi.advanceTimersByTimeAsync(250);
+        expect(emitted).toHaveLength(1);
+        expect(recordedShifts().at(-1)).toBe(2_000);
+        // Keep the scope live while the paced command fails and the glide settles.
+        emitFrame();
+        await vi.advanceTimersByTimeAsync(400);
         expect(emitted).toHaveLength(2);
+        expect(target.querySelector('.scope-waiting-dot')).toBeNull();
         expect(recordedShifts().at(-1)).toBe(0);
-      });
-      acc.cancel();
+      } finally {
+        acc.cancel();
+        vi.useRealTimers();
+      }
     });
 
     it('ignores a burst target scoped to the other receiver', async () => {
