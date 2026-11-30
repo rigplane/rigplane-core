@@ -11,9 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.1rc1] — 2026-11-30
+
+First release candidate of 3.5.1, a stabilization release on release/3.5.x: v3.5.0 plus three fixes cherry-picked from main (#5034, #5040, #5042), nothing else.
+
 ### Fixed
 
 - IC-9700 with firmware older than 1.10, which never answers the selected-VFO reads CI-V `25 00` (frequency) and `26 00` (mode), now starts: after such a read goes unanswered, and only while it has never answered since the radio connected, Core reads the plain `03` / `04` instead, but only while that answer can only be MAIN's (the radio's own `07 D2` answer says MAIN is selected, and split is observed off). After one unanswered plain read it goes back to `25 00` / `26 00`. If start-up still stops, the error names both commands (`command '25 00' (fallback '03')`) and adds the hint "IC-9700 firmware older than 1.10 does not answer this read; updating the radio firmware fixes it". New profile key `[vfo.selected_vfo_read_fallback]`; only the IC-9700 declares it. (MOR-5004)
+- A radio that answers the first frequency reads slowly no longer stops start-up: the start-up gate gives the first read time to answer and counts only real frequency reads toward its attempt budget. (MOR-4995, #5034)
+- A serial radio that stops answering CAT now reconnects on its own, and its health reports `radio_not_responding` instead of an unknown cause while it does. (MOR-5073, #5042)
 
 ## [3.5.0] — 2026-11-29
 
