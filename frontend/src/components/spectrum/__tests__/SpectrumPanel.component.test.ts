@@ -3868,6 +3868,32 @@ describe('SDR scope source routing (MOR-3158)', () => {
   });
 });
 
+it('hides the unmanaged passband during frame silence even with current radio controls', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+  try {
+    authorityHarness.state.current = authority();
+    const target = mountPanel();
+    const overlay = () => target.querySelector('.passband-overlay');
+    emitFrame();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(overlay()).not.toBeNull();
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    flushSync();
+    expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+    expect(overlay()).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
+
+    emitFrame({ sequence: 2 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+    expect(overlay()).not.toBeNull();
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+  } finally { vi.useRealTimers(); }
+});
+
 describe('managed scope projection (MOR-2367)', () => {
   // MOR-4270: the managed region carries the passband display; frames and
   // geometry come from the shared stream (emitFrame drives the fake
@@ -3981,6 +4007,7 @@ describe('managed scope projection (MOR-2367)', () => {
         const trace = target.querySelector('.spectrum-area canvas');
         const history = target.querySelector<HTMLElement>('.waterfall-history')!;
         expect(trace).not.toBeNull();
+        expect(target.querySelector('.passband-overlay')).not.toBeNull();
         expect(push).toHaveBeenCalledTimes(1);
         expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(80);
 
@@ -3996,6 +4023,9 @@ describe('managed scope projection (MOR-2367)', () => {
         expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
         expect(history.style.visibility).toBe('visible');
         expect(push).toHaveBeenCalledTimes(1);
+        expect(target.querySelector('.passband-overlay')).toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
 
         const { spectrum, waterfall } = prepareGeometry(target);
         pointer(spectrum, 'pointerdown', 80, 100);
@@ -4018,6 +4048,8 @@ describe('managed scope projection (MOR-2367)', () => {
         expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
         expect(history.style.visibility).toBe('visible');
         expect(push).toHaveBeenCalledTimes(2);
+        expect(target.querySelector('.passband-overlay')).not.toBeNull();
+        expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
         expect(push.mock.lastCall?.[0][0]).toBe(88);
         expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(88);
         pointer(canvas, 'pointerup', 84, 150);
@@ -4032,11 +4064,14 @@ describe('managed scope projection (MOR-2367)', () => {
   it.each(['3.5 s of silence', 'a new scope session'] as const)('clears held pixels after %s', async boundary => {
     vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
     const clear = vi.spyOn(WaterfallRenderer.prototype, 'clear');
+    const draw = vi.spyOn(WaterfallRenderer.prototype, 'draw');
     try {
       const { target } = managed(projection());
       await vi.advanceTimersByTimeAsync(500);
       flushSync();
       expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      const waitingDraws = draw.mock.calls.length;
       if (boundary === 'a new scope session') {
         const channel = harnessChannels.scope!;
         channel.sessionEpoch += 1;
@@ -4048,7 +4083,8 @@ describe('managed scope projection (MOR-2367)', () => {
       expect(target.querySelector<HTMLElement>('.waterfall-history')?.style.visibility).toBe('hidden');
       expect(target.querySelector('.scope-disconnected-overlay')).not.toBeNull();
       expect(clear).toHaveBeenCalledOnce();
-    } finally { clear.mockRestore(); vi.useRealTimers(); }
+      if (boundary === '3.5 s of silence') expect(draw).toHaveBeenCalledTimes(waitingDraws);
+    } finally { draw.mockRestore(); clear.mockRestore(); vi.useRealTimers(); }
   });
 
   function cleared(target: HTMLElement) {

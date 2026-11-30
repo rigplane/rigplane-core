@@ -245,7 +245,7 @@
   let colorScheme = $state<ColorSchemeName>('classic');
   let spectrumPush: ((data: Uint8Array, token?: TraceToken | null) => void) | null = null;
   let waterfallPush: ((data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) | null = null;
-  let waterfallClear: (() => void) | null = null;
+  let waterfallClear: ((options?: { repaint?: boolean }) => void) | null = null;
   let spectrumSnapshot: (() => PanoramaLayer | null) | null = null;
   let waterfallSnapshot: (() => PanoramaLayer | null) | null = null;
   const traceCandidate = import.meta.env.VITE_SCOPE_TRACE_CANDIDATE === '1';
@@ -660,7 +660,7 @@
   // the command lifecycle's busy target may hold that projection; confirmed
   // radio state remains the source of truth for every other state.
   let passbandHz = $derived(
-    managed
+    scopeFramePaused ? 0 : managed
       ? displayTuple ? ((!displayStale && confirmedPassband
         ? activeResizePassbandHz ?? lifecyclePassbandHz : null) ?? displayTuple.widthHz) : 0
       : confirmedPassband ? (activeResizePassbandHz ?? lifecyclePassbandHz ?? spectrumAuthority!.filterWidthHz!) : 0,
@@ -1737,11 +1737,11 @@
     if (hadSample) spectrumPush = null;
   }
 
-  function retirePanorama(): void {
+  function retirePanorama(options?: { repaint?: boolean }): void {
     if (paintedSlot === null) return;
     paintedSlot = null;
     clearSample();
-    waterfallClear?.();
+    waterfallClear?.(options);
     sampleIdentity += 1;
   }
 
@@ -1800,7 +1800,9 @@
         } else heldViewport = null;
         panorama = states;
         const phase = paintedSlot === null ? undefined : states.get(paintedSlot)?.phase;
-        if (phase === undefined || phase === 'stalled') retirePanorama();
+        if (phase === undefined) retirePanorama();
+        // Hidden history can reset its rows without painting the empty canvas.
+        else if (phase === 'stalled') retirePanorama({ repaint: !waterfallHidden });
       }));
       cachedWhileOff = false;
       const acceptFrame = (frame: ScopeFrame, slotKey: string) => {

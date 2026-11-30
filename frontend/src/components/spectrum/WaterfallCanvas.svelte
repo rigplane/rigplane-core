@@ -22,7 +22,7 @@
     trace?: ScopeRenderTrace | null;
     waiting?: boolean;
     onRegisterPush?: (fn: (data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) => void;
-    onRegisterClear?: (clear: () => void) => void;
+    onRegisterClear?: (clear: (options?: { repaint?: boolean }) => void) => void;
     /** Receives the panorama-snapshot reader of this pane (MOR-5011). */
     onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
@@ -95,13 +95,13 @@
 
   $effect(() => { if (waiting) pending = false; });
 
-  function clearHistory(): void {
+  function clearHistory(options?: { repaint?: boolean }): void {
     frame.pixels = null;
     frame.options = undefined;
     frame.token = null;
     frame.identity = null;
     pending = false;
-    try { renderer?.clear(); } catch (error) { failed(error); }
+    try { renderer?.clear(options); } catch (error) { failed(error); }
   }
 
   function directPush(pixels: Uint8Array, frameOptions?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity): void {
