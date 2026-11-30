@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 from rigplane.audio import AudioPacket, build_audio_packet
+from rigplane.audio.lan_stream import _RX_MIN_DELAY, _RxPlayoutBuffer
 from rigplane.audio.session import (
     AudioSessionEvent,
     AudioSessionState,
@@ -847,13 +848,19 @@ async def test_two_rx_silent_start_one_repair_task(
         monkeypatch.setattr(radio, "_teardown_audio_transport", record_teardown)
         try:
             _kill_client_audio_only(radio)
+            # Settle the old reader and its playout before emitting silence.
+            await radio.stop_rx()
             _drain(sub)
+            heartbeat_before_death = bus.last_rx_frame_monotonic
             session._emit("rx_silent")  # noqa: SLF001
             first_task = radio._audio_silence_repair_task
             assert first_task is not None
             session._emit("rx_silent")  # noqa: SLF001
             assert repair_tasks == [first_task, first_task]
-            await asyncio.wait_for(asyncio.shield(first_task), RESUME_BOUND_S)
+            await await_until(
+                first_task.done, timeout=RESUME_BOUND_S, description="first repair"
+            )
+            await first_task
             assert radio._audio_silence_repair_task is None
             assert teardown_tasks == [first_task]
 
@@ -873,11 +880,30 @@ async def test_two_rx_silent_start_one_repair_task(
                 assert second_task is not first_task
                 assert first_task.done()
                 assert repair_tasks == [first_task, first_task, second_task]
-                await asyncio.wait_for(asyncio.shield(second_task), RESUME_BOUND_S)
+                await await_until(
+                    second_task.done,
+                    timeout=RESUME_BOUND_S,
+                    description="second repair",
+                )
+                await second_task
                 assert radio._audio_silence_repair_task is None
                 assert teardown_tasks == [first_task, second_task]
 
-            assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
+            def received_real_frame() -> bool:
+                while True:
+                    try:
+                        packet = sub.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return False
+                    if packet is not None and not packet.concealed:
+                        return True
+
+            await await_until(
+                received_real_frame,
+                timeout=RESUME_BOUND_S,
+                description="a real RX frame from the rebuilt leg",
+            )
+            assert bus.last_rx_frame_monotonic != heartbeat_before_death
             print(
                 f"[MOR-4351] tasks={[id(task) for task in repair_tasks]} "
                 f"teardowns={[id(task) for task in teardown_tasks]} "
@@ -1254,16 +1280,25 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             # unmodified bus callback and opens a fresh repair episode.
             transport = radio._audio_transport
             assert transport is not None
-            for seq in range(bus._jitter_depth):
-                raw = build_audio_packet(
-                    first_frame.data,
-                    sender_id=transport.remote_id,
-                    receiver_id=transport.my_id,
-                    send_seq=seq,
-                    ident=first_frame.ident,
-                )
-                transport._route_data_packet(raw, 0, seq, transport.remote_id)
-            assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
+            stream = radio._audio_stream
+            assert stream is not None
+            playout = stream._jitter_buffer
+            assert isinstance(playout, _RxPlayoutBuffer)
+            async with VirtualClock.on_running_loop() as clock:
+                with monkeypatch.context() as patch:
+                    patch.setattr(playout, "clock", clock)
+                    for seq in range(bus._jitter_depth):
+                        raw = build_audio_packet(
+                            first_frame.data,
+                            sender_id=transport.remote_id,
+                            receiver_id=transport.my_id,
+                            send_seq=seq,
+                            ident=first_frame.ident,
+                        )
+                        transport._route_data_packet(raw, 0, seq, transport.remote_id)
+                    await clock.elapse(_RX_MIN_DELAY)
+                    packet = sub.get_nowait()
+                    assert packet is not None and not packet.concealed
             assert bus.last_rx_frame_monotonic != heartbeat_before_death
             assert session.state is AudioSessionState.RECOVERING
             # The real watchdog is disabled above. Observe the fresh
