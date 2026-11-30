@@ -42,7 +42,7 @@ from typing import Any
 
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
-from ...core.serial_health import SerialLinkHealth
+from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
 from ...core.serial_open import open_serial_port
 
 __all__ = [
@@ -225,6 +225,7 @@ class YaesuCatTransport:
         self._exchange_gate = PriorityExchangeGate()
         self._stats = TransportStats()
         self._last_reconnect: float = 0.0
+        self._silent_reopen_generation: int | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
         self.last_valid_frame_monotonic: float | None = None
 
@@ -236,6 +237,10 @@ class YaesuCatTransport:
     @property
     def connected(self) -> bool:
         return self.io_available and self._link_health.responding
+
+    @property
+    def no_reply(self) -> bool:
+        return self._link_health.no_reply
 
     @property
     def io_available(self) -> bool:
@@ -355,7 +360,7 @@ class YaesuCatTransport:
     async def reconnect(self) -> None:
         """Close and re-open the serial port (with cooldown)."""
         now = time.monotonic()
-        if now - self._last_reconnect < _RECONNECT_COOLDOWN:
+        if self._reconnect_on_cooldown(now):
             logger.debug("CAT: reconnect cooldown, skipping")
             return
 
@@ -369,6 +374,12 @@ class YaesuCatTransport:
         await self.close()
         await asyncio.sleep(0.5)  # Let OS release the port
         await self.connect()
+        if self._link_health.no_reply:
+            # Keep polling this open stream until a reply or a new I/O fault.
+            self._silent_reopen_generation = self._link_health.generation
+
+    def _reconnect_on_cooldown(self, now: float) -> bool:
+        return now - self._last_reconnect < _RECONNECT_COOLDOWN
 
     # ── Low-level I/O (caller MUST hold the exchange gate) ───────────
 
@@ -526,9 +537,11 @@ class YaesuCatTransport:
         return drained
 
     def _maybe_reconnect_needed(self) -> bool:
-        """Retry failed I/O or the existing consecutive-error threshold."""
+        """Retry failed I/O, unanswered polls, or repeated exchange errors."""
+        health = self._link_health
         return (
-            self._link_health.io_failed
+            health.io_failed
+            or (health.no_reply and self._silent_reopen_generation != health.generation)
             or self._stats.consecutive_errors >= _RECONNECT_AFTER_ERRORS
         )
 
@@ -658,7 +671,7 @@ class YaesuCatTransport:
                 try:
                     response = await self.readline(timeout=timeout)
                 except CatTimeoutError as exc:
-                    if response_is_current():
+                    if serial_poll_timeouts_count.get() and response_is_current():
                         self._link_health.observe_poll(
                             now=time.monotonic(),
                             pending=False,
