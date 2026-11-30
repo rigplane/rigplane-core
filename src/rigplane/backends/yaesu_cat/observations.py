@@ -17,6 +17,7 @@ from rigplane.core.acquisition_scheduler import (
 )
 from rigplane.core.exceptions import CatReplyValidationError, CommandError
 from rigplane.core.observation_adapter import ProviderObservationAdapter
+from rigplane.core.serial_health import serial_poll_timeout_evidence
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -498,7 +499,8 @@ class YaesuObservationAdapter:
                         logger.warning("Yaesu PTT error callback failed", exc_info=True)
 
             try:
-                reading = await self.radio.read_transmit_state()
+                with serial_poll_timeout_evidence(counts_for_link=False):
+                    reading = await self.radio.read_transmit_state()
             except asyncio.CancelledError:
                 raise
             except (
@@ -775,14 +777,15 @@ class YaesuObservationAdapter:
             reconnects if type(reconnects) is int else 0,
         )
         try:
-            before = await self._read_tx_func()
-            if isinstance(before, UnknownTxTarget):
-                return before
-            ok, raw_frequency = await self._safe_read(
-                "tx_target.freq",
-                lambda: self.radio.read_freq(before),
-            )
-            after = await self._read_tx_func()
+            with serial_poll_timeout_evidence(counts_for_link=False):
+                before = await self._read_tx_func()
+                if isinstance(before, UnknownTxTarget):
+                    return before
+                ok, raw_frequency = await self._safe_read(
+                    "tx_target.freq",
+                    lambda: self.radio.read_freq(before),
+                )
+                after = await self._read_tx_func()
         except CatTimeoutError:
             return UnknownTxTarget(reason="not-observed")
         current_reconnects = getattr(stats, "reconnects", 0)
@@ -2008,7 +2011,8 @@ class YaesuObservationAdapter:
         ) and scheduler.declared_read_deferred(paths, now=self.clock()):
             return False, None
         try:
-            value = await read()
+            with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                value = await read()
         except CatTimeoutError as exc:
             if count_timeout:
                 self._count_critical_read_timeouts(label, exc, paths)
@@ -2036,7 +2040,8 @@ class YaesuObservationAdapter:
             return False, None
         except CatCommandRejected:
             try:
-                value = await read()
+                with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                    value = await read()
             except CatTimeoutError as retry_exc:
                 if count_timeout:
                     self._count_critical_read_timeouts(label, retry_exc, paths)

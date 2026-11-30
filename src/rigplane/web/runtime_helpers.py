@@ -1084,7 +1084,8 @@ def classify_radio_health(
             "lastError": last_error_value,
         }
 
-    if radio_link in {"reconnecting", "disconnected"}:
+    serial_no_reply = _bool_attr(radio, "serial_no_reply")
+    if serial_no_reply or radio_link in {"reconnecting", "disconnected"}:
         # Distinguish "host reachable but the radio's CI-V/remote-control
         # server is not listening" (e.g. right after a power-cycle, before the
         # network server comes up: ICMP port-unreachable / EPIPE on a connected
@@ -1093,7 +1094,7 @@ def classify_radio_health(
         # on the radio — so surface a distinct cause.
         # A serial/USB link has no network to lose (MOR-4654): a silent
         # radio there is not answering on its port, so say that instead.
-        if _serial_link_episodes(radio) is not None:
+        if serial_no_reply or _serial_link_episodes(radio) is not None:
             likely_cause = "radio_not_responding"
         else:
             remote_unreachable = _bool_attr(radio, "remote_control_unreachable")

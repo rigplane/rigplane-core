@@ -18,6 +18,7 @@ from rigplane.backends.icom7610.drivers.serial_session import _unwrap_civ_frame
 from rigplane.backends.yaesu_cat import poller as cat_poller
 from rigplane.backends.yaesu_cat import radio as cat_radio
 from rigplane.backends.yaesu_cat import transport as cat_transport
+from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core import civ
@@ -185,7 +186,7 @@ async def _read_frequency_reply(radio: Any) -> int:
 
 
 def _silent_radio(
-    personality: str, monkeypatch: pytest.MonkeyPatch
+    personality: str, monkeypatch: pytest.MonkeyPatch, *, cat_profile: str = "ftx1"
 ) -> tuple[_Cable, Any, Any, WebServer]:
     cable = _Cable(personality)
     if personality == "icom":
@@ -203,7 +204,7 @@ def _silent_radio(
     else:
         monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
         radio = YaesuCatRadio(
-            device="COM3", profile="ftx1", audio_driver=FakeAudioDriver()
+            device="COM3", profile=cat_profile, audio_driver=FakeAudioDriver()
         )
         link = radio._transport
     server = WebServer(
@@ -363,6 +364,114 @@ async def test_serial_loss_reaches_public_state_and_recovers(
             await _finish(virtual_clock, server.stop())
         finally:
             await _finish(virtual_clock, radio.disconnect())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["ftx1", "ft991a", "ic7300"])
+async def test_counted_serial_timeouts_reopen_and_first_reply_restores_readiness(
+    profile: str, serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    icom = profile == "ic7300"
+    cable, radio, link, server = _silent_radio(
+        "icom" if icom else "yaesu", monkeypatch, cat_profile=profile
+    )
+    poll_task: asyncio.Task[None] | None = None
+    published_writers: list[_Writer] = []
+    loss: list[tuple[bool, str]] = []
+
+    async def publish_reopened_writer(writer: _Writer) -> None:
+        assert radio.radio_ready
+        published_writers.append(writer)
+
+    async def poll_frequency() -> None:
+        try:
+            await _read_frequency_reply(radio)
+        except cat_transport.CatTimeoutError:
+            if link._link_health.consecutive_timeouts == 3:
+                verdict = runtime_helpers.classify_radio_health(radio)
+                loss.append((radio.radio_ready, verdict["likelyCause"]))
+            raise
+
+    try:
+        # The CAT transport can already be in use without an identity record.
+        await _finish(serial_clock, radio.connect() if icom else link.connect())
+        assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
+        _assert_public_serial_truth(server, responding=True)
+        cable.respond = False
+        responses = link._link_health.response_count
+        if icom:
+            for index in range(3):
+                with pytest.raises(RadioTimeoutError):
+                    await _finish(serial_clock, _read_frequency_reply(radio))
+                if index < 2:
+                    # Clear pending-poll silence while retaining the counted timeout.
+                    await serial_clock.elapse(2 * radio._SERIAL_WATCHDOG_INTERVAL_S)
+                    _assert_public_serial_truth(server, responding=True)
+        else:
+            radio._managed_tx_composition = SimpleNamespace(
+                transport_ready=publish_reopened_writer
+            )
+            poller = YaesuCatPoller(radio)
+            poll_task = asyncio.create_task(
+                poller._run_poll_cycle("medium", poll_frequency, 0.2)
+            )
+
+        for _ in range(80):
+            await serial_clock.elapse(0.1)
+            if cable.opens == 2:
+                break
+        assert cable.opens == 2
+        if not icom:
+            assert loss == [(False, "radio_not_responding")]
+            assert not published_writers
+        _assert_public_serial_truth(server, responding=False)
+        assert link._link_health.no_reply
+        assert link._link_health.response_count == responses
+        await serial_clock.elapse(3.0)
+        assert cable.opens == 2
+        _assert_public_serial_truth(server, responding=False)
+
+        cable.respond = True
+        for _ in range(80):
+            await serial_clock.elapse(0.1)
+            if radio.radio_ready:
+                break
+        _assert_public_serial_truth(server, responding=True)
+        assert not link._link_health.no_reply
+        assert link._link_health.response_count == responses + 1
+        assert cable.opens == 2
+        if not icom:
+            assert published_writers == [cable.writer]
+    finally:
+        if poll_task is not None:
+            poll_task.cancel()
+            await asyncio.gather(poll_task, return_exceptions=True)
+        await _finish(serial_clock, radio.disconnect())
+
+
+@pytest.mark.asyncio
+async def test_contained_dcd_timeouts_do_not_count_as_serial_silence(
+    serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cable, radio, link, server = _silent_radio("yaesu", monkeypatch)
+    try:
+        await _finish(serial_clock, radio.connect())
+        adapter = YaesuObservationAdapter.from_radio(radio, clock=serial_clock)
+        # Keep this lane to DCD and keep issuing it after repeated misses.
+        monkeypatch.setattr(YaesuCatRadio, "capabilities", property(lambda self: set()))
+        monkeypatch.setattr(radio, "_acquisition_scheduler", None)
+        monkeypatch.setattr(radio, "_state_store", None)
+        writer = cable.writer
+        assert writer is not None
+        before = len(writer.writes)
+        for _ in range(8):
+            assert await _finish(serial_clock, adapter.poll_rx_meters()) == ()
+            _assert_public_serial_truth(server, responding=True)
+        assert writer.writes[before:] == [b"RI0;"] * 8
+        assert link._link_health.consecutive_timeouts == 0
+        assert cable.opens == 1
+    finally:
+        await _finish(serial_clock, radio.disconnect())
 
 
 @pytest.mark.asyncio
@@ -1695,6 +1804,8 @@ async def test_silent_yaesu_startup_retains_identity_owner(
         assert radio._identity_hold_owns_open_link()
         assert not radio.connected and not radio.radio_ready
         assert link._link_health.no_reply
+        await _finish(serial_clock, YaesuCatPoller(radio)._try_reconnect())
+        assert cable.opens == 1
         await _finish(serial_clock, radio.set_powerstat(True))
         assert not radio.control_connected
         cable.respond = True
