@@ -53,6 +53,7 @@ import type { WsIncoming } from '$lib/types/protocol';
 import type { ConnectionState } from '$lib/transport/ws-client';
 import type { ControlSessionTransition } from '$lib/transport/ws-client';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
+import { isFieldAvailable } from '$lib/state/field-status';
 export const presentationResources = new PresentationResourceHost<unknown>('app');
 // ── Types ──
 
@@ -408,12 +409,14 @@ class FrontendRuntime {
     signal?.throwIfAborted();
 
     let stopController = () => {};
+    let stopScopePower: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
     const cleanup = () => {
       if (cleanupInFlight) return cleanupInFlight;
       cleanupInFlight = (async () => {
         stopController();
+        stopScopePower?.();
         signal?.removeEventListener('abort', abort);
         // MOR-3753: bootstrap cleanup is automatic — the remote disconnect
         // must preserve a latched audio failure for the operator, not
@@ -473,6 +476,9 @@ class FrontendRuntime {
       clearLegacyPendingModInputRestore();
       this._capabilitiesUnsubscribe = subscribeCapabilities((caps) => {
         this._configurePresentationResources(caps);
+      });
+      stopScopePower = subscribeRadioState(state => {
+        scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
       });
       transport.connect('/api/v1/ws');
       systemController.connect();

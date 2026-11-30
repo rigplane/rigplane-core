@@ -527,11 +527,12 @@ export class WaterfallRenderer {
     return this.width > 0 && this.options.spanHz > 0
       ? this.options.centerHz - this.options.spanHz / 2 + x / this.width * this.options.spanHz : this.options.centerHz;
   }
-  clear(): void {
+  clear({ repaint = true }: { repaint?: boolean } = {}): void {
     this.head = -1; this.count = 0;
     this.smoothBins = 0; this.previousValid = false;
+    this.lastStream = null; this.lastSeq = -1;
     this.floor = null;
-    this.draw();
+    if (repaint) this.draw();
   }
   destroy(): void {
     if (!this.destroyed) {
