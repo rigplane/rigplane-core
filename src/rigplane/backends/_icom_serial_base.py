@@ -499,6 +499,10 @@ class _IcomSerialRadioBase(CoreRadio):
         return self._serial_session.connected
 
     @property
+    def serial_no_reply(self) -> bool:
+        return self._serial_link_health.no_reply
+
+    @property
     def serial_reconnects_total(self) -> int:
         """Link-loss episodes since this radio was created."""
         return self._serial_reconnects_total

@@ -2,7 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+serial_poll_timeouts_count: ContextVar[bool] = ContextVar(
+    "serial_poll_timeouts_count", default=True
+)
+
+
+@contextmanager
+def serial_poll_timeout_evidence(*, counts_for_link: bool) -> Iterator[None]:
+    """Carry a poll's timeout policy through its task's nested reads."""
+    token = serial_poll_timeouts_count.set(
+        counts_for_link and serial_poll_timeouts_count.get()
+    )
+    try:
+        yield
+    finally:
+        serial_poll_timeouts_count.reset(token)
 
 
 class SerialResponse(bytes):
