@@ -103,7 +103,7 @@ RigPlane — be the only internet-facing listener.
 Configure authentication and access restrictions at that proxy for access
 over an untrusted network. Core continues to admit non-browser requests
 without an `Origin` header; listing a trusted page origin grants no user
-identity or per-user permissions (`host_guard.py: same_origin_allowed`,
+identity or per-user permissions (`src/rigplane/core/host_guard.py: same_origin_allowed`,
 `web_routing.py: _dispatch_http_request`).
 
 ## Keep RigPlane Next to the Radio

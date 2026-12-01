@@ -13,10 +13,12 @@ capabilities.
 
 > **Safety first.** Hardware execution is opt-in and read-modify-verify-restore
 > (RMVR): every write reads the original, writes a different value, verifies the
-> readback, and **always restores** the original. TX (PTT) and the antenna tuner
-> are **never** auto-actuated — they report `blocked`/`manual_required` unless you
-> explicitly authorize them, and even then they are operator-verified, never keyed
-> by the tool. Unknown/undeclared controls default to read-only.
+> readback, and **always restores** the original. By default TX (PTT) and the
+> antenna tuner are not actuated: they report `blocked`/`manual_required`, and
+> `--tx-allowed`/`--tuner-allowed` alone only authorize the checks — they do
+> not key anything. There is one explicit exception, `--tx-actuate`, and it
+> **does transmit**: see the "`--tx-actuate` transmits" section below for its
+> full gate stack. Unknown/undeclared controls default to read-only.
 
 ---
 
@@ -30,7 +32,8 @@ uv run rigplane --model IC-7610 validate
 RIGPLANE_VALIDATION_ALLOW_HARDWARE=1 uv run rigplane \
   --model IC-7610 validate --hardware --allow-hardware --read-only
 
-# Against real hardware, write-enabled (RMVR writes with restore; no TX/tuner)
+# Against real hardware, write-enabled (RMVR writes with restore; this recipe
+# passes no --tx-actuate, so TX/tuner are not actuated)
 RIGPLANE_VALIDATION_ALLOW_HARDWARE=1 uv run rigplane \
   --model IC-7610 validate --hardware --allow-hardware
 ```
@@ -106,13 +109,50 @@ Global (before the `validate` subcommand):
 | `--hardware` | Execute against the radio (otherwise a dry-run plan). |
 | `--allow-hardware` | Second gate; with `RIGPLANE_VALIDATION_ALLOW_HARDWARE=1`, permits hardware writes. |
 | `--read-only` | Run reads only; every write check is `SKIP`. |
-| `--tx-allowed` / `--tuner-allowed` | Authorize the TX/tuner checks (still operator-verified, never auto-keyed). |
+| `--tx-allowed` / `--tuner-allowed` | Authorize the TX/tuner checks. On their own they key nothing: the checks stay operator-verified (`manual_required`). Actual keying additionally needs `--tx-actuate` and its gate stack — see below. |
+| `--tx-actuate` | **Transmits.** Actually exercises the TX checks instead of leaving them `manual_required`. Where the radio exposes RF-power control, `tx.ptt` sets minimum power first — and refuses to transmit if that cannot be confirmed — keys PTT for about a second, then unkeys and restores the original power; the read-back that follows can extend the key-down to about 6 s in total (about 1 s plus the per-check timeout, 5 s by default). A radio with no power-control API transmits at the power it is already set to. `tuner.tune` runs an antenna-tuner tune cycle. Takes effect only with the full gate stack below, including `--interactive` (see next row) and an interactive YES. With any gate missing, nothing is keyed. |
+| `--interactive` | Prompt the operator for the manual-perception checks and for the one confirmation the `--tx-actuate` checks ask before transmitting. Takes effect only when stdin is a real TTY: without the flag no prompter is built and that confirmation is never asked, and with the flag on a piped or CI stdin it is ignored with a warning. `--assume-yes` auto-answers only the non-TX perception prompts; it never answers the TX confirmation. |
 | `--provider {native,hamlib}` | `native` = RigPlane's own backend; `hamlib` = via the rigctld bridge. |
 | `--compare <artifact.json>` | Diff this run against a prior artifact. |
 | `--gate <golden.json>` | Gate this run against a golden normalized artifact: exit 1 on any regression. |
 | `--regen-golden <path>` | Write the normalized artifact to `<path>` as a new `--gate` golden baseline. |
 | `--operator-id <id>` | Record the operator in the artifact. |
 | `--json` / `--output <path>` | Emit JSON (to stdout or a file) instead of the human summary. |
+
+---
+
+## `--tx-actuate` transmits
+
+`--tx-actuate` is the one mode in which `validate` keys the transmitter
+itself. With every gate below open, the `tx.ptt` check keys PTT like this:
+where the radio exposes RF-power control, it sets RF power to the minimum
+first — and refuses to transmit if that cannot be confirmed — then keys for
+about a second, unkeys, and restores the original power. Plan for more than
+that second: the transmit-state read-back that follows the key can extend
+the key-down to about 6 s in total (about 1 s plus the per-check timeout,
+5 s by default). A radio with no power-control API cannot be lowered, so it
+transmits at the power it is already set to. The `tuner.tune` check starts
+an antenna-tuner tune cycle. The radio **transmits** during both, so use
+them only on a suitable antenna or dummy load, on a frequency and at a
+power you are allowed to use.
+
+All of these must be present together; if any one is missing, nothing is
+keyed and the TX checks report `blocked`/`manual_required` as usual:
+
+- `--tx-actuate` itself;
+- `--tx-allowed` (and `--tuner-allowed` for the tuner check);
+- the hardware gates: `--hardware`, `--allow-hardware` and
+  `RIGPLANE_VALIDATION_ALLOW_HARDWARE=1`;
+- `--interactive`, with stdin attached to a real TTY. Without the flag, no
+  prompter is built and the confirmation below is never asked; with the flag
+  but a piped or CI stdin, it is ignored with a warning;
+- an explicit YES to the interactive confirmation the tool then asks once
+  before the TX checks run. This confirmation is asked on the terminal and
+  is not answered by `--assume-yes`, so an unattended run cannot transmit.
+
+VOX is not exercised by `--tx-actuate`; it stays `manual_required`. The
+profile-driven `radio-validate` command has no `--tx-actuate` flag at all
+and never keys the transmitter.
 
 ---
 
@@ -211,7 +251,8 @@ for the X6200, `FTX1_SERIAL_PORT` (optionally `FTX1_SERIAL_BAUD`, default
 38400) for the FTX-1. Radios without configuration are skipped with a note, so
 you can validate whatever subset is on the bench. Hardware artifacts are
 written to `/tmp/<radio>-hw-<timestamp>.json`; the per-radio invocations match
-the recipes above (RMVR writes with restore, TX/tuner never auto-actuated).
+the recipes above (RMVR writes with restore; the script passes no
+`--tx-actuate`, so TX/tuner are not actuated).
 
 ---
 
@@ -224,7 +265,7 @@ Each check reports one status:
 | `pass` | The control behaved as the profile declares (readback matched, or — for write-only controls — the SET was accepted). |
 | `fail` | A real discrepancy: the control did not react, the readback disagreed, or a command errored/timed out. **This is a bug to investigate.** |
 | `unsupported` | The capability is not declared for this radio (or the radio lacks the operation) — recorded, not hidden. |
-| `manual_required` | Operator-verified out of band (e.g. RX audio, scope, and the never-auto-actuated TX/tuner). |
+| `manual_required` | Operator-verified out of band (e.g. RX audio, scope, and TX/tuner in every run without the full `--tx-actuate` gate stack and its interactive YES). |
 | `blocked` | A TX-adjacent check that was not authorized (`--tx-allowed`/`--tuner-allowed`). |
 | `skip` | Skipped — typically a write check under `--read-only`. |
 
