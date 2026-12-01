@@ -394,7 +394,7 @@ Swap MAIN and SUB, or copy MAIN to SUB. Both require a dual-receiver profile.
 async def set_split(self, on: bool) -> None
 ```
 
-Enable or disable split mode (TX on VFO B, RX on VFO A).
+Enable or disable split mode (CI-V `0x0F`). Which receiver or VFO transmits depends on the active profile's split routing (for example, `sub_receiver` on IC-7610, `main_unselected` on IC-9700, or the unselected VFO on single-RX A/B profiles).
 
 ---
 
@@ -498,7 +498,7 @@ Set the preamp level.
 async def send_cw_text(self, text: str) -> None
 ```
 
-Send CW text via the radio's built-in keyer. Long messages are automatically split into 30-character chunks.
+Send CW text via the radio's built-in keyer. Requests exceeding the profile's `cw_text.max_length` (or on profiles where `cw_text.supported` is false) are rejected before transmission; accepted Icom messages are split into 30-character protocol frames.
 
 ### `stop_cw_text()`
 
@@ -646,13 +646,13 @@ Send an arbitrary CI-V command through the active backend transport.
 | `command` | `int` | CI-V command byte |
 | `sub` | `int \| None` | Optional sub-command byte |
 | `data` | `bytes \| None` | Optional payload data |
-| `wait_response` | `bool` | When `True`, wait for and return the parsed response frame. When `False`, send the frame without registering a response waiter. |
+| `wait_response` | `bool` | When `True`, wait for and return the parsed response frame (unless `wait_dispatch=False` on the commander queue path, which returns `None` immediately after enqueueing). When `False`, send the frame without registering a response waiter. |
 | `priority` | `Priority` | Commander lane priority, `NORMAL` by default; background pollers pass `Priority.BACKGROUND`. |
-| `wait_dispatch` | `bool` | When `False`, return right after enqueueing instead of awaiting the commander dispatching this frame. |
-| `is_current` | `Callable[[], bool] \| None` | Optional request-currency predicate, checked after the commander queue and pacing wait, right before the frame goes on the wire: when it returns `False` the frame is not sent and the call raises instead. |
+| `wait_dispatch` | `bool` | When `False`, return `None` right after enqueueing instead of awaiting the commander dispatching this frame; later worker execution, response frames, and worker errors are not returned or raised to the caller. |
+| `is_current` | `Callable[[], bool] \| None` | Optional request-currency predicate, checked after the commander queue and pacing wait, right before the frame goes on the wire: when it returns `False` the frame is not sent on the wire and, when the caller is waiting for dispatch, the call raises instead. |
 
-**Returns:** `CivFrame` with the radio's response when `wait_response=True`;
-`None` when `wait_response=False`.
+**Returns:** `CivFrame` with the radio's response when `wait_response=True` and the caller waits for dispatch;
+`None` when `wait_response=False` or when `wait_dispatch=False` on the commander queue path.
 
 Use `wait_response=False` for fire-and-forget writes where a later response is
 not needed. Use `send_civ_transaction()` when the caller needs explicit

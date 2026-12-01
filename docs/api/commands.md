@@ -122,11 +122,12 @@ Parse raw bytes into a `CivFrame` dataclass.
 
 ## Command Builders
 
-Each function returns raw CI-V frame bytes ready to send. The signatures
-below are the real ones (`rigplane.commands`, 3.5.1): every builder takes
-`cmd_map: CommandMap` as a required keyword-only argument, so it has no
-default and nothing below omits it. See the sections above for the full
-contract.
+Each function returns raw CI-V frame bytes ready to send (except `send_cw`,
+which returns `list[bytes]`). The signatures below are the real ones
+(`rigplane.commands`, 3.5.1): every map-backed builder takes
+`cmd_map: CommandMap` as a required keyword-only argument with no default (the
+`build_cmd29_frame` frame helper does not take `cmd_map`). See the sections
+above for the full contract.
 
 ### Frequency
 

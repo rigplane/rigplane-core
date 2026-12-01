@@ -203,14 +203,12 @@ bundle in any form:
 - Structured config keys named `password`, `pwd`, `secret` or `token`: the `config` contributor removes them before writing its summary.
 
 A credential that appears **inside a line of text** is handled differently:
-the line is **redacted in place, not dropped**. The copied logs
-(`logs/rigplane.log*`) and the text the other contributors embed keep every
-line, with only the secret replaced by a marker such as `<REDACTED>`. The
-`password=` / `pwd=` key-value, `Bearer …`, `aws_secret_access_key`,
-activation-code and PEM private-key passes work this way, and so do the
-IP-address and home-directory passes. The surrounding context therefore
-stays in the bundle: the timestamp, the key name (`password=<REDACTED>`)
-and whatever else the line said.
+the line is **redacted in place, not dropped**. Inline passes (`password=` /
+`pwd=` key-value, `Bearer …`, `aws_secret_access_key`, activation-code,
+IP-address and home-directory passes) replace only the matched secret with a
+marker such as `<REDACTED>` while keeping the surrounding line context (such
+as the timestamp and key name `password=<REDACTED>`). Multiline PEM private-key
+blocks are replaced as a whole block with `<PRIVATE KEY REDACTED>`.
 
 If you spot something sensitive in a bundle that should be on this
 list, that's a bug — please report it (with the offending pattern, not

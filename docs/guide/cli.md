@@ -590,7 +590,10 @@ rigplane --model IC-7610 power-off
 ```
 
 !!! warning
-    `power-on` only works if the radio supports wake-on-LAN and the network connection is maintained in standby mode.
+    `power-on` sends the backend's power-on command (`set_powerstat(True)`),
+    which requires an available control link (a live network connection for LAN
+    or an open serial link for CI-V serial) and depends on the radio model's
+    standby power-on support and settings.
 
 ### `discover`
 

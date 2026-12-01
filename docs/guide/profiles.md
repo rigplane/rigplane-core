@@ -46,7 +46,7 @@ async with create_radio(config) as radio:
 |-------|------|---------|-------------|
 | `frequency_hz` | `int \| None` | `None` | Tuning frequency in Hz |
 | `mode` | `str \| None` | `None` | Operating mode: `"FM"`, `"USB"`, `"LSB"`, `"CW"`, etc. |
-| `filter_width` | `int \| None` | `None` | Filter **number** passed as `set_mode(mode, filter_width=...)` — the radio's filter index (1–3 on Icom), not a width in Hz. For a passband width in Hz use the radio's separate `set_filter_width(width_hz)` / `get_filter_width()` operations |
+| `filter_width` | `int \| None` | `None` | Filter value forwarded as `set_mode(mode, filter_width=...)`: filter number (1–3) on Icom, passband in Hz on external `rigctld`, and ignored by Yaesu CAT. Where the backend supports passband-width operations, use `set_filter_width(width_hz)` / `get_filter_width()` |
 | `vox` | `bool \| None` | `None` | `True` = enable VOX, `False` = disable |
 | `split` | `bool \| None` | `None` | `True` = enable split, `False` = disable |
 | `vfo` | `str \| None` | `None` | Select VFO: `"A"`, `"B"`, `"MAIN"` or `"SUB"` |

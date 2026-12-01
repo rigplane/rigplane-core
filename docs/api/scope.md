@@ -319,7 +319,7 @@ scope_set_span(
 ```
 
 `cmd_map` and `presets` are required keyword-only arguments with no
-default; only `value_bytes` has one. Pass `RadioProfile.scope_span_presets_hz`
+default; `from_addr`, `receiver`, and `value_bytes` have defaults. Pass `RadioProfile.scope_span_presets_hz`
 as `presets` and `RadioProfile.scope_span_value_bytes` as `value_bytes`. The
 `value_bytes` default of five is the Icom BCD field; the Xiegu G7250 profile
 declares six.
