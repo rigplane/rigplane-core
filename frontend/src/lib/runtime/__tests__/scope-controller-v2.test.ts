@@ -366,4 +366,48 @@ describe('MOR-4534: a mounting surface continues the follow request on its key',
     surface.destroy();
     await owner.audioFftDriver.stop(handle);
   });
+
+  it('notifies once with plain copy (no reason text) when scope attach is refused', async () => {
+    const { messageFromReasonCode } = await import('$lib/i18n');
+    const { port, change } = channel();
+    const notifier = vi.fn();
+    const owner = new ScopeController(() => port as unknown as WsChannel, undefined, notifier);
+    const handle = await owner.hardwareScopeDriver.start();
+
+    change('connecting');
+    change('disconnected');
+
+    expect(notifier).toHaveBeenCalledTimes(1);
+    expect(notifier).toHaveBeenCalledWith(
+      'error',
+      'The station did not allow scope. Try reconnecting; if it repeats, send a support report from the station.',
+      'scopeAttachRefused',
+    );
+    expect(notifier.mock.calls[0]).toHaveLength(3);
+    expect(messageFromReasonCode('scopeAttachRefused')).toBe(
+      'The station did not allow scope. Try reconnecting; if it repeats, send a support report from the station.',
+    );
+
+    change('reconnecting');
+    change('disconnected');
+    expect(notifier).toHaveBeenCalledTimes(1);
+
+    await owner.hardwareScopeDriver.stop(handle);
+  });
+
+  it('emits no attach-refusal notice on successful scope connect or later disconnect', async () => {
+    const { port, change } = channel();
+    const notifier = vi.fn();
+    const owner = new ScopeController(() => port as unknown as WsChannel, undefined, notifier);
+    const handle = await owner.hardwareScopeDriver.start();
+
+    change('connecting');
+    change('connected');
+    expect(notifier).not.toHaveBeenCalled();
+
+    change('disconnected');
+    expect(notifier).not.toHaveBeenCalled();
+
+    await owner.hardwareScopeDriver.stop(handle);
+  });
 });

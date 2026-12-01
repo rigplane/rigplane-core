@@ -275,6 +275,8 @@
   "core.toast.txAudioNoFrames": "TX オーディオが停止しました — ブラウザからオーディオフレームが 1 つも受信されませんでした",
   "core.toast.modInputNotUsb": "MOD 入力が {source} のため USB 経由の音声は送信されません。無線機の MOD 入力を USB に設定してください。",
   "core.toast.modInputUnreadable": "MOD 入力を読み取れませんでした（{reason}）— 音声が送信されない可能性があります。無線機の MOD 入力を確認してください。",
+  "core.toast.audioAttachRefused": "ステーションが音声を許可しませんでした。再接続をお試しください。繰り返す場合は、ステーションから診断レポートを送信してください。",
+  "core.toast.scopeAttachRefused": "ステーションがスコープを許可しませんでした。再接続をお試しください。繰り返す場合は、ステーションから診断レポートを送信してください。",
   "core.toast.unknown": "問題が発生しました。しばらくしてから再試行してください。",
   "core.memory.open": "メモリー",
   "core.mobile.nav.label": "トランシーバーのナビゲーション",

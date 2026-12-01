@@ -124,6 +124,10 @@ export class ScopeController {
   });
   private _getChannel: (name: string) => WsChannel;
   private _timing: ScopeFrameTiming;
+  private _notify: ((level: 'info' | 'warning' | 'error', message: string, code: string) => void) | null = null;
+  private _attachAttempted = false;
+  private _wasConnected = false;
+  private _attachRefusedNotified = false;
   readonly audioFftDriver: PresentationResourceDriver<unknown> = {
     start: () => this._connect('audio_fft'),
     stop: (handle) => this._disconnect(handle as AudioFftHandle),
@@ -138,9 +142,16 @@ export class ScopeController {
   constructor(
     channelFactory: (name: string) => WsChannel = (name) => getChannel(name),
     timing: ScopeFrameTiming = DEFAULT_TIMING,
+    notifier: ((level: 'info' | 'warning' | 'error', message: string, code: string) => void) | null = null,
   ) {
     this._getChannel = channelFactory;
     this._timing = timing;
+    this._notify = notifier;
+  }
+
+  /** Inject (or clear, with null) the sink for scope-attach refusal notices. */
+  setOperatorNotifier(notify: ((level: 'info' | 'warning' | 'error', message: string, code: string) => void) | null): void {
+    this._notify = notify;
   }
 
   /** One shared stream per source; sinks survive demand stop/restart and provider rebind. */
@@ -347,6 +358,9 @@ export class ScopeController {
     if (this._detachChannel === null) {
       const generation = ++this._channelGeneration;
       const current = () => this._channelGeneration === generation && this._detachChannel !== null;
+      this._attachAttempted = false;
+      this._wasConnected = channel.state === 'connected';
+      this._attachRefusedNotified = false;
       let unsubscribeState = () => {}, unsubscribeSession = () => {}, unsubscribeBinary = () => {}, unsubscribeMessage = () => {};
       this._detachChannel = () => {
         try { unsubscribeState(); } finally {
@@ -356,6 +370,21 @@ export class ScopeController {
       try {
       unsubscribeState = channel.onStateChange(state => {
         if (!current()) return;
+        if (state === 'connecting') {
+          this._attachAttempted = true;
+          this._wasConnected = false;
+        } else if (state === 'connected') {
+          this._wasConnected = true;
+          this._attachAttempted = false;
+          this._attachRefusedNotified = false;
+        } else if (state === 'disconnected' && this._attachAttempted && !this._wasConnected && !this._attachRefusedNotified) {
+          this._attachRefusedNotified = true;
+          this._notify?.(
+            'error',
+            'The station did not allow scope. Try reconnecting; if it repeats, send a support report from the station.',
+            'scopeAttachRefused',
+          );
+        }
         this._setConnectionEpoch(state === 'connected' && Number.isSafeInteger(channel.sessionEpoch) ? channel.sessionEpoch : 0);
         for (const active of new Set(this._bindings.values())) {
           if (!active.active) continue;
@@ -442,6 +471,9 @@ export class ScopeController {
     }
     stream?.pause(); stream?.clearMode(); this._arrivals[source] = null;
     if (![...this._bindings.values()].some(active => active.active)) {
+      this._attachAttempted = false;
+      this._wasConnected = false;
+      this._attachRefusedNotified = false;
       const detach = this._detachChannel; this._detachChannel = null; this._channelGeneration += 1;
       try { detach?.(); } finally { channel.disconnect(); this._channel = null; this._setConnectionEpoch(0); }
     }
