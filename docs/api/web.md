@@ -69,7 +69,7 @@ A MISSING `Host` header is admitted. Everything else — including empty or
 malformed values — gets `421` with the JSON body
 `{"error": "misdirected request: host not allowed"}`. A refused WebSocket
 upgrade gets its `421` before the `101` handshake. See
-`src/rigplane/web/host_guard.py: host_header_allowed`,
+`src/rigplane/core/host_guard.py: host_header_allowed`,
 `src/rigplane/web/web_routing.py: dispatch_http_request` and
 `src/rigplane/web/server.py: WebServer._handle_websocket`; refusals log one
 throttled WARNING naming the path, Origin and Host
@@ -90,8 +90,8 @@ port — and its host must pass the Host allowlist, or the request is
 refused with `403` and the JSON body
 `{"error": "forbidden: origin not allowed"}` before any handler or
 upgrade runs. Read-only `GET`/`HEAD` routes admit any `Origin`. The one
-comparison lives in `src/rigplane/web/host_guard.py: origin_matches_host`
-behind `src/rigplane/web/host_guard.py: same_origin_allowed`, applied by
+comparison lives in `src/rigplane/core/host_guard.py: origin_matches_host`
+behind `src/rigplane/core/host_guard.py: same_origin_allowed`, applied by
 `src/rigplane/web/web_routing.py: dispatch_http_request` (HTTP requests)
 and `src/rigplane/web/server.py: WebServer._handle_websocket`
 (upgrades). Pinned by `tests/test_web_origin_host_guard.py:
