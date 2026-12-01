@@ -61,6 +61,7 @@ from rigplane.audio import AudioStream, build_audio_packet
 from rigplane.audio.bus import AudioBus
 from rigplane.core.exceptions import ConnectionError, TimeoutError
 from rigplane.core.transport import CONTROL_SIZE, IcomTransport
+from rigplane.core.types import AudioCodec
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime._audio_runtime_mixin import AudioRuntimeMixin
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -104,6 +105,8 @@ class _StaleFdHost(AudioRuntimeMixin):
         self._audio_sock_pending: socket.socket | None = None
         self._audio_local_port = 0
         self._local_bind_host = "127.0.0.1"
+        self._audio_codec = AudioCodec.PCM_1CH_16BIT
+        self._audio_sample_rate = 48_000
 
     # Audio open/close + watchdog are radio-side seams; no-op them here so the
     # real transport-binding path runs in isolation.

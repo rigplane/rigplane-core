@@ -1,19 +1,18 @@
 """Audio streaming for Icom transceivers over LAN (UDP).
 
-Handles RX (receive from radio) and TX (transmit to radio) audio
-via the audio UDP port. Audio data is Opus-encoded; codec handling
-is pluggable via callbacks.
+Handles RX and TX on the audio UDP port. Payloads use the negotiated codec.
 """
 
 import asyncio
 import logging
 import struct
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Callable
 
 from rigplane.core.transport import IcomTransport
-from rigplane.core.types import PacketType
+from rigplane.core.types import AudioCodec, PacketType
 from .usb_driver import AudioAlreadyStartedError, AudioNotStartedError
 
 __all__ = [
@@ -64,11 +63,15 @@ class AudioPacket:
         send_seq: Audio-level sequence number.
         data: Raw audio payload (format depends on negotiated codec —
               PCM16, uLaw, or Opus).  Bytes after Icom LAN header.
+        received_at: Monotonic LAN arrival time when tracked by playout.
+        concealed: Packet synthesized for a missed deadline.
     """
 
     ident: int
     send_seq: int
     data: bytes
+    received_at: float | None = field(default=None, compare=False, repr=False)
+    concealed: bool = False
 
 
 class AudioState(StrEnum):
@@ -108,6 +111,8 @@ class AudioStats:
     duplicates_dropped: int
     stale_packets_dropped: int
     out_of_order_packets: int
+    playout_delay_ms: float = 0.0
+    playout_target_ms: float = 0.0
 
     @classmethod
     def inactive(cls) -> "AudioStats":
@@ -152,6 +157,8 @@ class AudioStats:
             "duplicates_dropped": self.duplicates_dropped,
             "stale_packets_dropped": self.stale_packets_dropped,
             "out_of_order_packets": self.out_of_order_packets,
+            "playout_delay_ms": self.playout_delay_ms,
+            "playout_target_ms": self.playout_target_ms,
         }
 
 
@@ -335,6 +342,297 @@ class JitterBuffer:
         return result
 
 
+_RX_MIN_DELAY = 0.120
+_RX_MAX_DELAY = 0.600
+# Leave a few milliseconds for the event loop to dispatch the timer at the cap.
+_RX_DEADLINE_SLACK = 0.005
+_RX_HEADROOM = 0.040
+_RX_CALM_WINDOW = 30.0
+_RX_DECAY_RATE = 0.020
+_RX_MAX_DATAGRAMS = 192
+_RX_MAX_PAYLOAD_BYTES = 256 * 1024
+_CLOCK_EPSILON = 1e-7
+
+_PCM_FRAME_BYTES = {
+    AudioCodec.ULAW_1CH: 1,
+    AudioCodec.ULAW_2CH: 2,
+    AudioCodec.PCM_1CH_8BIT: 1,
+    AudioCodec.PCM_2CH_8BIT: 2,
+    AudioCodec.PCM_1CH_16BIT: 2,
+    AudioCodec.PCM_2CH_16BIT: 4,
+}
+
+
+def _opus_timing(data: bytes) -> tuple[float, bytes]:
+    """Return the packet duration and an equivalent Opus PLC packet (RFC 6716 §3)."""
+    config = data[0] >> 3
+    if config >= 16:
+        frame_ms = (2.5, 5, 10, 20)[config % 4]
+    elif config >= 12:
+        frame_ms = (10, 20)[config % 2]
+    else:
+        frame_ms = (10, 20, 40, 60)[config % 4]
+    code = data[0] & 3
+    frames = (data[1] & 0x3F if len(data) > 1 else 0) if code == 3 else min(code + 1, 2)
+    duration_ms = frame_ms * frames
+    if not 0 < duration_ms <= 120:
+        return 0.0, b""
+    # Zero-byte coded frames request decoder concealment. Use CBR framing
+    # so the zero sizes need no length fields.
+    toc = data[0] & ~3
+    plc = bytes((toc + frames - 1,)) if frames <= 2 else bytes((toc | 3, frames))
+    return duration_ms / 1000, plc
+
+
+@dataclass(frozen=True, slots=True)
+class _RxDatagram:
+    packet: AudioPacket
+    duration: float
+    opus_plc: bytes = b""
+
+
+class _RxPlayoutBuffer:
+    """One sample-clock timeline with monotonic arrival and playout deadlines."""
+
+    def __init__(
+        self, codec: AudioCodec, sample_rate: int, clock: Callable[[], float]
+    ) -> None:
+        self.clock = clock
+        self._frame_bytes = _PCM_FRAME_BYTES.get(codec, 0)
+        self._bytes_per_second = self._frame_bytes * sample_rate
+        self._silence_byte = (
+            b"\xff"
+            if codec in (AudioCodec.ULAW_1CH, AudioCodec.ULAW_2CH)
+            else b"\x80"
+            if codec in (AudioCodec.PCM_1CH_8BIT, AudioCodec.PCM_2CH_8BIT)
+            else b"\x00"
+        )
+        self._block_start: int | None = None
+        self._block_durations: list[float] = []
+        self._fragment_pattern: tuple[float, ...] = ()
+        self._fragment_phase = 0
+        self._buffer: dict[int, _RxDatagram] = {}
+        self._payload_bytes = 0
+        self._next_seq: int | None = None
+        self._media_at = 0.0
+        self._committed = False
+        self._last_duration = 0.020
+        self._last_ident = RX_IDENT_0xA0
+        self._opus_plc = b""
+        self._silence_elapsed = 0.0
+        self._missed: dict[int, float] = {}
+        # Descending maxima, quantized to milliseconds to bound metadata.
+        self._peaks: deque[tuple[float, int]] = deque()
+        self._last_excursion = float("-inf")
+        self._decay_at = float("-inf")
+        self.delay = _RX_MIN_DELAY
+        self.duplicate_count = 0
+        self.stale_count = 0
+        self.gap_count = 0
+        self.underrun_count = 0
+        self.overrun_count = 0
+
+    @property
+    def depth(self) -> int:
+        return round(self.delay / self._last_duration)
+
+    @property
+    def pending(self) -> int:
+        return len(self._buffer)
+
+    @property
+    def deadline(self) -> float | None:
+        if self._next_seq is None:
+            return None
+        if not self._buffer and self._silence_elapsed >= _RX_MAX_DELAY - _CLOCK_EPSILON:
+            return None
+        return self._media_at + self.delay
+
+    def _observe(self, now: float, excursion: float) -> None:
+        ms = round(min(excursion, _RX_MAX_DELAY - _RX_HEADROOM) * 1000)
+        if ms + round(_RX_HEADROOM * 1000) <= round(_RX_MIN_DELAY * 1000):
+            return
+        self._last_excursion = max(self._last_excursion, now)
+        while self._peaks and self._peaks[0][0] <= now - _RX_CALM_WINDOW:
+            self._peaks.popleft()
+        while self._peaks and self._peaks[-1][1] <= ms:
+            self._peaks.pop()
+        self._peaks.append((now, ms))
+
+    def target(self, now: float) -> float:
+        for arrived, ms in self._peaks.copy():
+            if arrived > now - _RX_CALM_WINDOW:
+                return (ms + round(_RX_HEADROOM * 1000)) / 1000
+        return max(_RX_MIN_DELAY, self.delay - self._decay_budget(now))
+
+    def _decay_budget(self, now: float) -> float:
+        calm_since = max(self._last_excursion + _RX_CALM_WINDOW, self._decay_at)
+        return max(0.0, now - calm_since) * _RX_DECAY_RATE
+
+    def _guess_duration(self, seq: int) -> float:
+        if self._fragment_pattern:
+            return self._fragment_pattern[
+                (seq - self._fragment_phase) % len(self._fragment_pattern)
+            ]
+        return self._last_duration
+
+    def _learn_fragments(self, seq: int, ident: int, duration: float) -> None:
+        # The first-fragment flag is 0x0100 on the big-endian wire ident
+        # (IC-705 and IC-7610 captures); AudioPacket reads the ident as LE.
+        if ident & 1:
+            if self._block_start is not None and seq - self._block_start == len(
+                self._block_durations
+            ):
+                self._fragment_pattern = tuple(self._block_durations)
+                self._fragment_phase = seq
+            self._block_start = seq
+            self._block_durations.clear()
+        if (
+            self._block_start is not None
+            and seq - self._block_start
+            == len(self._block_durations)
+            < _RX_MAX_DATAGRAMS
+        ):
+            self._block_durations.append(duration)
+
+    def push(self, packet: AudioPacket, now: float) -> None:
+        size = len(packet.data)
+        if self._frame_bytes:
+            if size % self._frame_bytes:
+                return
+            datagram = _RxDatagram(packet, size / self._bytes_per_second)
+        else:
+            duration, plc = _opus_timing(packet.data)
+            if not duration:
+                return
+            datagram = _RxDatagram(packet, duration, plc)
+
+        if self._next_seq is None:
+            self._next_seq = packet.send_seq
+            self._media_at = now
+        delta = ((packet.send_seq - self._next_seq + 0x8000) & 0xFFFF) - 0x8000
+        seq = self._next_seq + delta
+        # Allow the first block's fragments to reorder before we commit to
+        # a starting sequence. After that the cursor never moves backward.
+        rewind = 0.0
+        if -_RX_MAX_DATAGRAMS <= delta < 0 and not self._committed:
+            rewind = datagram.duration + sum(
+                self._guess_duration(missing)
+                for missing in range(seq + 1, self._next_seq)
+            )
+        startup_rewind = rewind > 0 and now - self._media_at + rewind <= self.delay
+        if delta < 0 and not startup_rewind:
+            self.stale_count += 1
+            missed_at = self._missed.pop(seq, None)
+            if missed_at is not None and now - missed_at <= 2 * _RX_MAX_DELAY:
+                self._observe(now, now - missed_at)
+            return
+        if seq in self._buffer:
+            self.duplicate_count += 1
+            return
+        if (
+            delta >= _RX_MAX_DATAGRAMS
+            or self.pending >= _RX_MAX_DATAGRAMS
+            or self._payload_bytes + size > _RX_MAX_PAYLOAD_BYTES
+        ):
+            self.overrun_count += 1
+            return
+        if startup_rewind:
+            self._next_seq = seq
+        self._buffer[seq] = datagram
+        self._payload_bytes += size
+
+    def pop(self, now: float) -> AudioPacket | None:
+        deadline = self.deadline
+        if deadline is None or deadline > now + _CLOCK_EPSILON:
+            return None
+        seq = self._next_seq
+        assert seq is not None
+        datagram = self._buffer.get(seq)
+        duration = (
+            datagram.duration if datagram is not None else self._guess_duration(seq)
+        )
+        # A late event-loop wakeup cannot send a backlog past the hard cap.
+        expired = (
+            now >= deadline + duration
+            or now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
+        )
+        timely = False
+        if datagram is not None:
+            arrival = datagram.packet.received_at
+            assert arrival is not None
+            self._observe(now, arrival - self._media_at)
+            timely = arrival <= deadline + _CLOCK_EPSILON
+            target = min(self.target(now), _RX_MAX_DELAY - _RX_DEADLINE_SLACK)
+            if timely and not expired and target > self.delay:
+                self.delay = target
+                return None  # Re-prime before releasing any more media.
+            self._buffer.pop(seq)
+            self._payload_bytes -= len(datagram.packet.data)
+
+        self._next_seq = seq + 1
+        self._media_at += duration
+        self._committed = True
+        if timely and datagram is not None:
+            self._last_duration = duration
+            self._last_ident = datagram.packet.ident
+            self._opus_plc = datagram.opus_plc
+            if self._frame_bytes:
+                self._learn_fragments(seq, datagram.packet.ident, duration)
+            self._silence_elapsed = 0.0
+            if self._shrink(now, datagram, seq + 1) or expired:
+                return None
+            return datagram.packet
+
+        self.gap_count += 1
+        if datagram is not None:
+            self.stale_count += 1
+        else:
+            self._missed[seq] = deadline - self.delay
+            if len(self._missed) > _RX_MAX_DATAGRAMS:
+                self._missed.pop(next(iter(self._missed)))
+        if not self._buffer and self._silence_elapsed == 0:
+            self.underrun_count += 1
+            self._observe(now, self.delay)
+        self._silence_elapsed += duration
+        if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
+            return None
+
+        payload = self._opus_plc
+        if self._frame_bytes:
+            samples = round(duration * self._bytes_per_second / self._frame_bytes)
+            payload = self._silence_byte * (samples * self._frame_bytes)
+        if not payload:
+            return None
+        return AudioPacket(self._last_ident, seq & 0xFFFF, payload, concealed=True)
+
+    def _shrink(self, now: float, datagram: _RxDatagram, next_seq: int) -> bool:
+        """Spend calm-time budget on whole media units while the successor is ready."""
+        duration = datagram.duration
+        reduction = self.delay - _RX_MIN_DELAY
+        budget = self._decay_budget(now)
+        successor = self._buffer.get(next_seq)
+        if (
+            successor is None
+            or reduction <= _CLOCK_EPSILON
+            or budget + _CLOCK_EPSILON < min(duration, reduction)
+        ):
+            return False
+        if reduction < duration:
+            self.delay = _RX_MIN_DELAY
+            return False
+        if self._frame_bytes:
+            data = datagram.packet.data
+            next_data = successor.packet.data
+            if next_data.count(self._silence_byte) == len(next_data) and data.count(
+                self._silence_byte
+            ) != len(data):
+                return False
+        self.delay -= duration
+        self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
+        return True
+
+
 class AudioStream:
     """Manages audio RX/TX on the Icom audio UDP port.
 
@@ -344,6 +642,8 @@ class AudioStream:
 
     Args:
         transport: Connected IcomTransport for the audio port.
+        rx_codec: Negotiated RX codec for time-based LAN playout.
+        rx_sample_rate: Negotiated RX sample rate in Hz.
 
     Example::
 
@@ -353,7 +653,16 @@ class AudioStream:
         await stream.stop_rx()
     """
 
-    def __init__(self, transport: IcomTransport, jitter_depth: int = 5) -> None:
+    def __init__(
+        self,
+        transport: IcomTransport,
+        jitter_depth: int = 5,
+        *,
+        rx_codec: AudioCodec | None = None,
+        rx_sample_rate: int = 48000,
+    ) -> None:
+        if rx_codec is not None and rx_sample_rate <= 0:
+            raise ValueError("RX sample rate must be positive")
         self._transport = transport
         self._state: AudioState = AudioState.IDLE
         self._rx_callback: Callable[[AudioPacket | None], None] | None = None
@@ -361,7 +670,10 @@ class AudioStream:
         self._rx_task: asyncio.Task[None] | None = None
         self._tx_seq: int = 0
         self._jitter_depth = jitter_depth
-        self._jitter_buffer: JitterBuffer | None = None
+        self._rx_codec = rx_codec
+        self._rx_sample_rate = rx_sample_rate
+        self._jitter_buffer: JitterBuffer | _RxPlayoutBuffer | None = None
+        self._playout_timer: asyncio.TimerHandle | None = None
         self._packet_duration_ms = 20.0
         self._rx_packets_received = 0
         self._rx_packets_delivered = 0
@@ -438,8 +750,9 @@ class AudioStream:
 
     def _build_audio_stats(self) -> AudioStats:
         self._sync_jitter_stats()
-        depth = self._jitter_buffer.depth if self._jitter_buffer is not None else 0
-        pending = self._jitter_buffer.pending if self._jitter_buffer is not None else 0
+        buffer = self._jitter_buffer
+        depth = buffer.depth if buffer is not None else 0
+        pending = buffer.pending if buffer is not None else 0
         expected_rx = self._rx_packets_delivered + self._rx_packets_lost
         packet_loss_percent = (
             (self._rx_packets_lost / expected_rx) * 100.0 if expected_rx > 0 else 0.0
@@ -447,6 +760,11 @@ class AudioStream:
         estimated_latency_ms = (
             float(max(depth, pending) * self._packet_duration_ms) if depth > 0 else 0.0
         )
+        playout_delay_ms = playout_target_ms = 0.0
+        if isinstance(buffer, _RxPlayoutBuffer):
+            playout_delay_ms = round(buffer.delay * 1000, 3)
+            playout_target_ms = round(buffer.target(buffer.clock()) * 1000, 3)
+            estimated_latency_ms = playout_delay_ms
 
         return AudioStats(
             active=self._state != AudioState.IDLE,
@@ -466,6 +784,8 @@ class AudioStream:
             duplicates_dropped=self._rx_duplicates_dropped,
             stale_packets_dropped=self._rx_stale_packets_dropped,
             out_of_order_packets=self._rx_out_of_order_packets,
+            playout_delay_ms=playout_delay_ms,
+            playout_target_ms=playout_target_ms,
         )
 
     def get_audio_stats(self) -> dict[str, AudioStatsValue]:
@@ -482,6 +802,8 @@ class AudioStream:
           name, both are reorder-depth metrics, not RFC 3550 jitter.
         - ``underrun_count`` / ``overrun_count``: jitter-buffer event counters (>= 0).
         - ``estimated_latency_ms``: current buffering latency estimate in ms (>= 0.0).
+        - ``playout_delay_ms`` / ``playout_target_ms``: applied and requested
+          LAN RX playout delay in ms (0 when adaptive playout is inactive).
         - ``jitter_buffer_depth_packets`` / ``jitter_buffer_pending_packets``:
           packet counts (>= 0).
         """
@@ -515,8 +837,9 @@ class AudioStream:
             callback: Called with each decoded :class:`AudioPacket`.
                 When jitter buffering is enabled, ``None`` may be passed
                 for gap placeholders (missing packets).
-            jitter_depth: Override jitter buffer depth (0 to disable).
-                Defaults to the value set at construction time.
+            jitter_depth: 0 bypasses buffering. A positive value enables
+                adaptive playout with a negotiated format or sets the
+                reorder depth for callers without one.
 
         Raises:
             AudioAlreadyStartedError: If already receiving or transmitting.
@@ -526,7 +849,14 @@ class AudioStream:
 
         depth = jitter_depth if jitter_depth is not None else self._jitter_depth
         self._reset_rx_stats()
-        self._jitter_buffer = JitterBuffer(depth) if depth > 0 else None
+        if depth > 0 and self._rx_codec is not None:
+            self._jitter_buffer = _RxPlayoutBuffer(
+                self._rx_codec, self._rx_sample_rate, asyncio.get_running_loop().time
+            )
+            self._transport.discard_pending_audio()
+            self._transport.set_audio_rx_callback(self._on_rx_datagram)
+        else:
+            self._jitter_buffer = JitterBuffer(depth) if depth > 0 else None
         self._rx_callback = callback
         self._state = AudioState.RECEIVING
         self._rx_task = asyncio.create_task(self._rx_loop())
@@ -540,20 +870,78 @@ class AudioStream:
         heartbeat and replay stale audio into the subscriber queues
         (MOR-4214). The next ``start_rx`` begins with a new jitter buffer.
         """
-        if self._state != AudioState.RECEIVING:
+        task = self._rx_task
+        if task is None or self._rx_callback is None:
             return
-        self._state = AudioState.IDLE
-        if self._rx_task is not None:
-            self._rx_task.cancel()
-            try:
-                await self._rx_task
-            except asyncio.CancelledError:
-                pass
-            self._rx_task = None
+        if self._state == AudioState.RECEIVING:
+            self._state = AudioState.IDLE
+        if isinstance(self._jitter_buffer, _RxPlayoutBuffer):
+            self._transport.set_audio_rx_callback(None)
+        if self._playout_timer is not None:
+            self._playout_timer.cancel()
+            self._playout_timer = None
         self._sync_jitter_stats()
         self._jitter_buffer = None
         self._rx_callback = None
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        finally:
+            if self._rx_task is task:
+                self._rx_task = None
         logger.info("Audio RX stopped")
+
+    def _deliver_rx(self, packet: AudioPacket | None) -> None:
+        if packet is not None and not packet.concealed:
+            self._rx_packets_delivered += 1
+        if self._rx_callback is not None:
+            self._rx_callback(packet)
+        for tap in self._rx_taps:
+            tap(packet)
+
+    def _on_rx_datagram(self, data: bytes) -> None:
+        buffer = self._jitter_buffer
+        if not isinstance(buffer, _RxPlayoutBuffer):
+            return
+        pkt = parse_audio_packet(data)
+        if pkt is None:
+            return
+        now = buffer.clock()
+        self._rx_packets_received += 1
+        self._update_rx_order_stats(pkt.send_seq)
+        buffer.push(
+            AudioPacket(pkt.ident, pkt.send_seq, pkt.data, received_at=now), now
+        )
+        self._schedule_playout(buffer)
+
+    def _schedule_playout(self, buffer: _RxPlayoutBuffer) -> None:
+        deadline = buffer.deadline
+        if deadline is None:
+            return
+        if self._playout_timer is not None:
+            if self._playout_timer.when() == deadline:
+                return
+            self._playout_timer.cancel()
+        self._playout_timer = asyncio.get_running_loop().call_at(
+            deadline, self._playout, buffer
+        )
+
+    def _playout(self, buffer: _RxPlayoutBuffer) -> None:
+        self._playout_timer = None
+        deadline = buffer.deadline
+        if deadline is None:
+            return
+        try:
+            # asyncio may dispatch a timer up to one clock tick early.
+            packet = buffer.pop(max(deadline, buffer.clock()))
+            if packet is not None:
+                self._deliver_rx(packet)
+        finally:
+            self._schedule_playout(buffer)
 
     async def _rx_loop(self) -> None:
         """Background loop that reads audio packets from transport."""
@@ -572,21 +960,12 @@ class AudioStream:
             if pkt is not None and (self._rx_callback is not None or self._rx_taps):
                 self._rx_packets_received += 1
                 self._update_rx_order_stats(pkt.send_seq)
-                if self._jitter_buffer is not None:
+                if isinstance(self._jitter_buffer, JitterBuffer):
                     for ready in self._jitter_buffer.push(pkt):
-                        if ready is not None:
-                            self._rx_packets_delivered += 1
-                        if self._rx_callback is not None:
-                            self._rx_callback(ready)
-                        for tap in self._rx_taps:
-                            tap(ready)
+                        self._deliver_rx(ready)
                     self._sync_jitter_stats()
-                else:
-                    self._rx_packets_delivered += 1
-                    if self._rx_callback is not None:
-                        self._rx_callback(pkt)
-                    for tap in self._rx_taps:
-                        tap(pkt)
+                elif self._jitter_buffer is None:
+                    self._deliver_rx(pkt)
 
     # ------------------------------------------------------------------
     # TX
@@ -651,8 +1030,11 @@ class AudioStream:
         """
         if self._state != AudioState.TRANSMITTING:
             return
-        # If RX loop is still running, go back to RECEIVING
-        if self._rx_task is not None and not self._rx_task.done():
+        if (
+            self._rx_callback is not None
+            and self._rx_task is not None
+            and not self._rx_task.done()
+        ):
             self._state = AudioState.RECEIVING
         else:
             self._state = AudioState.IDLE

@@ -84,7 +84,8 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
         Args:
             callback: Called with each :class:`AudioPacket`.
-            jitter_depth: Jitter buffer depth (0 to disable, default 5).
+            jitter_depth: Enable adaptive buffering with a positive value
+                (default 5 for compatibility), or bypass it with zero.
                 Implementation-specific widening of the minimal
                 ``AudioTransport.start_rx(callback)`` signature.
 
@@ -950,7 +951,11 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             # the publish above and the stream construction below.
             await self._send_audio_open_close(open_stream=True)
 
-            self._audio_stream = AudioStream(transport)
+            self._audio_stream = AudioStream(
+                transport,
+                rx_codec=self.audio_codec,
+                rx_sample_rate=self.audio_sample_rate,
+            )
             logger.info("Audio transport connected on port %d", self._audio_port)
 
             # Start EPIPE-storm watchdog for this transport session.
