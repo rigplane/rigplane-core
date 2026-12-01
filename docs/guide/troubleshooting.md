@@ -587,10 +587,11 @@ rigplane --list-audio-devices
 
 `audio tx` plays the file through the radio's resolved serial audio path.
 To pin the radio's USB playback device, put the global `--tx-device` before
-`audio tx`:
+`audio tx`. Use a mono 16-bit PCM WAV at the selected sample rate (48 kHz
+by default):
 
 ```bash
-rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" audio tx --in tx.wav
+rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" audio tx --in tx.wav --channels 1
 ```
 
 For `audio bridge`, the subcommand's `--tx-device` selects the virtual

@@ -278,13 +278,17 @@ attach frame is the first text frame on `control`, `api`, `scope-text` or
 
 #### WebRTC CAT offerer
 
-1. Read `webrtc.rigctl_versions` from `GET /api/v1/capabilities` and select
-   the highest mutually supported version. The 3.5.1 server advertises
-   version `1`. The offerer also needs a live primary control channel for
-   the same controller session on this peer connection.
+1. Parse the `webrtc` block from `GET /api/v1/capabilities` with
+   `WebRtcTransportStatus.from_json()` and call `select_rigctl_version()`.
+   Proceed only if it returns a version. RigPlane 3.5.1 advertises version
+   `1` when WebRTC CAT is available and omits `rigctl_versions` when CAT is
+   unavailable, including on a read-only server with WebRTC enabled. The
+   offerer also needs a live primary control channel for the same controller
+   session on this peer connection.
 2. Open the ordered, reliable `rigctl` DataChannel and send its first text
    frame using `ClientChannelParams.to_attach_frame()` with
-   `rigctl_version=1` and the auxiliary role. The wire frame is
+   the selected version, the auxiliary role and `state_delta=2`. With
+   `rigctl_version=1`, the wire frame is
    `{"type":"attach","v":1,"controller_key":"<session-key>","role":"auxiliary"}`.
    The server decodes it with `ClientChannelParams.from_rigctl_attach_frame()`.
 3. Wait for rigctld admission before sending commands. Decode the first
