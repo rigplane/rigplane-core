@@ -1,4 +1,4 @@
-"""Shared serial control-link I/O evidence."""
+"""Control-link reply evidence and serial I/O failure tracking."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ class SerialResponse(bytes):
 
 
 class SerialLinkHealth:
-    """Shared serial I/O failure and unanswered-poll evidence."""
+    """Reply evidence shared across transports, with serial poll tracking."""
 
     TIMEOUT_THRESHOLD = 3
 
@@ -47,6 +47,7 @@ class SerialLinkHealth:
         self.generation = 0
         self.no_reply = False
         self.response_count = 0
+        self.last_reply_monotonic: float | None = None
         self.consecutive_timeouts = 0
         self.silence_started: float | None = None
         self.no_reply_note = ""
@@ -107,6 +108,10 @@ class SerialLinkHealth:
     def record_failure(self) -> None:
         self.generation += 1
         self.io_failed = True
+
+    def record_reply(self, now: float) -> None:
+        """Credit a protocol reply independently of serial poll recovery."""
+        self.last_reply_monotonic = now
 
     def record_response(self) -> None:
         self.response_count += 1

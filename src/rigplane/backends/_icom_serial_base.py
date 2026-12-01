@@ -294,6 +294,7 @@ class _IcomSerialRadioBase(CoreRadio):
         self._serial_link_health: SerialLinkHealth = getattr(
             serial_link, "_link_health", SerialLinkHealth()
         )
+        self._civ_runtime.reply_health = self._serial_link_health
         self._serial_session = session_driver or SerialSessionDriver(
             serial_link, link_health=self._serial_link_health
         )

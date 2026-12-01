@@ -209,6 +209,7 @@ from .runtime_helpers import (  # noqa: TID251
     build_public_state_payload_from_snapshot,
     classify_radio_health,
     connection_liveness_payload,
+    connection_reply_stamp,
     primary_receiver_snapshot_ids,
     projected_af_level_sub_tag,
     projected_receiver_control_tags,
@@ -954,7 +955,7 @@ class PublicStateDeliveryKey(NamedTuple):
 
     ``liveness`` holds the evidence that only proves the radio still answers:
     ``StateSnapshot.observation_seq`` and the radio's
-    ``last_valid_frame_monotonic``. The ``FieldSnapshot`` attributes that
+    latest reply stamp. The ``FieldSnapshot`` attributes that
     describe only the latest read (``last_observed_monotonic``, ``max_age``,
     the ``SourceMetadata`` fields other than ``source`` and ``provider``) are
     in no part of the key: they move together with ``observation_seq``.
@@ -2494,11 +2495,7 @@ class WebServer:
         health_revision: int,
     ) -> PublicStateDeliveryKey:
         liveness = connection_liveness_payload(self._radio)
-        frame_stamp = (
-            getattr(self._radio, "last_valid_frame_monotonic", None)
-            if liveness is not None and liveness["lastFrameAgeMs"] is not None
-            else None
-        )
+        frame_stamp = connection_reply_stamp(self._radio)
         liveness_declaration = (
             (frame_stamp is not None, liveness["staleAfterMs"], liveness["source"])
             if liveness is not None
@@ -3597,9 +3594,7 @@ class WebServer:
 
         Reads the Radio contract's public decode-point liveness stamp
         (:attr:`rigplane.core.radio_protocol.Radio.last_valid_frame_monotonic`)
-        — the same evidence ``connection.liveness`` serves
-        (``runtime_helpers.connection_liveness_payload``), so this stays
-        radio-agnostic with no per-model branch. A missing or non-numeric
+        so this stays radio-agnostic with no per-model branch. A missing or non-numeric
         stamp (a producer that never answered on this connection
         generation) means "cannot tell" and counts as not flowing.
         """

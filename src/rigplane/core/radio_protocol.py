@@ -75,6 +75,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Radio",
+    "ReplyObservable",
     "VfoSlotState",
     "AudioCapable",
     "AudioRetryCapable",
@@ -290,6 +291,9 @@ class Radio(Protocol):
     generation. Declared with a ``None`` default so implementers only ever
     assign the stamp; consumers read it duck-typed (``getattr``) and treat
     ``None`` as "never answered".
+
+    Providers that also observe protocol replies can implement
+    :class:`ReplyObservable`.
     """
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
@@ -315,6 +319,16 @@ class Radio(Protocol):
 # ---------------------------------------------------------------------------
 
 # --- Capabilities split from Radio (P1 slim) -------------------------------
+
+
+@runtime_checkable
+class ReplyObservable(Protocol):
+    """Optional protocol reply evidence for the public connection age."""
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        """Latest reply time, or ``None`` until one arrives in this generation."""
+        ...
 
 
 @runtime_checkable

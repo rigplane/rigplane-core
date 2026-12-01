@@ -70,7 +70,7 @@ from rigplane.core.exceptions import (
     TimeoutError,
 )
 from rigplane.core.transport import IcomTransport
-from rigplane.core.serial_health import SerialResponse
+from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
 from rigplane.core.tx_safety import ProviderPttObservation, RadioTx
 from rigplane.core.tx_target import (
     KnownTxTarget,
@@ -744,6 +744,7 @@ class CivRuntime:
 
     def __init__(self, host: "CivRuntimeHost") -> None:
         self._host = host
+        self.reply_health = SerialLinkHealth()
         self._ptt_ledger: PttReplyLedger | None = None
         self._ptt_reply_packets: dict[bytes, float] = {}
         # Detached reconnect task spawned from the watchdog escalation path.
@@ -1205,6 +1206,7 @@ class CivRuntime:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
         self._host.last_valid_frame_monotonic = None
+        self.reply_health.last_reply_monotonic = None
         self._host._scope_assembler.shed_incomplete()
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
             ConnectionError(f"CI-V generation advanced: {reason}")
@@ -2257,14 +2259,25 @@ class CivRuntime:
                 self._publish_scope_frame(scope_frame)
             return
 
+        previous_frame_stamp = self._host.last_valid_frame_monotonic
+        is_ack_or_nak = frame.command in (0xFB, 0xFA)
+        counts_as_reply = (
+            frame.to_addr == CONTROLLER_ADDR
+            and (
+                store_provider_generation is None
+                or store_provider_generation
+                == self._host._state_store.provider_generation
+            )
+            and (not is_ack_or_nak or (frame.sub is None and not frame.data))
+        )
+        if counts_as_reply:
+            self.reply_health.record_reply(time.monotonic())
+
         self._host._civ_request_tracker.expire_ack_sinks(
             answer_window=self._host._civ_get_timeout
         )
         transport = self._host._civ_transport
-        if frame.command not in (
-            0xFB,
-            0xFA,
-        ) and self._host._civ_request_tracker.resolve_write_echo(
+        if not is_ack_or_nak and self._host._civ_request_tracker.resolve_write_echo(
             frame,
             generation=generation,
             ordered_ingress=transport is not None and transport.ordered_ingress is True,
@@ -2280,6 +2293,11 @@ class CivRuntime:
                 store_provider_generation=store_provider_generation,
                 record_response=record_response,
             )
+            if (
+                counts_as_reply
+                and self._host.last_valid_frame_monotonic == previous_frame_stamp
+            ):
+                self._notify_change("liveness", {})
             return
 
         if frame.command == 0xFB:
@@ -2324,6 +2342,11 @@ class CivRuntime:
                     else self._active_rx_source_generation
                 ),
             )
+        if (
+            counts_as_reply
+            and self._host.last_valid_frame_monotonic == previous_frame_stamp
+        ):
+            self._notify_change("liveness", {})
 
     def _emit_authoritative_ptt(
         self,
