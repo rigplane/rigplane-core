@@ -27,9 +27,6 @@ graph LR
 `RigctldServer` owns the TCP listener and per-client tasks. `RigctldHandler`
 dispatches parsed commands to the **Radio** instance.
 
-For timeout values, cache TTL semantics, and connection/readiness state, see
-[Reliability semantics](../internals/reliability-semantics.md).
-
 ---
 
 ## Quick Start
@@ -280,7 +277,7 @@ the handler in the dispatch table, and translates exceptions:
 | `\dump_state` | `dump_state` | CTL | Capability block; the mode masks are the profile's advertised mode list |
 | `1` | `dump_caps` | CTL | Alias for `dump_state` |
 | `\get_info` | `get_info` | CTL | Rig info string |
-| `\chk_vfo` | `chk_vfo` | CTL | VFO mode check (always 0) |
+| `\chk_vfo` | `chk_vfo` | CTL | VFO mode check |
 | `\get_powerstat` | `get_powerstat` | CTL | Power status (always 1) |
 | `\power2mW` | `power2mW` | CTL | Normalised power → milliwatts |
 | `\mW2power` | `mW2power` | CTL | Milliwatts → normalised power |
@@ -669,6 +666,7 @@ Immutable dataclass capturing a single command execution.
 | `cmd` | `str` | Short command string |
 | `long_cmd` | `str` | Long command name |
 | `args` | `tuple[str, ...]` | Command arguments |
+| `vfo` | `str \| None` | Leading VFO token (`"VFOA"`, `"VFOB"`, `"currVFO"`, …) when the client uses `chk_vfo=1` mode, else `None` |
 | `duration_ms` | `float` | Wall-clock execution time in ms |
 | `rprt` | `int` | Hamlib `RPRT` code |
 | `is_set` | `bool` | `True` for write commands |

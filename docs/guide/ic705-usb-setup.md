@@ -76,7 +76,7 @@ You can also use `rigplane discover --serial-only` to list USB serial candidates
 rigplane discover --serial-only
 ```
 
-The examples below use `/dev/cu.usbserial-IC705123`; replace it with the
+The examples below use `/dev/cu.usbserial-XXXX`; replace it with the
 IC-705's CI-V port.
 
 ### 4. Find USB Audio Devices
@@ -99,13 +99,13 @@ backend picks the audio device automatically when `--rx-device` and
 
 ```bash
 # Read status over USB serial
-rigplane --backend serial --serial-port /dev/cu.usbserial-IC705123 \
+rigplane --backend serial --serial-port /dev/cu.usbserial-XXXX \
   --model IC-705 --serial-baud 115200 status
 
 # Set the frequency and mode
-rigplane --backend serial --serial-port /dev/cu.usbserial-IC705123 \
+rigplane --backend serial --serial-port /dev/cu.usbserial-XXXX \
   --model IC-705 --serial-baud 115200 freq 14074000
-rigplane --backend serial --serial-port /dev/cu.usbserial-IC705123 \
+rigplane --backend serial --serial-port /dev/cu.usbserial-XXXX \
   --model IC-705 --serial-baud 115200 mode USB
 ```
 
@@ -119,7 +119,7 @@ from rigplane.backends.config import SerialBackendConfig
 async def main():
     # Create IC-705 serial backend
     config = SerialBackendConfig(
-        device="/dev/cu.usbserial-IC705123",
+        device="/dev/cu.usbserial-XXXX",
         model="IC-705",
         baudrate=115200,
         rx_device="USB Audio CODEC",  # Optional
@@ -151,7 +151,7 @@ asyncio.run(main())
 
 ```bash
 # Start web server with IC-705 serial backend
-rigplane --backend serial --serial-port /dev/cu.usbserial-IC705123 \
+rigplane --backend serial --serial-port /dev/cu.usbserial-XXXX \
   --model IC-705 --serial-baud 115200 \
   web
 
@@ -170,7 +170,7 @@ The web UI provides:
 
 ```bash
 # Start rigctld server with IC-705 serial backend
-rigplane --backend serial --serial-port /dev/cu.usbserial-IC705123 \
+rigplane --backend serial --serial-port /dev/cu.usbserial-XXXX \
   --model IC-705 --serial-baud 115200 \
   serve --port 4532
 

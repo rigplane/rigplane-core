@@ -33,7 +33,7 @@ This guide shows how to control the IC-7610 via **USB serial CI-V + USB audio de
 |---------|-------|-----|
 | **CI-V USB Port** | `Unlink from [REMOTE]` | ✅ Required — enables serial CI-V |
 | **CI-V USB Baud Rate** | `115200` | Recommended for scope/waterfall |
-| **CI-V Address** | `0x98` (default) | Library auto-detects, but confirm if changed |
+| **CI-V Address** | `0x98` (from the IC-7610 profile) | Comes from the selected model profile unless overridden with `--radio-addr` |
 
 !!! note "Baud Rate"
     - `115200` baud is recommended for scope/waterfall capability
@@ -118,13 +118,16 @@ An Icom radio's USB audio device is named `USB Audio CODEC`.
     is ambiguous in this situation.
 
     The serial backend automatically resolves the correct audio device using **USB topology
-    matching** (macOS only): it reads each device's USB hub location from IORegistry and matches
-    the audio device that shares the same USB hub as the serial CI-V port. No manual index
-    specification is required.
+    matching** on macOS, Linux and Windows: it reads each platform's USB device
+    tree and matches the audio device that shares the same USB hub as the
+    serial CI-V port. No manual index specification is required.
 
-    If topology resolution fails (e.g. on Linux), the driver falls back to selecting the
-    first matching USB Audio CODEC device by name, which may be incorrect for multi-radio setups.
-    In that case, specify explicit device indices with `--rx-device` and `--tx-device`.
+    On Windows, when no USB device nodes are available, the driver can pair
+    without topology if it finds exactly one distinct RX candidate and one
+    distinct TX candidate. Ambiguous or unavailable pairing returns a typed
+    error (`usb_topology_unavailable`, `usb_ambiguous` or
+    `usb_topology_names`). Specify explicit device indices with
+    `--rx-device` and `--tx-device` in that case.
 
 ### 5. Test the Connection
 
@@ -183,7 +186,7 @@ rigplane --backend serial --model IC-7610 ptt --for 3
 rigplane --backend serial --model IC-7610 ptt off
 
 # CW keying
-rigplane --backend serial --model IC-7610 cw "CQ CQ DE KN4KYD K"
+rigplane --backend serial --model IC-7610 cw "CQ CQ DE N0CALL K"
 
 # Attenuator (uses Command29 for IC-7610)
 rigplane --backend serial --model IC-7610 att 18
@@ -274,8 +277,8 @@ rigplane --backend serial --model IC-7610 serve
 |---------|-------------|----------------|
 | **Control (freq/mode/PTT)** | ✅ Full | ✅ Full |
 | **Meters (S/SWR/ALC)** | ✅ Full | ✅ Full |
-| **Audio RX** | ✅ Opus/PCM over UDP | ✅ USB audio device |
-| **Audio TX** | ✅ Opus/PCM over UDP | ✅ USB audio device |
+| **Audio RX** | ✅ PCM/µLaw over UDP (Opus only toward the browser) | ✅ USB audio device |
+| **Audio TX** | ✅ PCM/µLaw over UDP (Opus only toward the browser) | ✅ USB audio device |
 | **Scope/Waterfall** | ✅ Full (~225 pkt/s) | ⚠️ Requires ≥115200 baud* |
 | **Dual Receiver** | ✅ Command29 | ✅ Command29 |
 | **Remote Access** | ✅ Over LAN/VPN | ❌ USB only |
@@ -368,13 +371,9 @@ ls -l /dev/cu.usbserial-*
 
 **Cause**: Two identical "USB Audio CODEC" devices appear in the system; name-based selection picks the first one regardless of which radio's serial port is in use.
 
-**Fix**: On macOS, this is resolved **automatically** — the library reads USB hub topology via IORegistry and selects the audio device on the same USB hub as the serial CI-V port. Check the log for a line like:
+**Fix**: On macOS, Linux and Windows this is resolved **automatically** — the library reads the platform USB device tree and selects the audio device on the same USB hub as the serial CI-V port.
 
-```
-usb-audio-resolve: /dev/cu.usbserial-XXXXXX → prefix 0xXXXX → RX device [2], TX device [3]
-```
-
-If you see `"topology resolution not supported"` (Linux), specify device indices explicitly:
+If pairing refuses with a `usb_topology_unavailable`, `usb_ambiguous` or `usb_topology_names` error, specify device indices explicitly:
 ```bash
 rigplane --backend serial --model IC-7610 --rx-device 2 --tx-device 3 status
 ```
@@ -463,7 +462,7 @@ If you're currently using the LAN backend and want to switch to serial:
 
 3. **Capability check**: scope/waterfall requires ≥115200 baud (see table above)
 
-4. **Audio device selection**: LAN uses Opus/PCM over UDP, serial uses USB audio devices (explicit device names or auto-detect)
+4. **Audio device selection**: LAN carries the radio's native PCM or µ-law over UDP (Opus only toward the browser); serial uses USB audio devices (explicit device names or auto-detect)
 
 ## Next Steps
 

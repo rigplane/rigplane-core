@@ -66,10 +66,14 @@ loopback upstream and HTTPS to your browser. Say the proxy serves
 
 The browser then sends `Origin: https://station.example`, which is neither
 same-origin with RigPlane's own HTTP upstream nor a local name. Pass it
-explicitly:
+explicitly. The radio selectors and credentials stay where they were in the
+launch example above, before `web`; without `--model` (or a radio address
+that resolves to a profile) the LAN configuration fails before anything is
+served:
 
 ```bash
-rigplane web --listen 127.0.0.1 --trusted-origin https://station.example \
+rigplane --model IC-7610 --host 192.168.1.50 --user USER --pass-file .rigplane-pass \
+    web --listen 127.0.0.1 --trusted-origin https://station.example \
     --trusted-origin https://ops.example
 ```
 

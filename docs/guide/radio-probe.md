@@ -45,7 +45,7 @@ Is this your radio? [Y/n]
 
    Press **Enter** for yes. (If it finds several radios, it numbers them: type the number of yours. If it finds none, it tells you what to check: the radio is on, the cable is plugged in, the USB driver is installed, RigPlane Pro is closed.)
 
-6. It asks your radio about 40 to 150 questions, one at a time, and shows a counter. Wait until it stops.
+6. It asks your radio its questions, one at a time, and shows a counter. Wait until it stops. The count varies by model (for example 169 for the IC-7300 and 189 for the IC-7610).
 7. Before saving, it shows what will be in the file:
    - the questions and the exact replies of your radio,
    - what the radio says it is (its model code) and the RigPlane version,
@@ -230,7 +230,7 @@ declared read still appears exactly once - asked or skipped.
 
 ### File contract and screen text
 
-- File format: [Probe File Contract](../contracts/probe-file-v1.md).
+- File format: [Probe File Contract](https://github.com/rigplane/rigplane-core/blob/main/docs/contracts/probe-file-v1.md).
 - Screen wording lives in `probe/render.py` (`start_screen`,
   `pre_save_summary`, `closing_line`, and the discovery helpers) and is
   pinned by exact-string tests; every customer-visible string is plain
