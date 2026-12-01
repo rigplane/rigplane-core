@@ -5134,6 +5134,40 @@ async def test_station_waits_for_missing_yaesu_port(
 
 
 @pytest.mark.asyncio
+async def test_yaesu_disconnect_clears_error_from_pending_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.backends.yaesu_cat import transport
+
+    open_started = asyncio.Event()
+    release_open = asyncio.Event()
+    radio = YaesuCatRadio(device="COM3", profile="ftx1")
+
+    async def open_port(*_args: Any, **_kwargs: Any) -> Any:
+        open_started.set()
+        await release_open.wait()
+        raise serial.SerialException(errno.EBUSY, "could not open port")
+
+    async def connect() -> None:
+        with pytest.raises(transport.CatTransportError, match="Failed to open"):
+            await radio.connect()
+
+    monkeypatch.setattr(transport, "open_serial_port", open_port)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(connect())
+        try:
+            assert await await_until(open_started.is_set, timeout=5.0)
+            generation = radio._identity_generation
+            tasks.create_task(radio.disconnect())
+            assert await await_until(
+                lambda: radio._identity_generation != generation, timeout=5.0
+            )
+        finally:
+            release_open.set()
+    assert radio.serial_open_os_error is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("model", "address"), [("ic705", 0xA4), ("ic7610", 0x98)])
 async def test_civ_serial_publishes_unknown_mode_and_recovers(
     model: str, address: int, caplog: pytest.LogCaptureFixture

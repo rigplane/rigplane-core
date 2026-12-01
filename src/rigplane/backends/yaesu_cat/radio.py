@@ -538,7 +538,6 @@ class YaesuCatRadio:
     async def disconnect(self) -> None:
         """Close the serial port."""
         self._waiting_for_serial_port = False
-        self._transport.serial_open_os_error = None
         self.last_error = None
         self._transport.last_valid_frame_monotonic = None
         self._cancel_identity_reread()
@@ -550,6 +549,7 @@ class YaesuCatRadio:
         await self._audio_driver.stop_tx()
         async with self._serial_open_lock:
             await self._transport.close()
+            self._transport.serial_open_os_error = None
         health = getattr(self._transport, "_link_health", None)
         if health is not None:
             health.end_session()
