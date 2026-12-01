@@ -353,7 +353,13 @@ export interface RadioHealthPublic {
     | "unknown";
   sinceMs: number;
   lastError: string | null;
+  osError?: SerialOpenOsError | null;
   scopeHidden?: boolean | null;
+}
+export interface SerialOpenOsError {
+  kind: "posix" | "win32";
+  code: number;
+  name: string | null;
 }
 /**
  * WebSocket client counts per channel.
