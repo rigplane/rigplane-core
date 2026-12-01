@@ -20,7 +20,7 @@ await radio.set_freq(3_573_000)    # 80m FT8
 await radio.set_freq(144_300_000)  # 2m SSB
 ```
 
-Frequency is always in **Hz** (integer). The radio internally uses BCD encoding (5 bytes, little-endian).
+Frequency is always in **Hz** (integer).
 
 ## Mode
 
@@ -88,18 +88,6 @@ swr = await radio.get_swr()
 # ALC meter (0–255, during TX only)
 alc = await radio.get_alc_meter()
 ```
-
-!!! warning "TX-Only Meters"
-    `get_swr()` and `get_alc_meter()` will timeout if the radio is not transmitting. Wrap them in try/except:
-
-    ```python
-    from rigplane.exceptions import TimeoutError
-
-    try:
-        swr = await radio.get_swr()
-    except TimeoutError:
-        swr = None  # Not transmitting
-    ```
 
 ## PTT (Push-To-Talk)
 

@@ -316,9 +316,6 @@ SWR      n/a
 ALC      n/a
 ```
 
-!!! info
-    SWR and ALC are only available during TX. They show `n/a` when receiving.
-
 ### `audio caps`
 
 Show rigplane audio capability metadata and deterministic defaults.
@@ -542,7 +539,7 @@ Key or unkey the transmitter.
 rigplane --model IC-7610 ptt on
 ```
 
-`ptt on` keys the rig and **blocks**, holding the key for as long as the command runs. Press Ctrl-C to unkey and exit; SIGTERM and SIGHUP do the same. The exit code says which one ended the hold — `130` (Ctrl-C / SIGINT), `143` (SIGTERM), `129` (SIGHUP) — while a signal arriving before keying begins skips the key entirely; a signal arriving while keying is in flight is followed by the release attempt.
+`ptt on` keys the rig and **blocks**. Press Ctrl-C to unkey and exit; SIGTERM and SIGHUP do the same. The exit code says which one ended the hold — `130` (Ctrl-C / SIGINT), `143` (SIGTERM), `129` (SIGHUP) — while a signal arriving before keying begins skips the key entirely.
 
 For a timed or scripted transmission, use `--for` instead of waiting on a signal:
 
@@ -550,7 +547,7 @@ For a timed or scripted transmission, use `--for` instead of waiting on a signal
 rigplane --model IC-7610 ptt --for 10
 ```
 
-This keys the rig, holds for 10 seconds, then unkeys on its own and exits `0` — `on` is implied by `--for`, so it doesn't need to be written out.
+`on` is implied by `--for`, so it doesn't need to be written out.
 
 Either way, the unkey on the way out is bounded to 5 seconds. If it fails or hangs past that, the command exits `1` and warns that the radio may still be transmitting.
 
@@ -558,16 +555,7 @@ Either way, the unkey on the way out is bounded to 5 seconds. If it fails or han
 rigplane --model IC-7610 ptt off
 ```
 
-`ptt off` unkeys immediately and returns promptly — it never holds the key the way `ptt on` does, and a forced unkey is bounded at 5 seconds, so it always gets the chance to run. Use it to recover a rig left keyed by a crash, a killed process, or an older rigplane build: when no TX lease of this invocation's own matches — the normal case for a rig some *other* process keyed — it escalates to an operator-forced unkey instead of giving up, and says so on stderr.
-
-Its exit code answers one question: did an unkey reach the radio?
-
-| Code | Meaning |
-|---|---|
-| `0` | An unkey reached the wire, or one was already in flight. |
-| `1` | rigplane did not get an unkey out — **the rig may still be transmitting.** |
-
-The refusal worth calling out is a busy radio. If another TX session holds a *live* lease on this rig, `ptt off` exits `1` and refuses rather than cutting that transmission off: recovering a stranded key is not the same thing as preempting somebody who is talking. Stop that session and retry. On a managed rig (LAN Icom, and serial Icom when composed under `web` or `station`) you can also wait for its 180-second max-key-down watchdog. Unmanaged paths (standalone CLI serial/USB Icom, Yaesu CAT, and rigctld-client) arm no supervisor, so there is no cross-session lease to wait on, and what bounds a key there depends on which seat issued it. A key from the Web UI carries the poller's 180-second backstop (MOR-1220), which fires on its deadline whatever the rig is doing: it is cancelled by that poller's own unkey, by a re-key, or by the poller stopping — **not** by the rig being seen back in receive. A key from a `rigctld` client carries rigctld's own 180 seconds (MOR-1904), cancelled by any `rigctld` PTT write of either polarity, by the server stopping, **and** — unlike the poller's — by an observed return to receive after that key. A `ptt on --for` hold unkeys when its hold timer ends or on Ctrl-C; a hard-killed host process cannot run its own release path, so on an unmanaged rig it leaves the rig keyed (a managed rig still has the runtime's max-key-down watchdog if the runtime stays alive). And a key rigplane did not issue at all — the front panel, or another CAT application — has no bound of any kind. Nothing will time the rig out in either of those last two cases, which is exactly what `ptt off` is for.
+The refusal worth calling out is a busy radio. If another TX session holds a *live* lease on this rig, `ptt off` exits `1` and refuses rather than cutting that transmission off: recovering a stranded key is not the same thing as preempting somebody who is talking. Stop that session and retry.
 
 !!! danger "Caution"
     Activating PTT will key your transmitter. Ensure your antenna is connected and you are authorized to transmit on the current frequency.

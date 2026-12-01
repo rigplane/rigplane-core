@@ -6,7 +6,7 @@ description: By default TX (PTT) and the antenna tuner are not actuated during v
 
 By default TX (PTT) and the antenna tuner are not actuated.
 
-The opt-in exception is `rigplane validate --tx-actuate`, which **does transmit**.
+The opt-in exception is `rigplane validate --tx-actuate`, which **does transmit** only when hardware authorization (`--hardware`, `--allow-hardware`, `RIGPLANE_VALIDATION_ALLOW_HARDWARE=1`, and `--tx-allowed`) and an interactive TTY (`--interactive` on a real TTY with explicit confirmation) are both present.
 
 !!! warning "Use a suitable antenna or dummy load"
     When `--tx-actuate` is used, use it only on a suitable antenna or dummy load,

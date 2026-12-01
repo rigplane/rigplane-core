@@ -277,7 +277,7 @@ the handler in the dispatch table, and translates exceptions:
 | `\dump_state` | `dump_state` | CTL | Capability block; the mode masks are the profile's advertised mode list |
 | `1` | `dump_caps` | CTL | Alias for `dump_state` |
 | `\get_info` | `get_info` | CTL | Rig info string |
-| `\chk_vfo` | `chk_vfo` | CTL | VFO mode check (always 0) |
+| `\chk_vfo` | `chk_vfo` | CTL | VFO mode check |
 | `\get_powerstat` | `get_powerstat` | CTL | Power status (always 1) |
 | `\power2mW` | `power2mW` | CTL | Normalised power → milliwatts |
 | `\mW2power` | `mW2power` | CTL | Milliwatts → normalised power |
