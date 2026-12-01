@@ -37,6 +37,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rigplane.core.serial_open import SerialOpenOsError
+
 __all__ = [
     "VfoSlotPublic",
     "ReceiverStatePublic",
@@ -372,6 +374,7 @@ class RadioHealthPublic(_Strict):
     ]
     sinceMs: int
     lastError: str | None = None
+    osError: SerialOpenOsError | None = None
     # MOR-4014: True while the scope-health monitor judges the radio's scope
     # screen hidden (operator on a front-panel menu or another screen,
     # MOR-3690). Absent until it has judged; False once the scope is visible.

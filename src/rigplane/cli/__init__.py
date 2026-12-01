@@ -3097,7 +3097,10 @@ async def _run(args: argparse.Namespace) -> int:
             else:
                 return await _cmd_status(radio, args)
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        from rigplane.startup_abort import startup_os_error_token
+
+        token = startup_os_error_token(getattr(exc, "serial_open_os_error", None))
+        print(f"Error: {exc}{token}", file=sys.stderr)
         logger.debug("Traceback:", exc_info=True)
         # A live owner holds the radio session: a deliberate stop, not a
         # crash — exit 3 so a supervisor does not relaunch into it.

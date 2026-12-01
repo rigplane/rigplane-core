@@ -21,7 +21,7 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
-from ...core.serial_open import serial_open_diagnostic
+from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
 from ...core.types import MemoryEntry, ToneSquelchType
@@ -288,6 +288,7 @@ class YaesuCatRadio:
         self._device = device
         self._serial_open_lock = asyncio.Lock()
         self._waiting_for_serial_port = False
+        self._serial_open_os_error: SerialOpenOsError | None = None
         self.last_error: str | None = None
         # MOR-4207: the baud the caller passed (``--serial-baud``, a saved
         # route) is a hint, tried right after the profile baud the connect
@@ -467,17 +468,19 @@ class YaesuCatRadio:
                 cause = exc if isinstance(exc, OSError) else exc.__cause__
                 if not isinstance(cause, OSError):
                     raise
-                diagnostic = serial_open_diagnostic(cause)
+                diagnostic, os_error = serial_open_details(cause)
                 if not diagnostic.startswith("serial_not_found"):
                     raise
                 logger.debug("Waiting for CAT serial port %s: %s", self._device, exc)
                 if generation == self._identity_generation:
                     self.last_error = diagnostic
+                    self._serial_open_os_error = os_error
                 raise RadioConnectionError(diagnostic) from cause
             if generation != self._identity_generation:
                 await self._transport.close()
                 return
             self._waiting_for_serial_port = False
+            self._serial_open_os_error = None
             self.last_error = None
         self._connection_identity = RadioIdentity(
             status=RadioIdentityStatus.CHECKING,
@@ -536,6 +539,7 @@ class YaesuCatRadio:
     async def disconnect(self) -> None:
         """Close the serial port."""
         self._waiting_for_serial_port = False
+        self._serial_open_os_error = None
         self.last_error = None
         self._transport.last_valid_frame_monotonic = None
         self._cancel_identity_reread()
@@ -595,6 +599,10 @@ class YaesuCatRadio:
     @property
     def serial_open_error(self) -> str | None:
         return self.last_error if self._waiting_for_serial_port else None
+
+    @property
+    def serial_open_os_error(self) -> SerialOpenOsError | None:
+        return self._serial_open_os_error if self._waiting_for_serial_port else None
 
     def start_reconnect_recovery(self) -> None:
         """Let the existing CAT poller retry a failed startup port open."""

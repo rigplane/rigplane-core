@@ -43,7 +43,11 @@ from typing import Any
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
 from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
-from ...core.serial_open import open_serial_port
+from ...core.serial_open import (
+    SerialOpenOsError,
+    open_serial_port,
+    serial_open_os_error,
+)
 
 __all__ = [
     "YaesuCatTransport",
@@ -74,6 +78,8 @@ _RECONNECT_COOLDOWN = 2.0  # Min seconds between reconnect attempts
 
 class CatTransportError(Exception):
     """Base error for CAT transport failures."""
+
+    serial_open_os_error: SerialOpenOsError | None = None
 
 
 class CatTimeoutError(CatTransportError):
@@ -308,9 +314,11 @@ class YaesuCatTransport:
             self._stats.record_port_open()
             logger.info("CAT serial port opened: %s", self._device)
         except Exception as exc:
-            raise CatTransportError(
+            failure = CatTransportError(
                 f"Failed to open serial port {self._device}: {exc}"
-            ) from exc
+            )
+            failure.serial_open_os_error = serial_open_os_error(exc)
+            raise failure from exc
 
     def set_baudrate(self, baudrate: int) -> bool:
         """Retune the open port to *baudrate* without reopening it (MOR-4207).

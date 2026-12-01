@@ -37,6 +37,7 @@ from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import serial
 
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
@@ -69,11 +70,16 @@ from rigplane.radio_state import RadioState
 from rigplane.runtime._civ_rx import _profile_path_for_observation
 from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.radio_initial_state import fetch_initial_state
-from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
+from rigplane.startup_abort import (
+    StartupAbortReason,
+    parse_startup_abort_reason,
+    parse_startup_os_error,
+)
 from rigplane.web import web_startup
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import (
     ManagedTransmitDocumentPublic,
+    RadioHealthPublic,
     ServerStatePublic,
 )
 from rigplane.web.web_startup import (
@@ -4960,23 +4966,40 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error_number", "reason"),
-    [(errno.EACCES, "Permission denied"), (errno.EBUSY, "Device or resource busy")],
+    ("kind", "error_number", "name", "reason"),
+    [
+        ("posix", errno.EACCES, "EACCES", "Permission denied"),
+        ("posix", errno.EBUSY, "EBUSY", "Device or resource busy"),
+        ("win32", 5, "ERROR_ACCESS_DENIED", "Access is denied."),
+        ("win32", 32, "ERROR_SHARING_VIOLATION", "Sharing violation."),
+    ],
 )
 async def test_station_reports_nonmissing_yaesu_port_open_error(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    kind: str,
     error_number: int,
+    name: str,
     reason: str,
 ) -> None:
     from rigplane.backends.yaesu_cat import transport
+    from rigplane.core.serial_open import SerialOpenOsError
 
-    device = "/dev/test-yaesu"
+    device = "COM3" if kind == "win32" else "/dev/test-yaesu"
     attempts: list[str] = []
+    error = (
+        serial.SerialException(
+            f"could not open port {device!r}: PermissionError(13, {reason!r}, None, {error_number})"
+        )
+        if kind == "win32"
+        else serial.SerialException(
+            error_number, f"could not open port {device}: {reason}"
+        )
+    )
 
     async def open_port(port: str, **_kwargs: Any) -> Any:
         attempts.append(port)
-        raise OSError(error_number, reason, port)
+        raise error
 
     monkeypatch.setattr(transport, "open_serial_port", open_port)
     radio = YaesuCatRadio(device=device, profile="ftx1")
@@ -4984,8 +5007,11 @@ async def test_station_reports_nonmissing_yaesu_port_open_error(
         assert radio.serial_open_error is None
     assert attempts == [device]
     stderr = capsys.readouterr().err
-    assert f"Error: Failed to open serial port {device}:" in stderr
-    assert reason in stderr
+    assert (
+        f"Error: Failed to open serial port {device}: {error}"
+        f" [os_error={kind}:{error_number}]"
+    ) in stderr.splitlines()
+    assert parse_startup_os_error(stderr) == SerialOpenOsError(kind, error_number, name)
 
 
 @pytest.mark.asyncio
@@ -5019,6 +5045,11 @@ async def test_station_waits_for_missing_yaesu_port(
             assert health["likelyCause"] == "radio_not_connected"
             assert health["radioLink"] == "reconnecting"
             assert health["lastError"] == "serial_not_found: ENOENT"
+            assert RadioHealthPublic.model_validate(health).model_dump()["osError"] == {
+                "kind": "posix",
+                "code": errno.ENOENT,
+                "name": "ENOENT",
+            }
             authority = radio._managed_tx_composition.authority
             assert await authority.transmit_on() is ManagedTxOutcome.REJECTED
 
@@ -5030,6 +5061,7 @@ async def test_station_waits_for_missing_yaesu_port(
             )
             assert "ID;" in fake.commands
             assert server.build_public_state()["radioHealth"]["lastError"] is None
+            assert server.build_public_state()["radioHealth"].get("osError") is None
     finally:
         await fake.stop()
 

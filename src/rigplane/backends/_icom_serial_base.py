@@ -22,7 +22,7 @@ from ..audio import AudioPacket
 from ..audio.lan_stream import SYNTHETIC_RX_IDENT
 from ..core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from ..core.serial_health import SerialLinkHealth
-from ..core.serial_open import serial_open_diagnostic
+from ..core.serial_open import SerialOpenOsError, serial_open_details
 from ..exceptions import (
     AudioFormatError,
     CommandError,
@@ -357,6 +357,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # succeeds.
         self.last_error: str | None = None
         self.serial_open_error: str | None = None
+        self.serial_open_os_error: SerialOpenOsError | None = None
         # MOR-2876: set once a port open succeeds; no sibling-port search
         # before that (``_maybe_rediscover_serial_device``).
         self._has_connected_once = False
@@ -588,7 +589,7 @@ class _IcomSerialRadioBase(CoreRadio):
         try:
             await self._serial_session.connect()
         except Exception as exc:
-            diagnostic = serial_open_diagnostic(exc)
+            diagnostic, os_error = serial_open_details(exc)
             message = (
                 f"Failed to connect serial session on {self._serial_device}: {exc}"
             )
@@ -598,11 +599,13 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_recovering = False
                 self.last_error = f"Failed to connect serial session: {diagnostic}"
                 self.serial_open_error = diagnostic
+                self.serial_open_os_error = os_error
             raise ConnectionError(message) from exc
         if self._civ_epoch != attempt_epoch:
             return
         self.last_error = None
         self.serial_open_error = None
+        self.serial_open_os_error = None
         self._has_connected_once = True
 
         # A connect() over a runtime whose CI-V worker and RX pump still
@@ -690,6 +693,7 @@ class _IcomSerialRadioBase(CoreRadio):
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._advance_civ_generation("serial-disconnect")
         self.serial_open_error = None
+        self.serial_open_os_error = None
         # MOR-3436: move the owner-stop counter on EVERY teardown branch.
         # The two early returns below never reach ``CoreRadio.disconnect``
         # (which increments it itself), and the connect/soft_reconnect
@@ -784,7 +788,7 @@ class _IcomSerialRadioBase(CoreRadio):
             # MOR-3064: a retired attempt (its generation was replaced
             # underneath it) writes no state — whoever replaced the link
             # owns the connection state now.
-            diagnostic = serial_open_diagnostic(exc)
+            diagnostic, os_error = serial_open_details(exc)
             message = (
                 f"Failed to reconnect serial session on {self._serial_device}: {exc}"
             )
@@ -794,11 +798,13 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_recovering = True
                 self.last_error = f"Failed to reconnect serial session: {diagnostic}"
                 self.serial_open_error = diagnostic
+                self.serial_open_os_error = os_error
             raise ConnectionError(message) from exc
         if self._civ_epoch != attempt_epoch:
             return
         self.last_error = None
         self.serial_open_error = None
+        self.serial_open_os_error = None
         self._has_connected_once = True
 
         self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]

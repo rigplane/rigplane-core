@@ -5,7 +5,7 @@ import datetime
 import functools
 import time
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from ..core.acquisition_scheduler import resolve_available_when
@@ -1038,6 +1038,7 @@ def classify_radio_health(
 
     serial_error = getattr(radio, "serial_open_error", None)
     if isinstance(serial_error, str):
+        os_error = getattr(radio, "serial_open_os_error", None)
         return {
             "serverReachable": True,
             "radioLink": radio_link,
@@ -1045,6 +1046,7 @@ def classify_radio_health(
             "likelyCause": "radio_not_connected",
             "sinceMs": 0,
             "lastError": serial_error,
+            "osError": asdict(os_error) if os_error is not None else None,
         }
 
     if served_without_port and last_error_value is not None:
