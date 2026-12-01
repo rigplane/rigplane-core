@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.5.1rc1] — 2026-11-30
+## [3.5.1] — 2026-12-01
 
-First release candidate of 3.5.1, a stabilization release on release/3.5.x: v3.5.0 plus three fixes cherry-picked from main (#5034, #5040, #5042), nothing else.
+A stabilization release on release/3.5.x: v3.5.0 plus three fixes cherry-picked from main (#5034, #5040, #5042), nothing else.
 
 ### Fixed
 
