@@ -518,7 +518,7 @@ Stop CW sending in progress.
 async def power_control(self, on: bool) -> None
 ```
 
-Remote power on/off. Requires the radio to maintain network connectivity in standby.
+Remote power on/off (delegates to `set_powerstat()`). Requires an available control link (a live network connection for LAN or an open serial link for CI-V serial) and depends on the radio model's standby power-on support and settings.
 
 ---
 
@@ -646,12 +646,12 @@ Send an arbitrary CI-V command through the active backend transport.
 | `command` | `int` | CI-V command byte |
 | `sub` | `int \| None` | Optional sub-command byte |
 | `data` | `bytes \| None` | Optional payload data |
-| `wait_response` | `bool` | When `True`, wait for and return the parsed response frame (unless `wait_dispatch=False` on the commander queue path, which returns `None` immediately after enqueueing). When `False`, send the frame without registering a response waiter. |
+| `wait_response` | `bool` | When `True`, wait for and return the parsed response frame (unless `wait_dispatch=False` on the commander queue path, which returns `None` after enqueueing). When `False`, send the frame without registering a response waiter. |
 | `priority` | `Priority` | Commander lane priority, `NORMAL` by default; background pollers pass `Priority.BACKGROUND`. |
-| `wait_dispatch` | `bool` | When `False`, return `None` right after enqueueing instead of awaiting the commander dispatching this frame; later worker execution, response frames, and worker errors are not returned or raised to the caller. |
-| `is_current` | `Callable[[], bool] \| None` | Optional request-currency predicate, checked after the commander queue and pacing wait, right before the frame goes on the wire: when it returns `False` the frame is not sent on the wire and, when the caller is waiting for dispatch, the call raises instead. |
+| `wait_dispatch` | `bool` | On the commander queue path, when `False`, return `None` right after enqueueing instead of awaiting dispatch, response frames, or worker errors (a capped `Priority.BACKGROUND` enqueue can still raise `BackgroundSendDropped`). When no commander is present, dispatch is awaited directly regardless of `wait_dispatch`. |
+| `is_current` | `Callable[[], bool] \| None` | Optional request-currency predicate, checked before the frame goes on the wire (pre-wire refusal raises `StaleBeforeWireError` without sending) and again after submission and while waiting for the reply (post-wire staleness raises `ConnectionError`). |
 
-**Returns:** `CivFrame` with the radio's response when `wait_response=True` and the caller waits for dispatch;
+**Returns:** `CivFrame` with the radio's response when `wait_response=True` (unless `wait_dispatch=False` on the commander queue path);
 `None` when `wait_response=False` or when `wait_dispatch=False` on the commander queue path.
 
 Use `wait_response=False` for fire-and-forget writes where a later response is

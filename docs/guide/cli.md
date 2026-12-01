@@ -287,18 +287,18 @@ Available modes: `LSB`, `USB`, `AM`, `CW`, `RTTY`, `FM`, `WFM`, `CW_R`, `RTTY_R`
 
 ### `power`
 
-Get or set the RF power level (0–255).
+Get or set the RF power level. Units and supported operations depend on the selected backend and profile (for example, 0–255 on Icom CI-V, or watts on Yaesu CAT; reading requires meter support and setting requires power-control support).
 
 ```bash
 # Get current power
 rigplane --model IC-7610 power
 
-# Set power level
+# Set power level (0-255 on Icom CI-V)
 rigplane --model IC-7610 power 128
 ```
 
 !!! note "Power Scale"
-    The 0–255 value is the radio's internal representation. The mapping to actual watts depends on your radio model and mode.
+    In the Icom CI-V example above, 0–255 is the radio's normalized internal representation; the mapping to actual watts depends on your radio model and mode. Other backends (such as Yaesu CAT) use watts directly.
 
 ### `meter`
 
@@ -542,7 +542,7 @@ Key or unkey the transmitter.
 rigplane --model IC-7610 ptt on
 ```
 
-`ptt on` keys the rig and **blocks**, holding the key for as long as the command runs. Press Ctrl-C to unkey and exit; SIGTERM and SIGHUP do the same. The exit code says which one ended the hold — `130` (Ctrl-C / SIGINT), `143` (SIGTERM), `129` (SIGHUP) — while a signal arriving before the key completes skips the key entirely, so the rig never transmits.
+`ptt on` keys the rig and **blocks**, holding the key for as long as the command runs. Press Ctrl-C to unkey and exit; SIGTERM and SIGHUP do the same. The exit code says which one ended the hold — `130` (Ctrl-C / SIGINT), `143` (SIGTERM), `129` (SIGHUP) — while a signal arriving before keying begins skips the key entirely; a signal arriving while keying is in flight is followed by the release attempt.
 
 For a timed or scripted transmission, use `--for` instead of waiting on a signal:
 
@@ -567,7 +567,7 @@ Its exit code answers one question: did an unkey reach the radio?
 | `0` | An unkey reached the wire, or one was already in flight. |
 | `1` | rigplane did not get an unkey out — **the rig may still be transmitting.** |
 
-The refusal worth calling out is a busy radio. If another TX session holds a *live* lease on this rig, `ptt off` exits `1` and refuses rather than cutting that transmission off: recovering a stranded key is not the same thing as preempting somebody who is talking. Stop that session and retry. On a managed rig (the LAN Icom path) you can also wait for its max-key-down watchdog. Legacy serial/USB Icom, Yaesu CAT, and rigctld-client rigs arm no supervisor (pending MOR-1219/MOR-1190), so there is no cross-session lease to wait on, and what bounds a key there depends on which seat issued it. A key from the Web UI carries the poller's 180-second backstop (MOR-1220), which fires on its deadline whatever the rig is doing: it is cancelled by that poller's own unkey, by a re-key, or by the poller stopping — **not** by the rig being seen back in receive. A key from a `rigctld` client carries rigctld's own 180 seconds (MOR-1904), cancelled by any `rigctld` PTT write of either polarity, by the server stopping, **and** — unlike the poller's — by an observed return to receive after that key. A `ptt on --for` hold is bounded by the command, not by a watchdog: it unkeys when the hold ends or on Ctrl-C, so a hard-killed process leaves the rig keyed. And a key rigplane did not issue at all — the front panel, or another CAT application — has no bound of any kind. Nothing will time the rig out in either of those last two cases, which is exactly what `ptt off` is for.
+The refusal worth calling out is a busy radio. If another TX session holds a *live* lease on this rig, `ptt off` exits `1` and refuses rather than cutting that transmission off: recovering a stranded key is not the same thing as preempting somebody who is talking. Stop that session and retry. On a managed rig (LAN Icom, and serial Icom when composed under `web` or `station`) you can also wait for its 180-second max-key-down watchdog. Unmanaged paths (standalone CLI serial/USB Icom, Yaesu CAT, and rigctld-client) arm no supervisor, so there is no cross-session lease to wait on, and what bounds a key there depends on which seat issued it. A key from the Web UI carries the poller's 180-second backstop (MOR-1220), which fires on its deadline whatever the rig is doing: it is cancelled by that poller's own unkey, by a re-key, or by the poller stopping — **not** by the rig being seen back in receive. A key from a `rigctld` client carries rigctld's own 180 seconds (MOR-1904), cancelled by any `rigctld` PTT write of either polarity, by the server stopping, **and** — unlike the poller's — by an observed return to receive after that key. A `ptt on --for` hold unkeys when its hold timer ends or on Ctrl-C; a hard-killed host process cannot run its own release path, so on an unmanaged rig it leaves the rig keyed (a managed rig still has the runtime's max-key-down watchdog if the runtime stays alive). And a key rigplane did not issue at all — the front panel, or another CAT application — has no bound of any kind. Nothing will time the rig out in either of those last two cases, which is exactly what `ptt off` is for.
 
 !!! danger "Caution"
     Activating PTT will key your transmitter. Ensure your antenna is connected and you are authorized to transmit on the current frequency.

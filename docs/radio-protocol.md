@@ -273,10 +273,7 @@ class YaesuRadio:
 | **Dual RX** | ✅ (IC-7610) | ✅ (IC-7610) | Per model: ✅ FTX-1 (two receivers, `dual_rx` declared) · ❌ FT-991A (one receiver) |
 | **Radios** | IC-7610 | IC-7610 | FTX-1, FT-991A |
 
-Native backends only support radios with a shipped profile (external `rigctld`
-does not require a shipped native profile). The IC-7851 has a CI-V address
-entry (`0x8E`) but no native profile in 3.5.1, so RigPlane's native backends
-do not control it; see [Radio Models](api/radios.md).
+In a stock install, the bundled native profiles cover the models listed above (unless the caller supplies an explicit `RadioProfile`; external `rigctld` does not require a shipped native profile). The IC-7851 has a CI-V address entry (`0x8E`) but no bundled profile in 3.5.1; see [Radio Models](api/radios.md).
 
 ## Migration and Backward Compatibility
 
