@@ -38,7 +38,7 @@
  "configPost": {
   "IARU-R1": {
    "region": "IARU-R1",
-   "segments": 196,
+   "segments": 199,
    "status": "ok"
   },
   "IARU-R3": {
@@ -48,7 +48,7 @@
   },
   "US": {
    "region": "US",
-   "segments": 161,
+   "segments": 163,
    "status": "ok"
   }
  },
