@@ -1,4 +1,4 @@
-# Utility, Time Signals, Maritime, Aviation frequencies on HF
+# Utility and service frequencies for the panorama and VFO displays
 # Sources: ITU, NOAA, various references
 
 [meta]
@@ -415,6 +415,66 @@ end = 27_405_000
   mode = "utility"
   label = "CB"
   notes = "Citizens Band — 40 channels, AM/SSB"
+
+# ── VHF services ──
+
+[[band]]
+name = "FM broadcast"
+start = 88_000_000
+end = 108_000_000
+
+  [[band.segment]]
+  start = 88_000_000
+  end = 108_000_000
+  mode = "utility"
+  label = "WFM"
+  url = "https://docs.fcc.gov/public/attachments/FCC-83-259A1.pdf#page=2"
+
+[[band]]
+name = "Airband"
+start = 118_000_000
+end = 136_975_000
+
+  [[band.segment]]
+  start = 118_000_000
+  end = 136_975_000
+  mode = "utility"
+  label = "AIR"
+  url = "https://www.faa.gov/airports/resources/advisory_circulars/index.cfm/go/document.information/documentNumber/90-50D"
+
+[[band]]
+name = "Marine VHF"
+start = 156_025_000
+end = 162_025_000
+
+  [[band.segment]]
+  start = 156_025_000
+  end = 157_425_000
+  mode = "utility"
+  label = "MARINE"
+  url = "https://www.navcen.uscg.gov/maritime-vhf-narrowband-channels"
+
+  [[band.segment]]
+  start = 160_625_000
+  end = 162_025_000
+  mode = "utility"
+  label = "MARINE"
+  url = "https://www.navcen.uscg.gov/maritime-vhf-narrowband-channels"
+
+[[band]]
+name = "NOAA Weather Radio"
+start = 162_400_000
+end = 162_550_000
+segment = [
+  { start = 162_400_000, end = 162_400_000, mode = "utility", label = "NOAA" },
+  { start = 162_425_000, end = 162_425_000, mode = "utility", label = "NOAA" },
+  { start = 162_450_000, end = 162_450_000, mode = "utility", label = "NOAA" },
+  { start = 162_475_000, end = 162_475_000, mode = "utility", label = "NOAA" },
+  { start = 162_500_000, end = 162_500_000, mode = "utility", label = "NOAA" },
+  { start = 162_525_000, end = 162_525_000, mode = "utility", label = "NOAA" },
+  { start = 162_550_000, end = 162_550_000, mode = "utility", label = "NOAA" },
+]
+# https://www.weather.gov/fwd/radioinfo
 
 # ── Weather Fax ──
 
