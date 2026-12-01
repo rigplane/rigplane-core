@@ -245,11 +245,12 @@ class ScopeHub:
                     await source.plugin.start()
                 subscription: HubSubscription | NativeScopeSubscription
                 if isinstance(request, ScopeTarget):
-                    # SUB needs the same dual-output acquisition as a WS follow.
-                    # The follow width is context only and cannot change the view.
+                    # MAIN needs no view change. SUB acquires dual output as a WS
+                    # follow does. apply_width=False leaves the radio's span as-is.
                     if (
                         source.plugin.kind == "radio"
-                        and request.receiver
+                        and request.receiver is not None
+                        and request.receiver > 0
                         and caps.span_choices_hz
                     ):
                         await source.plugin.set_view(

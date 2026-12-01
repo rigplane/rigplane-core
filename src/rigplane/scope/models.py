@@ -164,6 +164,7 @@ class NativeFrame:
     native_width: int | None = None
     mode: NativeViewMode | None = None
     db_per_pixel: float | None = None
+    db_floor: float = 0.0
 
     def __post_init__(self) -> None:
         _receiver(self.receiver)
@@ -180,6 +181,7 @@ class NativeFrame:
             _number(self.db_per_pixel, "db_per_pixel")
             if self.db_per_pixel == 0:
                 raise ValueError("db_per_pixel must be positive")
+        _number(self.db_floor, "db_floor", -math.inf)
 
 
 @dataclass(frozen=True)

@@ -41,6 +41,7 @@ class ScopeFrame:
     pixels: bytes
     out_of_range: bool
     db_per_pixel: float | None = field(default=None, compare=False, repr=False)
+    db_floor: float = field(default=0.0, compare=False, repr=False)
 
 
 def _bcd_byte_decode(b: int) -> int:

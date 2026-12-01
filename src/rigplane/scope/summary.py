@@ -4,10 +4,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import groupby
 
-from .models import View
+from .models import NativeFrame, View
 
-# Core's hardware spectrum and waterfall renderers shift 40 steps per 60 dB.
-RENDER_DB_PER_PIXEL = 60 / 40
+# Estimate based on the frontend display adjustment (spectrumDisplayAmplitude in
+# spectrum-renderer.ts). A fixed scale preserves rankings across bands on the same radio.
+# Absolute dB values are approximate.
+ICOM_SCOPE_DB_PER_STEP_ESTIMATE = 60 / 40
 
 
 @dataclass(frozen=True)
@@ -46,22 +48,26 @@ def _peak_groups(
 
 
 def summarize_scope_bins(
-    frames: Sequence[tuple[bytes, float]], view: View, *, out_of_range: bool = False
+    frames: Sequence[NativeFrame], view: View, *, out_of_range: bool = False
 ) -> ScopeBinSummary:
-    """Average equal-width (pixels, dB per pixel) frames covering the same view."""
+    """Average equal-width native frames covering the same view."""
     if out_of_range:
         return ScopeBinSummary(None, 0, 0, (), True)
-    if not frames or not frames[0][0]:
+    if not frames or not frames[0].pixels:
         raise ValueError("an in-range summary requires at least one populated frame")
 
-    columns = zip(*(pixels for pixels, _ in frames), strict=True)
-    scales = [scale for _, scale in frames]
+    columns = zip(*(frame.pixels or b"" for frame in frames), strict=True)
+    scales = [
+        (frame.db_floor, frame.db_per_pixel or ICOM_SCOPE_DB_PER_STEP_ESTIMATE)
+        for frame in frames
+    ]
     raw_means: list[float] = []
     db_means: list[float] = []
     for column in columns:
         raw_means.append(sum(column) / len(frames))
         db_means.append(
-            sum(pixel * scale for pixel, scale in zip(column, scales)) / len(frames)
+            sum(floor + pixel * scale for pixel, (floor, scale) in zip(column, scales))
+            / len(frames)
         )
     noise_floor, db_floor = _floor(raw_means), _floor(db_means)
     levels = [value - db_floor for value in db_means]

@@ -187,11 +187,12 @@ class TestAdaptiveLevelMapperGolden:
         mapper_pixels = AdaptiveLevelMapper(inband_bins=(2, 149))
         for db in frames:
             mapper_floor, mapper_ceil = mapper_window.window(db)
-            mapper_bytes, db_per_pixel = mapper_pixels.map_with_scale(db)
+            mapped = mapper_pixels.map_with_scale(db)
             scope_floor, scope_ceil = scope._update_db_window(db)
             assert (mapper_floor, mapper_ceil) == (scope_floor, scope_ceil)
-            assert mapper_bytes == _pre_refactor_pixels(db, scope_floor, scope_ceil)
-            assert db_per_pixel == (scope_ceil - scope_floor) / 160
+            assert mapped.pixels == _pre_refactor_pixels(db, scope_floor, scope_ceil)
+            assert mapped.db_floor == scope_floor
+            assert mapped.db_per_pixel == (scope_ceil - scope_floor) / 160
 
 
 # ── Unit behaviour ───────────────────────────────────────────────────────────

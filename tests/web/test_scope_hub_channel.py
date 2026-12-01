@@ -181,15 +181,20 @@ async def test_scope_summary_returns_only_latest_geometry_at_deadline(
 
 
 @pytest.mark.timeout(5)
-async def test_scope_summary_reports_out_of_range(summary_source, summary_requests):
+async def test_scope_summary_reports_out_of_range(
+    summary_source, summary_requests, virtual_clock
+):
     server, source, _, demand = summary_source
     request, responses = summary_requests
     task = asyncio.create_task(request(server))
     await await_until(lambda: demand == [ScopeDemand(1, 1)])
+    source.feed_frame(_summary_frame())
+    await virtual_clock.elapse(0.1)
     source.feed_frame(_summary_frame(pixels=False))
     await task
     [(status, body)] = responses
     assert status == 200
+    assert body["frames"] == 0
     assert body["out_of_range"] and body["noise_floor"] is None and body["peaks"] == []
     assert demand[-1] == ScopeDemand(0, 0)
 

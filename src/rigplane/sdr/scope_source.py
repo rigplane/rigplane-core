@@ -273,6 +273,7 @@ class IqFftSource:
             frame.out_of_range or not self.frequency_in_range,
             mode="free",
             db_per_pixel=frame.db_per_pixel,
+            db_floor=frame.db_floor,
         )
         for callback in tuple(self._callbacks):
             callback(native)

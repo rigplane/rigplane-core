@@ -6,8 +6,8 @@ import asyncio
 from dataclasses import dataclass
 
 from rigplane.scope.hub import NativeScopeSubscription, ScopeHub
-from rigplane.scope.models import NativeViewMode, ScopeSample, ScopeTarget
-from rigplane.scope.summary import RENDER_DB_PER_PIXEL, summarize_scope_bins
+from rigplane.scope.models import NativeFrame, NativeViewMode, ScopeSample, ScopeTarget
+from rigplane.scope.summary import summarize_scope_bins
 
 from ..api_contract import ScopeSummaryPayload  # noqa: TID251
 
@@ -50,7 +50,7 @@ async def collect_scope_summary(
 ) -> ScopeSummaryPayload:
     loop = asyncio.get_running_loop()
     started_at = loop.time()
-    frames: list[tuple[bytes, float]] = []
+    frames: list[NativeFrame] = []
     latest: ScopeSample | None = None
     subscription: NativeScopeSubscription | None = None
     try:
@@ -74,10 +74,10 @@ async def collect_scope_summary(
                     frame.coverage != latest.frame.coverage
                     or frame.mode != latest.frame.mode
                     or frame.epoch != latest.frame.epoch
-                    or len(frame.pixels) != len(frames[-1][0])
+                    or len(frame.pixels) != len(latest.frame.pixels or b"")
                 ):
                     frames.clear()
-                frames.append((frame.pixels, frame.db_per_pixel or RENDER_DB_PER_PIXEL))
+                frames.append(frame)
                 latest = sample
     except TimeoutError:
         if latest is None:
@@ -101,7 +101,7 @@ async def collect_scope_summary(
         center_hz=(view.start_hz + view.end_hz) / 2,
         span_hz=view.end_hz - view.start_hz,
         mode=mode,
-        frames=len(frames) or 1,
+        frames=len(frames),
         age_ms=round((loop.time() - latest.received_at) * 1000),
         level_unit="relative",
         noise_floor=summary.noise_floor,

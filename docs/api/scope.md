@@ -189,16 +189,19 @@ confirm the requested band. A geometry change restarts the averaging window.
 At the deadline, the response can contain fewer frames than requested.
 
 `level_unit` is `"relative"`. `noise_floor` is the 20th percentile of the
-per-bin mean in source units. Peak levels use each FFT frame's adaptive
-dB-per-pixel scale. For Icom hardware the estimate follows the existing
-spectrum renderer's reference shift (60 dB per 40 pixel steps, or 1.5 dB
-per step). These are relative levels above the averaged floor.
+per-bin mean in source units. For FFT sources, each frame's adaptive dB
+offset and scale convert its bins to dB before averaging. Peak levels are
+relative to the floor of the averaged bins. For Icom hardware,
+`ICOM_SCOPE_DB_PER_STEP_ESTIMATE` uses 1.5 dB per step, based on the frontend
+display adjustment (`spectrum-renderer.ts: spectrumDisplayAmplitude`).
+The fixed scale preserves relative-level rankings across bands on the
+same radio. Absolute dB values are approximate.
 `signals_over_6db` and `signals_over_12db` count contiguous runs at or above
 each threshold. `peaks` lists up to eight strongest 6 dB runs in descending
 order, each with `freq_hz` at the maximum bin's centre,
 `level_db_over_floor` rounded to one decimal, and `width_hz` across the run.
 The response contains no raw bins. An `out_of_range` frame returns a null
-floor, zero signal counts, and an empty peak list.
+floor, zero frames used, zero signal counts, and an empty peak list.
 
 Errors use the usual JSON shape. Invalid parameters return 400, an
 unavailable scope returns 404 `scope_unavailable`, and a deadline without
