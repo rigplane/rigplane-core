@@ -132,18 +132,11 @@ class FrontendRuntime {
     // TX audio failures reach the operator through the existing notification
     // bus; lib/audio must not import transport directly
     // (radio-authority/structural-boundary), so the sink is injected here.
-    const operatorNotifier = (
-      level: 'info' | 'warning' | 'error',
-      message: string,
-      code: string,
-      params?: Record<string, string | number>,
-    ) => (
+    audioManager.setOperatorNotifier((level, message, code, params) => (
       params
         ? transport.emitLocalNotification(level, message, code, params)
         : transport.emitLocalNotification(level, message, code)
-    );
-    audioManager.setOperatorNotifier(operatorNotifier);
-    scopeController.setOperatorNotifier?.(operatorNotifier);
+    ));
 
     presentationResources.configure('hardware-scope', {
       available: false,
