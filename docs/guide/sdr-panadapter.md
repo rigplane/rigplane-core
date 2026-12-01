@@ -8,9 +8,10 @@ RigPlane can drive the spectrum display (`/api/v1/scope`) from a
 software-defined radio instead of the radio's built-in scope: a panadapter
 that follows the VFO as you tune, freezes while you transmit, and falls back
 to the hardware scope (or the audio FFT) if the SDR stops producing frames.
-The SDR path is built on SoapySDR's `remote` driver — RigPlane never loads
-local SDR device drivers itself. An RTL-SDR works today; any
-SoapySDR-supported receiver reachable through a SoapySDR server should work.
+The documented SDR configuration is remote-only: RigPlane talks to a
+SoapySDR server over SoapySDR's `remote` driver and never loads local SDR
+device drivers itself. An RTL-SDR works today; any SoapySDR-supported
+receiver reachable through a SoapySDR server should work.
 
 ## Quick start
 
@@ -21,9 +22,12 @@ that server over the `remote` driver — on a Station with the SDR attached, or
 on a desktop with the SDR plugged in locally, the server is on loopback:
 
 ```bash
-rigplane web --host 192.168.1.50 \
+rigplane --model IC-7610 --host 192.168.1.50 web \
   --sdr-device driver=remote,remote=127.0.0.1
 ```
+
+(Radio connection flags — `--model`, `--host` — go before `web`.
+`--listen` after `web` sets only the web server's own bind address.)
 
 With `--sdr-device` given, the spectrum display prefers the SDR while its
 frames flow. `--scope-source` (`auto`/`hardware`/`sdr`/`audio_fft`) picks the
@@ -109,5 +113,7 @@ core keeps them out of its own process: the RTL-SDR stack runs only inside the
 SoapySDR server you start next to the hardware, and RigPlane speaks the
 BSD-licensed `remote` protocol to it. Before SoapySDR is first imported, RigPlane
 restricts the module search path so only the `remote` module can load
-(`runtime.py: apply_remote_only_env`); when the remote module cannot be found, a
-warning is logged and no restriction is applied.
+(`runtime.py: apply_remote_only_env`) — unless you already set
+`SOAPY_SDR_PLUGIN_PATH` yourself, which takes precedence and leaves the
+search path alone. When the remote module cannot be found, a warning is
+logged and no restriction is applied.

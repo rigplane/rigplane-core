@@ -169,6 +169,10 @@ towards usable pixel delivery. See `qa/bench/dogfood/scope_fps.py: collect`.
 
 ## Numeric scope summary
 
+**Added in 3.6.0 (not yet released)** — absent from v3.5.1. Everything in
+this section (the endpoint, its query parameters, the response schema and
+the error contract below) describes `main` only.
+
 `GET /api/v1/scope/summary` samples the configured scope source at its native
 view and resolution. It uses the same application access rules as other API
 reads. It starts the source when needed and releases its demand when done.
@@ -280,7 +284,7 @@ Most users should use `radio.on_scope_data()` (on the `Radio` returned by `creat
 
 ## Scope Command Builders
 
-Low-level CI-V command builders for scope control. All take a required `to_addr` and an optional `from_addr`.
+Low-level CI-V command builders for scope control. All take a required `to_addr`, an optional `from_addr`, and a required keyword-only `cmd_map` (see [Commands](commands.md) for the contract).
 
 | Function | CI-V | Description |
 |----------|------|-------------|
@@ -290,7 +294,7 @@ Low-level CI-V command builders for scope control. All take a required `to_addr`
 | `scope_main_sub(receiver)` | `0x27 0x12` | Select scope receiver (0=MAIN, 1=SUB) |
 | `scope_single_dual(dual)` | `0x27 0x13` | Single/dual scope mode |
 | `scope_set_mode(mode)` | `0x27 0x14` | Set scope mode (0–3) |
-| `scope_set_span(span, presets=...)` | `0x27 0x15` | Set scope span: an index into `presets`, the radio's declared span table (`RadioProfile.scope_span_presets_hz`) |
+| `scope_set_span(span, presets, ...)` | `0x27 0x15` | Set scope span: an index into the required `presets`, the radio's declared span table (`RadioProfile.scope_span_presets_hz`) |
 | `scope_set_edge(edge)` | `0x27 0x16` | Set scope edge (1–4) |
 | `scope_set_hold(on)` | `0x27 0x17` | Scope hold on/off |
 | `scope_set_ref(ref)` | `0x27 0x19` | Set reference level in dB (-30.0 to +10.0) |
@@ -386,7 +390,7 @@ Combined image: spectrum on top, waterfall below.
 
 **`grayscale`** — black (noise) → white (max)
 
-Custom themes can be added to `scope_render.THEMES` dict with anchor points for linear interpolation.
+Custom themes are `_ThemeSpec` mappings (`background`, `spectrum_line`, `grid`, `label_color` RGB tuples plus a 161-entry `colormap` list, built from anchor points with linear interpolation) added to the `scope_render.THEMES` dict.
 
 ## SDK lifecycle
 

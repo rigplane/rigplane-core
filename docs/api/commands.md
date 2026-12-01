@@ -129,37 +129,37 @@ full contract.
 ### Frequency
 
 ```python
-get_frequency(to_addr=0x98, cmd_map=cmd_map) -> bytes
-set_frequency(freq_hz: int, to_addr=0x98, cmd_map=cmd_map) -> bytes
+get_frequency(to_addr, cmd_map=cmd_map) -> bytes
+set_frequency(freq_hz: int, to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ### Mode
 
 ```python
-get_mode(to_addr=0x98, cmd_map=cmd_map) -> bytes
-set_mode(mode: Mode, filter_width: int | None = None, *, to_addr=0x98, cmd_map=cmd_map) -> bytes
+get_mode(to_addr, cmd_map=cmd_map) -> bytes
+set_mode(mode: Mode, filter_width: int | None = None, *, to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ### RF Power
 
 ```python
-get_rf_power(to_addr=0x98, cmd_map=cmd_map) -> bytes
-set_rf_power(level: int, to_addr=0x98, cmd_map=cmd_map) -> bytes
+get_rf_power(to_addr, cmd_map=cmd_map) -> bytes
+set_rf_power(level: int, to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ### Meters
 
 ```python
-get_s_meter(to_addr=0x98, cmd_map=cmd_map) -> bytes
-get_swr(to_addr=0x98, cmd_map=cmd_map) -> bytes
-get_alc(to_addr=0x98, cmd_map=cmd_map) -> bytes
+get_s_meter(to_addr, cmd_map=cmd_map) -> bytes
+get_swr(to_addr, cmd_map=cmd_map) -> bytes
+get_alc(to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ### PTT
 
 ```python
-ptt_on(to_addr=0x98, cmd_map=cmd_map) -> bytes
-ptt_off(to_addr=0x98, cmd_map=cmd_map) -> bytes
+ptt_on(to_addr, cmd_map=cmd_map) -> bytes
+ptt_off(to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ### VFO
@@ -168,33 +168,40 @@ ptt_off(to_addr=0x98, cmd_map=cmd_map) -> bytes
 # ``code`` is the rig's selector byte, from the profile's
 # ``[vfo] main_select`` / ``sub_select`` — this builder holds no
 # name-to-byte table. ``radio.py: CoreRadio._set_vfo_wire`` resolves it.
-select_vfo(code: int, *, to_addr=0x98, cmd_map=cmd_map) -> bytes
-set_split(on: bool, to_addr=0x98, cmd_map=cmd_map) -> bytes
+# ``select_vfo`` is a backward-compat alias of ``set_vfo``.
+set_vfo(code: int, *, to_addr, cmd_map=cmd_map) -> bytes
+set_split(on: bool, to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ### RF Controls (Command29-aware)
 
-All RF control commands use `build_cmd29_frame()` for dual-receiver compatibility.
+The RF-control builders take a keyword-only `command29: bool = True` flag:
+with the default the frame is Command29-wrapped (dual-receiver radios such
+as the IC-7610). Callers pass `command29=False` when the profile does not
+declare Command29 for that command, and the builder then emits a plain CI-V
+frame instead. `runtime/radio.py: CoreRadio` resolves the flag per command
+from the connected profile (`profile.supports_cmd29(...)`) and passes the
+result through.
 
 ```python
 # Frame builder for Command29-wrapped commands
 build_cmd29_frame(to_addr, from_addr, command, sub=None, data=None, receiver=RECEIVER_MAIN) -> bytes
 
 # Attenuator
-get_attenuator(to_addr=0x98, receiver=RECEIVER_MAIN, cmd_map=cmd_map) -> bytes
-set_attenuator_level(db: int, to_addr=0x98, receiver=RECEIVER_MAIN, cmd_map=cmd_map) -> bytes
+get_attenuator(to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+set_attenuator_level(db: int, to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
 # No set_attenuator(bool) builder at this layer (MOR-2086): a command
 # builder cannot see the profile, so it cannot resolve on/off to a valid
 # dB value. Use runtime/radio.py: CoreRadio.set_attenuator instead, which
 # resolves against the connected profile's declared values.
 
 # Preamp
-get_preamp(to_addr=0x98, receiver=RECEIVER_MAIN, cmd_map=cmd_map) -> bytes
-set_preamp(level: int = 1, *, to_addr=0x98, receiver=RECEIVER_MAIN, cmd_map=cmd_map) -> bytes
+get_preamp(to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+set_preamp(level: int = 1, *, to_addr, receiver=RECEIVER_MAIN, command29=True, cmd_map=cmd_map) -> bytes
 
 # DIGI-SEL
-get_digisel(to_addr=0x98, receiver=RECEIVER_MAIN, cmd_map=cmd_map) -> bytes
-set_digisel(on: bool, to_addr=0x98, receiver=RECEIVER_MAIN, cmd_map=cmd_map) -> bytes
+get_digisel(to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+set_digisel(on: bool, to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
 ```
 
 Constants: `RECEIVER_MAIN = 0x00`, `RECEIVER_SUB = 0x01`
@@ -202,15 +209,15 @@ Constants: `RECEIVER_MAIN = 0x00`, `RECEIVER_SUB = 0x01`
 ### CW
 
 ```python
-send_cw(text: str, to_addr=0x98, cmd_map=cmd_map) -> list[bytes]  # Returns multiple frames
-stop_cw(to_addr=0x98, cmd_map=cmd_map) -> bytes
+send_cw(text: str, to_addr, cmd_map=cmd_map) -> list[bytes]  # Returns multiple frames
+stop_cw(to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ### Power Control
 
 ```python
-power_on(to_addr=0x98, cmd_map=cmd_map) -> bytes
-power_off(to_addr=0x98, cmd_map=cmd_map) -> bytes
+power_on(to_addr, cmd_map=cmd_map) -> bytes
+power_off(to_addr, cmd_map=cmd_map) -> bytes
 ```
 
 ## Response Parsers

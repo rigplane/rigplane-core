@@ -44,7 +44,8 @@ cp -n rigs/ftx1.toml rigs/ft710.toml      # for Yaesu CAT (example target)
 #    keys profiles by that model name, so a copy that still claims the
 #    donor's model does not add a new radio.
 # 3. Update [capabilities] to match your radio
-# 4. Update [commands] (CI-V radios) or leave empty (Kenwood/Yaesu CAT)
+# 4. Update [commands]: wire bytes for CI-V radios, `{ cat = { read/write/parse } }`
+#    CAT bindings for Kenwood/Yaesu CAT (see rigs/tx500.toml and rigs/ftx1.toml)
 # 5. Add [controls], [meters], [[rules]] as needed
 # 6. Run the loader tests
 uv run pytest tests/test_rig_loader.py tests/test_rig_multi_vendor.py -v
@@ -223,7 +224,8 @@ equal = [0xB1]
 
 ### `[commands]` — Wire Bytes
 
-Required for CI-V radios. Optional (may be empty) for Kenwood/Yaesu CAT:
+Required for CI-V radios. Kenwood/Yaesu CAT profiles declare CAT command
+bindings in the same table instead of leaving it empty:
 
 ```toml
 [commands]
@@ -236,7 +238,14 @@ get_af_level = [0x14, 0x01]
 # Model-specific differences
 ```
 
-For Kenwood/Yaesu radios, commands are handled by the protocol adapter, not CI-V bytes.
+```toml
+# Kenwood/Yaesu CAT binding (see rigs/tx500.toml, rigs/ftx1.toml)
+[commands]
+get_freq = { cat = { read = "FA;", parse = "FA{freq:011d};" } }
+set_freq = { cat = { write = "FA{freq:011d};" } }
+```
+
+CAT bindings use `{ cat = { read/write/parse } }` entries, not CI-V bytes.
 
 ### Other Sections
 

@@ -14,7 +14,7 @@ Client                                          Radio
   │──── Are You There (0x03) ────────────────────>│
   │<─── I Am Here (0x04) ─────────────────────────│
   │──── Are You Ready (0x06) ────────────────────>│
-  │<─── I Am Ready (0x06) ────────────────────────│
+  │<─── I Am Ready (0x06, optional) ───────────────│
   │                                               │
   │──── Login (0x80 bytes) ──────────────────────>│
   │<─── Auth Response (0x60 bytes) ───────────────│
@@ -37,6 +37,8 @@ Client                                          Radio
 ## Phase 1: Discovery
 
 The client sends **"Are You There"** (type `0x03`) packets until the radio responds with **"I Am Here"** (type `0x04`). This exchange establishes the radio's connection ID.
+
+The client then sends **"Are You Ready"** (type `0x06`) and waits briefly for the echo. Some radios never send an explicit reply: the transport proceeds after the bounded wait either way.
 
 ```python
 # Automatic — handled by IcomTransport.connect()
@@ -109,6 +111,11 @@ Clean disconnect sends:
 1. **OpenClose(close)** on the CI-V port
 2. **Disconnect** control packet on the control port
 3. UDP sockets are closed
+
+The guaranteed-release path additionally sends a **token-remove** so the radio
+frees the session even when the disconnect sequence never completed
+(`release` in `runtime/_control_phase.py`: token-remove, then close, then
+sockets — unconditional, so a partially-claimed session is still freed).
 
 ```python
 # Automatic with context manager

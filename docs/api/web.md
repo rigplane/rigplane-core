@@ -260,6 +260,7 @@ wire frames used by WebSockets:
 | `scope-text` | ordered, reliable | text only | Attach frame, ack and JSON frames of `/api/v1/scope` |
 | `audio` | unordered, `maxRetransmits=0` | binary only | Binary audio frames of `/api/v1/audio` |
 | `audio-text` | ordered, reliable | text only | Attach frame, ack and JSON frames (`audio_start`, ...) of `/api/v1/audio` |
+| `rigctl` | ordered, reliable | text and binary | rigctld command lines and replies of `/api/v1/rigctl`; attach ack waits for rigctld admission |
 
 The set is the typed contract `DATA_CHANNELS` (`rigplane.DataChannelSpec`),
 also published as `data_channels` in the browser wire contract
@@ -1447,8 +1448,8 @@ Notable fields:
 | `receivers` | `int` | Receiver count from active profile |
 | `modeFamilies` | `object` | Profile `[modes] families`: family name -> mode names, e.g. `{"cw": ["CW-U", "CW-L"]}`. `{}` when the profile declares none. Also in `/api/v1/info` `capabilities`. Use it instead of guessing a radio's CW mode names. |
 | `vfoScheme` | `"ab"` \| `"main_sub"` \| `"ab_shared"` \| `"single"` | VFO label scheme |
-| `powerOnByCommand` | `"from_standby"` \| `"unsupported"` | Whether a power-on command turns the radio back on over the active connection's transport (profile `[power].power_on_by_command`; `unsupported` for a rigctld or unknown backend). `from_standby`: it does, but only from standby: the radio must still be powered and its control link (USB serial port, LAN server) still up after power-off; on radios with a "Power OFF Setting (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB as well as LAN, also needs that menu set to Standby. `unsupported`: the radio cannot be turned back on by command reliably, or it is not proven (IC-7300 over USB: two bench power cycles passed, but after a later power-off Windows lost USB enumeration of the radio until the cable was replugged). The `from_standby` values (IC-7610, IC-905, IC-9700) are from Icom documentation, not bench-proven. This differs from `powerOnCommand`, which only says the profile binds a power-on command, not that it brings a powered-off radio back. More values may be added: a client must treat a value it does not know as `unsupported` and must not fail on it |
-| `powerOnByCommandByTransport` | `{"serial": string, "lan": string}` | The same value for each transport (`unsupported` for a transport the radio does not have), so a client can tell what another connection would allow. Same values and the same rule for unknown values as `powerOnByCommand` |
+| `powerOnByCommand` | `"from_standby"` \| `"unsupported"` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1 (which has only the separate `powerOnCommand` field saying the profile binds a power-on command, not that it brings a powered-off radio back). Whether a power-on command turns the radio back on over the active connection's transport (profile `[power].power_on_by_command`; `unsupported` for a rigctld or unknown backend). `from_standby`: it does, but only from standby: the radio must still be powered and its control link (USB serial port, LAN server) still up after power-off; on radios with a "Power OFF Setting (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB as well as LAN, also needs that menu set to Standby. `unsupported`: the radio cannot be turned back on by command reliably, or it is not proven (IC-7300 over USB: two bench power cycles passed, but after a later power-off Windows lost USB enumeration of the radio until the cable was replugged). The `from_standby` values (IC-7610, IC-905, IC-9700) are from Icom documentation, not bench-proven. More values may be added: a client must treat a value it does not know as `unsupported` and must not fail on it |
+| `powerOnByCommandByTransport` | `{"serial": string, "lan": string}` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1. The same value for each transport (`unsupported` for a transport the radio does not have), so a client can tell what another connection would allow. Same values and the same rule for unknown values as `powerOnByCommand` |
 | `freqRanges[].bands[].bsrCode` | `int` (optional) | Band Stack Register code for `set_band` |
 | `maxPowerW` | `int` (optional) | The profile's flat rated maximum TX power in watts (`[power].max_watts`): the base the per-band `txBands[].maxPowerW` rows are compared with. Absent when the profile declares none. Also in `/api/v1/info` `capabilities` |
 | `txBands[].maxPowerW` | `int` (optional) | Rated maximum TX power of that band in watts (profile band row `max_power_w`), never above `maxPowerW`. The RF power slider follows the band the active receiver is on, by `powerUnit`: `raw_255` keeps the full range and labels the level in watts (level x band maximum); `watts` scales the range to the band maximum over the flat `maxPowerW`. Full range and a percent label when no band declares a maximum, `powerUnit` is absent or the frequency is unknown. It is display data only: a power value that is sent is never clamped or rescaled by it |
@@ -1532,7 +1533,7 @@ v2 binary format.
 | Path | Direction | Payload |
 |------|-----------|---------|
 | `/api/v1/ws` | bi-directional | JSON commands/events/state updates |
-| `/api/v1/scope` | server -> client | Binary scope frames |
+| `/api/v1/scope` | bi-directional | JSON subscribe/unsubscribe/pong client frames, binary scope frames from the server |
 | `/api/v1/audio` | bi-directional | JSON control + binary audio frames |
 
 The optional gated WebRTC transport uses `control`, `scope`, and `audio`

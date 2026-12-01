@@ -91,10 +91,12 @@ finally:
 def connected(self) -> bool
 ```
 
-Whether the radio session is connected at transport level.
+Whether the radio session is connected over a healthy CI-V transport.
 
-`connected` does **not** guarantee CI-V stream freshness. Use `radio_ready` for
-operation readiness.
+`connected` is `False` unless the session state is connected, a CI-V transport
+exists, and the transport has not crossed the consecutive UDP-error threshold
+(transient errors alone do not flip it). It still does **not** guarantee CI-V
+stream freshness. Use `radio_ready` for operation readiness.
 
 ### `radio_ready`
 
@@ -398,21 +400,25 @@ Enable or disable split mode (TX on VFO B, RX on VFO A).
 
 ## Attenuator & Preamp
 
-All attenuator and preamp methods use **Command29 framing** for dual-receiver
-radio compatibility (IC-7610). The `receiver` parameter defaults to `RECEIVER_MAIN` (0).
+Command29 framing is used only when the connected profile declares it
+(`profile.supports_cmd29(...)` per command); otherwise the same reads and
+writes go out as plain CI-V frames. The `receiver` parameter defaults to
+`RECEIVER_MAIN` (0).
 
 ### `get_attenuator_level()`
 
 ```python
-async def get_attenuator_level(self, receiver: int = RECEIVER_MAIN) -> int
+async def get_attenuator_level(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> int
 ```
 
-Read attenuator level in dB (0, 3, 6, ..., 45).
+Read attenuator level in dB (0, 3, 6, ..., 45). Unless `strict` is set, a
+timeout or an empty reply falls back to the setter-written mirror value
+instead of raising.
 
 ### `get_attenuator()`
 
 ```python
-async def get_attenuator(self, receiver: int = RECEIVER_MAIN) -> bool
+async def get_attenuator(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> bool
 ```
 
 Read attenuator state as boolean (compatibility wrapper).
@@ -447,10 +453,11 @@ attenuator values at all.
 ### `get_preamp()`
 
 ```python
-async def get_preamp(self, receiver: int = RECEIVER_MAIN) -> int
+async def get_preamp(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> int
 ```
 
-Read preamp level.
+Read preamp level. Unless `strict` is set, a timeout or an empty reply falls
+back to the setter-written mirror value instead of raising.
 
 ### `set_preamp()`
 
@@ -559,7 +566,10 @@ async def enable_scope(
 ) -> None
 ```
 
-Enable scope display and data output on the radio. Sends CI-V `0x27 0x10 0x01` (scope on) and `0x27 0x11 0x01` (data output on).
+Acquire SDK scope demand through the shared acknowledged scope session: the
+session turns the radio's scope display and waveform output on, and with the
+default `VERIFY` policy `enable_scope()` waits (up to `timeout` seconds) for
+the first scope data before returning.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -567,8 +577,7 @@ Enable scope display and data output on the radio. Sends CI-V `0x27 0x10 0x01` (
 | `policy` | `ScopeCompletionPolicy \| str` | `VERIFY` | Completion policy (strict, fast, verify) |
 | `timeout` | `float` | `5.0` | Verification timeout in seconds |
 
-**Raises:** `CommandError` if the radio rejects the command (strict policy);
-`TimeoutError` if verification times out (verify policy).
+**Raises:** `TimeoutError` if verification times out (verify policy).
 
 ### `disable_scope()`
 
@@ -578,9 +587,8 @@ async def disable_scope(
 ) -> None
 ```
 
-Disable scope data output. Sends CI-V `0x27 0x11 0x00`.
-
-**Raises:** `CommandError` if the radio rejects the command.
+Release the SDK scope demand and restore the pre-session scope settings
+through the shared scope session.
 
 ### `ScopeFrame`
 

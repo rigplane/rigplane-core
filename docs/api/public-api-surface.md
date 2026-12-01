@@ -286,10 +286,13 @@ Level requests in MUTE are refused; mode changes remain available.
 Mode changes retain the UI's mute/unmute and resource-demand behavior;
 these booleans do not acknowledge radio completion.
 
-`getPanoramaSnapshot(options?)` was added within v3 without a version change,
-so an extension feature-detects it (`typeof host.getPanoramaSnapshot ===
-'function'`). It serves a local extension (for example a Pro panel) that
-needs a picture of the panorama. It resolves to `{ blob, width, height,
+**Added in 3.6.0 (not yet released)** — absent from v3.5.1. The method below
+exists on `main` only; an extension must feature-detect it
+(`typeof host.getPanoramaSnapshot === 'function'`) and must not assume the
+v3 API number implies it.
+
+`getPanoramaSnapshot(options?)` serves a local extension (for example a Pro
+panel) that needs a picture of the panorama. It resolves to `{ blob, width, height,
 capturedAt, receiver? }`: the spectrum pane above the waterfall at their
 on-screen proportions, scaled down to `options.maxWidth` (default 1024, never
 upscaled) and encoded as `options.format` (`image/jpeg`, the default, or
@@ -413,7 +416,8 @@ without a major version.
   (`ClientChannelParams.to_attach_frame` / `from_attach_frame`,
   `ChannelAttachedAck.encode` / `from_frame`, `ChannelKind`); the K5
   data-channel set (`DATA_CHANNELS` of `DataChannelSpec`, `DataChannelLabel`:
-  `control`, `api`, `scope`, `scope-text`, `audio`, `audio-text`); the
+  `control`, `api`, `scope`, `scope-text`, `audio`, `audio-text`, `rigctl`
+  — `rigctl` is ordered and reliable, like `control` and `api`); the
   answerer's ICE gathering policy (`IceServer`, `IceGatheringPolicy`,
   `GATHER_TIMEOUT_S`, `install_ice_gathering_policy`,
   `apply_ice_gathering_policy`); the answerer HTTP contract of

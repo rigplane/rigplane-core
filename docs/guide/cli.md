@@ -126,13 +126,13 @@ rigplane --model IC-7610 --backend lan status
 rigplane --backend serial --model IC-7610 status
 
 # Explicit port (--backend serial is inferred)
-rigplane --serial-port /dev/tty.usbmodem-IC7610 --model IC-7610 status
+rigplane --serial-port /dev/cu.usbserial-XXXX --model IC-7610 status
 ```
 
 Set via environment variable to avoid repeating:
 
 ```bash
-export ICOM_SERIAL_DEVICE=/dev/tty.usbmodem-IC7610
+export ICOM_SERIAL_DEVICE=/dev/cu.usbserial-XXXX
 rigplane --model IC-7610 status    # auto-infers --backend serial
 ```
 
@@ -140,8 +140,8 @@ rigplane --model IC-7610 status    # auto-infers --backend serial
 
 ```bash
 # The FTX-1 profile selects the Yaesu CAT backend (--backend yaesu-cat does the same)
-rigplane --model FTX-1 --serial-port /dev/tty.usbserial-FTX1 status
-rigplane --model FTX-1 --serial-port /dev/tty.usbserial-FTX1 freq
+rigplane --model FTX-1 --serial-port /dev/cu.usbserial-XXXX status
+rigplane --model FTX-1 --serial-port /dev/cu.usbserial-XXXX freq
 ```
 
 ### External rigctld backend
@@ -179,7 +179,7 @@ rigplane --list-audio-devices
 rigplane --list-audio-devices --json
 
 # Specify explicit devices
-rigplane --backend serial --model IC-7610 --serial-port /dev/tty.usbmodem-IC7610 \
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXX \
     --rx-device "IC-7610 USB Audio" \
     --tx-device "IC-7610 USB Audio" \
     audio rx --out rx.wav --seconds 10
@@ -345,21 +345,25 @@ JSON output example:
 {
   "supported_codecs": [
     {"name": "ULAW_1CH", "value": 1},
-    {"name": "PCM_1CH_8BIT", "value": 2}
+    {"name": "PCM_1CH_8BIT", "value": 2},
+    {"name": "PCM_1CH_16BIT", "value": 4},
+    {"name": "PCM_2CH_8BIT", "value": 8},
+    {"name": "PCM_2CH_16BIT", "value": 16},
+    {"name": "ULAW_2CH", "value": 32},
+    {"name": "OPUS_1CH", "value": 64},
+    {"name": "OPUS_2CH", "value": 65}
   ],
   "supported_sample_rates_hz": [8000, 16000, 24000, 48000],
   "supported_channels": [1, 2],
-  "default_codec": {"name": "PCM_1CH_16BIT", "value": 4},
+  "default_codec": {"name": "PCM_2CH_16BIT", "value": 16},
   "default_sample_rate_hz": 48000,
-  "default_channels": 1,
-  "runtime_stats": {
-    "active": false,
-    "state": "idle",
-    "packet_loss_percent": 0.0,
-    "reorder_depth_ema_ms": 0.0
-  }
+  "default_channels": 2
 }
 ```
+
+With `--stats` the payload gains a `runtime_stats` object — the full
+`AudioStats` snapshot (`active`, `state`, packet counters, loss and jitter
+figures), zeroed while the stream is idle.
 
 ### `audio rx`
 
@@ -573,7 +577,7 @@ The refusal worth calling out is a busy radio. If another TX session holds a *li
 Send CW text via the radio's built-in keyer.
 
 ```bash
-rigplane --model IC-7610 cw "CQ CQ DE KN4KYD K"
+rigplane --model IC-7610 cw "CQ CQ DE N0CALL K"
 ```
 
 ### `power-on` / `power-off`
@@ -613,9 +617,9 @@ Found 3 radios with 3 connection methods:
 192.168.1.50:
   • LAN: 192.168.1.50
 IC-7610:
-  • Serial: /dev/cu.usbserial-11320 (19200 baud)
+  • Serial: /dev/cu.usbserial-XXXX (19200 baud)
 IC-705:
-  • Serial: /dev/cu.usbserial-54321 (115200 baud)
+  • Serial: /dev/cu.usbserial-XXXX (115200 baud)
 ```
 
 | Flag | Default | Description |
@@ -756,10 +760,13 @@ IC-705      Icom IC-705      LAN, USB CI-V  lan, serial                   icom_i
 IC-7300     Icom IC-7300     USB CI-V       serial                        icom_ic7300
 IC-7300MK2  Icom IC-7300MK2  LAN, USB CI-V  lan, serial                   icom_ic7300mk2
 IC-7610     Icom IC-7610     LAN, USB CI-V  lan, serial                   icom_ic7610
+IC-905      Icom IC-905      LAN, USB CI-V  lan, serial                   icom_ic905
 IC-9700     Icom IC-9700     LAN, USB CI-V  lan, serial                   icom_ic9700
 TX-500      Lab599 TX-500    USB CAT        profile only, no backend yet  lab599_tx500
+G7250       Xiegu G7250      LAN, USB CI-V  lan, serial                   xiegu_g7250
 X6100       Xiegu X6100      USB CI-V       profile only, no backend yet  xiegu_x6100
 X6200       Xiegu X6200      USB CI-V       serial                        xiegu_x6200
+FT-991A     Yaesu FT-991A    USB CAT        yaesu-cat                     yaesu_ft991a
 FTX-1       Yaesu FTX-1      USB CAT        yaesu-cat                     yaesu_ftx1
 Matching is case-insensitive; the profile id (last column) also works.
 ```
@@ -1020,9 +1027,9 @@ test -f /var/run/rigplane.pid && ps -p $(cat /var/run/rigplane.pid)
 If `ICOM_PID_FILE` is unset or empty, no PID file is written. This avoids PID-file conflicts between instances or in tests.
 
 !!! warning "One RigPlane server per radio"
-    Run exactly one RigPlane server per radio. An Icom radio accepts a single LAN remote-control session. Measured on an IC-7610: while one server holds the session, a second server started on the same computer is refused with `error=0xFFFFFFFF`, and about 90 seconds after that login the radio also drops the first server's session; a second server started on another computer is refused with `error=0xFDFFFFFF`, and the first session keeps running. With systemd, enable one unit per radio.
+    Run exactly one RigPlane server per radio. An Icom radio accepts a single LAN remote-control session. While one server holds the session, a second server started on the same computer is refused with `error=0xFFFFFFFF`, and about 90 seconds after that login the radio also drops the first server's session; a second server started on another computer is refused with `error=0xFDFFFFFF`, and the first session keeps running. With systemd, enable one unit per radio.
 
-    On an IC-7610, a server that starts on a computer where another client already holds the radio's session is refused with `error=0xFFFFFFFF`. It keeps retrying, and stops with `radio busy: another client holds the session` (followed by a hint) and exit code 3, when its first attempt that starts at or after 90 s from the start of its first refused attempt is refused again (`runtime/_control_phase.py`: `ControlPhaseRuntime.STARTUP_BUSY_LIVE_HOLDER_AFTER_S`; the exit code comes from `RadioSessionHeldError` in `cli/__init__.py`: `_run`). The radio drops the existing session about 90 s after the starting server's first login, so in the IC-7610 measurement that last attempt landed within about a second of the drop. If the attempt falls between the drop and the existing client's reconnect, the starting server takes the session; on an IC-7610 on 2026-10-12 the existing client reconnected about 1 s before the starting server's attempt. Only a same-computer client outside RigPlane's single-instance lock is exposed to this: another LAN remote-control program, a RigPlane server under a different user account (the lock lives in the per-user cache directory: `cli/_instance_guard.py`: `lock_file_for_identity`), or a RigPlane server that names the radio by a different host or control port, since the lock matches on host and port. A second server under the same user account that names the radio the same way is refused before it logs in (finding the radio by discovery sends only a discovery broadcast, not a login). In the measurement across computers the first session kept running, so this window did not arise.
+    A server that starts on a computer where another client already holds the radio's session is refused with `error=0xFFFFFFFF`. It keeps retrying, and stops with `radio busy: another client holds the session` (followed by a hint) and exit code 3, when its first attempt that starts at or after 90 s from the start of its first refused attempt is refused again (`runtime/_control_phase.py`: `ControlPhaseRuntime.STARTUP_BUSY_LIVE_HOLDER_AFTER_S`; the exit code comes from `RadioSessionHeldError` in `cli/__init__.py`: `_run`). The radio drops the existing session about 90 s after the starting server's first login. If a retry attempt falls between the drop and the existing client's reconnect, the starting server takes the session. Only a same-computer client outside RigPlane's single-instance lock is exposed to this: another LAN remote-control program, a RigPlane server under a different user account (the lock lives in the per-user cache directory: `cli/_instance_guard.py`: `lock_file_for_identity`), or a RigPlane server that names the radio by a different host or control port, since the lock matches on host and port. A second server under the same user account that names the radio the same way is refused before it logs in (finding the radio by discovery sends only a discovery broadcast, not a login).
 
     On an IC-9700 with two enabled units, the two servers produced CI-V data stalls, repeated OpenClose from the watchdog (`civ-data-watchdog: no CI-V data`), the radio's LAN indicator dropping, and `error=0xFFFFFFFF` rejections (`Radio rejected session allocation (civ_port=0, error=0xFFFFFFFF). A previous session may still be active. Wait 30-60s and retry.`).
 
@@ -1172,7 +1179,7 @@ rigplane --model IC-7610 web --bridge "RigPlane Virtual Cable Output" --bridge-t
 rigplane --model IC-7610 web --static-dir /opt/icom-ui/dist
 
 # Connect to a DX cluster and show spot overlays on the waterfall
-rigplane --model IC-7610 web --dx-cluster dxc.nc7j.com:7373 --callsign KN4KYD
+rigplane --model IC-7610 web --dx-cluster dxc.nc7j.com:7373 --callsign N0CALL
 ```
 
 ## Exit Codes

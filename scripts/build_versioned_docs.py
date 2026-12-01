@@ -15,6 +15,8 @@ and a plain ``mkdocs build`` or ``mkdocs serve`` never loads it.
 The site root then gets ``versions.json`` (read by the version selector), a
 redirect page for every page path of every version (the unversioned URL goes
 to the default version, or to the first listed version that has the page),
+a redirect tree for every retired version id (``<retired>/<page>/`` goes to
+the default version's page, so an old ``/2.11/...`` URL lands on ``/3.5/...``),
 the default version's ``404.html``, a ``sitemap.xml`` index of the version
 sitemaps, and the top-level non-Markdown files of this checkout's ``docs/``
 (dotfiles excepted).
@@ -22,9 +24,9 @@ sitemaps, and the top-level non-Markdown files of this checkout's ``docs/``
 Usage (from the repository root; versions are listed newest first, which is
 the selector's order):
 
-    uv run python scripts/build_versioned_docs.py --out site --default 3.0 \\
-        --version 3.0 3.0 . \\
-        --version 2.11 2.11 v2.11.1
+    uv run python scripts/build_versioned_docs.py --out site --default 3.5 \\
+        --version 3.5 3.5 . \\
+        --retired 2.11
 
 An exported version installs only its ``dev`` dependency group: mkdocstrings
 reads the package source through ``PYTHONPATH``, so the project itself (and
@@ -158,8 +160,16 @@ def assemble_root(
     default_id: str,
     site_url: str,
     static_dir: Path,
+    retired: Sequence[str] = (),
 ) -> None:
-    """Write the site root around the built ``<out>/<version>/`` trees."""
+    """Write the site root around the built ``<out>/<version>/`` trees.
+
+    Every id in ``retired`` gets a redirect tree: ``<retired>/<page>/``
+    points at the default version's page, so URLs of a dropped archive
+    (for example ``/2.11/...``) land on the current version instead of
+    going dark. Retired ids are not versions: they appear neither in
+    ``versions.json`` nor in the sitemap index.
+    """
     ids = [version.id for version in versions]
     if default_id not in ids:
         raise ValueError(f"default version {default_id!r} is not one of {ids}")
@@ -188,6 +198,26 @@ def assemble_root(
                 canonical=site_url + _url_path(target, page),
             )
         )
+
+    for retired_id in retired:
+        if retired_id in ids:
+            raise ValueError(f"retired version {retired_id!r} is still built")
+        # Drop a previous build of the retired version: its pages, sitemap
+        # and assets must not survive next to the redirect stubs.
+        shutil.rmtree(out / retired_id, ignore_errors=True)
+        for page in sorted(pages[default_id]):
+            stub = (
+                out / retired_id / page / "index.html"
+                if page
+                else out / retired_id / "index.html"
+            )
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub.write_text(
+                _redirect_page(
+                    href=base_path + _url_path(default_id, page),
+                    canonical=site_url + _url_path(default_id, page),
+                )
+            )
 
     shutil.copyfile(out / default_id / "404.html", out / "404.html")
     (out / "versions.json").write_text(
@@ -289,6 +319,14 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         metavar=("ID", "TITLE", "SOURCE"),
         help='URL segment, selector title, and "." (working tree) or a git ref',
     )
+    parser.add_argument(
+        "--retired",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="retired version id: write redirect stubs to the default "
+        "version instead of building it (repeatable)",
+    )
     return parser.parse_args(argv)
 
 
@@ -308,7 +346,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             _build_version(
                 REPO_ROOT, version, args.default, site_url, out, Path(workdir)
             )
-    assemble_root(out, versions, args.default, site_url, REPO_ROOT / "docs")
+    assemble_root(
+        out, versions, args.default, site_url, REPO_ROOT / "docs", args.retired
+    )
     print(f"built {', '.join(v.id for v in versions)} into {out}")
     return 0
 

@@ -72,23 +72,23 @@ Look for:
 
 ### "Scope over serial requires baudrate >= 115200"
 
-**Symptom:** on the IC-7610, `CommandError` on `enable_scope()` / `capture_scope_frame()`
-with a low serial baudrate. The IC-705, IC-7300 and IC-9700 raise
-`ConnectionError: Scope unavailable at <baud> baud (minimum 115200)` instead.
+**Symptom:** on any serial Icom model, `ConnectionError: Scope unavailable at
+<baud> baud (minimum 115200)` on `enable_scope()` / `capture_scope_frame()`
+with a low serial baudrate.
 
 **Cause:** Scope/waterfall CI-V traffic over serial is high-rate; low baud can starve
 regular command responses. The serial backend enforces a deterministic guardrail.
 
 **Fixes:**
 
-1. Set the serial CI-V speed to at least `115200` (recommended).
+1. Set the serial CI-V speed to at least `115200` (recommended):
+   Menu → Set → Connectors → CI-V → CI-V USB Baud Rate → **115200**.
 2. If you must run lower for diagnostics, use explicit override:
    - Python API: `SerialBackendConfig(..., model="IC-7610", allow_low_baud_scope=True)` when using `create_radio(config)`
    - Env var: `ICOM_SERIAL_SCOPE_ALLOW_LOW_BAUD=1`
 
-When override is used, the IC-7610 backend logs a warning because timeout risk increases.
-The IC-705, IC-7300 and IC-9700 backends log a warning the first time they refuse the
-scope, and none when the override is set.
+The backend logs a warning the first time it refuses the scope because
+timeout risk increases, and none when the override is set.
 
 ### Radio silent on USB (ports present, CI-V never answers)
 
@@ -104,7 +104,6 @@ identity is never accepted and (on the IC-705) the USB audio interface
 is missing, suspect the cable — not the port or the settings: put a
 ferrite on the cable and route it away from the antenna feedline, or
 restart the radio. Replugging the cable or rebooting the radio recovers.
-(MOR-4654, bench IC-705, 2026-11-21.)
 
 ### Connection drops after ~30 seconds
 
@@ -551,26 +550,6 @@ rigplane --list-audio-devices --json
 pip install rigplane
 ```
 
-### "Scope over serial requires baudrate >= 115200"
-
-**Symptom:** `CommandError` when calling `enable_scope()` or `capture_scope_frame()` on serial backend with baud < 115200.
-
-**Cause:** Scope CI-V traffic is high-rate (~225 packets/sec on LAN). Lower serial baud rates cannot sustain this without starving command responses. The serial backend enforces a deterministic guardrail.
-
-**Solutions:**
-1. **Recommended:** Set CI-V USB Baud Rate to 115200 or higher in radio settings:
-   - Menu → Set → Connectors → CI-V → CI-V USB Baud Rate → **115200**
-2. **Override** (use with caution for debugging only):
-   ```bash
-   export ICOM_SERIAL_SCOPE_ALLOW_LOW_BAUD=1
-   rigplane --backend serial --model IC-7610 --serial-baud 19200 scope
-   ```
-   Python API:
-   ```python
-    config = SerialBackendConfig(..., model="IC-7610", allow_low_baud_scope=True)
-   ```
-   The library will log a warning about increased timeout risk.
-
 ### Serial CI-V commands time out under load
 
 **Symptom:** `TimeoutError` on CI-V commands when audio or scope is active.
@@ -601,12 +580,17 @@ rigplane --backend serial --model IC-7610 status
 ```bash
 # Verify TX device name matches RX
 rigplane --list-audio-devices
-
-# Explicitly set TX device
-rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" audio tx --in test.wav
-
-# Ensure PTT is active during TX
 ```
+
+`audio tx` plays the file through the radio's resolved serial audio path
+(topology-matched automatically). To pin the TX device explicitly, use a
+path that consumes `--tx-device` — the resident server or the bridge:
+
+```bash
+rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" web
+```
+
+Also ensure PTT is active during TX.
 
 ### Permission denied on /dev/cu.usbserial-*
 

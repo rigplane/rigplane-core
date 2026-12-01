@@ -27,9 +27,6 @@ graph LR
 `RigctldServer` owns the TCP listener and per-client tasks. `RigctldHandler`
 dispatches parsed commands to the **Radio** instance.
 
-For timeout values, cache TTL semantics, and connection/readiness state, see
-[Reliability semantics](../internals/reliability-semantics.md).
-
 ---
 
 ## Quick Start
@@ -669,6 +666,7 @@ Immutable dataclass capturing a single command execution.
 | `cmd` | `str` | Short command string |
 | `long_cmd` | `str` | Long command name |
 | `args` | `tuple[str, ...]` | Command arguments |
+| `vfo` | `str \| None` | Leading VFO token (`"VFOA"`, `"VFOB"`, `"currVFO"`, …) when the client uses `chk_vfo=1` mode, else `None` |
 | `duration_ms` | `float` | Wall-clock execution time in ms |
 | `rprt` | `int` | Hamlib `RPRT` code |
 | `is_set` | `bool` | `True` for write commands |

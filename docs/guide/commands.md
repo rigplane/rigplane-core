@@ -208,7 +208,7 @@ Send CW text using the radio's built-in keyer:
 
 ```python
 # Send CW text (auto-chunked to 30 chars)
-await radio.send_cw_text("CQ CQ DE KN4KYD K")
+await radio.send_cw_text("CQ CQ DE N0CALL K")
 
 # Stop CW in progress
 await radio.stop_cw_text()

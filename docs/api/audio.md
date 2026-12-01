@@ -193,8 +193,8 @@ they explicitly simulate playback.
 
 ## Internal Transcoder Layer
 
-`rigplane` now includes an internal PCM<->Opus transcoder foundation used for
-future high-level PCM APIs.
+`rigplane` now includes an internal PCM<->Opus transcoder used by the
+high-level PCM audio paths.
 
 - Module: `rigplane._audio_transcoder` (internal, no stability guarantee yet)
 - Backend: `opuslib`, a core dependency (the `audio` extra is an empty alias kept for compatibility)

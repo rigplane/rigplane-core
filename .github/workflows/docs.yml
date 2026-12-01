@@ -21,21 +21,17 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # rigplane.dev serves one directory per documentation version: the
-  # current version (derived from pyproject.toml below) from this checkout,
-  # 2.11 from its release tag (bump the tag here when a 2.11.x release
-  # changes its docs). The unversioned URLs redirect to the default
-  # version. See scripts/build_versioned_docs.py.
-  DOCS_2_11_REF: v2.11.1
+  # rigplane.dev serves the current version (derived from pyproject.toml
+  # below) from this checkout. The unversioned URLs redirect to the
+  # default version, and retired /2.11/* URLs redirect to it as well.
+  # See scripts/build_versioned_docs.py.
+  RETIRED_DOCS_VERSIONS: 2.11
 
 jobs:
   build:
     runs-on: [self-hosted, Linux, ARM64, light]
     steps:
       - uses: actions/checkout@v6
-
-      - name: Fetch the 2.11 docs source
-        run: git fetch --no-tags --depth=1 origin tag "$DOCS_2_11_REF"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -64,7 +60,7 @@ jobs:
           --out site
           --default "$DOCS_CURRENT_VERSION"
           --version "$DOCS_CURRENT_VERSION" "$DOCS_CURRENT_VERSION" .
-          --version 2.11 2.11 "$DOCS_2_11_REF"
+          --retired "$RETIRED_DOCS_VERSIONS"
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5

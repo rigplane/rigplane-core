@@ -120,6 +120,29 @@ def test_redirect_carries_canonical_url_and_keeps_anchor_and_query(
     )
 
 
+def test_retired_version_urls_redirect_to_the_default_version(
+    site: Path, static_dir: Path
+) -> None:
+    assemble_root(site, [V3], "3.0", SITE_URL, static_dir, retired=["2.11"])
+
+    assert json.loads((site / "versions.json").read_text()) == [
+        {"version": "3.0", "title": "3.0", "aliases": []}
+    ]
+    assert _redirect_target(site / "2.11" / "index.html") == "/3.0/"
+    assert (
+        _redirect_target(site / "2.11" / "guide" / "cli" / "index.html")
+        == "/3.0/guide/cli/"
+    )
+    assert not (site / "2.11" / "sitemap.xml").exists()
+
+
+def test_retired_version_that_is_still_built_is_rejected(
+    site: Path, static_dir: Path
+) -> None:
+    with pytest.raises(ValueError, match="still built"):
+        assemble_root(site, [V3, V2], "2.11", SITE_URL, static_dir, retired=["2.11"])
+
+
 def test_root_404_is_the_default_versions_404(site: Path, static_dir: Path) -> None:
     assemble_root(site, [V3, V2], "2.11", SITE_URL, static_dir)
 
