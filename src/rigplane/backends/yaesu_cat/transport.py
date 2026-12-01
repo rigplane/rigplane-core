@@ -226,6 +226,7 @@ class YaesuCatTransport:
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self.serial_open_os_error: SerialOpenOsError | None = None
         self._connected = False
         self._link_health = SerialLinkHealth()
         self._exchange_gate = PriorityExchangeGate()
@@ -295,6 +296,7 @@ class YaesuCatTransport:
         try:
             _require_pyserial_asyncio()
         except ImportError as exc:
+            self.serial_open_os_error = None
             raise CatTransportError(_DEPENDENCY_HINT) from exc
 
         logger.info(
@@ -309,6 +311,7 @@ class YaesuCatTransport:
                 parity="N",
                 stopbits=1,
             )
+            self.serial_open_os_error = None
             self._connected = True
             self._link_health.record_open()
             self._stats.record_port_open()
@@ -317,7 +320,9 @@ class YaesuCatTransport:
             failure = CatTransportError(
                 f"Failed to open serial port {self._device}: {exc}"
             )
-            failure.serial_open_os_error = serial_open_os_error(exc)
+            self.serial_open_os_error = failure.serial_open_os_error = (
+                serial_open_os_error(exc)
+            )
             raise failure from exc
 
     def set_baudrate(self, baudrate: int) -> bool:

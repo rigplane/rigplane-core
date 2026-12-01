@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from ..core.acquisition_scheduler import resolve_available_when
 from ..core.radio_transport import control_transport_of
+from ..core.serial_open import SerialOpenOsError
 from ..core.state_acquisition_policy import RadioAcquisitionProfile
 from ..core.state_pipeline_contracts import FieldFamily, FieldScope, FieldPath, VfoSlot
 from ..core.state_store import (
@@ -1036,9 +1037,12 @@ def classify_radio_health(
             "lastError": last_error_value,
         }
 
+    os_error = getattr(radio, "serial_open_os_error", None)
+    os_error_field = (
+        {"osError": asdict(os_error)} if isinstance(os_error, SerialOpenOsError) else {}
+    )
     serial_error = getattr(radio, "serial_open_error", None)
     if isinstance(serial_error, str):
-        os_error = getattr(radio, "serial_open_os_error", None)
         return {
             "serverReachable": True,
             "radioLink": radio_link,
@@ -1046,7 +1050,7 @@ def classify_radio_health(
             "likelyCause": "radio_not_connected",
             "sinceMs": 0,
             "lastError": serial_error,
-            "osError": asdict(os_error) if os_error is not None else None,
+            **os_error_field,
         }
 
     if served_without_port and last_error_value is not None:
@@ -1057,6 +1061,7 @@ def classify_radio_health(
             "likelyCause": "radio_not_connected",
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     if served_with_silent_link or served_without_port:
@@ -1074,6 +1079,7 @@ def classify_radio_health(
             "likelyCause": "radio_powered_off_likely",
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     if ready:
@@ -1112,6 +1118,7 @@ def classify_radio_health(
             "likelyCause": likely_cause,
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     last_civ = getattr(radio, "_last_civ_data_received", None)
@@ -1133,6 +1140,7 @@ def classify_radio_health(
                 "likelyCause": "radio_not_responding",
                 "sinceMs": 0,
                 "lastError": last_error_value,
+                **os_error_field,
             }
         return {
             "serverReachable": True,
@@ -1141,6 +1149,7 @@ def classify_radio_health(
             "likelyCause": "unknown",
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     idle_s = 0.0
@@ -1171,6 +1180,7 @@ def classify_radio_health(
         ),
         "sinceMs": int(idle_s * 1000),
         "lastError": last_error_value,
+        **os_error_field,
     }
 
 

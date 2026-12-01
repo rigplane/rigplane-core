@@ -5015,6 +5015,46 @@ async def test_station_reports_nonmissing_yaesu_port_open_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-7610", "FTX-1"])
+async def test_one_shot_reports_serial_open_os_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], model: str
+) -> None:
+    from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+    from rigplane.backends.icom7610.serial import Icom7610SerialRadio
+    from rigplane.backends.yaesu_cat import transport
+    from rigplane.cli import _build_parser, _run
+    from rigplane.core.serial_open import SerialOpenOsError
+
+    device = "COM3"
+    if model == "IC-7610":
+        error = serial.SerialException(errno.EACCES, "could not open port")
+        link = SerialCivLink(
+            device=device, open_serial_connection=AsyncMock(side_effect=error)
+        )
+        radio = Icom7610SerialRadio(device=device, civ_link=link)
+        prefix = f"Error: Failed to connect serial session on {device}:"
+        expected = SerialOpenOsError("posix", errno.EACCES, "EACCES")
+    else:
+        error = serial.SerialException(
+            "could not open port 'COM3': FileNotFoundError(2, 'File not found.', None, 2)"
+        )
+        monkeypatch.setattr(transport, "open_serial_port", AsyncMock(side_effect=error))
+        radio = YaesuCatRadio(device=device, profile="ftx1")
+        prefix = "Error: serial_not_found"
+        expected = SerialOpenOsError("win32", 2, "ERROR_FILE_NOT_FOUND")
+    monkeypatch.setattr("rigplane.cli.create_radio", lambda _: radio)
+    monkeypatch.setattr("rigplane.cli.acquire_resident_lock", lambda _: None)
+    args = _build_parser().parse_args(
+        ["--model", model, "--serial-port", device, "status"]
+    )
+
+    assert await _run(args) == 1
+    stderr = capsys.readouterr().err
+    assert any(line.startswith(prefix) for line in stderr.splitlines())
+    assert parse_startup_os_error(stderr) == expected
+
+
+@pytest.mark.asyncio
 async def test_station_waits_for_missing_yaesu_port(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5026,11 +5066,14 @@ async def test_station_waits_for_missing_yaesu_port(
     try:
         original_open = transport.open_serial_port
         port_present = False
+        port_busy = False
         attempts = 0
 
         async def open_port(device: str, **kwargs: Any) -> Any:
             nonlocal attempts
             attempts += 1
+            if port_busy:
+                raise serial.SerialException(errno.EBUSY, "could not open port")
             if not port_present:
                 raise FileNotFoundError(
                     errno.ENOENT, "No such file or directory", device
@@ -5053,6 +5096,21 @@ async def test_station_waits_for_missing_yaesu_port(
             authority = radio._managed_tx_composition.authority
             assert await authority.transmit_on() is ManagedTxOutcome.REJECTED
 
+            busy_error = {"kind": "posix", "code": errno.EBUSY, "name": "EBUSY"}
+            port_busy = True
+            assert await await_until(
+                lambda: (
+                    server.build_public_state()["radioHealth"].get("osError")
+                    == busy_error
+                ),
+                timeout=10.0,
+            )
+            assert (
+                server.build_public_state()["radioHealth"]["lastError"]
+                == "serial_not_found: ENOENT"
+            )
+
+            port_busy = False
             port_present = True
             assert await await_until(lambda: radio.connected, timeout=10.0)
             assert await await_until(
@@ -5061,6 +5119,15 @@ async def test_station_waits_for_missing_yaesu_port(
             )
             assert "ID;" in fake.commands
             assert server.build_public_state()["radioHealth"]["lastError"] is None
+            assert server.build_public_state()["radioHealth"].get("osError") is None
+
+            port_busy = True
+            with pytest.raises(transport.CatTransportError, match="Failed to open"):
+                await radio._transport.reconnect()
+            health = server.build_public_state()["radioHealth"]
+            assert health["osError"] == busy_error
+            assert health["lastError"] is None
+            await radio.disconnect()
             assert server.build_public_state()["radioHealth"].get("osError") is None
     finally:
         await fake.stop()

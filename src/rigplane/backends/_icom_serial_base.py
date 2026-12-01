@@ -600,7 +600,9 @@ class _IcomSerialRadioBase(CoreRadio):
                 self.last_error = f"Failed to connect serial session: {diagnostic}"
                 self.serial_open_error = diagnostic
                 self.serial_open_os_error = os_error
-            raise ConnectionError(message) from exc
+            failure = ConnectionError(message)
+            failure.serial_open_os_error = os_error
+            raise failure from exc
         if self._civ_epoch != attempt_epoch:
             return
         self.last_error = None
@@ -799,7 +801,9 @@ class _IcomSerialRadioBase(CoreRadio):
                 self.last_error = f"Failed to reconnect serial session: {diagnostic}"
                 self.serial_open_error = diagnostic
                 self.serial_open_os_error = os_error
-            raise ConnectionError(message) from exc
+            failure = ConnectionError(message)
+            failure.serial_open_os_error = os_error
+            raise failure from exc
         if self._civ_epoch != attempt_epoch:
             return
         self.last_error = None

@@ -288,7 +288,6 @@ class YaesuCatRadio:
         self._device = device
         self._serial_open_lock = asyncio.Lock()
         self._waiting_for_serial_port = False
-        self._serial_open_os_error: SerialOpenOsError | None = None
         self.last_error: str | None = None
         # MOR-4207: the baud the caller passed (``--serial-baud``, a saved
         # route) is a hint, tried right after the profile baud the connect
@@ -474,13 +473,13 @@ class YaesuCatRadio:
                 logger.debug("Waiting for CAT serial port %s: %s", self._device, exc)
                 if generation == self._identity_generation:
                     self.last_error = diagnostic
-                    self._serial_open_os_error = os_error
-                raise RadioConnectionError(diagnostic) from cause
+                failure = RadioConnectionError(diagnostic)
+                failure.serial_open_os_error = os_error
+                raise failure from cause
             if generation != self._identity_generation:
                 await self._transport.close()
                 return
             self._waiting_for_serial_port = False
-            self._serial_open_os_error = None
             self.last_error = None
         self._connection_identity = RadioIdentity(
             status=RadioIdentityStatus.CHECKING,
@@ -539,7 +538,7 @@ class YaesuCatRadio:
     async def disconnect(self) -> None:
         """Close the serial port."""
         self._waiting_for_serial_port = False
-        self._serial_open_os_error = None
+        self._transport.serial_open_os_error = None
         self.last_error = None
         self._transport.last_valid_frame_monotonic = None
         self._cancel_identity_reread()
@@ -602,7 +601,7 @@ class YaesuCatRadio:
 
     @property
     def serial_open_os_error(self) -> SerialOpenOsError | None:
-        return self._serial_open_os_error if self._waiting_for_serial_port else None
+        return self._transport.serial_open_os_error
 
     def start_reconnect_recovery(self) -> None:
         """Let the existing CAT poller retry a failed startup port open."""
