@@ -110,7 +110,8 @@ Global (before the `validate` subcommand):
 | `--allow-hardware` | Second gate; with `RIGPLANE_VALIDATION_ALLOW_HARDWARE=1`, permits hardware writes. |
 | `--read-only` | Run reads only; every write check is `SKIP`. |
 | `--tx-allowed` / `--tuner-allowed` | Authorize the TX/tuner checks. On their own they key nothing: the checks stay operator-verified (`manual_required`). Actual keying additionally needs `--tx-actuate` and its gate stack — see below. |
-| `--tx-actuate` | **Transmits.** Actually exercises the TX checks instead of leaving them `manual_required`: `tx.ptt` keys PTT at minimum power for about a second, then unkeys and restores the original power; `tuner.tune` runs an antenna-tuner tune cycle. Takes effect only with the full gate stack plus an interactive YES — see below. With any gate missing, nothing is keyed. |
+| `--tx-actuate` | **Transmits.** Actually exercises the TX checks instead of leaving them `manual_required`. Where the radio exposes RF-power control, `tx.ptt` sets minimum power first — and refuses to transmit if that cannot be confirmed — keys PTT for about a second, then unkeys and restores the original power; the read-back that follows can extend the key-down to about 6 s in total (about 1 s plus the per-check timeout, 5 s by default). A radio with no power-control API transmits at the power it is already set to. `tuner.tune` runs an antenna-tuner tune cycle. Takes effect only with the full gate stack below, including `--interactive` (see next row) and an interactive YES. With any gate missing, nothing is keyed. |
+| `--interactive` | Prompt the operator for the manual-perception checks and for the one confirmation the `--tx-actuate` checks ask before transmitting. Takes effect only when stdin is a real TTY: without the flag no prompter is built and that confirmation is never asked, and with the flag on a piped or CI stdin it is ignored with a warning. `--assume-yes` auto-answers only the non-TX perception prompts; it never answers the TX confirmation. |
 | `--provider {native,hamlib}` | `native` = RigPlane's own backend; `hamlib` = via the rigctld bridge. |
 | `--compare <artifact.json>` | Diff this run against a prior artifact. |
 | `--gate <golden.json>` | Gate this run against a golden normalized artifact: exit 1 on any regression. |
@@ -123,11 +124,17 @@ Global (before the `validate` subcommand):
 ## `--tx-actuate` transmits
 
 `--tx-actuate` is the one mode in which `validate` keys the transmitter
-itself. With every gate below open, the `tx.ptt` check sets RF power to the
-minimum, keys PTT for about a second, unkeys, and restores the original
-power, and the `tuner.tune` check starts an antenna-tuner tune cycle. The
-radio **transmits** during both, so use them only on a suitable antenna or
-dummy load, on a frequency and at a power you are allowed to use.
+itself. With every gate below open, the `tx.ptt` check keys PTT like this:
+where the radio exposes RF-power control, it sets RF power to the minimum
+first — and refuses to transmit if that cannot be confirmed — then keys for
+about a second, unkeys, and restores the original power. Plan for more than
+that second: the transmit-state read-back that follows the key can extend
+the key-down to about 6 s in total (about 1 s plus the per-check timeout,
+5 s by default). A radio with no power-control API cannot be lowered, so it
+transmits at the power it is already set to. The `tuner.tune` check starts
+an antenna-tuner tune cycle. The radio **transmits** during both, so use
+them only on a suitable antenna or dummy load, on a frequency and at a
+power you are allowed to use.
 
 All of these must be present together; if any one is missing, nothing is
 keyed and the TX checks report `blocked`/`manual_required` as usual:
@@ -136,9 +143,12 @@ keyed and the TX checks report `blocked`/`manual_required` as usual:
 - `--tx-allowed` (and `--tuner-allowed` for the tuner check);
 - the hardware gates: `--hardware`, `--allow-hardware` and
   `RIGPLANE_VALIDATION_ALLOW_HARDWARE=1`;
-- an explicit YES to the interactive confirmation the tool asks once before
-  the TX checks run. This confirmation is asked on the terminal and is not
-  answered by `--assume-yes`, so an unattended run cannot transmit.
+- `--interactive`, with stdin attached to a real TTY. Without the flag, no
+  prompter is built and the confirmation below is never asked; with the flag
+  but a piped or CI stdin, it is ignored with a warning;
+- an explicit YES to the interactive confirmation the tool then asks once
+  before the TX checks run. This confirmation is asked on the terminal and
+  is not answered by `--assume-yes`, so an unattended run cannot transmit.
 
 VOX is not exercised by `--tx-actuate`; it stays `manual_required`. The
 profile-driven `radio-validate` command has no `--tx-actuate` flag at all
