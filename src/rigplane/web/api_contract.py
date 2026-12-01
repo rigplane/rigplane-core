@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import Final, Literal, NotRequired, TypedDict
 
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
+from rigplane.scope.models import NativeViewMode
+
+SCOPE_SUMMARY_PATH: Final = "/api/v1/scope/summary"
 
 WEB_API_CONTRACT_VERSION: Final[int] = 1
 
@@ -16,6 +19,31 @@ class AudioRetryResult(TypedDict):
 
     accepted: bool
     reason: NotRequired[AudioRetryRefusalReason]
+
+
+class ScopePeakPayload(TypedDict):
+    freq_hz: float
+    level_db_over_floor: float
+    width_hz: float
+
+
+class ScopeSummaryPayload(TypedDict):
+    source_id: str
+    receiver: int | None
+    start_hz: float
+    end_hz: float
+    center_hz: float
+    span_hz: float
+    mode: NativeViewMode
+    frames: int
+    age_ms: int
+    level_unit: Literal["relative"]
+    noise_floor: float | None
+    signals_over_6db: int
+    signals_over_12db: int
+    peaks: list[ScopePeakPayload]
+    out_of_range: bool
+    marker: int
 
 
 class HttpEndpoint(TypedDict):
@@ -274,6 +302,12 @@ STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
     },
     {
         "method": "GET",
+        "path": SCOPE_SUMMARY_PATH,
+        "purpose": "compact numeric summary of fresh native scope frames",
+        "auth": "none",
+    },
+    {
+        "method": "GET",
         "path": "/api/v1/audio/analysis",
         "purpose": "audio analyzer snapshot when active",
         "auth": "none",
@@ -362,6 +396,7 @@ STABLE_WEBSOCKET_ROUTES: Final[tuple[WebSocketRoute, ...]] = (
 )
 
 RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
+    SCOPE_SUMMARY_PATH: {"required": tuple(ScopeSummaryPayload.__annotations__)},
     "/healthz": {"required": ("status", "pid", "version")},
     "/readyz": {"required": ("status", "radioReady")},
     "/api/v1/runtime": {
