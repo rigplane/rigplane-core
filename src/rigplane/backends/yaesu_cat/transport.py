@@ -227,7 +227,7 @@ class YaesuCatTransport:
         self._last_reconnect: float = 0.0
         self._silent_reopen_generation: int | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
-        self.last_valid_frame_monotonic: float | None = None
+        self._last_valid_frame_monotonic: float | None = None
 
     def bind_provider_generation(self, capture: Callable[[], int]) -> None:
         self._capture_provider_generation = capture
@@ -251,6 +251,20 @@ class YaesuCatTransport:
     def baudrate(self) -> int:
         """The baud the port runs at (or opens at next, while closed)."""
         return self._baudrate
+
+    @property
+    def last_valid_frame_monotonic(self) -> float | None:
+        return self._last_valid_frame_monotonic
+
+    @last_valid_frame_monotonic.setter
+    def last_valid_frame_monotonic(self, stamp: float | None) -> None:
+        self._last_valid_frame_monotonic = stamp
+        if stamp is None:
+            self._link_health.last_reply_monotonic = None
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._link_health.last_reply_monotonic
 
     @property
     def timeout(self) -> float:
@@ -547,6 +561,23 @@ class YaesuCatTransport:
 
     # ── Public API (all acquire exchange gate) ────────────────────────
 
+    def _capture_response_currency(self) -> Callable[[], bool]:
+        writer = self._writer
+        reconnects = self._stats.reconnects
+        capture = self._capture_provider_generation
+        generation = None if capture is None else capture()
+
+        def response_is_current() -> bool:
+            return (
+                self.io_available
+                and self._writer is writer
+                and self._stats.reconnects == reconnects
+                and self._capture_provider_generation is capture
+                and (capture is None or capture() == generation)
+            )
+
+        return response_is_current
+
     async def write(
         self,
         command: str,
@@ -572,6 +603,7 @@ class YaesuCatTransport:
         """
         async with self._exchange_gate.exchange(tier=tier):
             await self.flush_rx()
+            response_is_current = self._capture_response_currency()
             self._require_write_currency(is_current)
             if on_committed is None:
                 await self._raw_write(command, is_current=is_current)
@@ -580,7 +612,12 @@ class YaesuCatTransport:
                     command, is_current=is_current, on_committed=on_committed
                 )
             self._stats.writes += 1
-            drained = await self._drain_responses(command)
+            try:
+                drained = await self._drain_responses(command)
+            except CatCommandRejected:
+                if response_is_current():
+                    self._link_health.record_reply(time.monotonic())
+                raise
             self._stats.record_success()
             if drained and self._debug_logging:
                 logger.debug("CAT: drained %d line(s) after write %r", drained, command)
@@ -625,20 +662,8 @@ class YaesuCatTransport:
         """
         async with self._exchange_gate.exchange(tier=tier):
             await self.flush_rx()
-            writer = self._writer
-            reconnects = self._stats.reconnects
             health_generation = self._link_health.generation
-            capture = self._capture_provider_generation
-            generation = None if capture is None else capture()
-
-            def response_is_current() -> bool:
-                return (
-                    self.io_available
-                    and self._writer is writer
-                    and self._stats.reconnects == reconnects
-                    and self._capture_provider_generation is capture
-                    and (capture is None or capture() == generation)
-                )
+            response_is_current = self._capture_response_currency()
 
             def record_response() -> None:
                 if (
@@ -685,6 +710,8 @@ class YaesuCatTransport:
 
                 # ── ?; = command rejected ──
                 if response == "?":
+                    if response_is_current():
+                        self._link_health.record_reply(time.monotonic())
                     if not expect_rejection:
                         self._stats.record_error(f"rejected: {command}")
                     raise CatCommandRejected(
@@ -709,6 +736,8 @@ class YaesuCatTransport:
                     continue
 
                 # ── Match! ──
+                if response_is_current():
+                    self._link_health.record_reply(time.monotonic())
                 self._stats.record_success()
                 return CatQueryResponse(response, response_is_current, record_response)
 

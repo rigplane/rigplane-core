@@ -19,7 +19,7 @@ from ..core.state_store import (
     StateStore,
     is_immutable_value,
 )
-from ..core.radio_protocol import RadioIdentityStatus
+from ..core.radio_protocol import RadioIdentityStatus, ReplyObservable
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..core.radio_owned_modes import ModeWriteEvidence, project_radio_owned_modes
@@ -1181,14 +1181,30 @@ _DEFAULT_LIVENESS_STALE_AFTER_MS: Final = 2000
 _LIVENESS_SOURCES: Final = frozenset({"radio", "daemon", "simulator"})
 
 
+def connection_reply_stamp(radio: "Radio | None") -> float | None:
+    """Use both protocol replies and decoded radio observations for display."""
+    stamps = (
+        radio.last_reply_monotonic if isinstance(radio, ReplyObservable) else None,
+        getattr(radio, "last_valid_frame_monotonic", None),
+    )
+    return max(
+        (
+            float(stamp)
+            for stamp in stamps
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+        ),
+        default=None,
+    )
+
+
 def connection_liveness_payload(
     radio: "Radio | None", *, now: float | None = None
 ) -> dict[str, Any] | None:
     """MOR-3845: the ``connection.liveness`` block for /api/v1/info and WS state.
 
     ``None`` when no radio is attached. Otherwise the age is computed at
-    call (response) time from the backend's decode-point stamp
-    (:attr:`rigplane.core.radio_protocol.Radio.last_valid_frame_monotonic`);
+    call (response) time from the backend's latest protocol reply or
+    decoded observation;
     ``lastFrameAgeMs`` is ``None`` when the radio has never answered on this
     connection generation. ``staleAfterMs``/``source`` are backend-declared
     data (``liveness_stale_after_ms``/``liveness_source``) with duck-typed
@@ -1196,11 +1212,11 @@ def connection_liveness_payload(
     """
     if radio is None:
         return None
-    stamp = getattr(radio, "last_valid_frame_monotonic", None)
+    stamp = connection_reply_stamp(radio)
     age_ms: int | None = None
-    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+    if stamp is not None:
         current = time.monotonic() if now is None else now
-        age_ms = int(max(0.0, current - float(stamp)) * 1000)
+        age_ms = int(max(0.0, current - stamp) * 1000)
     stale_after = getattr(radio, "liveness_stale_after_ms", None)
     if (
         not isinstance(stale_after, (int, float))

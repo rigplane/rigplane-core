@@ -1016,6 +1016,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     liveness_source = "radio"
 
     @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._civ_runtime.reply_health.last_reply_monotonic
+
+    @property
     def liveness_stale_after_ms(self) -> int:
         """MOR-3845: age at which ``last_valid_frame_monotonic`` is stale.
 

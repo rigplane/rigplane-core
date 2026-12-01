@@ -921,6 +921,10 @@ class YaesuCatRadio:
         return self._transport.last_valid_frame_monotonic
 
     @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._transport.last_reply_monotonic
+
+    @property
     def liveness_stale_after_ms(self) -> int:
         """MOR-3845: age at which the liveness stamp is stale — twice the
         transport's per-attempt read timeout, the same 2x ladder the CI-V

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _perf_helpers import fast_connect
+from _helpers import wrap_civ_in_udp
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from mock_server import MockIcomRadio
 from rigplane import IC_7610_ADDR
@@ -46,7 +47,11 @@ from rigplane.web.runtime_helpers import (
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import ServerStatePublic
 from test_radio import MockTransport
-from test_yaesu_cat_transport import FakeStreamReader, FakeStreamWriter
+from test_yaesu_cat_transport import (
+    BlockingFirstDrainWriter,
+    FakeStreamReader,
+    FakeStreamWriter,
+)
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from rigplane_testkit.leaked_radio_guard import fake_connected
 
@@ -102,6 +107,18 @@ def test_liveness_payload_computes_the_age_at_response_time() -> None:
     assert payload["lastFrameAgeMs"] == 750
     assert payload["staleAfterMs"] == 2_000
     assert payload["source"] == "radio"
+
+
+def test_reply_evidence_is_optional_for_radio_providers() -> None:
+    from rigplane.core.radio_protocol import ReplyObservable
+
+    radio = _StampRadio(stamp=100.0)
+    assert not isinstance(radio, ReplyObservable)
+    assert _liveness(radio, now=100.5) == {
+        "lastFrameAgeMs": 500,
+        "staleAfterMs": 2_000,
+        "source": "radio",
+    }
 
 
 def test_liveness_payload_accepts_the_simulator_source() -> None:
@@ -481,15 +498,48 @@ async def test_cat_reconnect_callback_sees_cleared_stamp(
     assert observed == [None]
 
 
-async def test_cat_rejected_answer_does_not_stamp(
-    cat_transport: YaesuCatTransport,
+@pytest.mark.parametrize("exchange", ["query", "write"])
+async def test_cat_rejected_answer_stamps_reply_age_only(
+    cat_transport: YaesuCatTransport, exchange: str
 ) -> None:
     cat_transport._reader = FakeStreamReader([b"?;"])  # type: ignore[assignment]  # noqa: SLF001
     cat_transport._writer = FakeStreamWriter()  # type: ignore[assignment]  # noqa: SLF001
 
     with pytest.raises(CatCommandRejected):
-        await cat_transport.query("FA;")
+        await getattr(cat_transport, exchange)("FA;")
     assert cat_transport.last_valid_frame_monotonic is None
+    radio = YaesuCatRadio("/dev/test")
+    radio._transport = cat_transport  # noqa: SLF001
+    payload = (await _serve_info(radio))["connection"]["liveness"]
+    assert payload["lastFrameAgeMs"] is not None
+    cat_transport.last_valid_frame_monotonic = None
+    payload = _liveness(radio)
+    assert payload is not None
+    assert payload["lastFrameAgeMs"] is None
+
+
+@pytest.mark.parametrize("exchange", ["query", "write"])
+async def test_cat_rejection_from_retired_exchange_cannot_refresh_reply_age(
+    cat_transport: YaesuCatTransport, exchange: str
+) -> None:
+    writer = BlockingFirstDrainWriter()
+    cat_transport._reader = FakeStreamReader([b"?;"])  # type: ignore[assignment]
+    cat_transport._writer = writer  # type: ignore[assignment]
+    generation = 0
+    cat_transport._capture_provider_generation = lambda: generation
+
+    task = asyncio.create_task(getattr(cat_transport, exchange)("FA;"))
+    try:
+        await asyncio.wait_for(writer.first_drain_entered.wait(), 2)
+        generation += 1
+        cat_transport.last_valid_frame_monotonic = None
+        writer.release_first_drain.set()
+        with pytest.raises(CatCommandRejected):
+            await task
+        assert cat_transport.last_reply_monotonic is None
+    finally:
+        writer.release_first_drain.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_cat_silence_does_not_stamp(cat_transport: YaesuCatTransport) -> None:
@@ -719,6 +769,60 @@ async def test_simulator_frames_stamp_liveness(mock_radio: MockIcomRadio) -> Non
         assert payload["lastFrameAgeMs"] < payload["staleAfterMs"]
     finally:
         await radio.disconnect()
+
+
+@pytest.mark.parametrize("command", [0xFB, 0xFA])
+async def test_lan_ack_and_nak_publish_reply_age(
+    civ_radio: IcomRadio, command: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from rigplane.web import runtime_helpers
+    from rigplane.web._delta_encoder import apply_delta
+    from test_web_server import _close_ws, _ws_connect, _ws_recv_frame
+
+    clock = VirtualClock(start=12.0)
+    clock.scope_to(monkeypatch, _civ_rx)
+    monkeypatch.setattr(
+        runtime_helpers, "time", SimpleNamespace(monotonic=lambda: 12.25)
+    )
+    radio = civ_radio
+    assert radio.connected
+    transport = radio._civ_transport
+    assert isinstance(transport, MockTransport)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    radio.set_state_change_callback(server._on_radio_state_change)
+    listener = await asyncio.start_server(server._handle_connection, "127.0.0.1", 0)
+    async with listener:
+        port = listener.sockets[0].getsockname()[1]
+        reader, writer, _ = await _ws_connect("127.0.0.1", port, "/api/v1/ws")
+
+        async def receive_state() -> dict[str, Any]:
+            async with asyncio.timeout(5):
+                while True:
+                    _, payload = await _ws_recv_frame(reader)
+                    event = json.loads(payload)
+                    if event["type"] == "state_update":
+                        return event["data"]
+
+        try:
+            view = apply_delta({}, await receive_state())
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] is None
+            radio._start_civ_rx_pump()
+            frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, command)
+            transport.queue_response(wrap_civ_in_udp(frame))
+
+            view = apply_delta(view, await receive_state())
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] == 250
+            assert radio.last_valid_frame_monotonic is None
+
+            await radio.soft_disconnect()
+            view = apply_delta(view, await receive_state())
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] is None
+        finally:
+            await _close_ws(writer)
+            radio.set_state_change_callback(None)
+            await radio._stop_civ_rx_pump()
 
 
 # ---------------------------------------------------------------------------
