@@ -31,6 +31,7 @@
 
 <script lang="ts">
   import { onDestroy, untrack, type Snippet } from 'svelte';
+  import { getReceiveBandPlanSegments } from '$lib/stores/band-plan-region.svelte';
   import type {
     InstrumentComposition,
     InstrumentVfoAppearance,
@@ -1573,6 +1574,7 @@
   // only comparable inside one provider generation and receiver stream.
   let pbtObservationFloors = $state(new Map<string, number>());
   let view = $state<RadioViewModel | null>(null);
+  const receiveBandSegments = $derived(getReceiveBandPlanSegments());
   const readControlSession = 'controlSession' in runtime ? () => runtime.controlSession : undefined;
   const subscribeControlSession = 'subscribeControlSession' in runtime ? runtime.subscribeControlSession : undefined;
   let controlSession = $state(readControlSession?.() ?? { state: 'disconnected' as const, epoch: -1 });
@@ -2030,6 +2032,7 @@
     {#if view}
       <VfoSurface
         viewModel={view}
+        {receiveBandSegments}
         {appearance}
         showVfoList={false}
         operationInput={vfoOperationInput ?? undefined}
@@ -2213,6 +2216,7 @@
             -->
             <VfoSurface
               viewModel={sliced}
+              {receiveBandSegments}
               selectionPoolSize={view.vfos.length}
               showRadioWideFacts={false}
               {groupLabel}
@@ -2268,6 +2272,7 @@
       {@const mountedView = view}
       <VfoSurface
         viewModel={mountedView}
+        {receiveBandSegments}
         {appearance}
         {vfoTiles}
         operationInput={vfoOperationInput ?? undefined}
