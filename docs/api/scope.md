@@ -167,6 +167,46 @@ each granted frame rate; native sequence gaps caused by rate limiting are
 allowed. Null and out-of-range states are counted separately and do not count
 towards usable pixel delivery. See `qa/bench/dogfood/scope_fps.py: collect`.
 
+## Numeric scope summary
+
+`GET /api/v1/scope/summary` samples the configured scope source at its native
+view and resolution. It uses the same application access rules as other API
+reads. It starts the source when needed and releases its demand when done.
+
+| Optional query parameter | Meaning |
+| --- | --- |
+| `receiver` | Integer receiver index. Omit to use the source's default. |
+| `frames` | Number of fresh frames to average, 1–10, default 3. |
+| `timeout_ms` | Sampling deadline in milliseconds, 200–5000, default 2000. |
+| `fresh_after` | Ignore frames through this `marker` from an earlier response for the same source, receiver and running server. |
+
+The response includes `source_id`, `receiver` (null for FFT sources without
+a receiver selector), `start_hz`, `end_hz`, `center_hz`, `span_hz` and `mode`
+(`center`, `fixed`, `scroll-c`, `scroll-f` or `free`). `frames` is the
+number used, `age_ms` is the age of the newest frame, and `marker` is its
+receipt sequence. After a retune, check the returned frequency range to
+confirm the requested band. A geometry change restarts the averaging window.
+At the deadline, the response can contain fewer frames than requested.
+
+`level_unit` is `"relative"`. `noise_floor` is the 20th percentile of the
+per-bin mean in source units. For FFT sources, each frame's adaptive dB
+offset and scale convert its bins to dB before averaging. Peak levels are
+relative to the floor of the averaged bins. For Icom hardware,
+`ICOM_SCOPE_DB_PER_STEP_ESTIMATE` uses 1.5 dB per step, based on the frontend
+display adjustment (`spectrum-renderer.ts: spectrumDisplayAmplitude`).
+The fixed scale preserves relative-level rankings across bands on the
+same radio. Absolute dB values are approximate.
+`signals_over_6db` and `signals_over_12db` count contiguous runs at or above
+each threshold. `peaks` lists up to eight strongest 6 dB runs in descending
+order, each with `freq_hz` at the maximum bin's centre,
+`level_db_over_floor` rounded to one decimal, and `width_hz` across the run.
+The response contains no raw bins. An `out_of_range` frame returns a null
+floor, zero frames used, zero signal counts, and an empty peak list.
+
+Errors use the usual JSON shape. Invalid parameters return 400, an
+unavailable scope returns 404 `scope_unavailable`, and a deadline without
+a fresh frame returns 504 `scope_timeout`.
+
 ## Overview
 
 Icom radios with spectrum scope (IC-7610, IC-7300, IC-705, etc.) stream real-time spectrum data over the CI-V protocol as unsolicited `0x27 0x00` packets. The `rigplane` library reassembles these multi-sequence bursts and delivers complete frames via callback.
