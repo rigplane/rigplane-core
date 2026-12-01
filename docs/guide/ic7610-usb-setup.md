@@ -122,10 +122,12 @@ An Icom radio's USB audio device is named `USB Audio CODEC`.
     tree and matches the audio device that shares the same USB hub as the
     serial CI-V port. No manual index specification is required.
 
-    If topology resolution fails, pairing refuses with a typed error
-    (`usb_topology_unavailable`, `usb_ambiguous` or `usb_topology_names`) —
-    the driver never silently falls back to the first same-named device.
-    In that case, specify explicit device indices with `--rx-device` and `--tx-device`.
+    On Windows, when no USB device nodes are available, the driver can pair
+    without topology if it finds exactly one distinct RX candidate and one
+    distinct TX candidate. Ambiguous or unavailable pairing returns a typed
+    error (`usb_topology_unavailable`, `usb_ambiguous` or
+    `usb_topology_names`). Specify explicit device indices with
+    `--rx-device` and `--tx-device` in that case.
 
 ### 5. Test the Connection
 

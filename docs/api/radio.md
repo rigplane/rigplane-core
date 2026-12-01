@@ -566,10 +566,12 @@ async def enable_scope(
 ) -> None
 ```
 
-Acquire SDK scope demand through the shared acknowledged scope session: the
-session turns the radio's scope display and waveform output on, and with the
-default `VERIFY` policy `enable_scope()` waits (up to `timeout` seconds) for
-the first scope data before returning.
+Acquire SDK scope demand through the shared acknowledged scope session.
+Both values of `output` request the scope display. With `output=True`, the SDK
+also requests waveform output and the default `VERIFY` policy waits up to
+`timeout` seconds for the first scope frame. With `output=False`, the SDK
+adds no waveform demand and skips frame verification. Other subscribers can
+still request waveform output.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -577,7 +579,8 @@ the first scope data before returning.
 | `policy` | `ScopeCompletionPolicy \| str` | `VERIFY` | Completion policy (strict, fast, verify) |
 | `timeout` | `float` | `5.0` | Verification timeout in seconds |
 
-**Raises:** `TimeoutError` if verification times out (verify policy).
+**Raises:** `TimeoutError` if frame verification times out with `output=True`
+and the `VERIFY` policy.
 
 ### `disable_scope()`
 
@@ -587,8 +590,9 @@ async def disable_scope(
 ) -> None
 ```
 
-Release the SDK scope demand and restore the pre-session scope settings
-through the shared scope session.
+Release the SDK's scope demand. The shared session continues to serve any
+remaining subscribers, such as the Web UI. It restores the pre-session
+settings after the last subscriber leaves and the session can reconcile.
 
 ### `ScopeFrame`
 

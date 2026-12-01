@@ -249,8 +249,8 @@ are two gated HTTP signaling routes for the DataChannel transport:
 | `POST` | `/api/v1/transport/webrtc/offer` | experimental transport entrypoint | `WebConfig.webrtc_enabled` / CLI `--webrtc` plus `rigplane[webrtc]` | Stateless client-facing SDP exchange that keeps a live session and returns `{ "status": "ok", "sessionId": "...", "sdp": "...", "type": "answer" }`. |
 | `POST` | `/api/v1/transport/webrtc/ice-candidate` | experimental transport entrypoint | `WebConfig.webrtc_enabled` / CLI `--webrtc` plus `rigplane[webrtc]` | Adds a browser `RTCIceCandidateInit` for an existing `sessionId`; `candidate: null` marks end-of-candidates. |
 
-The gated transport path is a transport alternative for the same handlers and
-wire frames used by WebSockets:
+The gated transport path shares the WebSocket handlers. The CAT offerer uses
+its own attach and framing contract.
 
 | DataChannel | Reliability | Carries | Handler contract |
 |-------------|-------------|---------|------------------|
@@ -260,11 +260,11 @@ wire frames used by WebSockets:
 | `scope-text` | ordered, reliable | text only | Attach frame, ack and JSON frames of `/api/v1/scope` |
 | `audio` | unordered, `maxRetransmits=0` | binary only | Binary audio frames of `/api/v1/audio` |
 | `audio-text` | ordered, reliable | text only | Attach frame, ack and JSON frames (`audio_start`, ...) of `/api/v1/audio` |
-| `rigctl` | ordered, reliable | text and binary | rigctld command lines and replies of `/api/v1/rigctl`; attach ack waits for rigctld admission |
+| `rigctl` | ordered, reliable | text only | Versioned CAT attach, admission result and newline-terminated rigctld commands |
 
-The set is the typed contract `DATA_CHANNELS` (`rigplane.DataChannelSpec`),
-also published as `data_channels` in the browser wire contract
-(`api-channel-wire.json`). Each scope/audio pair is ONE connection to its
+The full set is the typed contract `DATA_CHANNELS` (`rigplane.DataChannelSpec`).
+The browser's `data_channels` list in `api-channel-wire.json` excludes
+`rigctl`. Each scope/audio pair is one connection to its
 handler: text goes on the reliable `*-text` channel, binary on the lossy
 one, and frames from both arrive at the same handler, so a text command
 is never lost. The two channels keep no order between each other. A client
@@ -275,6 +275,29 @@ at once, and so is a channel with a label outside the set. Until a channel
 is served, at most 64 unread frames are queued; more closes it. Every
 attach frame is the first text frame on `control`, `api`, `scope-text` or
 `audio-text`; it is never resent.
+
+#### WebRTC CAT offerer
+
+1. Read `webrtc.rigctl_versions` from `GET /api/v1/capabilities` and select
+   the highest mutually supported version. The 3.5.1 server advertises
+   version `1`. The offerer also needs a live primary control channel for
+   the same controller session on this peer connection.
+2. Open the ordered, reliable `rigctl` DataChannel and send its first text
+   frame using `ClientChannelParams.to_attach_frame()` with
+   `rigctl_version=1` and the auxiliary role. The wire frame is
+   `{"type":"attach","v":1,"controller_key":"<session-key>","role":"auxiliary"}`.
+   The server decodes it with `ClientChannelParams.from_rigctl_attach_frame()`.
+3. Wait for rigctld admission before sending commands. Decode the first
+   server text frame with `decode_rigctl_attach_result()`. Success is
+   `{"type":"attached","v":1,"channel":"rigctl"}`; refusal is
+   `{"type":"attach_error","v":1,"channel":"rigctl","code":"..."}`.
+4. Send one or more complete rigctld command lines per text message, with a
+   final newline. Replies arrive as text in command order. Binary commands
+   and text without a final newline are rejected.
+
+The codecs are in `rigplane.web.channel_attach`. The tagged
+`tests/test_webrtc_attach_path.py` and `tests/test_api_channel_wire_json.py`
+pin the attach and wire shapes.
 
 The gated transport routes are default-off. If `WebConfig.webrtc_enabled` is
 false, or `aiortc` is missing, they return HTTP `503` with

@@ -72,9 +72,11 @@ Look for:
 
 ### "Scope over serial requires baudrate >= 115200"
 
-**Symptom:** on any serial Icom model, `ConnectionError: Scope unavailable at
-<baud> baud (minimum 115200)` on `enable_scope()` / `capture_scope_frame()`
-with a low serial baudrate.
+**Symptom:** below 115200 baud, `enable_scope()` and
+`capture_scope_frame()` hit the serial scope guardrail. The IC-7610
+raises `CommandError: Scope over serial requires baudrate >= 115200`.
+Models using the shared Icom serial guardrail raise
+`ConnectionError: Scope unavailable at <baud> baud (minimum 115200)`.
 
 **Cause:** Scope/waterfall CI-V traffic over serial is high-rate; low baud can starve
 regular command responses. The serial backend enforces a deterministic guardrail.
@@ -87,8 +89,9 @@ regular command responses. The serial backend enforces a deterministic guardrail
    - Python API: `SerialBackendConfig(..., model="IC-7610", allow_low_baud_scope=True)` when using `create_radio(config)`
    - Env var: `ICOM_SERIAL_SCOPE_ALLOW_LOW_BAUD=1`
 
-The backend logs a warning the first time it refuses the scope because
-timeout risk increases, and none when the override is set.
+The IC-7610 logs a one-time warning when the override allows scope at low
+baud. The shared guardrail logs a one-time warning on refusal and proceeds
+without that warning when the override is enabled.
 
 ### Radio silent on USB (ports present, CI-V never answers)
 
@@ -582,15 +585,16 @@ rigplane --backend serial --model IC-7610 status
 rigplane --list-audio-devices
 ```
 
-`audio tx` plays the file through the radio's resolved serial audio path
-(topology-matched automatically). To pin the TX device explicitly, use a
-path that consumes `--tx-device` — the resident server or the bridge:
+`audio tx` plays the file through the radio's resolved serial audio path.
+To pin the radio's USB playback device, put the global `--tx-device` before
+`audio tx`:
 
 ```bash
-rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" web
+rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" audio tx --in tx.wav
 ```
 
-Also ensure PTT is active during TX.
+For `audio bridge`, the subcommand's `--tx-device` selects the virtual
+audio capture endpoint that feeds the bridge.
 
 ### Permission denied on /dev/cu.usbserial-*
 

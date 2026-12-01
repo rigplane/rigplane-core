@@ -21,17 +21,18 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # rigplane.dev serves the current version (derived from pyproject.toml
-  # below) from this checkout. The unversioned URLs redirect to the
-  # default version, and retired /2.11/* URLs redirect to it as well.
-  # See scripts/build_versioned_docs.py.
-  RETIRED_DOCS_VERSIONS: 2.11
+  # Use current Markdown with the shipped API for the published docs series.
+  DOCS_CURRENT_VERSION: "3.5"
+  DOCS_API_REF: v3.5.1
 
 jobs:
   build:
     runs-on: [self-hosted, Linux, ARM64, light]
     steps:
       - uses: actions/checkout@v6
+
+      - name: Fetch the released API and archive route sources
+        run: git fetch --no-tags --no-prune-tags --depth=1 origin tag "$DOCS_API_REF" tag v2.11.1
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -47,20 +48,14 @@ jobs:
       - name: Install the docs toolchain
         run: uv sync --frozen --only-group dev
 
-      - name: Derive the current docs version label from pyproject.toml
-        run: |
-          label=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/.*"([0-9]+\.[0-9]+).*/\1/')
-          test -n "$label"
-          echo "DOCS_CURRENT_VERSION=$label" >> "$GITHUB_ENV"
-          echo "Current docs version label: $label"
-
       - name: Build the versioned site
         run: >-
           uv run --no-sync python scripts/build_versioned_docs.py
           --out site
           --default "$DOCS_CURRENT_VERSION"
           --version "$DOCS_CURRENT_VERSION" "$DOCS_CURRENT_VERSION" .
-          --retired "$RETIRED_DOCS_VERSIONS"
+          --api-ref "$DOCS_API_REF"
+          --retired 2.11
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5

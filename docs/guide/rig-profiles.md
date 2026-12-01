@@ -239,10 +239,18 @@ get_af_level = [0x14, 0x01]
 ```
 
 ```toml
-# Kenwood/Yaesu CAT binding (see rigs/tx500.toml, rigs/ftx1.toml)
+# TX-500 CAT binding (rigs/tx500.toml)
 [commands]
 get_freq = { cat = { read = "FA;", parse = "FA{freq:011d};" } }
 set_freq = { cat = { write = "FA{freq:011d};" } }
+```
+
+The FTX-1 uses nine digits (`rigs/ftx1.toml`):
+
+```toml
+[commands]
+get_freq = { cat = { read = "FA;", parse = "FA{freq:09d};" } }
+set_freq = { cat = { write = "FA{freq:09d};" } }
 ```
 
 CAT bindings use `{ cat = { read/write/parse } }` entries, not CI-V bytes.

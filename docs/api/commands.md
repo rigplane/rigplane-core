@@ -188,23 +188,29 @@ result through.
 build_cmd29_frame(to_addr, from_addr, command, sub=None, data=None, receiver=RECEIVER_MAIN) -> bytes
 
 # Attenuator
-get_attenuator(to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
-set_attenuator_level(db: int, to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+get_attenuator(to_addr, from_addr=CONTROLLER_ADDR, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+set_attenuator_level(db: int, to_addr, from_addr=CONTROLLER_ADDR, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
 # No set_attenuator(bool) builder at this layer (MOR-2086): a command
 # builder cannot see the profile, so it cannot resolve on/off to a valid
 # dB value. Use runtime/radio.py: CoreRadio.set_attenuator instead, which
 # resolves against the connected profile's declared values.
 
 # Preamp
-get_preamp(to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
-set_preamp(level: int = 1, *, to_addr, receiver=RECEIVER_MAIN, command29=True, cmd_map=cmd_map) -> bytes
+get_preamp(to_addr, from_addr=CONTROLLER_ADDR, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+set_preamp(level: int = 1, *, to_addr, from_addr=CONTROLLER_ADDR, receiver=RECEIVER_MAIN, command29=True, cmd_map=cmd_map) -> bytes
 
 # DIGI-SEL
-get_digisel(to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
-set_digisel(on: bool, to_addr, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+get_digisel(to_addr, from_addr=CONTROLLER_ADDR, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
+set_digisel(on: bool, to_addr, from_addr=CONTROLLER_ADDR, receiver=RECEIVER_MAIN, *, command29=True, cmd_map=cmd_map) -> bytes
 ```
 
 Constants: `RECEIVER_MAIN = 0x00`, `RECEIVER_SUB = 0x01`
+
+Pass the receiver by keyword to keep the default controller address:
+
+```python
+frame = get_attenuator(to_addr, receiver=RECEIVER_SUB, cmd_map=cmd_map)
+```
 
 ### CW
 

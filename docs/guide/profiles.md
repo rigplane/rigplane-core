@@ -26,15 +26,15 @@ profile = OperatingProfile(
 ## API
 
 ```python
-from rigplane import OperatingProfile, apply_profile, create_radio, LanBackendConfig, PRESETS
+from rigplane import OperatingProfile, apply_profile, create_radio, LanBackendConfig
 
-config = LanBackendConfig(host="192.168.1.100", username="u", password="p", model="IC-7610")
+config = LanBackendConfig(host="radio.example", username="YOUR_USER", password="YOUR_PASSWORD", model="IC-7610")
 async with create_radio(config) as radio:
-    # Apply a profile — returns a snapshot for later restore
-    profile = OperatingProfile(frequency_hz=145_500_000, mode="FM", data_mode=True, vox=False)
+    # Apply a 20 m FT8 profile and save a snapshot for later restore.
+    profile = OperatingProfile(frequency_hz=14_074_000, mode="USB", data_mode=True, vox=False)
     snapshot = await apply_profile(radio, profile)
 
-    # ... operate (APRS, packet, etc.) ...
+    # ... operate on 20 m ...
 
     # Restore previous state
     await radio.restore_state(snapshot)

@@ -112,10 +112,11 @@ Clean disconnect sends:
 2. **Disconnect** control packet on the control port
 3. UDP sockets are closed
 
-The guaranteed-release path additionally sends a **token-remove** so the radio
-frees the session even when the disconnect sequence never completed
-(`release` in `runtime/_control_phase.py`: token-remove, then close, then
-sockets — unconditional, so a partially-claimed session is still freed).
+During session release, `ControlPhaseRuntime.release()` tears down the audio
+and CI-V paths first. If both the control transport and a token are present,
+it attempts a **token-remove** even for a partially claimed session. The
+send is best-effort: errors are suppressed and the control transport is
+closed afterward.
 
 ```python
 # Automatic with context manager

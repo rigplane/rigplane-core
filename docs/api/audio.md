@@ -19,6 +19,8 @@ High-level PCM APIs are available for both RX and TX.
 ## AudioStream
 
 ::: rigplane.audio.lan_stream.AudioStream
+    options:
+      merge_init_into_class: true
 
 ## Runtime Audio Stats (`get_audio_stats`)
 

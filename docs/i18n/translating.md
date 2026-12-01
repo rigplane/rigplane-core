@@ -282,7 +282,7 @@ Missing or unknown key:
 i18n-check: 1 problem(s)
 
   frontend/src/lib/i18n/locales/de-DE.json
-    Unknown key `core.statusbar.connection.connectingTo`. The English source `en-US.json` does not define this key.
+    Unknown key `core.statusbar.connection.conectingTo`. The English source `en-US.json` does not define this key.
     If you intended to add a new key, add it to en-US.json first (see frontend/src/lib/i18n/CONTRIBUTING.md).
     If it is a typo, fix the spelling so it matches the en-US key exactly.
 ```
@@ -328,10 +328,10 @@ A few things that came up during the Russian pilot translation
   back to `.other`; do not invent new plural-form keys to work around
   it (lint will reject them as "unknown key"). For now, phrase
   `.other` so it reads naturally for all non-`.one` counts.
-- **Server-rendered toasts use reason codes.** The Python server emits
-  a stable code (e.g. `core.toast.radioConnected`); the user-visible
-  message is the catalog value for that key. You translate the catalog
-  value, not the code.
+- **Server-rendered toasts use reason codes.** The Python server emits the
+  wire code `radioConnected`. The corresponding catalog key is
+  `core.toast.radioConnected`. Translate the catalog value to change the
+  user-visible message.
 - **Glossary nouns vs. radio abbreviations.** Some everyday radio
   nouns (`callsign`, `squelch`, `band plan`) have a locale-community
   word that is preferred over the English term in prose — those live

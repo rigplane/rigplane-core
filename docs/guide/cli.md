@@ -1027,11 +1027,23 @@ test -f /var/run/rigplane.pid && ps -p $(cat /var/run/rigplane.pid)
 If `ICOM_PID_FILE` is unset or empty, no PID file is written. This avoids PID-file conflicts between instances or in tests.
 
 !!! warning "One RigPlane server per radio"
-    Run exactly one RigPlane server per radio. An Icom radio accepts a single LAN remote-control session. While one server holds the session, a second server started on the same computer is refused with `error=0xFFFFFFFF`, and about 90 seconds after that login the radio also drops the first server's session; a second server started on another computer is refused with `error=0xFDFFFFFF`, and the first session keeps running. With systemd, enable one unit per radio.
+    Run exactly one RigPlane server per radio. With systemd, enable one unit per radio.
 
-    A server that starts on a computer where another client already holds the radio's session is refused with `error=0xFFFFFFFF`. It keeps retrying, and stops with `radio busy: another client holds the session` (followed by a hint) and exit code 3, when its first attempt that starts at or after 90 s from the start of its first refused attempt is refused again (`runtime/_control_phase.py`: `ControlPhaseRuntime.STARTUP_BUSY_LIVE_HOLDER_AFTER_S`; the exit code comes from `RadioSessionHeldError` in `cli/__init__.py`: `_run`). The radio drops the existing session about 90 s after the starting server's first login. If a retry attempt falls between the drop and the existing client's reconnect, the starting server takes the session. Only a same-computer client outside RigPlane's single-instance lock is exposed to this: another LAN remote-control program, a RigPlane server under a different user account (the lock lives in the per-user cache directory: `cli/_instance_guard.py`: `lock_file_for_identity`), or a RigPlane server that names the radio by a different host or control port, since the lock matches on host and port. A second server under the same user account that names the radio the same way is refused before it logs in (finding the radio by discovery sends only a discovery broadcast, not a login).
+    On the IC-7610, `error=0xFFFFFFFF` was observed when a client on the same
+    computer tried to log in while a session was active. That login caused the
+    radio to drop the first session about 90 seconds later. A login from a
+    different computer was refused with `error=0xFDFFFFFF` and the first
+    session stayed active. The IC-7610-specific hints are in
+    `runtime/_control_phase.py` (`_session_reject_hint()`).
 
-    On an IC-9700 with two enabled units, the two servers produced CI-V data stalls, repeated OpenClose from the watchdog (`civ-data-watchdog: no CI-V data`), the radio's LAN indicator dropping, and `error=0xFFFFFFFF` rejections (`Radio rejected session allocation (civ_port=0, error=0xFFFFFFFF). A previous session may still be active. Wait 30-60s and retry.`).
+    Separately, RigPlane's startup retry threshold for a live-holder refusal is
+    90 seconds from the start of the first refused attempt. If an attempt that
+    starts at or after that threshold is refused again, startup stops with
+    `radio busy: another client holds the session` and exit code 3
+    (`ControlPhaseRuntime.STARTUP_BUSY_LIVE_HOLDER_AFTER_S` and the CLI's
+    `RadioSessionHeldError` handling). A retry can succeed if the session has
+    become available. The single-instance lock prevents duplicate logins by
+    servers under the same account using the same host and control port.
 
     Find the duplicate with `systemctl list-unit-files --state=enabled`, then disable one unit.
 
