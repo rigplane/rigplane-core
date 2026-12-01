@@ -723,7 +723,7 @@ document is held read-only for the session until explicit whole-document
 reset or a valid import; normal edits do not silently overwrite it. Legacy
 pre-workspace keys are retained. An older build reads those retained old
 preferences, not edits made only to the new workspace. The
-[workspace verification runbook](../validation/workspace-v1-verification.md)
+workspace verification runbook (`docs/validation/workspace-v1-verification.md` in the repository)
 records a historical storage probe, not final installed-release acceptance.
 
 ### Bottom sheet gestures

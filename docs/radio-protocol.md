@@ -309,7 +309,7 @@ radio = create_radio(lan_config)
 # Serial backend via factory
 serial_config = SerialBackendConfig(
     model="IC-7610",
-    device="/dev/cu.usbserial-111120",
+    device="/dev/cu.usbserial-XXXXXX",
     baudrate=115200,
 )
 radio = create_radio(serial_config)
@@ -332,7 +332,7 @@ rigplane --model IC-7610 freq 14.074m
 rigplane --model IC-7610 --backend lan status
 
 # New: Serial backend
-rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-111120 status
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXXXX status
 ```
 
 ### Web UI and rigctld
@@ -346,13 +346,13 @@ examples that is LAN.
 rigplane --model IC-7610 web
 
 # Web UI: Serial backend
-rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-111120 web
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXXXX web
 
 # rigctld: LAN backend (default)
 rigplane --model IC-7610 serve
 
 # rigctld: Serial backend
-rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-111120 serve
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXXXX serve
 ```
 
 ### Consumer Code (Web/rigctld/CLI)
