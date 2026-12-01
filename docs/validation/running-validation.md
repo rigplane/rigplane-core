@@ -48,11 +48,11 @@ for a human-readable summary.
 
 ### Xiegu X6200 — serial
 
-Control port `/dev/cu.usbmodem58910181093` @ **19200** baud, CI-V address **0xA4**.
+Control port `/dev/cu.usbmodem-XXXX` @ **19200** baud, CI-V address **0xA4**.
 
 ```bash
 RIGPLANE_VALIDATION_ALLOW_HARDWARE=1 uv run rigplane \
-  --backend serial --serial-port /dev/cu.usbmodem58910181093 --serial-baud 19200 \
+  --backend serial --serial-port /dev/cu.usbmodem-XXXX --serial-baud 19200 \
   --model X6200 --radio-addr 0xA4 --timeout 6 \
   validate --hardware --allow-hardware --provider native \
   --json --output /tmp/x6200.json
@@ -66,7 +66,7 @@ default) rather than a read-back that would falsely time out.
 
 > The serial port is exclusive. If RigPlane Pro (or any other client) holds it you
 > will see `Commander stopped` / `multiple access on port`. Close the other client
-> first — check with `pgrep -fl usbmodem58910181093`.
+> first — check with `pgrep -fl usbmodem-XXXX`.
 
 ### Icom IC-7610 — LAN
 
@@ -75,7 +75,7 @@ Address **0x98**, control port **50001**. Supply host/user/password via flags, e
 password in `ps`). Never commit credentials.
 
 ```bash
-ICOM_HOST=192.168.55.40 ICOM_USER=<user> ICOM_PORT=50001 \
+ICOM_HOST=<radio-ip> ICOM_USER=<user> ICOM_PORT=50001 \
 RIGPLANE_VALIDATION_ALLOW_HARDWARE=1 uv run rigplane \
   --backend lan --pass-file /path/to/secret \
   --model IC-7610 --radio-addr 0x98 --timeout 6 \
@@ -196,8 +196,8 @@ the run.
 
 ```bash
 RIGPLANE_VALIDATION_ALLOW_HARDWARE=1 \
-ICOM_HOST=192.168.55.40 ICOM_USER=<user> ICOM_PASS_FILE=/path/to/secret \
-X6200_SERIAL_PORT=/dev/cu.usbmodem58910181093 \
+ICOM_HOST=<radio-ip> ICOM_USER=<user> ICOM_PASS_FILE=/path/to/secret \
+X6200_SERIAL_PORT=/dev/cu.usbmodem-XXXX \
 FTX1_SERIAL_PORT=/dev/cu.usbserial-XXXX \
 scripts/validate-release.sh --hardware
 ```

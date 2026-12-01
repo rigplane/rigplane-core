@@ -154,7 +154,7 @@ radio mode:
 | Capture counters stay at `0`, but TX still fails | The failure is after capture | Inspect radio/backend TX write errors and mode or route policy only after capture looks healthy |
 
 Maintainers and agents debugging saved metrics should follow the deterministic
-[internal capture-health checklist](../internals/audio-capture-health.md).
+internal capture-health checklist (`docs/internals/audio-capture-health.md` in the repository).
 
 ### Example snapshot
 

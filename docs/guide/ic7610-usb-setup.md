@@ -68,7 +68,7 @@ pip install rigplane
 ls -l /dev/cu.usbserial-*
 
 # Example output:
-# /dev/cu.usbserial-111120
+# /dev/cu.usbserial-XXXXXX
 ```
 
 The IC-7610 typically appears as `/dev/cu.usbserial-XXXXXX` where `XXXXXX` is the radio's serial number.
@@ -81,7 +81,7 @@ rigplane discover --serial-only
 
 ```
 IC-7610:
-  • Serial: /dev/cu.usbserial-111120 (19200 baud)
+  • Serial: /dev/cu.usbserial-XXXXXX (19200 baud)
 ```
 
 ### 4. Find USB Audio Devices
@@ -130,7 +130,7 @@ An Icom radio's USB audio device is named `USB Audio CODEC`.
 
 ```bash
 # Set environment variables
-export ICOM_SERIAL_DEVICE=/dev/cu.usbserial-111120
+export ICOM_SERIAL_DEVICE=/dev/cu.usbserial-XXXXXX
 export ICOM_SERIAL_BAUDRATE=115200
 
 # Test basic control
@@ -204,7 +204,7 @@ from rigplane.backends.config import SerialBackendConfig
 async def main():
     config = SerialBackendConfig(
         model="IC-7610",
-        device="/dev/cu.usbserial-111120",
+        device="/dev/cu.usbserial-XXXXXX",
         baudrate=115200,
         radio_addr=0x98,
         rx_device="USB Audio CODEC",  # or None for auto-detect
@@ -371,7 +371,7 @@ ls -l /dev/cu.usbserial-*
 **Fix**: On macOS, this is resolved **automatically** — the library reads USB hub topology via IORegistry and selects the audio device on the same USB hub as the serial CI-V port. Check the log for a line like:
 
 ```
-usb-audio-resolve: /dev/cu.usbserial-201410 → prefix 0x2014 → RX device [2], TX device [3]
+usb-audio-resolve: /dev/cu.usbserial-XXXXXX → prefix 0xXXXX → RX device [2], TX device [3]
 ```
 
 If you see `"topology resolution not supported"` (Linux), specify device indices explicitly:
@@ -425,7 +425,7 @@ For convenience, set these in your shell profile:
 
 ```bash
 # ~/.bashrc or ~/.zshrc
-export ICOM_SERIAL_DEVICE=/dev/cu.usbserial-111120
+export ICOM_SERIAL_DEVICE=/dev/cu.usbserial-XXXXXX
 export ICOM_SERIAL_BAUDRATE=115200
 export ICOM_USB_RX_DEVICE="USB Audio CODEC"
 export ICOM_USB_TX_DEVICE="USB Audio CODEC"
@@ -446,7 +446,7 @@ If you're currently using the LAN backend and want to switch to serial:
    
    # After (Serial)
    from rigplane.backends.config import SerialBackendConfig
-   config = SerialBackendConfig(..., model="IC-7610", device="/dev/cu.usbserial-111120")
+   config = SerialBackendConfig(..., model="IC-7610", device="/dev/cu.usbserial-XXXXXX")
    
    # Same factory call
    radio = create_radio(config)

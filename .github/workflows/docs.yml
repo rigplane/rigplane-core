@@ -21,11 +21,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # rigplane.dev serves one directory per documentation version: 3.0 from
-  # this checkout, 2.11 from its release tag (bump the tag here when a 2.11.x
-  # release changes its docs). The unversioned URLs redirect to the default
+  # rigplane.dev serves one directory per documentation version: the
+  # current version (derived from pyproject.toml below) from this checkout,
+  # 2.11 from its release tag (bump the tag here when a 2.11.x release
+  # changes its docs). The unversioned URLs redirect to the default
   # version. See scripts/build_versioned_docs.py.
-  DOCS_DEFAULT_VERSION: "3.0"
   DOCS_2_11_REF: v2.11.1
 
 jobs:
@@ -51,12 +51,19 @@ jobs:
       - name: Install the docs toolchain
         run: uv sync --frozen --only-group dev
 
+      - name: Derive the current docs version label from pyproject.toml
+        run: |
+          label=$(grep -m1 '^version = ' pyproject.toml | sed -E 's/.*"([0-9]+\.[0-9]+).*/\1/')
+          test -n "$label"
+          echo "DOCS_CURRENT_VERSION=$label" >> "$GITHUB_ENV"
+          echo "Current docs version label: $label"
+
       - name: Build the versioned site
         run: >-
           uv run --no-sync python scripts/build_versioned_docs.py
           --out site
-          --default "$DOCS_DEFAULT_VERSION"
-          --version 3.0 3.0 .
+          --default "$DOCS_CURRENT_VERSION"
+          --version "$DOCS_CURRENT_VERSION" "$DOCS_CURRENT_VERSION" .
           --version 2.11 2.11 "$DOCS_2_11_REF"
 
       - name: Upload artifact

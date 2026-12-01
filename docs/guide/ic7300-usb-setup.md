@@ -60,7 +60,7 @@ Plug in the USB cable and verify the serial port:
 
 ```bash
 ls /dev/cu.usbserial-* | head -5
-# Output example: /dev/cu.usbserial-A602RVAV
+# Output example: /dev/cu.usbserial-XXXX
 ```
 
 Check for audio devices exported by the radio:
@@ -79,7 +79,7 @@ from rigplane import SerialBackendConfig, create_radio
 
 async def main():
     # Serial radio for IC-7300
-    config = SerialBackendConfig(device="/dev/cu.usbserial-A602RVAV", model="IC-7300")
+    config = SerialBackendConfig(device="/dev/cu.usbserial-XXXX", model="IC-7300")
 
     async with create_radio(config) as radio:
         # Read frequency
@@ -103,19 +103,19 @@ asyncio.run(main())
 
 ```bash
 # Check connection
-rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV status
+rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-XXXX status
 
 # Set frequency
-rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV freq 7074000
+rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-XXXX freq 7074000
 
 # Monitor metrics
-rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV meter
+rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-XXXX meter
 ```
 
 ### 5. Web UI
 
 ```bash
-rigplane --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV web
+rigplane --model IC-7300 --serial-port /dev/cu.usbserial-XXXX web
 # Open http://localhost:8080
 ```
 
@@ -145,7 +145,7 @@ On macOS, bridge rigplane audio to WSJT-X through the RigPlane Virtual Cable
 
 1. Start the audio bridge against the cable ends:
     ```bash
-    rigplane --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV audio bridge --device "RigPlane Virtual Cable Output" --tx-device "RigPlane Virtual Cable Input"
+    rigplane --model IC-7300 --serial-port /dev/cu.usbserial-XXXX audio bridge --device "RigPlane Virtual Cable Output" --tx-device "RigPlane Virtual Cable Input"
     ```
 2. **WSJT-X settings**:
     - Input Device: "RigPlane Virtual Cable Input"
@@ -187,7 +187,7 @@ it before starting:
 ```bash
 # 100 ms minimum between CI-V commands (Icom default: 25 ms)
 export ICOM_SERIAL_CIV_MIN_INTERVAL_MS=100
-rigplane --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV web
+rigplane --model IC-7300 --serial-port /dev/cu.usbserial-XXXX web
 ```
 
 ## Hardware Notes
