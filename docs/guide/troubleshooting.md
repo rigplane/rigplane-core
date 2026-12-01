@@ -177,7 +177,15 @@ Do not spam reconnect requests from frontend automation loops.
 
 ### SWR/ALC always returns 0
 
-These meters only report values during transmit. When receiving, they return 0.
+On an Icom radio the SWR and ALC meters report a value only during
+transmit, so while receiving the **raw** meter read — `get_swr_meter()`
+and `get_alc_meter()`, the unscaled 0–255 value — is commonly 0; the exact
+receive-time value is up to the radio model, so do not treat it as a fault.
+The calibrated `get_swr()` is a different quantity: it returns a ratio of
+at least `1.0`, and it maps a raw 0 to the calibration floor of the active
+profile (`1.0` on the IC-7610, and `1.0` as well when the profile has no SWR
+calibration table). A steady `1.0` while receiving is that calibrated
+reading, not a raw zero.
 
 ### CW text not sending
 

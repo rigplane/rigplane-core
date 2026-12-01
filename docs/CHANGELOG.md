@@ -30,7 +30,7 @@ A stabilization release on release/3.5.x: v3.5.0 plus three fixes cherry-picked 
 
 ## [3.5.0] — 2026-11-29
 
-First release candidate of 3.5.0. It contains everything merged to main after 3.4.0 (up to #5028, the commit this candidate was cut from after a green release rehearsal).
+The final 3.5.0 release: the code of the `v3.5.0rc1` candidate, which this release ships unchanged except for the version. That candidate contains everything merged to main after 3.4.0 (up to #5028, the commit it was cut from after a green release rehearsal).
 
 ### Added
 

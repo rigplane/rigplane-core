@@ -411,9 +411,15 @@ writes go out as plain CI-V frames. The `receiver` parameter defaults to
 async def get_attenuator_level(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> int
 ```
 
-Read attenuator level in dB (0, 3, 6, ..., 45). Unless `strict` is set, a
-timeout or an empty reply falls back to the setter-written mirror value
-instead of raising.
+Read attenuator level in dB. The legal values are the active profile's
+`[attenuator] values` (`attenuator_db_steps()` returns them): 0, 3, 6, …,
+45 dB on the IC-7610, while the IC-7300 declares a single 20 dB step (0 or
+20). With the default `strict=False`, a timeout or an empty reply returns
+the mirror value that an earlier successful read or `set_attenuator_level()`
+wrote for that receiver; if that mirror is still empty — no read or setter
+has run for the receiver — the call raises `CommandError` instead. With
+`strict=True` a timeout re-raises `TimeoutError` and an empty reply raises
+`CommandError`.
 
 ### `get_attenuator()`
 
@@ -456,8 +462,12 @@ attenuator values at all.
 async def get_preamp(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> int
 ```
 
-Read preamp level. Unless `strict` is set, a timeout or an empty reply falls
-back to the setter-written mirror value instead of raising.
+Read preamp level (0=off, 1=PREAMP1, 2=PREAMP2; the profile's `[preamp]
+values` say which exist). With the default `strict=False`, a timeout or an
+empty reply returns the mirror value that an earlier successful read or
+`set_preamp()` wrote; if that mirror is still empty — no read or setter has
+run — the call raises `CommandError` instead. With `strict=True` a timeout
+re-raises `TimeoutError` and an empty reply raises `CommandError`.
 
 ### `set_preamp()`
 
@@ -606,7 +616,7 @@ from rigplane.scope import ScopeFrame
 | `mode` | `int` | 0=center, 1=fixed, 2=scroll-C, 3=scroll-F |
 | `start_freq_hz` | `int` | Lower edge frequency in Hz |
 | `end_freq_hz` | `int` | Upper edge frequency in Hz |
-| `pixels` | `bytes` | Amplitude values, each 0x00–0xA0 (0–160) |
+| `pixels` | `bytes` | Amplitude values as the radio sent them: raw bytes joined without scaling or clamping. Full scale is profile-dependent (`[spectrum] amp_max` — 200 on the IC-7610, 160 on the other Icom profiles that declare it), so do not assume 0–160. See [ScopeFrame](scope.md#scopeframe). |
 | `out_of_range` | `bool` | True if scope data is out of range |
 
 **Note:** In center mode, `start_freq_hz` and `end_freq_hz` are already expanded from center ± half-span to actual edge frequencies.
@@ -625,6 +635,7 @@ async def send_civ(
     wait_response: bool = True,
     priority: Priority = Priority.NORMAL,
     wait_dispatch: bool = True,
+    is_current: Callable[[], bool] | None = None,
 ) -> CivFrame | None
 ```
 
@@ -636,6 +647,9 @@ Send an arbitrary CI-V command through the active backend transport.
 | `sub` | `int \| None` | Optional sub-command byte |
 | `data` | `bytes \| None` | Optional payload data |
 | `wait_response` | `bool` | When `True`, wait for and return the parsed response frame. When `False`, send the frame without registering a response waiter. |
+| `priority` | `Priority` | Commander lane priority, `NORMAL` by default; background pollers pass `Priority.BACKGROUND`. |
+| `wait_dispatch` | `bool` | When `False`, return right after enqueueing instead of awaiting the commander dispatching this frame. |
+| `is_current` | `Callable[[], bool] \| None` | Optional request-currency predicate, checked after the commander queue and pacing wait, right before the frame goes on the wire: when it returns `False` the frame is not sent and the call raises instead. |
 
 **Returns:** `CivFrame` with the radio's response when `wait_response=True`;
 `None` when `wait_response=False`.

@@ -462,7 +462,7 @@ If you're currently using the LAN backend and want to switch to serial:
 
 3. **Capability check**: scope/waterfall requires ≥115200 baud (see table above)
 
-4. **Audio device selection**: LAN uses Opus/PCM over UDP, serial uses USB audio devices (explicit device names or auto-detect)
+4. **Audio device selection**: LAN carries the radio's native PCM or µ-law over UDP (Opus only toward the browser); serial uses USB audio devices (explicit device names or auto-detect)
 
 ## Next Steps
 

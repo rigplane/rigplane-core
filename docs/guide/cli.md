@@ -1010,10 +1010,10 @@ rigplane --model IC-7610 scope --capture-timeout 20
 
 ## PID File (optional)
 
-For daemon-like commands (`web`, `serve`), you can opt in to writing a PID file by setting the **`ICOM_PID_FILE`** environment variable to the desired path. The file is created only when starting `web` or `serve` and is removed automatically on clean exit or SIGTERM.
+For daemon-like commands (`web`, `serve`, `station`), you can opt in to writing a PID file by setting the **`ICOM_PID_FILE`** environment variable to the desired path. The file is created only when starting `web`, `serve` or `station` and is removed automatically on clean exit or SIGTERM.
 
 ```bash
-# Enable PID file for web/serve (e.g. in systemd or a wrapper script)
+# Enable PID file for web/serve/station (e.g. in systemd or a wrapper script)
 export ICOM_PID_FILE=/var/run/rigplane.pid
 rigplane --model IC-7610 web
 
@@ -1205,7 +1205,7 @@ The table below applies to `web`, `station`, `serve` and the radio commands.
 | `2` | Usage error (argument parsing) |
 | `3` | Radio session held by a live owner — a deliberate stop, not a crash |
 
-`validate`, `radio-validate`, `convert` and `diagnose` use their own exit codes.
+`validate`, `radio-validate`, `convert` and `diagnose` use their own exit codes. The two validation commands key nothing by default: see [TX Safety in Validation](tx-safety.md).
 
 ## Examples
 

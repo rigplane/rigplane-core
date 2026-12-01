@@ -78,15 +78,18 @@ throttled WARNING naming the path, Origin and Host
 `test_ws_local_hosts_accepted`, `test_http_foreign_or_malformed_host_refused_with_421`,
 `test_http_local_hosts_accepted` and `test_ws_allowed_host_flag_admits_configured_name`.
 
-The three WebSocket upgrades (`/api/v1/ws`, `/api/v1/scope`,
-`/api/v1/audio`) and every state-changing HTTP
+The four WebSocket upgrades (`/api/v1/ws`, `/api/v1/scope`,
+`/api/v1/audio` and `/api/v1/rigctl`) and every state-changing HTTP
 request — `POST`, `PUT`, `PATCH` or `DELETE` on any path, plus `GET
 /clearcache`, which wipes the browser's storage for this origin via its
 `Clear-Site-Data` response — enforce the same same-origin `Origin` rule
 with no loopback exception: a missing `Origin` is admitted (non-browser
 clients; the Pro supervisor's proxy sends none on either leg), while a
 present one must be same-origin with the request — scheme, host and
-port — and its host must pass the Host allowlist, or the request is
+port — and its host must pass the Host allowlist, or else be an origin
+the operator configured with the repeatable `--trusted-origin` flag on
+`web` (`WebConfig.trusted_origins`), in which case the request's own
+`Host` header must still pass the Host allowlist. Anything else is
 refused with `403` and the JSON body
 `{"error": "forbidden: origin not allowed"}` before any handler or
 upgrade runs. Read-only `GET`/`HEAD` routes admit any `Origin`. The one
@@ -272,9 +275,13 @@ opens one pair per kind at a time; the halves may open in either order,
 and frames a half receives before its partner opens are kept. A second
 half of the same label while one already waits for its partner is closed
 at once, and so is a channel with a label outside the set. Until a channel
-is served, at most 64 unread frames are queued; more closes it. Every
-attach frame is the first text frame on `control`, `api`, `scope-text` or
-`audio-text`; it is never resent.
+is served, at most 64 unread frames are queued; more closes it. On the
+four generic attach channels — `control`, `api`, `scope-text` and
+`audio-text` — the attach frame is the first text frame, in the generic
+format of `ClientChannelParams.to_attach_frame()`, and it is never resent.
+`rigctl` attaches differently: its first text frame is the versioned CAT
+attach decoded by `ClientChannelParams.from_rigctl_attach_frame()`, shown
+under [WebRTC CAT offerer](#webrtc-cat-offerer).
 
 #### WebRTC CAT offerer
 
@@ -1562,10 +1569,14 @@ v2 binary format.
 | `/api/v1/ws` | bi-directional | JSON commands/events/state updates |
 | `/api/v1/scope` | bi-directional | JSON subscribe/unsubscribe/pong client frames, binary scope frames from the server |
 | `/api/v1/audio` | bi-directional | JSON control + binary audio frames |
+| `/api/v1/rigctl` | bi-directional | rigctld command lines as text messages in, one text reply per command; session-scoped, see [rigctl channel](#rigctl-channel-apiv1rigctl) |
 
-The optional gated WebRTC transport uses `control`, `scope`, and `audio`
-DataChannels that mirror these WebSocket routes. WebRTC changes only the
-transport, not command names, event names, or binary headers.
+All four are WebSocket upgrades behind the same Host and Origin guards
+described under [Host allowlist, Origin guards](#host-allowlist-origin-guards). The optional
+gated WebRTC transport uses `control`, `scope`, and `audio` DataChannels
+that mirror the first three routes, plus its own `rigctl` channel with a
+versioned CAT attach. WebRTC changes only the transport, not command
+names, event names, or binary headers.
 
 Binary audio frames use an 8-byte header followed by codec-specific payload:
 

@@ -258,7 +258,7 @@ class YaesuRadio:
 | **Remote Access** | ✅ Over LAN/VPN | ❌ USB only (local) |
 | **Discovery** | ✅ UDP broadcast | ✅ CI-V auto-probe |
 | **Setup** | IP, username, password | USB cable + device path |
-| **Tested Models** | IC-7610, IC-7851 | IC-7610 |
+| **Tested Models** | IC-7610 | IC-7610 |
 
 \* **Scope guardrail**: Serial backend enforces minimum 115200 baud for scope/waterfall due to high CI-V packet rate. Lower baud rates risk command timeout/starvation. Override via `allow_low_baud_scope=True` or `ICOM_SERIAL_SCOPE_ALLOW_LOW_BAUD=1` (use with caution).
 
@@ -269,9 +269,13 @@ class YaesuRadio:
 | **Transport** | UDP | USB Serial | USB Serial |
 | **Protocol** | CI-V | CI-V | CAT |
 | **Audio** | LAN (PCM/µLaw; Opus only toward the browser) | USB Audio Device | USB Audio Device |
-| **Scope** | ✅ (IC-7610/7851) | ⚠️ (IC-7610, ≥115200 baud) | ❌ |
-| **Dual RX** | ✅ (IC-7610) | ✅ (IC-7610) | ❌ |
-| **Radios** | IC-7610, IC-7851 | IC-7610 | FTX-1, FT-991A |
+| **Scope** | ✅ (IC-7610) | ⚠️ (IC-7610, ≥115200 baud) | ❌ |
+| **Dual RX** | ✅ (IC-7610) | ✅ (IC-7610) | Per model: ✅ FTX-1 (two receivers, `dual_rx` declared) · ❌ FT-991A (one receiver) |
+| **Radios** | IC-7610 | IC-7610 | FTX-1, FT-991A |
+
+Only radios with a shipped profile are supported. The IC-7851 has a CI-V
+address entry (`0x8E`) but no profile in 3.5.1, so RigPlane does not
+control it; see [Radio Models](api/radios.md).
 
 ## Migration and Backward Compatibility
 

@@ -106,15 +106,19 @@ The library also handles:
 
 ## Disconnection
 
-Clean disconnect sends:
+Clean disconnect, from a connected session, does the following in order:
 
-1. **OpenClose(close)** on the CI-V port
-2. **Disconnect** control packet on the control port
-3. UDP sockets are closed
+1. **Audio is closed first**: the audio stream's RX and TX are stopped, `OpenClose(close)` is sent on the audio port, and the audio transport is disconnected.
+2. **`OpenClose(close)` on the CI-V port**; the CI-V tasks are stopped and the CI-V transport is disconnected.
+3. **Token remove on the control port** (best effort): the remove is sent even when the disconnect itself is being cancelled, and an error is only logged.
+4. The control transport sends its **Disconnect** packet — which makes the radio forget this session — and the UDP sockets are closed.
+
+A stop that fails in step 2 does not skip the rest: the remaining stops, the token remove and the control disconnect still run, and the first error is raised afterwards.
 
 During session release, `ControlPhaseRuntime.release()` tears down the audio
 and CI-V paths first. If both the control transport and a token are present,
-it attempts a **token-remove** even for a partially claimed session. The
+it attempts a **token-remove** even for a partially claimed session — one
+whose start-up stopped before it completed. The
 send is best-effort: errors are suppressed and the control transport is
 closed afterward.
 
