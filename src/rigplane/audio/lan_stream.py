@@ -433,6 +433,10 @@ class _RxPlayoutBuffer:
         # set while the stream is behind the playout clock, ``None`` once a
         # datagram was delivered.
         self._waiting: tuple[float, float] | None = None
+        # The radio has been seen sending again, but behind the cursor: the
+        # catch-up after a grace expiry overran it (MOR-5193). The cursor
+        # then holds under silence until ingress reaches it.
+        self._behind = False
         # Descending maxima, quantized to milliseconds to bound metadata.
         self._peaks: deque[tuple[float, int]] = deque()
         self._last_excursion = float("-inf")
@@ -524,7 +528,9 @@ class _RxPlayoutBuffer:
             self._media_at = now
         delta = ((packet.send_seq - self._next_seq + 0x8000) & 0xFFFF) - 0x8000
         seq = self._next_seq + delta
-        if self._newest is None or seq > self._newest:
+        # Whether the datagram shows the radio further than ever before.
+        advanced = self._newest is None or seq > self._newest
+        if advanced:
             self._newest = seq
         # Allow the first block's fragments to reorder before we commit to
         # a starting sequence. After that the cursor never moves backward.
@@ -537,6 +543,16 @@ class _RxPlayoutBuffer:
         startup_rewind = rewind > 0 and now - self._media_at + rewind <= self.delay
         if delta < 0 and not startup_rewind:
             self.stale_count += 1
+            if advanced:
+                # MOR-5193: fresh media, but behind the cursor. The catch-up
+                # after a grace expiry steps through numbers the radio has not
+                # sent, one per ``_last_duration`` — 5.8 ms after a 556-byte
+                # tail fragment, almost twice the radio's cadence — so after a
+                # loss burst it is ahead of the radio for good. Only a datagram
+                # the radio had never been seen at proves that; a retransmit
+                # of an older number is just the existing stale case. Hold the
+                # cursor (``pop``) until ingress reaches it.
+                self._behind = True
             missed_at = self._missed.pop(seq, None)
             if missed_at is not None and now - missed_at <= 2 * _RX_MAX_DELAY:
                 self._observe(now, now - missed_at)
@@ -577,6 +593,7 @@ class _RxPlayoutBuffer:
             arrival = datagram.packet.received_at
             assert arrival is not None
             self._observe(now, arrival - self._media_at)
+            self._behind = False
             timely = arrival <= deadline + _CLOCK_EPSILON
             target = min(self.target(now), _RX_MAX_DELAY - _RX_DEADLINE_SLACK)
             if timely and not expired and target > self.delay:
@@ -591,7 +608,11 @@ class _RxPlayoutBuffer:
             if unsent and self._waiting is None:
                 self._waiting = (deadline, self._lag)
             waiting = self._waiting
-            if unsent and waiting is not None and now < waiting[0] + _RX_LATE_GRACE:
+            if (
+                unsent
+                and waiting is not None
+                and (now < waiting[0] + _RX_LATE_GRACE or self._behind)
+            ):
                 # MOR-5193: the number is not lost yet — the stream is merely
                 # behind the playout clock (a radio sending slower than its
                 # nominal rate, a block a few milliseconds late once the delay
@@ -600,17 +621,29 @@ class _RxPlayoutBuffer:
                 # stale, when it arrives. Moving on would step the cursor by
                 # one number per silence unit — faster than the radio sends —
                 # and every later datagram would then be behind the cursor
-                # for good.
+                # for good. Once the radio has been seen behind the cursor
+                # (``_behind``) the same hold has no time limit, up to the
+                # concealment budget: a loss burst longer than the grace
+                # otherwise let the catch-up overrun the radio the same way.
                 self._media_at += duration
                 self._lag += duration
                 self._committed = True
+                if self._behind:
+                    # Unlike the grace, this time is not pre-paying skipped
+                    # media: it is lag the radio still owes and is kept.
+                    waiting = self._waiting = (waiting[0], self._lag)
                 if not self._buffer and self._silence_elapsed == 0:
                     self.underrun_count += 1
                     self._observe(now, self.delay)
                 self._silence_elapsed += duration
-                if self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
+                if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
+                    # A late wakeup skips the overdue units instead of
+                    # emitting them in a burst; the cursor hold stays.
                     return None
                 return self._conceal(seq, duration)
+            # Not held: the radio moved past the number, or the grace is over
+            # and the radio has not been seen behind the cursor.
+            self._behind = False
             if waiting is not None and self._lag > waiting[1]:
                 # Overdue, or the radio moved past the number: the wait is
                 # over. Give its inserted time back (once) so the catch-up

@@ -8,6 +8,7 @@ import pytest
 
 from rigplane.audio import AudioPacket, AudioState, AudioStream, build_audio_packet
 from rigplane.audio.bus import AudioBus
+from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
 from rigplane.core.transport import IcomTransport, _UdpProtocol
 from rigplane.core.types import AudioCodec
 from rigplane.runtime import _civ_rx
@@ -41,6 +42,11 @@ class LanAudioFake:
             bytes(raw),
             ("192.0.2.1", 50003),
         )
+
+    def send_unflagged(self, index: int, size: int) -> None:
+        """One datagram of the G7250 mono PCM16 capture: no first-fragment flag."""
+        payload = (index + 1).to_bytes(4, "little") * (size // 4)
+        self.send_payload(index, payload, ident=0x0080)
 
     def record(self, packet: AudioPacket | None) -> None:
         assert packet is not None
@@ -329,20 +335,15 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
     fake = LanAudioFake(clock)
     fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT)
     await fake.stream.start_rx(fake.record)
-
-    def send(index: int, size: int) -> None:
-        payload = (index + 1).to_bytes(4, "little") * (size // 4)
-        fake.send_payload(index, payload, ident=0x0080)
-
     blocks = 364  # 8 s at the capture's mean cadence of 22 ms per pair
     try:
         for block in range(blocks):
             await clock.elapse(max(0.0, block * 0.022 - clock.now))
             if block == 103:  # the radio resends #200 three pairs later
-                send(200, 1364)
+                fake.send_unflagged(200, 1364)
             for index, size in ((2 * block, 1364), (2 * block + 1, 556)):
                 if index != 200:  # lost on the way
-                    send(index, size)
+                    fake.send_unflagged(index, size)
         await clock.elapse(blocks * 0.022 + 0.7 - clock.now)
         delivered = [
             media_index(packet) for _, packet in fake.output if not packet.concealed
@@ -354,5 +355,75 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
         assert stats["playout_delay_ms"] == pytest.approx(595)
         assert stats["underrun_count"] > 1
         assert stats["stale_packets_dropped"] == 1  # the late resend of #200
+    finally:
+        await fake.stream.stop_rx()
+
+
+@virtual_clock
+async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
+    clock: VirtualClock,
+) -> None:
+    """MOR-5193 review: three lost pairs once the delay sits at its cap.
+
+    Same unflagged mono pairs as the slow-stream regression. The delay reaches
+    its 595 ms cap at block 279; from block 298 on, every block arrives a few
+    milliseconds past its deadline, so the first lost number gets the late
+    grace. The grace expires with nothing buffered, and the catch-up used to
+    step the cursor through numbers the radio had not sent, one per 5.8 ms
+    silence unit. By the time the first surviving pair arrived, about 66 ms
+    after that deadline, the cursor was several numbers ahead of it: every
+    later datagram was stale, the concealment budget parked the cursor, and
+    RX stayed silent while packets kept arriving. Now the cursor holds once
+    the radio is seen behind it.
+    """
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT)
+    bus = AudioBus(IcomRadio("192.0.2.1", model="IC-7610"), monotonic=clock)
+    fake.stream.add_rx_tap(bus._on_opus_packet)
+    await fake.stream.start_rx(fake.record)
+
+    blocks = 364  # as the slow-stream regression: 8 s
+    burst = 310  # twelve blocks after they began arriving past their deadline
+    first, last = 2 * burst, 2 * burst + 5  # three lost pairs
+    try:
+        for block in range(blocks):
+            await clock.elapse(max(0.0, block * 0.022 - clock.now))
+            for index, size in ((2 * block, 1364), (2 * block + 1, 556)):
+                if not first <= index <= last:
+                    fake.send_unflagged(index, size)
+        await clock.elapse(blocks * 0.022 + 0.7 - clock.now)
+        delivered = [
+            media_index(packet) for _, packet in fake.output if not packet.concealed
+        ]
+        # Everything before the loss, then the whole tail from the first
+        # datagram the radio delivers at the held cursor. The catch-up before
+        # the hold starts costs at most six numbers of the surviving stream:
+        # the cursor is never more than twelve past the first lost one when
+        # the radio is seen behind it.
+        assert delivered[:first] == list(range(first))
+        tail = delivered[first:]
+        assert tail, "no real frame reached the callback after the loss burst"
+        resumed = tail[0]
+        assert first + 6 <= resumed <= first + 12
+        assert tail == list(range(resumed, 2 * blocks))
+        # Real frames reach AudioBus again: its heartbeat carries the arrival
+        # of the newest one, not of the last frame before the loss.
+        newest_arrival = (blocks - 1) * 0.022
+        assert bus.last_rx_frame_monotonic == pytest.approx(newest_arrival)
+        stats = fake.stream.get_audio_stats()
+        assert stats["playout_delay_ms"] == pytest.approx(595)
+        # Ingress really stops: only concealment follows the last real frame
+        # and stays within the budget, the heartbeat does not move, and the
+        # RX liveness timeout passes.
+        await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+        last_real = max(
+            i for i, (_, packet) in enumerate(fake.output) if not packet.concealed
+        )
+        trailing = fake.output[last_real + 1 :]
+        assert all(packet.concealed for _, packet in trailing)
+        # Mono s16le at 48 kHz.
+        assert 0 < sum(len(packet.data) for _, packet in trailing) / 96_000 <= 0.600001
+        assert bus.last_rx_frame_monotonic == pytest.approx(newest_arrival)
+        assert clock.now - bus.last_rx_frame_monotonic >= RX_LIVENESS_TIMEOUT_S
     finally:
         await fake.stream.stop_rx()
