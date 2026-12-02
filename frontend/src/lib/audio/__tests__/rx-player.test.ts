@@ -607,6 +607,52 @@ describe('RxPlayer suspended-context recovery (MOR-239)', () => {
   });
 });
 
+describe('RxPlayer non-running context recovery (MOR-4740)', () => {
+  // WebKit moves the playback context to 'interrupted' when the session's
+  // first capture opens the audio session. That state used to fall through
+  // _ensureRunning with no counter, no warn and no resume attempt.
+  it('counts, warns naming the state and re-attempts resume while interrupted (WebKit)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ctx.state = 'interrupted';
+    const p = new RxPlayer();
+    p.start();
+    ctx.resume.mockClear();
+
+    p.feed(pcm16(480));
+    p.feed(pcm16(480));
+
+    expect(ctx.createBufferSource).not.toHaveBeenCalled();
+    // Without the MOR-4740 change: resume() was never attempted for a
+    // non-'suspended' state, nothing was counted and nothing was warned.
+    expect(ctx.resume).toHaveBeenCalled();
+    expect(warn.mock.calls.some(([message]) => String(message).includes('interrupted'))).toBe(true);
+    expect(p.stats().droppedFrames).toBe(2);
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'interrupted', receivedFrames: 2, scheduledFrames: 0, suspendedDrops: 2,
+    });
+    p.stop();
+    warn.mockRestore();
+  });
+
+  it('plays frames once an interrupted context returns to running — same context, no restart', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ctx.state = 'interrupted';
+    const p = new RxPlayer();
+    p.start();
+    p.feed(pcm16(480));           // dropped — interrupted
+    expect(ctx._lastSrc).toBeNull();
+
+    ctx.state = 'running';        // the audio-session interruption ended
+    ctx.currentTime = 0;
+    p.feed(pcm16(480));           // schedules again on the same context
+    expect(ctx.createBufferSource).toHaveBeenCalled();
+    expect(ctx._lastSrc.start).toHaveBeenCalled();
+    expect(ctx.close).not.toHaveBeenCalled();
+    p.stop();
+    warn.mockRestore();
+  });
+});
+
 describe('RxPlayer link-quality stats (MOR-585)', () => {
   it('starts with zeroed stats', () => {
     const p = new RxPlayer();

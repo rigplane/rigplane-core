@@ -4729,6 +4729,7 @@ class WebServer:
             return broadcaster.playback_diagnostics()
         return {
             "schemaVersion": 1,
+            "rxSilentWhileFed": False,
             "state": "unavailable",
             "activeClients": None,
             "reportedClients": None,

@@ -435,4 +435,120 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
     audioManager.stopTx();
     expect(scheduledAfter(socket)).toBe(3);
   });
+
+  // MOR-4740 instrumentation: the AudioContext-reality layer the route test
+  // above cannot see (its fake is hardwired to 'running' with a live clock).
+  // Both shapes self-recover without any message to the station — the tests
+  // pin the trace (counter/warn/flag/resume) and the restart-free recovery.
+  describe('RX silent while frames arrive (MOR-4740)', () => {
+    function statsMessages(socket: FakeWebSocket): Record<string, any>[] {
+      return socket.sent
+        .map((m) => JSON.parse(String(m)) as Record<string, any>)
+        .filter((m) => m.type === 'audio_stats');
+    }
+
+    function feed(socket: FakeWebSocket, n: number): void {
+      for (let i = 0; i < n; i++) socket.onmessage?.({ data: rxFrame() });
+    }
+
+    function expectNoRxRestart(socket: FakeWebSocket): void {
+      const sent = socket.sent.map(String);
+      expect(sent.filter((m) => m.includes('"audio_start"') && m.includes('"direction":"rx"')))
+        .toHaveLength(1); // the initial subscription only
+      expect(sent.filter((m) => m.includes('"audio_stop"') && m.includes('"direction":"rx"')))
+        .toHaveLength(0);
+    }
+
+    it('an interrupted context at PTT is counted, resumed, flagged and recovers without a restart', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { audioManager, socket } = await listening();
+      const origin = Date.now();
+      const advance = async (ms: number) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        ctx.currentTime = (Date.now() - origin) / 1000;
+      };
+
+      // PTT on: the session's first getUserMedia moves the (WebKit) playback
+      // context to 'interrupted'.
+      const starting = audioManager.startTx();
+      ctx.state = 'interrupted';
+      expect(await starting).toBeNull();
+      expect(audioManager.txEnabled).toBe(true);
+      audioManager.stopTx();
+      expect(audioManager.txEnabled).toBe(false);
+
+      // PTT off: the hold clears and frames reach the player again, but the
+      // context is still interrupted. Without the MOR-4740 change the next
+      // three assertions fail: no resume attempt, no warn naming the state,
+      // and the drops went uncounted.
+      ctx.resume.mockClear();
+      warn.mockClear();
+      feed(socket, 5);
+      expect(audible()).toBe(0);
+      expect(ctx.resume).toHaveBeenCalled();
+      expect(warn.mock.calls.some(([m]) => String(m).includes('interrupted'))).toBe(true);
+
+      // Two consecutive stats intervals with frames arriving and nothing
+      // scheduled flag the episode in the audio_stats uplink (and the warn
+      // fires once per episode, not per interval).
+      feed(socket, 10);
+      await advance(1500);   // baseline interval
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+      feed(socket, 10);
+      await advance(1500);   // receivedFrames grows, scheduledFrames flat
+      const flagged = statsMessages(socket).at(-1);
+      expect(flagged?.rxSilentWhileFed).toBe(true);
+      expect(flagged?.playback?.suspendedDrops).toBeGreaterThan(0);
+      feed(socket, 10);
+      await advance(1500);   // episode continues
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(true);
+      expect(warn.mock.calls.filter(([m]) => String(m).includes('rxSilentWhileFed')))
+        .toHaveLength(1);
+
+      // ~30 s later the audio-session interruption ends by itself: playback
+      // resumes on the same socket and context — no audio_stop/audio_start.
+      ctx.state = 'running';
+      feed(socket, 5);
+      expect(audible()).toBeGreaterThan(0);
+      expect(ctx.close).not.toHaveBeenCalled();
+      expectNoRxRestart(socket);
+      feed(socket, 5);
+      await advance(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+    });
+
+    it('a frozen render clock while frames arrive is flagged and recovers without a restart', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { socket } = await listening();
+
+      // The render clock freezes (Chromium output reconfigure on first
+      // capture): frames keep arriving but soon land beyond the jitter
+      // ceiling and are dropped — playback silent while fed.
+      ctx.currentTime = 0.15;
+      feed(socket, 60);
+      await vi.advanceTimersByTimeAsync(1500);   // baseline interval
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+      feed(socket, 60);
+      await vi.advanceTimersByTimeAsync(1500);   // received grows, scheduled flat
+      // Without the MOR-4740 change this assertion fails: the payload had
+      // no rxSilentWhileFed field.
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(true);
+      feed(socket, 60);
+      await vi.advanceTimersByTimeAsync(1500);   // episode continues
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(true);
+      expect(warn.mock.calls.filter(([m]) => String(m).includes('rxSilentWhileFed')))
+        .toHaveLength(1);
+
+      // The clock resumes 15 s later; the schedule rebases on the next
+      // frames and playback continues with no audio_stop/audio_start.
+      ctx.currentTime = 15.15;
+      const before = sources().length;
+      feed(socket, 5);
+      expect(sources().length).toBe(before + 5);
+      expectNoRxRestart(socket);
+      feed(socket, 5);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+    });
+  });
 });
