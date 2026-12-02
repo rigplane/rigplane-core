@@ -558,13 +558,11 @@ describe('RxPlayer suspended-context recovery (MOR-239)', () => {
     p.stop();
   });
 
-  it('drops the frame while suspended but re-attempts resume and warns (not silent)', async () => {
+  it('drops the frame while suspended but re-attempts resume and warns (not silent)', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     ctx.state = 'suspended';
     const p = new RxPlayer();
     p.start();
-    // Let the start() resume settle so the automatic path may try again.
-    await Promise.resolve(); await Promise.resolve();
     ctx.resume.mockClear();
 
     p.feed(pcm16(480));
@@ -594,12 +592,10 @@ describe('RxPlayer suspended-context recovery (MOR-239)', () => {
     warn.mockRestore();
   });
 
-  it('re-attempts resume on focus/visibility regain (WKWebView re-suspend)', async () => {
+  it('re-attempts resume on focus/visibility regain (WKWebView re-suspend)', () => {
     ctx.state = 'suspended';
     const p = new RxPlayer();
     p.start();
-    // Let the start() resume settle so the focus event may try again.
-    await Promise.resolve(); await Promise.resolve();
     ctx.resume.mockClear();
     window.dispatchEvent(new Event('focus'));
     expect(ctx.resume).toHaveBeenCalled();
@@ -611,31 +607,49 @@ describe('RxPlayer suspended-context recovery (MOR-239)', () => {
   });
 });
 
-describe('RxPlayer non-running context recovery (MOR-4740)', () => {
+describe('RxPlayer non-running context observability (MOR-4740)', () => {
   // WebKit moves the playback context to 'interrupted' when the session's
   // first capture opens the audio session. That state used to fall through
-  // _ensureRunning with no counter, no warn and no resume attempt.
-  it('counts, warns naming the state and re-attempts resume while interrupted (WebKit)', async () => {
+  // _ensureRunning with no counter and no warn. This PR is instrumentation
+  // only: counting and warning cover EVERY non-running state, but playback
+  // behaviour is unchanged — resume() is still attempted for 'suspended'
+  // only, exactly as on main.
+  it('counts and warns naming the state while interrupted, without attempting resume (WebKit)', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     ctx.state = 'interrupted';
     const p = new RxPlayer();
     p.start();
-    // Let the start() resume settle so a frame may re-attempt it.
-    await Promise.resolve(); await Promise.resolve();
     ctx.resume.mockClear();
 
     p.feed(pcm16(480));
     p.feed(pcm16(480));
 
     expect(ctx.createBufferSource).not.toHaveBeenCalled();
-    // Without the MOR-4740 change: resume() was never attempted for a
-    // non-'suspended' state, nothing was counted and nothing was warned.
-    expect(ctx.resume).toHaveBeenCalled();
+    // Instrumentation only: no resume attempt for a non-'suspended' state.
+    expect(ctx.resume).not.toHaveBeenCalled();
     expect(warn.mock.calls.some(([message]) => String(message).includes('interrupted'))).toBe(true);
     expect(p.stats().droppedFrames).toBe(2);
     expect(p.stats().playback).toMatchObject({
       contextState: 'interrupted', receivedFrames: 2, scheduledFrames: 0, suspendedDrops: 2,
     });
+    p.stop();
+    warn.mockRestore();
+  });
+
+  it('keeps the per-drop warnings bounded while a non-running state persists', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ctx.state = 'interrupted';
+    const p = new RxPlayer();
+    p.start();
+    ctx.resume.mockClear();
+
+    for (let i = 0; i < 400; i++) p.feed(pcm16(480));
+    expect(ctx.createBufferSource).not.toHaveBeenCalled();
+    expect(ctx.resume).not.toHaveBeenCalled();
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'interrupted', receivedFrames: 400, scheduledFrames: 0, suspendedDrops: 400,
+    });
+    expect(warn).toHaveBeenCalledTimes(5);   // drops 1, 2, 3, 200 and 400
     p.stop();
     warn.mockRestore();
   });
@@ -658,108 +672,7 @@ describe('RxPlayer non-running context recovery (MOR-4740)', () => {
     warn.mockRestore();
   });
 
-  it('keeps exactly one resume pending while it never settles, warns bounded, then recovers on the same context', async () => {
-    vi.useFakeTimers();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      ctx.state = 'interrupted';
-      // WebKit can retain the resume promise until the context reaches
-      // Running — model that with a promise that settles only at recovery.
-      let release!: () => void;
-      ctx.resume.mockImplementation(() => new Promise<void>((resolve) => { release = resolve; }));
-      const p = new RxPlayer();
-      p.start();                    // the gesture path: the one attempt
-      expect(ctx.resume).toHaveBeenCalledTimes(1);
-
-      // Hundreds of RX frames arrive while that attempt is still pending:
-      // none of them may queue another native resume, and the per-drop
-      // warnings stay bounded.
-      for (let i = 0; i < 400; i++) p.feed(pcm16(480));
-      expect(ctx.resume).toHaveBeenCalledTimes(1);
-      expect(ctx.createBufferSource).not.toHaveBeenCalled();
-      expect(p.stats().playback).toMatchObject({
-        contextState: 'interrupted', receivedFrames: 400, scheduledFrames: 0,
-        suspendedDrops: 400, resumeOutcome: 'pending',
-      });
-      expect(warn).toHaveBeenCalledTimes(5);   // drops 1, 2, 3, 200 and 400
-
-      // The interruption ends: the SAME context reaches running as the
-      // retained promise settles, and the next frame schedules on it with
-      // no restart.
-      ctx.state = 'running';
-      release();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(p.stats().playback.resumeOutcome).toBe('resolved');
-      ctx.currentTime = 0;
-      p.feed(pcm16(480));
-      expect(ctx.createBufferSource).toHaveBeenCalledTimes(1);
-      expect(ctx._lastSrc.start).toHaveBeenCalledTimes(1);
-      expect(ctx.close).not.toHaveBeenCalled();
-      p.stop();
-    } finally {
-      warn.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  it('retries a rejected automatic resume on a bounded backoff, never per frame', async () => {
-    vi.useFakeTimers();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      ctx.state = 'interrupted';
-      ctx.resume.mockRejectedValue({ name: 'AbortError' });
-      const p = new RxPlayer();
-      p.start();                    // explicit (gesture) attempt
-      expect(ctx.resume).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(0);   // rejection settles → retry in 500 ms
-      expect(p.stats().playback.resumeOutcome).toBe('rejected');
-
-      // Frames arriving during the backoff must not re-issue resume().
-      for (let i = 0; i < 200; i++) p.feed(pcm16(480));
-      expect(ctx.resume).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(500);   // first retry
-      expect(ctx.resume).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(0);     // second rejection → 1000 ms
-      await vi.advanceTimersByTimeAsync(500);
-      expect(ctx.resume).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(500);   // backoff doubling, bounded
-      expect(ctx.resume).toHaveBeenCalledTimes(3);
-
-      p.stop();                     // stop() cancels a scheduled retry
-      await vi.advanceTimersByTimeAsync(30000);
-      expect(ctx.resume).toHaveBeenCalledTimes(3);
-    } finally {
-      warn.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  it('an explicit start() resumes inside the gesture even during the automatic backoff', async () => {
-    vi.useFakeTimers();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      ctx.state = 'interrupted';
-      ctx.resume.mockRejectedValueOnce({ name: 'NotAllowedError' });
-      const p = new RxPlayer();
-      p.start();
-      await vi.advanceTimersByTimeAsync(0);   // rejected; automatic retry pending
-      expect(p.stats().playback.resumeOutcome).toBe('rejected');
-
-      p.start();                    // the LIVE click: resume now, ahead of the timer
-      expect(ctx.resume).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(p.stats().playback.resumeOutcome).toBe('resolved');
-      await vi.advanceTimersByTimeAsync(30000);   // the cancelled retry never fires
-      expect(ctx.resume).toHaveBeenCalledTimes(2);
-      p.stop();
-    } finally {
-      warn.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  it('never attempts an automatic resume on a closed context', () => {
+  it('counts and warns on a closed context, without attempting resume', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const p = new RxPlayer();
     p.start();
@@ -768,7 +681,10 @@ describe('RxPlayer non-running context recovery (MOR-4740)', () => {
     p.feed(pcm16(480));
     p.feed(pcm16(480));
     expect(ctx.resume).not.toHaveBeenCalled();
-    expect(p.stats().playback.contextState).toBe('closed');
+    expect(warn.mock.calls.some(([message]) => String(message).includes('closed'))).toBe(true);
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'closed', receivedFrames: 2, scheduledFrames: 0, suspendedDrops: 2,
+    });
     p.stop();
     warn.mockRestore();
   });

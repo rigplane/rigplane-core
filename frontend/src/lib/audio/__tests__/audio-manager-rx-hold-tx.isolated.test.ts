@@ -439,7 +439,8 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
   // MOR-4740 instrumentation: the AudioContext-reality layer the route test
   // above cannot see (its fake is hardwired to 'running' with a live clock).
   // Both shapes self-recover without any message to the station — the tests
-  // pin the trace (counter/warn/flag/resume) and the restart-free recovery.
+  // pin the trace (counter/warn/flag) and the restart-free recovery.
+  // Instrumentation only: no resume attempt for a non-'suspended' state.
   describe('RX silent while frames arrive (MOR-4740)', () => {
     function statsMessages(socket: FakeWebSocket): Record<string, any>[] {
       return socket.sent
@@ -459,7 +460,7 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
         .toHaveLength(0);
     }
 
-    it('an interrupted context at PTT is counted, resumed, flagged and recovers without a restart', async () => {
+    it('an interrupted context at PTT is counted, flagged and recovers without a restart', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const { audioManager, socket } = await listening();
       const origin = Date.now();
@@ -479,13 +480,14 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
 
       // PTT off: the hold clears and frames reach the player again, but the
       // context is still interrupted. Without the MOR-4740 change the next
-      // three assertions fail: no resume attempt, no warn naming the state,
-      // and the drops went uncounted.
+      // assertions fail: no warn naming the state, and the drops went
+      // uncounted. Instrumentation only: resume() is still NOT attempted
+      // for a non-'suspended' state — playback behaviour unchanged.
       ctx.resume.mockClear();
       warn.mockClear();
       feed(socket, 5);
       expect(audible()).toBe(0);
-      expect(ctx.resume).toHaveBeenCalled();
+      expect(ctx.resume).not.toHaveBeenCalled();
       expect(warn.mock.calls.some(([m]) => String(m).includes('interrupted'))).toBe(true);
 
       // Two consecutive stats intervals with frames arriving and nothing

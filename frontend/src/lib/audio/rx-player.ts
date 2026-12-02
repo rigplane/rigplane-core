@@ -96,16 +96,6 @@ const RESUME_ERROR_NAMES = new Set([
   'NotAllowedError', 'InvalidStateError', 'NotSupportedError', 'AbortError', 'SecurityError', 'UnknownError',
 ]);
 
-// Automatic-resume throttling (MOR-4740). While one native resume() is
-// pending no further automatic attempt is issued — WebKit serializes the
-// operations and can retain each promise until the context reaches Running,
-// so one attempt per 20 ms RX frame would pile up ~3,000 retained promises
-// per minute. A rejected attempt is retried on this bounded backoff (on a
-// timer, so tests can drive it with virtual time), never per frame. The
-// explicit gesture path (start() from the LIVE click) bypasses the backoff.
-const RESUME_RETRY_MIN_MS = 500;
-const RESUME_RETRY_MAX_MS = 4000;
-
 function dbToLinear(db: number): number {
   if (!Number.isFinite(db) || db <= -80) return 0;
   return Math.pow(10, db / 20);
@@ -212,12 +202,6 @@ export class RxPlayer {
   private _scheduledSrcs: ScheduledSource[] = [];
   private _playback = emptyPlayback();
   private _resumeAttempt = 0;
-  // Automatic-resume throttling state (see RESUME_RETRY_MIN_MS): the context
-  // with a resume() still in flight, and the bounded backoff after a
-  // rejection.
-  private _resumePending: AudioContext | null = null;
-  private _resumeRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private _resumeRetryDelayMs = RESUME_RETRY_MIN_MS;
   private _decodedObservation: DecodedObservation | null = null;
   private _decodedObservedAt: number | null = null;
 
@@ -313,7 +297,7 @@ export class RxPlayer {
     if (this.ctx) {
       // A restart (audio_start, reconnect) is not a stall: the stream paused.
       this._lastScheduleAt = null;
-      this._resume(true);
+      this._resume();
       return;
     }
     const Ctx = globalThis.AudioContext ?? (globalThis as any).webkitAudioContext;
@@ -343,17 +327,11 @@ export class RxPlayer {
     this._applyGraphState();
     this.nextPlayTime = 0;
     this._attachResumeListeners();
-    this._resume(true);
+    this._resume();
   }
 
   stop(): void {
     this._resumeAttempt++;
-    if (this._resumeRetryTimer !== null) {
-      clearTimeout(this._resumeRetryTimer);
-      this._resumeRetryTimer = null;
-    }
-    this._resumePending = null;
-    this._resumeRetryDelayMs = RESUME_RETRY_MIN_MS;
     this._playback = emptyPlayback();
     this._decodedObservation = null;
     this._decodedObservedAt = null;
@@ -406,58 +384,25 @@ export class RxPlayer {
     };
   }
 
-  /** Best-effort resume of a context that is not running — 'suspended', or
-   *  WebKit's 'interrupted' after an audio-session interruption such as the
-   *  session's first getUserMedia (MOR-4740). The automatic path (frame
-   *  drops, focus/visibility events) keeps at most one resume pending per
-   *  context, retries a rejection on a bounded backoff instead of once per
-   *  RX frame, and never touches a 'closed' context. ``explicit`` is the
-   *  gesture-driven path (start() from the LIVE click / audio_start): it
-   *  runs ahead of a scheduled automatic retry so an autoplay-blocked
-   *  context still resumes inside the gesture's call stack. */
-  private _resume(explicit = false): void {
-    const context = this.ctx;
-    if (!context || context.state === 'running' || context.state === 'closed') return;
-    if (this._resumePending === context) return;  // one pending resume at a time
-    if (explicit) {
-      if (this._resumeRetryTimer !== null) {
-        clearTimeout(this._resumeRetryTimer);
-        this._resumeRetryTimer = null;
-      }
-      this._resumeRetryDelayMs = RESUME_RETRY_MIN_MS;
-    } else if (this._resumeRetryTimer !== null) {
-      return;  // a rejected attempt is retried by the timer, not per frame
-    }
-    const attempt = ++this._resumeAttempt;
-    this._playback.resumeOutcome = 'pending';
-    this._playback.lastResumeError = null;
-    this._resumePending = context;
-    context.resume().then(() => {
-      if (this._resumePending === context) this._resumePending = null;
-      if (this.ctx !== context || this._resumeAttempt !== attempt) return;
-      this._resumeRetryDelayMs = RESUME_RETRY_MIN_MS;
-      this._playback.resumeOutcome = 'resolved';
+  /** Best-effort resume of a suspended context. Safe to call repeatedly. */
+  private _resume(): void {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      const context = this.ctx;
+      const attempt = ++this._resumeAttempt;
+      this._playback.resumeOutcome = 'pending';
       this._playback.lastResumeError = null;
-    }, (error: unknown) => {
-      if (this._resumePending === context) this._resumePending = null;
-      if (this.ctx !== context || this._resumeAttempt !== attempt) return;
-      const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
-      this._playback.resumeOutcome = 'rejected';
-      this._playback.lastResumeError = typeof name === 'string' && RESUME_ERROR_NAMES.has(name)
-        ? name : 'UnknownError';
-      this._scheduleResumeRetry();
-    });
-  }
-
-  /** Automatic retry of a rejected resume on the bounded backoff. */
-  private _scheduleResumeRetry(): void {
-    if (this._resumeRetryTimer !== null) return;
-    const delay = this._resumeRetryDelayMs;
-    this._resumeRetryDelayMs = Math.min(this._resumeRetryDelayMs * 2, RESUME_RETRY_MAX_MS);
-    this._resumeRetryTimer = setTimeout(() => {
-      this._resumeRetryTimer = null;
-      this._resume();
-    }, delay);
+      context.resume().then(() => {
+        if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+        this._playback.resumeOutcome = 'resolved';
+        this._playback.lastResumeError = null;
+      }, (error: unknown) => {
+        if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+        const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
+        this._playback.resumeOutcome = 'rejected';
+        this._playback.lastResumeError = typeof name === 'string' && RESUME_ERROR_NAMES.has(name)
+          ? name : 'UnknownError';
+      });
+    }
   }
 
   /** Resume-on-regain-focus handler: WKWebView re-suspends an AudioContext
@@ -502,12 +447,14 @@ export class RxPlayer {
 
   /** Returns true when frames can be scheduled (context running). For ANY
    *  non-running state — 'suspended', WebKit 'interrupted', anything else —
-   *  this counts the drop, warns naming the state and re-attempts resume()
-   *  through the same path 'suspended' uses, rather than silently dropping
-   *  every frame. MOR-4740: a non-'suspended' state (an 'interrupted'
-   *  context after the session's first mic capture) used to fall through
-   *  here with no counter, no warn and no resume attempt — minutes of
-   *  silence while frames kept arriving. */
+   *  this counts the drop and warns naming the state, rather than silently
+   *  dropping every frame, which previously made a stuck non-running context
+   *  (no sound, blank scope) impossible to diagnose. MOR-4740: a
+   *  non-'suspended' state (an 'interrupted' context after the session's
+   *  first mic capture) used to fall through here with no counter and no
+   *  warn — minutes of silence while frames kept arriving. Playback
+   *  behaviour is unchanged: only 'suspended' re-attempts resume(), exactly
+   *  as before. */
   private _ensureRunning(): boolean {
     if (!this.ctx) return false;
     if (this.ctx.state === 'running') {
@@ -515,14 +462,15 @@ export class RxPlayer {
       return true;
     }
     const state = this.ctx.state;
-    this._resume();
+    if (state === 'suspended') this._resume();
     this._droppedSuspendedFrames++;
     this._droppedFrames++;
     this._playback.suspendedDrops = Math.min(MAX_COUNTER, this._playback.suspendedDrops + 1);
     if (this._droppedSuspendedFrames <= 3 || this._droppedSuspendedFrames % 200 === 0) {
       console.warn(
-        `RxPlayer: AudioContext ${state} — dropped ${this._droppedSuspendedFrames} ` +
-        `frame(s), retrying resume(). Audio needs a user gesture (click LIVE).`,
+        `RxPlayer: AudioContext ${state} — dropped ${this._droppedSuspendedFrames} frame(s)` +
+        (state === 'suspended' ? ', retrying resume()' : '') +
+        '. Audio needs a user gesture (click LIVE).',
       );
     }
     return false;
