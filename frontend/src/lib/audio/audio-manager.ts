@@ -160,6 +160,7 @@ class AudioManager {
   // lib/audio must not import it directly (radio-authority/structural-boundary).
   private _operatorNotifier: OperatorNotifier | null = null;
   private _lastRxResumeError: string | null = null;
+  private _attachFailureNotified = false;
   private controller: AudioControllerBinding | null = null;
   private txControllerEpoch = 0;
   // MOR-4591: true from a PTT press until stopTx (or a failed start).
@@ -544,9 +545,12 @@ class AudioManager {
       ? { protocols, role: controller.role() }
       : undefined);
 
+    let opened = false;
     ws.onOpen(() => {
       if (protocols.length > 0
         && (this.ws !== ws || this.controller?.current(epoch) !== true || ws.attachedProtocol !== protocols[0])) { ws.close(); return; }
+      opened = true;
+      this._attachFailureNotified = false;
       this.backoff = BACKOFF_MIN;
       setAudioConnected(true);
       // The link is back under live demand: a fault latched while it was
@@ -609,6 +613,15 @@ class AudioManager {
       this._clearStatsTimer();
       this.ws = null;
       setAudioConnected(false);
+      if (!opened && !this._attachFailureNotified && (this._rxEnabled || this._txEnabled)
+        && (protocols.length === 0 || this.controller?.current(epoch) === true)) {
+        this._attachFailureNotified = true;
+        this._operatorNotifier?.(
+          'error',
+          "Couldn't connect to station audio. Try reconnecting; if it repeats, send a support report from the station.",
+          'audioAttachFailed',
+        );
+      }
       // MOR-3535: session-attached TX audio is pinned to its session — a
       // socket that dies together with the session never resumes on its own.
       // A start still awaiting its audio_tx_format acknowledgement fails on
@@ -937,6 +950,7 @@ class AudioManager {
 
   private maybeDisconnect(): void {
     if (!this._rxEnabled && !this._txEnabled) {
+      this._attachFailureNotified = false;
       this.close();
       this.notify();
     }

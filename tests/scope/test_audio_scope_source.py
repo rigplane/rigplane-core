@@ -38,6 +38,8 @@ async def test_real_pcm_passband_mapping(sideband, lo, hi, carrier, expected):
     tap.callback((samples * 16000).astype("<i2").tobytes())
     frame = frames[-1]
     assert frame.receiver is None
+    assert frame.db_floor < 0
+    assert frame.db_per_pixel is not None and frame.db_per_pixel > 0
     assert lo <= frame.coverage.start_hz - facts.tuned_hz <= lo + 12
     assert hi - 12 <= frame.coverage.end_hz - facts.tuned_hz <= hi
     peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
@@ -215,6 +217,8 @@ async def test_full_spectrum_slice_matches_main_producer_pixels(
             tuned + 24000,
         )
         assert new_frames[-1].pixels == main_frames[-1].pixels
+        assert new_frames[-1].db_floor == main_frames[-1].db_floor < 0
+        assert new_frames[-1].db_per_pixel == main_frames[-1].db_per_pixel
         assert new_frames[-1].coverage == Coverage(tuned - 24000, tuned + 24000)
     finally:
         await new.stop()

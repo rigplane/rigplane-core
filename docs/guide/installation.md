@@ -16,7 +16,7 @@ description: Install RigPlane from PyPI on macOS, Linux, or Windows — Python 3
 pip install rigplane
 ```
 
-This installs RigPlane 3.0. Upgrading from 2.x? 3.0 requires the radio model,
+This installs the current RigPlane 3.5 release. Upgrading from 2.x? 3.x requires the radio model,
 so read [What's New in 3.0](../whats-new.md) and the
 [migration guide](../migrate.md) first. To stay on 2.x for now, pin it with
 `pip install "rigplane<3"`.

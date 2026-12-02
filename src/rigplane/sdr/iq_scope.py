@@ -37,7 +37,7 @@ from collections import deque
 from typing import Any, Callable
 
 from rigplane.scope import ScopeFrame
-from rigplane.scope.levels import AdaptiveLevelMapper
+from rigplane.scope.levels import AdaptiveLevelMapper, MappedScopeLevels
 
 from .types import IqBlock
 
@@ -720,14 +720,16 @@ class IqFftScope:
         lo = int(round(lo_bin))
         hi = max(int(round(hi_bin)), lo + 1)
 
-        pixels = self._pixels_from_bins(avg_db[lo:hi])
+        mapped = self._pixels_from_bins(avg_db[lo:hi])
         return ScopeFrame(
             receiver=0,
             mode=_SCOPE_MODE_CENTER,
             start_freq_hz=int(round(center_hz + (lo - center_bin) * bin_hz)),
             end_freq_hz=int(round(center_hz + (hi - center_bin) * bin_hz)),
-            pixels=pixels,
+            pixels=mapped.pixels,
             out_of_range=False,
+            db_per_pixel=mapped.db_per_pixel,
+            db_floor=mapped.db_floor,
         )
 
     @staticmethod
@@ -742,7 +744,7 @@ class IqFftScope:
             out_of_range=True,
         )
 
-    def _pixels_from_bins(self, crop: Any) -> bytes:
+    def _pixels_from_bins(self, crop: Any) -> MappedScopeLevels:
         """Max-hold resample bins to ``pixel_width`` and adaptive-map."""
         np = self._np
         # Each output pixel takes the maximum of the bins it covers, so
@@ -750,8 +752,7 @@ class IqFftScope:
         # pixels the same indexing repeats bins.
         starts = (np.arange(self._pixel_width) * len(crop)) // self._pixel_width
         reduced = np.maximum.reduceat(crop, starts)
-        pixels: bytes = self._mapper.map(reduced)
-        return pixels
+        return self._mapper.map_with_scale(reduced)
 
     # -- zoom path (MOR-3200) -------------------------------------------
 
@@ -884,14 +885,16 @@ class IqFftScope:
         half_bins = (chain.span_hz / 2.0) / bin_hz
         lo_bin = int(round(center_bin - half_bins))
         hi_bin = max(int(round(center_bin + half_bins)), lo_bin + 1)
-        pixels = self._pixels_from_bins(avg_db[lo_bin:hi_bin])
+        mapped = self._pixels_from_bins(avg_db[lo_bin:hi_bin])
         return ScopeFrame(
             receiver=0,
             mode=_SCOPE_MODE_CENTER,
             start_freq_hz=int(round(chain.view_hz - chain.span_hz / 2.0)),
             end_freq_hz=int(round(chain.view_hz + chain.span_hz / 2.0)),
-            pixels=pixels,
+            pixels=mapped.pixels,
             out_of_range=False,
+            db_per_pixel=mapped.db_per_pixel,
+            db_floor=mapped.db_floor,
         )
 
     def _emit(self, callback: Callable[[ScopeFrame], None], frame: ScopeFrame) -> None:

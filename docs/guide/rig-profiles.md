@@ -24,19 +24,42 @@ Rig files live in `rigs/`. Reference files:
 
 ## Quick Start
 
-```bash
-# 1. Copy the closest reference rig file
-cp rigs/ic7610.toml rigs/ic9700.toml   # for Icom CI-V
-cp rigs/tx500.toml rigs/ts890s.toml    # for Kenwood CAT
-cp rigs/ftx1.toml rigs/ft710.toml      # for Yaesu CAT
+Work in your own git checkout of this repository, and always copy to a
+**new file name for your new model** — never onto a file that already
+exists in `rigs/`. Every name already there is a shipped profile; for
+example `rigs/ic9700.toml` is the shipped IC-9700 profile, and copying
+another profile onto it would silently destroy it. Check first
+(`ls rigs/`) and pick a name that is not listed.
 
-# 2. Edit [radio] and [protocol] sections
+```bash
+# 1. Copy the closest reference rig file to a NEW name for YOUR model.
+#    The target names below are examples of models that do not ship yet;
+#    use your own model's name, and stop if that file already exists.
+cp -n rigs/ic7610.toml rigs/ic9100.toml   # for Icom CI-V (example target)
+cp -n rigs/tx500.toml rigs/ts890s.toml    # for Kenwood CAT (example target)
+cp -n rigs/ftx1.toml rigs/ft710.toml      # for Yaesu CAT (example target)
+
+# 2. Edit [radio] and [protocol] sections in YOUR new file: give it a
+#    unique [radio].id and [radio].model for the new radio. The loader
+#    keys profiles by that model name, so a copy that still claims the
+#    donor's model does not add a new radio.
 # 3. Update [capabilities] to match your radio
-# 4. Update [commands] (CI-V radios) or leave empty (Kenwood/Yaesu CAT)
+# 4. Update [commands]: wire bytes for CI-V radios, `{ cat = { read/write/parse } }`
+#    CAT bindings for Kenwood/Yaesu CAT (see rigs/tx500.toml and rigs/ftx1.toml)
 # 5. Add [controls], [meters], [[rules]] as needed
 # 6. Run the loader tests
 uv run pytest tests/test_rig_loader.py tests/test_rig_multi_vendor.py -v
 ```
+
+There is no separate user profile folder: the loader reads rig files only
+from the one `rigs/` directory that belongs to the code — `rigs/` at the
+root of a source checkout, or the `rigs/` directory bundled inside the
+installed `rigplane` package. So a custom profile takes effect only when
+its file sits in that directory of the checkout or installation you
+actually run, under its own new file name and with its own
+`[radio].id`/`[radio].model`. Editing a shipped file in place is not a
+supported way to customize a radio: the next update or `git checkout`
+restores it. Keep your work as a new file in your checkout instead.
 
 ## Native Profile Protocols
 
@@ -201,7 +224,8 @@ equal = [0xB1]
 
 ### `[commands]` — Wire Bytes
 
-Required for CI-V radios. Optional (may be empty) for Kenwood/Yaesu CAT:
+Required for CI-V radios. Kenwood/Yaesu CAT profiles declare CAT command
+bindings in the same table instead of leaving it empty:
 
 ```toml
 [commands]
@@ -214,7 +238,22 @@ get_af_level = [0x14, 0x01]
 # Model-specific differences
 ```
 
-For Kenwood/Yaesu radios, commands are handled by the protocol adapter, not CI-V bytes.
+```toml
+# TX-500 CAT binding (rigs/tx500.toml)
+[commands]
+get_freq = { cat = { read = "FA;", parse = "FA{freq:011d};" } }
+set_freq = { cat = { write = "FA{freq:011d};" } }
+```
+
+The FTX-1 uses nine digits (`rigs/ftx1.toml`):
+
+```toml
+[commands]
+get_freq = { cat = { read = "FA;", parse = "FA{freq:09d};" } }
+set_freq = { cat = { write = "FA{freq:09d};" } }
+```
+
+CAT bindings use `{ cat = { read/write/parse } }` entries, not CI-V bytes.
 
 ### Other Sections
 
@@ -229,7 +268,7 @@ See the full schema for: `[attenuator]`, `[preamp]`, `[agc]`, `[spectrum]`,
 uv run python -c "
 from pathlib import Path
 from rigplane.rig_loader import load_rig
-cfg = load_rig(Path('rigs/ic9700.toml'))
+cfg = load_rig(Path('rigs/ic9100.toml'))  # path to YOUR new file
 print(cfg.model, cfg.protocol_type, cfg.receiver_count)
 print('capabilities:', cfg.capabilities)
 print('controls:', cfg.controls)

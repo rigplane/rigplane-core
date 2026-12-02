@@ -145,7 +145,7 @@ Found 2 radios with 2 connection methods:
 192.168.1.50:
   • LAN: 192.168.1.50
 IC-7610:
-  • Serial: /dev/cu.usbserial-11320 (19200 baud)
+  • Serial: /dev/cu.usbserial-XXXX (19200 baud)
 ```
 
 A LAN result carries no model name, so it is listed under its IP address, apart from the same radio's USB entry.

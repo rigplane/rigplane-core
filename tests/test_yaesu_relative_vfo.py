@@ -111,7 +111,13 @@ async def test_relative_read_uses_native_receiver_without_selection(selected, re
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode,packet,code",
-    [(Mode.USB, True, "C"), (Mode.LSB, True, "8"), (Mode.USB, False, "2")],
+    [
+        (Mode.USB, True, "C"),
+        (Mode.LSB, True, "8"),
+        (Mode.USB, False, "2"),
+        # MOR-5170: WFM is native code 0 on the FTX-1 and sets like any mode.
+        (Mode.WFM, False, "0"),
+    ],
 )
 async def test_relative_mode_writes_only_sub_and_confirms(mode, packet, code):
     radio, peer = relative_radio()
@@ -379,7 +385,10 @@ async def test_relative_frequency_rejects_non_boolean_selection():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [True, 99, 0x06])
+# Mode.DV is a shared Mode the FTX-1 profile lacks. Mode.WFM (0x06) was that
+# until the profile gained WFM (MOR-5170); CW_R and RTTY_R are present through
+# the hamlib names of CW-L and RTTY-U.
+@pytest.mark.parametrize("mode", [True, 99, Mode.DV])
 async def test_relative_mode_rejects_unusable_mode_values(mode):
     radio, peer = relative_radio()
     with pytest.raises(CommandError):

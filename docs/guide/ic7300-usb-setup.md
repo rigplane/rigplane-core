@@ -41,7 +41,7 @@ This guide shows how to control the IC-7300 via **USB serial CI-V + USB audio de
     - `115200` baud is recommended for scope/waterfall capability
     - Lower baud rates (19200, 9600) work for basic control (freq, mode, PTT) but scope/waterfall is disabled by a guardrail due to high packet rate
     - CI-V baud rate IS significant on IC-7300 — it must match between radio and library
-    - With `Auto`, the radio keeps the baud rate of the first program that talks to it until it is restarted. If the first connect gets no answer, rigplane tries 19200, 9600 and 4800 once and connects at the one that answers (it says so, and warns that the scope needs 115200). To get back to 115200, set `115200` on the radio (or restart the radio and connect rigplane to it first)
+    - With `Auto`, the radio keeps the baud rate of the first program that talks to it until it is restarted. If the first connect gets no answer, rigplane tries the profile default first (`115200` for the IC-7300), then the baud you passed (`--serial-baud`, a saved route), then the remaining documented CI-V rates — each once, skipping repeats — and connects at the one that answers (it says so, and warns that the scope needs 115200). To get back to 115200, set `115200` on the radio (or restart the radio and connect rigplane to it first)
 
 !!! info "IC-7300 Single Receiver"
     The IC-7300 has a single receiver (unlike IC-7610's dual receiver or IC-9700's dual). The library automatically enforces this via the IC-7300 profile — operations on `receiver=1` will fail with `CommandError`.
@@ -60,7 +60,7 @@ Plug in the USB cable and verify the serial port:
 
 ```bash
 ls /dev/cu.usbserial-* | head -5
-# Output example: /dev/cu.usbserial-A602RVAV
+# Output example: /dev/cu.usbserial-XXXX
 ```
 
 Check for audio devices exported by the radio:
@@ -79,7 +79,7 @@ from rigplane import SerialBackendConfig, create_radio
 
 async def main():
     # Serial radio for IC-7300
-    config = SerialBackendConfig(device="/dev/cu.usbserial-A602RVAV", model="IC-7300")
+    config = SerialBackendConfig(device="/dev/cu.usbserial-XXXX", model="IC-7300")
 
     async with create_radio(config) as radio:
         # Read frequency
@@ -103,19 +103,19 @@ asyncio.run(main())
 
 ```bash
 # Check connection
-rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV status
+rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-XXXX status
 
 # Set frequency
-rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV freq 7074000
+rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-XXXX freq 7074000
 
 # Monitor metrics
-rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV meter
+rigplane --backend serial --model IC-7300 --serial-port /dev/cu.usbserial-XXXX meter
 ```
 
 ### 5. Web UI
 
 ```bash
-rigplane --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV web
+rigplane --model IC-7300 --serial-port /dev/cu.usbserial-XXXX web
 # Open http://localhost:8080
 ```
 
@@ -127,7 +127,7 @@ rigplane --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV web
 | **Mode** | ✅ Full | USB, LSB, CW, FM, AM, RTTY, PSK, etc. |
 | **Power** | ✅ Full | RF power 0-100W |
 | **Scope/Waterfall** | ✅ Full | Real-time scope at 115200 baud |
-| **Audio RX/TX** | ✅ Full | PCM and Opus codecs |
+| **Audio RX/TX** | ✅ Full | USB PCM audio device; Opus only toward the browser |
 | **Meters** | ✅ Full | S-meter, SWR, ALC, Power, Vd, Id |
 | **Filters** | ✅ Full | Filter width selection |
 | **DSP** | ✅ Full | NB, NR, Twin Peak, PBT |
@@ -145,7 +145,7 @@ On macOS, bridge rigplane audio to WSJT-X through the RigPlane Virtual Cable
 
 1. Start the audio bridge against the cable ends:
     ```bash
-    rigplane --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV audio bridge --device "RigPlane Virtual Cable Output" --tx-device "RigPlane Virtual Cable Input"
+    rigplane --model IC-7300 --serial-port /dev/cu.usbserial-XXXX audio bridge --device "RigPlane Virtual Cable Output" --tx-device "RigPlane Virtual Cable Input"
     ```
 2. **WSJT-X settings**:
     - Input Device: "RigPlane Virtual Cable Input"
@@ -187,7 +187,7 @@ it before starting:
 ```bash
 # 100 ms minimum between CI-V commands (Icom default: 25 ms)
 export ICOM_SERIAL_CIV_MIN_INTERVAL_MS=100
-rigplane --model IC-7300 --serial-port /dev/cu.usbserial-A602RVAV web
+rigplane --model IC-7300 --serial-port /dev/cu.usbserial-XXXX web
 ```
 
 ## Hardware Notes
