@@ -48,10 +48,30 @@ import { getVfoHandlers, getFilterHandlers } from '$lib/runtime/adapters/panel-a
 function channel() {
   const binary = new Set<(data: ArrayBuffer) => void>();
   const text = new Set<(message: Record<string, unknown>) => void>();
+  // A send is an event a test awaits. `vi.waitFor` polls on the clock under a
+  // 1 s cap of its own, which a starved runner misses while the send is still
+  // a few microtasks away (MOR-5212).
+  const waiters = new Set<(message: Record<string, unknown>) => void>();
+  const sendRaw = vi.fn((message: Record<string, unknown>) => {
+    for (const waiter of waiters) waiter(message);
+    return true;
+  });
+  const sent = (matches: (message: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
+    const already = sendRaw.mock.calls.find(([message]) => matches(message));
+    if (already) return Promise.resolve(already[0]);
+    return new Promise((resolveSent) => {
+      const waiter = (message: Record<string, unknown>) => {
+        if (!matches(message)) return;
+        waiters.delete(waiter);
+        resolveSent(message);
+      };
+      waiters.add(waiter);
+    });
+  };
   return {
     state: 'connected', sessionEpoch: 1,
     connect: vi.fn(), disconnect: vi.fn(),
-    sendRaw: vi.fn((_message: Record<string, unknown>) => true),
+    sendRaw, sent,
     onMessage: (handler: (message: Record<string, unknown>) => void) => {
       text.add(handler); return () => { text.delete(handler); };
     },
@@ -69,6 +89,10 @@ function producerFrame(name = 'uncropped') {
   const pixels = Uint8Array.from(atob(fixture.wireBase64), char => char.charCodeAt(0)).slice(16);
   const data = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null, viewStartHz: fixture.startHz, viewEndHz: fixture.endHz, pixels });
   return { data, pixels: new Uint8Array(data, 56 + 'audio_fft'.length), fixture };
+}
+/** `toEqual` as a predicate, to await one particular send. */
+function carries(message: Record<string, unknown>, expected: Record<string, unknown>): boolean {
+  try { expect(message).toEqual(expected); return true; } catch { return false; }
 }
 function frame(start = 14176000, end = 14200000, pixels = new Uint8Array([0, 16, 48, 80, 24, 8, 0, 32]), source: 'radio' | 'audio_fft' = 'audio_fft') {
   const data = scopeWire({ source, sourceId: source === 'radio' ? 'radio' : 'audio_fft', receiver: source === 'radio' ? 0 : null, viewStartHz: start, viewEndHz: end, pixels });
@@ -553,11 +577,12 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
     mountPanel();
     expect(target.querySelector('.content-center .spectrum-panel')).not.toBeNull();
     expect(target.querySelector('.audio-spectrum-panel')).not.toBeNull();
-    const subscribes = () => audio.sendRaw.mock.calls.map(([message]) => message)
-      .filter(message => message['type'] === 'subscribe' && message['sourceId'] === 'audio_fft');
+    const isAudioFftSubscribe = (message: Record<string, unknown>) =>
+      message['type'] === 'subscribe' && message['sourceId'] === 'audio_fft';
     // The widest surface's width, the shared passband view: exactly the
-    // document the server replay was produced from.
-    await vi.waitFor(() => expect(subscribes().at(-1)).toEqual(replay.case.subscribe));
+    // document the server replay was produced from. The send comes after the
+    // mount's async hops, so it is awaited, not polled for.
+    await audio.sent((message) => isAudioFftSubscribe(message) && carries(message, replay.case.subscribe));
 
     for (const message of replay.messages) audio.fireMessage(message);
     const stream = scope.stream('audio_fft');
