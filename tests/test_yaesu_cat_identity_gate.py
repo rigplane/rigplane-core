@@ -10,6 +10,8 @@ open port under a bounded re-read, a wrong radio records
 from __future__ import annotations
 
 import asyncio
+import inspect
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -22,17 +24,23 @@ import pytest
 
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.backends.yaesu_cat.transport import (
+    CatCommandRejected,
     CatTimeoutError,
     CatTransportError,
+    YaesuCatTransport,
 )
 from rigplane.core.radio_protocol import (
     RadioIdentity,
     RadioIdentityStatus,
+    ReplyObservable,
     serial_identity_hold,
 )
+from rigplane.core.serial_health import SerialLinkHealth
+from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.rig_loader import load_rig
 from rigplane.testing.timing import await_until
+from rigplane.web.runtime_helpers import connection_reply_stamp
 from rigplane.web.server import WebConfig, WebServer
 
 _RIGS_DIR = Path(__file__).parents[1] / "rigs"
@@ -45,10 +53,23 @@ _IF_FRAME = "IF00000014228000+000000200003"
 class FakeCatTransport:
     """Scripted stand-in for ``YaesuCatTransport`` (no serial I/O).
 
+    Built from the producer's type (owner rule): every public data attribute
+    of the real transport is here, and
+    ``test_fake_cat_transport_exposes_the_real_transport_data_surface`` fails
+    when one goes missing. MOR-5122: ``last_reply_monotonic`` was missing
+    while ``YaesuCatRadio.last_reply_monotonic`` forwards into the transport,
+    so ``/api/v1/state`` and ``/api/v1/info`` answered 500.
+
     ``answers`` are consumed one per ``query`` in order; an exhausted list
     answers with ``CatTimeoutError`` (a silent radio). An ``Exception`` entry
     is raised instead of returned. ``on_probe`` runs before each ``ID;``
     answer resolves, so a test can mutate the radio mid-probe.
+
+    Reply evidence keeps the real transport's rules: a returned answer or a
+    ``CatCommandRejected`` entry (the radio answered ``?;``) is a reply and
+    stamps ``last_reply_monotonic``; a timeout is not; ``connect`` and
+    ``close`` clear the stamp; ``SerialLinkHealth.TIMEOUT_THRESHOLD``
+    timeouts in a row without a returned answer make ``no_reply``.
     """
 
     def __init__(
@@ -61,6 +82,11 @@ class FakeCatTransport:
         self._writer: object | None = None
         self.stats = SimpleNamespace(reconnects=0)
         self.last_valid_frame_monotonic: float | None = None
+        self._last_reply_monotonic: float | None = None
+        self._consecutive_timeouts = 0
+        # The fake opens no serial port, so an OS open error never happens;
+        # like the real transport's, the radio clears it after reporting it.
+        self.serial_open_os_error: SerialOpenOsError | None = None
         self.open_port = open_port
         self.connect_calls = 0
         self.close_calls = 0
@@ -75,6 +101,16 @@ class FakeCatTransport:
     @property
     def io_available(self) -> bool:
         return self.connected
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        """Latest reply time, or ``None`` until one arrives in this open."""
+        return self._last_reply_monotonic
+
+    @property
+    def no_reply(self) -> bool:
+        """``TIMEOUT_THRESHOLD`` timeouts in a row, no returned answer between."""
+        return self._consecutive_timeouts >= SerialLinkHealth.TIMEOUT_THRESHOLD
 
     def bind_provider_generation(self, _capture: Callable[[], int]) -> None:
         """Accept the poller's binding; scripted exchanges resolve inline."""
@@ -93,6 +129,7 @@ class FakeCatTransport:
 
     async def connect(self) -> None:
         self.connect_calls += 1
+        self._last_reply_monotonic = None
         if self.open_port:
             self.connected = True
             self._writer = object()
@@ -102,6 +139,7 @@ class FakeCatTransport:
         self.connected = False
         self._writer = None
         self.last_valid_frame_monotonic = None
+        self._last_reply_monotonic = None
 
     async def query(self, command: str, **_: object) -> str:
         self.queries.append(command)
@@ -113,10 +151,15 @@ class FakeCatTransport:
             if self.probe_gate is not None:
                 await self.probe_gate.wait()
         if not self.answers:
+            self._consecutive_timeouts += 1
             raise CatTimeoutError(f"Read timeout waiting for {command!r}")
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
+            if isinstance(answer, CatCommandRejected):
+                self._last_reply_monotonic = time.monotonic()
             raise answer
+        self._consecutive_timeouts = 0
+        self._last_reply_monotonic = time.monotonic()
         return answer
 
     async def write(self, command: str, **_: object) -> None:
@@ -149,6 +192,98 @@ def make_radio(
 def _fast_reread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(YaesuCatRadio, "_IDENTITY_REREAD_BACKOFF_S", (0.01,))
     monkeypatch.setattr(YaesuCatRadio, "_IDENTITY_REREAD_STEADY_S", 0.01)
+
+
+# ---------------------------------------------------------------------------
+# The fake itself
+# ---------------------------------------------------------------------------
+
+
+def _public_data_attributes(obj: object) -> set[str]:
+    """Public properties and public instance variables of ``obj``; methods aside."""
+    return {
+        name
+        for name, member in inspect.getmembers(type(obj))
+        if not name.startswith("_") and not callable(member)
+    } | {name for name in vars(obj) if not name.startswith("_")}
+
+
+def test_fake_cat_transport_exposes_the_real_transport_data_surface() -> None:
+    """A fake is built from the producer's type (owner rule): every public
+    data attribute of a real ``YaesuCatTransport`` exists on the fake.
+
+    MOR-5122: ``last_reply_monotonic`` did not. Python 3.11 answers
+    ``isinstance(radio, ReplyObservable)`` with ``hasattr``, which ran the
+    radio's property into that gap and took the ``None`` branch, so the gap
+    passed; Python 3.12 (``inspect.getattr_static``) answered True and
+    ``/api/v1/state`` and ``/api/v1/info`` returned 500. This check reads the
+    same ``hasattr``, so a property that raises counts as missing.
+    """
+    expected = _public_data_attributes(YaesuCatTransport(device="/dev/unused"))
+    # The derivation must find the real surface; an empty set would pass for free.
+    assert {"connected", "last_reply_monotonic", "serial_open_os_error"} <= expected
+    fake = FakeCatTransport()
+    missing = sorted(name for name in expected if not hasattr(fake, name))
+    assert missing == [], f"FakeCatTransport lacks real-transport attributes: {missing}"
+
+
+async def test_fake_cat_transport_reply_evidence_follows_the_real_transport() -> None:
+    transport = FakeCatTransport(["ID0840", CatCommandRejected("ID;")])
+    await transport.connect()
+    # An open port and a write are not a reply.
+    assert transport.serial_open_os_error is None
+    await transport.write("FA;")
+    assert transport.last_reply_monotonic is None
+
+    assert await transport.query("ID;") == "ID0840"
+    assert isinstance(transport.last_reply_monotonic, float)
+    # Read-only, as the real transport's property is.
+    with pytest.raises(AttributeError):
+        transport.last_reply_monotonic = 1.0
+
+    # A rejection is the radio answering ``?;``: a reply, as in the real transport.
+    with pytest.raises(CatCommandRejected):
+        await transport.query("ID;")
+    assert transport.last_reply_monotonic is not None
+
+    # A new open clears the stamp, as the real ``connect`` and ``close`` do.
+    await transport.close()
+    assert transport.last_reply_monotonic is None
+    await transport.connect()
+    assert transport.last_reply_monotonic is None
+
+
+async def test_fake_cat_transport_silence_counts_to_no_reply() -> None:
+    silent = FakeCatTransport()
+    await silent.connect()
+    for _ in range(SerialLinkHealth.TIMEOUT_THRESHOLD - 1):
+        with pytest.raises(CatTimeoutError):
+            await silent.query("FA;")
+        assert silent.no_reply is False
+    assert silent.last_reply_monotonic is None
+
+    with pytest.raises(CatTimeoutError):
+        await silent.query("FA;")
+    assert silent.no_reply is True
+
+    # A returned answer is the real transport's ``record_response()``.
+    silent.answers.append("FA14228000;")
+    assert await silent.query("FA;") == "FA14228000;"
+    assert silent.no_reply is False
+
+
+async def test_radio_over_the_fake_is_a_reply_observable_on_every_python() -> None:
+    """The MOR-5122 read: ``connection_reply_stamp`` runs the radio's
+    ``last_reply_monotonic`` property. Over the unfixed fake it raised on
+    Python 3.12 and answered ``None`` on 3.11 (the ``hasattr`` branch)."""
+    radio, transport = make_radio(expected_ids=("0840",), answers=["ID0840", _IF_FRAME])
+    assert connection_reply_stamp(radio) is None
+    async with radio:
+        assert isinstance(radio, ReplyObservable)
+        assert transport.last_reply_monotonic is not None
+        assert connection_reply_stamp(radio) is not None
+        await transport.close()
+        assert connection_reply_stamp(radio) is None
 
 
 # ---------------------------------------------------------------------------
