@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.0rc1] — 2026-12-02
+
+First release candidate of 3.6.0, cut on release/3.6.x from main at 45187c1dd4.
+
 ### Added
 
 - `GET /api/v1/scope/summary` reports a compact numeric summary of fresh scope frames, with
