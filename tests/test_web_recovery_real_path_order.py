@@ -127,7 +127,9 @@ async def _web_reacquire(radio: Any) -> tuple[Any, Any, Any, Any]:
     )
     from rigplane.web.server import WebServer
 
-    poller, vfo_radio, store, _freshness = connect_vfo_poller(freshness=FreshnessClock())
+    poller, vfo_radio, store, _freshness = connect_vfo_poller(
+        freshness=FreshnessClock()
+    )
     server = WebServer(radio)
     server._radio_poller = poller  # noqa: SLF001
     # Production wiring (web_startup): the radio owns the callback.
