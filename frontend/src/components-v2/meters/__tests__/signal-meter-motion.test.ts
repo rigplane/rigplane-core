@@ -131,17 +131,23 @@ describe('createSignalMeterMotion', () => {
     first.start();
     second.start();
     expect(harness!.activeFrames).toBe(4);
-
+    stopBindings();
+    expect(harness!.activeFrames).toBe(0);
+    expect(harness!.listenerCount).toBe(0);
   });
 
   it('does not schedule frames from earlier bindings after replacing the harness', () => {
     const current = createSignalMeterMotion({ projection: projection(0.3), present: true });
     current.start();
-    expect(harness.activeFrames).toBe(2);
-    harness.setReduced(true);
-    expect(harness.activeFrames).toBe(0);
-    harness.setReduced(false);
-    expect(harness.activeFrames).toBe(2);
+    expect(harness!.activeFrames).toBe(2);
+    stopBindings();
+    expect(harness!.activeFrames).toBe(0);
+    expect(harness!.listenerCount).toBe(0);
+    harness!.restore();
+    harness = installMotionHarness();
+    harness!.setReduced(true);
+    harness!.setReduced(false);
+    expect(harness!.activeFrames).toBe(0);
   });
 
   it('owns exactly the existing smoother and peak schedules with idempotent lifecycle', () => {
