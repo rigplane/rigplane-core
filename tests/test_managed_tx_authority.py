@@ -10,6 +10,7 @@ import pytest
 from rigplane.core.exceptions import CommandError
 from rigplane.core.transport import IcomTransport
 from rigplane.runtime.managed_tx_authority import (
+    TOT_EXPIRED_LAST_ERROR,
     ManagedTxAuthority,
     ShutdownResult,
 )
@@ -440,6 +441,46 @@ async def test_tot_expiry_uses_the_single_scheduler_and_force_off() -> None:
 
 
 @pytest.mark.asyncio
+async def test_tot_cut_leaves_a_reason_in_state_and_one_warning_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MOR-4978 (S11): a TOT cut must say the TOT fired.
+
+    Before, the over ended with ``lastError`` null, ``lastActuation``
+    ``force_receive``, and only a nameless "release attempt" line in the
+    log. The clock here is the file's fake one: no real sleeps.
+    """
+    managed, clock, wakeup, _, _, lane = authority(seconds=10)
+    await managed.ptt_down("owner")
+    revision = wakeup.revision
+    clock.now = 110
+    with caplog.at_level(logging.INFO, logger=_AUTHORITY_LOGGER):
+        wakeup.wake()
+        await wakeup.wait_after(revision + 1)
+    force = lane.effects[-1]
+    assert force.operation is ActuationOperation.FORCE_RECEIVE
+    projected = await managed.snapshot()
+    assert projected.state.intent.kind is ManagedTxIntentKind.RX
+    assert projected.state.last_error == TOT_EXPIRED_LAST_ERROR
+    assert _authority_log(caplog) == [
+        (
+            "WARNING",
+            "managed TX TOT expired after 10.0s (limit 10.0s); forcing unkey",
+        ),
+        (
+            "INFO",
+            f"managed TX release attempt {force.token.attempt_id}: "
+            "force_receive accepted",
+        ),
+    ]
+    # The reason brands the ended over, not the radio: a new over starts clean.
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    assert (await managed.snapshot()).state.last_error is None
+    await managed.force_off()
+    await managed.close()
+
+
+@pytest.mark.asyncio
 async def test_live_tot_edit_persists_then_recomputes_from_original_start() -> None:
     managed, clock, _, store, _, _ = authority(seconds=10)
     await managed.ptt_down("owner")
@@ -458,17 +499,27 @@ async def test_live_tot_edit_persists_then_recomputes_from_original_start() -> N
 
 
 @pytest.mark.asyncio
-async def test_live_tot_edit_at_or_below_elapsed_forces_off_immediately() -> None:
+async def test_live_tot_edit_at_or_below_elapsed_forces_off_immediately(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     managed, clock, _, store, fence, lane = authority(seconds=20)
     await managed.ptt_down("owner")
     clock.now = 105
     since = len(fence.log)
-    assert (await managed.set_tot_seconds(5)).timeout_seconds == 5
+    with caplog.at_level(logging.INFO, logger=_AUTHORITY_LOGGER):
+        assert (await managed.set_tot_seconds(5)).timeout_seconds == 5
     _assert_force_off_precedes_provider_io(fence.log, since)
     projected = await managed.snapshot()
     assert store.values == [5]
     assert projected.state.intent.kind is ManagedTxIntentKind.RX
+    assert projected.state.last_error == TOT_EXPIRED_LAST_ERROR
     assert projected.remaining_tot_seconds is None
+    assert [line for line in _authority_log(caplog) if line[0] == "WARNING"] == [
+        (
+            "WARNING",
+            "managed TX TOT expired after 5.0s (limit 5.0s); forcing unkey",
+        ),
+    ]
     assert fence.calls == 1
     assert lane.effects[-1].operation is ActuationOperation.FORCE_RECEIVE
     await managed.close()
@@ -1609,8 +1660,9 @@ async def test_tot_expiry_notifies_subscribers_through_the_real_scheduler() -> N
         assert lane.effects[-1].operation is ActuationOperation.FORCE_RECEIVE
         projected = await managed.snapshot()
         assert projected.state.intent.kind is ManagedTxIntentKind.RX
-        # TOT ForceOff admission plus the settled release clearing the debt.
-        assert len(changes) == 2, changes
+        # TOT ForceOff admission, the settled release clearing the debt, plus
+        # the TOT reason stamp (MOR-4978).
+        assert len(changes) == 3, changes
     finally:
         await managed.close()
 

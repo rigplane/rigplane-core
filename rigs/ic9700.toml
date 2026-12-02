@@ -160,6 +160,7 @@ meter_coalescing_window_seconds = 0.2
 
 [state_acquisition.capabilities]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     # 0x07 0xD2 (get_main_sub_band): IC-9700 CI-V Reference Guide p.4, "Send/read
     # main band selection". Pinned by
     # test_state_queries.py: test_main_sub_profiles_poll_active_receiver.
@@ -223,6 +224,13 @@ supported_controls = [
     "receiver.sub.active.freq_mode.mode",
     "global.tx_state.ptt",
 ]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
 
 # MOR-2540: Po/SWR/ALC/COMP are TX-only 0x15 meters, gated exactly as
 # rigs/ic7610.toml (same Icom LAN link family) and rigs/ic7300.toml's
@@ -379,6 +387,11 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): CI-V 18 01 turns the radio back on only
+# from standby, over USB and LAN, and only with "Power OFF Setting (for
+# Remote Control)" = Standby, so the radio stays reachable after power-off.
+# From Icom documentation, not bench-proven.
+power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 max_watts = 100
 
 # ── Memory channels (MOR-3627) ───────────────────────────────────
@@ -617,6 +630,21 @@ main_select = [0xD0]
 sub_select = [0xD1]
 swap_main_sub = [0xB0]
 equal_main_sub = [0xB1]
+
+# MOR-5004: IC-9700 firmware older than 1.10 does not answer the selected-VFO
+# reads 25 00 / 26 00. Source: Icom America IC-9700 firmware 1.10 download
+# page (Jun.07.2019), "Changes from Version 1.06": "The CI-V commands 25 and
+# 26 work correctly."; FB News 2019-06 lists "Bugs for CI-V command 25 and
+# 26" among the 1.10 fixes. Field report: two IC-9700 owners over LAN whose
+# start-up stopped on unanswered 25 00 / 26 00 reads (MOR-5004).
+# When one stays silent, Core may read the plain 03 / 04 instead, but only
+# while that answer can only be MAIN's: the radio's own 07 D2 answer says
+# MAIN is selected (fresh) and split is observed off. Otherwise start-up
+# fails as before, and the abort carries the note below.
+[vfo.selected_vfo_read_fallback]
+get_selected_freq = "get_freq"
+get_selected_mode = "get_mode"
+firmware_note = "IC-9700 firmware older than 1.10 does not answer this read; updating the radio firmware fixes it."
 
 # ── Frequency Ranges ─────────────────────────────────────────────
 # USA version: IC-9700

@@ -10,7 +10,8 @@ Behaviour is intentionally identical to the previous
 ``IcomRadio._fetch_initial_state`` method: per-query failures are swallowed,
 the overall fetch is non-fatal, and ``_initial_state_fetched`` is always set
 to ``True`` on exit. The public ``IcomRadio._fetch_initial_state`` method now
-delegates here.
+delegates here. ``_initial_main_freq_read_sent`` (MOR-4995) is reset on
+entry and set only when this fetch really sends the main-frequency read.
 """
 
 from __future__ import annotations
@@ -39,10 +40,21 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
     This is non-fatal: failures are logged but do not raise.
     """
     from rigplane.core.acquisition_scheduler import resolve_available_when
+    from rigplane.core.state_pipeline_contracts import FieldPath
 
-    from ._state_queries import availability_source_queries, build_state_queries
+    from ._state_queries import (
+        acquisition_query_resolver_for_profile,
+        availability_source_queries,
+        build_state_queries,
+    )
 
+    radio._initial_main_freq_read_sent = False
     try:
+        # MOR-4995: the one query whose send the startup gate counts as
+        # its +1 — the main-frequency read the profile declares.
+        main_freq_query = acquisition_query_resolver_for_profile(radio._profile)(
+            FieldPath.active("main", "freq_mode", "freq_hz")
+        )
         is_serial = not radio._profile.has_lan
         gap = (
             radio._INITIAL_STATE_GAP_SERIAL
@@ -61,6 +73,9 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
         answered = await _refresh_sources(
             radio, availability_source_queries(radio._profile), gap=gap
         )
+        if main_freq_query is not None and main_freq_query in answered:
+            # An answered availability source was really sent (awaited).
+            radio._initial_main_freq_read_sent = True
         snapshot = store.snapshot()
         queries = [
             query
@@ -101,6 +116,8 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
                 continue
             if await _send_query(radio, query, wait_response=False):
                 sent += 1
+                if query == main_freq_query:
+                    radio._initial_main_freq_read_sent = True
             await asyncio.sleep(gap)
 
         if withheld:

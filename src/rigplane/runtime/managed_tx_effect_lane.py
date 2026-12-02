@@ -429,6 +429,8 @@ class ManagedTxEffectLane:
         if poison and self._poison_generation is not None:
             await self._poison_generation(claim.token.provider_generation)
         assert claim.provider is not None
+        if claim.provider.done() and (previous is None or previous.done()):
+            return
         pending: list[asyncio.Future[Any]] = [asyncio.shield(claim.provider)]
         if previous is not None:
             pending.append(asyncio.shield(previous))

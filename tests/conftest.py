@@ -23,6 +23,7 @@ from pathlib import Path  # noqa: E402
 import pytest  # noqa: E402
 
 from rigplane.radio import IcomRadio  # noqa: TID251, E402
+from rigplane.core.transport import PING_PERIOD  # noqa: E402
 from rigplane.types import HEADER_SIZE, PacketType  # noqa: E402
 
 from _helpers import observe_selected_receiver  # noqa: E402
@@ -169,10 +170,20 @@ async def mock_radio() -> AsyncGenerator[MockIcomRadio]:
 
 
 # Accelerated keepalive hold for the fast suite (D7). Real radios hold the
-# session for ~40-60 s after a non-graceful drop; the fast tests use ~0.5 s so a
-# silently-dropped session frees quickly without a wall-clock wait. The one
+# session for ~40-60 s after a non-graceful drop; the fast tests shorten that so a
+# silently-dropped session frees quickly without a long wall-clock wait. The one
 # near-real timing test passes ~45-60 s explicitly.
-FAST_KEEPALIVE_HOLD_S = 0.5
+#
+# The hold is counted in the production client's own ping cadence (MOR-4946):
+# the simulator renews the hold only on the owner's control pings, sent every
+# ``PING_PERIOD`` (0.5 s). A hold equal to one ping period (the old 0.5 s) has
+# no margin at all: any event-loop stall on a loaded CI worker lets the hold
+# timer fire before the next ping lands, and a live, pinging client loses its
+# session mid-test (T3 on Core 3.5.0rc1, 3.11 run 46230243197). The real radio
+# keeps a pinging client for ~170 ping periods; here a client keeps its session
+# until it has missed this many pings in a row.
+FAST_KEEPALIVE_MISSED_PINGS = 4
+FAST_KEEPALIVE_HOLD_S = FAST_KEEPALIVE_MISSED_PINGS * PING_PERIOD
 
 
 @pytest.fixture

@@ -17,6 +17,7 @@ from rigplane.scope.models import (
     FollowView,
     GrantedView,
     NativeFrame,
+    NativeViewMode,
     SourceCapabilities,
     View,
     ViewRequest,
@@ -92,6 +93,12 @@ window). Shared fact with the frontend: see
 contracts/scope-mode-families.json and its contract tests.
 """
 
+_VIEW_MODES: dict[int, NativeViewMode] = {
+    0: "center",
+    1: "fixed",
+    2: "scroll-c",
+    3: "scroll-f",
+}
 SPAN_APPLICABLE_SCOPE_MODES = (0, 2)
 """CI-V scope modes where SPAN (0x27 0x15) selects the window width.
 
@@ -459,6 +466,7 @@ class RadioScopeSource:
             pixels,
             out_of_range,
             native_width=native_width,
+            mode=_VIEW_MODES.get(frame.mode),
         )
         for callback in tuple(self._callbacks):
             callback(native)

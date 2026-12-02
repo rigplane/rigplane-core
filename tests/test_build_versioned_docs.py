@@ -21,10 +21,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import build_versioned_docs  # noqa: E402
 from build_versioned_docs import (  # noqa: E402
+    OVERLAY_TEMPLATES,
     DocsVersion,
     assemble_root,
-    OVERLAY_TEMPLATES,
     install_overlay_templates,
     overlay_config,
     page_dirs,
@@ -118,6 +119,81 @@ def test_redirect_carries_canonical_url_and_keeps_anchor_and_query(
     assert (
         'location.replace("/3.0/guide/cli/" + location.search + location.hash)' in html
     )
+
+
+def test_retired_version_urls_redirect_to_the_default_version(
+    tmp_path: Path, static_dir: Path
+) -> None:
+    site = tmp_path / "site"
+    _fake_build(site / "3.0", ["", "guide/cli", "guide/new-page"])
+    archive = {"2.11": {"", "guide/cli", "internals/protocol"}}
+    assemble_root(site, [V3], "3.0", SITE_URL, static_dir, retired=archive)
+
+    assert json.loads((site / "versions.json").read_text()) == [
+        {"version": "3.0", "title": "3.0", "aliases": []}
+    ]
+    assert _redirect_target(site / "2.11" / "index.html") == "/3.0/"
+    assert (
+        _redirect_target(site / "2.11" / "guide" / "cli" / "index.html")
+        == "/3.0/guide/cli/"
+    )
+    removed = site / "2.11" / "internals" / "protocol" / "index.html"
+    target = _redirect_target(removed)
+    assert target == "/3.0/"
+    assert (site / target.lstrip("/") / "index.html").is_file()
+    assert not (site / "2.11" / "guide" / "new-page").exists()
+    assert not (site / "2.11" / "sitemap.xml").exists()
+
+
+def test_retired_version_that_is_still_built_is_rejected(
+    site: Path, static_dir: Path
+) -> None:
+    with pytest.raises(ValueError, match="duplicate live or retired version"):
+        assemble_root(
+            site, [V3, V2], "2.11", SITE_URL, static_dir, retired={"2.11": {""}}
+        )
+    assert not (site / "index.html").exists()
+
+
+def test_retired_version_cannot_escape_the_output(
+    site: Path,
+    static_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel = static_dir / "sentinel.txt"
+    sentinel.write_text("source")
+    (site / "versions.json").write_text("[]")
+    monkeypatch.setattr(build_versioned_docs, "REPO_ROOT", static_dir.parent)
+    args = ["--out", str(site), "--default", "3.0", "--version", "3.0", "3.0", "."]
+
+    assert build_versioned_docs.main([*args, "--retired", "../docs"]) == 2
+    assert "invalid version segment" in capsys.readouterr().err
+    assert static_dir.is_dir()
+    assert sentinel.read_text() == "source"
+    assert (site / "versions.json").read_text() == "[]"
+
+
+@pytest.mark.parametrize("reserved", ["versions.json", "robots.txt", "guide"])
+def test_retired_version_cannot_shadow_root_paths(
+    site: Path, static_dir: Path, reserved: str
+) -> None:
+    with pytest.raises(ValueError, match="root path|shadowed"):
+        assemble_root(
+            site, [V3, V2], "3.0", SITE_URL, static_dir, retired={reserved: {""}}
+        )
+    assert not (site / "index.html").exists()
+
+
+def test_retired_version_cannot_write_through_existing_root_symlink(
+    site: Path, static_dir: Path
+) -> None:
+    (site / "2.10").symlink_to(static_dir, target_is_directory=True)
+    with pytest.raises(ValueError, match="conflicts with a root path"):
+        assemble_root(
+            site, [V3, V2], "3.0", SITE_URL, static_dir, retired={"2.10": {""}}
+        )
+    assert not (static_dir / "index.html").exists()
 
 
 def test_root_404_is_the_default_versions_404(site: Path, static_dir: Path) -> None:
@@ -222,6 +298,88 @@ def test_exported_version_without_overrides_still_gets_the_templates(
     }
     for template in OVERLAY_TEMPLATES:
         assert (source / template).read_text() == f"current {template.name}"
+
+
+def test_working_tree_markdown_renders_the_released_audio_stream_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    docs = repo / "docs"
+    docs.mkdir(parents=True)
+    (repo / "mkdocs.yml").write_text(
+        f"site_name: Fixture\nsite_url: {SITE_URL}\n"
+        "plugins:\n  - mkdocstrings:\n      handlers:\n        python:\n"
+        "          options:\n            show_root_heading: true\n"
+    )
+    module = repo / "src" / "rigplane" / "audio" / "lan_stream.py"
+    module.parent.mkdir(parents=True)
+    for parent in (module.parent, module.parent.parent):
+        (parent / "__init__.py").touch()
+    module.write_text(
+        'class AudioStream:\n    """Audio stream."""\n'
+        "    def __init__(self, transport, jitter_depth=5): ...\n"
+    )
+    subprocess.run(["git", "init", "--quiet"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "src"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "Release API",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-c", "tag.gpgSign=false", "tag", "v3.5.1"], cwd=repo, check=True
+    )
+    module.write_text(
+        'class AudioStream:\n    """Audio stream."""\n'
+        "    def __init__(self, transport, jitter_depth=5, *, rx_codec=None, rx_sample_rate=None): ...\n"
+    )
+    (docs / "index.md").write_text(
+        "# Working tree guide\n\n"
+        "::: rigplane.audio.lan_stream.AudioStream\n"
+        "    options:\n      merge_init_into_class: true\n"
+    )
+    monkeypatch.setattr(build_versioned_docs, "REPO_ROOT", repo)
+    out = tmp_path / "site"
+
+    assert (
+        build_versioned_docs.main(
+            [
+                "--out",
+                str(out),
+                "--default",
+                "3.5",
+                "--version",
+                "3.5",
+                "3.5",
+                ".",
+                "--api-ref",
+                "v3.5.1",
+            ]
+        )
+        == 0
+    )
+    html = (out / "3.5" / "index.html").read_text()
+    assert "Working tree guide" in html
+    heading = re.search(
+        r'id="rigplane\.audio\.lan_stream\.AudioStream".*?</h\d>', html, re.S
+    )
+    assert heading is not None
+    signature = re.sub(r"<[^>]+>", "", heading[0])
+    assert "AudioStream(transport, jitter_depth=5)" in signature
+    assert "rx_codec" not in signature
+    assert "rx_sample_rate" not in signature
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

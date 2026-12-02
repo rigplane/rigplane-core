@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from typing import Generic, TypeVar, overload
 
 from .models import (
     Coverage,
@@ -13,8 +14,10 @@ from .models import (
     GrantedView,
     NativeFrame,
     RequestState,
+    ScopeSample,
     ScopeSourcePlugin,
     ScopeDemand,
+    ScopeTarget,
     ScopeWireFrame,
     SourceCapabilities,
     Subscription,
@@ -36,7 +39,7 @@ class _Source:
     plugin: ScopeSourcePlugin
     on_demand: Callable[[ScopeDemand], Awaitable[None]] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    clients: set[HubSubscription] = field(default_factory=set)
+    clients: set[HubSubscription | NativeScopeSubscription] = field(default_factory=set)
     unsubscribe: Callable[[], None] | None = None
     stop_pending: bool = False
     generation: int = 0
@@ -65,29 +68,27 @@ def _intersection(view: View, coverage: Coverage | None) -> Coverage | None:
     return Coverage(start, end) if start < end else None
 
 
-class HubSubscription:
+_Delivery = TypeVar("_Delivery")
+
+
+class _Subscription(Generic[_Delivery]):
     def __init__(
         self,
         hub: ScopeHub,
         source: _Source,
-        request: Subscription,
-        granted: GrantedSubscription,
+        max_fps: float,
     ) -> None:
-        self.granted = granted
         self._hub = hub
         self._source = source
-        self._request = request
+        self._max_fps = max_fps
         self._ready = asyncio.Event()
-        self._latest: tuple[GrantedSubscription, bytes] | None = None
-        self._pending: tuple[GrantedSubscription, bytes] | None = None
+        self._latest: _Delivery | None = None
+        self._pending: _Delivery | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._last_delivery: float | None = None
         self._closed = False
 
-    async def receive(self) -> bytes:
-        return (await self.receive_delivery())[1]
-
-    async def receive_delivery(self) -> tuple[GrantedSubscription, bytes]:
+    async def _take(self) -> _Delivery:
         while not self._closed:
             await self._ready.wait()
             if self._latest is not None:
@@ -96,18 +97,15 @@ class HubSubscription:
                 return data
         raise StopAsyncIteration
 
-    async def close(self) -> None:
-        await _finish(self._hub._unsubscribe(self))
-
-    def _offer(self, data: bytes) -> None:
-        if self._closed or self.granted.max_fps == 0:
+    def _offer(self, data: _Delivery) -> None:
+        if self._closed or self._max_fps == 0:
             return
-        self._pending = self.granted, data
+        self._pending = data
         now = self._hub._loop.time()
         delay = (
             0
             if self._last_delivery is None
-            else max(0, self._last_delivery + 1 / self.granted.max_fps - now)
+            else max(0, self._last_delivery + 1 / self._max_fps - now)
         )
         if delay == 0:
             self._deliver()
@@ -131,6 +129,42 @@ class HubSubscription:
             self._timer = None
         self._latest = self._pending = None
         self._ready.set()
+
+
+class HubSubscription(_Subscription[tuple[GrantedSubscription, bytes]]):
+    def __init__(
+        self,
+        hub: ScopeHub,
+        source: _Source,
+        request: Subscription,
+        granted: GrantedSubscription,
+    ) -> None:
+        super().__init__(hub, source, granted.max_fps)
+        self._request = request
+        self.granted = granted
+
+    async def receive(self) -> bytes:
+        return (await self.receive_delivery())[1]
+
+    async def receive_delivery(self) -> tuple[GrantedSubscription, bytes]:
+        return await self._take()
+
+    async def close(self) -> None:
+        await _finish(self._hub._unsubscribe(self))
+
+
+class NativeScopeSubscription(_Subscription[ScopeSample]):
+    def __init__(
+        self, hub: ScopeHub, source: _Source, target: ScopeTarget, max_fps: float
+    ) -> None:
+        super().__init__(hub, source, max_fps)
+        self._target = target
+
+    async def receive(self) -> ScopeSample:
+        return await self._take()
+
+    async def close(self) -> None:
+        await _finish(self._hub._unsubscribe(self))
 
 
 def _request_state(source: _Source, request: Subscription) -> RequestState | None:
@@ -171,20 +205,31 @@ class ScopeHub:
     def capabilities(self, source_id: str) -> SourceCapabilities:
         return self._sources[source_id].plugin.capabilities()
 
+    def source_ids(self) -> tuple[str, ...]:
+        return tuple(self._sources)
+
     def health(self, source_id: str, receiver: int | None = None) -> ScopeHealth:
         return self._sources[source_id].health.get(receiver, ScopeHealth())
 
+    @overload
     async def subscribe(
         self, request: Subscription, *, apply_width: bool = True
-    ) -> HubSubscription:
+    ) -> HubSubscription: ...
+
+    @overload
+    async def subscribe(self, request: ScopeTarget) -> NativeScopeSubscription: ...
+
+    async def subscribe(
+        self, request: Subscription | ScopeTarget, *, apply_width: bool = True
+    ) -> HubSubscription | NativeScopeSubscription:
         source = self._sources[request.source_id]
         async with source.lock:
             caps = source.plugin.capabilities()
             if request.receiver not in caps.receivers:
                 raise ValueError("receiver is not supported by this source")
-            positive = request.max_fps > 0
+            positive = isinstance(request, ScopeTarget) or request.max_fps > 0
             first = positive and not any(
-                client.granted.max_fps > 0 for client in source.clients
+                client._max_fps > 0 for client in source.clients
             )
             if first and source.stop_pending:
                 await _finish(self._stop(source))
@@ -198,48 +243,28 @@ class ScopeHub:
                         )
                     )
                     await source.plugin.start()
-                grant = (
-                    await source.plugin.set_view(
-                        request.view, request.receiver, apply_width=apply_width
+                subscription: HubSubscription | NativeScopeSubscription
+                if isinstance(request, ScopeTarget):
+                    # MAIN needs no view change. SUB acquires dual output as a WS
+                    # follow does. apply_width=False leaves the radio's span as-is.
+                    if (
+                        source.plugin.kind == "radio"
+                        and request.receiver is not None
+                        and request.receiver > 0
+                        and caps.span_choices_hz
+                    ):
+                        await source.plugin.set_view(
+                            FollowView("vfo", caps.span_choices_hz[0]),
+                            request.receiver,
+                            apply_width=False,
+                        )
+                    subscription = NativeScopeSubscription(
+                        self, source, request, caps.max_fps
                     )
-                    if positive
-                    else GrantedView(
-                        source.plugin.resolve_view(request.view, request.receiver),
-                        source.plugin.coverage_for(request.view, request.receiver),
+                else:
+                    subscription = await self._subscribe_view(
+                        source, request, apply_width
                     )
-                )
-                caps = source.plugin.capabilities()
-                native_width = caps.native_width_for(request.receiver)
-                subscription = HubSubscription(
-                    self,
-                    source,
-                    request,
-                    GrantedSubscription(
-                        request.source_id,
-                        request.receiver,
-                        grant.view,
-                        # MOR-4392 gate round 1: a follow grant carries the
-                        # truthful native coverage from the start — the same
-                        # semantics _on_frame publishes on every regrant, so
-                        # initial and subsequent granted documents agree
-                        # (the consumer contract accepts native coverage
-                        # outside the cropped view; the binary frame keeps
-                        # its in-view intersection). Pinned views keep the
-                        # in-view crop.
-                        grant.coverage
-                        if isinstance(request.view, FollowView)
-                        else _intersection(grant.view, grant.coverage),
-                        # No upsampling: a request wider than the source's
-                        # native bins is granted at native resolution, and
-                        # the granted message reports the actual width.
-                        min(request.width, native_width)
-                        if native_width is not None
-                        else request.width,
-                        min(request.max_fps, caps.max_fps),
-                        request.request_seq,
-                        _request_state(source, request),
-                    ),
-                )
                 source.clients.add(subscription)
                 try:
                     await self._notify_demand(source)
@@ -257,6 +282,52 @@ class ScopeHub:
                         await _finish(self._stop(source))
                 raise
 
+    async def _subscribe_view(
+        self, source: _Source, request: Subscription, apply_width: bool
+    ) -> HubSubscription:
+        grant = (
+            await source.plugin.set_view(
+                request.view, request.receiver, apply_width=apply_width
+            )
+            if request.max_fps > 0
+            else GrantedView(
+                source.plugin.resolve_view(request.view, request.receiver),
+                source.plugin.coverage_for(request.view, request.receiver),
+            )
+        )
+        caps = source.plugin.capabilities()
+        native_width = caps.native_width_for(request.receiver)
+        return HubSubscription(
+            self,
+            source,
+            request,
+            GrantedSubscription(
+                request.source_id,
+                request.receiver,
+                grant.view,
+                # MOR-4392 gate round 1: a follow grant carries the
+                # truthful native coverage from the start — the same
+                # semantics _on_frame publishes on every regrant, so
+                # initial and subsequent granted documents agree
+                # (the consumer contract accepts native coverage
+                # outside the cropped view; the binary frame keeps
+                # its in-view intersection). Pinned views keep the
+                # in-view crop.
+                grant.coverage
+                if isinstance(request.view, FollowView)
+                else _intersection(grant.view, grant.coverage),
+                # No upsampling: a request wider than the source's
+                # native bins is granted at native resolution, and
+                # the granted message reports the actual width.
+                min(request.width, native_width)
+                if native_width is not None
+                else request.width,
+                min(request.max_fps, caps.max_fps),
+                request.request_seq,
+                _request_state(source, request),
+            ),
+        )
+
     @staticmethod
     def _detach(source: _Source) -> None:
         source.generation += 1
@@ -264,12 +335,14 @@ class ScopeHub:
             unsubscribe, source.unsubscribe = source.unsubscribe, None
             unsubscribe()
 
-    async def _unsubscribe(self, client: HubSubscription) -> None:
+    async def _unsubscribe(
+        self, client: HubSubscription | NativeScopeSubscription
+    ) -> None:
         source = client._source
         async with source.lock:
             if client._closed:
                 if (
-                    not any(c.granted.max_fps > 0 for c in source.clients)
+                    not any(c._max_fps > 0 for c in source.clients)
                     and source.stop_pending
                 ):
                     await _finish(self._stop(source))
@@ -279,7 +352,7 @@ class ScopeHub:
             try:
                 await self._notify_demand(source)
             finally:
-                if not any(c.granted.max_fps > 0 for c in source.clients) and (
+                if not any(c._max_fps > 0 for c in source.clients) and (
                     source.unsubscribe is not None or source.stop_pending
                 ):
                     try:
@@ -293,7 +366,7 @@ class ScopeHub:
             await source.on_demand(
                 ScopeDemand(
                     len(source.clients),
-                    sum(c.granted.max_fps > 0 for c in source.clients),
+                    sum(c._max_fps > 0 for c in source.clients),
                 )
             )
 
@@ -310,15 +383,21 @@ class ScopeHub:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
+        received_at = self._loop.time()
         if running_loop is self._loop:
-            self._on_frame(source_id, source, generation, frame)
+            self._on_frame(source_id, source, generation, frame, received_at)
         else:
             self._loop.call_soon_threadsafe(
-                self._on_frame, source_id, source, generation, frame
+                self._on_frame, source_id, source, generation, frame, received_at
             )
 
     def _on_frame(
-        self, source_id: str, source: _Source, generation: int, frame: NativeFrame
+        self,
+        source_id: str,
+        source: _Source,
+        generation: int,
+        frame: NativeFrame,
+        received_at: float,
     ) -> None:
         if generation != source.generation or not source.clients:
             return
@@ -339,6 +418,10 @@ class ScopeHub:
             else source.plugin.capabilities().native_width_for(frame.receiver)
         )
         for client in tuple(source.clients):
+            if isinstance(client, NativeScopeSubscription):
+                if client._target.receiver == frame.receiver:
+                    client._offer(ScopeSample(frame, seq, received_at))
+                continue
             if client.granted.receiver != frame.receiver:
                 continue
             client.granted = replace(
@@ -408,4 +491,4 @@ class ScopeHub:
                         None,
                     )
                 )
-            client._offer(encoded[key])
+            client._offer((client.granted, encoded[key]))

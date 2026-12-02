@@ -37,29 +37,55 @@ from rigplane.core.serial_open import open_serial_port
     ("error", "expected"),
     [
         (PermissionError("private detail"), "serial_permission_denied"),
-        (OSError(errno.EACCES, "private detail"), "serial_permission_denied: EACCES"),
-        (OSError(errno.EPERM, "private detail"), "serial_permission_denied: EPERM"),
-        (OSError(errno.EBUSY, "private detail"), "serial_busy: EBUSY"),
-        (OSError(errno.ENOENT, "private detail"), "serial_not_found: ENOENT"),
-        (OSError(errno.ENODEV, "private detail"), "serial_not_found: ENODEV"),
-        (OSError(errno.EAGAIN, "private detail"), "serial_busy: EAGAIN"),
+        (
+            serial.SerialException(errno.EACCES, "could not open port"),
+            "serial_permission_denied: EACCES",
+        ),
+        (
+            serial.SerialException(errno.EPERM, "could not open port"),
+            "serial_permission_denied: EPERM",
+        ),
+        (
+            serial.SerialException(errno.EBUSY, "could not open port"),
+            "serial_busy: EBUSY",
+        ),
+        (
+            serial.SerialException(errno.ENOENT, "could not open port"),
+            "serial_not_found: ENOENT",
+        ),
+        (
+            serial.SerialException(errno.ENODEV, "could not open port"),
+            "serial_not_found: ENODEV",
+        ),
+        (
+            serial.SerialException(errno.EAGAIN, "could not open port"),
+            "serial_busy: EAGAIN",
+        ),
         (TimeoutError("private detail"), "serial_timeout"),
         (OSError(errno.ETIMEDOUT, "private detail"), "serial_timeout: ETIMEDOUT"),
         (RuntimeError("Permission denied /private/secret"), "serial_unknown"),
     ],
 )
 def test_serial_open_diagnostic_preserves_only_verified_cause(error, expected):
-    from rigplane.core.serial_open import serial_open_diagnostic
+    from rigplane.core.serial_open import (
+        SerialOpenOsError,
+        serial_open_diagnostic,
+        serial_open_os_error,
+    )
 
     wrapper = RuntimeError("wrapper secret")
+    _, _, name = expected.partition(": ")
+    os_error = SerialOpenOsError("posix", getattr(errno, name), name) if name else None
     wrapper.__cause__ = error
     assert serial_open_diagnostic(wrapper) == expected
+    assert serial_open_os_error(wrapper) == os_error
     wrapper.__cause__ = None
     wrapper.__context__ = error
     wrapper.__suppress_context__ = False
     assert serial_open_diagnostic(wrapper) == expected
     error.__context__ = wrapper
     assert serial_open_diagnostic(wrapper) == expected
+    assert serial_open_os_error(wrapper) == os_error
 
 
 def test_serial_open_diagnostic_does_not_use_suppressed_context():
@@ -69,25 +95,35 @@ def test_serial_open_diagnostic_does_not_use_suppressed_context():
     wrapper.__context__ = OSError(errno.EACCES, "private detail")
     wrapper.__suppress_context__ = True
     assert serial_open_diagnostic(wrapper) == "serial_unknown"
+    assert serial_open.serial_open_os_error(wrapper) is None
 
 
 @pytest.mark.parametrize(
-    ("detail", "winerror", "expected"),
+    ("detail", "winerror", "name", "expected"),
     [
-        ("Access is denied.", 5, "serial_busy"),
-        ("Отказано в доступе.", 5, "serial_busy"),
-        ("Zugriff verweigert.", 5, "serial_busy"),
-        ("Sharing violation.", 32, "serial_busy"),
-        ("File not found.", 2, "serial_not_found"),
-        ("Path not found.", 3, "serial_not_found"),
-        ("Unknown error.", 87, "serial_unknown"),
+        ("Access is denied.", 5, "ERROR_ACCESS_DENIED", "serial_busy"),
+        ("Отказано в доступе.", 5, "ERROR_ACCESS_DENIED", "serial_busy"),
+        ("Zugriff verweigert.", 5, "ERROR_ACCESS_DENIED", "serial_busy"),
+        ("Sharing violation.", 32, "ERROR_SHARING_VIOLATION", "serial_busy"),
+        ("File not found.", 2, "ERROR_FILE_NOT_FOUND", "serial_not_found"),
+        ("Path not found.", 3, "ERROR_PATH_NOT_FOUND", "serial_not_found"),
+        ("Unknown error.", 87, None, "serial_unknown"),
     ],
 )
-def test_windows_serial_open_diagnostic(detail, winerror, expected):
-    message = (
-        f"could not open port 'COM3': PermissionError(13, {detail!r}, None, {winerror})"
+def test_windows_serial_open_diagnostic(detail, winerror, name, expected):
+    # serialwin32 embeds repr(ctypes.WinError()) in a single string argument.
+    error_class, mapped_errno = (
+        ("PermissionError", 13)
+        if winerror in (5, 32)
+        else ("FileNotFoundError", 2)
+        if winerror in (2, 3)
+        else ("OSError", 22)
     )
+    win_error_repr = f"{error_class}({mapped_errno}, {detail!r}, None, {winerror})"
+    message = "could not open port 'COM3': " + win_error_repr
     error = serial.SerialException(message)
+    assert error.errno is None
+    assert error.__cause__ is None
     native = OSError(errno.EACCES, detail)
     native.winerror = winerror
     for candidate in (error, native):
@@ -100,6 +136,9 @@ def test_windows_serial_open_diagnostic(detail, winerror, expected):
             if wrapped is wrapper:
                 wrapper.__cause__ = candidate
             assert serial_open.serial_open_diagnostic(wrapped) == wanted
+            assert serial_open.serial_open_os_error(wrapped) == (
+                serial_open.SerialOpenOsError("win32", winerror, name)
+            )
         wrapper.__cause__ = None
         wrapper.__context__ = candidate
         wrapper.__suppress_context__ = False
@@ -168,6 +207,7 @@ async def test_yaesu_missing_windows_port_reaches_public_snapshot() -> None:
 async def test_windows_serial_open_error_reaches_radio_health_and_discovery():
     from rigplane.backends.discovery import CivProbeDiagnostic
     from rigplane.web.server import WebConfig, WebServer
+    from rigplane.web.state_schema import RadioHealthPublic
 
     error = serial.SerialException(
         "could not open port 'COM3': PermissionError(13, 'Access is denied.', None, 5)"
@@ -210,6 +250,11 @@ async def test_windows_serial_open_error_reaches_radio_health_and_discovery():
         health = body["station"]["health"]
         assert health["lastError"] == "serial_busy"
         assert health["likelyCause"] == "radio_not_connected"
+        assert RadioHealthPublic.model_validate(health).model_dump()["osError"] == {
+            "kind": "win32",
+            "code": 5,
+            "name": "ERROR_ACCESS_DENIED",
+        }
     finally:
         await server.stop()
     sink = CivProbeDiagnostic()

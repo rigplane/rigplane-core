@@ -9,8 +9,8 @@ robots: noindex, follow
 The Radio Protocol defines a vendor-neutral interface for controlling amateur
 radio transceivers. Any provider/backend that implements the `Radio` protocol
 can be used with the Web UI, rigctld server, and CLI without modification.
-Native providers and the planned Hamlib-backed provider meet the same contract;
-consumer layers should not depend on which path is underneath.
+Native providers and the released external rigctld provider meet the same
+contract; consumer layers should not depend on which path is underneath.
 
 ```
 ┌──────────────────────────────────────────────┐
@@ -21,7 +21,7 @@ consumer layers should not depend on which path is underneath.
 │  │ AudioCapable │ ScopeCapable│ DualRxCap. │ │
 │  └──────────────┴─────────────┴────────────┘ │
 ├────────┬──────────┬──────────┬───────────────┤
-│IcomLAN │IcomSerial│ YaesuCAT │ HamlibProvider│
+│IcomLAN │IcomSerial│ YaesuCAT │rigctldExtern. │
 └────────┴──────────┴──────────┴───────────────┘
 ```
 
@@ -43,8 +43,8 @@ class MyRadio:
     def connected(self) -> bool: ...
 
     # Frequency (Hz)
-    async def get_frequency(self, receiver: int = 0) -> int: ...
-    async def set_frequency(self, freq: int, receiver: int = 0) -> None: ...
+    async def get_freq(self, receiver: int = 0) -> int: ...
+    async def set_freq(self, freq: int, receiver: int = 0) -> None: ...
 
     # Mode → ("USB", filter_num_or_None)
     async def get_mode(self, receiver: int = 0) -> tuple[str, int | None]: ...
@@ -52,7 +52,7 @@ class MyRadio:
 
     # DATA mode (USB-D, LSB-D for digital modes)
     async def get_data_mode(self) -> bool: ...
-    async def set_data_mode(self, on: bool) -> None: ...
+    async def set_data_mode(self, on: int | bool, receiver: int = 0) -> None: ...
 
     # TX
     async def set_ptt(self, on: bool) -> None: ...
@@ -62,8 +62,8 @@ class MyRadio:
     async def get_swr(self) -> float: ...
 
     # Power (0-255 normalised)
-    async def get_power(self) -> int: ...
-    async def set_power(self, level: int) -> None: ...
+    async def get_rf_power(self) -> int: ...
+    async def set_rf_power(self, level: int) -> None: ...
 
     # Levels (0-255 normalised)
     async def set_af_level(self, level: int) -> None: ...
@@ -125,7 +125,7 @@ Returned by `radio.capabilities`:
 
 ### `AudioCapable`
 
-For radios that support audio streaming — either over LAN (Icom) or via USB audio device (serial-connected radios, Digirig).
+For radios that support audio streaming — either over LAN (Icom) or via USB audio device (serial-connected radios).
 
 ```python
 from rigplane.radio_protocol import AudioCapable
@@ -230,18 +230,15 @@ class YaesuRadio:
         # Close serial port...
         self._connected = False
 
-    async def get_frequency(self, receiver: int = 0) -> int:
+    async def get_freq(self, receiver: int = 0) -> int:
         # Send "FA;" CAT command, parse response
         ...
 
-    async def set_frequency(self, freq: int, receiver: int = 0) -> None:
+    async def set_freq(self, freq: int, receiver: int = 0) -> None:
         # Send "FA{freq:011d};" CAT command
         ...
 
     # ... implement remaining Radio methods ...
-
-# Protocol compliance check:
-assert isinstance(YaesuRadio("/dev/ttyUSB0"), Radio)
 ```
 
 ## Backend Comparison
@@ -254,27 +251,29 @@ assert isinstance(YaesuRadio("/dev/ttyUSB0"), Radio)
 | **Protocol** | CI-V over UDP | CI-V over serial + USB audio |
 | **Control (freq/mode/PTT)** | ✅ Full | ✅ Full |
 | **Meters (S/SWR/ALC)** | ✅ Full | ✅ Full |
-| **Audio RX** | ✅ Opus/PCM over UDP | ✅ USB audio device |
-| **Audio TX** | ✅ Opus/PCM over UDP | ✅ USB audio device |
+| **Audio RX** | ✅ PCM/µLaw over UDP (Opus only toward the browser) | ✅ USB audio device |
+| **Audio TX** | ✅ PCM/µLaw over UDP (Opus only toward the browser) | ✅ USB audio device |
 | **Scope/Waterfall** | ✅ Full (~225 pkt/s) | ⚠️ Requires ≥115200 baud* |
 | **Dual Receiver (Command29)** | ✅ Full | ✅ Full |
 | **Remote Access** | ✅ Over LAN/VPN | ❌ USB only (local) |
-| **Discovery** | ✅ UDP broadcast | ❌ N/A |
+| **Discovery** | ✅ UDP broadcast | ✅ CI-V auto-probe |
 | **Setup** | IP, username, password | USB cable + device path |
-| **Tested Models** | IC-7610, IC-7851 | IC-7610 |
+| **Tested Models** | IC-7610 | IC-7610 |
 
 \* **Scope guardrail**: Serial backend enforces minimum 115200 baud for scope/waterfall due to high CI-V packet rate. Lower baud rates risk command timeout/starvation. Override via `allow_low_baud_scope=True` or `ICOM_SERIAL_SCOPE_ALLOW_LOW_BAUD=1` (use with caution).
 
 ### Cross-Vendor Comparison
 
-| Feature | Icom LAN | Icom Serial | Yaesu CAT | Digirig |
-|---------|----------|-------------|-----------|---------|
-| **Transport** | UDP | USB Serial | USB Serial | USB Serial |
-| **Protocol** | CI-V | CI-V | CAT | CAT/CI-V |
-| **Audio** | LAN (Opus/PCM) | USB Audio Device | USB Audio Device | USB Audio Device |
-| **Scope** | ✅ (IC-7610/7851) | ⚠️ (IC-7610, ≥115200 baud) | ❌ | ❌ |
-| **Dual RX** | ✅ (IC-7610) | ✅ (IC-7610) | ❌ | ❌ |
-| **Radios** | IC-7610, IC-7851 | IC-7610 | FTX-1, FT-710, etc. | Any + 3.5mm |
+| Feature | Icom LAN | Icom Serial | Yaesu CAT |
+|---------|----------|-------------|-----------|
+| **Transport** | UDP | USB Serial | USB Serial |
+| **Protocol** | CI-V | CI-V | CAT |
+| **Audio** | LAN (PCM/µLaw; Opus only toward the browser) | USB Audio Device | USB Audio Device |
+| **Scope** | ✅ (IC-7610) | ⚠️ (IC-7610, ≥115200 baud) | ❌ |
+| **Dual RX** | ✅ (IC-7610) | ✅ (IC-7610) | Per model: ✅ FTX-1 (two receivers, `dual_rx` declared) · ❌ FT-991A (one receiver) |
+| **Radios** | IC-7610 | IC-7610 | FTX-1, FT-991A |
+
+In a stock install, the bundled native profiles cover the models listed above (unless the caller supplies an explicit `RadioProfile`; external `rigctld` does not require a shipped native profile). The IC-7851 has a CI-V address entry (`0x8E`) but no bundled profile in 3.5.1; see [Radio Models](api/radios.md).
 
 ## Migration and Backward Compatibility
 
@@ -309,7 +308,7 @@ radio = create_radio(lan_config)
 # Serial backend via factory
 serial_config = SerialBackendConfig(
     model="IC-7610",
-    device="/dev/cu.usbserial-111120",
+    device="/dev/cu.usbserial-XXXXXX",
     baudrate=115200,
 )
 radio = create_radio(serial_config)
@@ -332,7 +331,7 @@ rigplane --model IC-7610 freq 14.074m
 rigplane --model IC-7610 --backend lan status
 
 # New: Serial backend
-rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-111120 status
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXXXX status
 ```
 
 ### Web UI and rigctld
@@ -346,13 +345,13 @@ examples that is LAN.
 rigplane --model IC-7610 web
 
 # Web UI: Serial backend
-rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-111120 web
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXXXX web
 
 # rigctld: LAN backend (default)
 rigplane --model IC-7610 serve
 
 # rigctld: Serial backend
-rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-111120 serve
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXXXX serve
 ```
 
 ### Consumer Code (Web/rigctld/CLI)

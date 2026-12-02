@@ -87,6 +87,9 @@ def test_public_api_surface() -> None:
         "LifecycleEvent",
         "LifecycleErrorReason",
         "RadioPresence",
+        # --- Tier 1: Start-up abort reason codes (MOR-4972) ---
+        "StartupAbortReason",
+        "parse_startup_abort_reason",
         # --- Tier 2 (lazy): backward-compat facade ---
         "IcomRadio",
         # --- Tier 2 (lazy): commander internals ---
@@ -122,6 +125,9 @@ def test_public_api_surface() -> None:
         "install_ice_gathering_policy",
         "apply_ice_gathering_policy",
         "WebRtcOffer",
+        "WebRtcPath",
+        "WebRtcSessionEnded",
+        "WebRtcSessionEndReason",
         "WebRtcAnswer",
         "WebRtcClose",
         "WebRtcCloseResult",
