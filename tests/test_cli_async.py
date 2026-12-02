@@ -939,7 +939,6 @@ import rigplane.cli._instance_guard as instance_guard
 
 JOURNAL = sys.argv[1]
 LOCK_DIR = pathlib.Path(sys.argv[2])
-WIDEN = float(sys.argv[3]) if len(sys.argv) > 3 else None
 
 # The single-instance guard's lock directory is per computer, so every child
 # of every worker would share one lock for ``--host 127.0.0.1``. Each child
@@ -974,17 +973,22 @@ class FakeRadio:
 
 cli.create_radio = lambda config: FakeRadio()
 
-if WIDEN is not None:  # widen the arm-to-key window so a signal lands inside it
+if len(sys.argv) > 3:
     import contextlib
-    import time
 
+    from rigplane.testing.timing import wait_until
+
+    go = pathlib.Path(sys.argv[3])
+    budget_s = float(sys.argv[4])
     armed = cli._armed_for_ptt_hold
 
     @contextlib.contextmanager
     def slow_arm():
         with armed() as arm:
             note("armed")
-            time.sleep(WIDEN)
+            wait_until(
+                go.exists, timeout=budget_s, description="the parent releasing the arm-to-key window"
+            )
             yield arm
 
     cli._armed_for_ptt_hold = slow_arm
@@ -1074,7 +1078,7 @@ def _hung_child_triage(
 def _signal_a_real_ptt_hold(
     tmp_path,
     signum: signal.Signals,
-    widen: float | None = None,
+    pause_before_key: bool = False,
     *,
     child_source: str = _PTT_SIGNAL_CHILD,
     budget_s: float = _SIGNAL_CHILD_BUDGET_S,
@@ -1091,9 +1095,11 @@ def _signal_a_real_ptt_hold(
     child = tmp_path / "child.py"
     child.write_text(child_source)
     journal, err_path = tmp_path / "journal.txt", tmp_path / "err.txt"
+    go = tmp_path / "go"
     journal.write_text("")
     argv = [sys.executable, str(child), str(journal), str(tmp_path / "locks")]
-    argv += [] if widen is None else [str(widen)]
+    if pause_before_key:
+        argv += [str(go), str(budget_s)]
     with err_path.open("w") as err_fh:
         proc = subprocess.Popen(
             argv,
@@ -1129,7 +1135,7 @@ def _signal_a_real_ptt_hold(
             # and the journal's "armed" line once they are owned but before
             # the key.
             def _reached() -> bool:
-                if widen is not None:
+                if pause_before_key:
                     return "armed" in journal.read_text()
                 return "Ctrl-C" in err_path.read_text()
 
@@ -1147,6 +1153,8 @@ def _signal_a_real_ptt_hold(
             if before_signal is not None:
                 before_signal()
             proc.send_signal(signum)
+            if pause_before_key:
+                go.touch()
             # PYTHONUNBUFFERED above is load bearing: ``main()`` ends in
             # ``os._exit``, which flushes no stdio, so a piped stdout is lost
             # without it. Pre-existing and not specific to ``ptt``.
@@ -1181,10 +1189,9 @@ def test_a_real_signal_unkeys_the_rig(signum, tmp_path) -> None:
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_a_signal_before_the_key_leaves_the_rig_unkeyed(signum, tmp_path) -> None:
-    # The window between owning the signals and issuing the key is real, and
-    # in it the process is interruptible while the rig is not yet keyed. It is
-    # widened here because unwidened it is too short to hit on purpose — and a
-    # rig keyed by a process on its way out is what the ordering prevents.
+    # The parent holds the child between owning the signals and issuing the key.
+    # It releases the child after sending the signal so the CLI can either
+    # skip the key or expose a regression in the journal.
     #
     # All three signals, because SIGINT alone cannot tell arming-first from
     # arming-after-the-key: unhandled, it raises KeyboardInterrupt, which
@@ -1192,7 +1199,7 @@ def test_a_signal_before_the_key_leaves_the_rig_unkeyed(signum, tmp_path) -> Non
     # the same output, the same code. Unhandled SIGHUP kills the process and
     # unhandled SIGTERM lands in ``main()``'s handler, so only these two prove
     # the hold's handlers were already installed when the signal arrived.
-    rc, out, journal = _signal_a_real_ptt_hold(tmp_path, signum, widen=1.0)
+    rc, out, journal = _signal_a_real_ptt_hold(tmp_path, signum, pause_before_key=True)
 
     assert journal == ["armed"]  # it never keyed, so there was nothing to unkey
     assert out == []  # and it never announced a transmission
