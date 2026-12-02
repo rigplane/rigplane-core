@@ -343,6 +343,7 @@ describe('LCD audio-FFT demand ownership', () => {
     expect(cockpitUnsubscribe).not.toHaveBeenCalled();
 
     await channelCall('connect');
+    expect(mocks.channel.connect).toHaveBeenCalledTimes(1);
     const buffer = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null, viewStartHz: 14_012_345, viewEndHz: 14_098_765, pixels: new Uint8Array([3, 17, 91, 205, 254]) });
     mocks.channel.fire(buffer);
     flushSync();
@@ -356,6 +357,7 @@ describe('LCD audio-FFT demand ownership', () => {
     onTestFinished(() => { if (scope) return unmount(scope); });
     flushSync();
     await channelCall('connect');
+    expect(mocks.channel.connect).toHaveBeenCalledTimes(1);
     expect(presentationResources.snapshot('audio-fft').demand).toBe(2);
     expect(mocks.getChannel).toHaveBeenCalledExactlyOnceWith('scope');
     expect(mocks.channel.connect).toHaveBeenCalledExactlyOnceWith('/api/v1/scope');
@@ -396,6 +398,7 @@ describe('LCD audio-FFT demand ownership', () => {
     await unmount(scope);
     scope = undefined;
     await channelCall('disconnect');
+    expect(mocks.channel.disconnect).toHaveBeenCalledTimes(1);
     expect(presentationResources.snapshot('audio-fft').demand).toBe(0);
     expect(mocks.channel.binaryHandlerCount()).toBe(0);
     expect(mocks.channel.stateHandlerCount()).toBe(0);
