@@ -67,12 +67,14 @@ from rigplane.commands import (
     build_civ_frame,
 )
 from rigplane.core import serial_open
+from rigplane.core.acquisition_scheduler import AcquisitionScheduler
 from rigplane.core.types import bcd_decode, bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
     SourceMetadata,
 )
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.serial import CivSerialFake
@@ -85,6 +87,33 @@ from testkit.test_g7250_session_wire import (
 )
 
 _CIV_ADDR = 0xA0  # G7250 CI-V address (rigs/g7250.toml, MOR-4436)
+
+#: Past any real ``time.monotonic()`` the scheduler stamped, so cadence
+#: groups are due on the virtual clock from the first step (the same
+#: constant tests/test_mor5004_selected_vfo_fallback.py uses).
+_POLL_CLOCK_START = 1_000_000_000.0
+
+
+async def _drive_cadence_poll(poller: RadioPoller, scheduler: object) -> None:
+    """Queue the cadence poll the freshness tick emits and drain it.
+
+    MOR-5171: with ``readback = "selected_unselected"`` the retention
+    bootstrap commits the active VFO's freq/mode only once BOTH the active
+    and the unselected pairs are observed in one coherence window, so a
+    skipped connect policy leaves main.freqHz empty until the cadence poll
+    of the profile-declared unselected pair (25 01 / 26 01) completes it.
+    The harness runs no StateFreshnessService.tick, so the test queues the
+    same requests with ``due_requests`` and drains them through the
+    production ``_send_query()`` pass — the shape
+    tests/test_mor5004_selected_vfo_fallback.py::_run_gate uses. The
+    virtual clock starts past any real time stamp, so every cadence group
+    is due on the first call and nothing expires during the test.
+    """
+    clock = VirtualClock(start=_POLL_CLOCK_START)
+    for _ in range(3):
+        scheduler.due_requests(now=clock.now)  # type: ignore[attr-defined]
+        await poller._send_query()
+        await asyncio.sleep(0)
 
 
 def _half_up(numerator: int, denominator: int) -> int:
@@ -585,7 +614,7 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
     assertion and the no-``05`` assertion below both fail there, while
     the served readback alone would stay green.
     """
-    async with _station(monkeypatch) as (web, _radio, fake, entries, executed, poller):
+    async with _station(monkeypatch) as (web, radio, fake, entries, executed, poller):
         host, port = _addr(web)
         status, result = await _request(
             web, "http", "set_freq", {"freq": 7_280_000, "receiver": 0}
@@ -606,5 +635,125 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         assert not any(frame.command == 0x05 for frame in fake.commands)
 
         await poller._send_query()
+        # MOR-5171: the post-write readback above observes the ACTIVE side
+        # only; with readback = "selected_unselected" the retention
+        # bootstrap holds it pending until the unselected pair (25 01 /
+        # 26 01) is observed too. Production observes it through the
+        # profile-declared cadence poll — run that poll here. The
+        # assertions below are unchanged: this only runs more of the
+        # production path, never weakens what they pin.
+        scheduler = radio._acquisition_scheduler  # noqa: SLF001
+        assert isinstance(scheduler, AcquisitionScheduler)
+        await _drive_cadence_poll(poller, scheduler)
         state = await _wait_served(host, port, ("main", "freqHz"), 7_280_000)
         assert state["main"]["freqHz"] == 7_280_000
+
+
+# ── MOR-5171: a skipped connect policy does not leave main.freqHz empty ──
+# With readback = "selected_unselected" every 03/04/25/26 answer goes
+# through the retention bootstrap, which publishes the active VFO's
+# freq/mode only once BOTH pairs are observed in one coherence window. The
+# connect policy's SelectVfo("A") seeds the bootstrap — but the policy
+# skips for real reasons (read_only, rf_not_confirmed_rx, ...). The
+# profile-declared cadence poll of the unselected pair then completes it:
+# IC-7300 declares it (rigs/ic7300.toml polling_only) and G7250 declares
+# it since MOR-5171. Parametrized over the shipped applicable profiles;
+# IC-705 stays out because its has_lan/has_wifi profile was never
+# exercised on this serial harness.
+
+_POLL_MODELS = (
+    # (model, served main.freqHz, served main.mode) — the fake's selected VFO.
+    ("G7250", 7_138_000, "LSB"),
+    ("IC-7300", 14_074_000, "USB"),
+)
+
+
+@contextlib.asynccontextmanager
+async def _civ_station(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> AsyncIterator[tuple[WebServer, Any, CivSerialFake, RadioPoller]]:
+    """The ``_station`` shape above, parametrized by model over the shipped
+    profiles: the shared ``CivSerialFake`` (for the G7250 the operator-
+    register overlay, which inherits the shared fake's 25 01 / 26 01 GET
+    answers and its 07 00/01 ACK), the CLI-built radio, a real WebServer
+    and the poller — no command consumer, this test only polls."""
+    if model == "G7250":
+        fake: CivSerialFake = _G7250OperatorFake()
+    else:
+        fake = CivSerialFake(model=model)
+
+    async def opener(*, url: str, baudrate: int, **kw: Any) -> Any:
+        return await fake.opener(url=url, baudrate=baudrate, **kw)
+
+    monkeypatch.setattr(serial_open, "_open_with_idle_lines", opener)
+    args = _build_parser().parse_args(
+        ["--model", model, "--serial-port", _DEVICE, "status"]
+    )
+    radio = create_radio(await _build_backend_config(args))
+    radio._civ_get_timeout = _ANSWER_WINDOW_S
+    radio._civ_min_interval = 0.0  # no hardware pacing sleep (MOR-4075)
+    radio._enumerate_serial_ports_fn = lambda: []  # no OS port enumeration
+    await asyncio.wait_for(radio.connect(), 30)
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    poller = RadioPoller(radio, web.command_queue, state_store=web.command_state_store)
+    web.command_state_store.apply_current(
+        Observation(
+            path=FieldPath.global_("tx_state", "ptt"),
+            value=False,
+            source=SourceMetadata(source="test", provider="tests"),
+            timestamp_monotonic=asyncio.get_running_loop().time(),
+            max_age=60,
+        )
+    )
+    web._server = await asyncio.start_server(web._accept_client, "127.0.0.1", 0)
+    try:
+        yield web, radio, fake, poller
+    finally:
+        web._server.close()
+        await web._server.wait_closed()
+        web._server = None
+        tasks = tuple(web._client_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await radio.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,freq_hz,mode_name", _POLL_MODELS)
+async def test_skipped_connect_policy_main_freqhz_appears_after_polling(
+    monkeypatch: pytest.MonkeyPatch, model: str, freq_hz: int, mode_name: str
+) -> None:
+    """read_only skips the connect policy; the cadence poll then publishes.
+
+    Same real skip reason the neighbouring
+    tests/test_radio_poller_tx_interlock.py refusal cases drive. Before
+    MOR-5171 the G7250 leg never completed the retention bootstrap (no
+    unselected polling declared, and the shared fake NAKed 25 01 / 26 01),
+    so main.freqHz stayed empty forever after the skip.
+    """
+    async with _civ_station(monkeypatch, model) as (web, radio, fake, poller):
+        host, port = _addr(web)
+        await poller.select_vfo_a_on_connect(read_only=True)
+        state = await _http_state(host, port)
+        assert not state["main"].get("freqHz")
+        sent_before_polling = len(fake.commands)
+
+        scheduler = radio._acquisition_scheduler  # noqa: SLF001
+        assert isinstance(scheduler, AcquisitionScheduler)
+        await _drive_cadence_poll(poller, scheduler)
+
+        # No VFO selection went out after the skip: polling never selects —
+        # the unselected pair rides the plain 25 01 / 26 01 GETs.
+        sent = fake.commands[sent_before_polling:]
+        assert not any(frame.command == 0x07 for frame in sent)
+        assert any(
+            frame.command == 0x25 and bytes(frame.data) == b"\x01" for frame in sent
+        )
+        assert any(
+            frame.command == 0x26 and bytes(frame.data) == b"\x01" for frame in sent
+        )
+
+        state = await _wait_served(host, port, ("main", "freqHz"), freq_hz)
+        assert state["main"]["mode"] == mode_name

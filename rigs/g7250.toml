@@ -192,6 +192,17 @@ meter_coalescing_window_seconds = 0.25
 polling_only = [
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
+    # MOR-5171: the unselected pair mirrors rigs/ic7300.toml's polling_only
+    # (its :196-197). Both GETs answered LIVE G7250 2026-11-09 (MOR-4352) —
+    # see [commands] get_unselected_freq / get_unselected_mode and the
+    # readback note under [vfo]. With readback = "selected_unselected" the
+    # retention bootstrap holds every 03/04/25/26 answer pending until BOTH
+    # the active and the unselected freq_hz and mode are observed; without
+    # these polls a skipped connect policy (read_only / rf_not_confirmed_rx /
+    # ...) leaves main.freqHz empty forever. The IC-7300 carries the same
+    # two lines for the same reason.
+    "receiver.main.unselected.freq_mode.freq_hz",
+    "receiver.main.unselected.freq_mode.mode",
     "receiver.main.operator_controls.att",
     "receiver.main.operator_controls.af_level",
     "receiver.main.operator_controls.rf_gain",
@@ -370,8 +381,6 @@ readback = "selected_unselected"  # LIVE G7250 2026-11-09 (MOR-4352): 25/26 00/0
 # carries.
 main_select = [0x00]  # 07 00 selects VFO A — Reference Rev 1.2 Table 1-3 / page 3
 sub_select  = [0x01]  # 07 01 selects VFO B — Reference Rev 1.2 Table 1-3 / page 3
-swap_ab     = [0xB0]  # 07 B0 swaps VFO A↔B — Reference Rev 1.2 Table 1-3 / page 3
-equal_ab    = [0xA0]  # 07 A0 equalizes VFO A=B — Reference Rev 1.2 Table 1-3 / page 3
 
 # Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-3 / page 3:
 # selected-VFO ATT read 11 A, write only A=00 OFF or 20 ON; any other

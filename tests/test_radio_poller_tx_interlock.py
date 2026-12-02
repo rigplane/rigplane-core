@@ -935,6 +935,9 @@ _CONNECT_APPLICABLE_MODELS = ("G7250", "IC-7300", "IC-705")
 _CONNECT_INAPPLICABLE_MODELS = ("X6100", "X6200", "TX-500")
 
 
+@pytest.mark.realtime(
+    reason="the connect policy stamps its start with the poller's own real clock; same as the sibling connect tests"
+)
 @pytest.mark.parametrize("model", _CONNECT_APPLICABLE_MODELS)
 async def test_shipped_applicable_profile_connect_selects_vfo_a(
     model: str,
@@ -949,6 +952,9 @@ async def test_shipped_applicable_profile_connect_selects_vfo_a(
     assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
 
 
+@pytest.mark.realtime(
+    reason="the connect policy stamps its start with the poller's own real clock; same as the sibling connect tests"
+)
 @pytest.mark.parametrize("model", _CONNECT_INAPPLICABLE_MODELS)
 async def test_shipped_inapplicable_profile_connect_stays_skipped(
     model: str,
@@ -967,8 +973,7 @@ async def test_shipped_inapplicable_profile_connect_stays_skipped(
     assert radio.wire.sent_frames == []
     assert str(FieldPath.active_slot("0")) not in store.snapshot().as_dict()
     assert [
-        (event.kind, event.details.get("reason"))
-        for event in diagnostics.events()
+        (event.kind, event.details.get("reason")) for event in diagnostics.events()
     ] == [("vfo_connect_skipped", "inapplicable_profile")]
 
 

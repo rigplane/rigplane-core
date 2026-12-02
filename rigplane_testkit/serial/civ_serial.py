@@ -325,6 +325,14 @@ class CivSerialFake:
         self._mode = mode
         self._data_mode = 0
         self._filter_width = filter_width
+        # MOR-5171: the unselected VFO's A/B-style state, kept separate from
+        # the selected VFO's exactly like a real radio's two registers — the
+        # 25 01 / 26 01 GETs answer from it. It starts equal to the selected
+        # side; test setup moves it through the property setters below.
+        self._unselected_frequency_hz = frequency_hz
+        self._unselected_mode = mode
+        self._unselected_data_mode = 0
+        self._unselected_filter_width = filter_width
         self._ptt = False
         self._s_meter = s_meter
 
@@ -507,6 +515,29 @@ class CivSerialFake:
     @property
     def filter_width(self) -> int:
         return self._filter_width
+
+    @property
+    def unselected_frequency_hz(self) -> int:
+        """The unselected VFO's frequency, answered by the ``25 01`` GET."""
+        return self._unselected_frequency_hz
+
+    @unselected_frequency_hz.setter
+    def unselected_frequency_hz(self, value: int) -> None:
+        self._unselected_frequency_hz = int(value)
+
+    @property
+    def unselected_mode(self) -> int:
+        """The unselected VFO's mode byte, answered by the ``26 01`` GET."""
+        return self._unselected_mode
+
+    @unselected_mode.setter
+    def unselected_mode(self, value: int) -> None:
+        self._unselected_mode = int(value)
+
+    @property
+    def unselected_filter_width(self) -> int:
+        """The unselected VFO's filter number, answered by the ``26 01`` GET."""
+        return self._unselected_filter_width
 
     @property
     def ptt(self) -> bool:
@@ -845,6 +876,12 @@ class CivSerialFake:
                 _CMD_VFO,
                 data=bytes([_SUB_SELECTED_RECEIVER, 0x00]),
             )
+        if cmd == _CMD_VFO and parsed.data in (b"\x00", b"\x01"):
+            # MOR-5171: 07 00/01 select VFO A/B — a SET the radio ACKs with
+            # FB, never a read (LIVE G7250 2026-11-09; rigs/g7250.toml
+            # [commands] set_vfo). The selection is not modelled: the 25/26
+            # reads below serve the selected and unselected registers as-is.
+            return self._ack()
         if cmd == _CMD_FREQ_GET and not parsed.data:
             return build_civ_frame(
                 CONTROLLER_ADDR,
@@ -859,12 +896,39 @@ class CivSerialFake:
                 _CMD_SEL_FREQ_GET,
                 data=b"\x00" + bcd_encode(self._frequency_hz),
             )
+        if cmd == _CMD_SEL_FREQ_GET and parsed.data == b"\x01":
+            # MOR-5171: the unselected VFO's frequency GET (25 01), served
+            # from its own register like the real radio (LIVE G7250
+            # 2026-11-09: both selectors answered; rigs/g7250.toml
+            # [commands] get_unselected_freq).
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SEL_FREQ_GET,
+                data=b"\x01" + bcd_encode(self._unselected_frequency_hz),
+            )
         if cmd == _CMD_SEL_MODE and parsed.data == b"\x00":
             return build_civ_frame(
                 CONTROLLER_ADDR,
                 self._civ_addr,
                 _CMD_SEL_MODE,
                 data=bytes([0x00, self._mode, self._data_mode, self._filter_width]),
+            )
+        if cmd == _CMD_SEL_MODE and parsed.data == b"\x01":
+            # MOR-5171: the unselected VFO's mode/DATA/filter GET (26 01) —
+            # same LIVE evidence and profile keys as 25 01 above.
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SEL_MODE,
+                data=bytes(
+                    [
+                        0x01,
+                        self._unselected_mode,
+                        self._unselected_data_mode,
+                        self._unselected_filter_width,
+                    ]
+                ),
             )
         if cmd == _CMD_SEL_MODE and self._accepts_selected_mode:
             if len(parsed.data) == 4 and parsed.data[0] == 0:
