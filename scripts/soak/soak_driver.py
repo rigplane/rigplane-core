@@ -1206,6 +1206,7 @@ async def _start_simulator_stack(
     enable_audio: bool = True,
     capture_civ_frames: bool = False,
     refused_civ_commands: Iterable[tuple[int, int | None]] = (),
+    substream_discovery: str = "i_am_here",
 ) -> _SimulatorStack:
     """The `rigplane web` stack against the simulator.
 
@@ -1226,6 +1227,7 @@ async def _start_simulator_stack(
         stateful_ptt=managed_tx,
         dual_receiver=dual_receiver,
         capture_civ_frames=capture_civ_frames,
+        substream_discovery=substream_discovery,  # type: ignore[arg-type]
     )
     if profile.expected_identity_ids:
         sim.model_id = bytes.fromhex(profile.expected_identity_ids[0])

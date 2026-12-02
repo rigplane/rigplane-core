@@ -955,6 +955,16 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 transport,
                 rx_codec=self.audio_codec,
                 rx_sample_rate=self.audio_sample_rate,
+                # MOR-5193: keep the client's audio channel alive the way the
+                # documented wfview client does — silence audio DATA frames
+                # at the audio cadence whenever no real TX flows. Shared for
+                # every LAN radio (no per-radio branch): genuine Icom
+                # firmware sees exactly the reference client's traffic, and
+                # wfview-protocol servers (Xiegu G7250 "wfview mode") get the
+                # client audio flow their RX stream timeout requires.
+                tx_codec=getattr(self, "_audio_tx_codec", None),
+                tx_sample_rate=getattr(self, "_audio_tx_sample_rate", 48000),
+                tx_keepalive=True,
             )
             logger.info("Audio transport connected on port %d", self._audio_port)
 

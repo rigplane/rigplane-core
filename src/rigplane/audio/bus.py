@@ -323,6 +323,10 @@ class AudioBus:
         self._rx_active = False
         self._lock = asyncio.Lock()
         self._last_rx_frame_monotonic: float | None = None
+        # Monotonic count of heartbeat-stamping RX frames (MOR-5193): the
+        # audio-silence repair closes an episode only on a SUSTAINED flow —
+        # a count delta, not one isolated heartbeat.
+        self._rx_frame_count: int = 0
         # Named RX tap stages (MOR-565): the bus hosts ``rx.pcm`` — a passive
         # observer of radio-native frames, fed alongside (never instead of)
         # the subscriber fan-out. Local-only, no telemetry (open-core).
@@ -343,11 +347,22 @@ class AudioBus:
         return self._last_rx_frame_monotonic
 
     @property
+    def rx_frame_count(self) -> int:
+        """Count of real (non-concealed) RX packets that stamped the heartbeat.
+
+        Grows monotonically with the heartbeat (MOR-5193); a repair episode
+        compares deltas of this counter, so a single trickle frame cannot
+        pass as recovered audio.
+        """
+        return self._rx_frame_count
+
+    @property
     def stats(self) -> dict[str, Any]:
         stats: dict[str, Any] = {
             "rx_active": self._rx_active,
             "subscriber_count": len(self._subscribers),
             "last_rx_frame_monotonic": self._last_rx_frame_monotonic,
+            "rx_frame_count": self._rx_frame_count,
             "subscribers": [s.stats for s in self._subscribers],
         }
         if self._rx_stats is not None:
@@ -376,6 +391,7 @@ class AudioBus:
     def _on_opus_packet(self, packet: "AudioPacket | None") -> None:
         """Internal callback — distributes packet to all active subscribers."""
         if packet is not None and not packet.concealed:
+            self._rx_frame_count += 1
             arrived = packet.received_at
             if arrived is None:
                 arrived = self._monotonic()

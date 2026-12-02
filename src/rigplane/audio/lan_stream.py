@@ -42,6 +42,17 @@ MAX_AUDIO_PAYLOAD = 1364
 # RX ident for 0xa0-length frames
 RX_IDENT_0xA0 = 0x9781
 
+#: Client audio-channel keepalive cadence (MOR-5193): one silence audio
+#: DATA frame per audio frame period while the stream is open and no real
+#: TX audio is flowing. This mirrors the documented wfview client behaviour
+#: ("both ends of the audio connection (wfview and radio) are sending
+#: around 1 KB packets EVERY 20ms" — wfview forum, used as a behavioural
+#: reference only): a wfview-protocol audio server (the Xiegu G7250's
+#: "wfview mode") stops the RX stream a few seconds after the client's
+#: last audio DATA frame, while genuine Icom firmware keeps the stream
+#: session-scoped and is equally content with this traffic.
+TX_KEEPALIVE_PERIOD_S = 0.020
+
 #: Ident marking locally-framed (synthetic, non-LAN-wire) AudioPackets.
 #:
 #: USB-codec backends (Icom serial base, Yaesu CAT) capture PCM from the OS
@@ -644,6 +655,16 @@ class AudioStream:
         transport: Connected IcomTransport for the audio port.
         rx_codec: Negotiated RX codec for time-based LAN playout.
         rx_sample_rate: Negotiated RX sample rate in Hz.
+        tx_codec: Negotiated TX codec, used to size the silence keepalive
+            payload (falls back to ``rx_codec`` when unset).
+        tx_sample_rate: Negotiated TX sample rate in Hz.
+        tx_keepalive: When True, stream silence audio DATA frames at the
+            audio cadence whenever the stream is open and no real TX frame
+            was sent within the period (MOR-5193 — see
+            ``TX_KEEPALIVE_PERIOD_S``). Off by default so bare
+            ``AudioStream(transport)`` test constructions keep their exact
+            packet-for-packet behaviour; the single production construction
+            site (the runtime audio mixin) enables it for every LAN radio.
 
     Example::
 
@@ -660,6 +681,9 @@ class AudioStream:
         *,
         rx_codec: AudioCodec | None = None,
         rx_sample_rate: int = 48000,
+        tx_codec: AudioCodec | None = None,
+        tx_sample_rate: int = 48000,
+        tx_keepalive: bool = False,
     ) -> None:
         if rx_codec is not None and rx_sample_rate <= 0:
             raise ValueError("RX sample rate must be positive")
@@ -672,6 +696,15 @@ class AudioStream:
         self._jitter_depth = jitter_depth
         self._rx_codec = rx_codec
         self._rx_sample_rate = rx_sample_rate
+        self._tx_codec = tx_codec
+        self._tx_sample_rate = tx_sample_rate
+        self._tx_keepalive = tx_keepalive
+        self._tx_keepalive_task: asyncio.Task[None] | None = None
+        # Keepalive-only stamp: real TX frames keep stamping
+        # ``_last_tx_frame_monotonic`` (the audio-repair TX gate reads that
+        # one); keepalive frames must NOT mark the stream as transmitting.
+        self._last_tx_keepalive_monotonic: float | None = None
+        self._tx_keepalive_frames_sent = 0
         self._jitter_buffer: JitterBuffer | _RxPlayoutBuffer | None = None
         self._playout_timer: asyncio.TimerHandle | None = None
         self._packet_duration_ms = 20.0
@@ -860,6 +893,7 @@ class AudioStream:
         self._rx_callback = callback
         self._state = AudioState.RECEIVING
         self._rx_task = asyncio.create_task(self._rx_loop())
+        self._start_tx_keepalive()
         logger.info("Audio RX started (jitter_depth=%d)", depth)
 
     async def stop_rx(self) -> None:
@@ -875,6 +909,7 @@ class AudioStream:
             return
         if self._state == AudioState.RECEIVING:
             self._state = AudioState.IDLE
+            await self._stop_tx_keepalive()
         if isinstance(self._jitter_buffer, _RxPlayoutBuffer):
             self._transport.set_audio_rx_callback(None)
         if self._playout_timer is not None:
@@ -985,6 +1020,7 @@ class AudioStream:
         self._tx_seq = 0
         self._tx_packets_sent = 0
         self._last_tx_frame_monotonic = None
+        self._start_tx_keepalive()
         logger.info("Audio TX started")
 
     @property
@@ -1038,7 +1074,93 @@ class AudioStream:
             self._state = AudioState.RECEIVING
         else:
             self._state = AudioState.IDLE
+            await self._stop_tx_keepalive()
         logger.info("Audio TX stopped")
+
+    # ------------------------------------------------------------------
+    # TX keepalive (MOR-5193)
+    # ------------------------------------------------------------------
+
+    def _start_tx_keepalive(self) -> None:
+        """Start the silence keepalive loop (idempotent, opt-in)."""
+        if not self._tx_keepalive:
+            return
+        task = self._tx_keepalive_task
+        if task is None or task.done():
+            self._tx_keepalive_task = asyncio.create_task(self._tx_keepalive_loop())
+
+    async def _stop_tx_keepalive(self) -> None:
+        """Stop the keepalive loop and retire its task (idempotent)."""
+        task = self._tx_keepalive_task
+        if task is None:
+            return
+        self._tx_keepalive_task = None
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+
+    def _tx_keepalive_payload(self) -> bytes:
+        """One silence frame in the negotiated TX format, capped to one packet."""
+        codec = self._tx_codec if self._tx_codec is not None else self._rx_codec
+        rate = self._tx_sample_rate or self._rx_sample_rate
+        frame_bytes = _PCM_FRAME_BYTES.get(codec, 0) if codec is not None else 0
+        if not frame_bytes:
+            # Opus or unknown: a header-only DATA frame still proves the
+            # client's audio channel is alive and is decodable-free.
+            return b""
+        size = int(rate * TX_KEEPALIVE_PERIOD_S) * frame_bytes
+        size = min(size, MAX_AUDIO_PAYLOAD // frame_bytes * frame_bytes)
+        if codec in (AudioCodec.ULAW_1CH, AudioCodec.ULAW_2CH):
+            return b"\xff" * size
+        if codec in (AudioCodec.PCM_1CH_8BIT, AudioCodec.PCM_2CH_8BIT):
+            return b"\x80" * size
+        return b"\x00" * size
+
+    async def _tx_keepalive_loop(self) -> None:
+        """Send a silence audio DATA frame per period while the stream is open.
+
+        Suppressed whenever a real TX frame (``push_tx``) or a keepalive
+        frame went out within the period, so a transmitting client sends no
+        duplicates. Runs on the loop clock so virtual-clock tests drive it.
+        """
+        try:
+            while self._state is not AudioState.IDLE:
+                await asyncio.sleep(TX_KEEPALIVE_PERIOD_S)
+                now = asyncio.get_running_loop().time()
+                last = self._last_tx_frame_monotonic or 0.0
+                last = max(last, self._last_tx_keepalive_monotonic or 0.0)
+                if now - last < TX_KEEPALIVE_PERIOD_S:
+                    continue
+                pkt = build_audio_packet(
+                    self._tx_keepalive_payload(),
+                    sender_id=self._transport.my_id,
+                    receiver_id=self._transport.remote_id,
+                    send_seq=self._tx_seq,
+                )
+                try:
+                    await self._transport.send_tracked(pkt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # Teardown race: the socket is going away under us; the
+                    # stream state machine owns the retry, so just stop.
+                    logger.debug("audio-tx-keepalive: send failed", exc_info=True)
+                    return
+                self._tx_seq = (self._tx_seq + 1) & 0xFFFF
+                self._last_tx_keepalive_monotonic = now
+                self._tx_keepalive_frames_sent += 1
+                if self._tx_keepalive_frames_sent % 500 == 1:
+                    logger.debug(
+                        "audio-tx-keepalive: sent #%d (send_seq=%d)",
+                        self._tx_keepalive_frames_sent,
+                        self._tx_seq,
+                    )
+        except asyncio.CancelledError:
+            pass
 
 
 # ------------------------------------------------------------------

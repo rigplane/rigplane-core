@@ -1301,6 +1301,17 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
                     assert packet is not None and not packet.concealed
             assert bus.last_rx_frame_monotonic != heartbeat_before_death
             assert session.state is AudioSessionState.RECOVERING
+            # MOR-5193: the episode re-opens only on a SUSTAINED flow — the
+            # five routed frames above prove ingress reaches the bus, but the
+            # count delta must reach _LAN_AUDIO_SILENCE_SUSTAINED_FRAMES.
+            for seq in range(30):
+                bus._on_opus_packet(
+                    AudioPacket(
+                        ident=first_frame.ident,
+                        send_seq=0x100 + seq,
+                        data=first_frame.data,
+                    )
+                )
             # The real watchdog is disabled above. Observe the fresh
             # heartbeat before advancing to a later silence decision:
             # RECOVERING handles rx_resumed, not another rx_silent edge.

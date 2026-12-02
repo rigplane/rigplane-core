@@ -392,6 +392,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     # the attempts (1 s before attempt 2, 2 s before attempt 3).
     _LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS: int = 3
     _LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S: tuple[float, ...] = (1.0, 2.0)
+    # MOR-5193: a repair episode closes (and a spent episode re-opens) only
+    # on a SUSTAINED RX flow — at least this many real frames since the
+    # episode's reference point — never on one isolated heartbeat. At the
+    # LAN cadences (50-150 packets/s) this is a few hundred milliseconds of
+    # real audio; a trickle of isolated packets can never reach it.
+    _LAN_AUDIO_SILENCE_SUSTAINED_FRAMES: int = 25
 
     # The identity read is information only (MOR-4382): when the radio does
     # not answer, it is asked again after these delays, then left alone.
@@ -644,11 +650,21 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._audio_silence_repair_episode_epoch: int | None = None
         self._audio_silence_repair_episode_start_heartbeat: float | None = None
         self._audio_silence_repair_baseline_heartbeat: float | None = None
+        # Frame-count companions of the heartbeat markers (MOR-5193): the
+        # episode closes/re-opens only on a sustained flow, measured as a
+        # ``AudioBus.rx_frame_count`` delta against these references.
+        self._audio_silence_repair_episode_start_frames: int | None = None
+        self._audio_silence_repair_baseline_frames: int | None = None
         # Monotonic time the last repair-round teardown completed (MOR-3401
         # r3): the teardown itself flushes jitter-buffered pre-death frames
         # into the bus, so only heartbeats NEWER than this prove audio
         # really flows again.
         self._audio_silence_repair_teardown_completed: float | None = None
+        self._audio_silence_repair_teardown_frames: int | None = None
+        # Per-round attempt cap (MOR-5193): a dead wire (audio socket open,
+        # zero inbound datagrams) shrinks the episode budget to ONE re-open
+        # before FAILED — the sender is gone, local rebuilds cannot help.
+        self._audio_silence_repair_cap: int = self._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
         self._scope_assembler: ScopeAssembler = ScopeAssembler()
         self._scope_callback: Callable[[ScopeFrame], Any] | None = None
         # MOR-2222: last scope-display mode published from the waveform
@@ -1558,9 +1574,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         at 3 attempts with one FAILED instead of looping forever. A second
         ``rx_silent`` while the task runs schedules nothing.
         An explicit client ``rx_reopened`` starts a fresh episode too.
-        ``rx_resumed`` is itself frame-based so it still ends the episode,
-        but only once its repair task is done: a stray resumed edge (e.g. a
-        buffered frame landing mid-repair) must not fund an extra round.
+        ``rx_resumed`` is itself frame-based, but since MOR-5193 it ends
+        the episode only on a SUSTAINED flow
+        (``_LAN_AUDIO_SILENCE_SUSTAINED_FRAMES`` since the settled
+        baseline): an isolated trickle frame emits the edge yet must not
+        refund the budget. The task-done guard stands too: a stray resumed
+        edge (e.g. a buffered frame landing mid-repair) must not fund an
+        extra round.
         Non-LAN backends never schedule: serial Icom inherits this listener
         but owns USB audio (``backend_id`` ``"icom_serial"``), while Yaesu
         and rigctld are separate classes outside this path entirely.
@@ -1569,7 +1589,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if reason in ("rx_resumed", "rx_reopened"):
             task = self._audio_silence_repair_task
             if task is None or task.done():
-                self._reset_audio_silence_repair_episode()
+                # MOR-5193: ``rx_resumed`` is emitted on ONE fresh frame —
+                # an isolated trickle packet must not close the episode and
+                # refund the budget. Only a sustained flow since the settled
+                # baseline does. An explicit client ``rx_reopened`` is a
+                # demand action and resets immediately.
+                if reason == "rx_reopened" or self._silence_repair_sustained_audio(
+                    self._audio_silence_repair_baseline_frames
+                ):
+                    self._reset_audio_silence_repair_episode()
             return
         if reason != "rx_silent":
             return
@@ -1583,9 +1611,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if task is not None and not task.done():
             return
         heartbeat = self._silence_repair_rx_heartbeat()
-        frames_since_settled = (
-            heartbeat is not None
-            and heartbeat != self._audio_silence_repair_baseline_heartbeat
+        # MOR-5193: a new episode (fresh budget) requires a SUSTAINED flow
+        # since the settled baseline — isolated trickle frames keep the old
+        # episode and its spent budget.
+        frames_since_settled = self._silence_repair_sustained_audio(
+            self._audio_silence_repair_baseline_frames
         )
         epoch_moved = self._civ_epoch != self._audio_silence_repair_episode_epoch
         if (
@@ -1597,6 +1627,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._audio_silence_repair_episode_epoch = self._civ_epoch
             self._audio_silence_repair_episode_start_heartbeat = heartbeat
             self._audio_silence_repair_baseline_heartbeat = heartbeat
+            frames = self._silence_repair_rx_frame_count()
+            self._audio_silence_repair_episode_start_frames = frames
+            self._audio_silence_repair_baseline_frames = frames
         if self._silence_repair_budget_spent():
             return
         if not self._silence_repair_episode_current(
@@ -1637,7 +1670,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         heartbeat = self._silence_repair_rx_heartbeat()
         self._audio_silence_repair_episode_start_heartbeat = heartbeat
         self._audio_silence_repair_baseline_heartbeat = heartbeat
+        frames = self._silence_repair_rx_frame_count()
+        self._audio_silence_repair_episode_start_frames = frames
+        self._audio_silence_repair_baseline_frames = frames
         self._audio_silence_repair_teardown_completed = None
+        self._audio_silence_repair_teardown_frames = None
+        self._audio_silence_repair_cap = self._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
 
     def _start_audio_silence_repair(self) -> asyncio.Task[None]:
         task = asyncio.get_running_loop().create_task(
@@ -1662,15 +1700,64 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return None
         return session._bus.last_rx_frame_monotonic
 
+    def _silence_repair_rx_frame_count(self) -> int | None:
+        """Bus count of heartbeat-stamping RX frames (MOR-5193).
+
+        Grows in lockstep with the heartbeat; None when the session is gone.
+        """
+        session = self._audio_session
+        if session is None:
+            return None
+        return session._bus.rx_frame_count
+
+    def _silence_repair_sustained_audio(self, reference_frames: int | None) -> bool:
+        """At least ``_LAN_AUDIO_SILENCE_SUSTAINED_FRAMES`` real RX frames
+        arrived since the reference count (MOR-5193).
+
+        This is the "sustained audio" bar every episode-closing path
+        applies: one isolated trickle frame moves the heartbeat but can
+        never reach the count delta, so it neither stops a running repair,
+        nor closes the episode, nor refunds a spent budget.
+        """
+        count = self._silence_repair_rx_frame_count()
+        if count is None:
+            return False
+        base = reference_frames or 0
+        return count - base >= self._LAN_AUDIO_SILENCE_SUSTAINED_FRAMES
+
+    def _silence_repair_wire_dead(self) -> bool:
+        """Audio socket open but completely silent: the sender stopped (MOR-5193).
+
+        True only when an audio transport is attached, its UDP endpoint is
+        alive (a closed/closing endpoint is a CLIENT-side socket death —
+        there a rebuild is the cure and keeps the full round budget), and
+        no datagram of any shape arrived within the session's own liveness
+        window. With the wire dead, one re-open handshake is the whole
+        episode budget; more local rebuilds cannot make the peer send.
+        """
+        from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
+
+        transport = getattr(self, "_audio_transport", None)
+        if transport is None:
+            return False
+        udp = getattr(transport, "_udp_transport", None)
+        if udp is None or udp.is_closing():
+            return False
+        stamp = transport.last_rx_datagram_monotonic
+        if stamp is None:
+            return False
+        return time.monotonic() - stamp >= RX_LIVENESS_TIMEOUT_S
+
     def _silence_repair_silence_over(self) -> bool:
-        """RX frames resumed and are still flowing: stop without teardown.
+        """RX frames resumed SUSTAINED and are still flowing: stop without teardown.
 
         Newer than the episode start is not enough — one buffered
         pre-death frame landing mid-task must not stop the repair. Only a heartbeat
         that is both newer than the last teardown completion and fresher
         than the session's own silence definition
         (``RX_LIVENESS_TIMEOUT_S``, the same threshold
-        ``AudioSession._check_liveness_locked`` applies) proves audio
+        ``AudioSession._check_liveness_locked`` applies), AND a sustained
+        frame count since the same reference (MOR-5193), proves audio
         really flows again.
         """
         from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
@@ -1679,12 +1766,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if heartbeat is None:
             return False
         reference = self._audio_silence_repair_episode_start_heartbeat
+        ref_frames = self._audio_silence_repair_episode_start_frames
         completed = self._audio_silence_repair_teardown_completed
         if completed is not None and (reference is None or completed > reference):
             reference = completed
+            ref_frames = self._audio_silence_repair_teardown_frames
         if reference is None or heartbeat <= reference:
             return False
-        return asyncio.get_running_loop().time() - heartbeat < RX_LIVENESS_TIMEOUT_S
+        if asyncio.get_running_loop().time() - heartbeat >= RX_LIVENESS_TIMEOUT_S:
+            return False
+        return self._silence_repair_sustained_audio(ref_frames)
 
     def _silence_repair_preconditions_ok(
         self, civ_epoch: int, owner_stop_epoch: int
@@ -1741,9 +1832,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         )
 
     def _silence_repair_budget_spent(self) -> bool:
-        """This silence episode already used every repair attempt."""
+        """This silence episode already used every repair attempt.
+
+        The cap is per-round (``_audio_silence_repair_cap``): the default
+        ``_LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS`` rounds, or ONE round on a
+        dead wire (MOR-5193 — the sender stopped, one re-open then FAILED).
+        """
         attempts = self._audio_silence_repair_attempts
-        return attempts >= self._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
+        return attempts >= self._audio_silence_repair_cap
 
     def _silence_repair_backoff_s(self) -> float:
         """Backoff before the next retry (1 s, then 2 s)."""
@@ -1759,7 +1855,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Up to ``_LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS`` teardown → ensure →
         reestablish rounds (the phase-1 positive-control path, serialized on
         ``_audio_ensure_lock`` inside ``_ensure_audio_transport``), with the
-        ``_LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S`` sleeps between rounds. Every
+        ``_LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S`` sleeps between rounds. When
+        the wire is dead (audio socket open, zero inbound datagrams in the
+        liveness window — MOR-5193) the budget shrinks to ONE re-open:
+        the peer stopped sending, so local rebuilds past the first cannot
+        help and the episode goes straight to FAILED (Retry surface). Every
         precondition is re-checked after each await. Every round consumes
         one attempt. Re-establishing demand does NOT reset the budget:
         only real RX frames (or a new CI-V epoch) close the episode, so a
@@ -1775,7 +1875,18 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         from owner ``disconnect()`` propagates so the stop takes effect.
         """
         try:
-            while not self._silence_repair_budget_spent():
+            while True:
+                # MOR-5193: sample the wire BEFORE the budget decision. A
+                # dead wire (audio socket open, zero inbound datagrams in
+                # the liveness window) caps this episode at ONE re-open —
+                # the sender stopped, more local rebuilds cannot help.
+                self._audio_silence_repair_cap = (
+                    1
+                    if self._silence_repair_wire_dead()
+                    else self._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
+                )
+                if self._silence_repair_budget_spent():
+                    break
                 if self._audio_silence_repair_attempts:
                     await asyncio.sleep(self._silence_repair_backoff_s())
                 while self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
@@ -1804,6 +1915,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                             await self._teardown_audio_transport()
                             self._audio_silence_repair_teardown_completed = (
                                 asyncio.get_running_loop().time()
+                            )
+                            self._audio_silence_repair_teardown_frames = (
+                                self._silence_repair_rx_frame_count()
                             )
                             if not self._silence_repair_preconditions_ok(
                                 civ_epoch,
@@ -1882,6 +1996,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # the episode later — only post-task frames do.
             self._audio_silence_repair_baseline_heartbeat = (
                 self._silence_repair_rx_heartbeat()
+            )
+            self._audio_silence_repair_baseline_frames = (
+                self._silence_repair_rx_frame_count()
             )
             if self._audio_silence_repair_task is asyncio.current_task():
                 self._audio_silence_repair_task = None

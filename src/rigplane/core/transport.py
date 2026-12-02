@@ -237,6 +237,12 @@ class IcomTransport:
         self._audio_rx_callback: Callable[[bytes], None] | None = None
         self._raw_send = self._default_raw_send
         self.rx_packet_count: int = 0  # total packets received (incl. pings)
+        # Wire-level liveness (MOR-5193): stamp of the last inbound datagram
+        # of ANY shape (data, ping, retransmit — even a malformed one). Next
+        # to the frame-level heartbeat (decoded audio frames) this lets the
+        # audio repair tell "the sender stopped" (no datagrams) from "wedge
+        # in our decode path" (datagrams flow, no decodable frames).
+        self._last_rx_datagram_monotonic: float | None = None
         self._last_tracked_send: float = 0.0  # monotonic time of last tracked send
         # Consecutive UDP errors (Broken pipe etc.); reset to 0 on any
         # inbound datagram by _handle_packet.
@@ -891,10 +897,21 @@ class IcomTransport:
             offset += 4
         return [bytes(pkt)]
 
+    @property
+    def last_rx_datagram_monotonic(self) -> float | None:
+        """Monotonic stamp of the newest inbound datagram of any shape.
+
+        None until the first datagram arrives. Stamped for every datagram,
+        even one too short to parse: on the wire the peer is alive either
+        way (MOR-5193).
+        """
+        return self._last_rx_datagram_monotonic
+
     def _handle_packet(self, data: bytes) -> None:
         """Process an incoming UDP packet via dispatch table."""
         # Any inbound datagram proves the path works, so the error run is over.
         self._udp_error_count = 0
+        self._last_rx_datagram_monotonic = time.monotonic()
         if len(data) < HEADER_SIZE:
             return
         self.rx_packet_count += 1
