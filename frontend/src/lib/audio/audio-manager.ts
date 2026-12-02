@@ -303,9 +303,7 @@ class AudioManager {
     this._clearRxDiagnosticOverlay();
     this._lastRxResumeError = null;
     // A new RX session starts the silent-while-fed diff from scratch.
-    this._lastStatsReceivedFrames = null;
-    this._lastStatsScheduledFrames = null;
-    this._rxSilentWhileFed = false;
+    this._resetRxSilentWhileFed();
     // MOR-3753: an explicit stop clears a latched refusal — including the
     // no-op stop after a refusal already cleared the demand. Automatic
     // cleanup passes { automatic: true } and preserves the latch; it never
@@ -520,6 +518,9 @@ class AudioManager {
     if (this.rxHeldForTx) return;
     this.rxHeldForTx = true;
     this.rxPlayer.flush();
+    // MOR-4740: a frame counted but not yet scheduled at the press must not
+    // flag "silent while fed" against a sample taken during the hold.
+    this._resetRxSilentWhileFed();
   }
 
   /** End the TX hold; the player re-primes cleanly on the next frame. */
@@ -527,6 +528,18 @@ class AudioManager {
     if (!this.rxHeldForTx) return;
     this.rxHeldForTx = false;
     this.rxPlayer.flush();
+    // The hold flushed the schedule and dropped every frame that arrived
+    // during it: the silent-while-fed comparison restarts from scratch, so
+    // the hold/release boundary itself never raises the flag.
+    this._resetRxSilentWhileFed();
+  }
+
+  /** Restart the received/scheduled diff behind rxSilentWhileFed: no previous
+   *  sample, no latched episode. */
+  private _resetRxSilentWhileFed(): void {
+    this._lastStatsReceivedFrames = null;
+    this._lastStatsScheduledFrames = null;
+    this._rxSilentWhileFed = false;
   }
 
   /** A dead live socket under browser demand latches a fault per active
@@ -952,10 +965,12 @@ class AudioManager {
     // playback silent while fed (context 'interrupted', a frozen render
     // clock, …). Flag it in the uplink and warn once per episode; the
     // episode ends on the first interval where the schedule moves again
-    // (or frames stop arriving).
+    // (or frames stop arriving). Suppressed while a PTT hold drops RX frames
+    // before they reach the player — that silence is intentional; the
+    // comparison itself resets on hold and release (see _holdRxForTx).
     const receivedFrames = stats.playback?.receivedFrames ?? null;
     const scheduledFrames = stats.playback?.scheduledFrames ?? null;
-    const silentWhileFed = receivedFrames !== null && scheduledFrames !== null
+    const silentWhileFed = !this.rxHeldForTx && receivedFrames !== null && scheduledFrames !== null
       && this._lastStatsReceivedFrames !== null && this._lastStatsScheduledFrames !== null
       && receivedFrames > this._lastStatsReceivedFrames
       && scheduledFrames === this._lastStatsScheduledFrames;

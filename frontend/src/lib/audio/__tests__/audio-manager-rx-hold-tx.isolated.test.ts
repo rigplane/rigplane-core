@@ -550,5 +550,62 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
       await vi.advanceTimersByTimeAsync(1500);
       expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
     });
+
+    it('never flags rxSilentWhileFed while PTT holds RX or across the hold/release boundary', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { audioManager, socket } = await listening();
+      const origin = Date.now();
+      const advance = async (ms: number) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        ctx.currentTime = (Date.now() - origin) / 1000;
+      };
+
+      // Playing normally: the baseline sample, flag false.
+      feed(socket, 5);
+      await advance(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+
+      // A frame is counted but not scheduled (context interrupted), and PTT
+      // is pressed before the next stats tick. Without the hold reset this
+      // pre-press sample flags the first in-hold interval.
+      ctx.state = 'interrupted';
+      feed(socket, 1);
+      const starting = audioManager.startTx();
+      expect(await starting).toBeNull();
+      expect(audioManager.txEnabled).toBe(true);
+      await advance(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+      // Frames keep arriving on the socket during the hold (dropped before
+      // feed): still no flag — the silence is intentional.
+      feed(socket, 10);
+      await advance(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+
+      // Release while the context is STILL interrupted. Without the release
+      // reset the first post-release interval compares against the in-hold
+      // sample and flags the boundary itself.
+      audioManager.stopTx();
+      expect(audioManager.txEnabled).toBe(false);
+      feed(socket, 5);
+      await advance(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+      // The comparison restarts from scratch: a still-interrupted context is
+      // flagged only from the SECOND post-release interval — the detector
+      // itself keeps working after a hold.
+      feed(socket, 5);
+      await advance(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(true);
+      expect(warn.mock.calls.filter(([m]) => String(m).includes('rxSilentWhileFed')))
+        .toHaveLength(1);
+
+      // Recovery: the interruption ends, playback schedules again and the
+      // episode clears.
+      ctx.state = 'running';
+      feed(socket, 5);
+      expect(audible()).toBeGreaterThan(0);
+      feed(socket, 5);
+      await advance(1500);
+      expect(statsMessages(socket).at(-1)?.rxSilentWhileFed).toBe(false);
+    });
   });
 });
