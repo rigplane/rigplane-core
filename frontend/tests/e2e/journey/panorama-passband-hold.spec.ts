@@ -7,7 +7,8 @@ import { journeyPort, startJourneyServer } from './server-process';
 import { openPanorama } from './panorama-ready';
 import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
 import {
-  expectFollowWindowOnVfo, gateDiff, installSampler, missingLivePassband, passbandGaps, settlePassband, watchScopeFrames,
+  expectFollowWindowOnVfo, frameUnavailableNotRestored, gateDiff, installSampler, missingLivePassband, passbandGaps,
+  settlePassband, watchScopeFrames,
 } from './panorama-passband-probe';
 
 // ── MOR-4387 owner build-4, item 1: the passband overlay must not blink ──
@@ -41,6 +42,15 @@ async function expectPassbandHeld(
   // must be present throughout the transition, including the first live view.
   const missing = missingLivePassband(samples, fromT, toT);
   expect(missing, 'passband overlay missing from a live scope view').toBeUndefined();
+  // MOR-5192: a sample the product itself declares `frame-unavailable`
+  // (no scope frame for SCOPE_FRAME_SILENCE_MS — a frame gap a starved
+  // runner produces, not the stimulus) is "scope not live", so the line
+  // above does not hold its absent overlay against the view. That exclusion
+  // is honest only with this: the suspension must end at the very next
+  // sample with the overlay back. A suspension that outlives the window, or
+  // a live view after it that has not redrawn the overlay, fails here.
+  const notRestored = frameUnavailableNotRestored(samples, fromT, toT);
+  expect(notRestored, 'passband overlay not restored on the frame after a frame-unavailable suspension').toBeUndefined();
 }
 
 for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {

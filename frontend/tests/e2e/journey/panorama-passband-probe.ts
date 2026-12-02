@@ -100,13 +100,48 @@ export async function expectPassbandProbeReady(
   }), frameMode), { timeout: 30_000 }).toBe(true);
 }
 
+/**
+ * The product's own declaration that the scope is not live: the passband
+ * tuple is suspended for `frame-unavailable` (no frame for
+ * SCOPE_FRAME_SILENCE_MS). Such a sample is "scope not live" for the
+ * continuity oracle — the same class as a cleared sample plane — and is
+ * excluded only under `frameUnavailableNotRestored` below.
+ */
+export function scopeNotLive(sample: PassbandSample): boolean {
+  return sample.gates?.tupleState === 'unknown' && sample.gates.tupleReason === 'frame-unavailable';
+}
+
 /** The last sample before the window describes its initial state until the next sample. */
 export function missingLivePassband(samples: PassbandSample[], fromT: number, toT: number): PassbandSample | undefined {
   const first = samples.findIndex(sample => sample.t >= fromT);
   const start = first === -1 ? samples.length - 1
     : samples[first]?.t === fromT ? first : Math.max(0, first - 1);
   return samples.find((sample, index) => index >= start && sample.t <= toT
-    && !sample.overlay && sample.gates?.spanPositive !== false);
+    && !sample.overlay && sample.gates?.spanPositive !== false && !scopeNotLive(sample));
+}
+
+/**
+ * MOR-5192: the condition under which `missingLivePassband` may overlook a
+ * `frame-unavailable` sample. Every suspension inside [fromT, toT] — or
+ * still holding when the window opens — must end at the very next sample
+ * that is not itself suspended, with the overlay present. Returns the first
+ * suspended sample whose suspension does not: still holding at `toT`, or
+ * followed by a live sample (any other state, or `spanPositive` false) that
+ * has not redrawn the overlay.
+ */
+export function frameUnavailableNotRestored(samples: PassbandSample[], fromT: number, toT: number): PassbandSample | undefined {
+  const first = samples.findIndex(sample => sample.t >= fromT);
+  // The sample before the window describes the state entering it; nothing earlier is read.
+  const from = first === -1 ? samples.length - 1 : Math.max(0, first - 1);
+  let suspended: PassbandSample | undefined;
+  for (const sample of samples.slice(Math.max(0, from))) {
+    if (sample.t > toT) break;
+    if (scopeNotLive(sample) && !sample.overlay) { suspended ??= sample; continue; }
+    if (suspended === undefined) continue;
+    if (!sample.overlay) return suspended;
+    suspended = undefined;
+  }
+  return suspended;
 }
 
 /**

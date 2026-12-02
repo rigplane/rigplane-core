@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
-import { installSampler, stopSampler, missingLivePassband, paintedOutages, passbandGaps, passbandProbeReady, requireProbeStimulus } from '../../../../tests/e2e/journey/panorama-passband-probe';
+import {
+  frameUnavailableNotRestored, installSampler, missingLivePassband, paintedOutages, passbandGaps, passbandProbeReady,
+  requireProbeStimulus, stopSampler,
+} from '../../../../tests/e2e/journey/panorama-passband-probe';
 import type { ScopePassbandDiagnostics } from '../adapters/scope-passband-display';
 import { installPanoramaWorkProbe } from '../../../../tests/e2e/journey/panorama-ready';
 
@@ -119,20 +122,53 @@ describe('passband probe evidence', () => {
     expect(passbandProbeReady([current(0, 1), current(1, 0, 'dom')], 1)).toBe(false);
     expect(passbandProbeReady([current(0, 1), current(1, 1, 'dom')], 1)).toBe(true);
   });
+  const suspended = (t: number, kind: 'frame' | 'dom' = 'dom') => ({
+    ...sample(t, false, kind), state: 'unknown',
+    gates: {
+      tuneVisible: false, confirmed: true, freqHz: null, viewStartHz: 14_000_000, viewEndHz: 14_100_000,
+      inView: false, proportional: false, mode: 'LSB', widthHz: 2400, shiftHz: 0, tuple: false,
+      tupleState: 'unknown' as const, tupleFrameMode: null, tupleReason: 'frame-unavailable', tupleStale: false,
+      passbandHz: 0, spanPositive: true, overlay: false,
+    },
+  });
+  const retired = (t: number, kind: 'frame' | 'dom' = 'dom') => {
+    const { gates, ...rest } = suspended(t, kind);
+    return { ...rest, gates: { ...gates!, tupleReason: 'retired' } };
+  };
   it('detects a live absence carried into the interval when recovery is the next sample', () => {
-    const absent = {
-      ...sample(-5, false),
-      gates: {
-        tuneVisible: true, confirmed: true, freqHz: 14_050_000, viewStartHz: 14_000_000, viewEndHz: 14_100_000,
-        inView: true, proportional: false, mode: 'USB', widthHz: 2400, shiftHz: 0, tuple: false,
-        tupleState: 'unknown' as const, tupleFrameMode: null, tupleReason: 'frame-unavailable', tupleStale: false,
-        passbandHz: 0, spanPositive: true, overlay: false,
-      },
-    };
+    const absent = retired(-5);
     expect(missingLivePassband([sample(-10, false), absent, sample(200, true)], 0, 200)).toBe(absent);
     const offline = { ...absent, gates: { ...absent.gates, spanPositive: false } };
     expect(missingLivePassband([absent, offline, sample(200, true)], 0, 200)).toBeUndefined();
     expect(missingLivePassband([absent, sample(0, true)], 0, 200)).toBeUndefined();
+  });
+  it('MOR-5192: treats a frame-unavailable sample as scope not live only while the overlay is restored at the next sample', () => {
+    const hold = [sample(-10, true), suspended(-5), sample(100, true)];
+    expect(missingLivePassband(hold, 0, 200)).toBeUndefined();
+    expect(frameUnavailableNotRestored(hold, 0, 200)).toBeUndefined();
+    // DOM record plus the frames that painted the silent scope, then the restore.
+    const painted = [sample(-10, true), suspended(50), suspended(66, 'frame'), suspended(83, 'frame'), sample(100, true)];
+    expect(missingLivePassband(painted, 0, 200)).toBeUndefined();
+    expect(frameUnavailableNotRestored(painted, 0, 200)).toBeUndefined();
+    // A suspension entirely inside the window, restored by a DOM record and then a frame.
+    const inside = [sample(-10, true), sample(40, true), suspended(50), sample(100, true, 'dom'), sample(116, true)];
+    expect(missingLivePassband(inside, 0, 200)).toBeUndefined();
+    expect(frameUnavailableNotRestored(inside, 0, 200)).toBeUndefined();
+  });
+  it('MOR-5192: still fails a suspension the overlay does not leave at the next sample', () => {
+    // Still holding when the window ends.
+    expect(frameUnavailableNotRestored([suspended(-5), suspended(60, 'frame')], 0, 200)).toMatchObject({ t: -5 });
+    expect(frameUnavailableNotRestored([sample(-10, true), suspended(50), suspended(150, 'frame')], 0, 200))
+      .toMatchObject({ t: 50 });
+    // The scope is live again under another reason and the overlay has not returned.
+    expect(frameUnavailableNotRestored([suspended(-5), retired(60), sample(200, true)], 0, 200)).toMatchObject({ t: -5 });
+    expect(missingLivePassband([suspended(-5), retired(60), sample(200, true)], 0, 200)).toMatchObject({ t: 60 });
+    // A later live absence after a restored suspension is still an absence.
+    expect(frameUnavailableNotRestored([suspended(-5), sample(60, true), retired(150)], 0, 200)).toBeUndefined();
+    expect(missingLivePassband([suspended(-5), sample(60, true), retired(150)], 0, 200)).toMatchObject({ t: 150 });
+    // Two suspensions: the second one unrecovered is reported, not the first.
+    expect(frameUnavailableNotRestored([suspended(-5), sample(60, true), suspended(150), suspended(190, 'frame')], 0, 200))
+      .toMatchObject({ t: 150 });
   });
   it('rejects an empty interval or one with no state before it instead of passing', () => {
     expect(() => passbandGaps([], 0, 1000)).toThrow('recorded nothing');
