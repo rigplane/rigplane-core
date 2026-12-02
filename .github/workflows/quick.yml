@@ -700,7 +700,10 @@ jobs:
   # not the suite, and the web subset stays in quick-python. Deliberately no
   # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(4)`,
   # and a job-level skip collapses the matrix to ONE entry named
-  # `quick-python-tests`; the quick-v2 observer accepts both shapes.
+  # `quick-python-tests`; the quick-v2 observer accepts both shapes. MOR-5174:
+  # the matrix also carries one fixed shard on each interpreter the release
+  # validate uses (3.12, 3.13), as the `quick-python-tests (1-py3.12)` and
+  # `(1-py3.13)` legs.
   quick-python-tests:
     needs: classify
     if: >-
@@ -727,17 +730,22 @@ jobs:
       fail-fast: false
       matrix:
         # Pinned equal to env.QUICK_PYTHON_SHARDS by
-        # quick-path-filters.test.py.
-        shard: [1, 2, 3, 4]
+        # quick-path-filters.test.py. MOR-5174: after the plain shards come
+        # one fixed shard (1) on each interpreter the release validate uses
+        # (publish.yml: 3.12, 3.13). Core #5053 was green here on 3.11 and
+        # made main red on 3.12 (isinstance against a runtime_checkable
+        # Protocol has used getattr_static since 3.12; run 46795898827). The
+        # version rides inside this ONE matrix key on purpose: GitHub names a
+        # leg from every matrix key, so a second `python-version` key would
+        # rename the four existing legs `quick-python-tests (N)` to
+        # `(N, 3.11)`, names the quick-v2 observer pins. `Resolve the shard
+        # and the interpreter` decodes the label; quick-path-filters.test.py
+        # ties the labels to publish.yml's validate matrix.
+        shard: [1, 2, 3, 4, "1-py3.12", "1-py3.13"]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
     env:
-      # Pin uv to the project's minimum Python. Without this, `uv run`
-      # satisfies requires-python=">=3.11" with the newest interpreter on
-      # the runner (3.13), so the "Python 3.11" job silently tested 3.13
-      # (MOR-590).
-      UV_PYTHON: "3.11"
       DBUS_SESSION_BUS_ADDRESS: 'disabled:'
       FC_FONTATIONS: '1'
       VK_ICD_FILENAMES: ''
@@ -748,6 +756,24 @@ jobs:
           # Architecture debt guards compare HEAD with the reachable PR base.
           fetch-depth: 2
 
+      # MOR-590: uv must be pinned to an explicit interpreter. Unpinned, `uv
+      # sync` and `uv run` satisfy requires-python=">=3.11" with the newest
+      # interpreter on the runner (3.13), so a leg silently tests the wrong
+      # version. A plain shard is the suite on the project's minimum, 3.11;
+      # a `1-py3.12` / `1-py3.13` leg is shard 1 on that interpreter
+      # (MOR-5174). This step is the only source of both values for every
+      # leg, and nothing may shadow them: no job-level UV_PYTHON and no
+      # step-level SHARD (quick-path-filters.test.py pins both).
+      - name: Resolve the shard and the interpreter
+        run: |
+          leg="${{ matrix.shard }}"
+          case "$leg" in
+            *-py*) SHARD="${leg%%-*}"; UV_PYTHON="${leg##*-py}" ;;
+            *) SHARD="$leg"; UV_PYTHON=3.11 ;;
+          esac
+          echo "SHARD=$SHARD" >> "$GITHUB_ENV"
+          echo "UV_PYTHON=$UV_PYTHON" >> "$GITHUB_ENV"
+
       - name: Install uv
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true' || needs.classify.outputs.ci == 'true'
         uses: astral-sh/setup-uv@v8.1.0
@@ -757,9 +783,9 @@ jobs:
             pyproject.toml
             uv.lock
 
-      - name: Set up Python 3.11
+      - name: Set up Python
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true'
-        run: uv python install 3.11
+        run: uv python install "$UV_PYTHON"
 
       - name: Install dependencies
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true'
@@ -782,7 +808,6 @@ jobs:
           # MOR-4924: the durable failures file, next to the tee'd terminal
           # summary and the junit XML below; the upload step ships all three.
           RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt
-          SHARD: ${{ matrix.shard }}
         run: |
           # Without pipefail the pipe's exit status is tee's (always 0), so
           # pytest failures were swallowed and the step reported success.

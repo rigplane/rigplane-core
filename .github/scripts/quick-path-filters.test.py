@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -618,6 +620,37 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         ):
             self.assertIn(f"${{{{ needs.{result} }}}}", aggregator)
 
+    def _python_test_matrix(self) -> list[str]:
+        """The `shard` entries of quick-python-tests, in matrix order."""
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        body = quick.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
+        shard_matrix = re.search(
+            r"^        shard: \[(.+)\]$", jobs["quick-python-tests"], re.M
+        )
+        self.assertIsNotNone(shard_matrix)
+        assert shard_matrix is not None
+        return [value.strip().strip("\"") for value in shard_matrix.group(1).split(",")]
+
+    def _validate_interpreters(self) -> list[str]:
+        """The interpreters publish.yml's validate job tests."""
+        publish = (ROOT / ".github" / "workflows" / "publish.yml").read_text(
+            encoding="utf-8"
+        )
+        validate = re.search(
+            r"^  validate:\n(.*?)(?=^  \w[\w-]*:\n|\Z)", publish, re.S | re.M
+        )
+        self.assertIsNotNone(validate, "publish.yml has no `validate` job")
+        assert validate is not None
+        versions = re.search(
+            r"^        python-version: \[(.+)\]$", validate.group(1), re.M
+        )
+        self.assertIsNotNone(
+            versions, "publish.yml's validate job declares no python-version matrix"
+        )
+        assert versions is not None
+        return [value.strip().strip("'\"") for value in versions.group(1).split(",")]
+
     def test_sharded_tiers_are_pinned_to_the_workflow_constants(self) -> None:
         # MOR-4373: the matrix lists are literal, so this pin ties them to the
         # single workflow-level constant each; the quick-v2 observer's expected
@@ -630,13 +663,36 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         body = quick.split("\njobs:\n", 1)[1]
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
         shard_matrix = re.search(
-            r"^        shard: \[([\d, ]+)\]$", jobs["quick-python-tests"], re.M
+            r"^        shard: \[(.+)\]$", jobs["quick-python-tests"], re.M
         )
         self.assertIsNotNone(shard_matrix)
         assert shards is not None and shard_matrix is not None
+        entries = [
+            value.strip().strip("\"") for value in shard_matrix.group(1).split(",")
+        ]
         self.assertEqual(
-            [int(value) for value in shard_matrix.group(1).split(",")],
-            list(range(1, int(shards.group(1)) + 1)),
+            [entry for entry in entries if entry.isdigit()],
+            [str(index) for index in range(1, int(shards.group(1)) + 1)],
+        )
+        # MOR-5174: besides the plain shards, shard 1 runs once on each
+        # interpreter the release validate uses. The version rides inside the
+        # one matrix key so the four plain leg names stay unchanged, and the
+        # quick-v2 observer must pin every leg name the matrix produces.
+        self.assertEqual(
+            [entry for entry in entries if not entry.isdigit()],
+            [f"1-py{version}" for version in self._validate_interpreters()],
+        )
+        policy = (
+            ROOT / ".github" / "scripts" / "quick-v2-metadata-policy-v1.js"
+        ).read_text(encoding="utf-8")
+        observed = re.search(
+            r"^const PYTHON_TEST_LEGS = Object\.freeze\(\[(.*)\]\);$", policy, re.M
+        )
+        self.assertIsNotNone(observed, "the quick-v2 observer must pin the legs")
+        assert observed is not None
+        self.assertEqual(
+            re.findall(r"'([^']+)'", observed.group(1)),
+            [f"quick-python-tests ({entry})" for entry in entries],
         )
         group_matrix = re.search(
             r"^        group: \[([a-z0-9-, ]+)\]$", jobs["quick-frontend-e2e"], re.M
@@ -678,8 +734,19 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn(
             '-p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS"', tests_job
         )
-        self.assertIn("SHARD: ${{ matrix.shard }}", tests_job)
         self.assertIn("worker-diagnostics-quick-${{ matrix.shard }}", tests_job)
+        # MOR-5174: one step derives both the shard index and the interpreter
+        # from the matrix label and is the only source of either. A job-level
+        # UV_PYTHON or a step-level SHARD would shadow what it writes to
+        # GITHUB_ENV and quietly put a 3.12/3.13 leg back on 3.11, or shard
+        # the label itself.
+        self.assertNotIn("UV_PYTHON: ", tests_job)
+        self.assertNotIn("SHARD: ${{", tests_job)
+        self.assertIn('run: uv python install "$UV_PYTHON"', tests_job)
+        self.assertLess(
+            tests_job.index("- name: Resolve the shard and the interpreter"),
+            tests_job.index("- name: Set up Python\n"),
+        )
         # MOR-4685: the journey legs shard Playwright the same way — the
         # shard index is stripped from the leg name and every leg shifts all
         # journey server ports by (shard - 1) * 4000 so legs sharing one CI
@@ -702,6 +769,51 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # rides the same PYTHONPATH as the worker diagnostics.
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
+
+    def test_release_python_legs_resolve_to_shard_one_on_their_interpreter(
+        self,
+    ) -> None:
+        # MOR-5174: run the real resolver script for every matrix entry, the
+        # way GitHub runs a step (`bash -e`, GITHUB_ENV as a file): a plain
+        # shard is that shard on 3.11, and `1-py3.12` is shard 1 on 3.12.
+        # The interpreter is never empty: unpinned, uv picks the newest one.
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        body = quick.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
+        step = jobs["quick-python-tests"].split(
+            "- name: Resolve the shard and the interpreter", 1
+        )[1].split("\n      - name:", 1)[0]
+        self.assertIn('leg="${{ matrix.shard }}"', step)
+        script = step.split("        run: |\n", 1)[1]
+        interpreters = self._validate_interpreters()
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "env"
+            for entry in self._python_test_matrix():
+                expected = (
+                    ("1", entry.removeprefix("1-py"))
+                    if not entry.isdigit()
+                    else (entry, "3.11")
+                )
+                with self.subTest(entry=entry):
+                    env_file.write_text("", encoding="utf-8")
+                    done = subprocess.run(
+                        [
+                            "bash",
+                            "-e",
+                            "-c",
+                            script.replace("${{ matrix.shard }}", shlex.quote(entry)),
+                        ],
+                        env={**os.environ, "GITHUB_ENV": str(env_file)},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(
+                        env_file.read_text(encoding="utf-8").splitlines(),
+                        [f"SHARD={expected[0]}", f"UV_PYTHON={expected[1]}"],
+                    )
+                    if not entry.isdigit():
+                        self.assertIn(expected[1], interpreters)
 
     def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
         # MOR-4718 (owner rule: do not store big artifacts in GitHub): the

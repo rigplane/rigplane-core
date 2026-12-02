@@ -177,7 +177,11 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // `quick-python-tests (1)`..`(4)` beside quick-python and
 // `quick-frontend-e2e (visual|guards|journey-N)` beside quick-frontend
 // (MOR-4685: the journey leg is itself QUICK_JOURNEY_SHARDS
-// `playwright --shard=i/n` legs). A
+// `playwright --shard=i/n` legs). MOR-5174: the python tier also carries
+// shard 1 once on each interpreter the release validate uses, as the
+// `quick-python-tests (1-py3.12)` and `(1-py3.13)` legs of the same matrix
+// (the version is inside the one matrix key so the four original names
+// stay unchanged). A
 // matrix job whose job-level `if` is false collapses to exactly ONE entry
 // named after the job id (verified on Pro's skipped pytest matrix), so each
 // tier's topology is valid either as its full leg set or as that single
@@ -205,7 +209,7 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 const BUILD_POOL_LABELS = Object.freeze(['self-hosted', 'linux', 'build']);
 const ARM64_VISUAL_LABELS = Object.freeze(['self-hosted', 'linux', 'arm64', 'queue-arm64']);
 const LIGHT_LABELS = Object.freeze(['self-hosted', 'linux', 'arm64', 'light']);
-const PYTHON_TEST_LEGS = Object.freeze(['quick-python-tests (1)', 'quick-python-tests (2)', 'quick-python-tests (3)', 'quick-python-tests (4)']);
+const PYTHON_TEST_LEGS = Object.freeze(['quick-python-tests (1)', 'quick-python-tests (2)', 'quick-python-tests (3)', 'quick-python-tests (4)', 'quick-python-tests (1-py3.12)', 'quick-python-tests (1-py3.13)']);
 const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (guards)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
 // Neutral or ARM64 build request (the pre-2026-11-20 frontend shape) is

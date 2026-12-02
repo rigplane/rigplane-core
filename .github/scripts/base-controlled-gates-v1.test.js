@@ -206,12 +206,15 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   // MOR-4373: a core-only run. quick-python-tests runs in full (four legs on
   // the X64 build pool); the frontend tier is job-level skipped, which
   // collapses each matrix to exactly one bare entry named after the job id.
+  // MOR-5174: shard 1 also runs once on each interpreter the release
+  // validate uses, as two further legs of the same matrix.
   const valid = [
     ran('classify', light, 'mm-light-core-1'),
     skipped('quick-frontend', frontendPool),
     skipped('quick-frontend-e2e', frontendPool),
     ran('quick-python', pythonPool, 'nsu-build-core-1'),
     ...[1, 2, 3, 4].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
+    ...['3.12', '3.13'].map((version) => ran(`quick-python-tests (1-py${version})`, pythonPool, `nsu-build-core-py${version}`)),
     ran('quick', light, 'mm-light-core-1'),
   ];
   const ok = {ok: true, code: 'terminal_match', routeConcordance: true};
@@ -300,6 +303,13 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   // (a shape GitHub never produces) are all topology failures.
   const missingLeg = valid.filter((job) => job.name !== 'quick-python-tests (3)');
   assert.equal(observer.evaluateJobTopology(run, missingLeg, routes, false).code, 'route_mismatch');
+  // MOR-5174: a release-interpreter leg missing from the python tier is
+  // exactly as incomplete as a missing plain shard, and a failed one is a
+  // terminal failure like any other leg.
+  const missingReleasePythonLeg = valid.filter((job) => job.name !== 'quick-python-tests (1-py3.13)');
+  assert.equal(observer.evaluateJobTopology(run, missingReleasePythonLeg, routes, false).code, 'route_mismatch');
+  const failedReleasePythonLeg = structuredClone(valid); failedReleasePythonLeg[9].conclusion = 'failure';
+  assert.equal(observer.evaluateJobTopology({...run, conclusion: 'failure'}, failedReleasePythonLeg, routes, false).code, 'terminal_failure');
   // MOR-4685: the journey tier is three shard legs, so a frontend run
   // missing ONE journey shard is exactly as incomplete as a missing python
   // shard leg.

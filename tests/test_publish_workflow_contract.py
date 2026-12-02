@@ -234,6 +234,39 @@ def test_validate_reuses_a_passed_full_matrix_only_after_the_receipts_gate() -> 
     )
 
 
+def test_quick_runs_one_shard_on_every_validate_interpreter() -> None:
+    """MOR-5174: the PR gate covers the interpreters the release validate uses.
+
+    Core #5053 merged with green PR checks and the nightly rehearsal then
+    failed validate on 3.12 (run 46795898827: isinstance against a
+    runtime_checkable Protocol has used getattr_static since 3.12, so 3.11
+    hid it). quick-python-tests therefore runs shard 1 once per validate
+    interpreter, as further legs of its ONE matrix: same runner class, and
+    the required `quick` context aggregates them through the matrix result.
+    The version rides inside the `shard` label because GitHub names a leg
+    from every matrix key, and the four `quick-python-tests (N)` names must
+    not change. quick-path-filters.test.py pins the same contract for the
+    ci route (a quick.yml-only edit never runs tests/).
+    """
+    workflow = yaml.safe_load(QUICK.read_text())
+    shard = workflow["jobs"]["quick-python-tests"]["strategy"]["matrix"]["shard"]
+    interpreters = _parsed()["jobs"]["validate"]["strategy"]["matrix"]["python-version"]
+    plain = [entry for entry in shard if isinstance(entry, int)]
+    labelled = [entry for entry in shard if not isinstance(entry, int)]
+    # The plain shards are the whole suite on the project's minimum Python.
+    assert plain == list(range(1, int(workflow["env"]["QUICK_PYTHON_SHARDS"]) + 1))
+    assert labelled == [f"1-py{version}" for version in interpreters], (
+        "every publish.yml validate interpreter needs one quick-python-tests "
+        "leg `1-py<version>`, or a 3.11-only green PR can redden main again"
+    )
+    # One job, not a copy: the aggregator needs the matrix job, whose result
+    # is success only when every leg succeeded.
+    assert "quick-python-tests" in workflow["jobs"]["quick"]["needs"]
+    resolve = workflow["jobs"]["quick-python-tests"]["steps"][1]
+    assert resolve["name"] == "Resolve the shard and the interpreter"
+    assert "UV_PYTHON=$UV_PYTHON" in resolve["run"]
+
+
 def _reuse_script() -> str:
     steps = yaml.safe_load(PUBLISH.read_text())["jobs"]["validate"]["steps"]
     return next(s for s in steps if s.get("id") == "reuse")["run"]
