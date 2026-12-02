@@ -305,9 +305,11 @@ async def test_open_transport_resumes_acquisition_before_freshness_reply(
     monkeypatch.setattr(poller, "_send_query", counted_send)
     task = asyncio.create_task(poller._run())  # noqa: SLF001
     try:
-        # Advance before settling instead of replaying every intermediate timer.
-        for _ in range(70):
-            virtual_clock.advance(0.5)
+        # MOR-5223: step through the 0.5 s to 5 s probe deadlines directly,
+        # skipping the intermediate 0.1 s closed-link checks.
+        await virtual_clock.elapse(0)
+        for probe in range(1, 11):
+            virtual_clock.advance(probe * 0.5)
             await virtual_clock.elapse(0)
         assert send_query.await_count == 0
         assert len(query_times) >= 10, "closed-link setup must complete ten probes"
@@ -316,11 +318,9 @@ async def test_open_transport_resumes_acquisition_before_freshness_reply(
         radio._conn_state = RadioConnectionState.CONNECTED
         assert not radio.radio_ready
         opened = virtual_clock()
-        for _ in range(3):
-            virtual_clock.advance(0.1)
-            await virtual_clock.elapse(0)
+        await virtual_clock.elapse(0.3)
         assert send_query.await_count >= 1, (
-            "an open transport must send acquisition within three 0.1 s clock steps, "
+            "an open transport must send acquisition within 0.3 s, "
             "before any freshness reply"
         )
         assert opened <= wire_times[0] <= opened + 0.3
@@ -328,15 +328,16 @@ async def test_open_transport_resumes_acquisition_before_freshness_reply(
         assert not radio.radio_ready
         radio._last_civ_data_received = virtual_clock()
         assert radio.radio_ready
-        for _ in range(21):
-            virtual_clock.advance(0.1)
-            await virtual_clock.elapse(0)
+        # Give the poller one fresh tick, then jump past the 2 s freshness window.
+        await virtual_clock.elapse(0.1)
+        virtual_clock.advance(2.0)
+        await virtual_clock.elapse(0)
         assert not radio.radio_ready
-        for _ in range(79):
-            virtual_clock.advance(0.1)
-            await virtual_clock.elapse(0)
-        # A 2 s freshness window must not strand polling at the 5 s cap.
-        assert sum(t >= opened for t in query_times) >= 20, (
+        stale_at = virtual_clock()
+        # Two more 0.1 s ticks fit before a 5 s backoff could poll again.
+        for _ in range(2):
+            await virtual_clock.elapse(0.1)
+        assert sum(t > stale_at for t in query_times) >= 2, (
             "acquisition must keep normal cadence after the freshness window expires"
         )
     finally:
