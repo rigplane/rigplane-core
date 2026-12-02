@@ -1538,6 +1538,55 @@ async def test_stability_without_baseline_settle_fails_a_drained_deficit(
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
 
 
+async def test_stability_pre_probe_is_not_lifted_by_the_stacks_own_poll_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre probe reads the resident population, not a poll in flight (MOR-5212).
+
+    The baseline settle ends on a calm streak, and the three probe samples
+    follow within milliseconds. The stack's own periodic work is not paused
+    by the driver: the radio poller's CI-V command in flight, its Python
+    3.11 ``wait_for`` inner task and a second debounced state broadcast
+    were alive in two of the three pre samples of CI run
+    ``test_soak_multi_session_tx_passes_in_every_end_mode_beside_a_reconnect``
+    (tasksPre 38, tasksPost 35, delta -3 against the owned tolerance 2).
+    The same feed with the in-process tolerances: the settle saw the
+    resident 35, so the baseline is 35 however the last three samples read.
+    RED on the old probe: it reported the median of its own three samples.
+    """
+    # settle: 38, 35 (a decrease resets the calm streak), 35, 35, 35;
+    # pre probe: 38, 38, 38; post probe: 35, 35, 35.
+    tasks_values = [38, 35, 35, 35, 35] + [38] * 3 + [35] * 3
+    script = _process_script([48] * 20, tasks_values=tasks_values)
+
+    class _Owned:
+        @staticmethod
+        async def wait_for_transient_work() -> None:
+            pass
+
+    real_run = soak_driver.SoakDriver._reconnect_cycle
+
+    async def owned_cycle(self: soak_driver.SoakDriver) -> None:
+        self._runtime_task_adapter = _Owned()
+        await real_run(self)
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_reconnect_cycle", owned_cycle)
+    driver, sleeps = await _run_cycle_with_process_script(
+        monkeypatch, script, baseline_settle=True
+    )
+    (entry,) = driver._reconnects
+    assert entry["recovered"] is True
+    assert entry["ownedPopulation"] is True
+    assert entry["tasksPre"] == 35
+    assert entry["tasksPost"] == 35
+    assert _stability_status(entry, "tasks")["status"] == "PASS"
+    assert _stability_status(entry, "fds")["status"] == "PASS"
+    # Baseline settle: four resamples (the drop resets the calm count), then
+    # the post settle's 3 s wait.
+    assert sleeps[:4] == [soak_driver._STABILITY_SETTLE_STEP_S] * 4
+    assert sleeps[4] == 3.0
+
+
 async def test_stability_baseline_settle_is_bounded_by_its_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
