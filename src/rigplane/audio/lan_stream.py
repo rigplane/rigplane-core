@@ -437,6 +437,7 @@ class _RxPlayoutBuffer:
         # catch-up after a grace expiry overran it (MOR-5193). The cursor
         # then holds under silence until ingress reaches it.
         self._behind = False
+        self._resuming = False
         # Descending maxima, quantized to milliseconds to bound metadata.
         self._peaks: deque[tuple[float, int]] = deque()
         self._last_excursion = float("-inf")
@@ -532,6 +533,8 @@ class _RxPlayoutBuffer:
         advanced = self._newest is None or seq > self._newest
         if advanced:
             self._newest = seq
+            if self.deadline is None:
+                self._resuming = True
         # Allow the first block's fragments to reorder before we commit to
         # a starting sequence. After that the cursor never moves backward.
         rewind = 0.0
@@ -582,13 +585,8 @@ class _RxPlayoutBuffer:
         duration = (
             datagram.duration if datagram is not None else self._guess_duration(seq)
         )
-        # A late event-loop wakeup cannot send a backlog past the hard cap.
-        expired = (
-            now >= deadline + duration
-            or now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
-        )
         timely = False
-        missed_at = deadline - self.delay
+        target = self.delay
         if datagram is not None:
             arrival = datagram.packet.received_at
             assert arrival is not None
@@ -596,6 +594,21 @@ class _RxPlayoutBuffer:
             self._behind = False
             timely = arrival <= deadline + _CLOCK_EPSILON
             target = min(self.target(now), _RX_MAX_DELAY - _RX_DEADLINE_SLACK)
+            if self._resuming and seq == self._newest and not timely:
+                # Keep the old deadlines for the earlier media in a burst.
+                # Restart at the newest arrival without adding buffer delay.
+                self.delay = max(self.delay, target)
+                self._media_at = arrival - self.delay
+                self._lag = 0.0
+                deadline = arrival
+                timely = True
+        # A late event-loop wakeup cannot send a backlog past the hard cap.
+        expired = (
+            now >= deadline + duration
+            or now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
+        )
+        missed_at = deadline - self.delay
+        if datagram is not None:
             if timely and not expired and target > self.delay:
                 self.delay = target
                 return None  # Re-prime before releasing any more media.
@@ -663,6 +676,7 @@ class _RxPlayoutBuffer:
             if self._frame_bytes:
                 self._learn_fragments(seq, datagram.packet.ident, duration)
             self._silence_elapsed = 0.0
+            self._resuming = False
             if self._shrink(now, datagram, seq + 1) or expired:
                 return None
             return datagram.packet

@@ -427,3 +427,61 @@ async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
         assert clock.now - bus.last_rx_frame_monotonic >= RX_LIVENESS_TIMEOUT_S
     finally:
         await fake.stream.stop_rx()
+
+
+@pytest.mark.parametrize("held_pairs", [0, 52])
+@virtual_clock
+async def test_playout_recovers_after_concealment_budget_is_exhausted(
+    clock: VirtualClock, held_pairs: int
+) -> None:
+    """Resume after losing 30 pairs, with paced ingress or a delayed burst."""
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT)
+    bus = AudioBus(IcomRadio("192.0.2.1", model="IC-7610"), monotonic=clock)
+    fake.stream.add_rx_tap(bus._on_opus_packet)
+    await fake.stream.start_rx(fake.record)
+
+    block_count = 430
+    loss_start = 310
+    first_survivor = loss_start + 30  # 660 ms of UDP loss at the capture cadence
+    burst_end = first_survivor + held_pairs
+    try:
+        for block in range(block_count):
+            await clock.elapse(max(0.0, block * 0.022 - clock.now))
+            if block == first_survivor:
+                assert fake.stream._playout_timer is None
+                stats = fake.stream.get_audio_stats()
+                assert stats["playout_delay_ms"] == pytest.approx(595)
+                assert bus.last_rx_frame_monotonic == pytest.approx(
+                    (loss_start - 1) * 0.022
+                )
+                fake.send_unflagged(2 * loss_start - 1, 556)
+                assert fake.stream._playout_timer is None
+            if loss_start <= block < burst_end:
+                continue
+            # Release the held pairs together with the current live pair.
+            first = first_survivor if block == burst_end else block
+            for ready in range(first, block + 1):
+                fake.send_unflagged(2 * ready, 1364)
+                fake.send_unflagged(2 * ready + 1, 556)
+
+        await clock.elapse(block_count * 0.022 + 0.7 - clock.now)
+        delivered = [
+            (when, media_index(packet))
+            for when, packet in fake.output
+            if not packet.concealed
+        ]
+        indexes = [index for _, index in delivered]
+        assert indexes[: 2 * loss_start] == list(range(2 * loss_start))
+        tail = indexes[2 * loss_start :]
+        assert tail, "no real frame reached the callback after playout parked"
+        assert tail[0] >= 2 * first_survivor
+        assert tail == list(range(tail[0], 2 * block_count))
+        assert all(when - (index // 2) * 0.022 <= 0.600001 for when, index in delivered)
+        newest_arrival = (block_count - 1) * 0.022
+        assert bus.last_rx_frame_monotonic == pytest.approx(newest_arrival)
+        await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+        assert bus.last_rx_frame_monotonic == pytest.approx(newest_arrival)
+        assert fake.stream._playout_timer is None
+    finally:
+        await fake.stream.stop_rx()
