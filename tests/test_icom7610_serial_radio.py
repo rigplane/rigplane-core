@@ -164,8 +164,10 @@ async def _silence_clock_reset_gap(radio) -> None:  # type: ignore[no-untyped-de
     a link no longer CONNECTED ends the gap too.
     """
     await await_until(
-        lambda: radio._civ_silence_started_monotonic is None
-        or radio.conn_state != RadioConnectionState.CONNECTED,
+        lambda: (
+            radio._civ_silence_started_monotonic is None
+            or radio.conn_state != RadioConnectionState.CONNECTED
+        ),
         description="the serial watchdog clearing its silence clock",
     )
 
