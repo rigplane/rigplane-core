@@ -184,6 +184,11 @@ def _bounded_audio_stats(message: dict[str, Any]) -> dict[str, Any]:
     category = message.get("microphoneCaptureError")
     if isinstance(category, str) and category in _CAPTURE_ERROR_NAMES:
         stats["microphoneCaptureError"] = category
+    # MOR-4740: "frames arrive, playback silent" episode flag. Strict bool
+    # only; absence (legacy clients) and any other type are tolerated.
+    silent = message.get("rxSilentWhileFed")
+    if type(silent) is bool:
+        stats["rxSilentWhileFed"] = silent
     for key, maximum in (
         ("underruns", 0xFFFFFFFF),
         ("dropped_frames", 0xFFFFFFFF),
@@ -552,6 +557,11 @@ class AudioBroadcaster:
         # One anonymous, allowlisted failure retained for this process lifetime.
         # A client report is not proof of an OS permission denial or freshness.
         self._last_capture_failure_category: str | None = None
+        # MOR-4740: process-lifetime latch — any subscribed client ever
+        # reported "frames arrive, playback silent". Like the capture
+        # category above, a client self-report retained for diagnostics,
+        # not a verdict on audible output.
+        self._rx_silent_while_fed = False
         self._client_queue_drops: dict[int, int] = {}
         # Adaptive egress codec controller (MOR-588, ADR §3.6): per-client
         # PCM16↔Opus switching driven by the MOR-585 link-quality signals.
@@ -1155,6 +1165,8 @@ class AudioBroadcaster:
         category = bounded.get("microphoneCaptureError")
         if category is not None:
             self._last_capture_failure_category = category
+        if bounded.get("rxSilentWhileFed") is True:
+            self._rx_silent_while_fed = True
         self._adaptive_evaluate(client_id)
 
     def client_link_quality(self, queue: asyncio.Queue[bytes]) -> dict[str, Any]:
@@ -1202,6 +1214,7 @@ class AudioBroadcaster:
         active = len(self._clients)
         return {
             "schemaVersion": 1,
+            "rxSilentWhileFed": self._rx_silent_while_fed,
             "state": (
                 "available"
                 if reported
@@ -1903,6 +1916,9 @@ class AudioHandler:
         self._tx_stop_lock = asyncio.Lock()
         self._seq: int = 0
         self._last_logged_capture_category: str | None = None
+        # MOR-4740: the "playback silent while fed" diagnostic log fires at
+        # most once per session (connection), like the capture category.
+        self._rx_silent_logged = False
         self._frame_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._done = asyncio.Event()
         # Opus decoder for TX when radio uses PCM codec.
@@ -2117,6 +2133,15 @@ class AudioHandler:
                     "browser microphone capture rejected: category=%s", category
                 )
                 self._last_logged_capture_category = category
+            if stats.get("rxSilentWhileFed") is True and not self._rx_silent_logged:
+                # MOR-4740: same support-bundle path as the capture line
+                # above — one allowlisted, identity-free diagnostic event per
+                # session. The client already counts and warns; this is the
+                # copy that reaches support.
+                logger.info(
+                    "browser RX playback silent while frames arrive (rxSilentWhileFed)"
+                )
+                self._rx_silent_logged = True
 
     async def _abort_tx_start(
         self, previous_facts: BrowserTxAudioFacts | None, was_active: bool
