@@ -3231,9 +3231,13 @@ class TestCivProbeFraming:
         assert await probe is None
         assert len(starts) == 3
         t0 = starts[0]
-        assert starts == [pytest.approx(t0 + offset) for offset in (0.0, 0.005, 0.010)]
+        assert [start - t0 for start in starts] == [
+            pytest.approx(offset, rel=0, abs=1e-6) for offset in (0.0, 0.005, 0.010)
+        ]
         # Three reads, one deadline: the last read is cancelled at the
         # FIRST read's deadline, not 30 ms after its own start.
-        assert cancelled_at == [pytest.approx(t0 + 0.03)]
+        assert [timestamp - t0 for timestamp in cancelled_at] == [
+            pytest.approx(0.03, rel=0, abs=1e-6)
+        ]
         assert cancelled_at[0] - starts[-1] < 0.03 - 0.005
         assert writer.closed
