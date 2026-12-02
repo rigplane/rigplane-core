@@ -756,7 +756,7 @@ def _parse_xiegu_model_id_reply(port: str, data: bytes) -> bytes | None:
         )
         return None
 
-    if len(frame) < 8 or b"\xfe" in frame[3:-1] or b"\xff" in frame[3:-1]:
+    if len(frame) < 9 or b"\xfe" in frame[3:-1] or b"\xff" in frame[3:-1]:
         logger.debug("probe_xiegu_model_id: malformed reply from %s", port)
         return None
     model = bytes(frame[6:-1])

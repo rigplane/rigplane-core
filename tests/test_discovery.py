@@ -516,6 +516,7 @@ class TestParseXieguModelIdReply:
             _XIEGU_MODEL_ID_REPLY[:7],
             _XIEGU_MODEL_ID_REPLY[:8],
             b"\xfe\xfe\xe0\xa4\x1d\x19\xfd",
+            b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xfd",
             b"\xfe\xfe\xe0\xa4\x1d\x19\xfd\x62\x00\xfd",
             b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xfe\xfe\xe0\xa4\x03\x00\xfd",
             b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xff\xfd",
@@ -531,6 +532,86 @@ class TestParseXieguModelIdReply:
         # controller preamble, so only the real reply is matched.
         data = _XIEGU_MODEL_ID_CMD + _XIEGU_MODEL_ID_REPLY
         assert _parse_xiegu_model_id_reply("/dev/x", data) == b"\x62\x00"
+
+
+def test_cli_explicit_model_survives_fingerprint_fallback(monkeypatch, capsys) -> None:
+    import signal
+
+    from rigplane import cli
+    from rigplane.backends.factory import create_radio
+    from rigplane.backends.ic705.serial import XieguSerialRadio
+
+    port = _make_port(
+        "/dev/ttyUSB0",
+        "USB Dual_Serial",
+        "USB VID:PID=1A86:55D2",
+        vid=0x1A86,
+        pid=0x55D2,
+        product="USB Dual_Serial",
+    )
+    reader = _FakeReader([_IC705_RESPONSE])
+    writer = _FakeWriter()
+    radios = []
+
+    def create(config):
+        radio = create_radio(config)
+        radios.append(radio)
+        return radio
+
+    async def enter(radio):
+        return radio
+
+    async def exit_radio(_radio, *_args):
+        pass
+
+    async def frequency(_radio):
+        return 14_074_000
+
+    async def mode(_radio):
+        return "USB", 1
+
+    def exit_cli(code):
+        raise SystemExit(code)
+
+    monkeypatch.setenv("ICOM_LOG_FILE", "off")
+    monkeypatch.setenv("ICOM_PID_FILE", "")
+    for name in ("ICOM_HOST", "ICOM_SERIAL_DEVICE", "ICOM_SERIAL_BAUDRATE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["rigplane", "--model", "X6100", "--radio-addr", "0xA4", "status"]
+    )
+    monkeypatch.setattr(cli, "create_radio", create)
+    monkeypatch.setattr(cli, "acquire_resident_lock", lambda _identity: None)
+    monkeypatch.setattr(cli.os, "_exit", exit_cli)
+    monkeypatch.setattr(XieguSerialRadio, "__aenter__", enter)
+    monkeypatch.setattr(XieguSerialRadio, "__aexit__", exit_radio)
+    monkeypatch.setattr(XieguSerialRadio, "get_freq", frequency)
+    monkeypatch.setattr(XieguSerialRadio, "get_mode", mode)
+    monkeypatch.setattr(XieguSerialRadio, "capabilities", property(lambda _radio: set()))
+    monkeypatch.setattr(
+        "rigplane.discovery.discover_serial_radios",
+        partial(discover_serial_radios, _open_serial=_make_open(reader, writer)),
+    )
+    handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+    try:
+        with (
+            _fast_probes(),
+            patch("serial.tools.list_ports.comports", return_value=[port]),
+            pytest.raises(SystemExit) as excinfo,
+        ):
+            cli.main()
+    finally:
+        signal.signal(signal.SIGTERM, handlers[0])
+        signal.signal(signal.SIGINT, handlers[1])
+    output = capsys.readouterr()
+    assert excinfo.value.code == 0, output.err
+    assert len(radios) == 1
+    assert radios[0].profile.model == "X6100"
+    assert radios[0]._radio_addr == 0xA4
+    assert _XIEGU_MODEL_ID_CMD in writer.written
+    assert "14,074,000 Hz" in output.out
+    assert "/dev/ttyUSB0" in output.out
+    assert "X6200" not in output.out
 
 
 class TestProbeXieguModelId:
@@ -1499,6 +1580,28 @@ class TestDiscoverSerialRadios:
         assert r.vid == 0x1A86
         assert r.pid == 0x55D2
         assert r.product == "USB Dual_Serial"
+
+    @pytest.mark.asyncio
+    async def test_truncated_xiegu_id_keeps_fingerprint_fallback(self) -> None:
+        reader = _FakeReader([_IC705_RESPONSE, b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xfd"])
+        port = _make_port(
+            "/dev/ttyUSB0",
+            "USB Dual_Serial",
+            "USB VID:PID=1A86:55D2",
+            vid=0x1A86,
+            pid=0x55D2,
+            product="USB Dual_Serial",
+        )
+        with (
+            _fast_probes(),
+            patch("serial.tools.list_ports.comports", return_value=[port]),
+        ):
+            results = await discover_serial_radios(
+                _open_serial=_make_open(reader, _FakeWriter()),
+            )
+        assert len(results) == 1
+        assert results[0].model == "X6200"
+        assert results[0].profile_id == "xiegu_x6200"
 
     @pytest.mark.asyncio
     async def test_civ_addr_0xA4_without_xiegu_hwid_stays_ic705(self) -> None:

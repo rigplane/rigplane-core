@@ -237,7 +237,7 @@ async def _auto_discover_serial() -> tuple[str, int | None]:
     radios = await discover_serial_radios()
     if len(radios) == 1:
         r = radios[0]
-        print(f"  Found {r.model} on {r.port} ({r.baudrate} baud)")
+        print(f"  Found radio on {r.port} ({r.baudrate} baud)")
         return r.port, r.baudrate
     if len(radios) == 0:
         print(
@@ -250,7 +250,7 @@ async def _auto_discover_serial() -> tuple[str, int | None]:
     # Multiple
     print(f"  Found {len(radios)} radios — please specify one with --serial-port:")
     for i, r in enumerate(radios, 1):
-        print(f"    {i}. {r.model} on {r.port} ({r.baudrate} baud)")
+        print(f"    {i}. {r.port} ({r.baudrate} baud)")
     sys.exit(1)
 
 
