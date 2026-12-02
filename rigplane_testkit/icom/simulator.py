@@ -468,10 +468,11 @@ class MockIcomRadio(AudioPortMixin):
             GET answers the current state, and any other ``1C 00`` payload
             still NAKs.
         ptt_on_session_loss: what the simulated radio does with an active
-            PTT at every session end. ``"release"`` unkeys at that moment;
-            ``"hold"`` keeps PTT on until a client unkeys. The real IC-7610
-            behaviour is UNRECORDED (TX is never actuated on the bench),
-            so tests that depend on it cover both values
+            PTT when a LAN session ends while the radio stays powered on.
+            ``"release"`` unkeys at session end. ``"hold"`` leaves PTT on.
+            A power cycle always unkeys. The real IC-7610 session-loss
+            behaviour is UNRECORDED (TX is never actuated on the bench), so
+            tests that depend on it cover both values
             (``tests/integration/test_tx_under_fault_matrix.py``).
         recorded_answers: optional
             :class:`~rigplane_testkit.icom.replay.RecordedAnswerTable`
@@ -864,7 +865,7 @@ class MockIcomRadio(AudioPortMixin):
         self._ptt_on_session_loss: Literal["hold", "release"] = ptt_on_session_loss
         self._ptt_state: bool = False
         # Every simulated PTT state change as (monotonic time, new state):
-        # wire SETs and the ptt_on_session_loss="release" unkey at session
+        # wire SETs, power-off and ptt_on_session_loss="release" at session
         # end. Wire SETs are additionally recorded in ``ptt_set_writes`` as
         # (monotonic time, on).
         self.ptt_transitions: list[tuple[float, bool]] = []
@@ -1293,6 +1294,7 @@ class MockIcomRadio(AudioPortMixin):
     ) -> None:
         """Schedule a simulated radio reboot.
 
+        Power-off always releases simulated PTT in both session-loss modes.
         At ``at`` seconds from now the radio "powers off" for ``down_for``
         seconds: it answers nothing on either port, forgets the held session
         (``free_session`` path), drops the CI-V owner, rotates its token and
@@ -1376,6 +1378,8 @@ class MockIcomRadio(AudioPortMixin):
                 )
         else:
             self._begin_dark(down_for, busy_for)
+        if self._stateful_ptt:
+            self._set_simulated_ptt(False, wire_set=False)
         self._release_session("reboot")
         self._civ_owner_addr = None
         self._civ_owner_id = 0
