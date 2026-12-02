@@ -20,7 +20,7 @@ await radio.set_freq(3_573_000)    # 80m FT8
 await radio.set_freq(144_300_000)  # 2m SSB
 ```
 
-Frequency is always in **Hz** (integer). The radio internally uses BCD encoding (5 bytes, little-endian).
+Frequency is always in **Hz** (integer).
 
 ## Mode
 
@@ -89,18 +89,6 @@ swr = await radio.get_swr()
 alc = await radio.get_alc_meter()
 ```
 
-!!! warning "TX-Only Meters"
-    `get_swr()` and `get_alc_meter()` will timeout if the radio is not transmitting. Wrap them in try/except:
-
-    ```python
-    from rigplane.exceptions import TimeoutError
-
-    try:
-        swr = await radio.get_swr()
-    except TimeoutError:
-        swr = None  # Not transmitting
-    ```
-
 ## PTT (Push-To-Talk)
 
 ```python
@@ -146,8 +134,9 @@ await radio.swap_vfo_ab()
 # Swap MAIN/SUB on dual-RX rigs
 await radio.swap_main_sub()
 
-# Split mode
-await radio.set_split(True)   # TX on VFO B, RX on VFO A
+# Split mode (toggles split state; TX/RX routing depends on the radio profile and active VFO selection,
+# e.g. SUB receiver on IC-7610, MAIN's unselected VFO on IC-9700, or unselected VFO A/B on single-RX A/B radios)
+await radio.set_split(True)
 await radio.set_split(False)
 ```
 
@@ -193,28 +182,30 @@ await radio.set_preamp(1, receiver=RECEIVER_SUB)
 db = await radio.get_attenuator_level(receiver=RECEIVER_SUB)
 ```
 
-!!! note "Command29 — Dual-Receiver Radios"
-    The IC-7610 has two independent receivers (MAIN and SUB). Commands like
-    attenuator and preamp are per-receiver. The library automatically wraps
-    them with the `0x29 <receiver>` CI-V prefix that tells the radio which
-    receiver to target, without changing the selected VFO.
+!!! note "Command29 and Receiver Selection"
+    The IC-7610 has two independent receivers (MAIN and SUB). When the active
+    profile declares Command29 support for a command (such as attenuator or
+    preamp), the library wraps it with the `0x29 <receiver>` CI-V prefix;
+    otherwise it sends a plain CI-V frame.
 
-    Single-receiver radios (IC-7300) don't use Command29 — the receiver
-    parameter is ignored.
+    Single-receiver profiles (such as the IC-7300) accept `RECEIVER_MAIN`
+    and reject `RECEIVER_SUB` with `CommandError`.
 
 ## CW Keying
 
 Send CW text using the radio's built-in keyer:
 
 ```python
-# Send CW text (auto-chunked to 30 chars)
-await radio.send_cw_text("CQ CQ DE KN4KYD K")
+# Send CW text (chunked into 30-char frames within the profile limit)
+await radio.send_cw_text("CQ CQ DE N0CALL K")
 
 # Stop CW in progress
 await radio.stop_cw_text()
 ```
 
-CW text supports A–Z, 0–9, and standard prosigns. Long messages are automatically split into 30-character chunks.
+CW text supports A–Z, 0–9, and standard prosigns. Requests over the profile's
+`cw_text.max_length` are rejected before keying; accepted requests are split
+into 30-character CI-V frames.
 
 ## Power Control
 
@@ -227,7 +218,9 @@ await radio.power_control(False)
 ```
 
 !!! note
-    Power-on requires the radio to maintain network connectivity in standby mode. This is model-dependent.
+    Power-on delegates to `set_powerstat(True)`: LAN requires a live network
+    connection and serial requires an available control link, subject to the
+    radio model and its standby settings.
 
 ## Raw CI-V Commands
 

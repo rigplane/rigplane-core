@@ -25,6 +25,11 @@ import {
 import VfoSurface from '../VfoSurface.svelte';
 import { topologyFixtures, withBand, withTxAux, type TopologyFixtureId } from '../fixtures/topologies';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
+import { validateCapabilities } from '$lib/types/capabilities';
+import type { ServerState } from '$lib/types/state';
+import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
+import { parseSegmentsResponse } from '../../components/spectrum/band-plan-logic';
+import bandPlanGoldens from '../../components/spectrum/__tests__/fixtures/band-plan-responses.json';
 import {
   FTX1_CAPABILITIES, FTX1_STATE,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
@@ -328,6 +333,55 @@ describe('standard tray tabs (2/main_sub)', () => {
     expect(unknownMain.querySelector('[data-tray-tab="band"]')?.getAttribute('data-lit')).toBe('false');
     expect(unknownMain.querySelector('[data-tray-tab="ant"]')?.textContent?.trim()).toBe('ANT');
     expect(unknownMain.querySelector('[data-tray-tab="bw"]')?.textContent?.trim()).toBe('BW');
+  });
+});
+
+describe.each([
+  ['IC-7610', stateWireGoldens['IC-7610'].capabilities, stateWireGoldens['IC-7610'].allObserved.data],
+  ['IC-705', stateWireGoldens['IC-705'].slottedAbBandsCapabilities, stateWireGoldens['IC-705'].slottedAbBands.data],
+] as const)('%s VFO band badge', (_model, wireCaps, wireState) => {
+  // tests/test_band_plan_response_goldens.py replays the HTTP response from Core.
+  const receiveBandSegments = parseSegmentsResponse(bandPlanGoldens.receiveSegments);
+
+  it.each([
+    [5_899_999, 'GEN'],
+    [5_900_000, '49M'],
+    [6_060_000, '49M'],
+    [6_200_000, '49M'],
+    [6_200_001, 'EUROPIRATE'],
+    [3_330_000, '90M'],
+    [7_300_000, '40M'],
+    [7_300_001, '41M'],
+    [26_964_999, 'GEN'],
+    [26_965_000, 'CB'],
+    [27_185_000, 'CB'],
+    [27_405_000, 'CB'],
+    [27_405_001, 'GEN'],
+    [6_060_000, 'BAND', false],
+  ] as const)('shows %i Hz as %s', (freqHz, label, observed: boolean = true) => {
+    const state = wireState as unknown as ServerState;
+    const fieldStatus = { ...state.fieldStatus };
+    for (const path of ['main.freqHz', 'main.vfoA.freqHz']) {
+      const status = fieldStatus[path];
+      if (status && !observed) {
+        fieldStatus[path] = { ...status, observed: false, availability: 'missing' };
+      }
+    }
+    const viewModel = toRadioViewModel({
+      ...state,
+      main: {
+        ...state.main!, freqHz, mode: 'AM',
+        vfoA: state.main!.vfoA ? { ...state.main!.vfoA, freqHz, mode: 'AM' } : undefined,
+      },
+      fieldStatus,
+    }, validateCapabilities(wireCaps));
+    expect(viewModel).not.toBeNull();
+    expect(receiveBandSegments).not.toBeNull();
+    const root = mountSurface({ viewModel: viewModel!, appearance: 'standard', receiveBandSegments: receiveBandSegments! });
+    const badge = root.querySelector('[data-tray-tab="band"]');
+    expect(badge?.textContent?.trim()).toBe(label);
+    expect(badge?.getAttribute('data-lit')).toBe(String(observed));
+    expect(badge?.getAttribute('data-state')).toBe(observed ? 'known' : 'unknown');
   });
 });
 

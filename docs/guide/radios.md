@@ -26,12 +26,12 @@ RigPlane capabilities through an external `rigctld` process.
 |---------|-------------|----------------|
 | **Control (freq/mode/PTT)** | ✅ Full | ✅ Full |
 | **Meters (S/SWR/ALC)** | ✅ Full | ✅ Full |
-| **Audio RX** | ✅ Opus/PCM over UDP | ✅ USB audio device |
-| **Audio TX** | ✅ Opus/PCM over UDP | ✅ USB audio device |
+| **Audio RX** | ✅ PCM/µLaw over UDP (Opus only toward the browser) | ✅ USB audio device |
+| **Audio TX** | ✅ PCM/µLaw over UDP (Opus only toward the browser) | ✅ USB audio device |
 | **Scope/Waterfall** | ✅ Full (~225 pkt/s) | ⚠️ Requires ≥115200 baud |
 | **Dual Receiver** | ✅ Command29 | ✅ Command29 |
 | **Remote Access** | ✅ Over LAN/VPN | ❌ USB only |
-| **Discovery** | ✅ UDP broadcast | ❌ N/A |
+| **Discovery** | ✅ UDP broadcast | ✅ CI-V auto-probe |
 | **Setup** | IP, username, password | USB cable + device path |
 
 !!! tip "USB Serial Setup"
@@ -163,9 +163,11 @@ broader coverage than maintaining a bespoke backend for each dialect.
 
 **Not verified, not claimed:** TX, PTT and TX audio, over either connection.
 
-**Panorama.** A USB-connected G7250 gets the audio-derived panorama only; the
-radio does not answer the CI-V scope commands over serial. Scope and waterfall
-over the network are not supported yet: the shipped profile declares no scope.
+**Panorama.** A USB-connected G7250 gets the audio-derived panorama only;
+the radio does not answer the CI-V scope commands over serial. Over the
+network (wfview mode) scope and waterfall work from the radio's own scope:
+the profile declares the span presets and the radio answers the 0x27 family
+there.
 
 **Not exposed:** the 1D 17, 1D 18 and 1D 20 controls and the firmware readout.
 

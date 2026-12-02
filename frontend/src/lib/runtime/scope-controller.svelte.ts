@@ -103,7 +103,6 @@ export class ScopeController {
   private _authority: ScopeFrameAuthority | null = null;
   private _additionalSources = new Set<ScopeSource>();
   private _authorityRevision = 0;
-  private readonly _slotArrivals: Record<ScopeSource, Map<string, number>> = { hardware: new Map(), audio_fft: new Map() };
   private _healthSubscribers = new Map<number, HealthHandler>();
   private _traceObservers: Map<number, (receipt: TraceReceipt) => void> | null = null;
   private _nextId = 0;
@@ -116,6 +115,8 @@ export class ScopeController {
   private _acceptedSequence = 0;
   private _arrivals: Record<ScopeSource, number | null> = { hardware: null, audio_fft: null };
   private _clockHandle: TimerHandle | null = null;
+  private _clockDeadline = Infinity;
+  private _poweredOff = false;
   private _registeredHosts = new WeakSet<object>();
   private _health: Record<ScopeSource, ScopeHealth> = $state({
     hardware: { demanded: false, transport: 'disconnected', frameSeen: false },
@@ -146,6 +147,17 @@ export class ScopeController {
   stream(source: ScopeSource): ScopeStream {
     if (!this._streams[source]) this._streams[source] = this._createStream(source);
     return this._streams[source]!;
+  }
+
+  setPoweredOff(poweredOff: boolean): void {
+    if (poweredOff === this._poweredOff) return;
+    this._poweredOff = poweredOff;
+    if (!poweredOff) return;
+    for (const source of ['hardware', 'audio_fft'] as const) {
+      this._streams[source]?.reset();
+      this._arrivals[source] = null;
+    }
+    this._ensureClock();
   }
 
   /** MOR-4534: the App's presentation swap holds every stream's departing surfaces (ScopeStream.holdSurfaces). */
@@ -264,8 +276,9 @@ export class ScopeController {
         const binding = [...this._bindings.values()].find(item => item.source === source);
         this._publishTraceReceipt({ kind: 'rejected', source,
           transportEpoch: binding?.channel.sessionEpoch ?? 0, callbackAt: this._timing.now(), reason: 'parse' });
-        this._arrivals[source] = null; this._slotArrivals[source].clear();
+        this._arrivals[source] = null;
         this._setHealth(source, { ...this._readHealth(source), frameSeen: false });
+        this._ensureClock();
       },
       (subscription, previous, refresh) => {
         if (previous && (subscription === null || previous.sourceId !== subscription.sourceId || previous.receiver !== subscription.receiver)) {
@@ -275,11 +288,10 @@ export class ScopeController {
 
       },
     );
-    stream.subscribe((frame, slotKey) => {
+    stream.subscribe(frame => {
       const receivedAt = this._timing.now();
       const acceptedSequence = ++this._acceptedSequence;
       this._arrivals[source] = receivedAt;
-      this._slotArrivals[source].set(slotKey, receivedAt);
       markScopeFrame();
       this._setHealth(source, { ...this._readHealth(source), frameSeen: true });
       this._ensureClock();
@@ -348,11 +360,11 @@ export class ScopeController {
         for (const active of new Set(this._bindings.values())) {
           if (!active.active) continue;
           const selected = this.stream(active.source);
-          if (state !== 'connected') {
-            this._sentSubscriptions.clear(); selected.setSessionEpoch(0); this._arrivals[active.source] = null; this._slotArrivals[active.source].clear();
-          }
+          const epoch = state === 'connected' && Number.isSafeInteger(channel.sessionEpoch) && channel.sessionEpoch > 0
+            ? channel.sessionEpoch : 0;
+          if (state !== 'connected') this._sentSubscriptions.clear();
+          this._setStreamEpoch(active.source, epoch);
           if (state === 'connected') {
-            selected.setSessionEpoch(Number.isSafeInteger(channel.sessionEpoch) && channel.sessionEpoch > 0 ? channel.sessionEpoch : 0);
             for (const request of selected.subscriptions) this._sendSubscription(active.source, freshConnection(request));
           }
           this._setHealth(active.source, { demanded: true, transport: state,
@@ -365,23 +377,26 @@ export class ScopeController {
         for (const active of new Set(this._bindings.values())) {
           if (!active.active) continue;
           const selected = this.stream(active.source);
-          selected.setSessionEpoch(transition.state === 'connected' && Number.isSafeInteger(channel.sessionEpoch) && channel.sessionEpoch > 0 ? channel.sessionEpoch : 0);
+          this._setStreamEpoch(active.source, transition.state === 'connected'
+            && Number.isSafeInteger(channel.sessionEpoch) && channel.sessionEpoch > 0 ? channel.sessionEpoch : 0);
           if (transition.state === 'connected' && selected.subscription) this._sendSubscription(active.source, freshConnection(selected.subscription));
         }
+        this._ensureClock();
       });
       unsubscribeBinary = channel.onBinary(buffer => {
-        if (!current() || channel.state !== 'connected') return;
+        if (!current() || channel.state !== 'connected' || this._poweredOff) return;
         const now = this._timing.now();
         const ingressed = ingressScopeFrame(buffer, { source: 'radio', sourceId: 'scope', epoch: channel.sessionEpoch });
         if (ingressed.ok) {
           const target = ingressed.geometry.source === 'audio_fft' ? 'audio_fft' : 'hardware';
           if (!this._sourceDemanded(target)) return;
           if (!Number.isFinite(now) || now < 0) {
-            this._streams[target]?.reset(); this._arrivals[target] = null; this._slotArrivals[target].clear();
+            this._streams[target]?.reset(); this._arrivals[target] = null;
             this._publishTraceReceipt({ kind: 'rejected', source: target, transportEpoch: channel.sessionEpoch,
               callbackAt: now, reason: 'clock' });
             this._setHealth(target, { ...this._readHealth(target), frameSeen: false });
-          } else this._streams[target]?.ingress(ingressed);
+            this._ensureClock();
+          } else this._streams[target]?.ingress(ingressed, now);
         } else {
           for (const active of new Set(this._bindings.values())) if (active.active) this._streams[active.source]?.ingress(ingressed);
         }
@@ -402,8 +417,19 @@ export class ScopeController {
     }
     if (channel.state === 'connected') {
       this._setConnectionEpoch(Number.isSafeInteger(channel.sessionEpoch) ? channel.sessionEpoch : 0);
-      stream.setSessionEpoch(Number.isSafeInteger(channel.sessionEpoch) && channel.sessionEpoch > 0 ? channel.sessionEpoch : 0);
+      this._setStreamEpoch(source, Number.isSafeInteger(channel.sessionEpoch) && channel.sessionEpoch > 0 ? channel.sessionEpoch : 0);
       for (const request of stream.subscriptions) this._sendSubscription(source, request);
+    }
+  }
+
+  private _setStreamEpoch(source: ScopeSource, epoch: number): void {
+    const stream = this.stream(source);
+    if (stream.sessionEpoch !== epoch) {
+      this._arrivals[source] = null;
+      stream.setSessionEpoch(epoch);
+    } else if (epoch === 0) {
+      this._arrivals[source] = null;
+      stream.reset();
     }
   }
 
@@ -414,7 +440,7 @@ export class ScopeController {
     for (const subscription of stream?.subscriptions ?? []) {
       this._sendUnsubscribe(subscription);
     }
-    stream?.pause(); stream?.clearMode(); this._arrivals[source] = null; this._slotArrivals[source].clear();
+    stream?.pause(); stream?.clearMode(); this._arrivals[source] = null;
     if (![...this._bindings.values()].some(active => active.active)) {
       const detach = this._detachChannel; this._detachChannel = null; this._channelGeneration += 1;
       try { detach?.(); } finally { channel.disconnect(); this._channel = null; this._setConnectionEpoch(0); }
@@ -450,53 +476,36 @@ export class ScopeController {
     return [...this._bindings.values()].some((binding) => binding.source === source);
   }
 
-  private _arrivalIsLive(source: ScopeSource): boolean {
+  private _arrivalIsLive(source: ScopeSource, now = this._timing.now()): boolean {
     const receivedAt = this._arrivals[source];
     if (receivedAt === null) return false;
-    const age = this._timing.now() - receivedAt;
+    const age = now - receivedAt;
     return Number.isFinite(age) && age >= 0 && age < SCOPE_FRAME_SILENCE_MS;
   }
 
-  /** Keep the pending earliest wake; new arrivals update timestamps without rearming it. */
+  /** Keep one wake for every slot, rearming only if a new deadline is earlier. */
   private _ensureClock(): void {
     const now = this._timing.now();
     let deadline = Infinity;
     for (const source of ['hardware', 'audio_fft'] as const) {
       const health = this._readHealth(source);
       if (!health.demanded || health.transport !== 'connected') continue;
-      const slot = this._streams[source]?.selectedSlot;
-      const selectedAt = slot == null ? undefined : this._slotArrivals[source].get(slot);
-      for (const arrival of [this._arrivals[source], selectedAt]) {
-        if (arrival == null) continue;
-        const age = now - arrival;
-        if (Number.isFinite(age) && age >= 0 && age < SCOPE_FRAME_SILENCE_MS) {
-          deadline = Math.min(deadline, arrival + SCOPE_FRAME_SILENCE_MS);
-        }
-      }
-    }
-    if (!Number.isFinite(deadline)) {
-      if (this._clockHandle !== null) this._timing.clearTimeout(this._clockHandle);
-      this._clockHandle = null;
-    } else if (this._clockHandle === null) {
-      this._clockHandle = this._timing.setTimeout(() => {
-        this._clockHandle = null;
-        this._tick();
-        this._ensureClock();
-      }, deadline - now);
-    }
-  }
-
-  private _tick(): void {
-    for (const source of ['hardware', 'audio_fft'] as const) {
-      const health = this._readHealth(source);
-      if (!health.demanded || health.transport !== 'connected') continue;
-      const live = this._arrivalIsLive(source);
-      const stream = this._streams[source]!;
-      const selectedAt = stream.selectedSlot === null ? undefined : this._slotArrivals[source].get(stream.selectedSlot);
-      const age = selectedAt === undefined ? NaN : this._timing.now() - selectedAt;
-      stream.setFreshness(Number.isFinite(age) && age >= 0 && age < SCOPE_FRAME_SILENCE_MS ? 'fresh' : 'stale');
+      const live = this._arrivalIsLive(source, now);
+      if (live) deadline = Math.min(deadline, this._arrivals[source]! + SCOPE_FRAME_SILENCE_MS);
+      deadline = Math.min(deadline, this._streams[source]!.updateLiveness(now));
       if (health.frameSeen !== live) this._setHealth(source, { ...health, frameSeen: live });
     }
+    if (this._clockHandle !== null) {
+      if (Number.isFinite(deadline) && this._clockDeadline <= deadline) return;
+      this._timing.clearTimeout(this._clockHandle);
+      this._clockHandle = null;
+    }
+    this._clockDeadline = deadline;
+    if (!Number.isFinite(deadline)) return;
+    this._clockHandle = this._timing.setTimeout(() => {
+      this._clockHandle = null;
+      this._ensureClock();
+    }, deadline - now);
   }
 
   private _setHealth(source: ScopeSource, next: ScopeHealth): void {

@@ -32,10 +32,12 @@ from rigplane.runtime._poller_types import (
     PttOn,
     validate_command_queue_entry_currency,
 )
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.fixture_rows import CatPairRow
 from rigplane_testkit.yaesu import FakeCatRadio
 from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable
+import rigplane_testkit.yaesu.cat_fake as cat_fake_module
 
 _RIGS_DIR = Path(__file__).parents[2] / "rigs"
 
@@ -210,17 +212,37 @@ async def test_reject_fault_answers_question_mark(
     assert await client.ask("PS;") == "PS1"  # other commands unaffected
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.asyncio
 async def test_silence_fault_then_recovery(
-    client: _CatClient, fake: FakeCatRadio
+    client: _CatClient,
+    fake: FakeCatRadio,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The fake's mute window reads time.monotonic(): scope it to the virtual
+    # clock so the window and the test's advances share one clock.
+    virtual_clock.scope_to(monkeypatch, cat_fake_module)
     fake.silence(0.4)
     await client.send("FA;")
-    await client.assert_silent(timeout=0.3)  # swallowed: not even dispatched
+    # Swallowed: recorded but never answered — nothing reaches the wire
+    # within 0.3 virtual seconds of the 0.4 s mute window. The delivery wait
+    # is a real socket event; the quiet window is virtual time.
+    await await_until(
+        lambda: fake.commands == ("FA;",),
+        description="fake records the swallowed line",
+    )
+    await virtual_clock.elapse(0.3)
+    reader = client.reader
+    assert reader is not None
+    assert not reader._buffer
     assert fake.commands == ("FA;",)
     assert fake.frequency_hz == 14_074_000
-    await asyncio.sleep(0.25)
+    await virtual_clock.elapse(0.25)
     assert await client.ask("FA;") == "FA014074000"
+    # Ordered barrier: a stale FA reply from a broken mute would shift every
+    # later line, so the distinct PS; answer cannot be a masquerading FA echo.
+    assert await client.ask("PS;") == "PS1"
 
 
 @pytest.mark.asyncio
@@ -344,17 +366,36 @@ async def test_reject_fault_surfaces_as_the_backends_typed_rejection(
         await radio.disconnect()
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.asyncio
 async def test_silence_fault_drives_the_backend_timeout_path(
     fake: FakeCatRadio,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The fake's mute window reads time.monotonic(): scope it to the virtual
+    # clock so the window and the backend's read timeout share one clock.
+    virtual_clock.scope_to(monkeypatch, cat_fake_module)
     radio = _radio_for(fake)
     await radio.connect()
     try:
         fake.silence(1.2)
+        # The backend's single read attempt times out on the virtual clock;
+        # no retry loop hides behind it (transport raises first attempt).
+        pending = asyncio.ensure_future(radio.get_freq())
+        # The request must reach the fake while time is frozen: otherwise the
+        # timeout could fire before the request is processed, instead of
+        # because the silence fault swallowed it (elapse() settles loop
+        # callbacks, not kernel delivery).
+        request_count = len(fake.commands)
+        await await_until(
+            lambda: len(fake.commands) > request_count,
+            description="fake receives the frequency request",
+        )
+        await virtual_clock.elapse(1.0)
         with pytest.raises(CatTimeoutError):
-            await radio.get_freq()
-        await asyncio.sleep(0.3)  # let the silence window lapse
+            await pending
+        await virtual_clock.elapse(0.3)  # let the silence window lapse
         assert await radio.get_freq() == 14_074_000
     finally:
         await radio.disconnect()

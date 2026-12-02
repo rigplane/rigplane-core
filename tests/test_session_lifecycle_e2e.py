@@ -57,6 +57,7 @@ import struct
 
 import pytest
 
+from rigplane.core.transport import PING_PERIOD
 from rigplane.exceptions import AuthenticationError
 from rigplane.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.radio import IcomRadio
@@ -65,13 +66,16 @@ from rigplane.runtime.session_lifecycle import (
     AttemptResult,
     LifecycleState,
 )
+from rigplane.testing.timing import VirtualClock
 
 from _perf_helpers import fast_connect
 from mock_server import _PT_DATA, MockIcomRadio
 
-# Mirror of the constant defined in tests/conftest.py — imported locally to
+# Mirror of the constants defined in tests/conftest.py — defined locally to
 # avoid a conftest shadowing issue when pytest collects tests/integration/ too.
-FAST_KEEPALIVE_HOLD_S: float = 0.5
+# The hold is counted in the client's ping cadence (MOR-4946, see conftest).
+FAST_KEEPALIVE_MISSED_PINGS: int = 4
+FAST_KEEPALIVE_HOLD_S: float = FAST_KEEPALIVE_MISSED_PINGS * PING_PERIOD
 
 pytestmark = pytest.mark.asyncio
 
@@ -332,7 +336,11 @@ async def test_t3_aborted_attempt_releases_then_resident_retry_succeeds(
             return AttemptResult(AttemptOutcome.SESSION_BUSY_REJECT)
         # Snapshot the wire state the instant the retry attempt begins: the
         # release must already have happened (no held session, no busy reject).
-        state["released_after_claim"] = (sim.released_count, sim.busy_rejects)
+        state["released_after_claim"] = (
+            sim.released_count,
+            sim.busy_rejects,
+            sim.last_release_reason,
+        )
         return await real_attempt()
 
     mech.connect_attempt = first_transient_then_real  # type: ignore[method-assign]
@@ -349,9 +357,11 @@ async def test_t3_aborted_attempt_releases_then_resident_retry_succeeds(
     # Release happened BEFORE the retry: at retry-start the sim had already freed
     # the first claim and recorded no busy reject.
     assert state["released_after_claim"] is not None
-    released_at_retry, busy_at_retry = state["released_after_claim"]
+    released_at_retry, busy_at_retry, reason_at_retry = state["released_after_claim"]
     assert released_at_retry >= 1
     assert busy_at_retry == 0
+    # The client released it; a hold expiry during the cooldown would not count.
+    assert reason_at_retry in MockIcomRadio.CLIENT_END_REASONS, reason_at_retry
 
     # The event stream proves the release-before-retry ordering:
     # CONNECTING -> COOLDOWN(busy) -> CONNECTING -> CONNECTED.
@@ -360,6 +370,45 @@ async def test_t3_aborted_attempt_releases_then_resident_retry_succeeds(
     assert events[-1] == ("connecting", "connected", "none")
 
     await radio.disconnect()
+
+
+@pytest.mark.timeout(10)
+async def test_t3_fixture_hold_keeps_a_pinging_client_through_a_loop_stall(
+    single_owner_radio: MockIcomRadio, virtual_clock: VirtualClock
+) -> None:
+    """MOR-4946: the fixture's hold outlives the client's own ping cadence.
+
+    T3 (and every T-test that asserts ``session_held`` after a real connect)
+    failed on a loaded 3.11 worker (run 46230243197): the client CONNECTED,
+    then ``sim.session_held`` was False. The simulator renews the hold only on
+    the owner's control pings, one per ``PING_PERIOD``; the fixture hold was
+    exactly one ping period, so a stalled loop fired the hold timer before the
+    next ping landed and freed a live client's session.
+
+    Forced order on the virtual clock: every ping lands one whole ping period
+    late (a missed ping), which the old 0.5 s hold could not survive. The
+    session must stay held; a client that stops pinging still loses it after
+    the hold, so the fixture keeps modelling a dropped client.
+    """
+    sim = single_owner_radio
+    assert sim.keepalive_hold_s == FAST_KEEPALIVE_HOLD_S
+    owner = (("127.0.0.1", 50001), 0x0001A126)
+    sim._claim_session(owner)  # what an accepted conninfo does
+    assert sim.session_held is True
+
+    for _ in range(6):
+        await virtual_clock.elapse(2 * PING_PERIOD)  # one ping missed, next one late
+        assert sim.session_held is True, (
+            "a pinging client lost its session to a one-ping loop stall: "
+            f"hold {sim.keepalive_hold_s}s vs ping period {PING_PERIOD}s"
+        )
+        sim._refresh_keepalive(owner)  # what the owner's control ping does
+    assert sim.released_count == 0
+
+    # The client goes silent: the hold still frees the session on its own.
+    await virtual_clock.elapse(sim.keepalive_hold_s + PING_PERIOD)
+    assert sim.session_held is False
+    assert sim.last_release_reason == "keepalive_timeout"
 
 
 # ---------------------------------------------------------------------------
@@ -684,7 +733,9 @@ async def test_t12_connect_under_packet_loss_no_stale_session() -> None:
     A dedicated lossy simulator is used (the shared fixtures are loss-free)."""
     sim = MockIcomRadio(
         single_owner=True,
-        keepalive_hold_s=FAST_KEEPALIVE_HOLD_S * 6,  # outlive a few retries
+        # Own 3 s hold (the pre-MOR-4946 value), not the fixture constant: shorter
+        # than the 8 s connect deadline, so a keepalive gap still shows here.
+        keepalive_hold_s=3.0,
         drop_rate=0.25,
     )
     await sim.start()

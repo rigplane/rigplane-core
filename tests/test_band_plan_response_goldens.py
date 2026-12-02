@@ -51,6 +51,9 @@ _WINDOWS: dict[str, tuple[int, int]] = {
     "IARU-R3": (5_375_000, 5_395_000),
 }
 _UNLOADED_WINDOW = (13_825_000, 14_525_000)
+_RECEIVE_SEGMENTS_PATH = (
+    "/api/v1/band-plan/segments?start=0&end=9007199254740991&layers=broadcast,utility"
+)
 
 _PROVENANCE = (
     "Real-handler replay: tests/test_band_plan_response_goldens.py builds this "
@@ -87,6 +90,7 @@ async def build_goldens(plans_dir: Path, empty_dir: Path) -> dict[str, Any]:
         await srv.start()
         host, port = _addr(srv)
         golden["layers"] = await _get_json(host, port, "/api/v1/band-plan/layers")
+        golden["receiveSegments"] = await _get_json(host, port, _RECEIVE_SEGMENTS_PATH)
         for region, (start, end) in _WINDOWS.items():
             status, _, raw = await _http_post_json(
                 host, port, "/api/v1/band-plan/config", {"region": region}
@@ -136,6 +140,24 @@ async def test_committed_goldens_match_the_real_handlers(tmp_path: Path) -> None
         "band-plan response goldens are stale; regenerate them (see the module "
         "docstring) and review the diff"
     )
+
+
+def test_receive_band_labels_are_served_by_the_panorama_endpoint() -> None:
+    golden = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
+    segments = golden["receiveSegments"]["segments"]
+    assert {segment["layer"] for segment in segments} == {"broadcast", "utility"}
+    for hz, label in (
+        (6_060_000, "49m"),
+        (27_185_000, "CB"),
+        (100_000_000, "WFM"),
+        (121_500_000, "AIR"),
+        (156_800_000, "MARINE"),
+        (162_550_000, "NOAA"),
+    ):
+        assert any(
+            segment["start"] <= hz <= segment["end"] and segment["label"] == label
+            for segment in segments
+        ), (hz, label)
 
 
 def test_goldens_pin_the_scenarios_the_frontend_relies_on() -> None:

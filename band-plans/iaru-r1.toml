@@ -14,6 +14,44 @@ priority = 10
 version = "2025.1"
 updated = "2026-10-29"
 
+# LF/MF source: IARU Region 1 HF Band Plan, 2200 m and 630 m rows and notes.
+# https://www.iaru-r1.org/wp-content/uploads/2019/08/hf_r1_bandplan.pdf
+
+# ── 2200m ─────────────────────────────────────────────
+
+[[band]]
+name = "2200m"
+start = 135_700
+end = 137_800
+
+  [[band.segment]]
+  start = 135_700
+  end = 137_800
+  mode = "cw"
+  label = "CW"
+  notes = "CW, QRSS and narrow-band digital modes; 200 Hz max bandwidth."
+
+# ── 630m ──────────────────────────────────────────────
+
+[[band]]
+name = "630m"
+start = 472_000
+end = 479_000
+
+  [[band.segment]]
+  start = 472_000
+  end = 475_000
+  mode = "cw"
+  label = "CW"
+  notes = "200 Hz max bandwidth; account for existing non-directional beacons when selecting a frequency."
+
+  [[band.segment]]
+  start = 475_000
+  end = 479_000
+  mode = "digital"
+  label = "NB"
+  notes = "CW and digimodes; 500 Hz bandwidth suggested. Account for existing non-directional beacons when selecting a frequency."
+
 # ── 160m ──────────────────────────────────────────────
 
 [[band]]

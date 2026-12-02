@@ -14,6 +14,7 @@ from rigplane.scope.models import (
     GrantedView,
     NativeFrame,
     ScopeSourcePlugin,
+    ScopeTarget,
     ScopeWireFrame,
     SourceCapabilities,
     Subscription,
@@ -24,6 +25,7 @@ from rigplane.testing.timing import await_until
 
 class FakeSource:
     kind = "iq_fft"
+    span_choices_hz: tuple[float, ...] = ()
 
     def __init__(self):
         self.callbacks = []
@@ -41,7 +43,7 @@ class FakeSource:
         return SourceCapabilities(
             receivers=(None, 0, 1),
             view_modes=("fixed", "center", "free"),
-            span_choices_hz=(),
+            span_choices_hz=self.span_choices_hz,
             native_width=4096,
             max_fps=30,
             coverage_rule="native",
@@ -61,7 +63,7 @@ class FakeSource:
         return self.coverage
 
     async def set_view(self, view, receiver=None, *, apply_width=True):
-        self.set_views.append((view, receiver))
+        self.set_views.append((view, receiver, apply_width))
         if self.fail_view:
             raise RuntimeError("view failed")
         return GrantedView(
@@ -615,6 +617,33 @@ async def test_initial_paused_demand_does_not_start_or_set_view():
     assert source.set_views == [] and source.callbacks == []
     await paused.close()
     assert source.starts == source.stops == 0
+
+
+@pytest.mark.parametrize("receiver", [None, 0])
+async def test_main_scope_summary_does_not_set_view(receiver):
+    source = FakeSource()
+    source.kind = "radio"
+    source.span_choices_hz = (2_400,)
+    hub = ScopeHub(encoder=Encoder())
+    hub.register("radio", source)
+    subscription = await hub.subscribe(ScopeTarget("radio", receiver))
+    try:
+        assert source.set_views == []
+    finally:
+        await subscription.close()
+
+
+async def test_sub_scope_summary_follows_without_applying_width():
+    source = FakeSource()
+    source.kind = "radio"
+    source.span_choices_hz = (2_400,)
+    hub = ScopeHub(encoder=Encoder())
+    hub.register("radio", source)
+    subscription = await hub.subscribe(ScopeTarget("radio", 1))
+    try:
+        assert source.set_views == [(FollowView("vfo", 2_400), 1, False)]
+    finally:
+        await subscription.close()
 
 
 async def test_positive_demand_transitions_retain_paused_clients():
