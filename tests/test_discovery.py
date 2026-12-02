@@ -38,6 +38,7 @@ from rigplane.discovery import (
     probe_serial_yaesu_cat,
     probe_xiegu_model_id,
 )
+from rigplane.testing.timing import VirtualClock
 from rigplane.usb_audio_resolve import AudioDeviceMapping
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -3392,31 +3393,55 @@ class TestCivProbeFraming:
         assert _parse_probe_response("fake", 115200, data) is None
 
     @pytest.mark.asyncio
-    async def test_repeated_non_id_chunks_share_one_read_deadline(self, monkeypatch):
-        original_wait_for = asyncio.wait_for
-        deadlines, budgets = [], []
+    @pytest.mark.timeout(10)
+    async def test_repeated_non_id_chunks_share_one_read_deadline(
+        self, virtual_clock: VirtualClock
+    ):
+        """Every read waits on what is left of ONE deadline (MOR-5212).
 
-        async def recording_wait_for(awaitable, timeout):
-            deadlines.append(asyncio.get_running_loop().time() + timeout)
-            budgets.append(timeout)
-            return await original_wait_for(awaitable, timeout=timeout)
+        Virtual clock: the per-chunk delay and the probe's read loop are
+        loop timers, so the two 5 ms delays cost no real time and the
+        deadline arithmetic is exact. On the real clock a loaded runner
+        could spend the 30 ms budget inside the first two reads, the loop
+        then never issued the third and the count read 2 instead of 3.
+        ``asyncio.wait_for`` itself is left alone: the shared deadline is
+        read off when each read started and when the last one was
+        cancelled.
+        """
+        starts: list[float] = []
+        cancelled_at: list[float] = []
 
         class Reader(_FakeReader):
             async def read(self, size):
+                starts.append(asyncio.get_running_loop().time())
                 if not self._queue.empty():
                     await asyncio.sleep(0.005)
-                return await super().read(size)
+                try:
+                    return await super().read(size)
+                except asyncio.CancelledError:
+                    cancelled_at.append(asyncio.get_running_loop().time())
+                    raise
 
         unrelated = b"\xfe\xfe\xe0\x94\x03\x00\x00\xfd"
         reader, writer = Reader([unrelated, unrelated]), _FakeWriter()
-        monkeypatch.setattr(asyncio, "wait_for", recording_wait_for)
-        assert (
-            await probe_serial_civ(
+        probe = asyncio.create_task(
+            probe_serial_civ(
                 "fake", [115200], 0.03, _open_serial=_make_open(reader, writer)
             )
-            is None
         )
-        assert len(budgets) == 3
-        assert max(deadlines) - min(deadlines) < 0.004
-        assert budgets[-1] < budgets[0] - 0.005
+        # One shared 30 ms deadline: 5 ms + 5 ms of chunk delay, then the
+        # remaining 20 ms spent waiting for a third chunk that never comes.
+        await virtual_clock.elapse(0.05)
+        assert await probe is None
+        assert len(starts) == 3
+        t0 = starts[0]
+        assert [start - t0 for start in starts] == [
+            pytest.approx(offset, rel=0, abs=1e-6) for offset in (0.0, 0.005, 0.010)
+        ]
+        # Three reads, one deadline: the last read is cancelled at the
+        # FIRST read's deadline, not 30 ms after its own start.
+        assert [timestamp - t0 for timestamp in cancelled_at] == [
+            pytest.approx(0.03, rel=0, abs=1e-6)
+        ]
+        assert cancelled_at[0] - starts[-1] < 0.03 - 0.005
         assert writer.closed
