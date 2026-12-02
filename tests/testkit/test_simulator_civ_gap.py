@@ -196,14 +196,25 @@ async def client():
 
 
 @pytest.fixture
-async def paced_server(virtual_clock: VirtualClock):
+async def pacing_clock(request: pytest.FixtureRequest):
+    loop = asyncio.get_running_loop()
+    clock = VirtualClock(start=request.param)
+    clock.install(loop)
+    try:
+        yield clock
+    finally:
+        clock.uninstall(loop)
+
+
+@pytest.fixture
+async def paced_server(pacing_clock: VirtualClock):
     """A simulator whose repeat loop runs on the test's virtual clock.
 
     ``clock=`` is the pacing clock and the same clock is the event loop's
     ``loop.time``, so the 0.1 s tick timer and the round decision read one
-    clock that moves only on ``virtual_clock.elapse``.
+    clock that moves only on ``pacing_clock.elapse``.
     """
-    s = MockIcomRadio(clock=virtual_clock)
+    s = MockIcomRadio(clock=pacing_clock)
     await s.start()
     yield s
     await s.stop()
@@ -291,8 +302,9 @@ async def test_lost_tracked_packet_gets_single_requests_then_fill(
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("pacing_clock", [2**19 + 0.5, 2**23 + 0.5], indirect=True)
 async def test_unfilled_gap_repeats_ranges_twice_per_round(
-    paced_server: MockIcomRadio, client: _UdpClient, virtual_clock: VirtualClock
+    paced_server: MockIcomRadio, client: _UdpClient, pacing_clock: VirtualClock
 ) -> None:
     """Skipped 154-156: the radio repeats ``ranges [[154, 156]]`` twice per
     0.1 s round, answers no CI-V data, and still answers pings.
@@ -302,6 +314,9 @@ async def test_unfilled_gap_repeats_ranges_twice_per_round(
     count is exact and a loaded runner (a loop thread that gets a tick
     late) cannot change it (MOR-5231). Every receive waits for the real
     datagram under a real deadline.
+
+    At both fixed starts, subtracting consecutive tick times gives a
+    difference just below 0.1 s, so a subtraction-based gate skips rounds.
     """
     rows = _fixture_rows("gap_never_filled")
     script = _client_side(rows)
@@ -334,7 +349,7 @@ async def test_unfilled_gap_repeats_ranges_twice_per_round(
     # the window) and every tick draws one round of two — the immediate pair
     # plus five rounds. Every packet is the same ranges request, never the
     # held echo.
-    await virtual_clock.elapse(0.55)
+    await pacing_clock.elapse(0.55)
     assert server.civ_retransmit_requests == 12
     stamps = [at for at, _ in server.civ_retransmit_request_log]
     assert len(stamps) == 6  # one stamp per round, on the virtual clock
