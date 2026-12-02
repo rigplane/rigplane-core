@@ -6,6 +6,7 @@ import pytest
 
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.tci.handler import CommandOutcome
+from rigplane.testing.timing import await_until
 
 from tci_adapter_stub import (
     StubAuthority,
@@ -299,6 +300,7 @@ async def test_managed_split_freq_write_goes_through_queue() -> None:
     assert radio.freq_b == 14_076_000
 
 
+@pytest.mark.timeout(60)
 async def test_conformance_product_surface_through_socket(
     tcp_available: None,
 ) -> None:
@@ -363,9 +365,13 @@ async def test_conformance_product_surface_through_socket(
 
         async def _send_and_wait(cmd: str, want: tuple) -> None:  # type: ignore[no-untyped-def]
             await listener.send(cmd)
-            async with asyncio.timeout(5.0):
-                while want not in seen:
-                    await asyncio.sleep(0.01)
+            # A real socket delivery: wait for the echo event itself,
+            # bounded in real time (MOR-4075).
+            await await_until(
+                lambda: want in seen,
+                timeout=5.0,
+                description=f"{cmd} echo to arrive",
+            )
 
         # Channel B through the managed queue (production queue path).
         await _send_and_wait("vfo:0,1,14076000;", ("VFO", 0, 1, 14076000))
@@ -395,12 +401,19 @@ async def test_conformance_product_surface_through_socket(
         assert radio.key_speed == 30
     finally:
         listener.shutdown()
+        # wait() returns once the connection task ends; join it as a task
+        # and bound the join in real time instead of raising a timeout.
+        # The join may lose a race with the server's own close reply, so a
+        # missed bound is not a test failure (MOR-4075).
+        wait_task = asyncio.create_task(listener.wait())
         try:
-            async with asyncio.timeout(5.0):
-                await listener.wait()
-        except Exception:
+            await await_until(
+                wait_task.done,
+                timeout=5.0,
+                description="listener connection task to end",
+            )
+        except AssertionError:
             pass
-        await asyncio.sleep(0)
         current = asyncio.current_task()
         for task in [
             t for t in asyncio.all_tasks() if t is not current and not t.done()
@@ -413,6 +426,7 @@ async def test_conformance_product_surface_through_socket(
         await server.stop()
 
 
+@pytest.mark.timeout(60)
 async def test_conformance_write_round_trip(tcp_available: None) -> None:
     import asyncio
 
@@ -450,23 +464,36 @@ async def test_conformance_write_round_trip(tcp_available: None) -> None:
         await listener.ready()
         seen.clear()
         await listener.send("vfo:0,0,14075000;")
-        async with asyncio.timeout(5.0):
-            while not [s for s in seen if s[0] == "VFO"]:
-                await asyncio.sleep(0.01)
+        # Real socket deliveries: wait for each echo event itself,
+        # bounded in real time (MOR-4075).
+        await await_until(
+            lambda: [s for s in seen if s[0] == "VFO"],
+            timeout=5.0,
+            description="VFO echo to arrive",
+        )
         assert seen[-1] == ("VFO", 0, 0, 14075000)
         await listener.send("drive:0,75;")
-        async with asyncio.timeout(5.0):
-            while not [s for s in seen if s[0] == "DRIVE"]:
-                await asyncio.sleep(0.01)
+        await await_until(
+            lambda: [s for s in seen if s[0] == "DRIVE"],
+            timeout=5.0,
+            description="DRIVE echo to arrive",
+        )
         assert seen[-1] == ("DRIVE", 0, None, 75)
     finally:
         listener.shutdown()
+        # wait() returns once the connection task ends; join it as a task
+        # and bound the join in real time instead of raising a timeout.
+        # The join may lose a race with the server's own close reply, so a
+        # missed bound is not a test failure (MOR-4075).
+        wait_task = asyncio.create_task(listener.wait())
         try:
-            async with asyncio.timeout(5.0):
-                await listener.wait()
-        except Exception:
+            await await_until(
+                wait_task.done,
+                timeout=5.0,
+                description="listener connection task to end",
+            )
+        except AssertionError:
             pass
-        await asyncio.sleep(0)
         current = asyncio.current_task()
         for task in [
             t for t in asyncio.all_tasks() if t is not current and not t.done()
