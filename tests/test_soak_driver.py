@@ -1036,6 +1036,7 @@ async def _run_cycle_with_process_script(
     task_provenance: bool = False,
     clock: _SettleClock | None = None,
     baseline_settle: bool = False,
+    owned_counts: bool = False,
 ) -> tuple[soak_driver.SoakDriver, list[float]]:
     """One recovered cycle over a scripted feed; records asyncio.sleep delays.
 
@@ -1097,11 +1098,21 @@ async def _run_cycle_with_process_script(
 
     real_probe = driver._stability_probe
 
-    async def probe(phase: str = "pre", *, settle_baseline: bool = False) -> Any:
+    async def probe(
+        phase: str = "pre",
+        *,
+        settle_baseline: bool = False,
+        pre: soak_driver.ProcessSample | None = None,
+    ) -> Any:
         return await real_probe(
-            phase, settle_baseline=settle_baseline and baseline_settle
+            phase, settle_baseline=settle_baseline and baseline_settle, pre=pre
         )
 
+    async def drain() -> None:
+        pass
+
+    if owned_counts:
+        driver._runtime_task_adapter = SimpleNamespace(wait_for_transient_work=drain)
     monkeypatch.setattr(driver, "_stability_probe", probe)
     monkeypatch.setattr(sampler, "fetch_runtime", runtime)
     monkeypatch.setattr(sampler, "fetch_connection_status", status)
@@ -1296,7 +1307,8 @@ async def test_stability_settle_counts_no_task_of_its_own(
     delta, the boundary reads as a surplus that never drains, and the
     settle spins to its window; the in-task bound never calls
     ``wait_for``, both routes read exactly the delta, and the settle
-    ends after the initial sample plus three stable readings.
+    reaches validation after the initial sample plus three stable readings,
+    and the validating trio sees the same task population.
     """
     driver = soak_driver.SoakDriver(
         soak_driver.SoakConfig(duration_s=45),
@@ -1350,7 +1362,7 @@ async def test_stability_settle_counts_no_task_of_its_own(
             asyncio_tasks=baseline_fallback,
             connection="connected",
         )
-        await driver._settle_stability_counts(pre)
+        await driver._stability_probe("post", pre=pre)
     finally:
         for extra in extras:
             extra.cancel()
@@ -1364,9 +1376,12 @@ async def test_stability_settle_counts_no_task_of_its_own(
         count - baseline_runtime == soak_driver.STABILITY_TOLERANCE
         for count in runtime_route_counts
     )
-    assert (
-        len(fallback_route_counts) == 1 + soak_driver._STABILITY_SETTLE_STABLE_READINGS
+    expected_samples = (
+        1
+        + soak_driver._STABILITY_SETTLE_STABLE_READINGS
+        + soak_driver._STABILITY_PROBE_COUNT
     )
+    assert len(fallback_route_counts) == expected_samples
 
 
 async def test_stability_settle_waits_out_a_long_plateau_before_late_decay(
@@ -1559,20 +1574,8 @@ async def test_stability_pre_probe_is_not_lifted_by_the_stacks_own_poll_work(
     tasks_values = [38, 35, 35, 35, 35] + [38] * 3 + [35] * 3
     script = _process_script([48] * 20, tasks_values=tasks_values)
 
-    class _Owned:
-        @staticmethod
-        async def wait_for_transient_work() -> None:
-            pass
-
-    real_run = soak_driver.SoakDriver._reconnect_cycle
-
-    async def owned_cycle(self: soak_driver.SoakDriver) -> None:
-        self._runtime_task_adapter = _Owned()
-        await real_run(self)
-
-    monkeypatch.setattr(soak_driver.SoakDriver, "_reconnect_cycle", owned_cycle)
     driver, sleeps = await _run_cycle_with_process_script(
-        monkeypatch, script, baseline_settle=True
+        monkeypatch, script, baseline_settle=True, owned_counts=True
     )
     (entry,) = driver._reconnects
     assert entry["recovered"] is True
@@ -1585,6 +1588,29 @@ async def test_stability_pre_probe_is_not_lifted_by_the_stacks_own_poll_work(
     # the post settle's 3 s wait.
     assert sleeps[:4] == [soak_driver._STABILITY_SETTLE_STEP_S] * 4
     assert sleeps[4] == 3.0
+
+
+async def test_stability_post_probe_is_not_lifted_by_the_stacks_own_poll_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The post validation trio can catch the same poll work as pre (MOR-5212)."""
+    # Pre settle and trio, initial post trio, then post settle and trio.
+    # Once the last burst drains, the feed holds at the resident count.
+    tasks_values = [35] * 4 + [38] * 6 + [35] * 4 + [38] * 3 + [35] * 4
+    script = _process_script([48] * len(tasks_values), tasks_values=tasks_values)
+    driver, _sleeps = await _run_cycle_with_process_script(
+        monkeypatch,
+        script,
+        baseline_settle=True,
+        owned_counts=True,
+        probe_diagnostics=True,
+    )
+    (entry,) = driver._reconnects
+    assert entry["recovered"] is True
+    assert entry["tasksPre"] == entry["tasksPost"] == 35
+    assert _stability_status(entry, "tasks")["status"] == "PASS"
+    diagnostic = driver._build_report()["probeDiagnostics"]
+    assert diagnostic["phases"]["post"]["median"]["asyncioTasks"] == 38
 
 
 async def test_stability_baseline_settle_is_bounded_by_its_budget(
@@ -1612,17 +1638,27 @@ async def test_stability_baseline_settle_is_bounded_by_its_budget(
     assert sleeps[budget] == 3.0
 
 
+@pytest.mark.parametrize(
+    ("pre_tasks", "post_tasks", "owned_counts"),
+    [(30, 40, False), (38, 41, True)],
+    ids=["process-wide", "owned"],
+)
 async def test_stability_baseline_settle_never_hides_a_persistent_surplus(
     monkeypatch: pytest.MonkeyPatch,
+    pre_tasks: int,
+    post_tasks: int,
+    owned_counts: bool,
 ) -> None:
     """A settled baseline still fails a post count that stays above it."""
-    script = _process_script([48] * 40, tasks_values=[30] * 4 + [30] * 3 + [40] * 30)
+    script = _process_script(
+        [48] * 40, tasks_values=[pre_tasks] * 7 + [post_tasks] * 30
+    )
     driver, _sleeps = await _run_cycle_with_process_script(
-        monkeypatch, script, baseline_settle=True
+        monkeypatch, script, baseline_settle=True, owned_counts=owned_counts
     )
     (entry,) = driver._reconnects
-    assert entry["tasksPre"] == 30
-    assert entry["tasksPost"] == 40
+    assert entry["tasksPre"] == pre_tasks
+    assert entry["tasksPost"] == post_tasks
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
 
 
@@ -1673,16 +1709,25 @@ async def test_stability_probe_drains_session_work_and_counts_late_leaks(
             tasks.extend(spike)
         return True
 
-    settle = driver._settle_stability_counts
+    settle = driver._settle_quiesced_counts
+    probe_samples = driver._stability_probe_samples
 
-    async def settle_before_leak(pre: soak_driver.ProcessSample) -> Any:
-        release_spike.set()
-        await asyncio.gather(*spike)
-        result = await settle(pre)
-        # The leak arrives after the settle's final reading, before the re-probe.
-        assert len(adapter.owned_task_population()) == 0
-        tasks.extend(asyncio.create_task(release_leak.wait()) for _ in range(3))
-        return result
+    async def settle_before_leak(
+        phase: str, pre: soak_driver.ProcessSample | None
+    ) -> soak_driver.ProcessSample:
+        if pre is not None:
+            release_spike.set()
+            await asyncio.gather(*spike)
+        return await settle(phase, pre)
+
+    async def probe_with_leak(
+        phase: str, *, retry: bool = False
+    ) -> soak_driver.ProcessSample:
+        if retry:
+            # The leak arrives after the calm streak, at the validating trio.
+            assert len(adapter.owned_task_population()) == 0
+            tasks.extend(asyncio.create_task(release_leak.wait()) for _ in range(3))
+        return await probe_samples(phase, retry=retry)
 
     async def control(action: str) -> None:
         pass
@@ -1699,7 +1744,8 @@ async def test_stability_probe_drains_session_work_and_counts_late_leaks(
     monkeypatch.setattr(driver, "_wait_connection", disconnected)
     monkeypatch.setattr(driver, "_do_connect_until_recovered", connect)
     if late_leak:
-        monkeypatch.setattr(driver, "_settle_stability_counts", settle_before_leak)
+        monkeypatch.setattr(driver, "_settle_quiesced_counts", settle_before_leak)
+        monkeypatch.setattr(driver, "_stability_probe_samples", probe_with_leak)
     else:
         closing = asyncio.create_task(channel())
         web._client_tasks[closing] = "controller-session-test"
