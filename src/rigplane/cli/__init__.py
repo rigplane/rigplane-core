@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import errno
 import ipaddress
+from inspect import isawaitable
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -2959,13 +2960,14 @@ async def _run(args: argparse.Namespace) -> int:
                     AudioStats.inactive().to_dict()
                 )
 
-                async def _noop_pkt(_pkt: Any) -> None:
+                def _noop_pkt(_pkt: Any) -> None:
                     pass
 
                 await radio.start_audio_rx_opus(_noop_pkt)
                 try:
                     await asyncio.sleep(1.0)
-                    runtime_stats = await radio.get_audio_stats()
+                    stats = radio.get_audio_stats()
+                    runtime_stats = await stats if isawaitable(stats) else stats
                 finally:
                     await radio.stop_audio_rx_opus()
                 return await _cmd_audio_caps(args, runtime_stats=runtime_stats)
@@ -3095,7 +3097,10 @@ async def _run(args: argparse.Namespace) -> int:
             else:
                 return await _cmd_status(radio, args)
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        from rigplane.startup_abort import startup_os_error_token
+
+        token = startup_os_error_token(getattr(exc, "serial_open_os_error", None))
+        print(f"Error: {exc}{token}", file=sys.stderr)
         logger.debug("Traceback:", exc_info=True)
         # A live owner holds the radio session: a deliberate stop, not a
         # crash — exit 3 so a supervisor does not relaunch into it.
@@ -3169,6 +3174,9 @@ def _print_audio_stats(stats: dict[str, bool | int | float | str]) -> None:
     print(f"  underrun_count: {stats['underrun_count']}")
     print(f"  overrun_count: {stats['overrun_count']}")
     print(f"  estimated_latency_ms: {float(stats['estimated_latency_ms']):.3f}")
+    for key in ("playout_delay_ms", "playout_target_ms"):
+        if key in stats:
+            print(f"  {key}: {float(stats[key]):.3f}")
     print(f"  jitter_buffer_depth_packets: {stats['jitter_buffer_depth_packets']}")
     print(f"  jitter_buffer_pending_packets: {stats['jitter_buffer_pending_packets']}")
     print(f"  duplicates_dropped: {stats['duplicates_dropped']}")

@@ -16,9 +16,9 @@ transport and wait, with a bound, for ``civ_gap_open`` to turn False:
   ``tx_buffer`` has evicted the oldest ones and the client has nothing to
   resend for them.
 
-Each wait is a poll on an observable with a bound that only guards a hang;
-none of the waits is a fixed sleep. The failure messages of the closing wait
-and of the asserts carry ``_Recovery.report``.
+Each wait polls an observable with ``await_until`` and a bound that only
+guards a hang; none of the waits is a fixed sleep. The failure messages of
+the closing wait and of the asserts carry ``_Recovery.report``.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import random
 import struct
-import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 
@@ -35,6 +34,7 @@ import pytest
 from rigplane.core.transport import BUFSIZE, CONTROL_SIZE, MAX_MISSING, IcomTransport
 from rigplane.core.types import PacketType
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import await_until
 
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio
 
@@ -178,11 +178,17 @@ async def _until(
     what: str,
     report: Callable[[], str],
 ) -> None:
-    deadline = time.monotonic() + budget_s
-    while not done():
-        if time.monotonic() >= deadline:
-            pytest.fail(f"{what}: not reached within {budget_s} s\n{report()}")
-        await asyncio.sleep(_POLL_S)
+    """Poll ``done`` until true; ``budget_s`` only guards a hang.
+
+    The poll rides the shared ``await_until`` helper (real socket delivery
+    wakes the loop between polls) instead of a hand-rolled sleep loop. The
+    failure keeps the old shape so the live ``report()`` still names the
+    lost numbers, the requests seen and what each drew.
+    """
+    try:
+        await await_until(done, timeout=budget_s, interval=_POLL_S, description=what)
+    except AssertionError:
+        pytest.fail(f"{what}: not reached within {budget_s} s\n{report()}")
 
 
 @dataclass
@@ -192,7 +198,6 @@ class _Recovery:
     lost: int
     wire: _Wire
     requests: int = 0  # retransmit request packets the simulator sent
-    closed_after_s: float = 0.0  # from arming the loss to the gap closing
     logins: int = 0  # accepted logins since the loss was armed
     opens: int = 0  # OpenClose(open) packets since the loss was armed
     gap_open_after: bool = True
@@ -207,8 +212,7 @@ class _Recovery:
 
     def report(self) -> str:
         lines = [
-            f"lost={self.lost} requests={self.requests} "
-            f"closed_after_s={self.closed_after_s:.3f} logins={self.logins} "
+            f"lost={self.lost} requests={self.requests} logins={self.logins} "
             f"openclose_opens={self.opens} gap_open_after={self.gap_open_after} "
             f"freq={self.freq!r}",
         ]
@@ -257,7 +261,6 @@ async def _lose_and_recover(
     recovery = _Recovery(lost=lost, wire=_instrument(transport))
     logins0, opens0 = sim.login_count, sim.openclose_open_count
     requests0 = sim.civ_retransmit_requests
-    started = time.monotonic()
 
     await _lose_tracked(sim, transport, lost)
 
@@ -275,7 +278,6 @@ async def _lose_and_recover(
         "the gap to be requested, answered and closed",
         recovery.report,
     )
-    recovery.closed_after_s = time.monotonic() - started
     sim.fault_plan = None
     recovery.freq = await asyncio.wait_for(radio.get_freq(), _READ_BUDGET_S)
     recovery.gap_open_after = sim.civ_gap_open

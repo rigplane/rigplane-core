@@ -9,6 +9,7 @@ from rigplane.audio.scope_source import AudioPassband
 from rigplane.audio.bus import STAGE_RX_POST_DSP
 from rigplane.dsp.tap_registry import TapHandle
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_store import StateSnapshot
 
 
 if TYPE_CHECKING:
@@ -22,6 +23,8 @@ _AUDIO_MODE_ALIASES = {
     "DATA-FM": "FM",
     "DATA-FM-N": "FM",
 }
+_LEGACY_SYMMETRIC_MODES = frozenset({"CW", "CW-R", "RTTY", "RTTY-R", "DV"})
+_SYMMETRIC_AUDIO_MODES = _LEGACY_SYMMETRIC_MODES | {"AM", "FM", "WFM"}
 
 
 class WebScopePcmTap:
@@ -34,23 +37,64 @@ class WebScopePcmTap:
         self._sample_rate = sample_rate
         self._handle: TapHandle | None = None
 
-    def facts(self) -> AudioPassband:
-        snapshot = self._server.command_state_store.snapshot()
+    def _profile_width(
+        self, snapshot: StateSnapshot, mode: str, *, use_mode_limit: bool
+    ) -> int | None:
+        try:
+            profile = self._server._resolve_profile_if_identified()
+        except ValueError:
+            return None
+        if profile is None:
+            return None
+        read = self._server._active_primary_freq_mode_value
+        data = read(snapshot, "data_mode")
+        data_mode = data if type(data) is int else 0
+        if use_mode_limit:
+            rule = profile.resolve_filter_rule(mode, data_mode=data_mode)
+            limit: int | None = rule.max_hz if rule is not None else None
+            return limit
+        slot = read(snapshot, "filter_num")
+        default: int | None = profile.declared_filter_width(
+            mode,
+            slot if type(slot) is int else None,
+            data_mode=data_mode,
+            allow_mode_default=True,
+        )
+        return default
+
+    def facts(self, snapshot: StateSnapshot | None = None) -> AudioPassband:
+        if snapshot is None:
+            snapshot = self._server.command_state_store.snapshot()
         read = self._server._active_primary_freq_mode_value
         frequency = read(snapshot, "freq_hz")
-        width = read(snapshot, "filter_width")
+        observed_width = read(snapshot, "filter_width")
         mode = read(snapshot, "mode")
-        if (
-            not isinstance(frequency, int)
-            or frequency <= 0
-            or not isinstance(width, int)
-            or width <= 0
-            or not isinstance(mode, str)
-        ):
-            raise ValueError(
-                "audio FFT requires observed frequency, mode and filter width"
+        if type(frequency) is not int or frequency <= 0 or not isinstance(mode, str):
+            raise ValueError("audio FFT requires observed frequency and mode")
+        profile_mode = mode.upper().replace("_", "-")
+        mode = _AUDIO_MODE_ALIASES.get(profile_mode, profile_mode)
+        width: float | None = (
+            observed_width
+            if type(observed_width) is int and observed_width > 0
+            else None
+        )
+        if width is None or mode in _LEGACY_SYMMETRIC_MODES:
+            # For the legacy mirrored mapping, an IF width cannot crop
+            # the observed audio safely until its carrier offset is known.
+            width = self._profile_width(
+                snapshot, profile_mode, use_mode_limit=width is not None
             )
-        mode = _AUDIO_MODE_ALIASES.get(mode.upper(), mode.upper())
+        if width is None:
+            if self._sample_rate is None:
+                raise ValueError(
+                    "audio FFT requires a PCM sample rate for its default width"
+                )
+            # A symmetric mapping mirrors positive PCM bins around the dial.
+            width = (
+                self._sample_rate
+                if mode in _SYMMETRIC_AUDIO_MODES
+                else self._sample_rate / 2
+            )
         if mode in ("CW-U", "CW-L"):
             try:
                 pitch = snapshot.field(
@@ -68,41 +112,25 @@ class WebScopePcmTap:
                 "lower" if lower else "upper",
                 pitch if lower else -pitch,
             )
-        if mode in ("CW", "CW-R", "RTTY", "RTTY-R", "DV"):
-            # Main behaviour (AudioFftScope): a symmetric VFO-centered crop
-            # by the mode filter rule, full spectrum when the profile
-            # declares no rule. Correct-side selection is MOR-4288.
-            profile = self._server._get_profile_unless_provider_owned()
-            data_mode = self._server._active_primary_freq_mode_value(
-                snapshot, "data_mode"
-            )
-            if not isinstance(data_mode, int):
-                data_mode = 0
-            rule = (
-                profile.resolve_filter_rule(mode, data_mode=data_mode)
-                if profile is not None
-                else None
-            )
-            max_hz = rule.max_hz if rule is not None else None
-            if max_hz is None:
-                if self._sample_rate is None:
-                    raise ValueError(
-                        f"audio FFT requires observed sample rate for mode {mode}: "
-                        "no filter rule declares its bandwidth"
-                    )
-                half = self._sample_rate / 2
-            else:
-                half = max_hz / 2
-            return AudioPassband(frequency, -half, half, "both")
-        if mode not in ("USB", "LSB", "AM", "FM", "WFM"):
+        if mode in _SYMMETRIC_AUDIO_MODES:
+            return AudioPassband(frequency, -width / 2, width / 2, "both")
+        if mode not in ("USB", "LSB"):
             raise ValueError(
                 f"audio FFT RF mapping unavailable for mode {mode}: carrier offset is not observed"
             )
         lower = mode == "LSB"
-        if mode in ("AM", "FM", "WFM"):
-            return AudioPassband(frequency, -width / 2, width / 2, "both")
         low, high = (-width, 0) if lower else (0, width)
         return AudioPassband(frequency, low, high, "lower" if lower else "upper")
+
+    def uses_default_width(self, snapshot: StateSnapshot) -> bool:
+        width = self._server._active_primary_freq_mode_value(snapshot, "filter_width")
+        if type(width) is int and width > 0:
+            return False
+        try:
+            self.facts(snapshot)
+        except ValueError:
+            return False
+        return True
 
     async def acquire(self, callback: Callable[[bytes], None]) -> None:
         self.facts()

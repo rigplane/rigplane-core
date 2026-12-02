@@ -28,13 +28,19 @@ from typing import Any
 
 import pytest
 
-from rigplane.audio import AudioPacket
-from rigplane.audio.session import AudioSessionEvent, RX_LIVENESS_TIMEOUT_S
+from rigplane.audio import AudioPacket, build_audio_packet
+from rigplane.audio.lan_stream import _RX_MIN_DELAY, _RxPlayoutBuffer
+from rigplane.audio.session import (
+    AudioSessionEvent,
+    AudioSessionState,
+    RX_LIVENESS_TIMEOUT_S,
+)
 from rigplane.core.exceptions import ConnectionError as CoreConnectionError
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime._connection_state import RadioConnectionState
 from scripts.soak import soak_driver
 from rigplane.testing.timing import ManualClock, VirtualClock, await_until
+from rigplane.web.server import WebConfig, WebServer
 
 #: Bound for "frames reach the subscription again" (the property a fix must give).
 RESUME_BOUND_S = 10.0
@@ -346,7 +352,7 @@ async def test_owner_stop_during_backoff_cancels_pending_repair() -> None:
         ensure_calls: list[int] = []
         orig_ensure = radio._ensure_audio_transport
 
-        async def _fail_ensure() -> None:
+        async def _fail_ensure(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             raise CoreConnectionError("audio leg never returns")
 
@@ -385,7 +391,7 @@ async def test_silence_repair_caps_at_three_attempts_and_reports_failed_once() -
         ensure_calls: list[int] = []
         orig_ensure = radio._ensure_audio_transport
 
-        async def _fail_ensure() -> None:
+        async def _fail_ensure(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             raise CoreConnectionError("audio leg never returns")
 
@@ -419,6 +425,109 @@ async def test_silence_repair_caps_at_three_attempts_and_reports_failed_once() -
         await stack.aclose()
 
 
+@pytest.mark.parametrize("callback", ["absent", "present", "raises"])
+async def test_rx_restore_failure_is_retained_at_third_attempt_and_clears_on_frames(
+    callback: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    stack = await soak_driver._start_simulator_stack()
+    try:
+        radio = stack.radio
+        session = radio.audio_session
+        recovery: list[AudioRecoveryState] = []
+
+        def report(state: AudioRecoveryState) -> None:
+            recovery.append(state)
+            if callback == "raises":
+                raise RuntimeError("embedder callback failed")
+
+        radio._on_audio_recovery = None if callback == "absent" else report
+        server = WebServer(radio, WebConfig(radio_model="IC-7610"))
+        server._attach_audio_session_listener()
+        broadcaster = server._audio_broadcaster
+        deliveries: list[object] = []
+
+        def record_delivery() -> None:
+            deliveries.append(broadcaster.rx_start_status()["failure"])
+
+        server._on_rx_start_status_change = record_delivery
+        sub = await session.subscribe_rx("restore-failure-test")
+        try:
+            assert await _next_frame_or_none(sub, _SANITY_FIRST_FRAME_S) is not None
+            assert session.rx_restore_failed is False
+            assert broadcaster.rx_start_status()["failure"] is None
+            attempts: list[int] = []
+            observed_failures: list[tuple[bool, object]] = []
+            original_ensure = radio._ensure_audio_transport
+
+            async def fail_ensure(*, reestablish: bool = True) -> None:
+                attempts.append(1)
+                # Neither a partial budget nor an in-flight final attempt is FAILED.
+                observed_failures.append(
+                    (
+                        session.rx_restore_failed,
+                        broadcaster.rx_start_status()["failure"],
+                    )
+                )
+                raise CoreConnectionError("audio leg never returns")
+
+            radio._ensure_audio_transport = fail_ensure
+            try:
+                _kill_client_audio_only(radio)
+                await _drive_rx_silent(radio)
+                assert await await_until(
+                    lambda: (
+                        len(attempts) == 3 and radio._audio_silence_repair_task is None
+                    ),
+                    timeout=15.0,
+                )
+            finally:
+                radio._ensure_audio_transport = original_ensure
+
+            assert session.rx_restore_failed is True
+            assert observed_failures == [(False, None)] * 3
+            assert recovery == (
+                [] if callback == "absent" else [AudioRecoveryState.FAILED]
+            )
+            failure = {
+                "stage": "rx_recovery",
+                "code": "core_rx_restore_failed",
+                "reason": "retries_exhausted",
+            }
+            assert broadcaster.rx_start_status()["failure"] == failure
+            assert server.build_public_state()["audioReceive"]["failure"] == failure
+            assert deliveries[-1] == failure
+            deliveries.clear()
+            warnings = [
+                record
+                for record in caplog.records
+                if "event=rx_audio_restore_failed" in record.getMessage()
+            ]
+            assert len(warnings) == 1
+            assert warnings[0].levelname == "WARNING"
+            assert "RX audio could not be restored" in warnings[0].getMessage()
+            async with session._lock:
+                session._check_liveness_locked()
+            assert session.rx_restore_failed is True
+
+            # Re-arming alone is not evidence of recovery.
+            await radio._ensure_audio_transport()
+            assert session.rx_restore_failed is True
+            await session.reestablish()
+            _drain(sub)
+            assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
+            assert await await_until(
+                lambda: not session.rx_restore_failed, timeout=RESUME_BOUND_S
+            )
+            assert broadcaster.rx_start_status()["failure"] is None
+            assert server.build_public_state()["audioReceive"]["failure"] is None
+            assert deliveries[-1] is None
+        finally:
+            server._detach_audio_session_listener()
+            await sub.release()
+    finally:
+        await stack.aclose()
+
+
 async def test_rx_resumed_during_backoff_does_not_grant_extra_attempt() -> None:
     """A stray ``rx_resumed`` while the repair task still runs does not reset
     the episode budget: still exactly 3 rounds, one FAILED (MOR-3401 r2)."""
@@ -434,7 +543,7 @@ async def test_rx_resumed_during_backoff_does_not_grant_extra_attempt() -> None:
         ensure_calls: list[int] = []
         orig_ensure = radio._ensure_audio_transport
 
-        async def _fail_ensure() -> None:
+        async def _fail_ensure(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             raise CoreConnectionError("audio leg never returns")
 
@@ -459,10 +568,7 @@ async def test_rx_resumed_during_backoff_does_not_grant_extra_attempt() -> None:
 
 
 async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> None:
-    """A successful round does NOT reset the budget — only real frames (or
-    a new connection epoch) close the episode (MOR-3401 r3): one failed
-    round plus a successful one leaves the counter at 2, and a later death
-    is still repaired because frames flowed in between."""
+    """Two repair rounds restore frames, closing the episode before another death."""
     stack = await soak_driver._start_simulator_stack()
     try:
         radio = stack.radio
@@ -475,11 +581,11 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
         ensure_calls: list[int] = []
         orig_ensure = radio._ensure_audio_transport
 
-        async def _fail_first_ensure() -> None:
+        async def _fail_first_ensure(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             if len(ensure_calls) == 1:
                 raise CoreConnectionError("first round fails")
-            await orig_ensure()
+            await orig_ensure(reestablish=reestablish)
 
         radio._ensure_audio_transport = _fail_first_ensure  # type: ignore[method-assign]
         try:
@@ -490,11 +596,9 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
             assert await await_until(
                 lambda: radio._audio_silence_repair_task is None, timeout=15.0
             ), "repair never finished"
-            # Both rounds consumed budget (the successful round itself
-            # re-enters ensure via reestablish → start_rx, so no exact
-            # ensure count is asserted); success did not reset anything.
             assert len(teardown_calls) == 2
-            assert radio._audio_silence_repair_attempts == 2
+            radio.audio_session._check_liveness_locked()
+            assert radio._audio_silence_repair_attempts == 0
 
             # Frames flowed after the repair, so a later death opens a new
             # episode with a fresh budget and is repaired again.
@@ -515,7 +619,11 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
 async def test_third_successful_round_waits_for_real_frames(
     frames_before_return: bool,
 ) -> None:
-    """Real frames on the third round prevent FAILED across the return edge."""
+    """Real frames on the third round prevent FAILED across the return edge.
+
+    Three rounds run, the third waits for real frames, and the frames close
+    the episode back to idle (counter 0, teardown stamp cleared).
+    """
     stack = await soak_driver._start_simulator_stack()
     try:
         radio = stack.radio
@@ -529,7 +637,7 @@ async def test_third_successful_round_waits_for_real_frames(
             radio, "_teardown_audio_transport"
         )
         orig_ensure = radio._ensure_audio_transport
-        orig_reestablish = session.reestablish
+        orig_reestablish = session._reestablish_locked
         bus = radio.audio_bus
         orig_callback = bus._on_opus_packet
         allow_frames = asyncio.Event()
@@ -537,6 +645,7 @@ async def test_third_successful_round_waits_for_real_frames(
         heartbeats: list[float] = []
         ensure_calls: list[int] = []
         release_frames: asyncio.TimerHandle | None = None
+        teardown_completed_in_third_round: list[float | None] = []
 
         def _gate_real_frames(packet: AudioPacket | None) -> None:
             if allow_frames.is_set() and packet is not None:
@@ -546,15 +655,21 @@ async def test_third_successful_round_waits_for_real_frames(
                 heartbeats.append(heartbeat)
                 delivery_order.append("frame")
 
-        async def _fail_first_two_ensures() -> None:
+        async def _fail_first_two_ensures(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             if len(ensure_calls) <= 2:
                 raise CoreConnectionError("first two rounds fail")
-            await orig_ensure()
+            await orig_ensure(reestablish=reestablish)
 
         async def _reestablish_with_frame_gate() -> None:
             nonlocal release_frames
             await orig_reestablish()
+            # Inside the third round: its teardown already ran and the
+            # episode finalizer cannot have reset it yet (the repair task
+            # holds the locks). Records that the round reached reestablish.
+            teardown_completed_in_third_round.append(
+                radio._audio_silence_repair_teardown_completed
+            )
             if frames_before_return:
                 allow_frames.set()
                 assert await await_until(lambda: bool(heartbeats), timeout=2.0)
@@ -565,7 +680,7 @@ async def test_third_successful_round_waits_for_real_frames(
             delivery_order.append("return")
 
         radio._ensure_audio_transport = _fail_first_two_ensures  # type: ignore[method-assign]
-        session.reestablish = _reestablish_with_frame_gate  # type: ignore[method-assign]
+        session._reestablish_locked = _reestablish_with_frame_gate  # type: ignore[method-assign]
         bus._on_opus_packet = _gate_real_frames  # type: ignore[method-assign]
         try:
             _kill_client_audio_only(radio)
@@ -577,17 +692,23 @@ async def test_third_successful_round_waits_for_real_frames(
                 lambda: radio._audio_silence_repair_task is None, timeout=5.0
             ), "third-round frame observation did not finish"
             assert len(teardown_calls) == 3
-            assert radio._audio_silence_repair_attempts == 3
+            assert len(teardown_completed_in_third_round) == 1
+            third_teardown_completed = teardown_completed_in_third_round[0]
+            assert third_teardown_completed is not None
             assert recovery == [], "healthy third round falsely reported FAILED"
             assert (
                 delivery_order.index("frame") < delivery_order.index("return")
             ) is frames_before_return
-            assert heartbeats[0] > radio._audio_silence_repair_teardown_completed
+            assert heartbeats[0] > third_teardown_completed
+            # Real RX frames closed the episode: the counter is back to 0
+            # and the teardown stamp cleared (idle), not left at 3.
+            assert radio._audio_silence_repair_attempts == 0
+            assert radio._audio_silence_repair_teardown_completed is None
         finally:
             if release_frames is not None:
                 release_frames.cancel()
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
-            session.reestablish = orig_reestablish  # type: ignore[method-assign]
+            session._reestablish_locked = orig_reestablish  # type: ignore[method-assign]
             bus._on_opus_packet = orig_callback  # type: ignore[method-assign]
             restore_teardown()
         await sub.release()
@@ -616,7 +737,7 @@ async def test_genuine_rx_resumed_reopens_episode() -> None:
         orig_ensure = radio._ensure_audio_transport
         ensure_calls: list[int] = []
 
-        async def _fail_ensure() -> None:
+        async def _fail_ensure(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             raise CoreConnectionError("audio leg never returns")
 
@@ -642,7 +763,7 @@ async def test_genuine_rx_resumed_reopens_episode() -> None:
             # watchdog itself emits rx_resumed.
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
             await radio._teardown_audio_transport()
-            await radio._ensure_audio_transport()
+            await radio._ensure_audio_transport(reestablish=False)
             await radio.audio_bus.restart_rx()
             assert await await_until(
                 lambda: (
@@ -655,8 +776,18 @@ async def test_genuine_rx_resumed_reopens_episode() -> None:
 
             # A new real death gets a fresh budget and is repaired again.
             _kill_client_audio_only(radio)
+            killed_at = asyncio.get_running_loop().time()
             _drain(sub)
-            assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
+            async with asyncio.timeout(RESUME_BOUND_S):
+                while True:
+                    packet = await sub.get()
+                    if (
+                        packet is not None
+                        and not packet.concealed
+                        and packet.received_at is not None
+                        and packet.received_at > killed_at
+                    ):
+                        break
             assert len(teardown_calls) > repaired_teardowns
         finally:
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
@@ -717,13 +848,19 @@ async def test_two_rx_silent_start_one_repair_task(
         monkeypatch.setattr(radio, "_teardown_audio_transport", record_teardown)
         try:
             _kill_client_audio_only(radio)
+            # Settle the old reader and its playout before emitting silence.
+            await radio.stop_rx()
             _drain(sub)
+            heartbeat_before_death = bus.last_rx_frame_monotonic
             session._emit("rx_silent")  # noqa: SLF001
             first_task = radio._audio_silence_repair_task
             assert first_task is not None
             session._emit("rx_silent")  # noqa: SLF001
             assert repair_tasks == [first_task, first_task]
-            await asyncio.wait_for(asyncio.shield(first_task), RESUME_BOUND_S)
+            await await_until(
+                first_task.done, timeout=RESUME_BOUND_S, description="first repair"
+            )
+            await first_task
             assert radio._audio_silence_repair_task is None
             assert teardown_tasks == [first_task]
 
@@ -743,11 +880,30 @@ async def test_two_rx_silent_start_one_repair_task(
                 assert second_task is not first_task
                 assert first_task.done()
                 assert repair_tasks == [first_task, first_task, second_task]
-                await asyncio.wait_for(asyncio.shield(second_task), RESUME_BOUND_S)
+                await await_until(
+                    second_task.done,
+                    timeout=RESUME_BOUND_S,
+                    description="second repair",
+                )
+                await second_task
                 assert radio._audio_silence_repair_task is None
                 assert teardown_tasks == [first_task, second_task]
 
-            assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
+            def received_real_frame() -> bool:
+                while True:
+                    try:
+                        packet = sub.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return False
+                    if packet is not None and not packet.concealed:
+                        return True
+
+            await await_until(
+                received_real_frame,
+                timeout=RESUME_BOUND_S,
+                description="a real RX frame from the rebuilt leg",
+            )
+            assert bus.last_rx_frame_monotonic != heartbeat_before_death
             print(
                 f"[MOR-4351] tasks={[id(task) for task in repair_tasks]} "
                 f"teardowns={[id(task) for task in teardown_tasks]} "
@@ -828,7 +984,7 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
         orig_ensure = radio._ensure_audio_transport
         ensure_calls: list[int] = []
 
-        async def _fail_ensure() -> None:
+        async def _fail_ensure(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             raise CoreConnectionError("audio leg never returns")
 
@@ -947,8 +1103,10 @@ async def test_resume_deadline_is_shared_across_repair_and_fresh_frame(
         await run(6.0, 6.0)
 
 
+@pytest.mark.parametrize("healthy_frame_before_death", [False, True])
 async def test_successful_rounds_without_frames_cap_and_report_failed(
     monkeypatch: pytest.MonkeyPatch,
+    healthy_frame_before_death: bool,
 ) -> None:
     """Rounds that re-arm the leg but never see an RX frame still cap out
     (MOR-3401 r3): exactly 3 attempts, one FAILED, then no further
@@ -971,30 +1129,57 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
         radio._on_audio_recovery = recovery.append
         session = radio.audio_session
 
+        bus = radio.audio_bus
         sub = await session.subscribe_rx("web-audio")
-        assert await _next_frame_or_none(sub, _SANITY_FIRST_FRAME_S) is not None
+        first_frame = await _next_frame_or_none(sub, _SANITY_FIRST_FRAME_S)
+        assert first_frame is not None
+        initial_heartbeat = bus.last_rx_frame_monotonic
 
         teardown_calls, restore_teardown = _spy_method(
             radio, "_teardown_audio_transport"
         )
         orig_ensure = radio._ensure_audio_transport
-        orig_reestablish = session.reestablish
+        orig_reestablish = session._reestablish_locked
         reestablished: list[int] = []
+        release_reader = asyncio.Event()
+        reader_started = asyncio.Event()
 
-        async def _dead_ensure() -> None:
-            await orig_ensure()
+        async def _dead_ensure(*, reestablish: bool = True) -> None:
+            await orig_ensure(reestablish=reestablish)
             # The new leg is dead on arrival, but the call succeeds: the
             # radio accepted the handshake yet sends no RX frames. The RX
             # callback is only (re-)registered by reestablish below, so no
             # frame can slip through between the rebuild and the kill.
             _kill_client_audio_only(radio)
+            # A setup burst arrived before re-arm, then ingress stopped.
+            transport = radio._audio_transport
+            assert transport is not None
+            _drain(transport._packet_queue)
+            for seq in range(bus._jitter_depth):
+                raw = build_audio_packet(
+                    first_frame.data,
+                    sender_id=transport.remote_id,
+                    receiver_id=transport.my_id,
+                    send_seq=seq,
+                    ident=first_frame.ident,
+                )
+                transport._route_data_packet(raw, 0, seq, transport.remote_id)
+            assert transport._packet_queue.qsize() == bus._jitter_depth
+            receive_packet = transport.receive_packet
+
+            async def delayed_receive(timeout: float = 5.0) -> bytes:
+                await release_reader.wait()
+                reader_started.set()
+                return await receive_packet(timeout)
+
+            monkeypatch.setattr(transport, "receive_packet", delayed_receive)
 
         async def _spy_reestablish() -> None:
             await orig_reestablish()
             reestablished.append(1)
 
         radio._ensure_audio_transport = _dead_ensure  # type: ignore[method-assign]
-        session.reestablish = _spy_reestablish  # type: ignore[method-assign]
+        session._reestablish_locked = _spy_reestablish  # type: ignore[method-assign]
 
         # Inject the watchdog loop so wall time cannot add an unrequested
         # edge (the test_two_rx_silent_start_one_repair_task precedent);
@@ -1004,6 +1189,15 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
         watchdog.cancel()
         await asyncio.gather(watchdog, return_exceptions=True)
         monkeypatch.setattr(session, "_watchdog_loop", asyncio.Event().wait)
+
+        if healthy_frame_before_death:
+            # Force healthy delivery across the watchdog-stop yield. A
+            # negative-control baseline taken before it would be stale.
+            assert await await_until(
+                lambda: bus.last_rx_frame_monotonic != initial_heartbeat,
+                timeout=RESUME_BOUND_S,
+                description="healthy RX during watchdog shutdown",
+            )
 
         async def _drive_rx_silent() -> None:
             """One liveness DECISION, driven deterministically (MOR-4214):
@@ -1021,7 +1215,11 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
 
         try:
             _kill_client_audio_only(radio)
+            # Closing UDP does not stop its consumer. Join the original
+            # reader before taking the stable negative-control heartbeat.
+            await radio.stop_rx()
             _drain(sub)
+            heartbeat_before_death = bus.last_rx_frame_monotonic
 
             # One driven decision per round. Each successful-but-frameless
             # round ends its own task; the next edge continues the SAME
@@ -1030,14 +1228,33 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             # 2, 2 s before round 3, and the third round observes frames
             # for RX_LIVENESS_TIMEOUT_S before reporting FAILED once.
             for round_no in range(1, 4):
+                release_reader.clear()
+                reader_started.clear()
                 await _drive_rx_silent()
                 task = radio._audio_silence_repair_task
                 assert task is not None, (
                     f"round {round_no}: rx_silent scheduled no repair task"
                 )
+                assert await await_until(
+                    lambda: len(reestablished) == round_no, timeout=RESUME_BOUND_S
+                )
+                if round_no < 3:
+                    # Let the baseline settle before the queued reader runs.
+                    await asyncio.wait_for(asyncio.shield(task), RESUME_BOUND_S)
+                release_reader.set()
+                assert await await_until(
+                    lambda: (
+                        reader_started.is_set()
+                        and radio._audio_transport._packet_queue.empty()
+                    ),
+                    timeout=RESUME_BOUND_S,
+                    description=f"round {round_no} queued RX retired or consumed",
+                )
                 await asyncio.wait_for(asyncio.shield(task), RESUME_BOUND_S)
+                assert bus.last_rx_frame_monotonic == heartbeat_before_death
                 assert radio._audio_silence_repair_task is None
                 assert radio._audio_silence_repair_attempts == round_no
+                assert session.rx_restore_failed is (round_no == 3)
                 assert len(reestablished) == round_no
                 assert recovery == (
                     [AudioRecoveryState.FAILED] if round_no == 3 else []
@@ -1058,9 +1275,57 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             assert len(reestablished) == 3
             assert radio._audio_silence_repair_attempts == 3
             assert recovery == [AudioRecoveryState.FAILED]
+
+            # Positive control: new ingress after re-arm still reaches the
+            # unmodified bus callback and opens a fresh repair episode.
+            transport = radio._audio_transport
+            assert transport is not None
+            stream = radio._audio_stream
+            assert stream is not None
+            playout = stream._jitter_buffer
+            assert isinstance(playout, _RxPlayoutBuffer)
+            async with VirtualClock.on_running_loop() as clock:
+                with monkeypatch.context() as patch:
+                    patch.setattr(playout, "clock", clock)
+                    for seq in range(bus._jitter_depth):
+                        raw = build_audio_packet(
+                            first_frame.data,
+                            sender_id=transport.remote_id,
+                            receiver_id=transport.my_id,
+                            send_seq=seq,
+                            ident=first_frame.ident,
+                        )
+                        transport._route_data_packet(raw, 0, seq, transport.remote_id)
+                    await clock.elapse(_RX_MIN_DELAY)
+                    packet = sub.get_nowait()
+                    assert packet is not None and not packet.concealed
+            assert bus.last_rx_frame_monotonic != heartbeat_before_death
+            assert session.state is AudioSessionState.RECOVERING
+            # The real watchdog is disabled above. Observe the fresh
+            # heartbeat before advancing to a later silence decision:
+            # RECOVERING handles rx_resumed, not another rx_silent edge.
+            heartbeat = bus.last_rx_frame_monotonic
+            assert heartbeat is not None
+            with monkeypatch.context() as patch:
+                patch.setattr(session, "_monotonic", ManualClock(start=heartbeat))
+                async with session._lock:
+                    session._check_liveness_locked()
+            assert session.state is AudioSessionState.RX_ONLY, (
+                "fresh RX was not observed by a healthy liveness decision"
+            )
+            assert radio._audio_silence_repair_attempts == 0
+            assert session.rx_restore_failed is False
+            await _drive_rx_silent()
+            task = radio._audio_silence_repair_task
+            assert task is not None, "fresh ingress did not reopen the episode"
+            await asyncio.wait_for(asyncio.shield(task), RESUME_BOUND_S)
+            assert radio._audio_silence_repair_attempts == 1
+            assert len(teardown_calls) == 4
+            assert len(reestablished) == 4
+            assert recovery == [AudioRecoveryState.FAILED]
         finally:
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
-            session.reestablish = orig_reestablish  # type: ignore[method-assign]
+            session._reestablish_locked = orig_reestablish  # type: ignore[method-assign]
             restore_teardown()
         await sub.release()
     finally:
@@ -1085,7 +1350,7 @@ async def test_frames_resumed_during_backoff_stop_repair_without_teardown() -> N
         orig_ensure = radio._ensure_audio_transport
         ensure_calls: list[int] = []
 
-        async def _fail_ensure() -> None:
+        async def _fail_ensure(*, reestablish: bool = True) -> None:
             ensure_calls.append(1)
             raise CoreConnectionError("audio leg never returns")
 

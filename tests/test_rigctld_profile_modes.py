@@ -123,7 +123,11 @@ async def _simulated_radio(rig: RigConfig) -> AsyncIterator[Radio]:
 async def test_advertised_modes_round_trip(rig: RigConfig) -> None:
     model = rig.model
     expected = {
+        # Profiles with a broadcast-FM mode: WFM rides the shared rigctld
+        # mode table, so it is advertised and round-trips like any other mode
+        # (FTX-1 code 0, MOR-5170).
         "IC-705": EXPECTED_MODES | {"WFM"},
+        "FTX-1": EXPECTED_MODES | {"WFM"},
         "G7250": {"USB", "LSB", "CW", "AM", "FM"},
         "X6200": {"USB", "LSB", "CW", "CWR", "AM", "FM", "RTTY"},
     }.get(model, EXPECTED_MODES)

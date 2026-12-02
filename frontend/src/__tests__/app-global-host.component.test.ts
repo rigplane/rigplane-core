@@ -200,6 +200,35 @@ describe('AppGlobalHost — standalone, with no layout mounted', () => {
     unmount(instance);
   });
 
+  // MOR-4978 round 4: the top badge reads the operator sentence through
+  // `faultMessage` — a named cut in its own catalog words, an unknown code
+  // in the generic fault text — never the bare wire code. (`$lib/i18n` is
+  // mocked here to return keys, so the catalog sentence IS its key.)
+  // Kill-mutation: render `TX FAULT: {fault}` instead.
+  it('badges a TOT cut in catalog words, never the raw code', () => {
+    emitTx({ lastError: 'tot_expired' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(faultEl()?.getAttribute('data-fault')).toBe('tot_expired');
+      expect(faultEl()?.textContent?.trim()).toBe('core.toast.txTotExpired');
+      expect(faultEl()?.textContent).not.toContain('tot_expired');
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('badges an unknown code with the generic fault text, keeping the code for support', () => {
+    emitTx({ lastError: 'future_refusal' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(faultEl()?.getAttribute('data-fault')).toBe('future_refusal');
+      expect(faultEl()?.textContent?.trim()).toBe('core.rxTx.fault.code');
+      expect(faultEl()?.textContent).not.toBe('TX FAULT: future_refusal');
+    } finally {
+      unmount(instance);
+    }
+  });
+
   it('requests the shared power-on confirmation from the host', async () => {
     h.radioPowerOn = false;
     h.powerOn.mockResolvedValue(undefined);

@@ -26,15 +26,16 @@ import errno
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
 _WINDOWS_OPEN_CODES = {
-    5: "serial_busy",
-    32: "serial_busy",
-    2: "serial_not_found",
-    3: "serial_not_found",
+    5: ("serial_busy", "ERROR_ACCESS_DENIED"),
+    32: ("serial_busy", "ERROR_SHARING_VIOLATION"),
+    2: ("serial_not_found", "ERROR_FILE_NOT_FOUND"),
+    3: ("serial_not_found", "ERROR_PATH_NOT_FOUND"),
 }
 _WINDOWS_OPEN_REPR = re.compile(
     r".*: [A-Za-z_]\w*\(-?\d+, (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"), None, (\d+)\)\Z",
@@ -42,31 +43,70 @@ _WINDOWS_OPEN_REPR = re.compile(
 )
 
 
-def _windows_open_code(error: BaseException) -> str | None:
-    if not isinstance(error, OSError):
-        return None
+@dataclass(frozen=True)
+class SerialOpenOsError:
+    kind: Literal["posix", "win32"]
+    code: int
+    name: str | None
+
+
+def make_serial_open_os_error(
+    kind: Literal["posix", "win32"], code: int
+) -> SerialOpenOsError:
+    if kind == "win32":
+        known = _WINDOWS_OPEN_CODES.get(code)
+        name = known[1] if known else None
+    else:
+        name = errno.errorcode.get(code)
+    return SerialOpenOsError(kind, code, name)
+
+
+def _windows_open_code(error: OSError) -> int | None:
     number = getattr(error, "winerror", None)
     # pyserial serialwin32.open embeds the OS error repr without chaining it.
     if number is None and error.errno is None:
         match = _WINDOWS_OPEN_REPR.fullmatch(str(error))
         if match is not None:
             number = int(match[1])
-    return _WINDOWS_OPEN_CODES.get(number)
+    return number if isinstance(number, int) and not isinstance(number, bool) else None
 
 
 def serial_open_diagnostic(error: BaseException) -> str:
+    return serial_open_details(error)[0]
+
+
+def serial_open_os_error(error: BaseException) -> SerialOpenOsError | None:
+    return serial_open_details(error)[1]
+
+
+def serial_open_details(
+    error: BaseException,
+) -> tuple[str, SerialOpenOsError | None]:
+    """Extract the legacy diagnostic and the observed OS error in one walk."""
     seen: set[int] = set()
     pending = [error]
     timeout: str | None = None
+    timeout_os_error: SerialOpenOsError | None = None
+    observed: SerialOpenOsError | None = None
     while pending:
         current = pending.pop()
         if id(current) in seen:
             continue
         seen.add(id(current))
-        windows_code = _windows_open_code(current)
-        if windows_code is not None:
-            return windows_code
-        number = current.errno if isinstance(current, OSError) else None
+        os_error = None
+        number = None
+        if isinstance(current, OSError):
+            windows_code = _windows_open_code(current)
+            number = current.errno
+            if windows_code is not None:
+                os_error = make_serial_open_os_error("win32", windows_code)
+                known = _WINDOWS_OPEN_CODES.get(windows_code)
+                if known is not None:
+                    return known[0], os_error
+            elif isinstance(number, int) and not isinstance(number, bool):
+                os_error = make_serial_open_os_error("posix", number)
+            if observed is None:
+                observed = os_error
         if isinstance(current, PermissionError) or number in {
             errno.EACCES,
             errno.EPERM,
@@ -82,16 +122,18 @@ def serial_open_diagnostic(error: BaseException) -> str:
         else:
             if number == errno.ETIMEDOUT:
                 timeout = "serial_timeout: ETIMEDOUT"
+                timeout_os_error = os_error
             elif isinstance(current, TimeoutError) and timeout is None:
                 timeout = "serial_timeout"
+                timeout_os_error = os_error
             if current.__context__ is not None and not current.__suppress_context__:
                 pending.append(current.__context__)
             if current.__cause__ is not None:
                 pending.append(current.__cause__)
             continue
         name = errno.errorcode.get(number) if isinstance(number, int) else None
-        return f"{code}: {name}" if name else code
-    return timeout or "serial_unknown"
+        return (f"{code}: {name}" if name else code), os_error or observed
+    return timeout or "serial_unknown", timeout_os_error or observed
 
 
 async def open_serial_port(
