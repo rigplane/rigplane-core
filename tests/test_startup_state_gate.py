@@ -23,6 +23,7 @@ import time
 from collections import deque
 from collections.abc import (
     AsyncIterator,
+    Awaitable,
     Callable,
     Iterable,
     Iterator,
@@ -36,6 +37,7 @@ from typing import Any
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 import serial
 
@@ -5018,6 +5020,207 @@ async def test_wfm_mode_dependent_paths_on_ftx1() -> None:
             with pytest.raises(CommandError, match="No DATA mode partner"):
                 await radio.set_data_mode(True)
             assert fake.mode_code == "0"
+    finally:
+        await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# MOR-5170: WFM through the public API (capabilities, command, public state)
+# ---------------------------------------------------------------------------
+
+# Bound for one wait on the real listener. The production poller, the CAT
+# fake and the client sockets run on real time here, so this bounds a stuck
+# run; it is never the expected wait.
+_PUBLIC_API_DEADLINE_S = 30.0
+
+
+def _answering_ftx1_fake(**kwargs: Any) -> FakeCatRadio:
+    """The bench FTX-1 recording, answering every poll the station makes.
+
+    ``FT;`` is silent in ``_ftx1_table_silent_on_ft``; held as a register
+    answering ``FT0;`` (MAIN transmits), no poll read times out, so the
+    command queue drains at the medium cadence.
+    """
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), **kwargs)
+    fake.hold("FT", "0")
+    return fake
+
+
+@asynccontextmanager
+async def _served_ftx1(
+    fake: FakeCatRadio,
+) -> AsyncIterator[tuple[WebServer, aiohttp.ClientSession, str]]:
+    """The real FTX-1 backend over *fake*, served on a real listener.
+
+    The production path of
+    ``test_yaesu_silent_tx_func_still_opens_with_tx_target_unknown``:
+    ``FakeCatRadio`` behind the real ``YaesuCatRadio`` and its observation
+    poller, through ``WebServer.start()``. Yields the server, a real
+    ``aiohttp`` client session and its ``http://127.0.0.1:<port>`` base.
+    """
+    radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+    await asyncio.wait_for(radio.connect(), 30)
+    assert radio.connected
+    config = _gated_config()
+    config.radio_model = "FTX-1"
+    server = WebServer(radio, config)
+    try:
+        await asyncio.wait_for(server.start(), 60)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=_PUBLIC_API_DEADLINE_S)
+        ) as session:
+            yield server, session, f"http://127.0.0.1:{server.port}"
+    finally:
+        await server.stop()
+        await radio.disconnect()
+
+
+async def _get_json(
+    session: aiohttp.ClientSession, base: str, path: str
+) -> dict[str, Any]:
+    async with session.get(base + path) as response:
+        assert response.status == 200, await response.text()
+        return await response.json()  # type: ignore[no-any-return]
+
+
+async def _await_public_mode(
+    session: aiohttp.ClientSession, base: str, mode: str
+) -> dict[str, Any]:
+    """``GET /api/v1/state`` polled until ``main.mode`` is *mode*."""
+    seen: object = None
+    try:
+        async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+            while True:
+                state = await _get_json(session, base, "/api/v1/state")
+                seen = state["main"]["mode"]
+                if seen == mode:
+                    return state
+                await asyncio.sleep(0.1)
+    except TimeoutError:
+        raise AssertionError(
+            f"public state still reports main.mode={seen!r}, waiting for {mode!r}"
+        ) from None
+
+
+def _mode_writes(fake: FakeCatRadio, sent: int) -> tuple[str, ...]:
+    """The mode writes the fake received after its *sent*-th line
+    (``MD0;``/``MD1;`` are the poller's reads)."""
+    return tuple(
+        line
+        for line in fake.commands[sent:]
+        if line.startswith("MD") and line not in ("MD0;", "MD1;")
+    )
+
+
+async def _await_mode_writes(fake: FakeCatRadio, sent: int) -> tuple[str, ...]:
+    """``_mode_writes`` polled until at least one write has arrived."""
+    try:
+        async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+            while not _mode_writes(fake, sent):
+                await asyncio.sleep(0.01)
+    except TimeoutError:
+        raise AssertionError(
+            f"the radio received no mode write; it got {fake.commands[sent:]!r}"
+        ) from None
+    return _mode_writes(fake, sent)
+
+
+@asynccontextmanager
+async def _command_entry(
+    session: aiohttp.ClientSession, base: str, entry: str
+) -> AsyncIterator[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]]:
+    """One public command entry point, held open for the commands it sends.
+
+    ``http`` is ``POST /api/v1/commands``, which answers once the poller
+    has run the command. ``websocket`` is the ``cmd`` frame the UI sends
+    over ``/api/v1/ws``; its reply is only the enqueue ack, and the poller
+    runs the command later — only while the session is live — so the
+    socket stays open until the block exits.
+    """
+    if entry == "http":
+
+        async def send(command: dict[str, Any]) -> dict[str, Any]:
+            async with session.post(
+                base + "/api/v1/commands", json={"id": "wfm-1", **command}
+            ) as response:
+                assert response.status == 200, await response.text()
+                return await response.json()  # type: ignore[no-any-return]
+
+        yield send
+        return
+    async with session.ws_connect(base.replace("http", "ws") + "/api/v1/ws") as ws:
+
+        async def send(command: dict[str, Any]) -> dict[str, Any]:
+            await ws.send_json({"type": "cmd", "id": "wfm-1", **command})
+            async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+                while True:
+                    message = json.loads((await ws.receive()).data)
+                    if (
+                        message.get("type") == "response"
+                        and message.get("id") == "wfm-1"
+                    ):
+                        return message
+
+        yield send
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real HTTP and WebSocket sockets and the production poller on real time"
+)
+@pytest.mark.parametrize("entry", ["http", "websocket"])
+async def test_wfm_selection_through_the_public_api(entry: str) -> None:
+    """MOR-5170: WFM is selectable, and the selection visible, through the
+    public API.
+
+    ``GET /api/v1/capabilities`` lists WFM for the FTX-1; ``set_mode`` WFM
+    through the public command entry point (``POST /api/v1/commands``, or
+    the ``cmd`` frame the UI's mode panel sends over ``/api/v1/ws``)
+    reaches the radio as ``MD00;``; ``GET /api/v1/state`` then reports
+    ``main.mode == "WFM"``.
+    """
+    fake = _answering_ftx1_fake(mode_code="2")
+    await fake.start()
+    try:
+        async with _served_ftx1(fake) as (_server, session, base):
+            capabilities = await _get_json(session, base, "/api/v1/capabilities")
+            assert "WFM" in capabilities["modes"]
+
+            # Not vacuous: the station starts in USB and the change is seen.
+            before = await _get_json(session, base, "/api/v1/state")
+            assert before["main"]["mode"] == "USB"
+            sent = len(fake.commands)
+
+            command = {"name": "set_mode", "params": {"mode": "WFM", "receiver": 0}}
+            async with _command_entry(session, base, entry) as send:
+                reply = await send(command)
+                assert reply["ok"] is True, reply
+
+                # The wire is read until the write lands — the websocket
+                # reply came before it. The radio took code 0, and the
+                # selection made exactly one mode write.
+                assert await _await_mode_writes(fake, sent) == ("MD00;",)
+                assert fake.mode_code == "0"
+                await _await_public_mode(session, base, "WFM")
+                assert _mode_writes(fake, sent) == ("MD00;",)
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real HTTP socket and the production poller on real time"
+)
+async def test_station_starting_on_broadcast_fm_publishes_wfm() -> None:
+    """MOR-5170: a station that starts on a radio parked at 96.9 MHz in WFM
+    (CAT code ``0``, the bench answer) serves ``main.mode == "WFM"`` — not
+    ``UNKNOWN`` — from ``GET /api/v1/state``."""
+    fake = _answering_ftx1_fake(frequency_hz=96_900_000, mode_code="0")
+    await fake.start()
+    try:
+        async with _served_ftx1(fake) as (_server, session, base):
+            state = await _await_public_mode(session, base, "WFM")
+            assert state["main"]["freqHz"] == 96_900_000
     finally:
         await fake.stop()
 

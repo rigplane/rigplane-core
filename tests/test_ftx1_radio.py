@@ -369,7 +369,9 @@ async def test_read_mode_code_zero_is_wfm(connected_radio):
 async def test_set_mode_wfm_writes_md00(connected_radio):
     """MOR-5170: set_mode("WFM") writes code 0 (``MD00;``) and the verified
     readback confirms it: that readback requires an assigned code, which
-    0 is now."""
+    0 is now. The user-visible path — the capabilities list, the public
+    command endpoint and the public state — is covered end to end by the
+    MOR-5170 public-API tests in tests/test_startup_state_gate.py."""
     connected_radio._transport.query = AsyncMock(return_value="MD00")
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_mode("WFM")
