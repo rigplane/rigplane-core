@@ -46,7 +46,7 @@ from pathlib import Path
 import pytest
 
 from rigplane.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio
 
@@ -175,17 +175,21 @@ async def _open_stream(
 
 
 async def _collect_while(
-    client: _UdpClient, clock: VirtualClock, seconds: float
+    client: _UdpClient, server: MockIcomRadio, clock: VirtualClock, seconds: float
 ) -> list[bytes]:
-    """Every packet the simulator sends while ``clock`` advances by ``seconds``.
+    """Collect the paced retransmit window after prior packets are consumed.
 
-    The window is measured on the clock, never on wall time: a loaded host
-    can neither stretch nor squeeze it. ``elapse`` settles the loop after
-    every timer it fires, and a loopback datagram is queued before its
-    send returns, so the client queue holds the whole window when it
-    returns.
+    ``elapse`` sets the window length. After it returns, UDP datagrams can
+    still be in the kernel socket buffer. Wait for the client queue to
+    reflect the simulator's send count for the window before draining it.
     """
+    sent_before = server.civ_retransmit_requests
     await clock.elapse(seconds)
+    expected = server.civ_retransmit_requests - sent_before
+    await await_until(
+        lambda: client.queue.qsize() >= expected,
+        description=f"delivery of {expected} CI-V retransmit requests to the client queue",
+    )
     out: list[bytes] = []
     while not client.queue.empty():
         out.append(client.queue.get_nowait())
@@ -328,10 +332,8 @@ async def test_unfilled_gap_repeats_ranges_twice_per_round(
     first = [await client.recv() for _ in range(2)]
     assert all(_parse_retransmit(p) == ("ranges", expected_ranges) for p in first)
 
-    # A 0.55 s window holds the immediate pair plus 3-5 paced fallback
-    # rounds of two (a tick lands inside the pacing window now and then):
-    # every packet is the same ranges request, never the held echo.
-    window = await _collect_while(client, virtual_clock, 0.55)
+    # Collect the paced fallback rounds after consuming the immediate pair.
+    window = await _collect_while(client, server, virtual_clock, 0.55)
     assert 6 <= len(window) <= 12
     assert len(window) % 2 == 0
     assert all(_parse_retransmit(p) == ("ranges", expected_ranges) for p in window)
