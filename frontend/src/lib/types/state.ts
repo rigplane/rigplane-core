@@ -447,8 +447,8 @@ export interface AudioDeviceCandidatePublic {
  * ``message`` to its unobserved entry, plus the ``messageKey`` locale-table
  * code and its ``messageParams`` so receivers render the sentence in the
  * operator's language (``message`` stays as the fallback for receivers
- * that do not know the key). ``unavailableMode`` carries the mode
- * that contradicts a profile availability condition.
+ * that do not know the key). ``unavailableMode`` carries the mode that
+ * contradicts a profile availability condition.
  *
  * ``available`` and ``stale`` come from an observed entry's freshness
  * (``runtime_helpers._freshness_availability``). ``missing``,
