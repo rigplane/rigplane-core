@@ -249,6 +249,8 @@
   "core.toast.txAudioNoFrames": "TX audio stopped — no audio frames were received from the browser",
   "core.toast.modInputNotUsb": "MOD input is {source}, not USB — your voice will not go out. Set the radio's MOD input to USB.",
   "core.toast.modInputUnreadable": "MOD input could not be read ({reason}) — your voice may not go out. Check the radio's MOD input.",
+  "core.toast.audioAttachFailed": "Couldn't connect to station audio. Try reconnecting; if it repeats, send a support report from the station.",
+  "core.toast.scopeAttachFailed": "Couldn't connect to station scope. Try reconnecting; if it repeats, send a support report from the station.",
   "core.toast.unknown": "Something went wrong. Try again later.",
   "core.memory.open": "Memory",
   "core.mobile.nav.label": "Radio navigation",
