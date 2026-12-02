@@ -2,6 +2,7 @@
 import path from 'path'
 import { defineConfig } from 'vite'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
+import { vitestMaxWorkers } from './vitest.workers'
 // PWA disabled — Service Worker interferes with fetch on iOS Safari via Tailscale
 // import { VitePWA } from 'vite-plugin-pwa'
 
@@ -49,6 +50,11 @@ export default defineConfig({
     target: ['es2020', 'safari14'],
   },
   test: {
+    // One worker pool for every `vitest run`, workflow or not (MOR-2830,
+    // MOR-5212): in CI `min(CPUs the job may use, 4)`, so jobs sharing a
+    // host no longer start a thread per host CPU each; outside CI undefined,
+    // which is Vitest's own default. Rationale and contract: vitest.workers.ts.
+    maxWorkers: vitestMaxWorkers(),
     // Split the test suite into two projects to contain the cost
     // of test-file isolation.  Under ``isolate: false`` (PR #707 —
     // ~10× faster) modules are cached across test files; any file
