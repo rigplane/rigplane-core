@@ -305,11 +305,14 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   assert.equal(observer.evaluateJobTopology(run, missingLeg, routes, false).code, 'route_mismatch');
   // MOR-5174: a release-interpreter leg missing from the python tier is
   // exactly as incomplete as a missing plain shard, and a failed one is a
-  // terminal failure like any other leg.
+  // terminal failure like any other leg. Only the leg fails: the run and the
+  // aggregator stay successful, so the verdict has to come from the
+  // observer's own worker check rather than from `run.conclusion`.
   const missingReleasePythonLeg = valid.filter((job) => job.name !== 'quick-python-tests (1-py3.13)');
   assert.equal(observer.evaluateJobTopology(run, missingReleasePythonLeg, routes, false).code, 'route_mismatch');
-  const failedReleasePythonLeg = structuredClone(valid); failedReleasePythonLeg[9].conclusion = 'failure';
-  assert.equal(observer.evaluateJobTopology({...run, conclusion: 'failure'}, failedReleasePythonLeg, routes, false).code, 'terminal_failure');
+  const failedReleasePythonLeg = structuredClone(valid);
+  failedReleasePythonLeg.find((job) => job.name === 'quick-python-tests (1-py3.13)').conclusion = 'failure';
+  assert.equal(observer.evaluateJobTopology(run, failedReleasePythonLeg, routes, false).code, 'terminal_failure');
   // MOR-4685: the journey tier is three shard legs, so a frontend run
   // missing ONE journey shard is exactly as incomplete as a missing python
   // shard leg.
@@ -323,11 +326,13 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   assert.equal(observer.evaluateJobTopology(run, gateLeg, routes, false).code, 'route_mismatch');
   const bareAmongLegs = [...valid, skipped('quick-python-tests', pythonPool)];
   assert.equal(observer.evaluateJobTopology(run, bareAmongLegs, routes, false).code, 'route_mismatch');
+  // The same isolation for a plain shard and for a half: the run and the
+  // aggregator stay successful and only the worker fails.
   const failedLeg = structuredClone(valid); failedLeg[5].conclusion = 'failure';
-  assert.equal(observer.evaluateJobTopology({...run, conclusion: 'failure'}, failedLeg, routes, false).code, 'terminal_failure');
+  assert.equal(observer.evaluateJobTopology(run, failedLeg, routes, false).code, 'terminal_failure');
   assert.equal(observer.evaluateJobTopology({...run, conclusion: 'cancelled'}, valid, routes, false).code, 'terminal_failure');
   const failedWorker = structuredClone(valid); failedWorker[3].conclusion = 'failure';
-  assert.equal(observer.evaluateJobTopology({...run, conclusion: 'failure'}, failedWorker, routes, false).code, 'terminal_failure');
+  assert.equal(observer.evaluateJobTopology(run, failedWorker, routes, false).code, 'terminal_failure');
   assert.equal(observer.evaluateJobTopology(run, valid, {...routes, docs: true}, false).code, 'route_mismatch');
 });
 

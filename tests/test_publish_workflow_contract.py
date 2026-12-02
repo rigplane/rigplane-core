@@ -13,6 +13,8 @@ import — visibly, not silently.
 
 from __future__ import annotations
 
+import copy
+import importlib.util
 import json
 import re
 from pathlib import Path
@@ -24,6 +26,16 @@ PUBLISH = (
     Path(__file__).resolve().parent.parent / ".github" / "workflows" / "publish.yml"
 )
 QUICK = PUBLISH.with_name("quick.yml")
+# The structural check of quick-python-tests' matrix and resolver values
+# (MOR-5174), shared with the ci route. A hyphenated file name, so it is
+# loaded by path.
+MATRIX_PATH = PUBLISH.parents[1] / "scripts" / "quick-python-tests-matrix.py"
+MATRIX_SPEC = importlib.util.spec_from_file_location(
+    "quick_python_tests_matrix", MATRIX_PATH
+)
+assert MATRIX_SPEC and MATRIX_SPEC.loader
+MATRIX = importlib.util.module_from_spec(MATRIX_SPEC)
+MATRIX_SPEC.loader.exec_module(MATRIX)
 
 
 def _job(name: str) -> str:
@@ -265,6 +277,28 @@ def test_quick_runs_one_shard_on_every_validate_interpreter() -> None:
     resolve = workflow["jobs"]["quick-python-tests"]["steps"][1]
     assert resolve["name"] == "Resolve the shard and the interpreter"
     assert "UV_PYTHON=$UV_PYTHON" in resolve["run"]
+
+
+def test_quick_python_tests_matrix_is_effective_and_unshadowed() -> None:
+    """MOR-5174: the structural check the ci route runs, in process here.
+
+    The test above reads the `shard` list, but the list is the effective
+    matrix only while `strategy.matrix.exclude` cannot drop a leg, and a
+    workflow-, job- or step-level `env:` entry wins over the `GITHUB_ENV`
+    file the resolver writes (a step-level `SHARD: "2"` makes every leg run
+    shard 2). The same `violations()` runs on the ci route
+    (.github/scripts/quick-path-filters.test.py), the gate for a
+    quick.yml-only edit; here it also has to name every known way to defeat it.
+    """
+    quick = yaml.safe_load(QUICK.read_text())
+    publish = _parsed()
+    assert MATRIX.violations(quick, publish) == []
+    assert MATRIX.MUTATIONS
+    for label, (mutate, expected) in MATRIX.MUTATIONS.items():
+        mutated = copy.deepcopy(quick)
+        mutate(mutated)
+        found = MATRIX.violations(mutated, publish)
+        assert any(expected in item for item in found), (label, found)
 
 
 def _reuse_script() -> str:
