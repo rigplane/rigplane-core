@@ -627,7 +627,7 @@ export function makeCwPanelHandlers() {
       const current = getRadioState()?.dashRatio;
       if (!hasCapability('cw') || !knownTopLevelField('dashRatio')
         || !Number.isSafeInteger(current)) return;
-      dispatchRadioIntent({ name: 'set_dash_ratio', params: { ratio: (current as number) < 0 ? 0 : -1 } });
+      dispatchRadioIntent({ name: 'set_dash_ratio', params: { value: (current as number) < 0 ? 0 : -1 } });
     },
   };
 }

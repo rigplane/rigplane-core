@@ -303,6 +303,7 @@ def test_pro_web_api_contract_lists_stable_surface() -> None:
     assert ("GET", "/api/v1/info") in http
     assert ("GET", "/api/v1/state") in http
     assert ("GET", "/api/v1/capabilities") in http
+    assert ("GET", "/api/v1/scope/summary") in http
     assert ("GET", "/api/v1/audio/analysis") in http
     assert ("GET", "/api/v1/managed-transmit") in http
     assert ("POST", "/api/v1/managed-transmit/command") in http
@@ -329,6 +330,24 @@ def test_pro_web_api_contract_lists_stable_surface() -> None:
         "capabilities",
         "connection",
     )
+    assert set(RESPONSE_FIELD_CONTRACTS["/api/v1/scope/summary"]["required"]) == {
+        "source_id",
+        "receiver",
+        "start_hz",
+        "end_hz",
+        "center_hz",
+        "span_hz",
+        "mode",
+        "frames",
+        "age_ms",
+        "level_unit",
+        "noise_floor",
+        "signals_over_6db",
+        "signals_over_12db",
+        "peaks",
+        "out_of_range",
+        "marker",
+    }
     assert RESPONSE_FIELD_CONTRACTS["/api/v1/commands"]["required"] == (
         "ok",
         "name",

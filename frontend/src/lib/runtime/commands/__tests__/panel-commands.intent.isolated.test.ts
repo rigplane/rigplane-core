@@ -608,7 +608,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
       ['set_break_in_delay', { level: 75 }],
       ['set_cw_pitch', { value: 650 }],
       ['set_monitor_gain', { level: 44 }],
-      ['set_dash_ratio', { ratio: -1 }],
+      ['set_dash_ratio', { value: -1 }],
     ]);
     expectIntentTransport();
     expect(h.patchActiveReceiver).not.toHaveBeenCalled();

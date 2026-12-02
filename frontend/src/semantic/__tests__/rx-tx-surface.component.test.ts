@@ -200,6 +200,26 @@ describe('fault display without a second authority', () => {
     } finally { setLocale(previous); }
   });
 
+  it.each([
+    ['en-US', 'Transmit stopped: the time-out timer was reached.'],
+    ['ru-RU', 'Передача остановлена: сработал таймер ограничения времени.'],
+    ['ja-JP', '送信が停止しました: タイムアウトタイマーが作動しました。'],
+  ] as const)('renders the TOT cut notice in %s, never the raw code', (locale, message) => {
+    // MOR-4978 round 2: a TOT cut lands in `lastError` as `tot_expired`;
+    // the notice path shows its own sentence, not the wire code.
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      withSurface(topologyFixtures['1/single'], snap({
+        phase: 'failed', fault: 'tot_expired',
+      }), () => {
+        const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+        expect(fault.textContent).toBe(message);
+        expect(fault.textContent).not.toContain('tot_expired');
+      });
+    } finally { setLocale(previous); }
+  });
+
   it('renders an unknown diagnostic generically and retains the code for support', () => {
     withSurface(topologyFixtures['1/single'], snap({ phase: 'failed', fault: 'future_refusal' }), () => {
       const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
@@ -445,6 +465,32 @@ describe('key intent gating', () => {
       flushSync();
       expect(onRequestKey).not.toHaveBeenCalled();
     }, { onRequestKey, onRequestUnkey: vi.fn() });
+  });
+
+  // MOR-4978 round 4: a drained TOT cut is an informational completed-cut
+  // notice, not a blocking fault — the bench keyed a new over at once
+  // while `lastError` still named the cut, so the hint must not claim
+  // that an unresolved fault is blocking the key. Kill-mutation: drop
+  // the `isCompletedCutFault` guard in `keyBlockedReasons`.
+  it('a settled TOT cut contributes no tx-fault to the key-blocked hint', () => {
+    const settledCut = snap({ phase: 'failed', fault: 'tot_expired', radioTx: 'off', txRisk: 'none' });
+    expect(keyBlockedReasons(topologyFixtures['1/single'], settledCut)).not.toContain('tx-fault');
+    withSurface(topologyFixtures['1/single'], settledCut, (s) => {
+      expect(s.reasons()).not.toContain('tx-fault');
+      expect(s.root().textContent).not.toContain(t('core.rxTx.blocked.fault'));
+    });
+  });
+
+  // The classification above is per-code, not a blanket amnesty: an
+  // unknown fault still blocks with the generic sentence.
+  it('an unknown fault still blocks the key with the generic sentence', () => {
+    const unknown = snap({ phase: 'failed', fault: 'future_refusal' });
+    expect(keyBlockedReasons(topologyFixtures['1/single'], unknown)).toContain('tx-fault');
+    withSurface(topologyFixtures['1/single'], unknown, (s) => {
+      expect(s.reasons()).toContain('tx-fault');
+      expect(target.querySelector('[data-testid="rx-tx-blocked"]')?.textContent)
+        .toContain(t('core.rxTx.blocked.fault'));
+    });
   });
 
   it.each([

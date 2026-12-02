@@ -106,7 +106,7 @@ On the IC-7610 front panel, set:
 After starting, check the bridge status:
 ```bash
 curl http://localhost:8080/api/v1/bridge
-# Should show: {"active": true, "rx_frames": ..., "rx_drops": 0, ...}
+# Should show: {"running": true, "rx_frames": ..., "rx_drops": 0, ...}
 ```
 
 Zero `rx_drops` = healthy bridge. If you see drops, check CPU load.

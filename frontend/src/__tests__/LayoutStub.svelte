@@ -5,9 +5,13 @@
   replaced" apart from "a prop changed".
 -->
 <script lang="ts">
-  let { skinId = 'desktop-v2' }: { skinId?: string } = $props();
+  import type { InstrumentComposition } from '../components-v2/wiring/instrument-composition';
+
+  let { skinId = 'desktop-v2', instruments }: { skinId?: string; instruments?: InstrumentComposition } = $props();
 </script>
 
 {#key skinId}
-  <div class="layout-stub" data-skin={skinId}></div>
+  <div class="layout-stub" data-skin={skinId}>
+    {@render instruments?.vfo('standard', true)}
+  </div>
 {/key}

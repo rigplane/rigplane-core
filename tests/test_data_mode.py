@@ -8,12 +8,13 @@ Covers:
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+import rigplane.core._state_cache as state_cache_module
 from rigplane.commands import (
     get_data_mode,
     parse_civ_frame,
@@ -24,6 +25,7 @@ from rigplane.rig_loader import load_rig
 from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.state_cache import StateCache
+from rigplane.testing.timing import VirtualClock
 from rigplane.types import CivFrame, Mode
 
 RIG_DIR = Path(__file__).resolve().parents[1] / "rigs"
@@ -158,13 +160,25 @@ class TestStateCacheDataMode:
         assert cache.data_mode is False
         assert cache.data_mode_ts == 0.0
 
-    def test_update_sets_value_and_timestamp(self) -> None:
+    def test_update_sets_value_and_timestamp(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The cache stamps ``time.monotonic()`` at update time; drive it from
+        # the shared virtual clock. ``_state_cache`` imports ``time`` but not
+        # ``asyncio``, so the public ``scope_to`` cannot target it directly
+        # (it sets both names with ``raising=True``): build the shared views
+        # on a probe, then install only the ``time`` view the module has —
+        # the same pattern as ``test_radio_poller_coverage``. With the clock
+        # frozen, before == after == clock.now, so stamping "now" means the
+        # timestamp equals the clock exactly.
+        clock = VirtualClock(start=1000.0)
+        probe = SimpleNamespace(time=None, asyncio=None)
+        clock.scope_to(monkeypatch, probe)
+        monkeypatch.setattr(state_cache_module, "time", probe.time)
         cache = StateCache()
-        before = time.monotonic()
         cache.update_data_mode(True)
-        after = time.monotonic()
         assert cache.data_mode is True
-        assert before <= cache.data_mode_ts <= after
+        assert cache.data_mode_ts == clock.now
 
     def test_invalidate_resets_timestamp(self) -> None:
         cache = StateCache()

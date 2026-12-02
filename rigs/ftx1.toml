@@ -35,6 +35,9 @@ audio_codec = [{ vid = "0D8C", pid = "0016" }]
 serial_functions = [{ vid = "10C4", pid = "EA70" }, { vid = "26AA", pid = "0030" }]
 
 [power]
+# Power-on by command (MOR-5021): no power_control capability and global.tx_state.power_on is
+# unsupported; over USB the radio cannot be powered back on by command.
+power_on_by_command = { serial = "unsupported" }
 max_watts = 100
 # PC POWER CONTROL floor (FTX-1 CAT manual FTX-1_CAT_OM_ENG_2508-C, p.21):
 # P1=2 (SPA-1) spans 005-100 W (P1=1 field head 005-010 W), so the radio
@@ -66,6 +69,18 @@ last_channel = 99
 # declares — this comment records the provenance, it does not change
 # behavior. Closing evidence: a CAT manual revision or wfview update that
 # documents an FTX-1 notch-width register.
+#
+# NOTE: ``power_control`` is intentionally NOT declared (MOR-5028). RF power
+# already works without it: the web ``set_rf_power`` path checks only that
+# the backend implements PowerControlCapable (web/handlers/control.py), the
+# Yaesu poller writes ``SetPower`` with no capability gate, and the PC pair
+# under ``[commands]`` (PC{head}{watts:03d}, head 2, 5-100 W per [power])
+# carries the write and the ``power_level`` read. The tag also gates the
+# power switch: web ``set_powerstat``, the CLI ``power-on``/``power-off``
+# commands and the frontend power toggle all key on it, and this profile
+# binds ``set_powerstat`` (PS). Declaring it would expose PS0 power-off by
+# command, which the radio cannot undo over USB. Declare it only after the
+# power switch has its own gate separate from the RF-power level.
 features = [
     "audio",
     "dual_rx",
@@ -147,6 +162,7 @@ polling_only = [
     "receiver.main.operator_controls.af_level",
     "receiver.main.operator_controls.rf_gain",
     "receiver.main.operator_controls.squelch",
+    "receiver.main.operator_toggles.dcd",
     "receiver.sub.operator_controls.af_level",
     "receiver.sub.operator_controls.rf_gain",
     "receiver.sub.operator_controls.squelch",
@@ -332,6 +348,18 @@ freshness_ttl_seconds = 2.0
 [state_acquisition.field_policies."global.meters.id"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
+
+# CAT RI has a fixed selector. MAIN in single receive is the verified route.
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CAT poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.075
+freshness_ttl_seconds = 0.8
+adaptive_decay = false
+available_when = [
+    { field = "global.slow_state.active", equals = "MAIN" },
+    { field = "global.tx_state.dual_watch", equals = false },
+]
 
 # --- Slow-control tier ------------------------------------------------------
 # MOR-2425 (owner ruling, 2026-09-07): 30.0s/120.0s -> 1.0s/2.0s. These
@@ -1457,6 +1485,8 @@ set_rf_gain        = { cat = { write = "RG0{level:03d};" } }
 get_rf_gain_sub    = { cat = { read = "RG1;", parse = "RG1{level:03d};" } }
 set_rf_gain_sub    = { cat = { write = "RG1{level:03d};" } }
 get_squelch        = { cat = { read = "SQ0;", parse = "SQ0{level:03d};" } }
+# CAT reference 2507-B, p.22. P1 and P5 are fixed at 0 and P8 is SQL open.
+get_dcd            = { cat = { read = "RI0;", parse = "RI0{value}{val}{tx}0{func}{mode}{state};" } }
 set_squelch        = { cat = { write = "SQ0{level:03d};" } }
 get_squelch_sub    = { cat = { read = "SQ1;", parse = "SQ1{level:03d};" } }
 set_squelch_sub    = { cat = { write = "SQ1{level:03d};" } }

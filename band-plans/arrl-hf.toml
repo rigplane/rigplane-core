@@ -16,6 +16,42 @@ priority = 10
 version = "2025.1"
 updated = "2026-10-29"
 
+# LF/MF sources: FCC 47 CFR 97.301 (allocations) and 97.303(g) (sharing and UTC notice).
+# https://www.ecfr.gov/current/title-47/chapter-I/subchapter-D/part-97/subpart-D/section-97.301
+# https://www.ecfr.gov/current/title-47/chapter-I/subchapter-D/part-97/subpart-D/section-97.303
+# https://www.arrl.org/band-plan
+# https://www.arrl.org/frequency-allocations (authorized modes)
+
+# ── 2200m ─────────────────────────────────────────────
+
+[[band]]
+name = "2200m"
+start = 135_700
+end = 137_800
+
+  [[band.segment]]
+  start = 135_700
+  end = 137_800
+  mode = "other"
+  label = "ALL"
+  license = "General"
+  notes = "CW, phone, image, RTTY/data; Advanced and Extra also have access. Fixed sites only; notify UTC and wait 30 days subject to 47 CFR 97.303(g). 1 W EIRP max."
+
+# ── 630m ──────────────────────────────────────────────
+
+[[band]]
+name = "630m"
+start = 472_000
+end = 479_000
+
+  [[band.segment]]
+  start = 472_000
+  end = 479_000
+  mode = "other"
+  label = "ALL"
+  license = "General"
+  notes = "CW, phone, image, RTTY/data; Advanced and Extra also have access. Fixed sites only; notify UTC and wait 30 days subject to 47 CFR 97.303(g). 5 W EIRP max (1 W in Alaska within 800 km of Russia)."
+
 # ── 160m ──────────────────────────────────────────────
 
 [[band]]

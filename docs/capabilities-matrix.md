@@ -36,7 +36,9 @@ Sources:
 - `0x16 0x53` — ANT-RX I/O on/off (separate RX antenna connector)
 - `0x1A 0x05 0x02 0x75` — RX-ANT Connectors type setting (receive antenna vs external device)
 - `0x1A 0x05 0x02 0x76-0x87` — Per-band antenna memory (12 frequency ranges)
-- `0x1A 0x05 0x02 0x89` — Antenna selection mode (OFF/Manual/Auto)
+
+The OFF/Manual/Auto antenna selection modes are UI labels declared as
+`ant_modes` in the profile — they are not a CI-V menu address (`0x1A 0x05 0x00 0x89` is USB Mod Level).
 
 TOML:
 ```toml
@@ -44,7 +46,7 @@ TOML:
 tx_count = 2        # ANT1, ANT2
 has_rx_ant = true   # Separate RX antenna jack (0x16 0x53)
 has_ant_memory = true  # Per-band antenna memory
-ant_mode = ["off", "manual", "auto"]  # Selection modes
+ant_modes = ["off", "manual", "auto"]  # Selection modes (UI labels)
 ```
 vs IC-7300:
 ```toml

@@ -11,7 +11,8 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Collection
+from types import MappingProxyType
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -46,6 +47,10 @@ from rigplane.core.types import (
 from rigplane.core.usb_identity import UsbAudioIdentity
 
 __all__ = [
+    "SELECTED_VFO_READ_FALLBACK_PAIRS",
+    "SelectedVfoReadFallback",
+    "PowerOnByCommand",
+    "PowerOnByCommandByTransport",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -421,6 +426,16 @@ class CwTextSpec:
 # full display width (the Xiegu G7250, MOR-4436).
 SpanPresetSemantics: TypeAlias = Literal["half_width", "full_width"]
 
+# MOR-5021: ``[power].power_on_by_command`` -- whether a power-on command turns
+# this radio back on over a given transport. ``from_standby``: it does, but
+# only from standby: the radio must still be powered and its control link
+# (USB serial port, LAN server) still alive after power-off; on radios with a
+# "Power OFF Setting (for Remote Control)" menu that menu must be Standby.
+# ``unsupported``: Core cannot turn the radio back on by command. A closed
+# set for profiles; API receivers must treat values they do not know as
+# ``unsupported``.
+PowerOnByCommand: TypeAlias = Literal["from_standby", "unsupported"]
+
 
 @dataclass(frozen=True, slots=True)
 class IqLanSpec:
@@ -469,6 +484,54 @@ class TransportCapabilityGaps:
         if transport is RadioTransport.REMOTE:
             return self.remote
         return frozenset()
+
+
+@dataclass(frozen=True)
+class PowerOnByCommandByTransport:
+    """``[power].power_on_by_command`` per control transport (MOR-5021).
+
+    The typed contract the loader validates into. A transport the radio does
+    not have, and the transports with no entry (``remote``, ``unknown``),
+    are ``unsupported``.
+    """
+
+    serial: PowerOnByCommand = "unsupported"
+    lan: PowerOnByCommand = "unsupported"
+
+    def for_transport(self, transport: RadioTransport) -> PowerOnByCommand:
+        """The value for *transport* (``unsupported`` for REMOTE/UNKNOWN)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return "unsupported"
+
+
+#: MOR-5004: the only reads ``[vfo.selected_vfo_read_fallback]`` may name,
+#: each with the one plain read it may fall back to: the selected-VFO
+#: frequency read (CI-V 25 00) to the plain frequency read (03), the
+#: selected-VFO mode read (26 00) to the plain mode read (04).
+SELECTED_VFO_READ_FALLBACK_PAIRS: Mapping[str, str] = MappingProxyType(
+    {"get_selected_freq": "get_freq", "get_selected_mode": "get_mode"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedVfoReadFallback:
+    """``[vfo.selected_vfo_read_fallback]``: plain reads a selected-VFO read may use.
+
+    MOR-5004. Some firmware never answers the selected-VFO reads (IC-9700
+    before 1.10: CI-V 25/26). ``reads`` maps each declared selected-VFO
+    getter to the plain getter that may stand in for it, both names in the
+    profile's command map, pairs drawn from
+    :data:`SELECTED_VFO_READ_FALLBACK_PAIRS`. ``firmware_note`` is plain
+    text the start-up abort adds as a hint when that read stays silent
+    (empty: no hint). Whether a fallback answer may bind is decided at run
+    time by ``runtime.selected_read_fallback``, never by this data alone.
+    """
+
+    reads: tuple[tuple[str, str], ...]
+    firmware_note: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,6 +644,15 @@ class RadioProfile:
     # like every field appended after the positional-contract freeze
     # (tests/test_discovery_probe_baud_order.py).
     power_write_quantum: PowerWriteQuantum | None = field(default=None, kw_only=True)
+    # MOR-5021: ``[power].power_on_by_command`` per transport.
+    # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport, kw_only=True
+    )
+    # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
+    selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
+        default=None, kw_only=True
+    )
     att_values: tuple[int, ...] | None = None
     att_labels: dict[str, str] | None = None
     pre_values: tuple[int, ...] | None = None

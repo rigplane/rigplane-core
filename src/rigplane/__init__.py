@@ -92,6 +92,10 @@ from .runtime.session_lifecycle import (  # noqa: F401, E402
     RadioPresence,
     RadioSessionLifecycle,
 )
+from .startup_abort import (  # noqa: F401, E402
+    StartupAbortReason,
+    parse_startup_abort_reason,
+)
 from .types import (  # noqa: F401, E402
     AudioCodec,
     BreakInMode,
@@ -499,6 +503,9 @@ __all__ = [
     "LifecycleEvent",
     "LifecycleErrorReason",
     "RadioPresence",
+    # --- Tier 1: Start-up abort reason codes (MOR-4972) ---
+    "StartupAbortReason",
+    "parse_startup_abort_reason",
     # --- Tier 2 (lazy): backward-compat facade ---
     "IcomRadio",
     # --- Tier 2 (lazy): commander internals ---

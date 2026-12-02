@@ -78,9 +78,7 @@ it if needed, attach it manually to a GitHub issue or email.
 ## What's collected
 
 The bundle is composed of named **contributors**, each writing into its
-own subdirectory of the ZIP. The full schema lives in the design spec
-([`docs/plans/2026-05-03-diagnostic-data-collection-design.md`](../plans/2026-05-03-diagnostic-data-collection-design.md))
-§4.4; the table below summarises the open-core defaults.
+own subdirectory of the ZIP. The table below summarises the open-core defaults.
 
 | Category       | Contents                                                                  | Redaction applied                                            |
 | -------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------ |
@@ -92,7 +90,7 @@ own subdirectory of the ZIP. The full schema lives in the design spec
 | `state`        | Current freq, mode, meters, last N CI-V exchanges (ring buffer)           | Optional callsign masking                                    |
 | `errors`       | Recent in-process tracebacks (ring buffer)                                | Paths scrubbed                                               |
 | `dependencies` | `pip freeze`-equivalent enumeration via `importlib.metadata`              | None — all-public package names + versions                   |
-| `config`       | Summary of `~/.rigplane/*.toml` files                                     | `password` keys dropped entirely; other creds → `***`        |
+| `config`       | Summary of the platform config dir (`~/.config/rigplane/*.toml` on Linux) files                                     | `password` keys dropped entirely; other creds → `***`        |
 | `extensions/*` | Pro contributors (Tauri logs, Rust crash dumps, RC-28, DSP) when present  | Same redaction utilities; signed under the active license    |
 
 The manifest (`manifest.json`) lists which contributors ran, which
@@ -159,9 +157,8 @@ static diagnostic contributor payload.
 ## Privacy
 
 The diagnostic report carve-out in
-[`docs/architecture/open-core-policy.md`](../architecture/open-core-policy.md)
-§2 codifies the rules. In short, every upload satisfies **all** of the
-following:
+`docs/architecture/open-core-policy.md` §2 (in the repository) codifies the
+rules. In short, every upload satisfies **all** of the following:
 
 - **Explicit user gesture, every time.** No "always send reports"
   toggle, no install-time consent that grants ongoing permission, no
@@ -184,7 +181,7 @@ following:
   checkbox.
 - **Contact fields are opt-in only.** Email and callsign are never
   auto-populated from environment variables, system identity,
-  `~/.rigplane/*.toml`, or any prior report — only typed at submission
+  the platform config dir (`~/.config/rigplane/*.toml` on Linux), or any prior report — only typed at submission
   time.
 - **The bundle is always available locally.** The "Save locally"
   button (Web UI) and the default `--output` path (CLI) are always
@@ -196,15 +193,22 @@ explicitly amending the policy first.
 
 ## What's NOT collected
 
-The following data is **dropped, not redacted** — it never enters the
+The following values are **dropped**, not masked — they never enter the
 bundle in any form:
 
 - LAN username and password.
 - Audio PCM samples (raw RX or TX audio).
 - Contents of any `.env` file in the current working directory.
 - macOS Keychain secrets.
-- Anything matched by the `password=` / `pwd=` / `Bearer …` /
-  `aws_secret_access_key` / `BEGIN PRIVATE KEY` redaction passes.
+- Structured config keys named `password`, `pwd`, `secret` or `token`: the `config` contributor removes them before writing its summary.
+
+A credential that appears **inside a line of text** is handled differently:
+the line is **redacted in place, not dropped**. Inline passes (`password=` /
+`pwd=` key-value, `Bearer …`, `aws_secret_access_key`, activation-code,
+IP-address and home-directory passes) replace only the matched secret with a
+marker such as `<REDACTED>` while keeping the surrounding line context (such
+as the timestamp and key name `password=<REDACTED>`). Multiline PEM private-key
+blocks are replaced as a whole block with `<PRIVATE KEY REDACTED>`.
 
 If you spot something sensitive in a bundle that should be on this
 list, that's a bug — please report it (with the offending pattern, not
@@ -235,7 +239,7 @@ The override is visible in every preview pane (CLI and Web UI), so you
 can never upload to a redirected endpoint by accident.
 
 If you self-host the receiver, your backend must implement the public
-contract [`diagnostic-bundle-v1`](../contracts/diagnostic-bundle-v1.md)
+contract [`diagnostic-bundle-v1`](https://github.com/rigplane/rigplane-core/blob/main/docs/contracts/diagnostic-bundle-v1.md)
 — multipart shape, metadata schema, typed error responses, and the
 anonymous-tier behaviour (rate limits, retention, content scanning).
 
@@ -357,7 +361,7 @@ Upload rejected: forbidden_content (matched pattern: aws_secret_access_key).
 
 Two things to check:
 
-- Inspect your local config — `~/.rigplane/*.toml` and any
+- Inspect your local config — the platform config dir (`~/.config/rigplane/*.toml` on Linux) and any
   `.env`-style file in the directory you ran `rigplane` from. If raw
   credentials live there in plaintext, redact or delete them.
 - The redaction utilities live at
@@ -410,12 +414,9 @@ rigplane diagnose
 
 ## See also
 
-- [Open-core policy](../architecture/open-core-policy.md) — §2 carve-out
+- Open-core policy (`docs/architecture/open-core-policy.md` in the repository) — §2 carve-out
   defining the privacy invariants this feature is built around.
-- [Diagnostic data collection design](../plans/2026-05-03-diagnostic-data-collection-design.md)
-  — the full spec, including manifest schema, contributor protocol,
-  and Pro extension boundary.
-- [Diagnostic bundle contract](../contracts/diagnostic-bundle-v1.md) —
+- [Diagnostic bundle contract](https://github.com/rigplane/rigplane-core/blob/main/docs/contracts/diagnostic-bundle-v1.md) —
   the public `rigplane-bundle-v1` contract documenting the receiver's
   HTTP API for self-hosted backends.
 - [Troubleshooting](troubleshooting.md) — general `rigplane`

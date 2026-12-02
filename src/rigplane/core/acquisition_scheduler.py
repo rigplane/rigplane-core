@@ -51,6 +51,7 @@ from rigplane.core.state_store import (
     StateSnapshot,
     StateStore,
 )
+from rigplane.startup_abort import StartupAbortReason
 
 __all__ = [
     "AcquisitionMethod",
@@ -96,6 +97,9 @@ class DeclaredCommandDefect(RuntimeError):
     and ``Refusing to start a half-working server.``; it names the declared
     paths and, for a refusal or a parse failure, the command or parse template
     and the frame received verbatim.
+
+    ``reason_code`` is the typed start-up abort cause (MOR-4972); the gate
+    renders it as the ``[reason=<code>]`` token its abort message carries.
     """
 
     def __init__(
@@ -106,21 +110,38 @@ class DeclaredCommandDefect(RuntimeError):
         command: str,
         frame: str,
         detail: str,
+        reason_code: StartupAbortReason | None = None,
+        fallback_command: str = "",
     ) -> None:
         self.label = label
         self.paths = paths
         self.command = command
+        #: MOR-5004: the plain read also tried for this path (``"03"``), or
+        #: empty when only ``command`` was sent.
+        self.fallback_command = fallback_command
         self.frame = frame
         self.detail = detail
+        #: Typed start-up abort cause (MOR-4972), set by the producer
+        #: that builds the defect — never sniffed out of the text.
+        self.reason_code = reason_code
         parts = [f"declared read {label!r} ({', '.join(str(p) for p in paths)})"]
         if command:
-            parts.append(f"command {command!r}")
+            fallback = f" (fallback {fallback_command!r})" if fallback_command else ""
+            parts.append(f"command {command!r}{fallback}")
         if frame:
             parts.append(f"frame {frame!r}")
         super().__init__(f"{'; '.join(parts)}: {detail}")
 
 
 DeclaredReadFailure = Literal["refused", "malformed", "timeout"]
+
+#: Closed map from a declared-read failure to its start-up abort code
+#: (MOR-4972) — the only place this mapping lives.
+_DECLARED_FAILURE_REASON_CODES: dict[DeclaredReadFailure, StartupAbortReason] = {
+    "refused": StartupAbortReason.DECLARED_READ_REFUSED,
+    "malformed": StartupAbortReason.DECLARED_READ_MALFORMED,
+    "timeout": StartupAbortReason.DECLARED_READ_TIMEOUT,
+}
 
 
 AcquisitionMethod = Literal["poll", "command_response", "wait_for_unsolicited"]
@@ -734,7 +755,7 @@ class AcquisitionScheduler:
         A poll group is class-derived when none of its paths has a
         ``field_policies`` entry. Every other group keeps its declared
         cadence and is passed to :func:`fit_to_budget` as reserved demand:
-        in transmit all of it, in receive its non-``tx_only`` part. Each
+        excluding policies reserved for the other window. Each
         polled path counts as one query per cadence. Receive and transmit
         are fitted separately; the windows that do not fit are logged here,
         in one warning, with their numbers.
@@ -753,7 +774,8 @@ class AcquisitionScheduler:
             if any(path in self._profile.field_policies for path in paths):
                 assert key.policy.cadence_seconds is not None
                 rate = len(paths) / key.policy.cadence_seconds
-                reserved[True] += rate
+                if not key.policy.rx_only:
+                    reserved[True] += rate
                 if not key.policy.tx_only:
                     reserved[False] += rate
                 continue
@@ -1249,12 +1271,18 @@ class AcquisitionScheduler:
         """Return whether ``request`` passes the dispatch gates right now.
 
         The per-request form of :meth:`dispatchable_requests`' filter (the
-        ``tx_only`` and conditional-availability gates), for a drain that
+        phase and conditional-availability gates), for a drain that
         awaits between sends: the tuple it took at the start of the pass can
         go stale while an earlier read is in flight, so it asks again, after
         :meth:`note_availability`, before each send (MOR-3630).
         """
 
+        if (
+            self._tx_active
+            and request.policy.rx_only
+            and request.priority in _AUTOMATIC_PRIORITIES
+        ):
+            return False
         return (
             self._tx_active
             or request.priority is not AcquisitionPriority.RECONCILIATION
@@ -1356,6 +1384,7 @@ class AcquisitionScheduler:
         fresh cadence interval from the TX-start moment. Callers derive
         ``tx_active`` from their own observed PTT state; this method has no
         opinion on where that comes from.
+        A group with ``rx_only`` follows the same rule for the receive window.
 
         ``availability`` carries what :func:`resolve_available_when` made of
         each conditional field's declared ``available_when`` clauses
@@ -1683,6 +1712,11 @@ class AcquisitionScheduler:
     ) -> None:
         """Retain critical failures for startup and back off optional reads."""
 
+        # MOR-4972: the typed abort code comes from the producer's typed
+        # ``reason``, never from the message text. Backfill it when the
+        # producer did not stamp the defect itself.
+        if defect.reason_code is None:
+            defect.reason_code = _DECLARED_FAILURE_REASON_CODES[reason]
         critical = tuple(path for path in defect.paths if startup_critical_path(path))
         optional = tuple(path for path in defect.paths if path not in critical)
         if critical:
@@ -1694,6 +1728,7 @@ class AcquisitionScheduler:
                         command=defect.command,
                         frame=defect.frame,
                         detail=defect.detail,
+                        reason_code=defect.reason_code,
                     )
                 )
             else:
@@ -2459,6 +2494,8 @@ class AcquisitionScheduler:
                 continue
             policy = key.policy
             if policy.cadence_seconds is None:
+                continue
+            if policy.rx_only and tx_active:
                 continue
             if policy.tx_only and not tx_active:
                 # MOR-1485: skip entirely rather than dedupe/defer — no query
