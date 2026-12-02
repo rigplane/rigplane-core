@@ -373,6 +373,7 @@ async def test_native_frequency_read_keeps_precedence_over_the_table() -> None:
     assert parse_civ_frame(reply).data == b"\x00\x40\x07\x14\x00"
 
 
+@pytest.mark.realtime(reason="serial reads are bounded by the real clock")
 async def test_recorded_unselected_frequency_read_keeps_its_precedence() -> None:
     """MOR-5171: the recorded IC-7300 ``25 01`` reply wins over the register.
 
