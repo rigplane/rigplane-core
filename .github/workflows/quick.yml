@@ -91,7 +91,7 @@ env:
 
 jobs:
   classify:
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     outputs:
       core: ${{ steps.paths.outputs.core }}
       frontend: ${{ steps.paths.outputs.frontend }}
@@ -249,9 +249,9 @@ jobs:
           npm run lint
           npm run i18n:check
           npm run check
-          # Several quick jobs share one CI host; uncapped workers
-          # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          npx vitest run --maxWorkers=4
+          # The worker pool lives in frontend/vite.config.ts (vitest.workers.ts,
+          # MOR-2830/MOR-5212): every workflow gets the same CI cap, so no flag here.
+          npx vitest run
           npm run build
           rm -f ../src/rigplane/web/static
           mkdir -p ../src/rigplane/web/static
@@ -863,7 +863,7 @@ jobs:
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false)
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     steps:
       - name: Summarize quick-check selection

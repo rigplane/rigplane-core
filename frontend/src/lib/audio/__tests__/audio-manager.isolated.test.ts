@@ -204,7 +204,7 @@ describe('candidate-only RX numeric overlay', () => {
     vi.advanceTimersByTime(1500);
     expect(ws.sent.map(s => JSON.parse(s as string)).filter(m => m.type === 'audio_stats')).toEqual([{
       type: 'audio_stats', underruns: 3, buffer_depth_ms: 140, dropped_frames: 2,
-      playback, microphoneCaptureError: null,
+      playback, microphoneCaptureError: null, rxSilentWhileFed: false,
     }]);
     audioManager.stopRx();
     expect(document.querySelector('[data-rx-audio-diagnostic]')).toBeNull();
@@ -808,6 +808,7 @@ describe('AudioManager audio_stats uplink (MOR-585)', () => {
       dropped_frames: 2,
       playback,
       microphoneCaptureError: null,
+      rxSilentWhileFed: false,
     }]);
 
     vi.advanceTimersByTime(3000);

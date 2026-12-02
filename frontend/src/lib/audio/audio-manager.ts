@@ -8,7 +8,7 @@
  *   audioManager.stopTx()   → stops mic
  */
 
-import { RxPlayer, type RxAudioFocus } from './rx-player';
+import { RxPlayer, type RxAudioFocus, type RxPlaybackDiagnostics } from './rx-player';
 import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec } from './tx-mic';
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import { setAudioConnected } from '../stores/connection.svelte';
@@ -20,6 +20,24 @@ import { createMessageTransport } from '../transport/transport-factory';
 import { getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
 
 export type AudioFocus = RxAudioFocus;
+
+/** The periodic ``audio_stats`` uplink payload (MOR-585, ADR §3.6), sent
+ *  while RX is active. Consumed server-side by
+ *  ``src/rigplane/web/handlers/audio.py:_bounded_audio_stats`` — an
+ *  allowlist parser that tolerates absent/unknown fields, so every field
+ *  here is optional on the wire from the receiver's perspective.
+ *  ``rxSilentWhileFed`` (MOR-4740) flags "frames arrive, playback silent":
+ *  receivedFrames grew between two consecutive intervals while
+ *  scheduledFrames stayed flat. */
+export interface AudioStatsUplink {
+  type: 'audio_stats';
+  underruns: number;
+  buffer_depth_ms: number;
+  dropped_frames: number;
+  playback: RxPlaybackDiagnostics;
+  microphoneCaptureError: string | null;
+  rxSilentWhileFed: boolean;
+}
 
 export interface AudioRoutingConfig {
   focus: AudioFocus;
@@ -160,6 +178,12 @@ class AudioManager {
   // lib/audio must not import it directly (radio-authority/structural-boundary).
   private _operatorNotifier: OperatorNotifier | null = null;
   private _lastRxResumeError: string | null = null;
+  // MOR-4740: silent-while-fed episode detection over consecutive
+  // audio_stats intervals (see AudioStatsUplink.rxSilentWhileFed). null =
+  // no previous interval yet.
+  private _lastStatsReceivedFrames: number | null = null;
+  private _lastStatsScheduledFrames: number | null = null;
+  private _rxSilentWhileFed = false;
   private _attachFailureNotified = false;
   private controller: AudioControllerBinding | null = null;
   private txControllerEpoch = 0;
@@ -278,6 +302,8 @@ class AudioManager {
   stopRx(options?: { automatic?: boolean }): void {
     this._clearRxDiagnosticOverlay();
     this._lastRxResumeError = null;
+    // A new RX session starts the silent-while-fed diff from scratch.
+    this._resetRxSilentWhileFed();
     // MOR-3753: an explicit stop clears a latched refusal — including the
     // no-op stop after a refusal already cleared the demand. Automatic
     // cleanup passes { automatic: true } and preserves the latch; it never
@@ -492,6 +518,9 @@ class AudioManager {
     if (this.rxHeldForTx) return;
     this.rxHeldForTx = true;
     this.rxPlayer.flush();
+    // MOR-4740: a frame counted but not yet scheduled at the press must not
+    // flag "silent while fed" against a sample taken during the hold.
+    this._resetRxSilentWhileFed();
   }
 
   /** End the TX hold; the player re-primes cleanly on the next frame. */
@@ -499,6 +528,18 @@ class AudioManager {
     if (!this.rxHeldForTx) return;
     this.rxHeldForTx = false;
     this.rxPlayer.flush();
+    // The hold flushed the schedule and dropped every frame that arrived
+    // during it: the silent-while-fed comparison restarts from scratch, so
+    // the hold/release boundary itself never raises the flag.
+    this._resetRxSilentWhileFed();
+  }
+
+  /** Restart the received/scheduled diff behind rxSilentWhileFed: no previous
+   *  sample, no latched episode. */
+  private _resetRxSilentWhileFed(): void {
+    this._lastStatsReceivedFrames = null;
+    this._lastStatsScheduledFrames = null;
+    this._rxSilentWhileFed = false;
   }
 
   /** A dead live socket under browser demand latches a fault per active
@@ -924,14 +965,39 @@ class AudioManager {
     else if (stats.playback?.resumeOutcome === 'resolved' || stats.playback?.contextState === 'unavailable') {
       this._lastRxResumeError = null;
     }
-    this.ws.send(JSON.stringify({
+    // MOR-4740: frames keep arriving (receivedFrames grows) while nothing is
+    // scheduled (scheduledFrames flat) between two consecutive intervals =
+    // playback silent while fed (context 'interrupted', a frozen render
+    // clock, …). Flag it in the uplink and warn once per episode; the
+    // episode ends on the first interval where the schedule moves again
+    // (or frames stop arriving). Suppressed while a PTT hold drops RX frames
+    // before they reach the player — that silence is intentional; the
+    // comparison itself resets on hold and release (see _holdRxForTx).
+    const receivedFrames = stats.playback?.receivedFrames ?? null;
+    const scheduledFrames = stats.playback?.scheduledFrames ?? null;
+    const silentWhileFed = !this.rxHeldForTx && receivedFrames !== null && scheduledFrames !== null
+      && this._lastStatsReceivedFrames !== null && this._lastStatsScheduledFrames !== null
+      && receivedFrames > this._lastStatsReceivedFrames
+      && scheduledFrames === this._lastStatsScheduledFrames;
+    if (silentWhileFed && !this._rxSilentWhileFed) {
+      console.warn(
+        'AudioManager: RX frames arriving but playback silent — receivedFrames ' +
+        'growing while scheduledFrames stays flat (rxSilentWhileFed).',
+      );
+    }
+    this._rxSilentWhileFed = silentWhileFed;
+    this._lastStatsReceivedFrames = receivedFrames;
+    this._lastStatsScheduledFrames = scheduledFrames;
+    const payload: AudioStatsUplink = {
       type: 'audio_stats',
       underruns: stats.underruns,
       buffer_depth_ms: stats.bufferDepthMs,
       dropped_frames: stats.droppedFrames,
       playback: stats.playback,
       microphoneCaptureError: this.txMic.lastCaptureFailureCategory,
-    }));
+      rxSilentWhileFed: silentWhileFed,
+    };
+    this.ws.send(JSON.stringify(payload));
   }
 
   /** Unsubscribe for the live channel's close handler (the old `ws.onclose = null`). */
