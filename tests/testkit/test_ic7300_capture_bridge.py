@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from collections import Counter
 from pathlib import Path
+
+import pytest
 
 # The production CI-V exchange under test: the same implementation the
 # CLI wires to the port, not a private copy.
 from rigplane.cli._probe import _civ_exchange
 from rigplane.core.serial_open import open_serial_port
 from rigplane.probe import runner
-from rigplane.testing.timing import await_until
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -80,6 +82,8 @@ def test_wrong_addresses_and_junk_are_refused() -> None:
     assert not guard(b"\xfe\xfe\xfd")
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.usefixtures("virtual_clock")
 async def test_probe_driver_through_the_guarded_bridge_is_never_blocked(
     tmp_path,
 ) -> None:
@@ -90,12 +94,9 @@ async def test_probe_driver_through_the_guarded_bridge_is_never_blocked(
     profile lists reaches the radio; a blocked frame here would mean
     the bench session silently loses requests.
 
-    The probe's own answer window (``timeout_s``) is real time: on a loaded
-    runner it can close before an answer the bridge did deliver is back
-    (MOR-5212: ``silent`` in CI). The bridge's log is the evidence this test
-    reads — every read the probe sent is recorded on its way to the radio
-    and the radio's answer on the way back — and the test waits for that
-    real event instead of the clock.
+    The virtual clock keeps the probe's answer window open (MOR-5212).
+    Socket readiness still delivers replies to the probe. The test watchdog
+    bounds the wait if a reply never arrives.
     """
     from rigplane.profiles.rig_loader import discover_rigs
     from rigplane_testkit.serial import CivSerialFake, SerialCivRecorder, civ_frames
@@ -137,34 +138,22 @@ async def test_probe_driver_through_the_guarded_bridge_is_never_blocked(
                 timeout_s=0.5,
                 siblings=list(rigs.values()),
             )
-
-            def answered() -> bool:
-                counts = [0, 0]  # [to the radio, back from it]
-                for _, direction, _ in civ_frames(out):
-                    counts[direction == "r2c"] += 1
-                return counts == [sent, sent]
-
-            # Real event: every read the probe sent passed the guard to the
-            # radio (c2r) and its answer came back through the bridge (r2c).
-            await await_until(
-                answered,
-                timeout=10.0,
-                description="every probe read to be answered through the bridge",
-            )
         finally:
             writer.close()
     finally:
         await rec.stop()
     assert rec.blocked_lines == 0
-    assert {row.outcome for row in report.file.commands} - {"silent"} <= {
+    assert report.aborted is None
+    assert {row.outcome for row in report.file.commands} <= {
         "data",
         "refused",
         "ack_only",
     }
+    capture = list(civ_frames(out))
+    counts = Counter(direction for _, direction, _ in capture)
+    assert counts == {"c2r": sent, "r2c": sent}
     through = {
-        frame[4:-1].hex()
-        for _, direction, frame in civ_frames(out)
-        if direction == "c2r"
+        frame[4:-1].hex() for _, direction, frame in capture if direction == "c2r"
     }
     # Every read of the pass reached the fake, the borrowed scope RBW read
     # included, instead of being blocked.
