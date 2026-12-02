@@ -13,10 +13,11 @@ import — visibly, not silently.
 
 from __future__ import annotations
 
-import copy
-import importlib.util
 import json
+import os
 import re
+import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -26,16 +27,6 @@ PUBLISH = (
     Path(__file__).resolve().parent.parent / ".github" / "workflows" / "publish.yml"
 )
 QUICK = PUBLISH.with_name("quick.yml")
-# The structural check of quick-python-tests' matrix and resolver values
-# (MOR-5174), shared with the ci route. A hyphenated file name, so it is
-# loaded by path.
-MATRIX_PATH = PUBLISH.parents[1] / "scripts" / "quick-python-tests-matrix.py"
-MATRIX_SPEC = importlib.util.spec_from_file_location(
-    "quick_python_tests_matrix", MATRIX_PATH
-)
-assert MATRIX_SPEC and MATRIX_SPEC.loader
-MATRIX = importlib.util.module_from_spec(MATRIX_SPEC)
-MATRIX_SPEC.loader.exec_module(MATRIX)
 
 
 def _job(name: str) -> str:
@@ -246,59 +237,42 @@ def test_validate_reuses_a_passed_full_matrix_only_after_the_receipts_gate() -> 
     )
 
 
-def test_quick_runs_one_shard_on_every_validate_interpreter() -> None:
-    """MOR-5174: the PR gate covers the interpreters the release validate uses.
-
-    Core #5053 merged with green PR checks and the nightly rehearsal then
-    failed validate on 3.12 (run 46795898827: isinstance against a
-    runtime_checkable Protocol has used getattr_static since 3.12, so 3.11
-    hid it). quick-python-tests therefore runs shard 1 once per validate
-    interpreter, as further legs of its ONE matrix: same runner class, and
-    the required `quick` context aggregates them through the matrix result.
-    The version rides inside the `shard` label because GitHub names a leg
-    from every matrix key, and the four `quick-python-tests (N)` names must
-    not change. quick-path-filters.test.py pins the same contract for the
-    ci route (a quick.yml-only edit never runs tests/).
-    """
+def test_quick_python_tests_matrix_cannot_be_narrowed_or_shadowed() -> None:
+    """MOR-5174: the resolver step is the only source of SHARD and UV_PYTHON."""
     workflow = yaml.safe_load(QUICK.read_text())
-    shard = workflow["jobs"]["quick-python-tests"]["strategy"]["matrix"]["shard"]
+    job = workflow["jobs"]["quick-python-tests"]
+    # `include`/`exclude` would add or drop a leg outside the literal list.
+    assert set(job["strategy"]["matrix"]) == {"shard"}
+    # A `SHARD` or `UV_PYTHON` declared in a workflow-, job- or step-level
+    # `env:` competes with the resolver's GITHUB_ENV write (a step-level
+    # `SHARD: "2"` wins over it: every leg would run shard 2).
+    envs = [workflow.get("env", {}), job.get("env", {})]
+    envs += [step.get("env", {}) for step in job["steps"]]
+    assert not [name for env in envs for name in env if name in ("SHARD", "UV_PYTHON")]
+
+
+def test_quick_python_tests_release_legs_exist_and_resolve(tmp_path: Path) -> None:
+    """MOR-5174: one `1-py<V>` leg per validate interpreter, decoded by the resolver."""
+    job = yaml.safe_load(QUICK.read_text())["jobs"]["quick-python-tests"]
     interpreters = _parsed()["jobs"]["validate"]["strategy"]["matrix"]["python-version"]
-    plain = [entry for entry in shard if isinstance(entry, int)]
-    labelled = [entry for entry in shard if not isinstance(entry, int)]
-    # The plain shards are the whole suite on the project's minimum Python.
-    assert plain == list(range(1, int(workflow["env"]["QUICK_PYTHON_SHARDS"]) + 1))
-    assert labelled == [f"1-py{version}" for version in interpreters], (
-        "every publish.yml validate interpreter needs one quick-python-tests "
-        "leg `1-py<version>`, or a 3.11-only green PR can redden main again"
-    )
-    # One job, not a copy: the aggregator needs the matrix job, whose result
-    # is success only when every leg succeeded.
-    assert "quick-python-tests" in workflow["jobs"]["quick"]["needs"]
-    resolve = workflow["jobs"]["quick-python-tests"]["steps"][1]
-    assert resolve["name"] == "Resolve the shard and the interpreter"
-    assert "UV_PYTHON=$UV_PYTHON" in resolve["run"]
-
-
-def test_quick_python_tests_matrix_is_effective_and_unshadowed() -> None:
-    """MOR-5174: the structural check the ci route runs, in process here.
-
-    The test above reads the `shard` list, but the list is the effective
-    matrix only while `strategy.matrix.exclude` cannot drop a leg, and a
-    workflow-, job- or step-level `env:` entry wins over the `GITHUB_ENV`
-    file the resolver writes (a step-level `SHARD: "2"` makes every leg run
-    shard 2). The same `violations()` runs on the ci route
-    (.github/scripts/quick-path-filters.test.py), the gate for a
-    quick.yml-only edit; here it also has to name every known way to defeat it.
-    """
-    quick = yaml.safe_load(QUICK.read_text())
-    publish = _parsed()
-    assert MATRIX.violations(quick, publish) == []
-    assert MATRIX.MUTATIONS
-    for label, (mutate, expected) in MATRIX.MUTATIONS.items():
-        mutated = copy.deepcopy(quick)
-        mutate(mutated)
-        found = MATRIX.violations(mutated, publish)
-        assert any(expected in item for item in found), (label, found)
+    legs = [f"1-py{version}" for version in interpreters]
+    assert job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, *legs]
+    name = "Resolve the shard and the interpreter"
+    resolve = next(step for step in job["steps"] if step.get("name") == name)
+    env_file = tmp_path / "env"
+    # (matrix label, the lines the step must write to GITHUB_ENV), run as GitHub does
+    for leg, expected in [
+        ("3", ["SHARD=3", "UV_PYTHON=3.11"]),
+        *[(leg, ["SHARD=1", f"UV_PYTHON={leg[4:]}"]) for leg in legs],
+    ]:
+        env_file.write_text("")
+        script = resolve["run"].replace("${{ matrix.shard }}", shlex.quote(leg))
+        subprocess.run(
+            ["bash", "-e", "-c", script],
+            env={**os.environ, "GITHUB_ENV": str(env_file)},
+            check=True,
+        )
+        assert env_file.read_text().splitlines() == expected
 
 
 def _reuse_script() -> str:

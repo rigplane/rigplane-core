@@ -739,8 +739,7 @@ jobs:
         # leg from every matrix key, so a second `python-version` key would
         # rename the four existing legs `quick-python-tests (N)` to
         # `(N, 3.11)`, names the quick-v2 observer pins. `Resolve the shard
-        # and the interpreter` decodes the label; quick-path-filters.test.py
-        # ties the labels to publish.yml's validate matrix.
+        # and the interpreter` decodes the label.
         shard: [1, 2, 3, 4, "1-py3.12", "1-py3.13"]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
@@ -763,7 +762,7 @@ jobs:
       # a `1-py3.12` / `1-py3.13` leg is shard 1 on that interpreter
       # (MOR-5174). This step is the only source of both values for every
       # leg, and nothing may shadow them: no job-level UV_PYTHON and no
-      # step-level SHARD (quick-path-filters.test.py pins both).
+      # step-level SHARD (tests/test_publish_workflow_contract.py pins both).
       - name: Resolve the shard and the interpreter
         run: |
           leg="${{ matrix.shard }}"

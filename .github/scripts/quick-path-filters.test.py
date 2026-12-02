@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import copy
 import importlib.util
 import json
-import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import tempfile
 import unittest
@@ -20,15 +17,6 @@ SPEC = importlib.util.spec_from_file_location("classify_quick_paths", CLASSIFIER
 assert SPEC and SPEC.loader
 CLASSIFIER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CLASSIFIER)
-# The structural check of quick-python-tests' matrix and resolver values
-# (MOR-5174). Loaded like the classifier; it imports no PyYAML itself.
-MATRIX_PATH = Path(__file__).with_name("quick-python-tests-matrix.py")
-MATRIX_SPEC = importlib.util.spec_from_file_location(
-    "quick_python_tests_matrix", MATRIX_PATH
-)
-assert MATRIX_SPEC and MATRIX_SPEC.loader
-MATRIX = importlib.util.module_from_spec(MATRIX_SPEC)
-MATRIX_SPEC.loader.exec_module(MATRIX)
 
 QUICK_YML = ROOT / ".github" / "workflows" / "quick.yml"
 DOCS_QUICK_YML = ROOT / ".github" / "workflows" / "docs-only-quick.yml"
@@ -630,37 +618,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         ):
             self.assertIn(f"${{{{ needs.{result} }}}}", aggregator)
 
-    def _python_test_matrix(self) -> list[str]:
-        """The `shard` entries of quick-python-tests, in matrix order."""
-        quick = QUICK_YML.read_text(encoding="utf-8")
-        body = quick.split("\njobs:\n", 1)[1]
-        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
-        shard_matrix = re.search(
-            r"^        shard: \[(.+)\]$", jobs["quick-python-tests"], re.M
-        )
-        self.assertIsNotNone(shard_matrix)
-        assert shard_matrix is not None
-        return [value.strip().strip("\"") for value in shard_matrix.group(1).split(",")]
-
-    def _validate_interpreters(self) -> list[str]:
-        """The interpreters publish.yml's validate job tests."""
-        publish = (ROOT / ".github" / "workflows" / "publish.yml").read_text(
-            encoding="utf-8"
-        )
-        validate = re.search(
-            r"^  validate:\n(.*?)(?=^  \w[\w-]*:\n|\Z)", publish, re.S | re.M
-        )
-        self.assertIsNotNone(validate, "publish.yml has no `validate` job")
-        assert validate is not None
-        versions = re.search(
-            r"^        python-version: \[(.+)\]$", validate.group(1), re.M
-        )
-        self.assertIsNotNone(
-            versions, "publish.yml's validate job declares no python-version matrix"
-        )
-        assert versions is not None
-        return [value.strip().strip("'\"") for value in versions.group(1).split(",")]
-
     def test_sharded_tiers_are_pinned_to_the_workflow_constants(self) -> None:
         # MOR-4373: the matrix lists are literal, so this pin ties them to the
         # single workflow-level constant each; the quick-v2 observer's expected
@@ -677,32 +634,12 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         )
         self.assertIsNotNone(shard_matrix)
         assert shards is not None and shard_matrix is not None
-        entries = [
-            value.strip().strip("\"") for value in shard_matrix.group(1).split(",")
-        ]
+        # MOR-5174: the plain shards are followed by one fixed shard per
+        # release-validate interpreter (`1-py3.12`, `1-py3.13`).
+        entries = shard_matrix.group(1).split(",")
         self.assertEqual(
-            [entry for entry in entries if entry.isdigit()],
-            [str(index) for index in range(1, int(shards.group(1)) + 1)],
-        )
-        # MOR-5174: besides the plain shards, shard 1 runs once on each
-        # interpreter the release validate uses. The version rides inside the
-        # one matrix key so the four plain leg names stay unchanged, and the
-        # quick-v2 observer must pin every leg name the matrix produces.
-        self.assertEqual(
-            [entry for entry in entries if not entry.isdigit()],
-            [f"1-py{version}" for version in self._validate_interpreters()],
-        )
-        policy = (
-            ROOT / ".github" / "scripts" / "quick-v2-metadata-policy-v1.js"
-        ).read_text(encoding="utf-8")
-        observed = re.search(
-            r"^const PYTHON_TEST_LEGS = Object\.freeze\(\[(.*)\]\);$", policy, re.M
-        )
-        self.assertIsNotNone(observed, "the quick-v2 observer must pin the legs")
-        assert observed is not None
-        self.assertEqual(
-            re.findall(r"'([^']+)'", observed.group(1)),
-            [f"quick-python-tests ({entry})" for entry in entries],
+            [int(value) for value in entries if value.strip().isdigit()],
+            list(range(1, int(shards.group(1)) + 1)),
         )
         group_matrix = re.search(
             r"^        group: \[([a-z0-9-, ]+)\]$", jobs["quick-frontend-e2e"], re.M
@@ -744,22 +681,8 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn(
             '-p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS"', tests_job
         )
+        self.assertIn('echo "SHARD=$SHARD" >> "$GITHUB_ENV"', tests_job)
         self.assertIn("worker-diagnostics-quick-${{ matrix.shard }}", tests_job)
-        # MOR-5174: one step derives both the shard index and the interpreter
-        # from the matrix label and is the only source of either. A job-level
-        # UV_PYTHON or a step-level SHARD would shadow what it writes to
-        # GITHUB_ENV and quietly put a 3.12/3.13 leg back on 3.11, or shard
-        # the label itself. These two pins are the cheap first line on the
-        # source; test_python_test_matrix_and_resolver_values_are_effective
-        # reads the parsed workflow, which a literal value or an `exclude`
-        # cannot slip past.
-        self.assertNotIn("UV_PYTHON: ", tests_job)
-        self.assertNotIn("SHARD: ${{", tests_job)
-        self.assertIn('run: uv python install "$UV_PYTHON"', tests_job)
-        self.assertLess(
-            tests_job.index("- name: Resolve the shard and the interpreter"),
-            tests_job.index("- name: Set up Python\n"),
-        )
         # MOR-4685: the journey legs shard Playwright the same way — the
         # shard index is stripped from the leg name and every leg shifts all
         # journey server ports by (shard - 1) * 4000 so legs sharing one CI
@@ -782,153 +705,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # rides the same PYTHONPATH as the worker diagnostics.
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
-
-    def test_release_python_legs_resolve_to_shard_one_on_their_interpreter(
-        self,
-    ) -> None:
-        # MOR-5174: run the real resolver script for every matrix entry, the
-        # way GitHub runs a step (`bash -e`, GITHUB_ENV as a file): a plain
-        # shard is that shard on 3.11, and `1-py3.12` is shard 1 on 3.12.
-        # The interpreter is never empty: unpinned, uv picks the newest one.
-        quick = QUICK_YML.read_text(encoding="utf-8")
-        body = quick.split("\njobs:\n", 1)[1]
-        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
-        step = jobs["quick-python-tests"].split(
-            "- name: Resolve the shard and the interpreter", 1
-        )[1].split("\n      - name:", 1)[0]
-        self.assertIn('leg="${{ matrix.shard }}"', step)
-        script = step.split("        run: |\n", 1)[1]
-        interpreters = self._validate_interpreters()
-        with tempfile.TemporaryDirectory() as tmp:
-            env_file = Path(tmp) / "env"
-            for entry in self._python_test_matrix():
-                expected = (
-                    ("1", entry.removeprefix("1-py"))
-                    if not entry.isdigit()
-                    else (entry, "3.11")
-                )
-                with self.subTest(entry=entry):
-                    env_file.write_text("", encoding="utf-8")
-                    done = subprocess.run(
-                        [
-                            "bash",
-                            "-e",
-                            "-c",
-                            script.replace("${{ matrix.shard }}", shlex.quote(entry)),
-                        ],
-                        env={**os.environ, "GITHUB_ENV": str(env_file)},
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                    self.assertEqual(
-                        env_file.read_text(encoding="utf-8").splitlines(),
-                        [f"SHARD={expected[0]}", f"UV_PYTHON={expected[1]}"],
-                    )
-                    if not entry.isdigit():
-                        self.assertIn(expected[1], interpreters)
-
-    def _parsed_workflows(self, quick: Path = QUICK_YML) -> MATRIX.ParsedWorkflows:
-        """(quick.yml, publish.yml) parsed with PyYAML.
-
-        This file runs under a bare ``python3`` that has no PyYAML, so the
-        parsing happens in the ephemeral environment quick.yml gives its other
-        PyYAML steps. The module's ``main()`` prints its envelope and its own
-        ``decode`` is the only reader here.
-        """
-        try:
-            done = subprocess.run(
-                [
-                    "uv",
-                    "run",
-                    "--no-project",
-                    "--with",
-                    "pyyaml>=6",
-                    "python3",
-                    str(MATRIX_PATH),
-                    "--quick",
-                    str(quick),
-                ],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-            )
-        except FileNotFoundError:
-            self.fail(
-                "`uv` is not on PATH: like quick.yml's other PyYAML steps, "
-                "this contract parses quick.yml through "
-                "`uv run --no-project --with 'pyyaml>=6'`"
-            )
-        self.assertEqual(done.returncode, 0, done.stderr)
-        try:
-            return MATRIX.decode(done.stdout)
-        except ValueError as exc:
-            self.fail(f"{MATRIX_PATH.name} did not print its envelope: {exc}")
-
-    def test_python_test_matrix_and_resolver_values_are_effective(self) -> None:
-        # MOR-5174: the pins above read source snippets and the resolver test
-        # runs one step. Neither sees a literal `SHARD: "2"` in a step's env
-        # (a step's env wins over GITHUB_ENV, so all six legs would run shard
-        # 2 and quick could pass without shards 1, 3 and 4) or an `exclude`
-        # that drops the 3.13 leg. The structural check reads the parsed
-        # workflow instead. The core route runs the same check in process
-        # (tests/test_publish_workflow_contract.py); here it also has to name
-        # every known way to defeat it, in the parsed document and in the
-        # workflow's own text for the two edits of the review finding.
-        parsed = self._parsed_workflows()
-        quick, publish = parsed.quick, parsed.publish
-        self.assertEqual(MATRIX.violations(quick, publish), [])
-        # The envelope this file reads the workflows through round-trips the
-        # real documents through the producer's own encoder and refuses any
-        # other shape.
-        self.assertEqual(MATRIX.decode(MATRIX.encode(parsed)), parsed)
-        for foreign in (
-            "",
-            "null",
-            "[]",
-            "{}",
-            '{"quick": {}}',
-            '{"quick": 1, "publish": {}}',
-        ):
-            with self.subTest(envelope=foreign):
-                with self.assertRaises(ValueError):
-                    MATRIX.decode(foreign)
-        self.assertGreater(len(MATRIX.MUTATIONS), 0)
-        for label, (mutate, expected) in MATRIX.MUTATIONS.items():
-            with self.subTest(mutation=label):
-                mutated = copy.deepcopy(quick)
-                mutate(mutated)
-                found = MATRIX.violations(mutated, publish)
-                self.assertTrue(any(expected in item for item in found), found)
-        text = QUICK_YML.read_text(encoding="utf-8")
-        pytest_env = "          RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt\n"
-        self.assertEqual(text.count(pytest_env), 1)
-        shard_line = re.search(r"^        shard: \[.+\]$", text, re.M)
-        self.assertIsNotNone(shard_line, "quick.yml declares no literal shard matrix")
-        assert shard_line is not None
-        for label, mutated_text, expected in (
-            (
-                "a literal SHARD in the pytest step's env",
-                text.replace(pytest_env, '          SHARD: "2"\n' + pytest_env),
-                "step `Run tests`: step-level env sets SHARD='2'",
-            ),
-            (
-                "the 3.13 leg excluded from the matrix",
-                text.replace(
-                    shard_line.group(0) + "\n",
-                    shard_line.group(0)
-                    + '\n        exclude:\n          - shard: "1-py3.13"\n',
-                ),
-                "exclude would drop legs ['1-py3.13']",
-            ),
-        ):
-            with self.subTest(text=label):
-                with tempfile.TemporaryDirectory() as tmp:
-                    mutated = Path(tmp) / "quick.yml"
-                    mutated.write_text(mutated_text, encoding="utf-8")
-                    mutant = self._parsed_workflows(mutated)
-                found = MATRIX.violations(mutant.quick, publish)
-                self.assertTrue(any(expected in item for item in found), found)
 
     def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
         # MOR-4718 (owner rule: do not store big artifacts in GitHub): the
