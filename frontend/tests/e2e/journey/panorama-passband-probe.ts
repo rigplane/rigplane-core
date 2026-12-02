@@ -184,7 +184,9 @@ export function frameUnavailableNotRestored(
  */
 export async function scopeFrameArrivals(page: import('@playwright/test').Page, parsedFrames: number): Promise<number[]> {
   const arrivals = await page.evaluate(() => window.scopeFrameArrivals);
-  expect(arrivals.length, 'scope frames the page saw at the socket').toBeGreaterThanOrEqual(parsedFrames);
+  if (arrivals.length < parsedFrames) {
+    throw new Error(`the page saw ${arrivals.length} scope frames at the socket, fewer than the ${parsedFrames} the test parsed`);
+  }
   return arrivals;
 }
 

@@ -13,12 +13,14 @@ export type PassbandTuple = Pick<ScopePassbandDiagnostics, 'tupleState' | 'tuple
  * renderer repaints its cached static layer only when a static key differs
  * from the previous draw's, so a transition no animation frame saw (a
  * suspension and its restore inside one frame) moves no brush and is not an
- * entry. An entry and the paints of its frame land in the same task, so no
- * snapshot can fall between them.
+ * entry. `frame` is the animation frame's own timestamp (the same for every
+ * callback of one frame; a paint outside any frame carries `null`): an entry
+ * and the paints of its frame land in the same task, so no snapshot can fall
+ * between them, and paints of two frames are never one redraw.
  */
 export type PanoramaEvent =
-  | { kind: 'paint'; t: number; text: string; inFrame: boolean }
-  | { kind: 'passband-state'; t: number; from: PassbandTuple | null; to: PassbandTuple };
+  | { kind: 'paint'; t: number; text: string; frame: number | null }
+  | { kind: 'passband-state'; t: number; frame: number; from: PassbandTuple | null; to: PassbandTuple };
 
 export interface PanoramaWork {
   raf: number; rafMs: number; texture: number; draw: number; static: number; labels: string[]; events: PanoramaEvent[];
@@ -35,19 +37,20 @@ export async function installPanoramaWorkProbe(page: Page): Promise<void> {
       return raw ? JSON.parse(raw) as ScopePassbandDiagnostics : null;
     };
     let seen: PassbandTuple | null = null;
-    const record = () => {
+    let frame: number | null = null;
+    const record = (frame: number) => {
       const current = tuple();
       if (current === null || (seen !== null && seen.tupleState === current.tupleState
         && seen.tupleReason === current.tupleReason)) return;
-      work.events.push({ kind: 'passband-state', t: performance.now(), from: seen, to: current });
+      work.events.push({ kind: 'passband-state', t: performance.now(), frame, from: seen, to: current });
       seen = current;
     };
-    let inFrame = false;
     const raf = window.requestAnimationFrame.bind(window);
     window.requestAnimationFrame = callback => raf(time => {
-      record();
-      const start = performance.now(); work.raf++; inFrame = true;
-      try { callback(time); } finally { inFrame = false; work.rafMs += performance.now() - start; }
+      frame = time;
+      record(time);
+      const start = performance.now(); work.raf++;
+      try { callback(time); } finally { frame = null; work.rafMs += performance.now() - start; }
     });
     const gl = WebGL2RenderingContext.prototype;
     const texture = gl.texImage2D, draw = gl.drawArrays;
@@ -62,14 +65,14 @@ export async function installPanoramaWorkProbe(page: Page): Promise<void> {
         work.labels.push(args[0]);
       }
       work.static++;
-      work.events.push({ kind: 'paint', t: performance.now(), text: String(args[0]), inFrame });
+      work.events.push({ kind: 'paint', t: performance.now(), text: String(args[0]), frame });
       return Reflect.apply(paint, this, args);
     };
   });
 }
 
 type PassbandStateChange = Extract<PanoramaEvent, { kind: 'passband-state' }>;
-type PaintEvent = Extract<PanoramaEvent, { kind: 'paint' }>;
+export type PaintEvent = Extract<PanoramaEvent, { kind: 'paint' }>;
 
 /** The product's own declaration that the scope went silent (`SCOPE_FRAME_SILENCE_MS` without a frame). */
 const isSuspension = (event: PassbandStateChange): boolean =>
@@ -95,7 +98,7 @@ export interface StaticAxisWork {
   /** What the consumed suspensions and restores account for: one axis redraw each. */
   explained: number;
   /** Paints of every redraw no consumed suspension or restore explains, or that is not exactly one axis redraw. */
-  unexplained: PanoramaEvent[];
+  unexplained: PaintEvent[];
   summary: string;
 }
 
@@ -107,10 +110,11 @@ export interface StaticAxisWork {
  * frame-unavailable suspension and its restore each change `tuneHz` /
  * `passbandHz` / `showTuneIndicator` — so each explains exactly one axis
  * redraw, painted inside the frame that consumed it, and nothing else does.
- * A redraw is explained only when it is exactly one axis redraw, painted
- * inside an animation frame, right after the suspension or restore that
- * frame consumed; each consumed transition explains at most one redraw, and
- * one that left the axis unpainted still counts in `explained`.
+ * A redraw is the paints of one animation frame. It is explained only when
+ * it is exactly one axis redraw, painted by the same animation frame that
+ * consumed a suspension or restore; each consumed transition explains at
+ * most one redraw, and one whose own frame left the axis unpainted still
+ * counts in `explained` and licenses no later frame's paint.
  *
  * Both snapshots are read atomically with their log (one `page.evaluate`),
  * and an entry and its paints share one animation frame (one task), so a
@@ -125,23 +129,27 @@ export function staticAxisRedraws(start: PanoramaWork, end: PanoramaWork): Stati
   const restores = transitions.filter(isRestore).length;
   const unexplained: PaintEvent[] = [];
   const redraws: Array<{ texts: string[]; explained: boolean }> = [];
-  let pending: PassbandStateChange | undefined;
+  let consumed: PassbandStateChange | undefined;
   let run: PaintEvent[] = [];
   const closeRun = () => {
     if (run.length === 0) return;
     const texts = run.map(paint => paint.text);
-    const explained = pending !== undefined && run.every(paint => paint.inFrame)
+    const explained = consumed !== undefined && consumed.frame === run[0]!.frame
       && texts.length === axis.length && texts.every((text, i) => text === axis[i]);
     redraws.push({ texts, explained });
     if (!explained) unexplained.push(...run);
     // One transition explains at most one redraw, matched or not.
-    pending = undefined;
+    consumed = undefined;
     run = [];
   };
   for (const event of events) {
-    if (event.kind === 'paint') { run.push(event); continue; }
+    if (event.kind === 'paint') {
+      if (run.length > 0 && run[0]!.frame !== event.frame) closeRun();
+      run.push(event);
+      continue;
+    }
     closeRun();
-    if (isSuspension(event) || isRestore(event)) pending = event;
+    if (isSuspension(event) || isRestore(event)) consumed = event;
   }
   closeRun();
   return {

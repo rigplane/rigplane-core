@@ -173,17 +173,19 @@ describe('passband probe evidence', () => {
       .toMatchObject({ t: 150 });
   });
   it('MOR-5192: judges restoration against the scope frames the socket delivered, not the page\'s recovery', () => {
-    const arrivals = [400, 690, 810];
     // Healthy: suspended at 50, painted silent at 516, resumed by the frame that arrived at 690.
     const healthy = [sample(-10, true), suspended(50), suspended(516, 'frame'), sample(690, true, 'dom'), sample(700, true)];
-    expect(frameUnavailableNotRestored(healthy, 0, 900, arrivals)).toBeUndefined();
-    // Frames resumed at 690 while the tuple stayed frame-unavailable and the overlay came back at 800: fails on the
-    // first sample after the arrival. Judged by the recovery alone, as before, this trace passed.
-    const late = [sample(-10, true), suspended(50), suspended(516, 'frame'), suspended(700, 'frame'), suspended(716, 'frame'),
-      sample(800, true, 'dom')];
-    expect(frameUnavailableNotRestored(late, 0, 900, arrivals)).toMatchObject({ t: 700 });
+    expect(frameUnavailableNotRestored(healthy, 0, 900, [690, 810])).toBeUndefined();
     // The frames before the suspension was declared are the ones it was declared after: they demand nothing.
     expect(frameUnavailableNotRestored([suspended(50), sample(100, true)], 0, 200, [0, 45])).toBeUndefined();
+    // Frames resumed at 690 while the tuple stayed frame-unavailable at 700 and 716 and the overlay came back at 800:
+    // fails on the first sample after the arrival. Judged by the recovery alone, as before, this trace passed.
+    const late = [sample(-10, true), suspended(50), suspended(516, 'frame'), suspended(700, 'frame'), suspended(716, 'frame'),
+      sample(800, true, 'dom')];
+    expect(frameUnavailableNotRestored(late, 0, 900, [690, 810])).toMatchObject({ t: 700 });
+    // A frame that arrived during the painted silence and was not resumed on fails there already, whatever follows.
+    expect(frameUnavailableNotRestored([sample(-10, true), suspended(50), suspended(516, 'frame'), sample(690, true)], 0, 900, [400]))
+      .toMatchObject({ t: 516 });
     // A suspension carried into the window and resumed inside it is held to the same proof.
     expect(frameUnavailableNotRestored([suspended(-5), suspended(60, 'frame'), sample(100, true)], 0, 200, [30]))
       .toMatchObject({ t: 60 });
@@ -191,7 +193,7 @@ describe('passband probe evidence', () => {
   it('MOR-5192: hands over the page\'s arrivals only once it has seen every frame the test process parsed', async () => {
     const page = { evaluate: async () => [10, 20, 30] };
     expect(await scopeFrameArrivals(page as never, 3)).toEqual([10, 20, 30]);
-    await expect(scopeFrameArrivals(page as never, 4)).rejects.toThrow('scope frames the page saw at the socket');
+    await expect(scopeFrameArrivals(page as never, 4)).rejects.toThrow('the page saw 3 scope frames at the socket, fewer than the 4 the test parsed');
   });
   it('rejects an empty interval or one with no state before it instead of passing', () => {
     expect(() => passbandGaps([], 0, 1000)).toThrow('recorded nothing');

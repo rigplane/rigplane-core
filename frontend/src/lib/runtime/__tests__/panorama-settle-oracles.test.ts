@@ -8,14 +8,15 @@ import { tuningBurstProblems } from '../../../../tests/e2e/journey/tuning-burst'
 import type { ScopePassbandDiagnostics } from '../adapters/scope-passband-display';
 
 const AXIS = ['14.200', '14.210', '14.220', '14.230', '14.240', '14.250', '14.260', '14.270', '14.280', '14.290', '14.300'];
-/** One label paint inside an animation frame (the spectrum renderer only paints there). */
-const paint = (t: number, index: number): PanoramaEvent => ({ kind: 'paint', t, text: AXIS[index]!, inFrame: true });
-/** One axis redraw: 11 label paints inside one task. */
+/** One label paint inside animation frame `t` (the spectrum renderer only paints inside one). */
+const paint = (t: number, index: number): PanoramaEvent => ({ kind: 'paint', t, text: AXIS[index]!, frame: t });
+/** One axis redraw: 11 label paints inside one animation frame. */
 const redraw = (t: number): PanoramaEvent[] => AXIS.map((_, index) => paint(t, index));
 const CURRENT: PassbandTuple = { tupleState: 'current', tupleReason: null };
 const SILENT: PassbandTuple = { tupleState: 'unknown', tupleReason: 'frame-unavailable' };
 const RETIRED: PassbandTuple = { tupleState: 'unknown', tupleReason: 'retired' };
-const change = (t: number, from: PassbandTuple | null, to: PassbandTuple): PanoramaEvent => ({ kind: 'passband-state', t, from, to });
+/** The state animation frame `t` found on the panel, recorded before that frame paints. */
+const change = (t: number, from: PassbandTuple | null, to: PassbandTuple): PanoramaEvent => ({ kind: 'passband-state', t, frame: t, from, to });
 const suspend = (t: number): PanoramaEvent => change(t, CURRENT, SILENT);
 const restore = (t: number): PanoramaEvent => change(t, SILENT, CURRENT);
 const snapshot = (events: PanoramaEvent[], previous: PanoramaWork = { ...work, events: [] }): PanoramaWork => ({
@@ -35,8 +36,9 @@ describe('static axis redraws attributed to the passband state the animation fra
     expect(staticAxisRedraws(start, end)).toMatchObject({ paints: 22, suspensions: 1, restores: 1, explained: 22, unexplained: [] });
   });
   it('counts only the transitions a frame inside the window consumed when a cycle straddles an edge', () => {
-    const start = snapshot([...redraw(1)]);
-    const restored = snapshot([...redraw(100), restore(100)], start);
+    // The suspension and its redraw landed before the window; the frame that restores is inside it.
+    const start = snapshot([suspend(1), ...redraw(1)]);
+    const restored = snapshot([restore(100), ...redraw(100)], start);
     expect(staticAxisRedraws(start, restored)).toMatchObject({ paints: 11, suspensions: 0, restores: 1, explained: 11, unexplained: [] });
     const open = snapshot([suspend(100), ...redraw(100)], snapshot([]));
     expect(staticAxisRedraws(snapshot([]), open)).toMatchObject({ paints: 11, suspensions: 1, restores: 0, explained: 11, unexplained: [] });
@@ -52,7 +54,7 @@ describe('static axis redraws attributed to the passband state the animation fra
     });
   });
   it('reports a redraw beside a state change that is neither a suspension nor a restore', () => {
-    const events = [...change(100, CURRENT, { tupleState: 'stale', tupleReason: null }), ...redraw(100)];
+    const events = [change(100, CURRENT, { tupleState: 'stale', tupleReason: null }), ...redraw(100)];
     expect(staticAxisRedraws(snapshot([]), snapshot(events))).toMatchObject({
       paints: 11, suspensions: 0, restores: 0, explained: 0, unexplained: redraw(100),
       otherTransitions: [{ from: 'current', to: 'stale' }],
@@ -65,7 +67,7 @@ describe('static axis redraws attributed to the passband state the animation fra
     });
   });
   it('never explains a paint outside an animation frame: the spectrum renderer paints only inside one', () => {
-    const outside = AXIS.map(text => ({ kind: 'paint' as const, t: 100, text, inFrame: false }));
+    const outside = AXIS.map(text => ({ kind: 'paint' as const, t: 100, text, frame: null }));
     const result = staticAxisRedraws(snapshot([]), snapshot([suspend(100), ...outside]));
     expect(result).toMatchObject({ suspensions: 1, explained: 11, unexplained: outside });
     expect(result.paints).toBe(11);
@@ -74,6 +76,11 @@ describe('static axis redraws attributed to the passband state the animation fra
     const result = staticAxisRedraws(snapshot([]), snapshot([suspend(100), ...redraw(100), restore(700)]));
     expect(result.explained).toBe(22);
     expect(result.paints).toBe(11);
+    // A transition whose own frame painted nothing licenses no later frame's redraw.
+    const deferred = [...redraw(116)];
+    expect(staticAxisRedraws(snapshot([]), snapshot([suspend(100), ...deferred]))).toMatchObject({
+      paints: 11, suspensions: 1, explained: 11, unexplained: deferred,
+    });
   });
   it('explains only recovery from a frame-unavailable suspension: a window opening in unknown/retired keeps its recovery redraw unexplained', () => {
     const recovered = [...redraw(116)];
@@ -137,13 +144,13 @@ function fakePage() {
         if (!observer.attributeFilter || observer.attributeFilter.includes('data-passband-state')) observer.callback(records);
       }
     },
-    /** A changed option wakes the scheduler: one draw in the next animation frame. */
+    /** A changed option wakes the scheduler: one draw in the next animation frame, painted like the axis (`labelX(0)` is 20). */
     wake() {
       context.requestAnimationFrame(() => {
         const current = (JSON.parse(attributes['data-passband-gates'] ?? 'null') as ScopePassbandDiagnostics | null);
         if (current === null || (painted !== null && painted.tupleState === current.tupleState && painted.tupleReason === current.tupleReason)) return;
         painted = current;
-        for (const text of AXIS) new context.CanvasRenderingContext2D().fillText(text, 20, 100);
+        for (const [index, text] of AXIS.entries()) new context.CanvasRenderingContext2D().fillText(text, 20 + index * 60, 100);
       });
     },
     /** One animation frame: the queued callbacks run, and nothing else does. */
@@ -216,7 +223,7 @@ describe('the work probe judges spectrum draws by the state they consumed (MOR-5
     const start = page.snapshot();
     // A resize repaints the axis with the tuple unchanged.
     const ctx = new (page.context.CanvasRenderingContext2D as new () => { fillText(text: string, x: number, y: number): void })();
-    page.context.requestAnimationFrame(() => { for (const text of AXIS) ctx.fillText(text, 20, 100); });
+    page.context.requestAnimationFrame(() => { AXIS.forEach((text, index) => ctx.fillText(text, 20 + index * 60, 100)); });
     page.frame(116);
     const result = staticAxisRedraws(start, page.snapshot());
     expect(result).toMatchObject({ suspensions: 0, restores: 0, explained: 0 });
