@@ -27,6 +27,11 @@ radio disconnect/connect, and pins:
   reconnect cycle's stability probe;
 * the report file and its ``verdict`` field survive a stack-teardown
   ``stop()`` that raises;
+* the simulator holds the session through a late control ping like the
+  real IC-7610 (MOR-5229): with the constructor's accelerated 0.5 s hold
+  (one ping period) a ping held for one period let the hold expire and
+  the radio drop a live client — the retired token behind the watchdog
+  reconnect that CI's post probe sampled;
 * a reconnect cycle still running at the run deadline must not wedge
   the run (the periodic loops must always yield);
 * the multi-session TX scenario (MOR-3538): every end mode of the holder
@@ -71,6 +76,7 @@ import pytest
 import aiohttp
 from serial_stub import SerialMockRadio
 
+from rigplane.core.transport import PING_PERIOD, PING_SIZE
 from rigplane.runtime.controller_authority import ControllerAuthority
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers.control import ControlHandler
@@ -634,6 +640,143 @@ async def test_soak_report_written_when_a_stop_raises(
     # 6 s is below the first forced reconnect (8 s) and the RSS fit floor.
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
     assert report["durationConfiguredS"] == 6.0
+
+
+# One missed control ping: the next one lands a whole ``PING_PERIOD`` late.
+# The simulator constructor's accelerated hold is one ping period, so it
+# cannot survive this stall; the recorded IC-7610 hold is 85 s.
+_LATE_PING_S = 2 * PING_PERIOD
+
+
+class _LateControlPings:
+    """Holds the stack's control datagrams at the simulator's door.
+
+    From :meth:`close` until one ``_LATE_PING_S`` later the radio hears
+    nothing from the client's control socket — a control ping that lands
+    late on the wire, as it does on a descheduled runner. The loop's own
+    timer ends the stall, and every held datagram is then delivered in
+    order, so nothing else about the link changes.
+    """
+
+    def __init__(self) -> None:
+        self.sim: soak_driver.MockIcomRadio | None = None
+        self.closed_at_s: float | None = None
+        self.logins_at_close = 0
+        self.held_pings = 0
+        self.opened = False
+        # Settles with why the recovered session ended next: the client's
+        # own logout at the teardown, or the radio dropping it.
+        self.release: asyncio.Task[str | None] | None = None
+        self._real: Callable[..., None] | None = None
+        self._held: list[tuple[bytes, tuple[str, int], Any]] = []
+        self._timer: asyncio.TimerHandle | None = None
+
+    def close(self, sim: soak_driver.MockIcomRadio, *, elapsed_s: float) -> None:
+        self.sim = sim
+        self.closed_at_s = elapsed_s
+        self.logins_at_close = sim.login_count
+        self.release = asyncio.create_task(sim.wait_session_released())
+        self._real = sim._on_packet  # noqa: SLF001
+        sim._on_packet = self._on_packet  # noqa: SLF001
+        self._timer = asyncio.get_running_loop().call_later(_LATE_PING_S, self._open)
+
+    def _on_packet(
+        self, data: bytes, addr: tuple[str, int], label: str, proto: Any
+    ) -> None:
+        if label != "ctrl":
+            assert self._real is not None
+            self._real(data, addr, label, proto)
+            return
+        if len(data) == PING_SIZE:
+            self.held_pings += 1
+        self._held.append((data, addr, proto))
+
+    def _open(self) -> None:
+        assert self.sim is not None and self._real is not None
+        # The simulator's own entry point again, before the late datagrams
+        # land on the normal path.
+        del self.sim._on_packet  # noqa: SLF001
+        self.opened = True
+        held, self._held = self._held, []
+        for data, addr, proto in held:
+            self._real(data, addr, "ctrl", proto)
+
+    def stop(self) -> None:
+        """What a run that ended early may leave behind."""
+        if self._timer is not None:
+            self._timer.cancel()
+        if self.release is not None and not self.release.done():
+            self.release.cancel()
+
+
+async def test_soak_keeps_the_session_through_a_late_control_ping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-5229: the soak's simulator holds the session like a real radio.
+
+    ``test_soak_smoke_report_shape_and_incomplete_verdict`` failed on a
+    loaded CI runner (FAIL, not INCOMPLETE): the stack's CI-V data watchdog
+    escalated to a full reconnect mid-window ("control session dead:
+    reject") and the post probe sampled the stack during its own teardown
+    (fds 12 -> 10, tasks 34 -> 25). A reject needs a retired simulator
+    token, and the one client-independent path to it is the dead-session
+    hold expiring. The soak built its simulator with the constructor's
+    accelerated 0.5 s hold — one ``PING_PERIOD`` — so one late control ping
+    let it expire; the real IC-7610 holds a dead client's session for
+    83.4-85.9 s (MOR-3391). MOR-4946 is the same defect in the fixtures.
+
+    Forced order, mid-window right after the forced reconnect recovered:
+    every control datagram is held at the simulator for ``_LATE_PING_S``,
+    so the next ping refreshes the hold a whole period late. The loop fires
+    its timers in order: with a 0.5 s hold the expiry timer (armed by the
+    last refresh) runs before the stall ends and the radio drops a live,
+    pinging client (RED: the session ends in ``keepalive_timeout``). With
+    the recorded hold the late ping re-arms it and nothing happens: the
+    session ends only at the client's own logout, the stack never logs in
+    again, and the stability checks pass.
+    """
+    gate = _LateControlPings()
+    real_connect = soak_driver.SoakDriver._do_connect_until_recovered
+
+    async def _connect_then_late_ping(
+        self: soak_driver.SoakDriver, deadline_s: float
+    ) -> bool:
+        recovered = await real_connect(self, deadline_s)  # type: ignore[arg-type]
+        if recovered and gate.sim is None:
+            gate.close(self._sim, elapsed_s=self._elapsed())
+        return recovered
+
+    monkeypatch.setattr(
+        soak_driver.SoakDriver, "_do_connect_until_recovered", _connect_then_late_ping
+    )
+    try:
+        report = await soak_driver.run_soak(_smoke_config())
+    finally:
+        gate.stop()
+    sim = gate.sim
+    assert sim is not None and gate.closed_at_s is not None
+    assert gate.opened, "the stall never ended inside the run"
+    assert gate.held_pings >= 1, "the stall held no control ping"
+
+    first = report["reconnects"][0]
+    assert first["recovered"]
+    assert first["windowStartS"] <= gate.closed_at_s <= first["windowEndS"], (
+        "the late ping must land inside the reconnect window"
+    )
+
+    # The radio never dropped the recovered session: it ended at the
+    # client's own logout, and the stack never logged in again on its own.
+    release = gate.release
+    assert release is not None and release.done(), "the session never ended"
+    assert release.result() in sim.CLIENT_END_REASONS, release.result()
+    assert sim.login_count == gate.logins_at_close
+
+    # So the post probe compared two steady states.
+    assert report["error"] is None
+    for name in ("fdsStability", "tasksStability"):
+        criterion = report["criteria"][name]
+        assert criterion["status"] == "PASS", criterion
+    assert report["verdict"] != "FAIL"
 
 
 # ---------------------------------------------------------------------------
