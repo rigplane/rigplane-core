@@ -18,6 +18,8 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane_testkit.icom.replay import RecordedAnswerTable
 from rigplane_testkit.serial import CivSerialFake
 
+from testkit.ic7300_fakes import ic7300_usb_fake
+
 
 def _split_frames(data: bytes) -> list[bytes]:
     """Deliberately dumb FE FE ... FD splitter for assertions."""
@@ -369,6 +371,23 @@ async def test_native_frequency_read_keeps_precedence_over_the_table() -> None:
     (reply,) = await _roundtrip(fake, _to_fake(fake, "03"), replies=1)
     # The native state (default 14 074 000 Hz), not the recorded 14 282 600.
     assert parse_civ_frame(reply).data == b"\x00\x40\x07\x14\x00"
+
+
+async def test_recorded_unselected_frequency_read_keeps_its_precedence() -> None:
+    """MOR-5171: the recorded IC-7300 ``25 01`` reply wins over the register.
+
+    ``tests/fixtures/ic7300/civ_pairs.jsonl`` records the bench radio
+    answering the unselected-VFO frequency GET with 14 288 000 Hz, while
+    the fake's unselected register starts at the selected side's default
+    14 074 000 Hz. The native ``25 01`` handler supersedes nothing the
+    capture already answers: the recorded value is what the fake serves.
+    """
+    fake = ic7300_usb_fake()
+    assert fake.unselected_frequency_hz == 14_074_000  # the register default
+    (reply,) = await _roundtrip(fake, _to_fake(fake, "2501"), replies=1)
+    parsed = parse_civ_frame(reply)
+    assert parsed.command == 0x25
+    assert parsed.data == bytes.fromhex("010080281400")  # 01 + BCD 14 288 000
 
 
 async def test_cmd29_wrapped_frequency_read_is_naked_from_the_table() -> None:

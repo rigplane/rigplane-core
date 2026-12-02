@@ -37,7 +37,10 @@ the ``recorded_answers`` keyword. With a table mounted, a request addressed
 to the fake is handled in this order: a Command29-wrapped request is
 answered only from the table or NAKed — never unwrapped into a native
 handler; an UNWRAPPED request keeps its native handler if it has one
-(frequency, mode, PTT, S-meter and identity keep their state); a
+(frequency, mode, PTT, S-meter and identity keep their state) — except
+the MOR-5171 unselected-VFO GETs (``25 01`` / ``26 01``), whose register
+answers only where the table has no row, so a recorded reply keeps the
+precedence it had before those handlers existed; a
 controller's own ACK/NAK gets no reply; any other request falls to the
 table, then to a NAK; a request the table records as unanswered (a request
 row with no reply row) stays unanswered instead of being NAKed.
@@ -327,8 +330,10 @@ class CivSerialFake:
         self._filter_width = filter_width
         # MOR-5171: the unselected VFO's A/B-style state, kept separate from
         # the selected VFO's exactly like a real radio's two registers — the
-        # 25 01 / 26 01 GETs answer from it. It starts equal to the selected
-        # side; test setup moves it through the property setters below.
+        # 25 01 / 26 01 GETs answer from it where the mounted recording has
+        # no row for them (a recorded reply keeps precedence). It starts
+        # equal to the selected side; test setup moves it through the
+        # property setters below.
         self._unselected_frequency_hz = frequency_hz
         self._unselected_mode = mode
         self._unselected_data_mode = 0
@@ -900,7 +905,13 @@ class CivSerialFake:
             # MOR-5171: the unselected VFO's frequency GET (25 01), served
             # from its own register like the real radio (LIVE G7250
             # 2026-11-09: both selectors answered; rigs/g7250.toml
-            # [commands] get_unselected_freq).
+            # [commands] get_unselected_freq). A recorded reply keeps
+            # precedence — the capture says what THIS radio answered — so
+            # the register answers only where the recording has no row.
+            if self._recorded_answers is not None:
+                recorded = self._recorded_answers.lookup(frame)
+                if recorded is not None:
+                    return recorded.reply  # None: the recording shows silence
             return build_civ_frame(
                 CONTROLLER_ADDR,
                 self._civ_addr,
@@ -916,7 +927,12 @@ class CivSerialFake:
             )
         if cmd == _CMD_SEL_MODE and parsed.data == b"\x01":
             # MOR-5171: the unselected VFO's mode/DATA/filter GET (26 01) —
-            # same LIVE evidence and profile keys as 25 01 above.
+            # same LIVE evidence, profile keys and recorded-reply
+            # precedence as 25 01 above.
+            if self._recorded_answers is not None:
+                recorded = self._recorded_answers.lookup(frame)
+                if recorded is not None:
+                    return recorded.reply  # None: the recording shows silence
             return build_civ_frame(
                 CONTROLLER_ADDR,
                 self._civ_addr,
