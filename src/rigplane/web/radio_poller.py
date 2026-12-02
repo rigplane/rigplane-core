@@ -3937,10 +3937,10 @@ class RadioPoller:
         # publishes through the CI-V observation path instead, and this
         # method must not become a second writer for it: only a profile
         # that declares the native ``get_tx_target`` source keeps the
-        # early return. Any other radio without the selected_unselected
-        # readback (G7250; Yaesu profiles meet this poller only in tests)
-        # has no tx_target source visible here, so it falls through and
-        # publishes ``_compute_tx_target()``'s sticky ``unsupported`` —
+        # early return. Radios without the selected_unselected readback
+        # (X6100/X6200; Yaesu profiles meet this poller only in tests)
+        # have no tx_target source visible here, so they fall through and
+        # publish ``_compute_tx_target()``'s sticky ``unsupported`` —
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).
         if (
