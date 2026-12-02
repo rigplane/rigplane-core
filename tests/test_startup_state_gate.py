@@ -5046,9 +5046,38 @@ def _answering_ftx1_fake(**kwargs: Any) -> FakeCatRadio:
     return fake
 
 
+def _fake_usb_audio() -> tuple["UsbAudioDriver", "FakeAudioBackend"]:  # noqa: F821
+    """The FTX-1's USB CODEC on the suite's fake audio backend.
+
+    The real ``UsbAudioDriver`` over ``FakeAudioBackend``, the shape
+    ``test_no_port_start_runs_the_real_deferred_bridge_once_connected``
+    gives its serial radio: the audio relay a scope subscription arms
+    opens a real RX stream with no OS device behind it. Returns the
+    driver and its backend, whose ``rx_streams`` show what opened.
+    """
+    from rigplane.audio.backend import (
+        AudioDeviceId,
+        AudioDeviceInfo,
+        FakeAudioBackend,
+    )
+    from rigplane.audio.usb_driver import UsbAudioDriver
+
+    device = AudioDeviceInfo(
+        id=AudioDeviceId(0),
+        name="USB Audio CODEC",
+        input_channels=2,
+        output_channels=2,
+    )
+    backend = FakeAudioBackend(devices=[device])
+    driver = UsbAudioDriver(
+        rx_device=device.name, tx_device=device.name, backend=backend
+    )
+    return driver, backend
+
+
 @asynccontextmanager
 async def _served_ftx1(
-    fake: FakeCatRadio,
+    fake: FakeCatRadio, *, audio_driver: Any = None
 ) -> AsyncIterator[tuple[WebServer, aiohttp.ClientSession, str]]:
     """The real FTX-1 backend over *fake*, served on a real listener.
 
@@ -5057,8 +5086,12 @@ async def _served_ftx1(
     ``FakeCatRadio`` behind the real ``YaesuCatRadio`` and its observation
     poller, through ``WebServer.start()``. Yields the server, a real
     ``aiohttp`` client session and its ``http://127.0.0.1:<port>`` base.
+    *audio_driver* (``_fake_usb_audio``) replaces the radio's PortAudio
+    driver, so an audio consumer in the test opens fake streams only.
     """
-    radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+    radio = YaesuCatRadio(
+        device=fake.device_url, profile="ftx1", audio_driver=audio_driver
+    )
     await asyncio.wait_for(radio.connect(), 30)
     assert radio.connected
     config = _gated_config()
@@ -5219,6 +5252,67 @@ async def test_station_starting_on_broadcast_fm_publishes_wfm() -> None:
         async with _served_ftx1(fake) as (_server, session, base):
             state = await _await_public_mode(session, base, "WFM")
             assert state["main"]["freqHz"] == 96_900_000
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real HTTP and scope WebSocket sockets and the production poller on real time"
+)
+async def test_audio_scope_grant_for_broadcast_fm_covers_the_pcm_span() -> None:
+    """MOR-5170: the audio scope is granted for WFM, over the full PCM span.
+
+    The station starts on the radio parked at 96.9 MHz answering CAT code
+    ``0``; the production poller reads that state — nothing is seeded by
+    hand. The UI's full-band ``audio_fft`` request over ``/api/v1/scope``
+    is then granted — not refused, as it is for an unassigned code, whose
+    station reports ``UNKNOWN`` — covering ±24 kHz around the dial: half
+    of the station's 48 kHz audio on each side. The profile declares no
+    width for WFM, so the span is the one the audio source derives from
+    its sample rate; no passband number is invented for the mode.
+    """
+    from rigplane.scope.models import Coverage, FollowView, Subscription, View
+    from rigplane.web.protocol import decode_scope_granted, encode_scope_subscription
+
+    driver, audio = _fake_usb_audio()
+    # Injected past the fake's constructor check (its domain is the
+    # profile's declared codes): a radio may answer a code the profile
+    # does not map, and this test must then fail on the product's refusal
+    # — an ``UNKNOWN`` station with no scope grant — not on the fake's.
+    fake = _answering_ftx1_fake(frequency_hz=96_900_000)
+    fake._mode_code = "0"
+    await fake.start()
+    try:
+        async with _served_ftx1(fake, audio_driver=driver) as (
+            _server,
+            session,
+            base,
+        ):
+            state = await _await_public_mode(session, base, "WFM")
+            assert state["main"]["freqHz"] == 96_900_000
+
+            # What the UI's audio surface requests while no passband is
+            # observed (scope-adapter.ts: AUDIO_FFT_FULL_BAND_VIEW).
+            request = Subscription(
+                "audio_fft", None, FollowView("vfo", 48_000), 1024, 20
+            )
+            async with session.ws_connect(
+                base.replace("http", "ws") + "/api/v1/scope"
+            ) as ws:
+                await ws.send_str(encode_scope_subscription(request))
+                async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+                    message = await ws.receive()
+                assert message.type is aiohttp.WSMsgType.TEXT, message
+                document = json.loads(message.data)
+                assert document["type"] == "granted", document
+                grant = decode_scope_granted(message.data)
+
+            assert (grant.source_id, grant.receiver) == ("audio_fft", None)
+            assert grant.view == View(96_876_000, 96_924_000)
+            assert grant.coverage == Coverage(96_876_000, 96_924_000)
+            # The grant is live: its subscription armed the radio's RX.
+            assert [stream.running for stream in audio.rx_streams] == [True]
     finally:
         await fake.stop()
 
