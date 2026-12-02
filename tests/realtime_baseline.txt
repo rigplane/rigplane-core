@@ -1,7 +1,5 @@
 # Tests that still depend on the real clock (MOR-4075). This file may only shrink:
 # convert a test, then delete its line. New real-clock tests are not allowed here.
-tests/contracts/test_audio_transport_conformance.py::test_bridge_legacy_radio_keeps_pcm_path
-tests/contracts/test_audio_transport_conformance.py::test_bridge_uses_neutral_tx_surface
 tests/integration/test_multi_session_tx_lanes.py::test_path12_rigctld_client_cap_refuses_newcomers_and_keeps_the_holder
 tests/integration/test_multi_session_tx_lanes.py::test_path13_wsjtx_path_second_client_is_refused_on_rigctl_audio_and_tcp
 tests/integration/test_multi_session_tx_lanes.py::test_path2_slow_loris_holder_and_a_chatty_auxiliary_do_not_renew_the_lease
