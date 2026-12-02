@@ -767,3 +767,82 @@ async def test_skipped_connect_policy_main_freqhz_appears_after_polling(
         assert any(
             frame.command == 0x26 and bytes(frame.data) == b"\x01" for frame in sent
         )
+
+
+# ── MOR-5171 (review r2 P1): the declared split read completes TX-target ──
+# derivation. With readback = "selected_unselected" the poller derives the
+# served TX target from three facts: the selected-slot identity (seeded by
+# the connect policy's SelectVfo("A")), the active frequency, and a FRESH
+# global.tx_state.split. G7250 declared only set_split before this round,
+# so nothing could produce the split fact and the served target stayed
+# not-observed on a healthy session; rigs/g7250.toml now declares
+# get_split = [0x0F] (LIVE G7250 2026-11-09: the GET answered 00) and
+# polls it (polling_only, like rigs/ic7300.toml/rigs/ic705.toml). The
+# IC-7300 leg pins the unchanged side: its profile already declared and
+# polled the read, and the shared fake only answers 0F for the Xiegu
+# family, so the IC-7300 session keeps serving not-observed exactly as
+# before — the G7250 change moves no Icom behavior.
+
+_TX_TARGET_MODELS = (
+    # (model, selected-VFO freq, expected served txTarget)
+    (
+        "G7250",
+        7_138_000,
+        {
+            "status": "known",
+            "receiver": "MAIN",
+            "slot": "A",
+            "frequencyHz": 7_138_000,
+        },
+    ),
+    ("IC-7300", 14_074_000, {"status": "unknown", "reason": "not-observed"}),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,freq_hz,expected_target", _TX_TARGET_MODELS)
+async def test_served_tx_target_g7250_derived_ic7300_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    freq_hz: int,
+    expected_target: dict,
+) -> None:
+    """The served TX target becomes available on G7250 (split OFF + VFO A
+    selected ⇒ MAIN/A on the selected frequency) and stays as before on
+    IC-7300 (the Icom fake still never answers 0F, so the derivation keeps
+    failing closed on the unobserved split fact)."""
+    async with _civ_station(monkeypatch, model) as (web, radio, fake, poller):
+        host, port = _addr(web)
+        # The connect policy's real selection: seeds the active-slot fact
+        # and reads both VFO pairs back over the wire (07 00 → FB, then
+        # 25 00 / 26 00 / 25 01 / 26 01) — the identity and frequency
+        # inputs of the derivation.
+        await poller.select_vfo_a_on_connect(read_only=False)
+        sent_before_polling = len(fake.commands)
+
+        scheduler = radio._acquisition_scheduler  # noqa: SLF001
+        assert isinstance(scheduler, AcquisitionScheduler)
+        await _drive_cadence_poll(poller, scheduler)
+
+        if model == "G7250":
+            # Wait for the polled split fact itself before deriving: the
+            # drain sends fire-and-forget, so the 0F reply lands only after
+            # the test yields (same dispatch-ordering reason the skipped-
+            # connect test above waits on served freqHz first).
+            split_path = FieldPath.global_("tx_state", "split")
+            async with asyncio.timeout(5.0):
+                while True:
+                    try:
+                        split = web.command_state_store.snapshot().field(split_path)
+                        if split.value is False:
+                            break
+                    except KeyError:
+                        pass
+                    await asyncio.sleep(0)
+            assert any(
+                frame.command == 0x0F and not bytes(frame.data)
+                for frame in fake.commands[sent_before_polling:]
+            ), "the G7250 cadence poll never asked for the split read"
+        poller._publish_tx_target()  # noqa: SLF001  # store reads only, no wire I/O
+
+        await _wait_served(host, port, ("txTarget",), expected_target)

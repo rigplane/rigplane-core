@@ -19,6 +19,7 @@ from rigplane_testkit.icom.replay import RecordedAnswerTable
 from rigplane_testkit.serial import CivSerialFake
 
 from testkit.ic7300_fakes import ic7300_usb_fake
+from testkit.ic7610_fakes import _answer_table
 
 
 def _split_frames(data: bytes) -> list[bytes]:
@@ -389,6 +390,50 @@ async def test_recorded_unselected_frequency_read_keeps_its_precedence() -> None
     parsed = parse_civ_frame(reply)
     assert parsed.command == 0x25
     assert parsed.data == bytes.fromhex("010080281400")  # 01 + BCD 14 288 000
+
+
+@pytest.mark.realtime(reason="serial reads are bounded by the real clock")
+async def test_recorded_vfo_select_nak_keeps_its_precedence() -> None:
+    """MOR-5171 review r2 P2: a recorded ``07 00``/``07 01`` NAK wins over
+    the fake's ACK.
+
+    The IC-7610 LAN capture refuses both VFO-A/B SETs with FA
+    (``tests/fixtures/ic7610/civ_pairs.jsonl``, the rx_write_restore
+    window). A default-mode fake mounted with that table must serve the
+    recorded refusal — the ``07 00``/``07 01`` handler's ACK applies only
+    where the capture says nothing, exactly like the ``25 01``/``26 01``
+    precedence above."""
+    fake = CivSerialFake(
+        model="IC-7610", recorded_answers=_answer_table("lan"), echo=False
+    )
+    for body in ("0700", "0701"):
+        (reply,) = await _roundtrip(fake, _to_fake(fake, body), replies=1)
+        parsed = parse_civ_frame(reply)
+        assert parsed.command == 0xFA, f"{body}: the recorded NAK must win, not an ACK"
+
+
+@pytest.mark.realtime(reason="serial reads are bounded by the real clock")
+async def test_xiegu_split_read_answers_off_icom_stays_silent() -> None:
+    """MOR-5171 (review r2 round 3): the shared fake answers the ``0F``
+    split read for the Xiegu family only.
+
+    LIVE G7250 2026-11-09: the 0x0F GET answered 00 (split off) — the
+    profile declares ``get_split = [0x0F]`` on that evidence, and the
+    derivation of the served TX target polls it. The G7250 personality
+    answers 00; the default IC-7300 fake keeps NAKing it (the Icom
+    fakes' served state is untouched by the G7250 fix). A mounted
+    recording with its own 0F row would keep precedence (same rule as
+    ``25 01``); none is mounted here."""
+    g7250 = CivSerialFake(model="G7250", civ_addr=0xA0, model_id=b"\xa0")
+    replies = await _roundtrip(g7250, _to_fake(g7250, "0f"), replies=2)
+    parsed = parse_civ_frame(replies[-1])  # frame 0 is the USB port echo
+    assert parsed.command == 0x0F
+    assert parsed.data == b"\x00"  # split off, as the bench radio answered
+
+    ic7300 = CivSerialFake()  # default IC-7300, no table mounted
+    replies = await _roundtrip(ic7300, _to_fake(ic7300, "0f"), replies=2)
+    # frame 0 is the echo; the answer stays the NAK, exactly as before
+    assert parse_civ_frame(replies[-1]).command == 0xFA
 
 
 async def test_cmd29_wrapped_frequency_read_is_naked_from_the_table() -> None:

@@ -38,9 +38,12 @@ to the fake is handled in this order: a Command29-wrapped request is
 answered only from the table or NAKed — never unwrapped into a native
 handler; an UNWRAPPED request keeps its native handler if it has one
 (frequency, mode, PTT, S-meter and identity keep their state) — except
-the MOR-5171 unselected-VFO GETs (``25 01`` / ``26 01``), whose register
-answers only where the table has no row, so a recorded reply keeps the
-precedence it had before those handlers existed; a
+the MOR-5171 unselected-VFO GETs (``25 01`` / ``26 01``), the VFO-A/B
+SETs (``07 00`` / ``07 01``) and the Xiegu split read (``0F``, answered
+00 only by the radios that carry the Xiegu model-id answer), whose
+answers apply only where the table has no row, so a recorded reply —
+including a recorded NAK — keeps the precedence it had before those
+handlers existed; a
 controller's own ACK/NAK gets no reply; any other request falls to the
 table, then to a NAK; a request the table records as unanswered (a request
 row with no reply row) stays unanswered instead of being NAKed.
@@ -143,6 +146,7 @@ _SUB_SCOPE_WAVE = 0x00
 _SUB_SCOPE_PANEL = 0x10
 _SUB_SCOPE_OUTPUT = 0x11
 _CMD_VFO = 0x07  # VFO / receiver select; 07 D2 reads the selected receiver
+_CMD_SPLIT = 0x0F  # read split state: data 00 = off, 01 = on
 _CMD_MEMORY = 0x08  # bare: Memory mode; + channel / A0 + group: select
 _SUB_MEMORY_GROUP = 0xA0
 _SUB_SELECTED_RECEIVER = 0xD2
@@ -885,8 +889,39 @@ class CivSerialFake:
             # MOR-5171: 07 00/01 select VFO A/B — a SET the radio ACKs with
             # FB, never a read (LIVE G7250 2026-11-09; rigs/g7250.toml
             # [commands] set_vfo). The selection is not modelled: the 25/26
-            # reads below serve the selected and unselected registers as-is.
+            # reads below serve the selected and unselected registers
+            # as-is. A recorded reply keeps precedence (review r2 P2): the
+            # capture says what THIS radio answered — the IC-7610 LAN
+            # recording NAKs both SETs (tests/fixtures/ic7610/
+            # civ_pairs.jsonl), and that NAK must survive, not turn into
+            # success.
+            if self._recorded_answers is not None:
+                recorded = self._recorded_answers.lookup(frame)
+                if recorded is not None:
+                    return recorded.reply  # None: the recording shows silence
             return self._ack()
+        if cmd == _CMD_SPLIT and not parsed.data and self._xiegu_model_id is not None:
+            # MOR-5171 (review r2 round 3): the split read. Only the Xiegu
+            # family answers it here — the radios that carry the Xiegu
+            # model-id answer (G7250, X6200): LIVE G7250 2026-11-09 the
+            # 0x0F GET answered 00 (split off), and rigs/g7250.toml
+            # declares get_split for it. The Icom fakes keep their previous
+            # behavior (no handler: the recorded table, else a NAK) so an
+            # IC-7300 session's served state is untouched. The fake's
+            # own state starts at split off and never changes: nothing
+            # here models the SET side. A recorded reply keeps precedence
+            # — the capture says what THIS radio answered — so the register
+            # answers only where the recording has no row.
+            if self._recorded_answers is not None:
+                recorded = self._recorded_answers.lookup(frame)
+                if recorded is not None:
+                    return recorded.reply  # None: the recording shows silence
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SPLIT,
+                data=b"\x00",
+            )
         if cmd == _CMD_FREQ_GET and not parsed.data:
             return build_civ_frame(
                 CONTROLLER_ADDR,
