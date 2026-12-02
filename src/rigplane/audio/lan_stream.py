@@ -347,6 +347,9 @@ _RX_MAX_DELAY = 0.600
 # Leave a few milliseconds for the event loop to dispatch the timer at the cap.
 _RX_DEADLINE_SLACK = 0.005
 _RX_HEADROOM = 0.040
+# How long past its deadline a number the radio has not sent yet is covered
+# with silence before it is given up as lost (MOR-5193).
+_RX_LATE_GRACE = 0.040
 _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
@@ -421,6 +424,15 @@ class _RxPlayoutBuffer:
         self._opus_plc = b""
         self._silence_elapsed = 0.0
         self._missed: dict[int, float] = {}
+        # The newest number the radio has sent (unwrapped like ``_next_seq``).
+        self._newest: int | None = None
+        # Playout time inserted while waiting for numbers the radio had not
+        # sent yet (MOR-5193): the source is this far behind the timeline.
+        self._lag = 0.0
+        # ``(deadline, lag)`` when the wait for an unsent number began; stays
+        # set while the stream is behind the playout clock, ``None`` once a
+        # datagram was delivered.
+        self._waiting: tuple[float, float] | None = None
         # Descending maxima, quantized to milliseconds to bound metadata.
         self._peaks: deque[tuple[float, int]] = deque()
         self._last_excursion = float("-inf")
@@ -512,6 +524,8 @@ class _RxPlayoutBuffer:
             self._media_at = now
         delta = ((packet.send_seq - self._next_seq + 0x8000) & 0xFFFF) - 0x8000
         seq = self._next_seq + delta
+        if self._newest is None or seq > self._newest:
+            self._newest = seq
         # Allow the first block's fragments to reorder before we commit to
         # a starting sequence. After that the cursor never moves backward.
         rewind = 0.0
@@ -558,6 +572,7 @@ class _RxPlayoutBuffer:
             or now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
         )
         timely = False
+        missed_at = deadline - self.delay
         if datagram is not None:
             arrival = datagram.packet.received_at
             assert arrival is not None
@@ -569,6 +584,41 @@ class _RxPlayoutBuffer:
                 return None  # Re-prime before releasing any more media.
             self._buffer.pop(seq)
             self._payload_bytes -= len(datagram.packet.data)
+            self._waiting = None
+        else:
+            # The radio has not been seen past this number yet (``seq >= _newest``).
+            unsent = self._newest is None or seq >= self._newest
+            if unsent and self._waiting is None:
+                self._waiting = (deadline, self._lag)
+            waiting = self._waiting
+            if unsent and waiting is not None and now < waiting[0] + _RX_LATE_GRACE:
+                # MOR-5193: the number is not lost yet — the stream is merely
+                # behind the playout clock (a radio sending slower than its
+                # nominal rate, a block a few milliseconds late once the delay
+                # sits at its cap). Cover the wait with silence but keep the
+                # cursor on the number, so the datagram is buffered, not
+                # stale, when it arrives. Moving on would step the cursor by
+                # one number per silence unit — faster than the radio sends —
+                # and every later datagram would then be behind the cursor
+                # for good.
+                self._media_at += duration
+                self._lag += duration
+                self._committed = True
+                if not self._buffer and self._silence_elapsed == 0:
+                    self.underrun_count += 1
+                    self._observe(now, self.delay)
+                self._silence_elapsed += duration
+                if self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
+                    return None
+                return self._conceal(seq, duration)
+            if waiting is not None and self._lag > waiting[1]:
+                # Overdue, or the radio moved past the number: the wait is
+                # over. Give its inserted time back (once) so the catch-up
+                # below skips exactly the media the silence replaced.
+                self._media_at -= self._lag - waiting[1]
+                self._lag = waiting[1]
+                expired = True
+                missed_at = self._media_at
 
         self._next_seq = seq + 1
         self._media_at += duration
@@ -588,7 +638,7 @@ class _RxPlayoutBuffer:
         if datagram is not None:
             self.stale_count += 1
         else:
-            self._missed[seq] = deadline - self.delay
+            self._missed[seq] = missed_at
             if len(self._missed) > _RX_MAX_DATAGRAMS:
                 self._missed.pop(next(iter(self._missed)))
         if not self._buffer and self._silence_elapsed == 0:
@@ -598,6 +648,10 @@ class _RxPlayoutBuffer:
         if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
             return None
 
+        return self._conceal(seq, duration)
+
+    def _conceal(self, seq: int, duration: float) -> AudioPacket | None:
+        """One silence (or codec PLC) unit standing in for ``seq``."""
         payload = self._opus_plc
         if self._frame_bytes:
             samples = round(duration * self._bytes_per_second / self._frame_bytes)
@@ -609,7 +663,7 @@ class _RxPlayoutBuffer:
     def _shrink(self, now: float, datagram: _RxDatagram, next_seq: int) -> bool:
         """Spend calm-time budget on whole media units while the successor is ready."""
         duration = datagram.duration
-        reduction = self.delay - _RX_MIN_DELAY
+        reduction = self.delay - _RX_MIN_DELAY + self._lag
         budget = self._decay_budget(now)
         successor = self._buffer.get(next_seq)
         if (
@@ -619,6 +673,8 @@ class _RxPlayoutBuffer:
         ):
             return False
         if reduction < duration:
+            self._media_at -= self._lag
+            self._lag = 0.0
             self.delay = _RX_MIN_DELAY
             return False
         if self._frame_bytes:
@@ -628,7 +684,16 @@ class _RxPlayoutBuffer:
                 self._silence_byte
             ) != len(data):
                 return False
-        self.delay -= duration
+        if self._lag > 0.0:
+            # Time inserted while waiting is given back before the delay
+            # (MOR-5193), so a stream that now keeps up sheds the latency
+            # the waits added.
+            repaid = min(duration, self._lag)
+            self._lag -= repaid
+            self._media_at -= repaid
+            self.delay -= duration - repaid
+        else:
+            self.delay -= duration
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
         return True
 

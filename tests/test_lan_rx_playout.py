@@ -307,3 +307,52 @@ async def test_rx_burst_preserves_tx_audio_and_ptt_dispatch(
     assert baseline[0][2].endswith(b"\x1c\x00\x01\xfd")
     assert baseline[-1][2].endswith(b"\x1c\x00\x00\xfd")
     assert await dispatch(True) == baseline
+
+
+@virtual_clock
+async def test_slow_stream_keeps_delivering_at_the_delay_cap(
+    clock: VirtualClock,
+) -> None:
+    """MOR-5193: a radio sending slower than its nominal sample rate.
+
+    The G7250 capture of 2026-12-02 (``g7250-audio.pcap``, UDP 50003 only):
+    8119 RX datagrams in 88.9 s, mono PCM16 pairs of 1364 + 556 bytes (20 ms
+    of media) every 21.1-22.7 ms, ident 0x0080 on every packet (no
+    first-fragment flag), 12 losses answered by retransmits 2-100 ms later.
+    The arrival excursion grows with every block, the playout delay climbs to
+    its cap in ~9 s, and from then on each block is a few milliseconds late.
+    The conceal step used to move the cursor past such a block (one number
+    per 5.8 ms silence unit, twice the radio's cadence), so every later
+    datagram was stale and RX went silent until the watchdog reopened the
+    port.
+    """
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT)
+    await fake.stream.start_rx(fake.record)
+
+    def send(index: int, size: int) -> None:
+        payload = (index + 1).to_bytes(4, "little") * (size // 4)
+        fake.send_payload(index, payload, ident=0x0080)
+
+    blocks = 364  # 8 s at the capture's mean cadence of 22 ms per pair
+    try:
+        for block in range(blocks):
+            await clock.elapse(max(0.0, block * 0.022 - clock.now))
+            if block == 103:  # the radio resends #200 three pairs later
+                send(200, 1364)
+            for index, size in ((2 * block, 1364), (2 * block + 1, 556)):
+                if index != 200:  # lost on the way
+                    send(index, size)
+        await clock.elapse(blocks * 0.022 + 0.7 - clock.now)
+        delivered = [
+            media_index(packet) for _, packet in fake.output if not packet.concealed
+        ]
+        # Every datagram but the lost one reaches the callback, in order,
+        # including the last two seconds that run at the delay cap.
+        assert delivered == [index for index in range(2 * blocks) if index != 200]
+        stats = fake.stream.get_audio_stats()
+        assert stats["playout_delay_ms"] == pytest.approx(595)
+        assert stats["underrun_count"] > 1
+        assert stats["stale_packets_dropped"] == 1  # the late resend of #200
+    finally:
+        await fake.stream.stop_rx()
