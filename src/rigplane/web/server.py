@@ -1456,9 +1456,11 @@ class WebServer:
         self._production_managed_tx_port: ManagedTxCompositionPort | None = None
         self._webrtc_sessions: WebRtcSessionManager | None = None
         self._audio_scope_source: AudioFftSource | None = None
+        self._audio_scope_tap: WebScopePcmTap | None = None
         pcm_tap_source = self._audio_broadcaster.rx_pcm_tap_source
         if pcm_tap_source is not None:
             tap = WebScopePcmTap(self, sample_rate=pcm_tap_source.sample_rate)
+            self._audio_scope_tap = tap
             # MOR-4604: 4096 points (11.7 Hz bins at 48 kHz) give a 2.4 kHz
             # SSB passband about 205 native bins, enough for the Audio Scope
             # trapezoid to read a distinct bin in at least every other column.
@@ -2656,6 +2658,10 @@ class WebServer:
             monitor_mute=self.monitor_mute.public(receiver_count),
         )
         payload["publicStateSeq"] = public_state_seq
+        tap = self._audio_scope_tap
+        if tap is not None and tap.uses_default_width(snapshot):
+            width_status = payload["fieldStatus"]["main.filterWidth"]
+            width_status["quality"] = [*width_status.get("quality", ()), "default"]
         payload["connection"]["liveness"] = liveness
         payload["stateContractVersion"] = 1
         payload["providerGeneration"] = snapshot.provider_generation
