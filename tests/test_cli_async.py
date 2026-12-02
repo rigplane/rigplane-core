@@ -975,7 +975,8 @@ cli.create_radio = lambda config: FakeRadio()
 
 if len(sys.argv) > 3:
     import contextlib
-    import time
+
+    from rigplane.testing.timing import wait_until
 
     go = pathlib.Path(sys.argv[3])
     budget_s = float(sys.argv[4])
@@ -985,11 +986,9 @@ if len(sys.argv) > 3:
     def slow_arm():
         with armed() as arm:
             note("armed")
-            deadline = time.monotonic() + budget_s
-            while not go.exists():
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("parent did not release the arm-to-key window")
-                time.sleep(0.01)
+            wait_until(
+                go.exists, timeout=budget_s, description="the parent releasing the arm-to-key window"
+            )
             yield arm
 
     cli._armed_for_ptt_hold = slow_arm
