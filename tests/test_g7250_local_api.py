@@ -744,8 +744,21 @@ async def test_skipped_connect_policy_main_freqhz_appears_after_polling(
         assert isinstance(scheduler, AcquisitionScheduler)
         await _drive_cadence_poll(poller, scheduler)
 
+        state = await _wait_served(host, port, ("main", "freqHz"), freq_hz)
+        assert state["main"]["mode"] == mode_name
+
         # No VFO selection went out after the skip: polling never selects —
-        # the unselected pair rides the plain 25 01 / 26 01 GETs.
+        # the unselected pair rides the plain 25 01 / 26 01 GETs. The frame
+        # assertions come after the served wait on purpose: the drain sends
+        # fire-and-forget (wait_dispatch=False), so _drive_cadence_poll
+        # only ENQUEUES the cadence burst with the commander — its worker
+        # writes one frame per event-loop pass, in dispatch order (KEYING /
+        # LIVE / METER before the unselected pair's CONTROL class), and the
+        # served wait's yields are what let it reach 25 01 / 26 01. The
+        # served freqHz is itself the proof those GETs went out: the
+        # retention bootstrap commits only once both pairs are observed.
+        # The fake records parse_civ_frame output, and 0x25/0x26 carry no
+        # sub-command byte, so the 01 selector sits in .data.
         sent = fake.commands[sent_before_polling:]
         assert not any(frame.command == 0x07 for frame in sent)
         assert any(
@@ -754,6 +767,3 @@ async def test_skipped_connect_policy_main_freqhz_appears_after_polling(
         assert any(
             frame.command == 0x26 and bytes(frame.data) == b"\x01" for frame in sent
         )
-
-        state = await _wait_served(host, port, ("main", "freqHz"), freq_hz)
-        assert state["main"]["mode"] == mode_name
