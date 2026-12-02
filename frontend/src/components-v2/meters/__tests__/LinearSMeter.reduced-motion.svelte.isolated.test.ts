@@ -635,3 +635,43 @@ it('keeps a surviving reactive reader on the shared state across subscriber turn
   }
   expect(query.listeners.size).toBe(0);
 });
+
+it('reads reduced motion through a $derived after a detached spell without writing state (MOR-2551 P2c)', () => {
+  const query = motionQuery();
+  // Every callback subscriber has left, so the native listener is detached...
+  onReducedMotionChange(() => {})();
+  expect(query.listeners.size).toBe(0);
+  // ...and the OS preference changes while nobody is listening.
+  query.change(true);
+
+  // A template or $derived that reads the preference re-attaches the listener
+  // (LinearSMeter reads it through `afterglowFraction`). That read used to
+  // resync the shared $state, which Svelte rejects from a derived or template
+  // expression: state_unsafe_mutation. No leaked subscriber hides it here.
+  const observed: boolean[] = [];
+  let read: () => boolean = () => { throw new Error('reactive reader not mounted'); };
+  const stopReactive = $effect.root(() => {
+    const reduced = $derived(prefersReducedMotion());
+    read = () => reduced;
+    $effect(() => { observed.push(reduced); });
+  });
+  try {
+    expect(read()).toBe(true);
+    flushSync();
+    expect(observed).toEqual([true]);
+    expect(query.listeners.size).toBe(1);
+
+    // The preference returns to the stale shared value: the readers that saw
+    // the live value must still re-run, and later changes keep arriving.
+    query.change(false);
+    expect(observed).toEqual([true, false]);
+    expect(read()).toBe(false);
+    query.change(true);
+    expect(observed).toEqual([true, false, true]);
+    expect(read()).toBe(true);
+  } finally {
+    stopReactive();
+    onReducedMotionChange(() => {})();
+  }
+  expect(query.listeners.size).toBe(0);
+});
