@@ -37,7 +37,7 @@ import weakref
 from collections import Counter, deque
 from collections.abc import Iterable
 from contextvars import Context, ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
@@ -1374,6 +1374,29 @@ def _stability_counts_decreased(before: ProcessSample, after: ProcessSample) -> 
     return False
 
 
+def _lower_counts(first: ProcessSample, second: ProcessSample | None) -> ProcessSample:
+    """``first`` with each count lowered to ``second``'s where both are known.
+
+    Transient work only ever adds to a count, so the lowest reading is the
+    one free of it. A missing field on either side never wins.
+    """
+    if second is None:
+        return first
+
+    def lower(a: int | None, b: int | None) -> int | None:
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return min(a, b)
+
+    return replace(
+        first,
+        fds=lower(first.fds, second.fds),
+        asyncio_tasks=lower(first.asyncio_tasks, second.asyncio_tasks),
+    )
+
+
 def _stability_surplus(
     pre: ProcessSample, post: ProcessSample, owned_counts: bool
 ) -> bool:
@@ -2205,15 +2228,19 @@ class SoakDriver:
         self, phase: str = "pre", *, settle_baseline: bool = False
     ) -> ProcessSample:
         async with self._quiesce_transient_actions():
+            floor: ProcessSample | None = None
             if settle_baseline:
                 # Preserve the count settle for transport work without a
                 # completion handle. A flat streak alone cannot confirm that
                 # a managed channel has finished closing.
-                await self._settle_quiesced_counts(None)
+                floor = await self._settle_quiesced_counts(None)
             if self._runtime_task_adapter is not None:
                 async with asyncio.timeout(_TRANSIENT_DRAIN_TIMEOUT_S):
                     await self._runtime_task_adapter.wait_for_transient_work()
-            return await self._stability_probe_samples(phase)
+            # The settle's lowest reading is the resident population; the
+            # probe's own three samples follow within milliseconds and can
+            # all catch the same in-flight poll work.
+            return _lower_counts(await self._stability_probe_samples(phase), floor)
 
     async def _stability_probe_samples(self, phase: str) -> ProcessSample:
         """Median of three samples with periodic actions paused and drained."""
@@ -2297,7 +2324,9 @@ class SoakDriver:
         async with self._quiesce_transient_actions():
             await self._settle_quiesced_counts(pre)
 
-    async def _settle_quiesced_counts(self, pre: ProcessSample | None) -> None:
+    async def _settle_quiesced_counts(
+        self, pre: ProcessSample | None
+    ) -> ProcessSample | None:
         """Resample while the counts still decrease, within a window.
 
         ``pre`` is None when settling the baseline itself (nothing to be
@@ -2313,6 +2342,13 @@ class SoakDriver:
         bounds the first sample, every resample and the step sleeps; a
         timeout ends the settle and the caller re-probes regardless, so
         a persistent surplus still fails.
+
+        Returns the lowest per-field counts read during the settle (None
+        when nothing was sampled). The readings span the window, so work
+        that is in flight only at the end — the stack's own poll command,
+        its Python 3.11 ``wait_for`` inner task, a debounced state
+        broadcast, none of which the driver's pause covers — never lifts
+        the reading the baseline settle hands to the pre probe (MOR-5212).
         """
         assert self._sampler is not None
         gc.collect()
@@ -2321,18 +2357,20 @@ class SoakDriver:
             _STABILITY_SETTLE_STABLE_READINGS,
             int(_STABILITY_SETTLE_WINDOW_S // _STABILITY_SETTLE_STEP_S),
         )
-        previous = await self._settle_sample(deadline)
-        if previous is None:
-            return
+        floor = await self._settle_sample(deadline)
+        if floor is None:
+            return None
+        previous = floor
         calm = 0
         for _ in range(budget):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
+                return floor
             await asyncio.sleep(min(_STABILITY_SETTLE_STEP_S, remaining))
             current = await self._settle_sample(deadline)
             if current is None:
-                return
+                return floor
+            floor = _lower_counts(floor, current)
             if _stability_counts_decreased(previous, current):
                 calm = 0
             else:
@@ -2344,7 +2382,8 @@ class SoakDriver:
                     pre, current, self._runtime_task_adapter is not None
                 )
             ):
-                return
+                return floor
+        return floor
 
     def _record_unrecovered_cycle(self, reason: str) -> None:
         self._reconnects.append(
