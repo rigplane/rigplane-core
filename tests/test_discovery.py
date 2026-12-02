@@ -587,7 +587,9 @@ def test_cli_explicit_model_survives_fingerprint_fallback(monkeypatch, capsys) -
     monkeypatch.setattr(XieguSerialRadio, "__aexit__", exit_radio)
     monkeypatch.setattr(XieguSerialRadio, "get_freq", frequency)
     monkeypatch.setattr(XieguSerialRadio, "get_mode", mode)
-    monkeypatch.setattr(XieguSerialRadio, "capabilities", property(lambda _radio: set()))
+    monkeypatch.setattr(
+        XieguSerialRadio, "capabilities", property(lambda _radio: set())
+    )
     monkeypatch.setattr(
         "rigplane.discovery.discover_serial_radios",
         partial(discover_serial_radios, _open_serial=_make_open(reader, writer)),
