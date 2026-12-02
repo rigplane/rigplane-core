@@ -468,6 +468,6 @@ See the dedicated playbook:
 - [Troubleshooting](troubleshooting.md)
 
 Especially useful sections:
-- Handshake / port negotiation (CI-V/audio port = 0)
-- Timeout / retry / reconnect recovery
-- Structured logging for integration tests
+- [Connection Fails With `civ_port=0`](troubleshooting.md#connection-fails-with-civ_port0)
+- [Retry / Fail-Fast Policy](troubleshooting.md#retry-fail-fast-policy)
+- [Reconnect After Disconnect Takes Too Long](troubleshooting.md#reconnect-after-disconnect-takes-too-long)

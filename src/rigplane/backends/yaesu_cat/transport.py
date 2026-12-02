@@ -43,7 +43,11 @@ from typing import Any
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
 from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
-from ...core.serial_open import open_serial_port
+from ...core.serial_open import (
+    SerialOpenOsError,
+    open_serial_port,
+    serial_open_os_error,
+)
 
 __all__ = [
     "YaesuCatTransport",
@@ -74,6 +78,8 @@ _RECONNECT_COOLDOWN = 2.0  # Min seconds between reconnect attempts
 
 class CatTransportError(Exception):
     """Base error for CAT transport failures."""
+
+    serial_open_os_error: SerialOpenOsError | None = None
 
 
 class CatTimeoutError(CatTransportError):
@@ -220,6 +226,7 @@ class YaesuCatTransport:
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self.serial_open_os_error: SerialOpenOsError | None = None
         self._connected = False
         self._link_health = SerialLinkHealth()
         self._exchange_gate = PriorityExchangeGate()
@@ -289,6 +296,7 @@ class YaesuCatTransport:
         try:
             _require_pyserial_asyncio()
         except ImportError as exc:
+            self.serial_open_os_error = None
             raise CatTransportError(_DEPENDENCY_HINT) from exc
 
         logger.info(
@@ -303,14 +311,19 @@ class YaesuCatTransport:
                 parity="N",
                 stopbits=1,
             )
+            self.serial_open_os_error = None
             self._connected = True
             self._link_health.record_open()
             self._stats.record_port_open()
             logger.info("CAT serial port opened: %s", self._device)
         except Exception as exc:
-            raise CatTransportError(
+            failure = CatTransportError(
                 f"Failed to open serial port {self._device}: {exc}"
-            ) from exc
+            )
+            self.serial_open_os_error = failure.serial_open_os_error = (
+                serial_open_os_error(exc)
+            )
+            raise failure from exc
 
     def set_baudrate(self, baudrate: int) -> bool:
         """Retune the open port to *baudrate* without reopening it (MOR-4207).

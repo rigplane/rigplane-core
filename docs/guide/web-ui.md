@@ -550,8 +550,8 @@ The frontend keeps one behavior path and splits responsibilities by module:
 
 Skin entry points are registered in `frontend/src/skins/registry.ts` and may
 compose semantic surfaces or shared layout components. Layout replacement
-does not recreate runtime bootstrap or TX ownership. The accepted dependency
-direction is documented in the [v3 architecture decision](../plans/2026-07-25-ui-composition-architecture-v3.md).
+does not recreate runtime bootstrap or TX ownership: skins compose surfaces
+and layout, never the runtime or TX ownership.
 
 ### Backend CI-V poll cadence (state freshness)
 
@@ -877,7 +877,7 @@ const sub = state.sub ?? null;
   UI updates can be overwritten by server state.
 - **Scope recovery behavior:** scope enable/re-enable is deferred until `radio_ready=true`;
   all-zero scope frames trigger automatic re-enable attempts.
-- **No v1 UI:** `?ui=v1` is no longer supported (since v0.20+) — the app only ships
+- **No v1 UI:** `?ui=v1` is no longer supported — the app only ships
   the current skins-based UI. Mobile interactions (sheet/panel swipe, touch-first
   PTT flow) are always active on a mobile-sized viewport; no query param or stored
   selection is required.
@@ -888,4 +888,3 @@ const sub = state.sub ?? null;
 
 - [CLI Reference](cli.md#web)
 - [Troubleshooting](troubleshooting.md)
-- [Reliability semantics](../internals/reliability-semantics.md) — timeouts, cache TTLs, and `radio_ready` / connection state behavior.

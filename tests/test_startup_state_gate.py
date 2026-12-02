@@ -37,6 +37,7 @@ from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import serial
 
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
@@ -69,11 +70,16 @@ from rigplane.radio_state import RadioState
 from rigplane.runtime._civ_rx import _profile_path_for_observation
 from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.radio_initial_state import fetch_initial_state
-from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
+from rigplane.startup_abort import (
+    StartupAbortReason,
+    parse_startup_abort_reason,
+    parse_startup_os_error,
+)
 from rigplane.web import web_startup
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import (
     ManagedTransmitDocumentPublic,
+    RadioHealthPublic,
     ServerStatePublic,
 )
 from rigplane.web.web_startup import (
@@ -4960,23 +4966,40 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error_number", "reason"),
-    [(errno.EACCES, "Permission denied"), (errno.EBUSY, "Device or resource busy")],
+    ("kind", "error_number", "name", "reason"),
+    [
+        ("posix", errno.EACCES, "EACCES", "Permission denied"),
+        ("posix", errno.EBUSY, "EBUSY", "Device or resource busy"),
+        ("win32", 5, "ERROR_ACCESS_DENIED", "Access is denied."),
+        ("win32", 32, "ERROR_SHARING_VIOLATION", "Sharing violation."),
+    ],
 )
 async def test_station_reports_nonmissing_yaesu_port_open_error(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    kind: str,
     error_number: int,
+    name: str,
     reason: str,
 ) -> None:
     from rigplane.backends.yaesu_cat import transport
+    from rigplane.core.serial_open import SerialOpenOsError
 
-    device = "/dev/test-yaesu"
+    device = "COM3" if kind == "win32" else "/dev/test-yaesu"
     attempts: list[str] = []
+    error = (
+        serial.SerialException(
+            f"could not open port {device!r}: PermissionError(13, {reason!r}, None, {error_number})"
+        )
+        if kind == "win32"
+        else serial.SerialException(
+            error_number, f"could not open port {device}: {reason}"
+        )
+    )
 
     async def open_port(port: str, **_kwargs: Any) -> Any:
         attempts.append(port)
-        raise OSError(error_number, reason, port)
+        raise error
 
     monkeypatch.setattr(transport, "open_serial_port", open_port)
     radio = YaesuCatRadio(device=device, profile="ftx1")
@@ -4984,8 +5007,51 @@ async def test_station_reports_nonmissing_yaesu_port_open_error(
         assert radio.serial_open_error is None
     assert attempts == [device]
     stderr = capsys.readouterr().err
-    assert f"Error: Failed to open serial port {device}:" in stderr
-    assert reason in stderr
+    assert (
+        f"Error: Failed to open serial port {device}: {error}"
+        f" [os_error={kind}:{error_number}]"
+    ) in stderr.splitlines()
+    assert parse_startup_os_error(stderr) == SerialOpenOsError(kind, error_number, name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-7610", "FTX-1"])
+async def test_one_shot_reports_serial_open_os_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], model: str
+) -> None:
+    from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+    from rigplane.backends.icom7610.serial import Icom7610SerialRadio
+    from rigplane.backends.yaesu_cat import transport
+    from rigplane.cli import _build_parser, _run
+    from rigplane.core.serial_open import SerialOpenOsError
+
+    device = "COM3"
+    if model == "IC-7610":
+        error = serial.SerialException(errno.EACCES, "could not open port")
+        link = SerialCivLink(
+            device=device, open_serial_connection=AsyncMock(side_effect=error)
+        )
+        radio = Icom7610SerialRadio(device=device, civ_link=link)
+        prefix = f"Error: Failed to connect serial session on {device}:"
+        expected = SerialOpenOsError("posix", errno.EACCES, "EACCES")
+    else:
+        error = serial.SerialException(
+            "could not open port 'COM3': FileNotFoundError(2, 'File not found.', None, 2)"
+        )
+        monkeypatch.setattr(transport, "open_serial_port", AsyncMock(side_effect=error))
+        radio = YaesuCatRadio(device=device, profile="ftx1")
+        prefix = "Error: serial_not_found"
+        expected = SerialOpenOsError("win32", 2, "ERROR_FILE_NOT_FOUND")
+    monkeypatch.setattr("rigplane.cli.create_radio", lambda _: radio)
+    monkeypatch.setattr("rigplane.cli.acquire_resident_lock", lambda _: None)
+    args = _build_parser().parse_args(
+        ["--model", model, "--serial-port", device, "status"]
+    )
+
+    assert await _run(args) == 1
+    stderr = capsys.readouterr().err
+    assert any(line.startswith(prefix) for line in stderr.splitlines())
+    assert parse_startup_os_error(stderr) == expected
 
 
 @pytest.mark.asyncio
@@ -5000,11 +5066,14 @@ async def test_station_waits_for_missing_yaesu_port(
     try:
         original_open = transport.open_serial_port
         port_present = False
+        port_busy = False
         attempts = 0
 
         async def open_port(device: str, **kwargs: Any) -> Any:
             nonlocal attempts
             attempts += 1
+            if port_busy:
+                raise serial.SerialException(errno.EBUSY, "could not open port")
             if not port_present:
                 raise FileNotFoundError(
                     errno.ENOENT, "No such file or directory", device
@@ -5019,9 +5088,29 @@ async def test_station_waits_for_missing_yaesu_port(
             assert health["likelyCause"] == "radio_not_connected"
             assert health["radioLink"] == "reconnecting"
             assert health["lastError"] == "serial_not_found: ENOENT"
+            assert RadioHealthPublic.model_validate(health).model_dump()["osError"] == {
+                "kind": "posix",
+                "code": errno.ENOENT,
+                "name": "ENOENT",
+            }
             authority = radio._managed_tx_composition.authority
             assert await authority.transmit_on() is ManagedTxOutcome.REJECTED
 
+            busy_error = {"kind": "posix", "code": errno.EBUSY, "name": "EBUSY"}
+            port_busy = True
+            assert await await_until(
+                lambda: (
+                    server.build_public_state()["radioHealth"].get("osError")
+                    == busy_error
+                ),
+                timeout=10.0,
+            )
+            assert (
+                server.build_public_state()["radioHealth"]["lastError"]
+                == "serial_not_found: ENOENT"
+            )
+
+            port_busy = False
             port_present = True
             assert await await_until(lambda: radio.connected, timeout=10.0)
             assert await await_until(
@@ -5030,8 +5119,52 @@ async def test_station_waits_for_missing_yaesu_port(
             )
             assert "ID;" in fake.commands
             assert server.build_public_state()["radioHealth"]["lastError"] is None
+            assert server.build_public_state()["radioHealth"].get("osError") is None
+
+            port_busy = True
+            with pytest.raises(transport.CatTransportError, match="Failed to open"):
+                await radio._transport.reconnect()
+            health = server.build_public_state()["radioHealth"]
+            assert health["osError"] == busy_error
+            assert health["lastError"] is None
+            await radio.disconnect()
+            assert server.build_public_state()["radioHealth"].get("osError") is None
     finally:
         await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_yaesu_disconnect_clears_error_from_pending_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.backends.yaesu_cat import transport
+
+    open_started = asyncio.Event()
+    release_open = asyncio.Event()
+    radio = YaesuCatRadio(device="COM3", profile="ftx1")
+
+    async def open_port(*_args: Any, **_kwargs: Any) -> Any:
+        open_started.set()
+        await release_open.wait()
+        raise serial.SerialException(errno.EBUSY, "could not open port")
+
+    async def connect() -> None:
+        with pytest.raises(transport.CatTransportError, match="Failed to open"):
+            await radio.connect()
+
+    monkeypatch.setattr(transport, "open_serial_port", open_port)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(connect())
+        try:
+            assert await await_until(open_started.is_set, timeout=5.0)
+            generation = radio._identity_generation
+            tasks.create_task(radio.disconnect())
+            assert await await_until(
+                lambda: radio._identity_generation != generation, timeout=5.0
+            )
+        finally:
+            release_open.set()
+    assert radio.serial_open_os_error is None
 
 
 @pytest.mark.asyncio

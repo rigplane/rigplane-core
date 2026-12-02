@@ -72,23 +72,26 @@ Look for:
 
 ### "Scope over serial requires baudrate >= 115200"
 
-**Symptom:** on the IC-7610, `CommandError` on `enable_scope()` / `capture_scope_frame()`
-with a low serial baudrate. The IC-705, IC-7300 and IC-9700 raise
-`ConnectionError: Scope unavailable at <baud> baud (minimum 115200)` instead.
+**Symptom:** below 115200 baud, `enable_scope()` and
+`capture_scope_frame()` hit the serial scope guardrail. The IC-7610
+raises `CommandError: Scope over serial requires baudrate >= 115200`.
+Models using the shared Icom serial guardrail raise
+`ConnectionError: Scope unavailable at <baud> baud (minimum 115200)`.
 
 **Cause:** Scope/waterfall CI-V traffic over serial is high-rate; low baud can starve
 regular command responses. The serial backend enforces a deterministic guardrail.
 
 **Fixes:**
 
-1. Set the serial CI-V speed to at least `115200` (recommended).
+1. Set the serial CI-V speed to at least `115200` (recommended):
+   Menu → Set → Connectors → CI-V → CI-V USB Baud Rate → **115200**.
 2. If you must run lower for diagnostics, use explicit override:
    - Python API: `SerialBackendConfig(..., model="IC-7610", allow_low_baud_scope=True)` when using `create_radio(config)`
    - Env var: `ICOM_SERIAL_SCOPE_ALLOW_LOW_BAUD=1`
 
-When override is used, the IC-7610 backend logs a warning because timeout risk increases.
-The IC-705, IC-7300 and IC-9700 backends log a warning the first time they refuse the
-scope, and none when the override is set.
+The IC-7610 logs a one-time warning when the override allows scope at low
+baud. The shared guardrail logs a one-time warning on refusal and proceeds
+without that warning when the override is enabled.
 
 ### Radio silent on USB (ports present, CI-V never answers)
 
@@ -104,7 +107,6 @@ identity is never accepted and (on the IC-705) the USB audio interface
 is missing, suspect the cable — not the port or the settings: put a
 ferrite on the cable and route it away from the antenna feedline, or
 restart the radio. Replugging the cable or rebooting the radio recovers.
-(MOR-4654, bench IC-705, 2026-11-21.)
 
 ### Connection drops after ~30 seconds
 
@@ -175,7 +177,15 @@ Do not spam reconnect requests from frontend automation loops.
 
 ### SWR/ALC always returns 0
 
-These meters only report values during transmit. When receiving, they return 0.
+On an Icom radio the SWR and ALC meters report a value only during
+transmit, so while receiving the **raw** meter read — `get_swr_meter()`
+and `get_alc_meter()`, the unscaled 0–255 value — is commonly 0; the exact
+receive-time value is up to the radio model, so do not treat it as a fault.
+The calibrated `get_swr()` is a different quantity: it returns a ratio of
+at least `1.0`, and it maps a raw 0 to the calibration floor of the active
+profile (`1.0` on the IC-7610, and `1.0` as well when the profile has no SWR
+calibration table). A steady `1.0` while receiving is that calibrated
+reading, not a raw zero.
 
 ### CW text not sending
 
@@ -468,10 +478,6 @@ is the group active in regular SSB/AM/FM.
 !!! note "This is a radio menu setting, not a rigplane problem"
     rigplane delivers a byte-perfect PCM stream to the radio (verified
     end-to-end). If network voice TX sounds wrong, check MOD Input first.
-    A planned rigplane update will surface the current MOD Input source in
-    the Web UI and warn before network voice TX when the active mode group is
-    not set to `LAN`, with a one-click **Set LAN** action (epic MOR-614) — so
-    the misconfiguration cannot bite silently.
 
 Switching back to the hand mic later: set **DATA OFF MOD** back to `MIC`.
 
@@ -551,26 +557,6 @@ rigplane --list-audio-devices --json
 pip install rigplane
 ```
 
-### "Scope over serial requires baudrate >= 115200"
-
-**Symptom:** `CommandError` when calling `enable_scope()` or `capture_scope_frame()` on serial backend with baud < 115200.
-
-**Cause:** Scope CI-V traffic is high-rate (~225 packets/sec on LAN). Lower serial baud rates cannot sustain this without starving command responses. The serial backend enforces a deterministic guardrail.
-
-**Solutions:**
-1. **Recommended:** Set CI-V USB Baud Rate to 115200 or higher in radio settings:
-   - Menu → Set → Connectors → CI-V → CI-V USB Baud Rate → **115200**
-2. **Override** (use with caution for debugging only):
-   ```bash
-   export ICOM_SERIAL_SCOPE_ALLOW_LOW_BAUD=1
-   rigplane --backend serial --model IC-7610 --serial-baud 19200 scope
-   ```
-   Python API:
-   ```python
-    config = SerialBackendConfig(..., model="IC-7610", allow_low_baud_scope=True)
-   ```
-   The library will log a warning about increased timeout risk.
-
 ### Serial CI-V commands time out under load
 
 **Symptom:** `TimeoutError` on CI-V commands when audio or scope is active.
@@ -601,12 +587,19 @@ rigplane --backend serial --model IC-7610 status
 ```bash
 # Verify TX device name matches RX
 rigplane --list-audio-devices
-
-# Explicitly set TX device
-rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" audio tx --in test.wav
-
-# Ensure PTT is active during TX
 ```
+
+`audio tx` plays the file through the radio's resolved serial audio path.
+To pin the radio's USB playback device, put the global `--tx-device` before
+`audio tx`. Use a mono 16-bit PCM WAV at the selected sample rate (48 kHz
+by default):
+
+```bash
+rigplane --backend serial --model IC-7610 --tx-device "USB Audio CODEC" audio tx --in tx.wav --channels 1
+```
+
+For `audio bridge`, the subcommand's `--tx-device` selects the virtual
+audio capture endpoint that feeds the bridge.
 
 ### Permission denied on /dev/cu.usbserial-*
 

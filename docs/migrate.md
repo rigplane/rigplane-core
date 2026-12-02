@@ -43,6 +43,11 @@ Its source baseline is tag `v2.11.1` at
 | WIRE3 | General rigctld framing and structured operations | Preserve audited wire shape; preserve the audited wire shape. |
 | OUT1 | Private internals, arbitrary external profiles, blanket 2.x emulation | No compatibility promise; Pro release and external-consumer census are outside this scope. |
 
+These rows are the historical 3.0 migration baseline. The active v3.5.1
+contract is host API 3: manifests declare `host_api: "2.0"` or `"3.0"`, and
+Host v3 retains every v2 member and command acceptance meaning — see
+[Public API Surface](api/public-api-surface.md).
+
 ## The radio model is required
 
 2.11 fell back to the IC-7610 profile when no model was given. 3.0 does not
@@ -241,7 +246,7 @@ asset. TypeScript embedders replace `LocalExtensionHostApiV1` with
 `LocalExtensionHostApiV3` from the host module. Host v3 retains the v2 command
 members and accepts both `host_api: "2.0"` and `"3.0"` manifests; use `"3.0"`
 when consuming the additional UI and listening methods documented in
-[the public API surface](api/public-api-surface.md#frontend-extension-host-api-pro-facing).
+[the public API surface](api/public-api-surface.md).
 
 Embedding hosts that supply connection health and connection actions can add
 `health: true` alongside `report` and `language` in the existing version-1

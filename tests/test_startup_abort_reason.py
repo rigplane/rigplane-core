@@ -14,6 +14,7 @@ drives the real gate choice that selects that code.
 
 from __future__ import annotations
 
+import errno
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +34,7 @@ from rigplane.core.acquisition_scheduler import (
     DeclaredCommandDefect,
     DeclaredReadFailure,
 )
+from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.core.state_acquisition_policy import (
     AcquisitionPolicy,
     FieldCapability,
@@ -44,7 +46,12 @@ from rigplane.runtime.startup_checks import (
     assert_radio_startup_ready,
     wait_for_radio_startup_ready,
 )
-from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
+from rigplane.startup_abort import (
+    StartupAbortReason,
+    parse_startup_abort_reason,
+    parse_startup_os_error,
+    startup_os_error_token,
+)
 from rigplane.web.web_startup import (
     _abort_on_startup_defect,
     _record_critical_startup_defect,
@@ -55,6 +62,27 @@ MODE = FieldPath.active("main", "freq_mode", "mode")
 SPLIT = FieldPath.global_("tx_state", "split")
 
 _REFUSING = "Refusing to start a half-working server."
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SerialOpenOsError("win32", 5, "ERROR_ACCESS_DENIED"),
+        SerialOpenOsError("win32", 87, None),
+        SerialOpenOsError("posix", errno.EBUSY, "EBUSY"),
+    ],
+)
+def test_startup_os_error_token_round_trips(error: SerialOpenOsError) -> None:
+    detail = "Error: Failed to open serial port" + startup_os_error_token(error)
+    assert parse_startup_os_error(detail) == error
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["", " [os_error=other:5]", " [os_error=win32:five]", " [os_error=win32:5"],
+)
+def test_startup_os_error_parser_tolerates_old_or_invalid_details(token: str) -> None:
+    assert parse_startup_os_error("Error: Failed to open serial port" + token) is None
 
 
 def _profile(paths: tuple[FieldPath, ...]) -> RadioAcquisitionProfile:

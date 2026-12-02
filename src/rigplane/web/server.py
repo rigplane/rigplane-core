@@ -3031,6 +3031,7 @@ class WebServer:
             health.get("readiness"),
             health.get("likelyCause"),
             health.get("lastError"),
+            health.get("osError"),
         )
         if self._health_signature != signature:
             self._health_signature = signature

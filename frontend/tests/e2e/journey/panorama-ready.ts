@@ -80,7 +80,7 @@ export async function trackWebglContexts(page: Page): Promise<void> {
 /**
  * Waits for the mounted waterfalls' own draws and unchanged bounds across
  * an animation frame, draining their GPU work before returning coordinates.
- * The unit cases in panorama-ready-drain.test.ts cover late mount, resize
+ * The unit cases in panorama-ready-drain.isolated.test.ts cover late mount, resize
  * and a draw from an unrelated canvas.
  */
 export async function drainAfterFirstDraw(

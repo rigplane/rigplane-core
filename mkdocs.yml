@@ -13,6 +13,11 @@ exclude_docs: |
   PERFORMANCE.md
   AUDIO_STREAMING_PROFILE.md
   architecture/
+  internals/
+  validation/
+  i18n/core-string-inventory.md
+  i18n/faceplate-locale-invariance.md
+  i18n/locale-contract.md
   contracts/
   development/
   operations/
@@ -149,13 +154,11 @@ nav:
       - Operating Away From Home: guide/remote-operation.md
       - Diagnostic Reports: guide/diagnostic-reports.md
       - Radio Probe: guide/radio-probe.md
+      - TX Safety in Validation: guide/tx-safety.md
       - CI-V Commands: guide/commands.md
       - Troubleshooting: guide/troubleshooting.md
   - Localization:
       - Translator guide: i18n/translating.md
-      - Core string inventory: i18n/core-string-inventory.md
-      - Locale preference contract: i18n/locale-contract.md
-      - Faceplate locale-invariance policy: i18n/faceplate-locale-invariance.md
   - API Reference:
       - Public API Surface: api/public-api-surface.md
       - IcomRadio: api/radio.md
@@ -177,16 +180,9 @@ nav:
       - Scope: api/scope.md
       - Web: api/web.md
       - Command Catalog: api/command-catalog.md
-  - Internals:
-      - Architecture: internals/architecture.md
-      - Protocol Deep Dive: internals/protocol.md
+  - Reference:
       - Radio Protocol: radio-protocol.md
-      - Reliability semantics: internals/reliability-semantics.md
-      - Raw CI-V transactions: internals/raw-civ-transactions.md
       - Capabilities Matrix: capabilities-matrix.md
-      - Running validation: validation/running-validation.md
-      - Universal validation matrix: validation/universal-matrix.md
-      - Contributing: internals/contributing.md
       - Changelog: CHANGELOG.md
       - Security: SECURITY.md
 

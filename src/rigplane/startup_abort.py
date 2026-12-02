@@ -21,10 +21,14 @@ from __future__ import annotations
 import re
 from enum import StrEnum
 
+from .core.serial_open import SerialOpenOsError, make_serial_open_os_error
+
 __all__ = [
     "StartupAbortReason",
     "parse_startup_abort_reason",
+    "parse_startup_os_error",
     "startup_abort_reason_token",
+    "startup_os_error_token",
 ]
 
 
@@ -70,6 +74,7 @@ class StartupAbortReason(StrEnum):
 
 
 _ABORT_REASON_RE = re.compile(r"\[reason=([A-Za-z0-9_]+)\]")
+_OS_ERROR_RE = re.compile(r"\[os_error=([^\]\r\n]*)\]")
 
 
 def startup_abort_reason_token(reason: StartupAbortReason | None) -> str:
@@ -101,5 +106,26 @@ def parse_startup_abort_reason(detail: str) -> StartupAbortReason | None:
         return None
     try:
         return StartupAbortReason(matches[-1])
+    except ValueError:
+        return None
+
+
+def startup_os_error_token(error: SerialOpenOsError | None) -> str:
+    """Render the serial-open OS error token appended to the exit line."""
+    if error is None:
+        return ""
+    return f" [os_error={error.kind}:{error.code}]"
+
+
+def parse_startup_os_error(detail: str) -> SerialOpenOsError | None:
+    """Read the last serial-open OS error token from an exit detail."""
+    matches = _OS_ERROR_RE.findall(detail)
+    if not matches:
+        return None
+    kind, _, code = matches[-1].partition(":")
+    if kind not in ("posix", "win32") or not re.fullmatch(r"-?[0-9]+", code):
+        return None
+    try:
+        return make_serial_open_os_error(kind, int(code))
     except ValueError:
         return None

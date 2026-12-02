@@ -169,6 +169,10 @@ towards usable pixel delivery. See `qa/bench/dogfood/scope_fps.py: collect`.
 
 ## Numeric scope summary
 
+**Added in 3.6.0 (not yet released)** — absent from v3.5.1. Everything in
+this section (the endpoint, its query parameters, the response schema and
+the error contract below) describes `main` only.
+
 `GET /api/v1/scope/summary` samples the configured scope source at its native
 view and resolution. It uses the same application access rules as other API
 reads. It starts the source when needed and releases its demand when done.
@@ -252,13 +256,13 @@ A complete spectrum scope frame, assembled from a burst of CI-V sequences.
 | `mode` | `int` | 0=center, 1=fixed, 2=scroll-C, 3=scroll-F |
 | `start_freq_hz` | `int` | Lower edge frequency in Hz |
 | `end_freq_hz` | `int` | Upper edge frequency in Hz |
-| `pixels` | `bytes` | Amplitude values, each 0x00–0xA0 (0–160) |
+| `pixels` | `bytes` | Amplitude values as the radio sent them: raw bytes joined without scaling or clamping. Full scale is profile-dependent (`[spectrum] amp_max` — 200 on the IC-7610, 160 on the other Icom profiles that declare it), so do not assume 0–160 |
 | `out_of_range` | `bool` | True if scope data is out of range |
 
 **IC-7610 parameters:**
 - Up to 689 pixels per frame
 - 15 sequences per burst (SpectrumSeqMax=15)
-- Amplitude range 0–160 (SpectrumAmpMax=200, but data range is 0x00–0xA0)
+- Amplitude full scale 200 (`SpectrumAmpMax`); the frame carries the raw bytes unscaled
 - Dual receiver support (main + sub independently)
 
 ### `ScopeAssembler`
@@ -280,7 +284,7 @@ Most users should use `radio.on_scope_data()` (on the `Radio` returned by `creat
 
 ## Scope Command Builders
 
-Low-level CI-V command builders for scope control. All take a required `to_addr` and an optional `from_addr`.
+Low-level CI-V command builders for scope control. All take a required `to_addr`, an optional `from_addr`, and a required keyword-only `cmd_map` (see [Commands](commands.md) for the contract).
 
 | Function | CI-V | Description |
 |----------|------|-------------|
@@ -290,13 +294,35 @@ Low-level CI-V command builders for scope control. All take a required `to_addr`
 | `scope_main_sub(receiver)` | `0x27 0x12` | Select scope receiver (0=MAIN, 1=SUB) |
 | `scope_single_dual(dual)` | `0x27 0x13` | Single/dual scope mode |
 | `scope_set_mode(mode)` | `0x27 0x14` | Set scope mode (0–3) |
-| `scope_set_span(span, presets=...)` | `0x27 0x15` | Set scope span: an index into `presets`, the radio's declared span table (`RadioProfile.scope_span_presets_hz`) |
+| `scope_set_span(...)` | `0x27 0x15` | Set scope span by index into the radio's declared span table — full signature below |
 | `scope_set_edge(edge)` | `0x27 0x16` | Set scope edge (1–4) |
 | `scope_set_hold(on)` | `0x27 0x17` | Scope hold on/off |
 | `scope_set_ref(ref)` | `0x27 0x19` | Set reference level in dB (-30.0 to +10.0) |
 | `scope_set_speed(speed)` | `0x27 0x1A` | Set speed (0=fast, 1=mid, 2=slow) |
 | `scope_set_vbw(narrow)` | `0x27 0x1D` | Video bandwidth (narrow/wide) |
 | `scope_set_rbw(rbw)` | `0x27 0x1F` | Resolution bandwidth (0=wide, 1=mid, 2=narrow) |
+
+`scope_set_span` is the one builder with more than the common arguments;
+this is its real signature (3.5.1):
+
+```python
+scope_set_span(
+    span: int,
+    to_addr: int,
+    from_addr: int = CONTROLLER_ADDR,
+    *,
+    cmd_map: CommandMap,
+    presets: tuple[int, ...],
+    receiver: int | None = None,
+    value_bytes: int = 5,
+) -> bytes
+```
+
+`cmd_map` and `presets` are required keyword-only arguments with no
+default; `from_addr`, `receiver`, and `value_bytes` have defaults. Pass `RadioProfile.scope_span_presets_hz`
+as `presets` and `RadioProfile.scope_span_value_bytes` as `value_bytes`. The
+`value_bytes` default of five is the Icom BCD field; the Xiegu G7250 profile
+declares six.
 
 ## Protocol Details
 
@@ -386,7 +412,7 @@ Combined image: spectrum on top, waterfall below.
 
 **`grayscale`** — black (noise) → white (max)
 
-Custom themes can be added to `scope_render.THEMES` dict with anchor points for linear interpolation.
+Custom themes are `_ThemeSpec` mappings (`background`, `spectrum_line`, `grid`, `label_color` RGB tuples plus a 161-entry `colormap` list, built from anchor points with linear interpolation) added to the `scope_render.THEMES` dict.
 
 ## SDK lifecycle
 

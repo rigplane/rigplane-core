@@ -18,9 +18,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `GET /api/v1/capabilities` publishes `powerOnByCommand` (`"from_standby"` or `"unsupported"`) for the active connection's transport and `powerOnByCommandByTransport` (`serial`, `lan`): whether a power-on command turns the radio back on, from the new profile key `[power].power_on_by_command`. `from_standby` means only from standby, with the radio still powered and its USB serial port or LAN server still up; on the IC-7610 and IC-9700 power-on by command, over USB as well as LAN, also needs "Power OFF Setting (for Remote Control)" = Standby. IC-7610, IC-905 and IC-9700 report `from_standby` on serial and LAN (from Icom documentation, not bench-proven); IC-705, IC-7300, IC-7300MK2 and every non-Icom profile report `unsupported`. The IC-7300 evidence is mixed: two bench power cycles by command over USB passed, but after a later power-off by command Windows lost USB enumeration of the radio (code 43, "Device Descriptor Request Failed") until the cable was replugged, so power-on by command is not reliable over USB and stays `unsupported`. Unlike `powerOnCommand` (the command exists), this says whether it works. Clients must treat a value they do not know as `unsupported`. (MOR-5021)
 
+## [3.5.1] — 2026-12-01
+
+A stabilization release on release/3.5.x: v3.5.0 plus three fixes cherry-picked from main (#5034, #5040, #5042), nothing else.
+
 ### Fixed
 
 - IC-9700 with firmware older than 1.10, which never answers the selected-VFO reads CI-V `25 00` (frequency) and `26 00` (mode), now starts: after such a read goes unanswered, and only while it has never answered since the radio connected, Core reads the plain `03` / `04` instead, but only while that answer can only be MAIN's (the radio's own `07 D2` answer says MAIN is selected, and split is observed off). After one unanswered plain read it goes back to `25 00` / `26 00`. If start-up still stops, the error names both commands (`command '25 00' (fallback '03')`) and adds the hint "IC-9700 firmware older than 1.10 does not answer this read; updating the radio firmware fixes it". New profile key `[vfo.selected_vfo_read_fallback]`; only the IC-9700 declares it. (MOR-5004)
+- A radio that answers the first frequency reads slowly no longer stops start-up: the start-up gate gives the first read time to answer and counts only real frequency reads toward its attempt budget. (MOR-4995, #5034)
+- A serial radio that stops answering CAT now reconnects on its own, and its health reports `radio_not_responding` instead of an unknown cause while it does. (MOR-5073, #5042)
+
+## [3.5.0] — 2026-11-29
+
+The final 3.5.0 release: the code of the `v3.5.0rc1` candidate, which this release ships unchanged except for the version. That candidate contains everything merged to main after 3.4.0 (up to #5028, the commit it was cut from after a green release rehearsal).
+
+### Added
+
+- Start-up aborts carry a typed reason code from one closed set: `StartupAbortReason` (`critical_path_unanswered`, `declared_read_refused`, `declared_read_malformed`, `declared_read_timeout`, `radio_not_ready`, `radio_not_fully_ready`) and `parse_startup_abort_reason`, public tier 1 (`from rigplane import ...`). Every abort message keeps its wording and gains a `[reason=<code>]` token before the final "Refusing to start a half-working server." sentence, so a supervising program maps the cause from the code instead of the English words; a safety-critical path the radio refused aborts with `declared_read_refused`. (MOR-4972, #5028)
+- The managed-transmit document names the time-out-timer cut: a TOT cut ends with `lastError` `"tot_expired"` (was `null`), and the UI shows it as an ordinary end of transmission with a plain notice ("Transmit stopped: the time-out timer was reached."), not as a fault. New strings `core.toast.txTotExpired` and `core.rxTx.fault.recoveryPending` in en-US, ru-RU and ja-JP; unknown future codes keep the generic fault text with the raw code retained for support. (MOR-4978, #5027)
+- A WebRTC offer may carry an opaque `correlation_id`; after that peer's teardown completes, the session emits one best-effort `webrtc_session_ended` event on the `events` stream with the id, the end time, a stable reason (`peer_failed`, `peer_closed`, `negotiation_failed`, `close_requested`, `all_sessions_closed`) and whether it ever connected. `WebRtcSessionEnded`, `WebRtcSessionEndReason` and `WebRtcOffer` are public (`from rigplane import ...`). (MOR-4867, #4852)
+- LAN audio can be retried without replacing the RX subscription: after the recovery `failed` event, the new `audio_retry` command (WebSocket or `POST /api/v1/commands`, allowed in read-only mode) starts or joins another bounded repair episode (`AudioRetryCapable.retry_audio`; concurrent calls join the active repair, an explicit retry renews the spent three-attempt budget). The answer reports `accepted` with a closed refusal reason (`unsupported`, `not_applicable`); a retry during TX returns `not_applicable`. (MOR-4921, #5025)
+
+### Changed
+
+- The notch control is offered only in the modes where the radio applies it (profile data); where it is unavailable the control explains why ("Not available in {mode} on this radio", new string `core.disabledReason.unavailableMode` in en-US, ru-RU and ja-JP), and a command refused as unavailable in the current mode answers with a client error instead of 500. (MOR-4875, #4831)
+- A mode code the profile does not know is tagged `unknown_mode_code` in the field status (the wire shape is unchanged — the quality list gains a token), and TCI key-down admission refuses while the mode is unknown. (#4972)
+
+### Fixed
+
+- Session-managed LAN RX audio that dies is repaired automatically in bounded episodes (three attempts); when repair gives up, the status bar shows "RX audio could not be restored" with a Retry button that sends `audio_retry`, instead of staying silent. New strings `core.statusbar.audio.*` in en-US, ru-RU and ja-JP. (MOR-4921, #5025)
+- LIVE audio now follows the radio's reported squelch: it mutes while the squelch is closed and reopens when it opens, on Icom and Yaesu alike, within each radio's polling budget. (MOR-4795, #4827)
+- Powering on a sleeping Icom over serial CI-V now wakes the radio (wake preamble) instead of leaving it off. (MOR-4964, #4975)
+- A serial link lost mid-session shows not connected until the radio answers again, instead of looking alive. (MOR-4841, #4819)
+- A radio that stops answering on an open serial port reads as not responding instead of looking alive. (MOR-4871, #4819)
+- An RX audio start the radio never answers for is refused as `radio_not_connected` instead of a generic failure. (MOR-4858, #4819)
+- An Icom NAK to PTT-on is a typed `radio_refused` refusal, and the key reply is awaited only for a short bound. (MOR-4846, #4819)
+- A key pressed during a link outage fails at once instead of keying when the link returns; other commands still wait and go through after recovery. (MOR-4885, #4836)
+- A managed-transmit TOT cut no longer ends silently: it logs the cut once and the user sees why transmission stopped. The 180 s maximum key-down cut also logs one error line naming its reason. (MOR-4978, #5027)
 
 ## [3.4.0] — 2026-11-27
 
