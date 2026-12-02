@@ -5208,9 +5208,7 @@ async def test_wfm_selection_through_the_public_api(entry: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.realtime(
-    reason="real HTTP socket and the production poller on real time"
-)
+@pytest.mark.realtime(reason="real HTTP socket and the production poller on real time")
 async def test_station_starting_on_broadcast_fm_publishes_wfm() -> None:
     """MOR-5170: a station that starts on a radio parked at 96.9 MHz in WFM
     (CAT code ``0``, the bench answer) serves ``main.mode == "WFM"`` — not
