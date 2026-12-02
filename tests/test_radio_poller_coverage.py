@@ -1616,29 +1616,32 @@ async def test_non_icom_scheduler_without_executor_fails_instead_of_web_civ_send
     ],
 )
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_scheduler_active_freq_mode_requests_use_receiver_payload(
     path: FieldPath,
     expected_cmd: int,
     expected_receiver: int,
+    virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # MOR-5212: one frozen clock for both drain passes. A sent request
-    # expires one ``_ACQUISITION_ANSWER_WINDOW_SECONDS`` (0.5 s) of REAL
-    # time after its send, and ``acquisition_drain.run_once`` reads
-    # ``time.monotonic`` itself: on a loaded runner the second pass could
-    # land past that window, expire the request as unanswered and leave
-    # ``pending_requests()`` empty. Scoped to the modules that read time
-    # (the ``_scope_virtual_time`` domain) the two passes share one instant.
-    clock = VirtualClock(start=100.0)
-    _scope_virtual_time(monkeypatch, clock)
-    radio = _make_radio(active="MAIN")
-    scheduler = AcquisitionScheduler(profile=_acquisition_profile(path))
-    radio._acquisition_scheduler = scheduler
-    poller = RadioPoller(radio, CommandQueue(), radio_state=RadioState(), clock=clock)
+    import rigplane.core.acquisition_drain as acquisition_drain_module
 
-    _tick_cadence(poller)
+    virtual_clock.scope_to(monkeypatch, acquisition_drain_module)
+    clock = FreshnessClock(start=virtual_clock())
+    radio = _make_radio(active="MAIN")
+    scheduler = AcquisitionScheduler(profile=_acquisition_profile(path), clock=clock)
+    radio._acquisition_scheduler = scheduler
+    poller = RadioPoller(
+        radio,
+        CommandQueue(),
+        radio_state=RadioState(),
+        state_store=StateStore(freshness_clock=clock),
+        clock=virtual_clock,
+    )
+
+    _tick_cadence(poller, now=virtual_clock())
     await poller._send_query()  # noqa: SLF001
-    _tick_cadence(poller)
+    _tick_cadence(poller, now=virtual_clock())
     await poller._send_query()  # noqa: SLF001
 
     radio.send_civ.assert_awaited_once_with(
