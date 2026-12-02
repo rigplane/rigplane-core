@@ -270,7 +270,8 @@ async def test_get_set_mode_roundtrip(connected_radio):
 def test_mode_map_follows_ftx1_manual_alphabet(radio):
     """MOR-2518: MD P2 codes follow the FTX-1 CAT manual's single-character
     alphabet: 1-9, then A-F, then H (C4FM-DN) and I (C4FM-VW). The manual
-    marks 0, G and J unused, so they map to no mode.
+    marks 0, G and J unused; 0 is WFM by bench evidence (MOR-5170, see
+    ``test_read_mode_code_zero_is_wfm``), so only G and J map to no mode.
     """
     assert radio._code_to_mode["A"] == "DATA-FM"
     assert radio._code_to_mode["B"] == "FM-N"
@@ -287,7 +288,7 @@ def test_mode_map_follows_ftx1_manual_alphabet(radio):
     assert radio._mode_to_code["DATA-FM-N"] == "F"
     assert radio._mode_to_code["C4FM-DN"] == "H"
     assert radio._mode_to_code["C4FM-VW"] == "I"
-    for unused in ("0", "G", "J"):
+    for unused in ("G", "J"):
         assert unused not in radio._code_to_mode
 
 
@@ -348,6 +349,32 @@ async def test_get_mode_data_fm_n(connected_radio):
 async def test_read_mode_marks_unused_code_unknown(connected_radio):
     connected_radio._transport.query = AsyncMock(return_value="MD0G")
     assert await connected_radio.read_mode() == ("UNKNOWN", None)
+
+
+@pytest.mark.asyncio
+async def test_read_mode_code_zero_is_wfm(connected_radio):
+    """MOR-5170: the profile maps MD code 0 to WFM, so ``MD00;`` reads
+    back WFM.
+
+    The FTX-1 CAT manual (2508-C) marks code 0 unused, but the bench radio
+    answers ``MD00`` at 96.9 MHz, inside the WFM range of its band table.
+    """
+    assert connected_radio._code_to_mode.get("0") == "WFM"
+    connected_radio._transport.query = AsyncMock(return_value="MD00")
+    assert await connected_radio.read_mode() == ("WFM", None)
+    connected_radio._transport.query.assert_called_once_with("MD0;")
+
+
+@pytest.mark.asyncio
+async def test_set_mode_wfm_writes_md00(connected_radio):
+    """MOR-5170: set_mode("WFM") writes code 0 (``MD00;``) and the verified
+    readback confirms it: that readback requires an assigned code, which
+    0 is now."""
+    connected_radio._transport.query = AsyncMock(return_value="MD00")
+    connected_radio._transport.write = AsyncMock()
+    await connected_radio.set_mode("WFM")
+    connected_radio._transport.write.assert_called_once_with("MD00;")
+    assert connected_radio.radio_state.main.mode == "WFM"
 
 
 @pytest.mark.asyncio
@@ -3662,11 +3689,22 @@ class TestIFBulkQuery:
     async def test_get_if_status_marks_unassigned_mode_code_unknown(
         self, connected_radio
     ):
-        response = "IF00000014228000+000000000003"
+        # P6 = G, a code the manual marks unused. Code 0 is WFM
+        # (MOR-5170), covered by the test below.
+        response = "IF00000014228000+000000G00003"
         connected_radio._transport.query = AsyncMock(return_value=response)
         status = await connected_radio.get_if_status()
         assert status["mode"] == connected_radio.radio_state.main.mode == "UNKNOWN"
         assert status["freq"] == 14_228_000
+
+    @pytest.mark.asyncio
+    async def test_get_if_status_reports_code_zero_as_wfm(self, connected_radio):
+        """MOR-5170: the IF frame's P6 mode digit shares the profile map, so
+        P6 = 0 reads back WFM exactly like ``MD00;`` does."""
+        response = "IF00000014228000+000000000003"
+        connected_radio._transport.query = AsyncMock(return_value=response)
+        status = await connected_radio.get_if_status()
+        assert status["mode"] == connected_radio.radio_state.main.mode == "WFM"
 
     @pytest.mark.asyncio
     async def test_get_if_status_populates_state(self, connected_radio):

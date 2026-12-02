@@ -4782,14 +4782,17 @@ def _startup_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_station_survives_ftx1_mode_zero(
+async def test_station_survives_an_unassigned_ftx1_mode_code(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     from rigplane.backends.yaesu_cat.observations import _MAIN_FREQ, _MAIN_MODE
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
     # Fault injection bypasses the simulator's write-side mode validation.
-    fake._mode_code = "0"
+    # G and J are the codes the FTX-1 CAT manual still marks unused. Code 0
+    # used to stand in here; it is WFM since MOR-5170 (bench: ``MD00`` at
+    # 96.9 MHz), so it is an assigned mode at the end of this test instead.
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4810,19 +4813,19 @@ async def test_station_survives_ftx1_mode_zero(
             assert radio._acquisition_scheduler.startup_defect is None
 
             assert await radio.read_mode() == ("UNKNOWN", None)
-            fake._mode_code = "G"
+            fake._mode_code = "J"
             assert await radio.read_mode() == ("UNKNOWN", None)
             fake._mode_code = "2"
             assert await radio.read_mode() == ("USB", None)
             fake._mode_code = "0"
-            assert await radio.read_mode() == ("UNKNOWN", None)
+            assert await radio.read_mode() == ("WFM", None)
             diagnostics = server._state_acquisition_diagnostics_payload()
             events = [
                 event
                 for event in diagnostics["events"]["events"]
                 if event["kind"] == "unknown_status"
             ]
-            assert [event["details"]["raw"] for event in events] == ["0", "G"]
+            assert [event["details"]["raw"] for event in events] == ["G", "J"]
             assert (
                 sum(
                     "Unrecognized radio status" in message
@@ -4845,8 +4848,9 @@ async def test_ftx1_unknown_mode_field_status_names_the_reason_until_a_valid_rea
     from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
     from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE
 
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4915,7 +4919,8 @@ async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> Non
     from rigplane.rigctld.protocol import format_response, parse_line
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4935,6 +4940,30 @@ async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> Non
 
 
 @pytest.mark.asyncio
+async def test_rigctld_reports_wfm_for_ftx1_mode_code_zero() -> None:
+    """MOR-5170: FTX-1 code 0 is an assigned mode, so rigctld ``get_mode``
+    answers ``WFM`` with no passband instead of ``ENAVAIL``. The fake's
+    constructor accepts the code without fault injection."""
+    from rigplane.rigctld.contract import HamlibError, RigctldConfig
+    from rigplane.rigctld.handler import RigctldHandler
+    from rigplane.rigctld.protocol import parse_line
+
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), mode_code="0")
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            handler = RigctldHandler(
+                radio, RigctldConfig(), state_store=server.command_state_store
+            )
+            response = await handler.execute(parse_line(b"m"))
+            assert response.error == HamlibError.OK
+            assert response.values == ["WFM", "0"]
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
 async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
     from rigplane.audio.route import TxAudioSource, resolve_audio_route
     from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
@@ -4943,7 +4972,8 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
     from rigplane.tci_adapter.notifier import tx_role_tci
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4959,6 +4989,34 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
             assert resolve_audio_route(radio).tx_audio_source is TxAudioSource.USB
             assert tx_role_tci(server.command_state_store, split=False) == (None, None)
 
+            assert fake.mode_code == "G"
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_wfm_mode_dependent_paths_on_ftx1() -> None:
+    """MOR-5170: FTX-1 WFM has no width table and no DATA partner.
+
+    The width read carries no Hz value (none is invented for a mode with
+    no Table 5 row) and both mode-dependent writes refuse."""
+    from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
+    from rigplane.backends.yaesu_cat.radio import FilterWidthReading
+    from rigplane.core.exceptions import CommandError
+
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), mode_code="0")
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            assert server.command_state_store.field(_MAIN_MODE).value == "WFM"
+            assert await radio.read_filter_width_reading() == FilterWidthReading(
+                hz=None, radio_default=False
+            )
+            with pytest.raises(CommandError, match="without a width table"):
+                await radio.set_filter_width(2400)
+            with pytest.raises(CommandError, match="No DATA mode partner"):
+                await radio.set_data_mode(True)
             assert fake.mode_code == "0"
     finally:
         await fake.stop()

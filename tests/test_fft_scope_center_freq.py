@@ -115,6 +115,7 @@ def test_ambiguous_modes_keep_the_legacy_observed_crop(model, mode, half):
         ("FTX-1", "CW-R"),
         ("FTX-1", "RTTY"),
         ("FTX-1", "RTTY-R"),
+        ("FTX-1", "WFM"),
     ],
 )
 def test_unruled_modes_map_full_spectrum(model, mode):
