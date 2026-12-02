@@ -13,7 +13,12 @@ interface PassbandSample {
 }
 
 declare global {
-  interface Window { passbandSamples: PassbandSample[]; stopPassbandSampler: () => void }
+  interface Window {
+    passbandSamples: PassbandSample[];
+    stopPassbandSampler: () => void;
+    /** Page-clock arrival of every binary message of the scope socket (MOR-5192). */
+    scopeFrameArrivals: number[];
+  }
 }
 
 /**
@@ -30,6 +35,22 @@ declare global {
 export async function installSampler(page: import('@playwright/test').Page): Promise<void> {
   await page.addInitScript(() => {
     window.passbandSamples = [];
+    // MOR-5192: scope frames as the transport saw them, not as the page
+    // reports them. One binary message is one scope frame on the simulator.
+    // The listener is registered in the constructor, so it runs before the
+    // product's own inside the same `message` dispatch: an arrival is on
+    // record before any sample the frame's processing can produce.
+    window.scopeFrameArrivals = [];
+    const NativeWebSocket = window.WebSocket;
+    window.WebSocket = class extends NativeWebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        if (!String(url).endsWith('/api/v1/scope')) return;
+        this.addEventListener('message', (event: MessageEvent) => {
+          if (typeof event.data !== 'string') window.scopeFrameArrivals.push(performance.now());
+        });
+      }
+    };
     const snapshot = (kind: 'frame' | 'dom') => {
       const panel = document.querySelector('.spectrum-panel');
       const overlay = panel?.querySelector('.waterfall-content .passband-overlay');
@@ -122,26 +143,49 @@ export function missingLivePassband(samples: PassbandSample[], fromT: number, to
 
 /**
  * MOR-5192: the condition under which `missingLivePassband` may overlook a
- * `frame-unavailable` sample. Every suspension inside [fromT, toT] — or
- * still holding when the window opens — must end at the very next sample
- * that is not itself suspended, with the overlay present. Returns the first
- * suspended sample whose suspension does not: still holding at `toT`, or
- * followed by a live sample (any other state, or `spanPositive` false) that
- * has not redrawn the overlay.
+ * `frame-unavailable` sample. A suspension — inside [fromT, toT], or still
+ * holding when the window opens — must end at the very next sample that is
+ * not itself suspended, with the overlay present, and it may not outlive a
+ * scope frame: `frameArrivals` (`scopeFrameArrivals`) are the arrivals of
+ * every binary message of the scope socket on the samples' own clock,
+ * recorded before the product reads the message, and the page resumes the
+ * tuple on the frame it reads. A sample still suspended after one is a
+ * frame the page did not resume on, whatever a later recovery shows.
+ * Returns the first sample that proves either; `undefined` when every
+ * suspension was restored on the scope frame after it.
  */
-export function frameUnavailableNotRestored(samples: PassbandSample[], fromT: number, toT: number): PassbandSample | undefined {
+export function frameUnavailableNotRestored(
+  samples: PassbandSample[], fromT: number, toT: number, frameArrivals: readonly number[],
+): PassbandSample | undefined {
   const first = samples.findIndex(sample => sample.t >= fromT);
   // The sample before the window describes the state entering it; nothing earlier is read.
   const from = first === -1 ? samples.length - 1 : Math.max(0, first - 1);
   let suspended: PassbandSample | undefined;
   for (const sample of samples.slice(Math.max(0, from))) {
     if (sample.t > toT) break;
-    if (scopeNotLive(sample) && !sample.overlay) { suspended ??= sample; continue; }
+    if (scopeNotLive(sample) && !sample.overlay) {
+      suspended ??= sample;
+      // A frame arrived after the suspension was declared and before this sample: not restored on it.
+      if (frameArrivals.some(arrival => arrival > suspended!.t && arrival < sample.t)) return sample;
+      continue;
+    }
     if (suspended === undefined) continue;
     if (!sample.overlay) return suspended;
     suspended = undefined;
   }
   return suspended;
+}
+
+/**
+ * The scope-frame arrivals the page recorded, for `frameArrivals` above.
+ * `parsedFrames` is the count the test process parsed on the same socket
+ * (`watchScopeFrames`), read before this call: the page, whose listener
+ * runs first, has seen every message the test process has.
+ */
+export async function scopeFrameArrivals(page: import('@playwright/test').Page, parsedFrames: number): Promise<number[]> {
+  const arrivals = await page.evaluate(() => window.scopeFrameArrivals);
+  expect(arrivals.length, 'scope frames the page saw at the socket').toBeGreaterThanOrEqual(parsedFrames);
+  return arrivals;
 }
 
 /**

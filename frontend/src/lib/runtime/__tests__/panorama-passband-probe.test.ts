@@ -3,7 +3,7 @@ import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
 import {
   frameUnavailableNotRestored, installSampler, missingLivePassband, paintedOutages, passbandGaps, passbandProbeReady,
-  requireProbeStimulus, stopSampler,
+  requireProbeStimulus, scopeFrameArrivals, stopSampler,
 } from '../../../../tests/e2e/journey/panorama-passband-probe';
 import type { ScopePassbandDiagnostics } from '../adapters/scope-passband-display';
 import { installPanoramaWorkProbe } from '../../../../tests/e2e/journey/panorama-ready';
@@ -30,6 +30,8 @@ describe('passband sampler and renderer work', () => {
         },
         WebGL2RenderingContext: class { texImage2D() {} drawArrays() {} },
         CanvasRenderingContext2D: class { fillText() {} },
+        // The sampler's scope-arrival hook subclasses the page's WebSocket.
+        WebSocket: class { addEventListener() {} },
       });
       context.window = context;
       const execute = (callback: unknown) => runInContext(ts.transpileModule(`(${String(callback)})();`, {
@@ -145,30 +147,51 @@ describe('passband probe evidence', () => {
   it('MOR-5192: treats a frame-unavailable sample as scope not live only while the overlay is restored at the next sample', () => {
     const hold = [sample(-10, true), suspended(-5), sample(100, true)];
     expect(missingLivePassband(hold, 0, 200)).toBeUndefined();
-    expect(frameUnavailableNotRestored(hold, 0, 200)).toBeUndefined();
+    expect(frameUnavailableNotRestored(hold, 0, 200, [])).toBeUndefined();
     // DOM record plus the frames that painted the silent scope, then the restore.
     const painted = [sample(-10, true), suspended(50), suspended(66, 'frame'), suspended(83, 'frame'), sample(100, true)];
     expect(missingLivePassband(painted, 0, 200)).toBeUndefined();
-    expect(frameUnavailableNotRestored(painted, 0, 200)).toBeUndefined();
+    expect(frameUnavailableNotRestored(painted, 0, 200, [])).toBeUndefined();
     // A suspension entirely inside the window, restored by a DOM record and then a frame.
     const inside = [sample(-10, true), sample(40, true), suspended(50), sample(100, true, 'dom'), sample(116, true)];
     expect(missingLivePassband(inside, 0, 200)).toBeUndefined();
-    expect(frameUnavailableNotRestored(inside, 0, 200)).toBeUndefined();
+    expect(frameUnavailableNotRestored(inside, 0, 200, [])).toBeUndefined();
   });
   it('MOR-5192: still fails a suspension the overlay does not leave at the next sample', () => {
     // Still holding when the window ends.
-    expect(frameUnavailableNotRestored([suspended(-5), suspended(60, 'frame')], 0, 200)).toMatchObject({ t: -5 });
-    expect(frameUnavailableNotRestored([sample(-10, true), suspended(50), suspended(150, 'frame')], 0, 200))
+    expect(frameUnavailableNotRestored([suspended(-5), suspended(60, 'frame')], 0, 200, [])).toMatchObject({ t: -5 });
+    expect(frameUnavailableNotRestored([sample(-10, true), suspended(50), suspended(150, 'frame')], 0, 200, []))
       .toMatchObject({ t: 50 });
     // The scope is live again under another reason and the overlay has not returned.
-    expect(frameUnavailableNotRestored([suspended(-5), retired(60), sample(200, true)], 0, 200)).toMatchObject({ t: -5 });
+    expect(frameUnavailableNotRestored([suspended(-5), retired(60), sample(200, true)], 0, 200, [])).toMatchObject({ t: -5 });
     expect(missingLivePassband([suspended(-5), retired(60), sample(200, true)], 0, 200)).toMatchObject({ t: 60 });
     // A later live absence after a restored suspension is still an absence.
-    expect(frameUnavailableNotRestored([suspended(-5), sample(60, true), retired(150)], 0, 200)).toBeUndefined();
+    expect(frameUnavailableNotRestored([suspended(-5), sample(60, true), retired(150)], 0, 200, [])).toBeUndefined();
     expect(missingLivePassband([suspended(-5), sample(60, true), retired(150)], 0, 200)).toMatchObject({ t: 150 });
     // Two suspensions: the second one unrecovered is reported, not the first.
-    expect(frameUnavailableNotRestored([suspended(-5), sample(60, true), suspended(150), suspended(190, 'frame')], 0, 200))
+    expect(frameUnavailableNotRestored([suspended(-5), sample(60, true), suspended(150), suspended(190, 'frame')], 0, 200, []))
       .toMatchObject({ t: 150 });
+  });
+  it('MOR-5192: judges restoration against the scope frames the socket delivered, not the page\'s recovery', () => {
+    const arrivals = [400, 690, 810];
+    // Healthy: suspended at 50, painted silent at 516, resumed by the frame that arrived at 690.
+    const healthy = [sample(-10, true), suspended(50), suspended(516, 'frame'), sample(690, true, 'dom'), sample(700, true)];
+    expect(frameUnavailableNotRestored(healthy, 0, 900, arrivals)).toBeUndefined();
+    // Frames resumed at 690 while the tuple stayed frame-unavailable and the overlay came back at 800: fails on the
+    // first sample after the arrival. Judged by the recovery alone, as before, this trace passed.
+    const late = [sample(-10, true), suspended(50), suspended(516, 'frame'), suspended(700, 'frame'), suspended(716, 'frame'),
+      sample(800, true, 'dom')];
+    expect(frameUnavailableNotRestored(late, 0, 900, arrivals)).toMatchObject({ t: 700 });
+    // The frames before the suspension was declared are the ones it was declared after: they demand nothing.
+    expect(frameUnavailableNotRestored([suspended(50), sample(100, true)], 0, 200, [0, 45])).toBeUndefined();
+    // A suspension carried into the window and resumed inside it is held to the same proof.
+    expect(frameUnavailableNotRestored([suspended(-5), suspended(60, 'frame'), sample(100, true)], 0, 200, [30]))
+      .toMatchObject({ t: 60 });
+  });
+  it('MOR-5192: hands over the page\'s arrivals only once it has seen every frame the test process parsed', async () => {
+    const page = { evaluate: async () => [10, 20, 30] };
+    expect(await scopeFrameArrivals(page as never, 3)).toEqual([10, 20, 30]);
+    await expect(scopeFrameArrivals(page as never, 4)).rejects.toThrow('scope frames the page saw at the socket');
   });
   it('rejects an empty interval or one with no state before it instead of passing', () => {
     expect(() => passbandGaps([], 0, 1000)).toThrow('recorded nothing');

@@ -8,7 +8,7 @@ import { openPanorama } from './panorama-ready';
 import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
 import {
   expectFollowWindowOnVfo, frameUnavailableNotRestored, gateDiff, installSampler, missingLivePassband, passbandGaps,
-  settlePassband, watchScopeFrames,
+  scopeFrameArrivals, settlePassband, watchScopeFrames,
 } from './panorama-passband-probe';
 
 // ── MOR-4387 owner build-4, item 1: the passband overlay must not blink ──
@@ -27,6 +27,7 @@ async function radioFrequency(page: Page, port: number): Promise<number> {
 
 async function expectPassbandHeld(
   page: Page, info: TestInfo, fromT: number, file: string, endGates: Partial<ScopePassbandDiagnostics>,
+  parsedFrames: number,
 ): Promise<void> {
   let toT = fromT;
   await expect.poll(async () => {
@@ -36,8 +37,9 @@ async function expectPassbandHeld(
   }).toMatchObject({ overlay: true, gates: { spanPositive: true, ...endGates } });
   expect(toT).toBeGreaterThan(fromT);
   const samples = await page.evaluate(() => window.passbandSamples);
+  const arrivals = await scopeFrameArrivals(page, parsedFrames);
   const gaps = passbandGaps(samples, fromT, toT).map(gap => ({ ...gap, gateDiff: gateDiff(gap) }));
-  await writeFile(info.outputPath(file), JSON.stringify({ fromT, toT, gaps, samples }, null, 2));
+  await writeFile(info.outputPath(file), JSON.stringify({ fromT, toT, gaps, samples, arrivals }, null, 2));
   // A scope outage clears the sample plane. Once it is live, the overlay
   // must be present throughout the transition, including the first live view.
   const missing = missingLivePassband(samples, fromT, toT);
@@ -46,11 +48,14 @@ async function expectPassbandHeld(
   // (no scope frame for SCOPE_FRAME_SILENCE_MS — a frame gap a starved
   // runner produces, not the stimulus) is "scope not live", so the line
   // above does not hold its absent overlay against the view. That exclusion
-  // is honest only with this: the suspension must end at the very next
-  // sample with the overlay back. A suspension that outlives the window, or
-  // a live view after it that has not redrawn the overlay, fails here.
-  const notRestored = frameUnavailableNotRestored(samples, fromT, toT);
-  expect(notRestored, 'passband overlay not restored on the frame after a frame-unavailable suspension').toBeUndefined();
+  // is honest only with this, judged against the scope frames the socket
+  // actually delivered (`arrivals`), not the page's own account: the page
+  // resumes the tuple on the frame it reads, so a sample still suspended
+  // after an arrival fails here whatever a later recovery shows, as does a
+  // suspension that outlives the window or a live view after it that has
+  // not redrawn the overlay.
+  const notRestored = frameUnavailableNotRestored(samples, fromT, toT, arrivals);
+  expect(notRestored, 'passband overlay not restored on the scope frame after a frame-unavailable suspension').toBeUndefined();
 }
 
 for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
@@ -77,7 +82,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       const finalHz = beforeHz + 12_000;
       await expect.poll(() => radioFrequency(page, port)).toBe(finalHz);
       await expectFollowWindowOnVfo(frames, () => radioFrequency(page, port), beforeHz);
-      await expectPassbandHeld(page, info, fromT, 'passband-burst.json', { freqHz: finalHz });
+      await expectPassbandHeld(page, info, fromT, 'passband-burst.json', { freqHz: finalHz }, frames.length)
       expectPanoramaSettled(watch);
     } finally {
       await server.kill();
@@ -111,7 +116,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       await expect.poll(liveFrameWidth).toBe(25_000);
       await expectPassbandHeld(page, info, fromT, 'passband-zoom.json', {
         viewStartHz: 14_237_500, viewEndHz: 14_262_500,
-      });
+      }, frames.length)
       expectPanoramaSettled(watch);
     } finally {
       await server.kill();
@@ -143,7 +148,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       }
       const finalHz = beforeHz + 3_000;
       await expect.poll(() => radioFrequency(page, port)).toBe(finalHz);
-      await expectPassbandHeld(page, info, fromT, 'passband-preset-retune.json', { ...pin, freqHz: finalHz });
+      await expectPassbandHeld(page, info, fromT, 'passband-preset-retune.json', { ...pin, freqHz: finalHz }, frames.length)
       expectPanoramaSettled(watch);
     } finally {
       await server.kill();
