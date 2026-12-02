@@ -23,9 +23,9 @@ from pathlib import Path
 import pytest
 
 from rigplane.audio import build_audio_packet
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, _next_timer, await_until
 
-from rigplane_testkit.icom import MockIcomRadio
+from rigplane_testkit.icom import MockIcomRadio, simulator_audio
 from rigplane_testkit.icom.simulator import (
     _HEADER_SIZE,
     _PT_CONTROL,
@@ -34,6 +34,7 @@ from rigplane_testkit.icom.simulator import (
 )
 from rigplane_testkit.icom.simulator_audio import (
     _AUDIO_BURST_PERIOD_S,
+    _AUDIO_IN_BURST_OFFSETS_S,
     AUDIO_HEADER_SIZE,
     TxAudioFormat,
 )
@@ -192,11 +193,9 @@ def _disconnect_as(sender_id: int) -> bytes:
 class _StampedUdpClient(_UdpClient):
     """``_UdpClient`` that also journals each accepted datagram with ``loop.time()``.
 
-    ``queue`` is read the same way (``recv``); ``arrivals`` is read by slicing
-    from a mark. On a virtual loop (the ``virtual_clock`` fixture) ``loop.time()``
-    is the clock the simulator's burst timers fire on and it only moves between
-    timers, so an arrival is journalled at the virtual instant its packet was
-    sent -- a loaded host can neither stretch nor squeeze that.
+    ``queue`` is read with ``recv``. On a virtual loop, ``_collect_audio_while``
+    keeps that clock fixed until the journal contains the packets sent at each
+    step.
     """
 
     def __init__(self) -> None:
@@ -297,21 +296,32 @@ async def _collect_audio(
 
 
 async def _collect_audio_while(
-    client: _StampedUdpClient, clock: VirtualClock, seconds: float
+    client: _StampedUdpClient,
+    server: MockIcomRadio,
+    clock: VirtualClock,
+    seconds: float,
 ) -> list[tuple[float, bytes]]:
-    """``_collect_audio`` for a window measured on a virtual ``clock``.
-
-    ``elapse`` fires every timer up to ``seconds`` away and settles the loop
-    after each, so every burst is sent -- and journalled by the client -- at
-    its own virtual instant (the stamps are ``loop.time()``, the clock the
-    burst timers fire on). A loopback datagram is queued before its send
-    returns and read during that settle, so the journal holds the whole
-    window when ``elapse`` returns; the window is the same on a loaded host
-    as on an idle one.
-    """
+    """Collect RX datagrams before advancing past their send time."""
+    loop = asyncio.get_running_loop()
     mark = len(client.arrivals)
-    await clock.elapse(seconds)
-    return client.arrivals[mark:]
+    target = clock.now  # settle ready tasks before looking up the first timer
+    end = target + seconds
+    while True:
+        step_mark = len(client.arrivals)
+        sent_before = server.audio_rx_frames_sent
+        await clock.elapse(target - clock.now)
+        expected = server.audio_rx_frames_sent - sent_before
+        await await_until(
+            lambda: len(_rx_frames(client.arrivals[step_mark:])) >= expected,
+            description=f"delivery of {expected} simulator RX audio frames",
+        )
+        if clock.now >= end:
+            return client.arrivals[mark:]
+        # A burst has separate send timers for its three packets. Stop at
+        # those deadlines too so delayed delivery cannot shift their stamps.
+        target = min(end, clock.now + _AUDIO_BURST_PERIOD_S)
+        if (next_timer := _next_timer(loop)) is not None:
+            target = min(target, max(clock.now, next_timer))
 
 
 async def _await_audio_open(server: MockIcomRadio) -> None:
@@ -550,6 +560,69 @@ def test_burst_cadence_rejects_sustained_wrong_period(period: float) -> None:
         _assert_burst_cadence([i * period for i in range(50)])
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "period", [_AUDIO_BURST_PERIOD_S, 0.040], ids=["recorded", "slow"]
+)
+async def test_rx_cadence_with_delayed_delivery(
+    paced_server: MockIcomRadio,
+    client: _StampedUdpClient,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    period: float,
+) -> None:
+    monkeypatch.setattr(simulator_audio, "_AUDIO_BURST_PERIOD_S", period)
+    await _open_audio(client, paced_server)
+    await _await_audio_open(paced_server)
+
+    loop = asyncio.get_running_loop()
+    receive = client.datagram_received
+    elapse = virtual_clock.elapse
+    held: list[tuple[bytes, tuple[str, int]]] | None = None
+
+    def hold_datagram(data: bytes, addr: tuple[str, int]) -> None:
+        if held is None:
+            loop.call_soon(receive, data, addr)
+        else:
+            held.append((data, addr))
+
+    def release_datagrams(pending: list[tuple[bytes, tuple[str, int]]]) -> None:
+        for data, addr in pending:
+            receive(data, addr)
+
+    async def elapse_with_held_delivery(delta: float) -> None:
+        nonlocal held
+        pending: list[tuple[bytes, tuple[str, int]]] = []
+        held = pending
+        try:
+            await elapse(delta)
+        finally:
+            held = None
+            # Release after elapse returns, when the collector waits for I/O.
+            loop.call_soon(release_datagrams, pending)
+
+    monkeypatch.setattr(client, "datagram_received", hold_datagram)
+    monkeypatch.setattr(virtual_clock, "elapse", elapse_with_held_delivery)
+    origin = virtual_clock.now
+    packets = await _collect_audio_while(client, paced_server, virtual_clock, 0.5)
+    assert len(_rx_frames(packets)) == paced_server.audio_rx_frames_sent
+    bursts = _complete_bursts(packets, _recorded_burst_shape())
+    assert len(bursts) >= 8
+    for i, burst in enumerate(bursts, start=1):
+        burst_start = origin + i * period
+        assert [stamp for stamp, _ in burst] == pytest.approx(
+            [burst_start + offset for offset in _AUDIO_IN_BURST_OFFSETS_S],
+            abs=1e-6,
+            rel=0,
+        )
+    starts = [burst[0][0] for burst in bursts]
+    if period == _AUDIO_BURST_PERIOD_S:
+        _assert_burst_cadence(starts)
+    else:
+        with pytest.raises(AssertionError):
+            _assert_burst_cadence(starts)
+
+
 @pytest.mark.timeout(60)  # a timer nobody advances would wait forever
 async def test_rx_stream_matches_recorded_layout_and_cadence(
     paced_server: MockIcomRadio, client: _StampedUdpClient, virtual_clock: VirtualClock
@@ -558,9 +631,7 @@ async def test_rx_stream_matches_recorded_layout_and_cadence(
     every expectation is derived from the two fixture files.
 
     The 0.5 s window runs on the virtual clock: bursts are sent at their
-    own deadlines and stamped with the clock they fire on. Counting
-    wall-clock arrivals lost whole bursts to a stalled host (more than five
-    behind, the loop drops its stale deadlines) and failed the cadence."""
+    own deadlines and the collector waits for UDP delivery at each send time."""
     server = paced_server
     shape = _recorded_burst_shape()
     stats = json.loads((_FIXTURES / "audio_stream.json").read_text())
@@ -570,7 +641,7 @@ async def test_rx_stream_matches_recorded_layout_and_cadence(
     radio_id = await _open_audio(client, server)
     await _await_audio_open(server)
     bursts = _complete_bursts(
-        await _collect_audio_while(client, virtual_clock, 0.5), shape
+        await _collect_audio_while(client, server, virtual_clock, 0.5), shape
     )
     assert len(bursts) >= 8, f"only {len(bursts)} complete bursts in 0.5 s"
 
@@ -642,10 +713,8 @@ async def test_rx_keeps_flowing_across_civ_soft_reconnect(
     never stops RX — the recorded outage shape (MOR-3361/MOR-3358): RX
     resumed gap-free the moment the link returned.
 
-    The window runs on the virtual clock. The reconnect's datagrams are real
-    I/O the loop delivers while the clock stands still, so the stream is
-    timed as it is sent, not as a loaded host delivers it (a stalled host
-    once read as a 0.17 s pause at the reconnect)."""
+    The collector waits for UDP delivery at each send time before, during,
+    and after the reconnect."""
     server = paced_server
     ctrl, civ, audio = await _udp(), await _udp(), await _udp()
     try:
@@ -658,8 +727,7 @@ async def test_rx_keeps_flowing_across_civ_soft_reconnect(
 
         await _open_audio(audio, server)
         await _await_audio_open(server)
-        mark = len(audio.arrivals)
-        await virtual_clock.elapse(0.3)
+        window = await _collect_audio_while(audio, server, virtual_clock, 0.3)
         # The soft reconnect: a NEW CI-V socket, its port declared in a
         # fresh conninfo from the same control client, then its open.
         civ2 = await _udp()
@@ -667,7 +735,9 @@ async def test_rx_keeps_flowing_across_civ_soft_reconnect(
             await _declare_civ_port(
                 server, ctrl, civ2.transport.get_extra_info("sockname")[1]
             )
-            await virtual_clock.elapse(0.02)  # the stream flows between the two
+            window.extend(
+                await _collect_audio_while(audio, server, virtual_clock, 0.02)
+            )
             civ2.send(_openclose(seq=0), server.civ_port)
             await civ2.recv()
             assert server.audio_tx_format == TxAudioFormat(
@@ -675,8 +745,7 @@ async def test_rx_keeps_flowing_across_civ_soft_reconnect(
             )
         finally:
             civ2.close()
-        await virtual_clock.elapse(0.68)
-        window = audio.arrivals[mark:]
+        window.extend(await _collect_audio_while(audio, server, virtual_clock, 0.68))
 
         bursts = _complete_bursts(window, _recorded_burst_shape())
         assert len(bursts) >= 30, f"{len(bursts)} bursts in 1.0 s"
