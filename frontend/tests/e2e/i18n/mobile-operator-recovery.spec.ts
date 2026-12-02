@@ -747,7 +747,9 @@ test('panorama and its landscape and station overlays render without blur (MOR-2
   const overlay = page.locator('.m-ls-overlay');
   await expect(overlay).toBeVisible();
   await expect(overlay).toHaveCSS('position', 'absolute');
-  await expect(overlay).toHaveCSS('background-color', 'rgba(0, 0, 0, 0.65)');
+  // Opaque on the theme's --v2-bg-darker (github-light here): the bar has no
+  // blur any more, so a translucent one let the toolbar bleed through.
+  await expect(overlay).toHaveCSS('background-color', 'rgb(234, 238, 242)');
   await expect(page.locator('.spectrum-panel')).toBeVisible();
   const effects = await readEffects('.spectrum-panel, .spectrum-panel *, .m-ls-overlay');
   await page.evaluate(async () => {
