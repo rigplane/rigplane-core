@@ -123,7 +123,6 @@ from _acquisition_query_helpers import acquisition_query, send_state_query
 from rigplane.core.capabilities import CAP_AUDIO
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
 from rigplane.web.web_startup import stop_web_server
-from rigplane.testing.timing import VirtualClock
 
 _TEARDOWN = ["stop_tx", "restart_rx"]
 
