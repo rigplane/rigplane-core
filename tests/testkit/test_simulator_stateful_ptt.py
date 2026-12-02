@@ -10,7 +10,7 @@ MOR-3251 part 1. Bare asyncio UDP clients against a real ``MockIcomRadio``
   ``1C 00`` payload still NAKs;
 * the LAN CI-V echo precedes the FB reply, as it does for every request;
 * ``ptt_on_session_loss``: ``"release"`` unkeys at every session end,
-  ``"hold"`` keeps PTT on until a client unkeys.
+  ``"hold"`` keeps PTT on across a session drop. Power-off unkeys in both modes.
 
 Session-end timing runs on the shared virtual clock
 (``rigplane.testing.timing``): the drop/reboot/keepalive timers are loop
@@ -31,7 +31,7 @@ import pytest
 
 from rigplane.testing.timing import VirtualClock, await_until
 
-from rigplane_testkit.icom import MockIcomRadio
+from rigplane_testkit.icom import MockIcomRadio, simulator
 
 from testkit.test_simulator_faults import (
     _UdpClient,
@@ -342,7 +342,7 @@ async def test_release_unkeys_at_keepalive_timeout(
 
 
 # ---------------------------------------------------------------------------
-# ptt_on_session_loss — "hold" keeps PTT on until a client unkeys
+# ptt_on_session_loss — "hold" keeps PTT on across a session drop
 # ---------------------------------------------------------------------------
 
 
@@ -365,7 +365,8 @@ async def test_hold_keeps_ptt_across_the_drop_until_a_client_unkeys(
         # The drop is a loop timer: advance past ``at=0.05`` with no wall time.
         await virtual_clock.elapse(0.1)
         assert not server.session_held
-        assert server.ptt_on is True  # held: only a client unkey may clear it
+        assert server.last_release_reason == "drop_session"
+        assert server.ptt_on is True
         assert [state for _, state in server.ptt_transitions] == [True]
 
         # A fresh login re-claims the session; its unkey SET clears PTT.
@@ -381,5 +382,45 @@ async def test_hold_keeps_ptt_across_the_drop_until_a_client_unkeys(
         assert reply[0x15:] == _FB_FRAME
         assert server.ptt_on is False
         assert [state for _, state in server.ptt_transitions] == [True, False]
+    finally:
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        pytest.param(False, id="without-notice"),
+        pytest.param(True, id="with-notice"),
+    ],
+)
+async def test_reboot_unkeys_at_power_off_in_hold_mode(
+    virtual_clock: VirtualClock,
+    client: _UdpClient,
+    monkeypatch: pytest.MonkeyPatch,
+    notice: bool,
+) -> None:
+    virtual_clock.scope_to(monkeypatch, simulator)
+    # Keep background sleeps on the loop so they do not advance the clock.
+    monkeypatch.setattr(simulator, "asyncio", asyncio)
+    server = await _server(
+        single_owner=True,
+        keepalive_hold_s=5.0,
+        stateful_ptt=True,
+        ptt_on_session_loss="hold",
+    )
+    try:
+        seq = await _open_stream(client, server)
+        reply = await _key(client, server, seq, on=True)
+        assert reply[0x15:] == _FB_FRAME
+        assert server.ptt_on is True
+        keyed_at = virtual_clock.now
+
+        reboot_delay = 0.05
+        power_off_at = virtual_clock.now + reboot_delay
+        server.reboot(at=reboot_delay, down_for=0.2, busy_for=0.1, notice=notice)
+        await virtual_clock.elapse(0.1)
+        assert server.last_release_reason == "reboot"
+        assert server.ptt_on is False
+        assert server.ptt_transitions == [(keyed_at, True), (power_off_at, False)]
     finally:
         await server.stop()
