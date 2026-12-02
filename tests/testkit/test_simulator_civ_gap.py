@@ -40,11 +40,13 @@ import asyncio
 import json
 import struct
 import time
+from collections.abc import AsyncGenerator
 from pathlib import Path
 
 import pytest
 
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock
 
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio
 
@@ -172,6 +174,24 @@ async def _open_stream(
     assert _parse_retransmit(marker) is None
 
 
+async def _collect_while(
+    client: _UdpClient, clock: VirtualClock, seconds: float
+) -> list[bytes]:
+    """Every packet the simulator sends while ``clock`` advances by ``seconds``.
+
+    The window is measured on the clock, never on wall time: a loaded host
+    can neither stretch nor squeeze it. ``elapse`` settles the loop after
+    every timer it fires, and a loopback datagram is queued before its
+    send returns, so the client queue holds the whole window when it
+    returns.
+    """
+    await clock.elapse(seconds)
+    out: list[bytes] = []
+    while not client.queue.empty():
+        out.append(client.queue.get_nowait())
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -180,6 +200,23 @@ async def _open_stream(
 @pytest.fixture
 async def server():
     s = MockIcomRadio()
+    await s.start()
+    yield s
+    await s.stop()
+
+
+@pytest.fixture
+async def paced_server(
+    virtual_clock: VirtualClock,
+) -> AsyncGenerator[MockIcomRadio]:
+    """A simulator whose round pacing and loop timers read the virtual clock.
+
+    ``clock`` is what the silent-client repeat loop (``_civ_gap_loop``)
+    stamps its rounds with; installed as ``loop.time`` of this test's loop
+    it is also what the loop's own 0.1 s tick follows, so a round goes out
+    exactly when the test advances the clock.
+    """
+    s = MockIcomRadio(clock=virtual_clock)
     await s.start()
     yield s
     await s.stop()
@@ -255,11 +292,18 @@ async def test_lost_tracked_packet_gets_single_requests_then_fill(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timeout(60)  # a timer nobody advances would wait forever
 async def test_unfilled_gap_repeats_ranges_twice_per_round(
-    server: MockIcomRadio, client: _UdpClient
+    paced_server: MockIcomRadio, client: _UdpClient, virtual_clock: VirtualClock
 ) -> None:
     """Skipped 154-156: the radio repeats ``ranges [[154, 156]]`` twice per
-    0.1 s round, answers no CI-V data, and still answers pings."""
+    0.1 s round, answers no CI-V data, and still answers pings.
+
+    Rounds are driven by the virtual clock: the repeat loop ticks on it and
+    paces its rounds by it, so the window holds the same rounds on a loaded
+    host as on an idle one (it used to count wall-clock arrivals, and a
+    stalled loop left it with one round or half a pair)."""
+    server = paced_server
     rows = _fixture_rows("gap_never_filled")
     script = _client_side(rows)
     # The file opens the window with an idle 153 and the gap-opening
@@ -284,18 +328,19 @@ async def test_unfilled_gap_repeats_ranges_twice_per_round(
     first = [await client.recv() for _ in range(2)]
     assert all(_parse_retransmit(p) == ("ranges", expected_ranges) for p in first)
 
-    # A 0.55 s window holds the immediate pair plus ~3-5 paced fallback
-    # rounds of two (the first timer fire lands inside the pacing window):
+    # A 0.55 s window holds the immediate pair plus 3-5 paced fallback
+    # rounds of two (a tick lands inside the pacing window now and then):
     # every packet is the same ranges request, never the held echo.
-    window = await _collect(client, 0.55)
+    window = await _collect_while(client, virtual_clock, 0.55)
     assert 6 <= len(window) <= 12
     assert len(window) % 2 == 0
     assert all(_parse_retransmit(p) == ("ranges", expected_ranges) for p in window)
     assert all(p != held for p in window)
     assert server.civ_gap_open is True
+    assert server.civ_retransmit_requests == 2 + len(window)
 
-    # Pings are answered while tracked-packet processing is stalled.
-    await _collect(client, 0.2)  # drain in-flight requests
+    # Pings are answered while tracked-packet processing is stalled. No
+    # request is in flight: between clock steps the loop sends nothing.
     client.send(_ping(), server.civ_port)
     answered = False
     for _ in range(20):
