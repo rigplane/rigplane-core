@@ -83,6 +83,25 @@ Or from the submodule:
 from rigplane.runtime.session_lifecycle import RadioSessionLifecycle, LifecycleState
 ```
 
+### Start-up abort reason codes (Tier 1)
+
+| Symbol | Description |
+|--------|-------------|
+| `StartupAbortReason` | Closed `str` enum of start-up abort causes (`critical_path_unanswered`, `declared_read_refused`, `declared_read_malformed`, `declared_read_timeout`, `radio_not_ready`, `radio_not_fully_ready`). See [web.md](web.md) (start-up abort reason codes). |
+| `parse_startup_abort_reason` | Extract the code from an exit-detail string; `None` when absent or unknown. |
+
+Canonical import:
+
+```python
+from rigplane import StartupAbortReason, parse_startup_abort_reason
+```
+
+Or from the submodule:
+
+```python
+from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
+```
+
 ### Exceptions
 
 | Symbol | Description |
@@ -197,6 +216,11 @@ available directly via `from rigplane import …`.
 - `LifecycleErrorReason` — structured cause-code enum
 - `RadioPresence` — scan result dataclass
 
+**Start-up abort reason codes (from `rigplane.startup_abort`, new in MOR-4972)**
+
+- `StartupAbortReason` — closed 6-member `str` enum of abort causes
+- `parse_startup_abort_reason` — code extractor, `None` when absent/unknown
+
 **Frontend extension host API (Pro-facing)**
 
 The `frontend/src/lib/local-extensions/` module exposes a versioned host API
@@ -261,6 +285,34 @@ unobserved level requests and non-finite/out-of-range levels are refused.
 Level requests in MUTE are refused; mode changes remain available.
 Mode changes retain the UI's mute/unmute and resource-demand behavior;
 these booleans do not acknowledge radio completion.
+
+**Added in 3.6.0 (not yet released)** — absent from v3.5.1. The method below
+exists on `main` only; an extension must feature-detect it
+(`typeof host.getPanoramaSnapshot === 'function'`) and must not assume the
+v3 API number implies it.
+
+`getPanoramaSnapshot(options?)` serves a local extension (for example a Pro
+panel) that needs a picture of the panorama. It resolves to `{ blob, width, height,
+capturedAt, receiver? }`: the spectrum pane above the waterfall at their
+on-screen proportions, scaled down to `options.maxWidth` (default 1024, never
+upscaled) and encoded as `options.format` (`image/jpeg`, the default, or
+`image/png`). `capturedAt` is the ISO 8601 readback time; `receiver` is the
+receiver index the panorama shows and is omitted for audio FFT and SDR
+sources. The first mounted panorama with a visible pane is captured; a hidden
+pane is left out. The picture holds what the panes paint on their canvases —
+the spectrum trace with its grid, passband and tune marker. Overlays drawn as
+page elements (band plan, DX spots, the waterfall passband shading and status
+banners) are not in it. The promise never rejects: no visible panorama,
+invalid options, a failed readback or a failed encode resolve to `null` with a
+`console.warn` whose first argument is `panorama_snapshot.<reason>`
+(`no_panorama`, `invalid_options`, `context_lost`, `capture_failed`,
+`encode_failed`); `context_lost` means a WebGL pane lost its context, which
+would otherwise read back as a black picture. A failed capture leaves the
+live panes running. It is an on-demand picture, not a stream: call it on a
+user action or a slow timer, not per animation frame. Calls made while a
+capture with the same options is in flight share it and resolve to the same
+result object. These
+paths are exercised by `frontend/src/lib/canvas/__tests__/panorama-snapshot.test.ts`.
 
 The embedding host can supply report, language and health controls using the exported
 `LocalExtensionHostDeclaration` from `local-extensions/host-ui.ts`:
@@ -360,11 +412,12 @@ without a major version.
   (MOR-272). **Provisional until Pro ships remote access:** names and
   shapes may still change in a minor release without a deprecation cycle;
   they freeze into the normal tier-2 policy once a Pro release uses them.
-  The data-channel attach frame and its ack
+  The generic data-channel attach frame and its ack
   (`ClientChannelParams.to_attach_frame` / `from_attach_frame`,
   `ChannelAttachedAck.encode` / `from_frame`, `ChannelKind`); the K5
   data-channel set (`DATA_CHANNELS` of `DataChannelSpec`, `DataChannelLabel`:
-  `control`, `api`, `scope`, `scope-text`, `audio`, `audio-text`); the
+  `control`, `api`, `scope`, `scope-text`, `audio`, `audio-text`, `rigctl`
+  — `rigctl` is ordered, reliable and text-only); the
   answerer's ICE gathering policy (`IceServer`, `IceGatheringPolicy`,
   `GATHER_TIMEOUT_S`, `install_ice_gathering_policy`,
   `apply_ice_gathering_policy`); the answerer HTTP contract of
@@ -375,6 +428,27 @@ without a major version.
   `GET /api/v1/capabilities` (`WebRtcTransportStatus`). Canonical modules
   stay in `rigplane.web.*` (tier 3); import these names from `rigplane`.
   The server parses and builds the same wire bodies through these types.
+  The [WebRTC CAT offerer](web.md#webrtc-cat-offerer) negotiates a version with
+  `WebRtcTransportStatus.select_rigctl_version()`, uses
+  `ClientChannelParams.to_attach_frame()` with `rigctl_version` set and the
+  server's `from_rigctl_attach_frame()` codec, and waits for admission via
+  `decode_rigctl_attach_result()` before sending newline-terminated text.
+  The browser wire JSON's `data_channels` list excludes this channel.
+  Session-ended observation is opt-in through `WebRtcOffer.correlation_id`:
+  at most 128 characters from `[A-Za-z0-9._:-]`, echoed unchanged and never
+  interpreted; missing/null means no event. `WebRtcSessionEnded` and `WebRtcPath`
+  define the five-field `webrtc_session_ended` event on `/api/v1/ws`'s `events`
+  stream. `ended_at` is integer Unix seconds; `ever_connected` is sticky; the
+  producer currently uses `path="unknown"`. Delivery is best-effort: an event
+  may be dropped when the events queue is full, is never retried, and never
+  blocks teardown; there is no replay or reliable-delivery guarantee. The
+  `WebRtcSessionEndReason` values are stable public API, overriding the
+  provisional naming policy above for these reason strings:
+  `peer_failed` (peer failed), `peer_closed` (peer closed),
+  `negotiation_failed` (SDP negotiation failed), `close_requested` (single-session
+  close requested), and `all_sessions_closed` (close-all requested). Receivers
+  retain unknown future reason strings. See [the wire contract](web.md#optional-session-ended-observation)
+  and `src/rigplane/web/transport/webrtc_contract.py: WebRtcSessionEnded`.
   Also provisional: TURN selection by transport (`select_turn_url`,
   `UdpReachabilityCache`: a grant's url order carries no meaning, the one
   TURN url aiortc uses is chosen from a cached UDP reachability probe), and

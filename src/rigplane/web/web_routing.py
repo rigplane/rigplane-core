@@ -36,6 +36,8 @@ from rigplane.core.host_guard import (  # noqa: TID251
     same_origin_allowed,
 )
 
+from .api_contract import SCOPE_SUMMARY_PATH  # noqa: TID251
+
 if TYPE_CHECKING:
     from .server import WebServer  # noqa: TID251
 
@@ -789,6 +791,8 @@ async def _handle_route_tail_get(
         await server._serve_audio_analysis(writer, headers)
     elif path == "/api/v1/audio/candidates":
         await server._serve_audio_candidates(writer, headers)
+    elif path == SCOPE_SUMMARY_PATH:
+        await server._serve_scope_summary(writer, headers, reader, query or {})
     else:  # Unreachable through the table; totality if table and code drift.
         await _server_mod._send_response(writer, 404, "Not Found", b"404 Not Found", {})
 
@@ -850,6 +854,7 @@ API_ROUTE_TABLE: Final[tuple[ApiRoute, ...]] = (
     ApiRoute(("GET", "HEAD"), "/api/v1/memories", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/audio/analysis", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/audio/candidates", _handle_route_tail_get),
+    ApiRoute(("GET",), SCOPE_SUMMARY_PATH, _handle_route_tail_get),
 )
 
 

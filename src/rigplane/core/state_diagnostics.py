@@ -12,11 +12,15 @@ __all__ = [
     "StateDiagnosticEvent",
     "StateDiagnosticKind",
     "StateDiagnosticsRecorder",
+    "UNKNOWN_MODE_CODE",
     "UNKNOWN_STATUS",
 ]
 
 logger = logging.getLogger(__name__)
 UNKNOWN_STATUS = "UNKNOWN"
+# Observation quality token on a mode field whose value is ``UNKNOWN_STATUS``:
+# the radio answered with a mode code its profile does not assign.
+UNKNOWN_MODE_CODE = "unknown_mode_code"
 
 StateDiagnosticKind = Literal[
     "backend_read",

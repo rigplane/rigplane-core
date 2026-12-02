@@ -1,6 +1,6 @@
 import { writable } from 'svelte/store';
 import type { Readable } from 'svelte/store';
-import { ingressScopeFrame, parseScopeGranted, scopeGrantedGeometry, scopeMatchesSubscription } from './adapters/scope-adapter';
+import { ingressScopeFrame, parseScopeGranted, scopeGrantedGeometry, scopeMatchesSubscription, scopeSlotKey, SCOPE_FRAME_SILENCE_MS } from './adapters/scope-adapter';
 import type { ScopeIngressResult } from './adapters/scope-adapter';
 import type { ScopeGranted, ScopeSubscription } from './scope-view';
 import type { CurrentScopeContext, ScopeFrame, ScopeFreshness, ScopeGeometry, ScopeParseError } from './scope-frame';
@@ -9,6 +9,12 @@ export interface ScopeMessageSource {
   subscribe(sink: (buffer: ArrayBuffer) => void): () => void;
   close(): void;
 }
+
+export type ScopePanoramaState =
+  | Readonly<{ phase: 'live' | 'stalled' }>
+  | Readonly<{ phase: 'waiting'; geometry: ScopeGeometry }>;
+
+const SCOPE_PANORAMA_STALL_MS = 3_000;
 
 /**
  * One shared stream per source: pixels reach renderers through `subscribe`
@@ -43,7 +49,10 @@ export class ScopeStream {
   private readonly followRequests = new Map<string, { epoch: number; spanHz: number; requestSeq: number }>();
   private readonly geometryStore = writable<ScopeGeometry | null>(null);
   private geometryValue: ScopeGeometry | null = null;
-  private readonly frames = new Map<string, ScopeFrame>();
+  private readonly frames = new Map<string, { frame: ScopeFrame; geometry: ScopeGeometry; receivedAt?: number }>();
+  private readonly panoramaStates = new Map<string, ScopePanoramaState>();
+  private readonly panoramaStore = writable<ReadonlyMap<string, ScopePanoramaState>>(new Map());
+  readonly panorama: Readable<ReadonlyMap<string, ScopePanoramaState>> = { subscribe: this.panoramaStore.subscribe };
   private readonly sinks = new Map<number, (frame: ScopeFrame, slotKey: string) => void>();
   private nextSinkId = 0;
   private detach: (() => void) | null = null;
@@ -190,6 +199,9 @@ export class ScopeStream {
     this.errorStore.set(null);
     for (const old of previous) {
       if (!next.some(request => request.sourceId === old.sourceId && request.receiver === old.receiver)) {
+        const slot = scopeSlotKey(old.sourceId, old.receiver);
+        this.frames.delete(slot);
+        if (this.panoramaStates.delete(slot)) this.publishPanorama();
         this.attemptedFacts.delete(`${old.sourceId}:${old.receiver}`);
         this.publishSubscription?.(null, old);
       }
@@ -262,12 +274,12 @@ export class ScopeStream {
   }
 
   /** The controller's one binary ingress routes already-qualified frames here. */
-  ingress(ingressed: ScopeIngressResult): void {
+  ingress(ingressed: ScopeIngressResult, receivedAt?: number): void {
     if (this.disposed || this.detach === null) return;
     if (!ingressed.ok) { this.reset(); this.malformed?.(ingressed.reason); return; }
     const subscription = this.matchingSubscription(ingressed.geometry);
     if ((this.subscriptionKey !== null && subscription === null) || subscription?.maxFps === 0) return;
-    this.accept({ ...ingressed, geometry: { ...ingressed.geometry, mode: this.context.mode ?? 0 } });
+    this.accept({ ...ingressed, geometry: { ...ingressed.geometry, mode: this.context.mode ?? 0 } }, receivedAt);
   }
 
   pause(): void {
@@ -279,7 +291,7 @@ export class ScopeStream {
   get sessionEpoch(): number { return this.context.epoch; }
 
   latest(slotKey: string): ScopeFrame | null {
-    return this.frames.get(slotKey) ?? null;
+    return this.frames.get(slotKey)?.frame ?? null;
   }
 
   subscribe(sink: (frame: ScopeFrame, slotKey: string) => void): () => void {
@@ -314,7 +326,7 @@ export class ScopeStream {
   get geometryReceipt(): number { return this.geometryAccepted; }
 
   get lastFrameHasPixels(): boolean {
-    return this.geometryKey !== null && Boolean(this.frames.get(this.geometryKey)?.pixels?.length);
+    return this.geometryKey !== null && Boolean(this.latest(this.geometryKey)?.pixels?.length);
   }
 
   /** A transport-session change retires cached receipts; wire epochs remain producer-owned. */
@@ -331,6 +343,33 @@ export class ScopeStream {
     this.grantedStore.set(null);
     this.geometryKey = null;
     this.publishGeometry(null);
+    this.clearPanorama();
+  }
+
+  /** Project slot liveness and return the next deadline for the controller's shared clock. */
+  updateLiveness(now: number): number {
+    let deadline = Infinity;
+    let changed = false;
+    for (const [slot, { geometry, receivedAt }] of this.frames) {
+      if (receivedAt === undefined) continue;
+      const age = now - receivedAt;
+      if (Number.isFinite(age) && age >= 0 && age < SCOPE_FRAME_SILENCE_MS) {
+        deadline = Math.min(deadline, receivedAt + SCOPE_FRAME_SILENCE_MS);
+        continue;
+      }
+      if (slot === this.geometryKey) this.setFreshness('stale');
+      if (Number.isFinite(age) && age >= 0 && age < SCOPE_PANORAMA_STALL_MS) {
+        deadline = Math.min(deadline, receivedAt + SCOPE_PANORAMA_STALL_MS);
+        if (this.panoramaStates.get(slot)?.phase === 'waiting') continue;
+        this.panoramaStates.set(slot, { phase: 'waiting', geometry: { ...geometry, freshness: 'stale' } });
+      } else {
+        this.frames.delete(slot);
+        this.panoramaStates.set(slot, { phase: 'stalled' });
+      }
+      changed = true;
+    }
+    if (changed) this.publishPanorama();
+    return deadline;
   }
 
   /** The host liveness clock supplies stale transitions; no frame schedules a timer. */
@@ -349,14 +388,14 @@ export class ScopeStream {
     try { this.detach?.(); this.detach = null; }
     finally {
       try { if (this.ownership === 'owned') this.source.close(); }
-      finally { this.publishGeometry(null); }
+      finally { this.publishGeometry(null); this.clearPanorama(); }
     }
   }
 
-  private accept(ingressed: { frame: ScopeFrame; geometry: ScopeGeometry; slotKey: string }): void {
+  private accept(ingressed: { frame: ScopeFrame; geometry: ScopeGeometry; slotKey: string }, receivedAt?: number): void {
     const { frame, geometry, slotKey } = ingressed;
     this.accepted += 1;
-    this.frames.set(slotKey, frame);
+    this.frames.set(slotKey, { frame, geometry, receivedAt });
     if (Number.isSafeInteger(this.context.epoch) && this.context.epoch > 0
       && (this.slotFilter === null || this.slotFilter === slotKey)) {
       this.geometryAccepted = this.accepted;
@@ -373,6 +412,10 @@ export class ScopeStream {
         this.publishGeometry(geometry);
       }
     }
+    if (this.panoramaStates.get(slotKey)?.phase !== 'live') {
+      this.panoramaStates.set(slotKey, { phase: 'live' });
+      this.publishPanorama();
+    }
     for (const sink of [...this.sinks.values()]) {
       try { sink(frame, slotKey); } catch (error) { console.warn('Scope stream subscriber failed', error); }
     }
@@ -381,5 +424,15 @@ export class ScopeStream {
   private publishGeometry(geometry: ScopeGeometry | null): void {
     this.geometryValue = geometry;
     this.geometryStore.set(geometry);
+  }
+
+  private clearPanorama(): void {
+    if (this.panoramaStates.size === 0) return;
+    this.panoramaStates.clear();
+    this.publishPanorama();
+  }
+
+  private publishPanorama(): void {
+    this.panoramaStore.set(new Map(this.panoramaStates));
   }
 }

@@ -82,6 +82,11 @@ export function getFieldAvailabilityMessage(
 ): FieldStatus['message'] {
   const { availability, status } = resolveFieldAvailability(state, publicPath);
   if (availability === 'available') return undefined;
+  // MOR-4875: a control the current mode excludes names that mode through
+  // its own catalog entry, before any refusal sentence is considered.
+  if (status?.unavailableMode) {
+    return t('core.disabledReason.unavailableMode', { mode: status.unavailableMode });
+  }
   // A refusal sentence belongs to an `unavailable` row: the producer
   // contract projects a refused read as `unavailable`, and the recovered
   // row drops its message. Any other non-available row keeps the legacy
@@ -129,6 +134,10 @@ export interface RefusedFieldEntry {
  * Only `unavailable` rows with a resolvable sentence qualify — a refused
  * read is projected as `unavailable` by the producer contract, and the
  * recovered row drops its message, so it disappears here on recovery.
+ * A row the current mode excludes (`unavailableMode`, MOR-4875) is not a
+ * refused read: the status bar never listed one in the radio tooltip
+ * (`field.message && !field.unavailableMode`), so it stays out of this
+ * feed — and of the refusal line it also drives — as well.
  * Public-path aliases of one store path (e.g. `micGain` / `micGainAlias`)
  * collapse to a single entry, first path wins, mirroring the status-bar
  * tooltip loop this feeds.
@@ -138,7 +147,7 @@ export function refusedFieldEntries(state: ServerState | null): RefusedFieldEntr
   if (!fieldStatus) return [];
   const byStore = new Map<string, RefusedFieldEntry>();
   for (const [publicPath, status] of Object.entries(fieldStatus)) {
-    if (!status || status.availability !== 'unavailable') continue;
+    if (!status || status.availability !== 'unavailable' || status.unavailableMode) continue;
     const text = resolveFieldStatusMessage(status);
     if (!text?.trim()) continue;
     if (!byStore.has(status.storePath)) {

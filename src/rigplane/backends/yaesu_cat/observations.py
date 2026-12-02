@@ -17,6 +17,7 @@ from rigplane.core.acquisition_scheduler import (
 )
 from rigplane.core.exceptions import CatReplyValidationError, CommandError
 from rigplane.core.observation_adapter import ProviderObservationAdapter
+from rigplane.core.serial_health import serial_poll_timeout_evidence
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -72,6 +73,7 @@ _TX_TARGET = FieldPath.global_("tx_state", "tx_target")
 _MAIN_AF = FieldPath.receiver("main", "operator_controls", "af_level")
 _MAIN_RF = FieldPath.receiver("main", "operator_controls", "rf_gain")
 _MAIN_SQL = FieldPath.receiver("main", "operator_controls", "squelch")
+_MAIN_DCD = FieldPath.receiver("main", "operator_toggles", "dcd")
 _SUB_AF = FieldPath.receiver("sub", "operator_controls", "af_level")
 _SUB_RF = FieldPath.receiver("sub", "operator_controls", "rf_gain")
 _SUB_SQL = FieldPath.receiver("sub", "operator_controls", "squelch")
@@ -296,6 +298,8 @@ class YaesuObservationRadio(Protocol):
 
     async def read_squelch(self, receiver: int = 0) -> int: ...
 
+    async def read_dcd(self) -> bool | None: ...
+
     async def read_attenuator(self, receiver: int = 0) -> bool: ...
 
     async def read_preamp(self, band: int = 0) -> int: ...
@@ -495,7 +499,8 @@ class YaesuObservationAdapter:
                         logger.warning("Yaesu PTT error callback failed", exc_info=True)
 
             try:
-                reading = await self.radio.read_transmit_state()
+                with serial_poll_timeout_evidence(counts_for_link=False):
+                    reading = await self.radio.read_transmit_state()
             except asyncio.CancelledError:
                 raise
             except (
@@ -772,14 +777,15 @@ class YaesuObservationAdapter:
             reconnects if type(reconnects) is int else 0,
         )
         try:
-            before = await self._read_tx_func()
-            if isinstance(before, UnknownTxTarget):
-                return before
-            ok, raw_frequency = await self._safe_read(
-                "tx_target.freq",
-                lambda: self.radio.read_freq(before),
-            )
-            after = await self._read_tx_func()
+            with serial_poll_timeout_evidence(counts_for_link=False):
+                before = await self._read_tx_func()
+                if isinstance(before, UnknownTxTarget):
+                    return before
+                ok, raw_frequency = await self._safe_read(
+                    "tx_target.freq",
+                    lambda: self.radio.read_freq(before),
+                )
+                after = await self._read_tx_func()
         except CatTimeoutError:
             return UnknownTxTarget(reason="not-observed")
         current_reconnects = getattr(stats, "reconnects", 0)
@@ -820,6 +826,16 @@ class YaesuObservationAdapter:
     ) -> tuple[Observation, ...]:
         adapter = self._adapter()
         observations: list[Observation] = []
+        if self._can_poll(_MAIN_DCD) and self._available(_MAIN_DCD):
+            read_dcd = getattr(self.radio, "read_dcd", None)
+            if read_dcd is not None:
+                ok, opened = await self._safe_read(
+                    "main.dcd", read_dcd, paths=(_MAIN_DCD,), contain_timeout=True
+                )
+                if ok and isinstance(opened, bool):
+                    observations.append(
+                        adapter.observation(_MAIN_DCD, opened, native_id="get_dcd")
+                    )
         if self._has_runtime_capability("meters") and self._can_poll(_MAIN_S_METER):
             ok, raw = await self._safe_read(
                 "main.s_meter",
@@ -1019,7 +1035,11 @@ class YaesuObservationAdapter:
                         native_id="read_af_level",
                     )
                 )
-        if self._has_runtime_capability("rf_gain") and self._can_poll(_MAIN_RF):
+        if (
+            self._has_runtime_capability("rf_gain")
+            and self._can_poll(_MAIN_RF)
+            and self._available(_MAIN_RF)
+        ):
             ok, value = await self._safe_read(
                 "main.rf_gain",
                 lambda: self.radio.read_rf_gain(0),
@@ -1341,7 +1361,11 @@ class YaesuObservationAdapter:
                             native_id="read_nr_level",
                         )
                     )
-        if self._has_runtime_capability("notch") and self._can_poll(_MAIN_AUTO_NOTCH):
+        if (
+            self._has_runtime_capability("notch")
+            and self._can_poll(_MAIN_AUTO_NOTCH)
+            and self._available(_MAIN_AUTO_NOTCH)
+        ):
             ok, value = await self._safe_read(
                 "main.auto_notch",
                 lambda: self.radio.read_auto_notch(0),
@@ -1370,7 +1394,11 @@ class YaesuObservationAdapter:
                         _SUB_AUTO_NOTCH, value, native_id="read_auto_notch"
                     )
                 )
-        if self._has_runtime_capability("notch") and self._can_poll(_MAIN_MANUAL_NOTCH):
+        if (
+            self._has_runtime_capability("notch")
+            and self._can_poll(_MAIN_MANUAL_NOTCH)
+            and self._available(_MAIN_MANUAL_NOTCH)
+        ):
             ok, value = await self._safe_read(
                 "main.manual_notch",
                 lambda: self.radio.read_manual_notch(0),
@@ -1983,7 +2011,8 @@ class YaesuObservationAdapter:
         ) and scheduler.declared_read_deferred(paths, now=self.clock()):
             return False, None
         try:
-            value = await read()
+            with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                value = await read()
         except CatTimeoutError as exc:
             if count_timeout:
                 self._count_critical_read_timeouts(label, exc, paths)
@@ -2011,7 +2040,8 @@ class YaesuObservationAdapter:
             return False, None
         except CatCommandRejected:
             try:
-                value = await read()
+                with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                    value = await read()
             except CatTimeoutError as retry_exc:
                 if count_timeout:
                     self._count_critical_read_timeouts(label, retry_exc, paths)
