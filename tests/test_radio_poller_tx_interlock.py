@@ -864,7 +864,7 @@ def _catch_up_to_routed_ptt(store: StateStore, freshness: FreshnessClock) -> Non
 
 
 def connect_vfo_poller(
-    *, selected: str = "B"
+    *, selected: str = "B", freshness: FreshnessClock | None = None
 ) -> tuple[RadioPoller, ConnectVfoRadio, StateStore, FreshnessClock]:
     # MOR-4075: the store and the poller share one frozen controlled clock
     # starting at 10.0, so _observe_ptt and every snapshot share one scale
@@ -872,7 +872,11 @@ def connect_vfo_poller(
     # advance it past a reset or pull it up to a CI-V-routed stamp instead
     # of letting wall time decide freshness (see _catch_up_to_routed_ptt
     # and test_connection_reset_requires_new_rx_and_allows_one_new_select).
-    freshness = FreshnessClock(start=10.0)
+    # A suite still on the real clock that imports this helper (the
+    # web-recovery files) passes ``FreshnessClock()``: the store and the
+    # poller then read wall time, as they did before the conversion.
+    if freshness is None:
+        freshness = FreshnessClock(start=10.0)
     radio = ConnectVfoRadio(selected=selected)
     radio._state_store = StateStore(freshness_clock=freshness)  # noqa: SLF001
     store = radio.state_store
