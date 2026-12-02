@@ -150,9 +150,11 @@ export function missingLivePassband(samples: PassbandSample[], fromT: number, to
  * every binary message of the scope socket on the samples' own clock,
  * recorded before the product reads the message, and the page resumes the
  * tuple on the frame it reads. A sample still suspended after one is a
- * frame the page did not resume on, whatever a later recovery shows.
- * Returns the first sample that proves either; `undefined` when every
- * suspension was restored on the scope frame after it.
+ * frame the page did not resume on, whatever a later recovery shows; so is,
+ * under sparse sampling, a first recovered sample that follows more than one
+ * arrival, which no sample shows the tuple resumed on the first of.
+ * Returns the sample that proves either; `undefined` when every suspension
+ * was restored on the scope frame after it.
  */
 export function frameUnavailableNotRestored(
   samples: PassbandSample[], fromT: number, toT: number, frameArrivals: readonly number[],
@@ -171,6 +173,9 @@ export function frameUnavailableNotRestored(
     }
     if (suspended === undefined) continue;
     if (!sample.overlay) return suspended;
+    // Sparse sampling: more than one frame arrived before the first recovered sample, so no sample shows the
+    // tuple resumed on the frame after the suspension. It outlived one, whatever this recovery shows.
+    if (frameArrivals.filter(arrival => arrival > suspended!.t && arrival < sample.t).length > 1) return suspended;
     suspended = undefined;
   }
   return suspended;

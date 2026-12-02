@@ -176,6 +176,13 @@ describe('passband probe evidence', () => {
     // Healthy: suspended at 50, painted silent at 516, resumed by the frame that arrived at 690.
     const healthy = [sample(-10, true), suspended(50), suspended(516, 'frame'), sample(690, true, 'dom'), sample(700, true)];
     expect(frameUnavailableNotRestored(healthy, 0, 900, [690, 810])).toBeUndefined();
+    // Sparse sampling: suspended at 50, frames arrived at 600 and 720, and the next sample at 800 has already
+    // recovered. No sample shows the tuple resumed on the first frame: fails, whatever the recovery shows.
+    // Judged by the suspended samples alone, as before, this trace passed.
+    const sparse = [sample(-10, true), suspended(50), sample(800, true, 'dom')];
+    expect(frameUnavailableNotRestored(sparse, 0, 900, [600, 720])).toMatchObject({ t: 50 });
+    // One frame between the suspension and that recovery is the one it resumed on.
+    expect(frameUnavailableNotRestored(sparse, 0, 900, [600])).toBeUndefined();
     // The frames before the suspension was declared are the ones it was declared after: they demand nothing.
     expect(frameUnavailableNotRestored([suspended(50), sample(100, true)], 0, 200, [0, 45])).toBeUndefined();
     // Frames resumed at 690 while the tuple stayed frame-unavailable at 700 and 716 and the overlay came back at 800:
