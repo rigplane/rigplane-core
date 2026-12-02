@@ -1279,10 +1279,8 @@
     align-items: center;
     gap: 12px;
     padding: 4px 8px;
-    /* MOR-2551: the bar lost its backdrop blur, so it is opaque on the
-       mobile bars' theme surface (as .m-tune-step and the chip bar are) —
-       a translucent bar let the spectrum toolbar bleed through it. */
-    background: var(--v2-bg-darker, #0a0a14);
+    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone; stays dark in every theme — its text is hard-coded for a dark bar. */
+    background: rgb(0, 0, 0);
     z-index: 60;
     pointer-events: auto;
   }
