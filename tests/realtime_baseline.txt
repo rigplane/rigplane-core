@@ -619,8 +619,6 @@ tests/test_tci_adapter_tx.py::test_cancellation_loses_key_race
 tests/test_tci_adapter_tx.py::test_disconnect_while_keyed_releases
 tests/test_tci_adapter_tx.py::test_notifier_refresh_emits_external_change
 tests/test_tci_adapter_tx.py::test_tot_expiry_bounds_keyed_over
-tests/test_tci_cli_wiring.py::test_tci_wiring_end_to_end
-tests/test_tci_cli_wiring.py::test_tci_wiring_start_stop_twice
 tests/test_tci_server.py::test_accept_good_request_upgrades
 tests/test_tci_server.py::test_binary_both_ways
 tests/test_tci_server.py::test_broadcast_coalesces_within_window
