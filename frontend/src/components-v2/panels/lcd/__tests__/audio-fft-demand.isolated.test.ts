@@ -1,7 +1,7 @@
 import { scopeWire, audioScopeGoldenNames, loadAudioScopeGolden, loadAudioPassbandReplay } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
@@ -516,24 +516,31 @@ describe('MOR-4604 audio_fft consumers request the recorded passband view', () =
     return state;
   }
 
+  const isAudioFftSubscribe = (message: Record<string, unknown>) =>
+    message['type'] === 'subscribe' && message['sourceId'] === 'audio_fft';
+  const subscriptions = () => mocks.channel.sendRaw.mock.calls.map(([message]) => message).filter(isAudioFftSubscribe);
+
+  function sent(matches: (message: Record<string, unknown>) => boolean): Promise<void> {
+    if (mocks.channel.sendRaw.mock.calls.some(([message]) => matches(message))) return Promise.resolve();
+    return new Promise((resolveSent) => {
+      const waiter = (message: Record<string, unknown>) => {
+        if (!matches(message)) return;
+        mocks.sendWaiters.delete(waiter);
+        resolveSent();
+      };
+      mocks.sendWaiters.add(waiter);
+      onTestFinished(() => { mocks.sendWaiters.delete(waiter); });
+    });
+  }
+
   async function harness(widthOf: (element: Element) => number) {
-    vi.resetModules(); vi.clearAllMocks(); mocks.sendWaiters.clear();
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    });
+    vi.resetModules(); vi.clearAllMocks();
     canvasProbe.props = null; canvasProbe.pushed = [];
-    // Resolves on a send `matches` accepts, at once if it already went out:
-    // `vi.waitFor` carries a 1 s clock cap of its own that a starved runner
-    // misses while the subscription is still on its way.
-    const sent = (matches: (message: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
-      const already = mocks.channel.sendRaw.mock.calls.find(([message]) => matches(message));
-      if (already) return Promise.resolve(already[0]);
-      return new Promise((resolveSent) => {
-        const waiter = (message: Record<string, unknown>) => {
-          if (!matches(message)) return;
-          mocks.sendWaiters.delete(waiter);
-          resolveSent(message);
-        };
-        mocks.sendWaiters.add(waiter);
-      });
-    };
     // After resetModules the file-level child mock would bind a stale Svelte
     // runtime; re-register it against the fresh module graph.
     vi.doMock('../AmberAfScope.svelte', async importOriginal => importOriginal());
@@ -559,13 +566,11 @@ describe('MOR-4604 audio_fft consumers request the recorded passband view', () =
     const { runtime } = await import('$lib/runtime/frontend-runtime');
     const { setRadioState } = await import('$lib/stores/radio.svelte');
     const { setCapabilities, clearCapabilities } = await import('$lib/stores/capabilities.svelte');
+    onTestFinished(clearCapabilities);
     const cleanup = await runtime.bootstrap();
+    onTestFinished(cleanup);
     setCapabilities({ ...canonicalCapabilities, vfoScheme: 'ab' as const, vfoReadback: 'none' as const });
     expect(setRadioState(passbandState(1))).toBe(true);
-    const subscriptions = () => mocks.channel.sendRaw.mock.calls.map(([message]) => message)
-      .filter(message => message.type === 'subscribe' && message.sourceId === 'audio_fft');
-    const isAudioFftSubscribe = (message: Record<string, unknown>) =>
-      message['type'] === 'subscribe' && message['sourceId'] === 'audio_fft';
     // A drag: ten observed tuning steps, the filter unchanged.
     const drag = () => {
       for (let step = 1; step <= 10; step += 1) {
@@ -573,9 +578,7 @@ describe('MOR-4604 audio_fft consumers request the recorded passband view', () =
         svelte.flushSync();
       }
     };
-    return { svelte, runtime, subscriptions, isAudioFftSubscribe, sent, drag, setRadioState, teardown: async () => {
-      await cleanup(); clearCapabilities(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.resetModules();
-    } };
+    return { svelte, runtime, drag, setRadioState };
   }
 
   const components = {
@@ -584,65 +587,75 @@ describe('MOR-4604 audio_fft consumers request the recorded passband view', () =
     AmberCockpit: async () => (await import('../AmberCockpit.svelte')).default,
   } as const;
 
+  async function mountConsumer(svelte: typeof import('svelte'), name: keyof typeof components) {
+    const target = document.createElement('div');
+    document.body.append(target);
+    onTestFinished(() => target.remove());
+    const component = svelte.mount(await components[name](), { target });
+    onTestFinished(() => svelte.unmount(component));
+  }
+
   /** `toEqual` as a predicate, to await one particular send. */
   function carries(message: Record<string, unknown>, expected: Record<string, unknown>): boolean {
     try { expect(message).toEqual(expected); return true; } catch { return false; }
   }
 
+  async function expectLatestAudioFftSubscription(expected: Record<string, unknown>) {
+    await sent(message => isAudioFftSubscribe(message) && carries(message, expected));
+    expect(subscriptions().at(-1)).toEqual(expected);
+  }
+
+  it('rejects a conflicting subscription sent after the recorded request', async () => {
+    mocks.channel.sendRaw.mockClear();
+    const expected = replay.case.subscribe;
+    const conflicting = { ...expected, width: 400 };
+    mocks.channel.sendRaw(expected);
+    mocks.channel.sendRaw(conflicting);
+
+    await expect(expectLatestAudioFftSubscription(expected)).rejects.toMatchObject({ actual: conflicting, expected });
+  });
+
   it.each(Object.keys(components) as (keyof typeof components)[])('%s alone sends the recorded passband request and none while tuning', async name => {
-    const { svelte, subscriptions, isAudioFftSubscribe, sent, drag, teardown } = await harness(() => 400);
-    const target = document.createElement('div'); document.body.append(target);
-    const component = svelte.mount(await components[name](), { target });
-    try {
-      svelte.flushSync(); await Promise.resolve(); svelte.flushSync();
-      await sent(isAudioFftSubscribe);
-      const { width: _sent, ...sentView } = subscriptions().at(-1)!;
-      const { width: _recorded, ...recorded } = replay.case.subscribe;
-      expect(sentView).toEqual(recorded);
-      // The server moves the passband window with the VFO: a drag publishes
-      // no new demand.
-      const before = subscriptions().length;
-      drag(); await Promise.resolve(); svelte.flushSync();
-      expect(subscriptions()).toHaveLength(before);
-    } finally {
-      await svelte.unmount(component); target.remove(); await teardown();
-    }
+    const { svelte, drag } = await harness(() => 400);
+    await mountConsumer(svelte, name);
+    svelte.flushSync(); await Promise.resolve(); svelte.flushSync();
+    await sent(isAudioFftSubscribe);
+    const { width: _sent, ...sentView } = subscriptions().at(-1)!;
+    const { width: _recorded, ...recorded } = replay.case.subscribe;
+    expect(sentView).toEqual(recorded);
+    // The server moves the passband window with the VFO: a drag publishes
+    // no new demand.
+    const before = subscriptions().length;
+    drag(); await Promise.resolve(); svelte.flushSync();
+    expect(subscriptions()).toHaveLength(before);
   });
 
   it('the wider cockpit beside the sidebar Audio Scope keeps the passband grant at native resolution', async () => {
     // LcdLayout mounts both; the cockpit strip is the wider surface.
-    const { svelte, runtime, subscriptions, isAudioFftSubscribe, sent, drag, setRadioState, teardown } = await harness(
+    const { svelte, runtime, drag, setRadioState } = await harness(
       element => element.closest('.audio-spectrum-panel') ? 400 : 800);
-    const targets = [document.createElement('div'), document.createElement('div')];
-    for (const target of targets) document.body.append(target);
-    const cockpit = svelte.mount(await components.AmberCockpit(), { target: targets[0]! });
-    const sidebar = svelte.mount(await components.AudioSpectrumPanel(), { target: targets[1]! });
-    try {
-      svelte.flushSync(); await Promise.resolve(); svelte.flushSync();
-      // The widest surface's width with the shared view: exactly the recorded request.
-      await sent(message => isAudioFftSubscribe(message) && carries(message, replay.case.subscribe));
-      const settled = subscriptions().length;
-      drag(); await Promise.resolve(); svelte.flushSync();
-      expect(subscriptions()).toHaveLength(settled);
-      expect(setRadioState(passbandState(20))).toBe(true); svelte.flushSync();
-      for (const message of replay.messages) {
-        mocks.channel.message(message as unknown as import('$lib/types/protocol').WsIncoming);
-      }
-      mocks.channel.fire(frame.slice(0)); svelte.flushSync();
-      const finalGrant = replay.messages.at(-1)!;
-      const pixels = canvasProbe.pushed.at(-1);
-      expect(pixels).toHaveLength(finalGrant['width'] as number);
-      const projection = canvasProbe.props?.projection;
-      expect(projection).toBeTruthy();
-      const geometry = runtime.scope.stream('audio_fft').latest('audio_fft:*');
-      expect(geometry?.pixels).toBe(pixels);
-      // Bins the sidebar trapezoid reads across the drawn passband: at least
-      // half of the ~226 columns a 400-px Audio Scope draws it over.
-      expect(pixels!.length * replay.case.filterWidthHz * Math.abs(projection!.perHz)).toBeGreaterThanOrEqual(113);
-    } finally {
-      await svelte.unmount(sidebar); await svelte.unmount(cockpit);
-      for (const target of targets) target.remove();
-      await teardown();
+    await mountConsumer(svelte, 'AmberCockpit');
+    await mountConsumer(svelte, 'AudioSpectrumPanel');
+    svelte.flushSync(); await Promise.resolve(); svelte.flushSync();
+    // The widest surface's width with the shared view: exactly the recorded request.
+    await expectLatestAudioFftSubscription(replay.case.subscribe);
+    const settled = subscriptions().length;
+    drag(); await Promise.resolve(); svelte.flushSync();
+    expect(subscriptions()).toHaveLength(settled);
+    expect(setRadioState(passbandState(20))).toBe(true); svelte.flushSync();
+    for (const message of replay.messages) {
+      mocks.channel.message(message as unknown as import('$lib/types/protocol').WsIncoming);
     }
+    mocks.channel.fire(frame.slice(0)); svelte.flushSync();
+    const finalGrant = replay.messages.at(-1)!;
+    const pixels = canvasProbe.pushed.at(-1);
+    expect(pixels).toHaveLength(finalGrant['width'] as number);
+    const projection = canvasProbe.props?.projection;
+    expect(projection).toBeTruthy();
+    const geometry = runtime.scope.stream('audio_fft').latest('audio_fft:*');
+    expect(geometry?.pixels).toBe(pixels);
+    // Bins the sidebar trapezoid reads across the drawn passband: at least
+    // half of the ~226 columns a 400-px Audio Scope draws it over.
+    expect(pixels!.length * replay.case.filterWidthHz * Math.abs(projection!.perHz)).toBeGreaterThanOrEqual(113);
   });
 });

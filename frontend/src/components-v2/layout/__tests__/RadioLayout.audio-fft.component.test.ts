@@ -3,7 +3,7 @@ import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
 import { loadAudioPassbandReplay, scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { audioSpectrumTraceSample } from '../../panels/audio-scope/audio-spectrum-renderer';
 import { audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { get } from 'svelte/store';
 import { ScopeController } from '$lib/runtime/scope-controller.svelte';
@@ -56,16 +56,16 @@ function channel() {
     for (const waiter of waiters) waiter(message);
     return true;
   });
-  const sent = (matches: (message: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
-    const already = sendRaw.mock.calls.find(([message]) => matches(message));
-    if (already) return Promise.resolve(already[0]);
+  const sent = (matches: (message: Record<string, unknown>) => boolean): Promise<void> => {
+    if (sendRaw.mock.calls.some(([message]) => matches(message))) return Promise.resolve();
     return new Promise((resolveSent) => {
       const waiter = (message: Record<string, unknown>) => {
         if (!matches(message)) return;
         waiters.delete(waiter);
-        resolveSent(message);
+        resolveSent();
       };
       waiters.add(waiter);
+      onTestFinished(() => { waiters.delete(waiter); });
     });
   };
   return {
@@ -528,6 +528,27 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
 describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOUT_MOUNT_TIMEOUT_MS }, () => {
   const TRACE_STYLE = 'rgba(0, 220, 220, 0.9)';
 
+  async function expectLatestAudioFftSubscription(expected: Record<string, unknown>) {
+    const isAudioFftSubscribe = (message: Record<string, unknown>) =>
+      message['type'] === 'subscribe' && message['sourceId'] === 'audio_fft';
+    const subscriptions = () => audio.sendRaw.mock.calls.map(([message]) => message).filter(isAudioFftSubscribe);
+
+    await audio.sent(message => isAudioFftSubscribe(message) && carries(message, expected));
+    expect(subscriptions().at(-1)).toEqual(expected);
+  }
+
+  it('rejects a conflicting subscription sent after the recorded request', async () => {
+    const { replay } = loadAudioPassbandReplay('usb-tone');
+    const expected = replay.case.subscribe;
+    const conflicting = { ...expected, width: 400 };
+
+    const check = expectLatestAudioFftSubscription(expected);
+    audio.sendRaw(expected);
+    audio.sendRaw(conflicting);
+
+    await expect(check).rejects.toMatchObject({ actual: conflicting, expected });
+  });
+
   function audioCapture() {
     let style = '';
     let path: [number, number][] = [];
@@ -577,12 +598,10 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
     mountPanel();
     expect(target.querySelector('.content-center .spectrum-panel')).not.toBeNull();
     expect(target.querySelector('.audio-spectrum-panel')).not.toBeNull();
-    const isAudioFftSubscribe = (message: Record<string, unknown>) =>
-      message['type'] === 'subscribe' && message['sourceId'] === 'audio_fft';
     // The widest surface's width, the shared passband view: exactly the
     // document the server replay was produced from. The send comes after the
     // mount's async hops, so it is awaited, not polled for.
-    await audio.sent((message) => isAudioFftSubscribe(message) && carries(message, replay.case.subscribe));
+    await expectLatestAudioFftSubscription(replay.case.subscribe);
 
     for (const message of replay.messages) audio.fireMessage(message);
     const stream = scope.stream('audio_fft');

@@ -12,7 +12,7 @@
 // @vitest-environment node
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createVitest } from 'vitest/node';
 
 import {
@@ -28,6 +28,7 @@ import {
 
 const FRONTEND = fileURLToPath(new URL('../..', import.meta.url));
 const HOST_CPUS = 32;
+const realConfig = { watch: false, root: FRONTEND, config: resolve(FRONTEND, 'vite.config.ts') };
 
 /** A file view of an uncapped runner container: every cgroup file is missing. */
 const uncapped = (): ((path: string) => string) => {
@@ -121,27 +122,48 @@ describe('vitest worker pool (MOR-2830, MOR-5212)', () => {
     expect(cappedMaxWorkers(cpuMax('300000 100000'), HOST_CPUS)).toBe(pool(cpuMax('300000 100000')));
   });
 
-  // The helpers above are only what vite.config.ts asks for. This resolves the
-  // real config the way `vitest run` does (createVitest is what its CLI calls)
-  // and reads what the scheduler reads: a project's own `maxWorkers`, else the
-  // root's (resolveMaxWorkers in Vitest's pool).
-  it('lets --maxWorkers reach both projects even where the config file sets a pool', async () => {
-    // On a runner vite.config.ts sets `test.maxWorkers`; make it do so here.
-    vi.stubEnv('CI', 'true');
-    expect(vitestMaxWorkers()).toBeDefined();
-    const ctx = await createVitest('test', {
-      watch: false, root: FRONTEND, config: resolve(FRONTEND, 'vite.config.ts'), maxWorkers: 1,
+  describe('resolved vite.config.ts in CI', () => {
+    beforeEach(() => {
+      vi.stubEnv('CI', 'true');
+      vi.stubEnv('VITEST_MAX_WORKERS', undefined);
     });
-    try {
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    // Vitest's pool reads the project's maxWorkers first, then the root's.
+    function expectProjectBudgets(ctx: Awaited<ReturnType<typeof createVitest>>, budget: number) {
+      expect(ctx.projects.map(project => [
+        project.name, project.config.maxWorkers ?? ctx.config.maxWorkers,
+      ])).toEqual([['fast', budget], ['isolated', budget]]);
+    }
+
+    it('sets the root and both projects to the CI budget without an override', async ({ onTestFinished }) => {
+      const budget = cappedMaxWorkers();
+      const ctx = await createVitest('test', realConfig);
+      onTestFinished(() => ctx.close());
+
+      expect(ctx.config.maxWorkers).toBe(budget);
+      expectProjectBudgets(ctx, budget);
+    });
+
+    it('lets --maxWorkers reach both projects through the root', async ({ onTestFinished }) => {
+      const ctx = await createVitest('test', { ...realConfig, maxWorkers: 1 });
+      onTestFinished(() => ctx.close());
+
       expect(ctx.config.maxWorkers).toBe(1);
-      expect(ctx.projects.map(project => project.name)).toEqual(['fast', 'isolated']);
+      expectProjectBudgets(ctx, 1);
       for (const project of ctx.projects) {
         expect(project.config.maxWorkers).toBeUndefined();
-        expect(project.config.maxWorkers ?? ctx.config.maxWorkers).toBe(1);
       }
-    } finally {
-      await ctx.close();
-      vi.unstubAllEnvs();
-    }
+    });
+
+    it('applies VITEST_MAX_WORKERS to the root and both projects', async ({ onTestFinished }) => {
+      vi.stubEnv('VITEST_MAX_WORKERS', '1');
+      const ctx = await createVitest('test', realConfig);
+      onTestFinished(() => ctx.close());
+
+      expect(ctx.config.maxWorkers).toBe(1);
+      expect(ctx.projects.map(project => [project.name, project.config.maxWorkers]))
+        .toEqual([['fast', 1], ['isolated', 1]]);
+    });
   });
 });

@@ -180,20 +180,6 @@ pre_push_related_tests() {
     pre_push_run_tests $files
 }
 
-# The pre-push run is capped like a CI job even off CI (MOR-2830), with the one
-# pool budget every vitest run gets: frontend/vitest.workers.ts computes
-# min(CPUs this host may use, CI_WORKER_BUDGET) for vite.config.ts, and the
-# same module is asked here, so a host allotted 2 CPUs runs 2 workers. Off CI
-# the config leaves the pool at Vitest's default, hence the flag. Reading the
-# .ts module directly needs Node 22.18+ (type stripping); anything else fails
-# the step rather than running the suite uncapped.
-pre_push_frontend_tests() {
-    local workers
-    workers="$(frontend_in node -e "import('./vitest.workers.ts').then(m => console.log(m.cappedMaxWorkers()))")" || return 1
-    [[ $workers =~ ^[1-9][0-9]*$ ]] || { echo "no vitest worker budget from frontend/vitest.workers.ts (got '$workers')" >&2; return 1; }
-    frontend_in npx vitest run --maxWorkers="$workers"
-}
-
 # node_modules is kept between runs and marked with the hash of the two files `npm ci` reads
 # (package.json AND package-lock.json: CI's `npm ci` rejects a manifest the lockfile does not
 # cover, so a dependency added to package.json alone must force a fresh install here too).
@@ -235,7 +221,7 @@ pre_push_on_host() {
         run_step "Frontend lint"             frontend_in npm run lint
         run_step "Frontend i18n check"       frontend_in npm run i18n:check
         run_step "Frontend svelte-check"     frontend_in npm run check
-        run_step "Frontend unit tests"       pre_push_frontend_tests
+        run_step "Frontend unit tests"       frontend_in npx vitest run --maxWorkers=4
         run_step "Frontend build"            frontend_in npm run build
     fi
     if [[ $FAILED -eq 1 ]]; then echo "PRE-PUSH-HOST: FAIL"; else echo "PRE-PUSH-HOST: PASS"; fi
