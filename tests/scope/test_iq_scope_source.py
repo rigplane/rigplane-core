@@ -61,6 +61,8 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
         provider.pump(1)
         source.producer.process_pending()
         assert frames[-1].coverage == Coverage(22_064_000, 22_112_000)
+        assert frames[-1].db_floor < 0
+        assert frames[-1].db_per_pixel is not None and frames[-1].db_per_pixel > 0
         assert (
             abs(np.argmax(np.frombuffer(frames[-1].pixels, dtype=np.uint8)) - peak) <= 1
         )
@@ -126,9 +128,13 @@ async def test_early_tx_deadline_callback_waits_without_spinning(
         await source.start()
         try:
             source.on_radio_state(None, False)
-            # Settle inside the early-fire window with the hold still 4 ms out.
-            # The callback must run once and leave a retry pending.
-            await clock.elapse(TX_HOLD_S - 0.004)
+            # Jump (firing no timers) to 4 ms before the hold ends, then
+            # settle so the real loop callback runs: the deadline timer sits
+            # inside the 10 ms early-fire window, so it fires exactly once
+            # here and must leave a retry pending. No sleep, no looser
+            # bound — the margins are unchanged.
+            clock.advance(TX_HOLD_S - 0.004)
+            await clock.elapse(0)
             tick.assert_called_once_with()
             assert source.tx_frozen
             assert source._timer is not None

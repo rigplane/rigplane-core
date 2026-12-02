@@ -271,6 +271,50 @@ async def test_force_receive_cancels_and_joins_inflight_on_without_poison() -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "operation", [ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON]
+)
+async def test_force_receive_does_not_repeat_for_drained_provider(
+    virtual_clock: VirtualClock,
+    operation: ActuationOperation,
+) -> None:
+    actuator = FakeActuator()
+    started, release = asyncio.Event(), asyncio.Event()
+    actuator.actions[operation] = blocking_action(started, release)
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    on = effect(operation)
+    force = effect(ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="off")
+    # Deadlines come from the virtual clock, not the shared ``settle`` helper:
+    # the helper reads the real clock, which the realtime guard refuses in a
+    # test outside the shrink-only baseline. Same 1 s bound, virtual time.
+    deadline = virtual_clock() + 1
+    on_task = asyncio.create_task(lane.settle(on, deadline_monotonic=deadline))
+    forced_task = None
+    try:
+        await virtual_clock.elapse(0)
+        assert started.is_set()
+        provider = lane._claims[(on.token, on.operation)].provider
+        assert provider is not None
+        forced_task = asyncio.create_task(
+            lane.settle(force, deadline_monotonic=deadline)
+        )
+        await virtual_clock.elapse(0)
+        assert provider.cancelled()
+        forced = await forced_task
+        assert forced.result is ActuationResult.ACCEPTED
+        assert (await on_task).result is ActuationResult.UNCERTAIN
+        assert actuator.calls == [(on.token, operation), (force.token, force.operation)]
+    finally:
+        release.set()
+        tasks = [on_task] if forced_task is None else [on_task, forced_task]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if lane._isolation is not None:
+            await lane._isolation[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "mode", ["success", "failure", "already_isolated", "deadline", "cancel"]
 )
 async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> None:

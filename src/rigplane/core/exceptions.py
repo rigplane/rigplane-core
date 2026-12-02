@@ -1,5 +1,12 @@
 """Custom exception hierarchy for rigplane."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .serial_open import SerialOpenOsError
+
 __all__ = [
     "RigplaneError",
     "ConnectionError",
@@ -29,6 +36,8 @@ class RigplaneError(Exception):
 
 class ConnectionError(RigplaneError):
     """Raised when a connection to the radio fails or is lost."""
+
+    serial_open_os_error: SerialOpenOsError | None = None
 
 
 class RadioSessionHeldError(ConnectionError):

@@ -271,6 +271,9 @@ class IqFftSource:
             Coverage(frame.start_freq_hz, frame.end_freq_hz),
             frame.pixels or None,
             frame.out_of_range or not self.frequency_in_range,
+            mode="free",
+            db_per_pixel=frame.db_per_pixel,
+            db_floor=frame.db_floor,
         )
         for callback in tuple(self._callbacks):
             callback(native)

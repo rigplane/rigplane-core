@@ -53,6 +53,9 @@ const SERVER_RX_DEVICE_REASONS = new Set([
 // MOR-4030 case C: another program holds the radio's codec exclusively, so
 // neither the exclusive open nor the shared fallback could start RX.
 const SERVER_RX_DEVICE_IN_USE = 'device_in_use';
+// P22: Windows refused the open with E_ACCESSDENIED — another program
+// holds the endpoint or the microphone privacy toggle blocks it.
+const SERVER_RX_ACCESS_DENIED = 'device_access_denied';
 // The server names the holding program by its executable FILE name only. Show
 // it only when it still looks like one (no path, no control characters, short).
 const HOLDER_PROGRAM_NAME = /^[^\\/\u0000-\u001f\u007f]{1,64}$/;
@@ -157,6 +160,7 @@ class AudioManager {
   // lib/audio must not import it directly (radio-authority/structural-boundary).
   private _operatorNotifier: OperatorNotifier | null = null;
   private _lastRxResumeError: string | null = null;
+  private _attachFailureNotified = false;
   private controller: AudioControllerBinding | null = null;
   private txControllerEpoch = 0;
   // MOR-4591: true from a PTT press until stopTx (or a failed start).
@@ -541,9 +545,12 @@ class AudioManager {
       ? { protocols, role: controller.role() }
       : undefined);
 
+    let opened = false;
     ws.onOpen(() => {
       if (protocols.length > 0
         && (this.ws !== ws || this.controller?.current(epoch) !== true || ws.attachedProtocol !== protocols[0])) { ws.close(); return; }
+      opened = true;
+      this._attachFailureNotified = false;
       this.backoff = BACKOFF_MIN;
       setAudioConnected(true);
       // The link is back under live demand: a fault latched while it was
@@ -606,6 +613,15 @@ class AudioManager {
       this._clearStatsTimer();
       this.ws = null;
       setAudioConnected(false);
+      if (!opened && !this._attachFailureNotified && (this._rxEnabled || this._txEnabled)
+        && (protocols.length === 0 || this.controller?.current(epoch) === true)) {
+        this._attachFailureNotified = true;
+        this._operatorNotifier?.(
+          'error',
+          "Couldn't connect to station audio. Try reconnecting; if it repeats, send a support report from the station.",
+          'audioAttachFailed',
+        );
+      }
       // MOR-3535: session-attached TX audio is pinned to its session — a
       // socket that dies together with the session never resumes on its own.
       // A start still awaiting its audio_tx_format acknowledgement fails on
@@ -706,6 +722,17 @@ class AudioManager {
               'rxAudioDeviceInUse',
             );
           }
+        } else if (msg.reason === 'audio_library_missing') {
+          const reason = 'Audio library missing on the station computer. On Debian or Raspberry Pi OS, run sudo apt install libportaudio2, then restart RigPlane.';
+          this._operatorNotifier?.(
+            'error', reason, 'rxAudioStartFailed', { reason },
+          );
+        } else if (msg.reason === SERVER_RX_ACCESS_DENIED) {
+          this._operatorNotifier?.(
+            'error',
+            'Another program is using the radio\'s audio device, or Windows privacy settings block access to it. Close the other program or allow microphone access, then reconnect.',
+            'rxAudioAccessDenied',
+          );
         } else {
           this._operatorNotifier?.('error', 'Radio audio capture could not start.', 'rxAudioStartFailed');
         }
@@ -928,6 +955,7 @@ class AudioManager {
 
   private maybeDisconnect(): void {
     if (!this._rxEnabled && !this._txEnabled) {
+      this._attachFailureNotified = false;
       this.close();
       this.notify();
     }

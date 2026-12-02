@@ -175,7 +175,8 @@ never ships to users.
 
 ## What CI checks
 
-The pull-request lint will report (RP-ML-013A wires the exact CI surface;
+The pull-request lint reports (RP-ML-013A wires the exact CI surface;
+`quick.yml` runs `npm run i18n:check`, i.e. `frontend/scripts/i18n-check.mjs`;
 the rules below are the contract):
 
 - Invalid JSON.
@@ -218,21 +219,22 @@ translator will recognize when they open the app:
   prompt copy, retry messages).
 - `core.mobile.*` — mobile bottom-sheet titles and the chip bar that
   switches between mobile sections.
-- `core.connection.*` — connection and power overlays ("Radio is
+- `core.overlay.*` — connection and power overlays ("Radio is
   powered off", "Scope disconnected — reconnecting…", "Audio link lost
   — reconnecting…").
 - `common.action.*` — reusable button labels (`Close`, `Retry`,
   `Cancel`) shared across surfaces.
 - `glossary.*` — radio terms that have a community-standard rendering
   per locale (`callsign`, `squelch`, `bandPlan` …). See the Glossary
-  tokens section above; per-locale conventions are recorded in the
-  strategy glossary §2.D.
-- `a11y.*` — screen-reader-only labels. Rare in Core today, documented
-  for completeness so new keys land in a predictable namespace.
+  tokens section above.
+- Screen-reader labels live alongside the component keys they describe
+  (e.g. `core.statusbar.skin.srLabel`); there is no separate `a11y.*`
+  namespace in the released catalogs.
 
 The full per-component map (with file/line references) lives in
-`docs/i18n/core-string-inventory.md`. Translators do not need to read
-it, but if you are trying to figure out *where in the UI* a key
+`docs/i18n/core-string-inventory.md` in the repository. It is a working
+inventory and is not published on the docs site. Translators do not need
+to read it, but if you are trying to figure out *where in the UI* a key
 renders, that is the document to grep.
 
 ## How to pick a locale tag
@@ -277,9 +279,12 @@ Two of the most common failures, with example output:
 Missing or unknown key:
 
 ```
-ERROR  frontend/src/lib/i18n/locales/de-DE.json
-  Unknown key not present in en-US.json:
-    core.statusbar.connection.connectingTo  (line 14)
+i18n-check: 1 problem(s)
+
+  frontend/src/lib/i18n/locales/de-DE.json
+    Unknown key `core.statusbar.connection.conectingTo`. The English source `en-US.json` does not define this key.
+    If you intended to add a new key, add it to en-US.json first (see frontend/src/lib/i18n/CONTRIBUTING.md).
+    If it is a typo, fix the spelling so it matches the en-US key exactly.
 ```
 
 Usually means a typo in the key — copy the exact key from `en-US.json`.
@@ -287,10 +292,14 @@ Usually means a typo in the key — copy the exact key from `en-US.json`.
 Broken placeholder:
 
 ```
-ERROR  frontend/src/lib/i18n/locales/de-DE.json
-  Placeholder mismatch for key core.statusbar.connection.connectingTo:
-    en-US uses {radio}, {transport}
-    de-DE uses {radio} only
+i18n-check: 1 problem(s)
+
+  frontend/src/lib/i18n/locales/de-DE.json
+    Placeholder mismatch for key `core.statusbar.connection.connectingTo`: missing placeholder(s) `{transport}`.
+    English source: "Connecting to {radio} on {transport}…"
+    Your translation: "Connecting to {radio}…"
+    Every placeholder in the English source must appear in your translation,
+    and no new placeholders may be introduced. See frontend/src/lib/i18n/CONTRIBUTING.md.
 ```
 
 Means your translation dropped `{transport}` (or renamed it). Every
@@ -319,10 +328,10 @@ A few things that came up during the Russian pilot translation
   back to `.other`; do not invent new plural-form keys to work around
   it (lint will reject them as "unknown key"). For now, phrase
   `.other` so it reads naturally for all non-`.one` counts.
-- **Server-rendered toasts use reason codes.** The Python server emits
-  a stable code (e.g. `core.toast.radio_connected`); the user-visible
-  message is the catalog value for that key. You translate the catalog
-  value, not the code.
+- **Server-rendered toasts use reason codes.** The Python server emits the
+  wire code `radioConnected`. The corresponding catalog key is
+  `core.toast.radioConnected`. Translate the catalog value to change the
+  user-visible message.
 - **Glossary nouns vs. radio abbreviations.** Some everyday radio
   nouns (`callsign`, `squelch`, `band plan`) have a locale-community
   word that is preferred over the English term in prose — those live
@@ -359,25 +368,7 @@ When in doubt, leave it alone and ask in the PR description — over-
 translating an abbreviation is harder to spot in review than missing
 prose.
 
-## Companion docs
-
-These live alongside this guide:
-
-- [Core string inventory](./core-string-inventory.md) — exhaustive map of
-  every translatable string by UI surface (status bar, settings, dialogs,
-  panels, mobile sheets, accessibility, etc.) with file/line refs. Useful
-  when you want to know "where will this catalog key actually show up?"
-- [Locale preference contract](./locale-contract.md) — how Core and
-  embedded Pro coordinate the active locale (URL query parameter,
-  `localStorage` envelope, precedence rules). Translators rarely need
-  this, but UI developers integrating new surfaces do.
-- [Faceplate locale-invariance policy](./faceplate-locale-invariance.md) —
-  the full rule for instrument/faceplate terms (mode names, SPLIT, RIT/XIT,
-  AGC/NB/NR, VFO A/B, TX/RX, band names, ON/OFF and other value words):
-  they render identically in every locale, matching en-US verbatim.
-
-The strategy-level glossary (which terms are translatable, plural rules,
-per-locale §2.D reserved terms for `ja-JP` and `ru-RU`, etc.) lives at
-`rigplane-strategy/docs/i18n/glossary-and-policy.md` — a private repo,
-not on the published docs site. The relevant rules are mirrored in this
-guide; you do not need to read the strategy doc.
+The faceplate rule in short: instrument/faceplate terms (mode names,
+SPLIT, RIT/XIT, AGC/NB/NR, VFO A/B, TX/RX, band names, ON/OFF and other
+value words) render identically in every locale, matching en-US verbatim.
+The relevant glossary rules are mirrored in this guide.

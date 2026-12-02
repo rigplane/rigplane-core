@@ -88,6 +88,8 @@ it('replays the FTX-1 mic-gain refusal and recovery into the desktop controls', 
     expect(title()?.split('\n')).toEqual(expectedLines);
 
     replay(micGainRecovered);
+    expect(micGainRecovered.data.fieldStatus['sub.autoNotch']?.unavailableMode).toBeTruthy();
+    expect(micGainRecovered.data.fieldStatus['sub.autoNotch']?.message).toBeTruthy();
     expect(title()).toBe(summary);
     expect(slider()?.getAttribute('aria-disabled')).toBe('false');
     expect(target.querySelector<HTMLElement>('[data-testid="tx-aux-micGain"]')?.title).not.toContain(refusal.message);

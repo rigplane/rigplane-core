@@ -14,7 +14,7 @@ Client                                          Radio
   │──── Are You There (0x03) ────────────────────>│
   │<─── I Am Here (0x04) ─────────────────────────│
   │──── Are You Ready (0x06) ────────────────────>│
-  │<─── I Am Ready (0x06) ────────────────────────│
+  │<─── I Am Ready (0x06, optional) ───────────────│
   │                                               │
   │──── Login (0x80 bytes) ──────────────────────>│
   │<─── Auth Response (0x60 bytes) ───────────────│
@@ -37,6 +37,8 @@ Client                                          Radio
 ## Phase 1: Discovery
 
 The client sends **"Are You There"** (type `0x03`) packets until the radio responds with **"I Am Here"** (type `0x04`). This exchange establishes the radio's connection ID.
+
+The client then sends **"Are You Ready"** (type `0x06`) and waits briefly for the echo. Some radios never send an explicit reply: the transport proceeds after the bounded wait either way.
 
 ```python
 # Automatic — handled by IcomTransport.connect()
@@ -104,11 +106,21 @@ The library also handles:
 
 ## Disconnection
 
-Clean disconnect sends:
+Clean disconnect, from a connected session, does the following in order:
 
-1. **OpenClose(close)** on the CI-V port
-2. **Disconnect** control packet on the control port
-3. UDP sockets are closed
+1. **Audio is closed first**: the audio stream's RX and TX are stopped, `OpenClose(close)` is sent on the audio port, and the audio transport is disconnected.
+2. **`OpenClose(close)` on the CI-V port**; the CI-V tasks are stopped and the CI-V transport is disconnected.
+3. **Token remove on the control port** (best effort): the remove is sent even when the disconnect itself is being cancelled, and an error is only logged.
+4. The control transport sends its **Disconnect** packet — which makes the radio forget this session — and the UDP sockets are closed.
+
+A stop that fails in step 2 does not skip the rest: the remaining stops, the token remove and the control disconnect still run, and the first error is raised afterwards.
+
+During session release, `ControlPhaseRuntime.release()` tears down the audio
+and CI-V paths first. If both the control transport and a token are present,
+it attempts a **token-remove** even for a partially claimed session — one
+whose start-up stopped before it completed. The
+send is best-effort: errors are suppressed and the control transport is
+closed afterward.
 
 ```python
 # Automatic with context manager

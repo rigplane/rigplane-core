@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
+import { getLocale, setLocale } from '$lib/i18n';
 import { txStatusColor } from '../tx-utils';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
@@ -641,6 +642,30 @@ describe('PTT via the App TX controller (MOR-1011)', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', lastError: null });
     flushSync();
     expect(t.querySelector('[data-testid="tx-fault"]')).toBeNull();
+  });
+
+  // MOR-4978 round 4: the badge reads the operator sentence for a named
+  // cut — never the bare wire code — in every locale. Kill-mutation:
+  // render `TX FAULT: {fault}` instead of `faultMessage(txState)`.
+  it.each([
+    ['en-US', 'Transmit stopped: the time-out timer was reached.'],
+    ['ru-RU', 'Передача остановлена: сработал таймер ограничения времени.'],
+    ['ja-JP', '送信が停止しました: タイムアウトタイマーが作動しました。'],
+  ] as const)('renders the TOT cut notice, never the raw code, in %s', (locale, message) => {
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      tx.emitServerSnapshot({ lastError: 'tot_expired' });
+      const t = mountPanel();
+      const fault = t.querySelector('[data-testid="tx-fault"]') as HTMLElement;
+      expect(fault.textContent).toBe(message);
+      expect(fault.textContent).not.toContain('tot_expired');
+      expect(fault.getAttribute('data-fault')).toBe('tot_expired');
+    } finally {
+      setLocale(previous);
+      tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', lastError: null });
+      flushSync();
+    }
   });
 
   it('takes RF state only from fresh canonical authority', () => {

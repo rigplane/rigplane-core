@@ -30,6 +30,7 @@ from rigplane.core.command_dispatch import (
 from rigplane.core.state_pipeline_contracts import CommandIntent, FieldPath
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rig_loader import load_rig
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
@@ -94,8 +95,11 @@ def _server(radio: object) -> WebServer:
     return server
 
 
-async def _drain_yaesu(server: WebServer, radio: object) -> None:
-    await server.command_queue.wait(timeout=1.0)
+async def _drain_yaesu(server: WebServer, radio: object, clock: VirtualClock) -> None:
+    # The request above runs on this same loop: settle it on virtual time so
+    # the entry is queued before draining, instead of waiting out a real
+    # 1 s queue timeout.
+    await clock.elapse(0)
     poller = YaesuCatPoller.__new__(YaesuCatPoller)
     poller._radio = radio  # type: ignore[attr-defined]
     poller._managed_tx_authority = None  # noqa: SLF001
@@ -113,8 +117,11 @@ async def _drain_yaesu(server: WebServer, radio: object) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("surface", ["http", "ws"])
-async def test_success_waits_for_real_yaesu_drain(surface: str) -> None:
+async def test_success_waits_for_real_yaesu_drain(
+    virtual_clock: VirtualClock, surface: str
+) -> None:
     radio = _radio()
     server = _server(radio)
     if surface == "http":
@@ -136,9 +143,9 @@ async def test_success_waits_for_real_yaesu_drain(surface: str) -> None:
             handler._dispatch_command("shift", "set_repeater_shift", {"direction": 1})  # noqa: SLF001
         )
 
-    await asyncio.sleep(0)
+    await virtual_clock.elapse(0)
     assert not request.done()
-    await _drain_yaesu(server, radio)
+    await _drain_yaesu(server, radio, virtual_clock)
     await request
     radio.set_repeater_shift.assert_awaited_once_with(direction=1, receiver=0)
     radio.supports_command.assert_called_once_with("set_repeater_shift")
@@ -149,6 +156,7 @@ async def test_success_waits_for_real_yaesu_drain(surface: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("surface", ["http", "batch", "ws"])
 @pytest.mark.parametrize(
     ("error", "supported", "http_status", "error_code", "batch_status"),
@@ -179,6 +187,7 @@ async def test_success_waits_for_real_yaesu_drain(surface: str) -> None:
     ],
 )
 async def test_structured_error_reaches_every_surface(
+    virtual_clock: VirtualClock,
     surface: str,
     error: Exception | None,
     supported: bool,
@@ -208,9 +217,9 @@ async def test_structured_error_reaches_every_surface(
             handler._dispatch_command("shift", "set_repeater_shift", {"direction": 2})  # noqa: SLF001
         )
 
-    await asyncio.sleep(0)
+    await virtual_clock.elapse(0)
     if server.command_queue.has_commands:
-        await _drain_yaesu(server, radio)
+        await _drain_yaesu(server, radio, virtual_clock)
     await request
     if surface == "ws":
         body = ws.messages[-1]
@@ -480,7 +489,10 @@ async def test_descriptor_queue_failure_completes_lifecycle_exactly_once() -> No
 
 
 @pytest.mark.asyncio
-async def test_descriptor_timeout_and_cancellation_cleanup_is_exact_once() -> None:
+@pytest.mark.timeout(30)
+async def test_descriptor_timeout_and_cancellation_cleanup_is_exact_once(
+    virtual_clock: VirtualClock,
+) -> None:
     from rigplane.core.command_dispatch import prepare_command_intent
 
     radio = _radio()
@@ -495,7 +507,7 @@ async def test_descriptor_timeout_and_cancellation_cleanup_is_exact_once() -> No
     server = _server(radio)
     service = server.command_service
     task = asyncio.create_task(service.execute(intent))
-    await asyncio.sleep(0)
+    await virtual_clock.elapse(0)
     assert ("websocket", "ws-a", "cancel-me") in service._active_commands  # noqa: SLF001
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -518,7 +530,7 @@ async def test_descriptor_timeout_and_cancellation_cleanup_is_exact_once() -> No
         service.terminate_active_commands("late", source="websocket", session_id="ws-a")
         == 0
     )
-    await _drain_yaesu(server, radio)
+    await _drain_yaesu(server, radio, virtual_clock)
     assert [
         event.state
         for event in service.lifecycle_events()
@@ -529,8 +541,11 @@ async def test_descriptor_timeout_and_cancellation_cleanup_is_exact_once() -> No
 
     timed = replace(intent, id="time-me", timeout=0.001)
     timed_service = server.command_service
+    timeout_task = asyncio.create_task(timed_service.execute(timed))
+    # Fire the 1 ms virtual deadline instead of sleeping it out in real time.
+    await virtual_clock.elapse(0.01)
     with pytest.raises(TimeoutError):
-        await timed_service.execute(timed)
+        await timeout_task
     assert [
         event.state
         for event in timed_service.lifecycle_events()
@@ -544,7 +559,7 @@ async def test_descriptor_timeout_and_cancellation_cleanup_is_exact_once() -> No
         == ()
     )
     assert ("websocket", "ws-a", "time-me") not in service._active_commands  # noqa: SLF001
-    await _drain_yaesu(server, radio)
+    await _drain_yaesu(server, radio, virtual_clock)
     assert [
         event.state
         for event in timed_service.lifecycle_events()
@@ -581,7 +596,10 @@ async def test_descriptor_queue_policy_controls_enqueue(
 
 
 @pytest.mark.asyncio
-async def test_batch_preparation_is_capture_only_then_executes_once() -> None:
+@pytest.mark.timeout(30)
+async def test_batch_preparation_is_capture_only_then_executes_once(
+    virtual_clock: VirtualClock,
+) -> None:
     radio = _radio()
     server = _server(radio)
     before = server.command_service.lifecycle_events()
@@ -595,8 +613,8 @@ async def test_batch_preparation_is_capture_only_then_executes_once() -> None:
     assert isinstance(step.command, CommandIntent)
     radio.supports_command.assert_called_once_with("set_repeater_shift")
     execution = asyncio.create_task(server.command_service.execute(step.command))
-    await asyncio.sleep(0)
-    await _drain_yaesu(server, radio)
+    await virtual_clock.elapse(0)
+    await _drain_yaesu(server, radio, virtual_clock)
     result = await execution
     assert result.executor_result.details == {"direction": 1, "receiver": 0}
     radio.set_repeater_shift.assert_awaited_once()
@@ -836,7 +854,10 @@ async def test_unmanaged_shared_leaf_remains_direct() -> None:
 
 
 @pytest.mark.asyncio
-async def test_web_rx_antenna_selector_two_reaches_ant2_and_preserves_ack() -> None:
+@pytest.mark.timeout(30)
+async def test_web_rx_antenna_selector_two_reaches_ant2_and_preserves_ack(
+    virtual_clock: VirtualClock,
+) -> None:
     radio = _radio()
     radio.set_rx_antenna_ant1 = AsyncMock()
     radio.set_rx_antenna_ant2 = AsyncMock()
@@ -849,10 +870,10 @@ async def test_web_rx_antenna_selector_two_reaches_ant2_and_preserves_ack() -> N
             "rx-ant", "set_rx_antenna", {"antenna": 2, "on": True}
         )
     )
-    await asyncio.sleep(0)
+    await virtual_clock.elapse(0)
     assert not request.done()
 
-    await _drain_yaesu(server, radio)
+    await _drain_yaesu(server, radio, virtual_clock)
     await request
 
     radio.set_rx_antenna_ant1.assert_not_awaited()
