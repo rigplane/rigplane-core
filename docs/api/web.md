@@ -69,7 +69,7 @@ A MISSING `Host` header is admitted. Everything else — including empty or
 malformed values — gets `421` with the JSON body
 `{"error": "misdirected request: host not allowed"}`. A refused WebSocket
 upgrade gets its `421` before the `101` handshake. See
-`src/rigplane/web/host_guard.py: host_header_allowed`,
+`src/rigplane/core/host_guard.py: host_header_allowed`,
 `src/rigplane/web/web_routing.py: dispatch_http_request` and
 `src/rigplane/web/server.py: WebServer._handle_websocket`; refusals log one
 throttled WARNING naming the path, Origin and Host
@@ -78,20 +78,23 @@ throttled WARNING naming the path, Origin and Host
 `test_ws_local_hosts_accepted`, `test_http_foreign_or_malformed_host_refused_with_421`,
 `test_http_local_hosts_accepted` and `test_ws_allowed_host_flag_admits_configured_name`.
 
-The three WebSocket upgrades (`/api/v1/ws`, `/api/v1/scope`,
-`/api/v1/audio`) and every state-changing HTTP
+The four WebSocket upgrades (`/api/v1/ws`, `/api/v1/scope`,
+`/api/v1/audio` and `/api/v1/rigctl`) and every state-changing HTTP
 request — `POST`, `PUT`, `PATCH` or `DELETE` on any path, plus `GET
 /clearcache`, which wipes the browser's storage for this origin via its
 `Clear-Site-Data` response — enforce the same same-origin `Origin` rule
 with no loopback exception: a missing `Origin` is admitted (non-browser
 clients; the Pro supervisor's proxy sends none on either leg), while a
 present one must be same-origin with the request — scheme, host and
-port — and its host must pass the Host allowlist, or the request is
+port — and its host must pass the Host allowlist, or else be an origin
+the operator configured with the repeatable `--trusted-origin` flag on
+`web` (`WebConfig.trusted_origins`), in which case the request's own
+`Host` header must still pass the Host allowlist. Anything else is
 refused with `403` and the JSON body
 `{"error": "forbidden: origin not allowed"}` before any handler or
 upgrade runs. Read-only `GET`/`HEAD` routes admit any `Origin`. The one
-comparison lives in `src/rigplane/web/host_guard.py: origin_matches_host`
-behind `src/rigplane/web/host_guard.py: same_origin_allowed`, applied by
+comparison lives in `src/rigplane/core/host_guard.py: origin_matches_host`
+behind `src/rigplane/core/host_guard.py: same_origin_allowed`, applied by
 `src/rigplane/web/web_routing.py: dispatch_http_request` (HTTP requests)
 and `src/rigplane/web/server.py: WebServer._handle_websocket`
 (upgrades). Pinned by `tests/test_web_origin_host_guard.py:
@@ -224,7 +227,7 @@ Every client may read state, scope and audio, and any client may command the rad
 - WebSocket channels join a session with the subprotocol `rigplane-controller-v1.<controller_key>`. The session's first `/api/v1/ws` channel is its primary (`controller_role=primary`, the default) and sends `{"type": "controller_heartbeat"}` every 2 s; further channels are auxiliaries (`controller_role=auxiliary` on `/api/v1/ws`; `/api/v1/audio` and `/api/v1/scope` always). An HTTP request acts for the session when it carries `X-RigPlane-Controller: <controller_key>`. An unknown or ended key is refused with `403 {"error": "controller_invalid"}`; `DELETE /api/v1/controller` with the header ends the session.
 - The session owns the TX it keys: `ptt_on` from any of its control channels, and `transmit_on` on `POST /api/v1/managed-transmit/command` sent with its header. While one owner holds TX, `ptt_on` and `transmit_on` from any other owner are rejected (`transmit_on` answers `409`), and `send_cw_text`, `set_vox` with `on` not `false`, and `set_tuner_status` with `value` 2 and `set_break_in` with `mode` not 0 are refused with `controller_tx_unsupported`, and refused again if another owner keys before they run. `force_off` is accepted from anyone.
 - While no owner holds or owes TX, a TX the radio's PTT readback reports is never keyed over, whoever keyed the radio. `ptt_on` and `transmit_on` from anyone are refused with `radio_tx_unowned` (`transmit_on` answers `409`); so are `send_cw_text`, `set_vox` with `on` not `false`, `set_tuner_status` with `value` 2 and `set_break_in` with `mode` not 0, when received and again when they run. Over rigctld, `T 1` and `U VOX 1` answer `RPRT -9`. `force_off` is never refused: it unkeys whoever keyed, the operator's own TX included. `stop_cw_text` is not refused. Core's own CW text still being sent while no owner holds TX reads the same way, so further CW text is refused until the radio reports RX. Keying works again once the radio reports RX.
-- A session ends when its primary channel closes or when its primary sends no heartbeat for 6 s (checked every 2 s, so TX on a silent link is released within about 8 s). An ended session's channels are closed and the TX it holds is released; other sessions are not affected. Closing an auxiliary `/api/v1/ws` channel releases the session's TX only when that channel's own last PTT request was a key (`ptt_on`, or `ptt` with `state` true).
+- A session ends when its primary channel closes or when its primary sends no heartbeat for 6 s. Closing an auxiliary `/api/v1/ws` channel releases the session's TX only when that channel's own last PTT request was a key (`ptt_on`, or `ptt` with `state` true).
 - While a session holds TX, TX audio on the WebSocket route `/api/v1/audio` is admitted only from that session's own channel; frames from any other `/api/v1/audio` channel, sessionless ones included, are dropped (logged as `action=dropped_tx_gate_closed`). TX audio over the optional WebRTC `audio` DataChannel is not pinned to the holder.
 - The per-client WebSocket limit (9 per channel path) counts a session's channels against that session and sessionless channels against their IP, so clients behind one gateway IP do not evict each other. Channels of the TX holder's session, and the control channel of a sessionless socket that keyed PTT, are never evicted.
 - Clients without a session keep the earlier behaviour. Each sessionless control socket is its own TX owner, and the rule above applies to it. Their TX audio is not pinned to their own keying: while a sessionless socket holds TX, any sessionless audio channel may feed it. The bundled web frontend currently connects without a session in local mode. A sessionless `transmit_on` has no owner: a later sessionless `transmit_on` is accepted, a session's is rejected, and no disconnect releases it (`force_off` and the TOT do).
@@ -249,8 +252,8 @@ are two gated HTTP signaling routes for the DataChannel transport:
 | `POST` | `/api/v1/transport/webrtc/offer` | experimental transport entrypoint | `WebConfig.webrtc_enabled` / CLI `--webrtc` plus `rigplane[webrtc]` | Stateless client-facing SDP exchange that keeps a live session and returns `{ "status": "ok", "sessionId": "...", "sdp": "...", "type": "answer" }`. |
 | `POST` | `/api/v1/transport/webrtc/ice-candidate` | experimental transport entrypoint | `WebConfig.webrtc_enabled` / CLI `--webrtc` plus `rigplane[webrtc]` | Adds a browser `RTCIceCandidateInit` for an existing `sessionId`; `candidate: null` marks end-of-candidates. |
 
-The gated transport path is a transport alternative for the same handlers and
-wire frames used by WebSockets:
+The gated transport path shares the WebSocket handlers. The CAT offerer uses
+its own attach and framing contract.
 
 | DataChannel | Reliability | Carries | Handler contract |
 |-------------|-------------|---------|------------------|
@@ -260,10 +263,11 @@ wire frames used by WebSockets:
 | `scope-text` | ordered, reliable | text only | Attach frame, ack and JSON frames of `/api/v1/scope` |
 | `audio` | unordered, `maxRetransmits=0` | binary only | Binary audio frames of `/api/v1/audio` |
 | `audio-text` | ordered, reliable | text only | Attach frame, ack and JSON frames (`audio_start`, ...) of `/api/v1/audio` |
+| `rigctl` | ordered, reliable | text only | Versioned CAT attach, admission result and newline-terminated rigctld commands |
 
-The set is the typed contract `DATA_CHANNELS` (`rigplane.DataChannelSpec`),
-also published as `data_channels` in the browser wire contract
-(`api-channel-wire.json`). Each scope/audio pair is ONE connection to its
+The full set is the typed contract `DATA_CHANNELS` (`rigplane.DataChannelSpec`).
+The browser's `data_channels` list in `api-channel-wire.json` excludes
+`rigctl`. Each scope/audio pair is one connection to its
 handler: text goes on the reliable `*-text` channel, binary on the lossy
 one, and frames from both arrive at the same handler, so a text command
 is never lost. The two channels keep no order between each other. A client
@@ -271,9 +275,40 @@ opens one pair per kind at a time; the halves may open in either order,
 and frames a half receives before its partner opens are kept. A second
 half of the same label while one already waits for its partner is closed
 at once, and so is a channel with a label outside the set. Until a channel
-is served, at most 64 unread frames are queued; more closes it. Every
-attach frame is the first text frame on `control`, `api`, `scope-text` or
-`audio-text`; it is never resent.
+is served, at most 64 unread frames are queued; more closes it. On the
+four generic attach channels — `control`, `api`, `scope-text` and
+`audio-text` — the attach frame is the first text frame, in the generic
+format of `ClientChannelParams.to_attach_frame()`, and it is never resent.
+`rigctl` attaches differently: its first text frame is the versioned CAT
+attach decoded by `ClientChannelParams.from_rigctl_attach_frame()`, shown
+under [WebRTC CAT offerer](#webrtc-cat-offerer).
+
+#### WebRTC CAT offerer
+
+1. Parse the `webrtc` block from `GET /api/v1/capabilities` with
+   `WebRtcTransportStatus.from_json()` and call `select_rigctl_version()`.
+   Proceed only if it returns a version. RigPlane 3.5.1 advertises version
+   `1` when WebRTC CAT is available and omits `rigctl_versions` when CAT is
+   unavailable, including on a read-only server with WebRTC enabled. The
+   offerer also needs a live primary control channel for the same controller
+   session on this peer connection.
+2. Open the ordered, reliable `rigctl` DataChannel and send its first text
+   frame using `ClientChannelParams.to_attach_frame()` with
+   the selected version, the auxiliary role and `state_delta=2`. With
+   `rigctl_version=1`, the wire frame is
+   `{"type":"attach","v":1,"controller_key":"<session-key>","role":"auxiliary"}`.
+   The server decodes it with `ClientChannelParams.from_rigctl_attach_frame()`.
+3. Wait for rigctld admission before sending commands. Decode the first
+   server text frame with `decode_rigctl_attach_result()`. Success is
+   `{"type":"attached","v":1,"channel":"rigctl"}`; refusal is
+   `{"type":"attach_error","v":1,"channel":"rigctl","code":"..."}`.
+4. Send one or more complete rigctld command lines per text message, with a
+   final newline. Replies arrive as text in command order. Binary commands
+   and text without a final newline are rejected.
+
+The codecs are in `rigplane.web.channel_attach`. The tagged
+`tests/test_webrtc_attach_path.py` and `tests/test_api_channel_wire_json.py`
+pin the attach and wire shapes.
 
 The gated transport routes are default-off. If `WebConfig.webrtc_enabled` is
 false, or `aiortc` is missing, they return HTTP `503` with
@@ -305,6 +340,57 @@ radio has audio); it does not show whether the routes are enabled.
 importable) and `enabled` (`WebConfig.webrtc_enabled`) fields are the two
 conditions the `/api/v1/transport/webrtc/*` routes check.
 
+#### Optional session-ended observation
+
+An offer may include `correlation_id`: an opaque string of at most 128 ASCII
+characters from `[A-Za-z0-9._:-]` (the empty string is allowed). Core echoes it
+unchanged in the terminal event, including `""` for an empty-string ID, and never
+interprets it. An invalid value is rejected at the HTTP offer edge with HTTP 400
+and the existing typed `WebRtcRequestError` code `sdp_error`. A missing or null
+ID produces no event;
+`WebRtcOffer.to_json()` omits a null ID, preserving the old offer shape. The
+offer response keeps its existing fields.
+
+On `/api/v1/ws`, subscribe with `{"type":"subscribe","streams":["events"]}`.
+After completed peer teardown, a correlated offer emits one event:
+
+```json
+{"type":"event","name":"webrtc_session_ended","data":{"correlation_id":"peer_7:a.b-c","ended_at":1795737600,"reason":"close_requested","ever_connected":true,"path":"unknown"}}
+```
+
+`ended_at` is Unix seconds as an integer, sampled after teardown. `ever_connected`
+records whether the peer ever entered `connected`, even if it later disconnected.
+`path` currently always reports `unknown`; Core does not inspect private ICE
+fields or infer a selected path from SDP or TURN configuration. The producer's
+`WebRtcPath` vocabulary reserves `direct` and `relay` alongside `unknown`.
+
+The initiating reason survives later peer-close callbacks. These reason strings
+are stable public API; receivers retain unknown future `reason` and `path` values
+as strings and ignore unknown event fields:
+
+| Reason | Meaning |
+|--------|---------|
+| `peer_failed` | The peer connection entered `failed`. |
+| `peer_closed` | The peer connection entered `closed`. |
+| `negotiation_failed` | SDP negotiation failed. |
+| `close_requested` | A caller requested this session's close. |
+| `all_sessions_closed` | A caller requested `close_all`, including server shutdown. |
+
+Delivery is best-effort: the event may be dropped when the events queue is full,
+is never retried, and never blocks teardown. There is no additional queue, replay,
+or reliable-delivery guarantee. Closing all sessions emits one event per
+correlated session whose teardown completes; a failed teardown emits none.
+A single caller cancellation while awaiting peer close is re-raised only after
+that peer's teardown and event emission attempt complete.
+
+The shared producer/consumer definitions are
+`src/rigplane/web/transport/webrtc_contract.py: WebRtcSessionEnded`,
+`WebRtcSessionEndReason`, and `WebRtcOffer`, re-exported from `rigplane`.
+Production and delivery are implemented by
+`src/rigplane/web/transport/webrtc_session.py: _Session._settle_gather_and_close`
+and `src/rigplane/web/server.py: WebServer.broadcast_event`; regressions are in
+`tests/test_webrtc_session_ended.py` and `tests/test_webrtc_public_contracts.py`.
+
 ### Structured Command Surface
 
 `/api/v1/ws`, `POST /api/v1/commands`, and
@@ -322,6 +408,50 @@ capability gate, and batch-eligibility flag — is published in
 The catalog documents the current command surface. A route or command is not a
 stable API contract solely because it appears there; stability still comes from
 explicit promotion into `rigplane.web.api_contract`.
+
+#### Audio retry
+
+After the audio recovery `failed` event, a client can request another bounded
+repair episode without replacing its RX subscription:
+
+```json
+{"type":"cmd","id":"retry-1","name":"audio_retry","params":{}}
+```
+
+Send this envelope on `/api/v1/ws`, or send its `name`, `id`, and `params`
+fields to `POST /api/v1/commands`. The command bypasses the radio command
+queue and is not eligible for command batches. It is allowed in read-only
+mode. It has no required parameters; `receiver` is tolerated and ignored
+because repair belongs to the shared audio session.
+
+The normal response envelope has `ok: true` and a `result` typed by
+`src/rigplane/web/api_contract.py: AudioRetryResult`:
+
+| Result | Meaning |
+|--------|---------|
+| `{"accepted":true}` | A repair task was accepted or joined. |
+| `{"accepted":false,"reason":"unsupported"}` | The backend does not implement the optional retry capability. |
+| `{"accepted":false,"reason":"not_applicable"}` | The retry capability declined repair in the current state. |
+
+The `reason` vocabulary is closed by
+`src/rigplane/web/api_contract.py: AudioRetryRefusalReason` and omitted when
+accepted. `src/rigplane/runtime/radio.py: IcomRadio.retry_audio` requires LAN
+audio, existing RX demand, a connected control session, and no TX demand or
+active audio TX leg. A retry during TX returns `not_applicable`. An explicit
+retry renews a spent episode; concurrent calls join the active repair. Its reply
+returns after starting or joining the radio-owned task, without waiting for
+repair completion. Acceptance does not establish fresh RX frames. Keep
+observing audio recovery events and received audio for the outcome.
+The existing `no_radio` envelope error still applies when
+no radio is configured.
+
+Dispatcher and outage regression coverage is in
+`tests/test_audio_rebuild_demand.py: test_audio_cut_returns_with_one_retry_after_failed`
+and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_no_lan_repair_applies`.
+Receive-loop coverage is in
+`tests/test_audio_rebuild_demand.py: test_control_run_receives_while_audio_retry_connect_is_pending`;
+TX refusal coverage is in
+`tests/test_audio_rebuild_demand.py: test_audio_retry_refuses_transmitting_without_replacing_reader`.
 
 ### Internal And Diagnostic Surface
 
@@ -1138,6 +1268,42 @@ line as the startup contract instead of parsing the human-readable banner:
 }
 ```
 
+### Start-up abort reason codes
+
+When Core refuses to start a half-working server, the process exits with
+an error detail ending in the fixed sentence
+`Refusing to start a half-working server.` Immediately before that
+sentence the detail carries one stable token naming the cause:
+
+`[reason=<code>]`
+
+The `<code>` is a member of the closed `StartupAbortReason` enum
+(`src/rigplane/startup_abort.py`). Supervisors map the cause from the
+code instead of guessing from the English words; `parse_startup_abort_reason`
+extracts it from an exit-detail string and returns `None` when the token
+is absent (a message from before this scheme) or the code is unknown:
+
+```python
+from rigplane import StartupAbortReason, parse_startup_abort_reason
+
+reason = parse_startup_abort_reason(exit_detail)
+```
+
+| Code | Producer |
+|------|----------|
+| `critical_path_unanswered` | start-up gate: safety-critical path unanswered after its attempt budget (`web/web_startup.py`, `_record_critical_startup_defect` default) |
+| `declared_read_refused` | declared read the radio refused (`acquisition_scheduler.record_declared_read_failure`, `reason="refused"`; also the start-up gate when a safety-critical path's refusals reach its attempt budget — refusal wins over unanswered) |
+| `declared_read_malformed` | declared read answered in another shape (`reason="malformed"`) |
+| `declared_read_timeout` | declared read never answered (`reason="timeout"`, incl. the rigctld client's unanswered critical read) |
+| `radio_not_ready` | radio not ready at the instant of the check (`runtime/startup_checks.py`) |
+| `radio_not_fully_ready` | radio never fully ready within the wait (`runtime/startup_checks.py`) |
+
+The set is closed: one code per abort cause that exists today, no
+per-radio codes. The human text around the token is stable per cause —
+the gate's refused abort reads "read refused ..." where its unanswered
+abort reads "still unanswered ..." — so prefix/wording fallbacks must
+match per cause, and supervisors should map the cause from the code.
+
 ---
 
 ## `GET /api/v1/info`
@@ -1168,9 +1334,17 @@ client-verifiable freshness. Positive liveness needs a daemon contract binding
 a physical-read result to this request and connection generation; this client
 has no such supported contract.
 
-`audioReceive` retains the latest RX-start failure in schema version 1.
-Its `failure` is `null` when clear; otherwise it has `stage` (`rx_start`),
-`code` (`core_rx_start_failed`) and `reason`. Pairing refusals with candidates
+`audioReceive` retains RX-start and RX-restoration failures in schema version 1.
+Its `failure` is `null` when clear. RX-start failures have `stage` (`rx_start`),
+`code` (`core_rx_start_failed`) and `reason`. After the third failed LAN
+audio-only repair attempt, the same field carries `stage: rx_recovery`,
+`code: core_rx_restore_failed`, and `reason: retries_exhausted`. Successful
+re-arming alone does not clear it; fresh RX frames must resume. The retained
+fact and WARNING log event `rx_audio_restore_failed` do not require an embedder
+callback (`src/rigplane/audio/session.py: AudioSession.mark_rx_restore_failed`,
+`src/rigplane/runtime/radio.py: CoreRadio._run_audio_silence_repair`,
+`src/rigplane/web/handlers/audio.py: AudioBroadcaster.rx_start_status`).
+Consumers should tolerate unfamiliar failure codes. Pairing refusals with candidates
 add this field to `failure`:
 
 ```json
@@ -1308,6 +1482,8 @@ Notable fields:
 | `receivers` | `int` | Receiver count from active profile |
 | `modeFamilies` | `object` | Profile `[modes] families`: family name -> mode names, e.g. `{"cw": ["CW-U", "CW-L"]}`. `{}` when the profile declares none. Also in `/api/v1/info` `capabilities`. Use it instead of guessing a radio's CW mode names. |
 | `vfoScheme` | `"ab"` \| `"main_sub"` \| `"ab_shared"` \| `"single"` | VFO label scheme |
+| `powerOnByCommand` | `"from_standby"` \| `"unsupported"` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1 (which has only the separate `powerOnCommand` field saying the profile binds a power-on command, not that it brings a powered-off radio back). Whether a power-on command turns the radio back on over the active connection's transport (profile `[power].power_on_by_command`; `unsupported` for a rigctld or unknown backend). `from_standby`: it does, but only from standby: the radio must still be powered and its control link (USB serial port, LAN server) still up after power-off; on radios with a "Power OFF Setting (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB as well as LAN, also needs that menu set to Standby. `unsupported`: the radio cannot be turned back on by command reliably, or it is not proven (IC-7300 over USB: two bench power cycles passed, but after a later power-off Windows lost USB enumeration of the radio until the cable was replugged). The `from_standby` values (IC-7610, IC-905, IC-9700) are from Icom documentation, not bench-proven. More values may be added: a client must treat a value it does not know as `unsupported` and must not fail on it |
+| `powerOnByCommandByTransport` | `{"serial": string, "lan": string}` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1. The same value for each transport (`unsupported` for a transport the radio does not have), so a client can tell what another connection would allow. Same values and the same rule for unknown values as `powerOnByCommand` |
 | `freqRanges[].bands[].bsrCode` | `int` (optional) | Band Stack Register code for `set_band` |
 | `maxPowerW` | `int` (optional) | The profile's flat rated maximum TX power in watts (`[power].max_watts`): the base the per-band `txBands[].maxPowerW` rows are compared with. Absent when the profile declares none. Also in `/api/v1/info` `capabilities` |
 | `txBands[].maxPowerW` | `int` (optional) | Rated maximum TX power of that band in watts (profile band row `max_power_w`), never above `maxPowerW`. The RF power slider follows the band the active receiver is on, by `powerUnit`: `raw_255` keeps the full range and labels the level in watts (level x band maximum); `watts` scales the range to the band maximum over the flat `maxPowerW`. Full range and a percent label when no band declares a maximum, `powerUnit` is absent or the frequency is unknown. It is display data only: a power value that is sent is never clamped or rescaled by it |
@@ -1391,12 +1567,16 @@ v2 binary format.
 | Path | Direction | Payload |
 |------|-----------|---------|
 | `/api/v1/ws` | bi-directional | JSON commands/events/state updates |
-| `/api/v1/scope` | server -> client | Binary scope frames |
+| `/api/v1/scope` | bi-directional | JSON subscribe/unsubscribe/pong client frames, binary scope frames from the server |
 | `/api/v1/audio` | bi-directional | JSON control + binary audio frames |
+| `/api/v1/rigctl` | bi-directional | rigctld command lines as text messages in, one text reply per command; session-scoped, see [rigctl channel](#rigctl-channel-apiv1rigctl) |
 
-The optional gated WebRTC transport uses `control`, `scope`, and `audio`
-DataChannels that mirror these WebSocket routes. WebRTC changes only the
-transport, not command names, event names, or binary headers.
+All four are WebSocket upgrades behind the same Host and Origin guards
+described under [Host allowlist, Origin guards](#host-allowlist-origin-guards). The optional
+gated WebRTC transport uses `control`, `scope`, and `audio` DataChannels
+that mirror the first three routes, plus its own `rigctl` channel with a
+versioned CAT attach. WebRTC changes only the transport, not command
+names, event names, or binary headers.
 
 Binary audio frames use an 8-byte header followed by codec-specific payload:
 

@@ -16,6 +16,7 @@ from rigplane import IcomRadio, RadioConnectionState
 from rigplane.backends._icom_serial_base import (
     _IcomSerialRadioBase,
     _derive_reconnect_glob,
+    icom_civ_wake_preamble_fe_count,
 )
 from rigplane.backends.discovery import SerialPortCandidate
 from rigplane.backends.ic705 import Ic705SerialRadio
@@ -993,8 +994,6 @@ async def test_polls_answered_within_window_do_not_declare_link_down(
     assert radio.radio_ready is True
 
     tracker = radio._civ_request_tracker
-    transport = radio._civ_transport
-
     now = {"t": time.monotonic()}
     radio._civ_silence_time_source = lambda: now["t"]  # type: ignore[attr-defined]
     window_s = radio._civ_get_timeout
@@ -1018,13 +1017,13 @@ async def test_polls_answered_within_window_do_not_declare_link_down(
             token = _dispatch_poll()
             # Frozen-rx ticks with the fresh poll outstanding.
             await asyncio.sleep(0.02)
-            # The radio answers well within the window: a CI-V frame parses.
-            transport.rx_packet_count += 1
+            # Credit a qualified reply as the serial RX callback does.
+            radio._serial_link_health.record_response()
             # Retire the answered poll only after the next one is in flight.
             if previous is not None:
                 assert tracker.unregister_ack_sink(previous) is True
             previous = token
-            # Ticks with rx advanced: the parsed frame resets the clock.
+            # Ticks with response credit: the qualified frame resets the clock.
             await asyncio.sleep(0.02)
         assert tracker.unregister_ack_sink(previous) is True
 
@@ -1255,13 +1254,8 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     survive a transport swap.
 
     Reproduces the verifier's fake-transport probe directly against the
-    detector. Every (re)connect installs a *brand-new* ``SerialCivTransport``
-    whose ``rx_packet_count`` restarts at 0 (``SerialSessionDriver.connect``
-    always constructs a fresh one), while ``_civ_request_tracker.timeout_count``
-    is a lifetime counter that survives the swap untouched. Without
-    re-baselining, a transport that just delivered genuine frames on a
-    healthy, recovered link can still be declared dead from timeout evidence
-    banked against the *old* transport/outage.
+    detector. A replacement transport must not inherit timeout evidence
+    banked against the old transport/outage.
     """
     link = _FakeSerialCivLink()
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
@@ -1270,12 +1264,9 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     old_transport = radio._civ_transport
     threshold = radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD
 
-    # Simulate having already baselined against the OLD (pre-outage)
-    # transport, which delivered enough real traffic to build a
-    # rx_packet_count high-water mark well above what a brand-new transport
-    # starts at.
+    # Simulate baselines left behind by the OLD (pre-outage) transport.
     radio._civ_watchdog_last_transport = old_transport
-    radio._civ_watchdog_last_seen_rx_packets = 50
+    radio._civ_watchdog_last_seen_responses = radio._serial_link_health.response_count
     radio._civ_watchdog_last_seen_timeouts = radio._civ_request_tracker.timeout_count
     radio._civ_consecutive_timeouts = 0
 
@@ -1288,11 +1279,10 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     for _ in range(threshold):
         radio._civ_request_tracker.note_timeout()
 
-    # Reconnect installs a brand-new transport (as SerialSessionDriver.connect()
-    # always does) that has already delivered real, fresh frames on the
-    # recovered link.
+    # Reconnect installs a brand-new transport and credits a genuine reply.
     fresh_transport = SimpleNamespace(rx_packet_count=5)
     radio._civ_transport = fresh_transport  # type: ignore[assignment]
+    radio._serial_link_health.record_response()
 
     crossed = radio._serial_civ_timeout_evidence_crossed_threshold()
 
@@ -1303,7 +1293,10 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     )
     assert radio._civ_consecutive_timeouts == 0
     assert radio._civ_watchdog_last_transport is fresh_transport
-    assert radio._civ_watchdog_last_seen_rx_packets == 5
+    assert (
+        radio._civ_watchdog_last_seen_responses
+        == radio._serial_link_health.response_count
+    )
     assert (
         radio._civ_watchdog_last_seen_timeouts
         == radio._civ_request_tracker.timeout_count
@@ -2844,7 +2837,12 @@ async def test_soft_reconnect_onto_silent_port_never_latches_or_reopens() -> Non
 
 @pytest.mark.asyncio
 async def test_power_on_in_no_response_sends_one_frame_without_reopen() -> None:
-    """Ticket test 5: POWER ON stays available in no_response (MOR-2841)."""
+    """Ticket test 5: POWER ON stays available in no_response (MOR-2841).
+
+    MOR-4964: the one POWER ON write goes out behind the baud-keyed FE
+    wake run in a single write — one write, no ACK wait, no reopen, and
+    nothing else on the wire.
+    """
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     await radio.connect()
@@ -2852,12 +2850,18 @@ async def test_power_on_in_no_response_sends_one_frame_without_reopen() -> None:
     assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
 
     def power_frames() -> list[bytes]:
-        # POWER ON is cmd 0x18 with the 0x01 payload (build: ``18 01``).
-        return [frame for frame in link.sent_frames if frame[4] == 0x18]
+        # POWER ON is cmd 0x18 with the 0x01 payload (build: ``18 01``),
+        # behind the MOR-4964 FE wake run: match on the frame tail.
+        expected_tail = radio._commands.power_on(to_addr=radio._radio_addr)
+        return [frame for frame in link.sent_frames if frame.endswith(expected_tail)]
 
     assert power_frames() == []
     await radio.set_powerstat(True)
-    assert len(power_frames()) == 1  # exactly one POWER ON frame, no ACK wait
+    assert len(power_frames()) == 1  # exactly one POWER ON write, no ACK wait
+    expected = radio._commands.power_on(to_addr=radio._radio_addr)
+    assert power_frames()[0] == (
+        b"\xfe" * icom_civ_wake_preamble_fe_count(radio._serial_baudrate) + expected
+    )
     assert link.connect_calls == 1  # no reopen
 
     # Everything else stays refused while the connect is held.
@@ -3386,7 +3390,8 @@ async def test_power_on_in_no_response_requires_ready_owned_hold() -> None:
     assert radio._serial_identity_reread_task is not None  # the hold has an owner
 
     await radio.set_powerstat(True)  # allowed: ready link owned by the hold
-    assert any(frame[4] == 0x18 for frame in link.sent_frames)
+    expected_tail = radio._commands.power_on(to_addr=radio._radio_addr)
+    assert any(frame.endswith(expected_tail) for frame in link.sent_frames)
 
     # The fake keeps ready/healthy as independent attributes (the real
     # link derives ready from them), so both flip explicitly: connected

@@ -11,6 +11,7 @@
   import type { ScopeRenderTrace, TraceToken } from '../../lib/runtime/scope-render-trace';
   import type { ColorSchemeName } from '../../lib/renderers/waterfall-renderer';
   import StackedTraceCanvas from './StackedTraceCanvas.svelte';
+  import type { PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
   import {
     isStackedTraceEnabled, isStackedTraceUnavailable, markStackedTraceUnavailable,
   } from '../../lib/stores/stacked-trace.svelte';
@@ -32,9 +33,11 @@
      * flat trace (MOR-4463); without it the pane is always flat.
      */
     colorScheme?: ColorSchemeName;
+    /** Receives the panorama-snapshot reader of this pane (MOR-5011). */
+    onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
 
-  let { data, options = defaultSpectrumOptions, spanHz = 0, absoluteLabels = false, enableAvg = true, enablePeakHold = true, onRegisterPush, onSurfaceChange, surface: sharedSurface, colorScheme, trace = null }: Props = $props();
+  let { data, options = defaultSpectrumOptions, spanHz = 0, absoluteLabels = false, enableAvg = true, enablePeakHold = true, onRegisterPush, onSurfaceChange, onRegisterSnapshot, surface: sharedSurface, colorScheme, trace = null }: Props = $props();
 
   const renderer = new SpectrumRenderer();
 
@@ -73,6 +76,17 @@
   let latestPixels: Uint8Array | null = null;
   let latestToken: TraceToken | null = null;
   let scheduledAt = 0;
+
+  // The 2D canvas keeps its last paint, so the flat pane is read as it is;
+  // the stacked view reads its WebGL scene back itself.
+  let stackedSnapshot: (() => PanoramaLayer | null) | null = null;
+  let mounted = false;
+  function snapshot(): PanoramaLayer | null {
+    if (!mounted) return null;
+    if (stacked) return stackedSnapshot?.() ?? null;
+    if (!canvas || !surface.visible || !surface.sized || canvas.width <= 0 || canvas.height <= 0) return null;
+    return { width: canvas.width, height: canvas.height, images: [canvas] };
+  }
 
   function wake(reason: 'frame' | 'view' | 'size' | 'visibility'): void {
     if (trace?.status === 'recording') scheduledAt = performance.now();
@@ -131,6 +145,8 @@
   });
 
   onMount(() => {
+    mounted = true;
+    onRegisterSnapshot?.(snapshot);
     // Register push callback with parent — parent handles WS subscription
     onRegisterPush?.((pixels: Uint8Array, token?: TraceToken | null) => {
       const measuring = trace?.status === 'recording';
@@ -144,6 +160,7 @@
       else wake('frame');
     });
     return () => {
+      mounted = false;
       stopSizeListener();
       scheduler.dispose();
     };
@@ -153,6 +170,7 @@
 <div class="spectrum-container">
   {#if stacked && colorScheme !== undefined}
     <StackedTraceCanvas {options} {colorScheme} {surface} {trace} onUnavailable={markStackedTraceUnavailable}
+      onRegisterSnapshot={(fn) => { stackedSnapshot = fn; }}
       onRegisterPush={(fn) => {
         stackedPush = fn;
         if (latestPixels) fn(latestPixels, latestToken);

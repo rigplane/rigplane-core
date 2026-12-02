@@ -276,6 +276,9 @@ async def _collect_rx_window(
     payloads = burst_payloads(channels, 48000)
     window_packets = 3 * _RX_AUDIO_WINDOW_BURSTS
     async with _session(model) as (sim, radio):
+        # Measure negotiated wire payloads and subscriber evictions before
+        # adaptive playout can conceal missed deadlines or shed buffered audio.
+        radio.audio_bus._jitter_depth = 0  # noqa: SLF001
         sub = await radio.audio_session.subscribe_rx("lan-personality")
         try:
             if drop_after is not None:

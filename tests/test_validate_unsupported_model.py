@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from rigplane.backends.hamlib_models import HamlibCaps
 from rigplane.cli import _build_parser, _validate
 from rigplane.validation.runner import HARDWARE_OPT_IN_ENV
 
@@ -63,6 +64,10 @@ def test_hamlib_validate_unsupported_model_is_an_error_not_a_traceback(
 ) -> None:
     """TX-500 is rejected by Hamlib's CI-V-only check before the factory."""
     monkeypatch.setenv(HARDWARE_OPT_IN_ENV, "1")
+    monkeypatch.setattr(
+        "rigplane.backends.hamlib_models.load_hamlib_caps",
+        lambda model_id: HamlibCaps(),
+    )
     rc = _validate.run(_validate_args("TX-500", "hamlib"))
     captured = capsys.readouterr()
     assert rc == 3

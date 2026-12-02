@@ -55,6 +55,20 @@ body {
   padding-top: var(--rp-chrome-top, 0px);
 }
 
+.scope-waiting-dot {
+  --indicator-color: var(--v2-accent-yellow, #facc15);
+  position: absolute;
+  z-index: 10;
+  top: 8px;
+  left: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--indicator-color);
+  box-shadow: 0 0 8px var(--indicator-color);
+  pointer-events: none;
+}
+
 /* MOR-2425 C-R3, widened from RadioLayout to every layout shell by MOR-2241 —
  * the link-fault veil. One rule set keyed on the face root's
  * `data-link-fault` (lib/runtime/adapters/link-fault.ts: deriveLinkFault),

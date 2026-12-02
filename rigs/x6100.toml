@@ -48,6 +48,11 @@ default_baud = 115200
 type = "civ"
 address = 0x70
 
+[power]
+# Power-on by command (MOR-5021): no power_on command (power_control is the
+# RF-power level only) and global.tx_state.power_on is unsupported.
+power_on_by_command = { serial = "unsupported" }
+
 [capabilities]
 # Xiegu X6100 declares a narrower feature envelope than a full Icom CI-V
 # radio. Every drop below leans on the shared-firmware inference from

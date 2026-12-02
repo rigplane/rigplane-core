@@ -45,13 +45,14 @@ RigPlane keeps the browser UI, audio path, diagnostics, and `rigctld`-compatible
 
     [:octicons-arrow-right-24: Public API Surface](api/public-api-surface.md) · [:octicons-arrow-right-24: IcomRadio](api/radio.md)
 
-- :material-radio-tower:{ .lg .middle } **Protocol Internals**
+- :material-radio-tower:{ .lg .middle } **Radio Protocol**
 
     ---
 
-    Deep dive into the Icom LAN UDP protocol.
+    The capability-driven station model: native providers, the external
+    rigctld provider, and the public control contracts.
 
-    [:octicons-arrow-right-24: Protocol](internals/protocol.md)
+    [:octicons-arrow-right-24: Radio Protocol](radio-protocol.md)
 
 - :material-folder-cog:{ .lg .middle } **Rig Profiles**
 

@@ -92,6 +92,10 @@ from .runtime.session_lifecycle import (  # noqa: F401, E402
     RadioPresence,
     RadioSessionLifecycle,
 )
+from .startup_abort import (  # noqa: F401, E402
+    StartupAbortReason,
+    parse_startup_abort_reason,
+)
 from .types import (  # noqa: F401, E402
     AudioCodec,
     BreakInMode,
@@ -151,7 +155,10 @@ if TYPE_CHECKING:
         WebRtcCloseResult,
         WebRtcIceCandidate,
         WebRtcOffer,
+        WebRtcPath,
         WebRtcRequestError,
+        WebRtcSessionEnded,
+        WebRtcSessionEndReason,
         WebRtcTransportStatus,
     )
     from .web.transport.turn_selection import (  # noqa: F401, TID251
@@ -215,6 +222,15 @@ _LAZY_MAP: dict[str, tuple[str, str]] = {
         "apply_ice_gathering_policy",
     ),
     "WebRtcOffer": ("rigplane.web.transport.webrtc_contract", "WebRtcOffer"),
+    "WebRtcPath": ("rigplane.web.transport.webrtc_contract", "WebRtcPath"),
+    "WebRtcSessionEnded": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcSessionEnded",
+    ),
+    "WebRtcSessionEndReason": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcSessionEndReason",
+    ),
     "WebRtcAnswer": ("rigplane.web.transport.webrtc_contract", "WebRtcAnswer"),
     "WebRtcClose": ("rigplane.web.transport.webrtc_contract", "WebRtcClose"),
     "WebRtcCloseResult": (
@@ -487,6 +503,9 @@ __all__ = [
     "LifecycleEvent",
     "LifecycleErrorReason",
     "RadioPresence",
+    # --- Tier 1: Start-up abort reason codes (MOR-4972) ---
+    "StartupAbortReason",
+    "parse_startup_abort_reason",
     # --- Tier 2 (lazy): backward-compat facade ---
     "IcomRadio",
     # --- Tier 2 (lazy): commander internals ---
@@ -522,6 +541,9 @@ __all__ = [
     "install_ice_gathering_policy",
     "apply_ice_gathering_policy",
     "WebRtcOffer",
+    "WebRtcPath",
+    "WebRtcSessionEnded",
+    "WebRtcSessionEndReason",
     "WebRtcAnswer",
     "WebRtcClose",
     "WebRtcCloseResult",

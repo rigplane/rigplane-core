@@ -591,6 +591,9 @@ max_power_w = 90  # preliminary vendor spec: 90 W ±1 dB on 50 MHz
 # data for the power slider's scale and label only (per-band rows above);
 # nothing on the write path clamps or rescales by it.
 [power]
+# Power-on by command (MOR-5021): no power_on command and global.tx_state.power_on is
+# unsupported.
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 max_watts = 100
 
 # ── Meter calibration — piecewise-linear lookup, same [meters.<key>] +

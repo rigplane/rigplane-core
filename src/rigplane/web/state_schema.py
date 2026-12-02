@@ -37,6 +37,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rigplane.core.serial_open import SerialOpenOsError
+
 __all__ = [
     "VfoSlotPublic",
     "ReceiverStatePublic",
@@ -239,7 +241,8 @@ class FieldStatusPublic(_Strict):
 
     Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
     ``source`` and ``quality``. A declared read failure adds a
-    ``message`` to its unobserved entry.
+    ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
+    that contradicts a profile availability condition.
 
     ``available`` and ``stale`` come from an observed entry's freshness
     (``runtime_helpers._freshness_availability``). ``missing``,
@@ -258,6 +261,7 @@ class FieldStatusPublic(_Strict):
     freshness: Literal["unknown", "fresh", "stale"]
     availability: Literal["missing", "available", "stale", "unavailable", "undeclared"]
     message: str | None = None
+    unavailableMode: str | None = None
     lastObservedMonotonic: float | None = None
     maxAge: float | None = None
     source: dict[str, object] | None = None
@@ -370,6 +374,7 @@ class RadioHealthPublic(_Strict):
     ]
     sinceMs: int
     lastError: str | None = None
+    osError: SerialOpenOsError | None = None
     # MOR-4014: True while the scope-health monitor judges the radio's scope
     # screen hidden (operator on a front-panel menu or another screen,
     # MOR-3690). Absent until it has judged; False once the scope is visible.
@@ -421,7 +426,11 @@ class AudioDeviceCandidatePublic(_Strict):
 
 
 class AudioReceiveFailurePublic(_Strict):
-    """The latest RX-start failure Core retained (schema version 1)."""
+    """Retained RX-start or RX-restoration failure (schema version 1).
+
+    Exhausted LAN repair uses ``stage=rx_recovery``,
+    ``code=core_rx_restore_failed``, ``reason=retries_exhausted``.
+    """
 
     stage: str
     code: str
@@ -431,12 +440,12 @@ class AudioReceiveFailurePublic(_Strict):
 
 
 class AudioReceivePublic(_Strict):
-    """Structured RX-audio start facts (MOR-4279), served by ``GET
+    """Structured RX-audio failure facts, served by ``GET
     /api/v1/info`` and pushed on the control WS as a state-payload leaf.
 
     Produced by the one producer ``AudioBroadcaster.rx_start_status``;
-    ``failure`` is ``None`` while the last RX start succeeded. Optional on
-    :class:`ServerStatePublic`: only the web server injects it.
+    ``failure`` is ``None`` when no start or restoration failure is retained.
+    Optional on :class:`ServerStatePublic`: only the web server injects it.
     """
 
     schemaVersion: int
@@ -688,7 +697,7 @@ class ServerStatePublic(_Strict):
     monitorMute: MonitorMutePublic | None = None
     # Live SDR panadapter status, likewise server-injected only (MOR-3201).
     sdr: SdrStatusPublic | None = None
-    # Structured RX-audio start facts, likewise server-injected only
+    # Structured RX-audio failure facts, likewise server-injected only
     # (MOR-4279); the same record ``GET /api/v1/info`` serves as its
     # ``audioReceive`` object.
     audioReceive: AudioReceivePublic | None = None

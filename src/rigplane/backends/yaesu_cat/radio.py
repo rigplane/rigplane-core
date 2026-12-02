@@ -21,7 +21,7 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
-from ...core.serial_open import serial_open_diagnostic
+from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
 from ...core.types import MemoryEntry, ToneSquelchType
@@ -441,7 +441,7 @@ class YaesuCatRadio:
         """
         if (
             self._connection_identity is not None
-            and self._transport.connected
+            and self._transport.io_available
             and self._identity_permits_commands()
         ):
             return
@@ -467,13 +467,15 @@ class YaesuCatRadio:
                 cause = exc if isinstance(exc, OSError) else exc.__cause__
                 if not isinstance(cause, OSError):
                     raise
-                diagnostic = serial_open_diagnostic(cause)
+                diagnostic, os_error = serial_open_details(cause)
                 if not diagnostic.startswith("serial_not_found"):
                     raise
                 logger.debug("Waiting for CAT serial port %s: %s", self._device, exc)
                 if generation == self._identity_generation:
                     self.last_error = diagnostic
-                raise RadioConnectionError(diagnostic) from cause
+                failure = RadioConnectionError(diagnostic)
+                failure.serial_open_os_error = os_error
+                raise failure from cause
             if generation != self._identity_generation:
                 await self._transport.close()
                 return
@@ -502,7 +504,7 @@ class YaesuCatRadio:
         if generation != self._identity_generation:
             return
         if answered is None:
-            if not self._transport.connected:
+            if not self._identity_stream_available():
                 # No live port exists to hold — the open did not survive
                 # the probe. This connect must not report success.
                 self._connection_identity = None
@@ -547,6 +549,10 @@ class YaesuCatRadio:
         await self._audio_driver.stop_tx()
         async with self._serial_open_lock:
             await self._transport.close()
+            self._transport.serial_open_os_error = None
+        health = getattr(self._transport, "_link_health", None)
+        if health is not None:
+            health.end_session()
 
     async def __aenter__(self) -> "YaesuCatRadio":
         await self.connect()
@@ -574,6 +580,10 @@ class YaesuCatRadio:
         return self._transport.connected
 
     @property
+    def serial_no_reply(self) -> bool:
+        return getattr(self._transport, "no_reply", False) is True
+
+    @property
     def radio_ready(self) -> bool:
         """Whether the backend is ready for commands."""
         return self.connected
@@ -588,6 +598,10 @@ class YaesuCatRadio:
     @property
     def serial_open_error(self) -> str | None:
         return self.last_error if self._waiting_for_serial_port else None
+
+    @property
+    def serial_open_os_error(self) -> SerialOpenOsError | None:
+        return self._transport.serial_open_os_error
 
     def start_reconnect_recovery(self) -> None:
         """Let the existing CAT poller retry a failed startup port open."""
@@ -651,11 +665,17 @@ class YaesuCatRadio:
         task = self._identity_reread_task
         return task is not None and not task.done()
 
+    def _identity_stream_available(self) -> bool:
+        health = getattr(self._transport, "_link_health", None)
+        return self._transport.io_available and not (
+            health is not None and health.io_failed
+        )
+
     def _identity_hold_owns_open_link(self) -> bool:
         """Whether the identity phase owns the live open port."""
         return (
             self._identity_hold_status_held()
-            and self._transport.connected
+            and self._identity_stream_available()
             and self._identity_hold_has_owner()
         )
 
@@ -699,7 +719,7 @@ class YaesuCatRadio:
                 start=start,
                 retune=transport.set_baudrate,
                 heard_at=heard_at,
-                usable=lambda: not retired() and transport.connected,
+                usable=lambda: not retired() and self._identity_stream_available(),
             )
             if found is not None and answered is not None:
                 logger.info(
@@ -906,6 +926,10 @@ class YaesuCatRadio:
     def last_valid_frame_monotonic(self) -> float | None:
         """Monotonic time of the last response accepted by the profile parser."""
         return self._transport.last_valid_frame_monotonic
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._transport.last_reply_monotonic
 
     @property
     def liveness_stale_after_ms(self) -> int:
@@ -1469,7 +1493,7 @@ class YaesuCatRadio:
         return spec
 
     def _require_connected(self) -> None:
-        if not self.connected:
+        if not self._transport.io_available or not self._identity_permits_commands():
             raise RadioConnectionError("Radio not connected — call connect() first")
 
     async def _query(
@@ -1547,6 +1571,8 @@ class YaesuCatRadio:
                 RepeaterShiftDirection(int(result["shift"]))
             elif cmd_name == "get_tuner":
                 _decode_atu_response(result)
+            elif cmd_name == "get_ptt":
+                self._interpret_ptt_token(str(result["state"]), require_known=True)
         except (TypeError, ValueError):
             semantic_valid = False
         connection_current = (
@@ -1565,6 +1591,8 @@ class YaesuCatRadio:
             and semantic_valid
             and self._identity_generation == identity_generation
         ):
+            if isinstance(raw, CatQueryResponse):
+                raw.record_response()
             self._transport.last_valid_frame_monotonic = time.monotonic()
         return result
 
@@ -2099,7 +2127,7 @@ class YaesuCatRadio:
         if (
             identity is not None
             and self._identity_hold_status_held()
-            and self._transport.connected
+            and self._identity_stream_available()
             and self._identity_hold_has_owner()
         ):
             if on and identity.status is RadioIdentityStatus.NO_RESPONSE:
@@ -2298,7 +2326,7 @@ class YaesuCatRadio:
             state = await self.read_ptt_token(is_current=is_current, tier=tier)
         return self._interpret_ptt_token(state)
 
-    def _interpret_ptt_token(self, state: str) -> bool:
+    def _interpret_ptt_token(self, state: str, *, require_known: bool = False) -> bool:
         """Map a raw ``TX;`` token to a transmitting boolean (positive-RX rule).
 
         The one place this predicate is written: shared by :meth:`read_ptt`
@@ -2311,12 +2339,17 @@ class YaesuCatRadio:
         concern, BLOCKED-2).
         """
         policy = self.profile.tx_policy
-        if not policy.tx_state_map:
-            if state not in ("0", "1", "2"):
-                self._warn_ptt_unrecognised(state)
-            return state != "0"
-        if state not in policy.tx_state_map:
+        known = (
+            state in policy.tx_state_map
+            if policy.tx_state_map
+            else state in ("0", "1", "2")
+        )
+        if not known:
             self._warn_ptt_unrecognised(state)
+            if require_known:
+                raise ValueError(f"Unrecognised CAT PTT state: {state!r}")
+        if not policy.tx_state_map:
+            return state != "0"
         return not policy.is_receiving(state)
 
     async def get_ptt(self) -> bool:
@@ -2557,6 +2590,11 @@ class YaesuCatRadio:
         cmd = "get_squelch" if receiver == 0 else "get_squelch_sub"
         result = await self._query(cmd)
         return int(result["level"])
+
+    async def read_dcd(self) -> bool | None:
+        """Read the profile's receive-busy status."""
+        state = (await self._query("get_dcd"))["state"]
+        return {"0": False, "1": True}.get(state)
 
     async def get_squelch(self, receiver: int = 0) -> int:
         """Get the squelch level (0–255)."""
