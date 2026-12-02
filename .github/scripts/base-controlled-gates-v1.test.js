@@ -177,7 +177,7 @@ test('quick v2 job conditions skip closed pull requests and publish after observ
 test('topology contract catches permission, execution, event, and pin regressions', () => {
   const original = sources();
   const mutations = [
-    ['runs-on: [self-hosted, Linux, ARM64, light]', 'runs-on: [self-hosted, Linux, ARM64, build]'],
+    ['runs-on: [self-hosted, Linux, light]', 'runs-on: [self-hosted, Linux, ARM64, build]'],
     ['permissions: {}', 'permissions:\n  statuses: write'],
     ['actions: read', 'actions: read\n      statuses: write'],
     ['with:\n          script:', 'uses: actions/upload-artifact@v4\n        with:\n          script:'],
@@ -200,7 +200,7 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const gate = ['self-hosted', 'Linux', 'ARM64', 'gate'];
   const frontendPool = ['self-hosted', 'Linux', 'ARM64', 'build'];
   const pythonPool = ['self-hosted', 'Linux', 'X64', 'build'];
-  const light = ['self-hosted', 'Linux', 'ARM64', 'light'];
+  const light = ['self-hosted', 'Linux', 'light'];
   const ran = (name, labels, runner) => ({name, status: 'completed', conclusion: 'success', run_attempt: 2, runner_name: runner, labels});
   const skipped = (name, labels) => ({name, status: 'completed', conclusion: 'skipped', run_attempt: 2, runner_name: null, labels});
   // MOR-4373: a core-only run. quick-python-tests runs in full (four legs on
@@ -246,6 +246,12 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   assert.equal(observer.evaluateJobTopology(run, visualOnBuild, {...routes, frontend: true}, false).code, 'route_mismatch');
   const lightClassify = structuredClone(valid); lightClassify[0].labels = light; lightClassify[0].runner_name = 'mm-light-core-2';
   assert.deepEqual(observer.evaluateJobTopology(run, lightClassify, routes, false), ok);
+  for (const labels of [light, [...light, 'ARM64'], [...light, 'X64']]) {
+    const lightPools = structuredClone(valid);
+    lightPools[0].labels = labels;
+    lightPools[lightPools.length - 1].labels = labels;
+    assert.deepEqual(observer.evaluateJobTopology(run, lightPools, routes, false), ok);
+  }
   const skippedAggregator = structuredClone(valid); skippedAggregator[skippedAggregator.length - 1].conclusion = 'skipped'; skippedAggregator[skippedAggregator.length - 1].runner_name = null;
   assert.equal(observer.evaluateJobTopology(run, skippedAggregator, routes, false).code, 'skipped_substantive');
   // An unknown root selects neither half nor tier: the skipped-shape legacy
@@ -325,7 +331,7 @@ test('draft legacy quick (classify only, everything else skipped) is observed as
   // Runs 43615827602 / 43617025915: draft PRs #4583 / #4584 failed the observer with skipped_substantive.
   const run = {conclusion: 'success', run_attempt: 1};
   const routes = {core: true, frontend: true, ci: false, docs: false};
-  const light = ['self-hosted', 'Linux', 'ARM64', 'light'];
+  const light = ['self-hosted', 'Linux', 'light'];
   const frontendPool = ['self-hosted', 'Linux', 'ARM64', 'build'];
   const pythonPool = ['self-hosted', 'Linux', 'X64', 'build'];
   const skipped = (name, labels) => ({name, status: 'completed', conclusion: 'skipped', run_attempt: 1, runner_name: null, labels});
@@ -378,7 +384,7 @@ test('a run whose own pull request closed (merged) before publication skips gree
 });
 
 test('legacy attempt jobs consume the normalized pagination shape', async () => {
-  const light = ['self-hosted', 'Linux', 'ARM64', 'light'];
+  const light = ['self-hosted', 'Linux', 'light'];
   const classify = {name: 'classify', status: 'completed', conclusion: 'success', run_attempt: 1, runner_name: 'mm-light-core-1', labels: light};
   const quick = {name: 'quick', status: 'completed', conclusion: 'success', run_attempt: 1, runner_name: 'mm-light-core-1', labels: light};
   // Pinned actions/github-script paginate.iterator normalizes the list-jobs

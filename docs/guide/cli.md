@@ -755,7 +755,7 @@ IC-905      Icom IC-905      LAN, USB CI-V  lan, serial                   icom_i
 IC-9700     Icom IC-9700     LAN, USB CI-V  lan, serial                   icom_ic9700
 TX-500      Lab599 TX-500    USB CAT        profile only, no backend yet  lab599_tx500
 G7250       Xiegu G7250      LAN, USB CI-V  lan, serial                   xiegu_g7250
-X6100       Xiegu X6100      USB CI-V       profile only, no backend yet  xiegu_x6100
+X6100       Xiegu X6100      USB CI-V       serial                        xiegu_x6100
 X6200       Xiegu X6200      USB CI-V       serial                        xiegu_x6200
 FT-991A     Yaesu FT-991A    USB CAT        yaesu-cat                     yaesu_ft991a
 FTX-1       Yaesu FTX-1      USB CAT        yaesu-cat                     yaesu_ftx1
