@@ -9,11 +9,16 @@
  * job may actually use, bounded by the owner's per-job budget; outside CI
  * Vitest keeps its own default.
  */
-import { describe, expect, it } from 'vitest';
+// @vitest-environment node
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
+import { createVitest } from 'vitest/node';
 
 import {
   CI_WORKER_BUDGET,
   availableCpus,
+  cappedMaxWorkers,
   isCi,
   parseCfsQuota,
   parseCpuMax,
@@ -21,6 +26,7 @@ import {
   vitestMaxWorkers,
 } from '../../vitest.workers';
 
+const FRONTEND = fileURLToPath(new URL('../..', import.meta.url));
 const HOST_CPUS = 32;
 
 /** A file view of an uncapped runner container: every cgroup file is missing. */
@@ -104,5 +110,38 @@ describe('vitest worker pool (MOR-2830, MOR-5212)', () => {
   it('always leaves the job at least one worker', () => {
     expect(resolveMaxWorkers(true, 0.2)).toBe(1);
     expect(resolveMaxWorkers(true, 1, 4)).toBe(1);
+  });
+
+  it('sizes the pools that are capped outside CI the same way', () => {
+    expect(cappedMaxWorkers(uncapped(), HOST_CPUS)).toBe(CI_WORKER_BUDGET);
+    expect(cappedMaxWorkers(cpuMax('250000 100000'), HOST_CPUS)).toBe(2);
+    expect(cappedMaxWorkers(cfsQuota('-1', '100000'), 1)).toBe(1);
+    expect(cappedMaxWorkers(cpuMax('abc 100000'), Number.NaN)).toBe(1);
+    // In CI that is exactly the pool the config hands Vitest.
+    expect(cappedMaxWorkers(cpuMax('300000 100000'), HOST_CPUS)).toBe(pool(cpuMax('300000 100000')));
+  });
+
+  // The helpers above are only what vite.config.ts asks for. This resolves the
+  // real config the way `vitest run` does (createVitest is what its CLI calls)
+  // and reads what the scheduler reads: a project's own `maxWorkers`, else the
+  // root's (resolveMaxWorkers in Vitest's pool).
+  it('lets --maxWorkers reach both projects even where the config file sets a pool', async () => {
+    // On a runner vite.config.ts sets `test.maxWorkers`; make it do so here.
+    vi.stubEnv('CI', 'true');
+    expect(vitestMaxWorkers()).toBeDefined();
+    const ctx = await createVitest('test', {
+      watch: false, root: FRONTEND, config: resolve(FRONTEND, 'vite.config.ts'), maxWorkers: 1,
+    });
+    try {
+      expect(ctx.config.maxWorkers).toBe(1);
+      expect(ctx.projects.map(project => project.name)).toEqual(['fast', 'isolated']);
+      for (const project of ctx.projects) {
+        expect(project.config.maxWorkers).toBeUndefined();
+        expect(project.config.maxWorkers ?? ctx.config.maxWorkers).toBe(1);
+      }
+    } finally {
+      await ctx.close();
+      vi.unstubAllEnvs();
+    }
   });
 });

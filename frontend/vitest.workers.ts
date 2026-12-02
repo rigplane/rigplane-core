@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 /**
  * MOR-2830 / MOR-5212 — the one worker-pool size every `vitest run` gets.
  *
@@ -14,14 +15,18 @@
  * from the scheduler affinity, both read at start-up: a runner capped by its
  * container follows the cap without a config edit. Outside CI nothing is set
  * and Vitest keeps its default. `--maxWorkers` and `VITEST_MAX_WORKERS` (read
- * by Vitest itself, after this file) still override the result; that is how
- * scripts/local-ci.sh caps its pre-push run on the Mac mini.
+ * by Vitest itself, after this file) still override the result.
+ *
+ * The same budget sizes every other worker pool, so a 2-CPU allotment gives
+ * 2 there too: `cappedMaxWorkers()` is what `scripts/local-ci.sh` passes the
+ * Mac mini pre-push run and what `stryker.config.mjs` gives its mutants.
  *
  * Contract pinned by `src/__tests__/vitest-workers.test.ts`.
  */
 
 import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
+import type { Plugin } from 'vite';
 
 const readText = (path: string): string => readFileSync(path, 'utf8');
 
@@ -92,5 +97,40 @@ export function vitestMaxWorkers(
 ): number | undefined {
   // GitHub Actions sets `CI=true` on every runner, self-hosted included.
   if (!isCi(env)) return undefined;
-  return resolveMaxWorkers(true, availableCpus(read, affinity));
+  return cappedMaxWorkers(read, affinity);
+}
+
+/**
+ * The CI pool whatever the environment, for the callers that are capped
+ * outside CI as well: the Mac mini pre-push run (`scripts/local-ci.sh`) and
+ * Stryker's mutation workers (`stryker.config.mjs`).
+ */
+export function cappedMaxWorkers(
+  read: (path: string) => string = readText,
+  affinity: number = availableParallelism(),
+): number {
+  return resolveMaxWorkers(true, availableCpus(read, affinity)) ?? 1;
+}
+
+/**
+ * Keeps an inline project on the root's `maxWorkers` instead of its own.
+ *
+ * A project with `extends: true` inherits this file's `test` block through
+ * the root config file, `maxWorkers` included, and Vitest sizes the pool
+ * from a project's own value before the root's (`resolveMaxWorkers` in its
+ * pool). A `--maxWorkers` flag reaches the root only, so in CI, where the
+ * file sets a pool, it was ignored: root 1, `fast` and `isolated` still 4
+ * (MOR-5212 review). Vite runs this hook after the file and inline `test`
+ * blocks are merged; dropping the key there leaves the scheduler the root's
+ * value: the flag, else the budget above. Every project of `vite.config.ts`
+ * lists it, and `src/__tests__/vitest-workers.test.ts` pins the result
+ * through Vitest's own config resolution.
+ */
+export function followRootWorkerPool(): Plugin {
+  return {
+    name: 'rigplane:follow-root-worker-pool',
+    config(config) {
+      if (config.test) delete config.test.maxWorkers;
+    },
+  };
 }
