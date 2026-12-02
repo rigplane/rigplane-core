@@ -13,9 +13,11 @@ from dataclasses import fields as dataclass_fields
 from enum import Enum, StrEnum
 from typing import Any
 
+from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE, UNKNOWN_STATUS
 from rigplane.core.state_pipeline_contracts import (
     ChangeSet,
     FieldChange,
+    FieldFamily,
     FieldPath,
     Observation,
     SourceMetadata,
@@ -36,6 +38,22 @@ __all__ = [
     "StateStore",
     "is_immutable_value",
 ]
+
+
+def _with_status_reason(observation: Observation) -> tuple[str, ...]:
+    """Add the reason token to a mode observation the backend decoded as unknown."""
+    # Check the path and the value's type before comparing it: a backend value of
+    # another type must never be compared here (equality is not trusted).
+    path = observation.path
+    if (
+        path.family == FieldFamily.FREQ_MODE
+        and path.name == "mode"
+        and isinstance(observation.value, str)
+        and observation.value == UNKNOWN_STATUS
+        and UNKNOWN_MODE_CODE not in observation.quality
+    ):
+        return (*observation.quality, UNKNOWN_MODE_CODE)
+    return observation.quality
 
 
 class FreshnessState(StrEnum):
@@ -101,6 +119,7 @@ class FieldSnapshot:
     quality: tuple[str, ...] = ("confirmed",)
     provider_generation: int = 0
     clock_domain: str | None = None
+    last_changed_monotonic: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,6 +230,7 @@ class _FieldEntry:
     quality: tuple[str, ...]
     provider_generation: int
     clock_domain: str | None
+    last_changed_monotonic: float
     # This entry as snapshot() projects it, shared by every snapshot until the
     # entry changes (MOR-4212). Never set for a mutable value: that one is
     # still copied per snapshot.
@@ -451,6 +471,10 @@ class StateStore:
         previous_value = None if previous_entry is None else previous_entry.value
         semantic_changed = previous_entry is None or previous_value != observation.value
         changes: tuple[FieldChange, ...]
+        if previous_entry is None or semantic_changed:
+            last_changed_monotonic = observation.timestamp_monotonic
+        else:
+            last_changed_monotonic = previous_entry.last_changed_monotonic
         if semantic_changed:
             self._state_revision += 1
             changes = (
@@ -473,9 +497,10 @@ class StateStore:
             last_observed_monotonic=observation.timestamp_monotonic,
             max_age=observation.max_age,
             source=observation.source,
-            quality=observation.quality,
+            quality=_with_status_reason(observation),
             provider_generation=self._provider_generation,
             clock_domain=observation.clock_domain,
+            last_changed_monotonic=last_changed_monotonic,
         )
         changeset = ChangeSet(
             revision=self._state_revision,
@@ -1159,6 +1184,7 @@ def _field_snapshot(path: FieldPath, entry: _FieldEntry) -> FieldSnapshot:
         quality=entry.quality,
         provider_generation=entry.provider_generation,
         clock_domain=entry.clock_domain,
+        last_changed_monotonic=entry.last_changed_monotonic,
     )
 
 

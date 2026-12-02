@@ -63,6 +63,9 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
   "../../components-v2/controls/ManagedTotControl.svelte": {
     "input data-testid=\"managed-tot-draft\"": notTx("Edits a local draft; only Save applies the transmit timeout."),
   },
+  "../../components-v2/controls/RxAudioRestoreStatus.svelte": {
+    "button onclick={retry}": notTx("RX audio retry (audio_retry); refused while transmitting; never keys"),
+  },
   "../../components-v2/dialogs/ConfirmDialog.svelte": {
     "button data-testid=\"confirm-dialog-cancel\"": notTx("Dismisses UI; sends no TX command."),
     "button data-testid=\"confirm-dialog-close\"": notTx("Dismisses UI; sends no TX command."),

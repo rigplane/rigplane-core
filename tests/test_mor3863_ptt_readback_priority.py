@@ -16,7 +16,6 @@ frame after a fixed delay, for several radio profiles.
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +38,7 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.state_store import StateStore
 from rigplane.profiles.rig_loader import load_rig
 from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.radio_poller import RadioPoller
 
 _RIGS_DIR = Path(__file__).parents[1] / "rigs"
@@ -60,7 +60,12 @@ class _TimedWire:
 
     async def execute(self, payload: bytes, wait_response: bool) -> None:
         self.frames.append(payload)
-        self.sent_at.setdefault(payload, time.monotonic())
+        # Virtual-loop time, not the wall clock: the tests run on the shared
+        # virtual clock (the ``virtual_clock`` fixture installs it as
+        # ``loop.time``), so stamps stay in the same time domain the test
+        # measures latency in. The paced-wire sleep stays a plain loop timer
+        # and fires as the test advances the clock with ``elapse``.
+        self.sent_at.setdefault(payload, asyncio.get_running_loop().time())
         await asyncio.sleep(self.delay)
 
 
@@ -115,8 +120,11 @@ def _drain(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("rig_file", ["ic7610.toml", "ic7300.toml", "ic705.toml"])
 async def test_ptt_readback_is_not_starved_behind_a_background_burst(
+    virtual_clock: VirtualClock,
     rig_file: str,
 ) -> None:
     """40-ish queued background reads + 1 PTT read: PTT is on the wire in time."""
@@ -150,12 +158,23 @@ async def test_ptt_readback_is_not_starved_behind_a_background_burst(
         scheduler.ensure_fresh(
             _PTT, max_age=5.0, priority="background", reason="policy-cadence"
         )
-        asked_at = time.monotonic()
+        asked_at = asyncio.get_running_loop().time()
         await drain.run_once()
 
-        async with asyncio.timeout(5.0):
-            while _PTT_FRAME not in wire.sent_at:
-                await asyncio.sleep(0.005)
+        # Drive the paced wire on virtual time, one frame-delay per step.
+        # The burst above is queued_before_ptt frames deep, so that many
+        # steps plus margin always drain the whole lane; a PTT read stuck
+        # behind the burst would land past _PTT_BOUND and fail the latency
+        # bound below instead of hanging the suite on a real timeout.
+        for _ in range(queued_before_ptt + 5):
+            if _PTT_FRAME in wire.sent_at:
+                break
+            await virtual_clock.elapse(_FRAME_DELAY)
+        assert _PTT_FRAME in wire.sent_at, (
+            f"PTT read never reached the wire within "
+            f"{(queued_before_ptt + 5) * _FRAME_DELAY:.2f}s of virtual time "
+            f"({queued_before_ptt} reads queued, {_FRAME_DELAY}s each)"
+        )
         latency = wire.sent_at[_PTT_FRAME] - asked_at
         assert latency <= _PTT_BOUND, (
             f"PTT read waited {latency:.3f}s behind the background burst "
@@ -165,7 +184,11 @@ async def test_ptt_readback_is_not_starved_behind_a_background_burst(
         await commander.stop()
 
 
-async def test_background_reads_still_progress_while_keying_reads_repeat() -> None:
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_background_reads_still_progress_while_keying_reads_repeat(
+    virtual_clock: VirtualClock,
+) -> None:
     """The KEYING lane must not starve BACKGROUND the other way round.
 
     PTT reads are interleaved with the burst (one every five background
@@ -192,11 +215,22 @@ async def test_background_reads_still_progress_while_keying_reads_repeat() -> No
                     AcquisitionPriority.BACKGROUND,
                     AcquisitionClass.KEYING,
                 )
-        async with asyncio.timeout(5.0):
-            while not all(payload in wire.sent_at for payload in background):
-                await asyncio.sleep(0.01)
+        # Drive the paced wire on virtual time until every background read
+        # has been sent: 30 background frames plus 6 interleaved KEYING
+        # frames at wire.delay each, so 50 steps always drain the lane; the
+        # order/count asserts below are the verdict, not a raised timeout.
+        background_set = set(background)
+        for _ in range(50):
+            if all(payload in wire.sent_at for payload in background):
+                break
+            await virtual_clock.elapse(wire.delay)
+        assert all(payload in wire.sent_at for payload in background), (
+            "background lane stalled: "
+            f"{sum(1 for p in background if p not in wire.sent_at)} of "
+            f"{len(background)} reads unsent after draining the lane"
+        )
         # Background order is preserved among themselves.
-        sent_background = [f for f in wire.frames if f in set(background)]
+        sent_background = [f for f in wire.frames if f in background_set]
         assert sent_background == background
         assert wire.frames.count(_PTT_FRAME) == 6
     finally:

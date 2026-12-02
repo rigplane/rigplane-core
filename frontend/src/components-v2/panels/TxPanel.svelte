@@ -30,6 +30,7 @@
     deriveAutoLanModInputProps,
     setAutoLanModInputEnabled,
   } from '$lib/runtime/adapters/mod-input-auto.svelte';
+  import { faultMessage } from '../../semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
   import ModInputTxWarning from './ModInputTxWarning.svelte';
   import ManagedTotControl from '../controls/ManagedTotControl.svelte';
@@ -317,7 +318,9 @@
       {latched ? 'TX 🔒' : starting ? 'MIC…' : keyed ? 'TX' : busy ? 'UNKEYING…' : 'PTT'}
     </button>
     {#if fault}
-      <div class="tx-error" data-testid="tx-fault" data-fault={fault}>TX FAULT: {fault}</div>
+      <!-- MOR-4978 round 4: same operator sentence as the TX panel
+           (`faultMessage`) — never the bare wire code. -->
+      <div class="tx-error" data-testid="tx-fault" data-fault={fault}>{faultMessage(txState)}</div>
     {/if}
     {#if showManagedTotControl}
       <ManagedTotControl />

@@ -27,6 +27,7 @@ from rigplane.tci.frames import (
 )
 from rigplane.tci.handler import CommandOutcome
 from rigplane.tci.server import TciServer
+from rigplane.testing.timing import await_until
 from rigplane.ws import make_accept_key
 
 pytest.importorskip("eesdr_tci", reason="mini-only dev dependency")
@@ -139,12 +140,6 @@ def make_upstream(handler: FakeUpstream) -> TciServer:
     )
 
 
-async def wait_until(predicate: object, timeout: float = 10.0) -> None:
-    async with asyncio.timeout(timeout):
-        while not predicate():  # type: ignore[operator]
-            await asyncio.sleep(0.005)
-
-
 async def connect_listener(port: int, observed: Observed) -> object:
     listener = Listener(f"ws://127.0.0.1:{port}")
     listener.add_param_listener("*", observed.on_param)
@@ -189,11 +184,21 @@ async def test_text_relayed_both_ways_and_recorded(
         observed = Observed()
         listener = await connect_listener(port, observed)
         try:
-            await wait_until(lambda: len(observed.params) >= len(BURST))
+            assert await await_until(
+                lambda: len(observed.params) >= len(BURST),
+                timeout=10.0,
+                description="the relayed init burst",
+            )
             await listener.send("vfo:0,0,14074001;")  # type: ignore[attr-defined]
-            await wait_until(lambda: ("VFO", 0, 0, 14074001) in observed.params)
-            await wait_until(
-                lambda: ("vfo", ("0", "0", "14074001")) in handler.commands
+            assert await await_until(
+                lambda: ("VFO", 0, 0, 14074001) in observed.params,
+                timeout=10.0,
+                description="the relayed vfo echo",
+            )
+            assert await await_until(
+                lambda: ("vfo", ("0", "0", "14074001")) in handler.commands,
+                timeout=10.0,
+                description="the upstream vfo command",
             )
         finally:
             await close_listener(listener)
@@ -250,7 +255,11 @@ async def test_binary_recorded_as_header_only(
                 )
             )
             upstream.broadcast_binary(header + payload)
-            await wait_until(lambda: len(observed.packets) > 0)
+            assert await await_until(
+                lambda: len(observed.packets) > 0,
+                timeout=10.0,
+                description="the relayed binary packet",
+            )
             tx_header = pack_header(
                 StreamHeader(
                     receiver=0,
@@ -265,7 +274,11 @@ async def test_binary_recorded_as_header_only(
                 )
             )
             await listener.send(tx_header + payload)  # type: ignore[attr-defined]
-            await wait_until(lambda: len(handler.binaries) > 0)
+            assert await await_until(
+                lambda: len(handler.binaries) > 0,
+                timeout=10.0,
+                description="the upstream binary frame",
+            )
             assert handler.binaries[0] == tx_header + payload
             packet = observed.packets[-1]
             assert packet.data == payload  # type: ignore[attr-defined]
@@ -317,9 +330,17 @@ async def test_size_cap_stops_recording_not_relay(
         observed = Observed()
         listener = await connect_listener(port, observed)
         try:
-            await wait_until(lambda: len(observed.params) >= len(BURST))
+            assert await await_until(
+                lambda: len(observed.params) >= len(BURST),
+                timeout=10.0,
+                description="the relayed init burst",
+            )
             await listener.send("vfo:0,0,14074001;")  # type: ignore[attr-defined]
-            await wait_until(lambda: ("VFO", 0, 0, 14074001) in observed.params)
+            assert await await_until(
+                lambda: ("VFO", 0, 0, 14074001) in observed.params,
+                timeout=10.0,
+                description="the relayed vfo echo",
+            )
         finally:
             await close_listener(listener)
     finally:
@@ -459,15 +480,18 @@ async def test_upstream_ping_and_close_replies_are_masked(
             head = await reader.readuntil(b"\r\n\r\n")
             assert head.startswith(b"HTTP/1.1 101")
 
-            async def _session_over() -> bool:
+            def _session_over() -> bool:
                 files = sorted(tmp_path.glob("*.jsonl"))
                 if not files:
                     return False
                 text = files[0].read_text(encoding="utf-8")
                 return '"session_end"' in text
 
-            while not await _session_over():
-                await asyncio.sleep(0.02)
+            assert await await_until(
+                _session_over,
+                timeout=10.0,
+                description="the capture session_end",
+            )
     finally:
         if client_writer is not None:
             client_writer.close()
@@ -510,9 +534,17 @@ async def test_clean_shutdown_writes_session_end(
         port = await proxy.start()
         observed = Observed()
         listener = await connect_listener(port, observed)
-        await wait_until(lambda: len(observed.params) >= len(BURST))
+        assert await await_until(
+            lambda: len(observed.params) >= len(BURST),
+            timeout=10.0,
+            description="the relayed init burst",
+        )
         await close_listener(listener)
-        await wait_until(lambda: len(list(tmp_path.glob("*.jsonl"))) == 1)
+        assert await await_until(
+            lambda: len(list(tmp_path.glob("*.jsonl"))) == 1,
+            timeout=10.0,
+            description="the finished capture file",
+        )
     finally:
         async with asyncio.timeout(10.0):
             await proxy.stop()

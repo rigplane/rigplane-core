@@ -1012,6 +1012,55 @@ def _ham_only(payload: dict) -> list[dict]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("region", "band", "expected"),
+    [
+        ("US", "2200m", [(135_700, 137_800, "other", "ALL", "notify UTC")]),
+        ("US", "630m", [(472_000, 479_000, "other", "ALL", "notify UTC")]),
+        ("IARU-R1", "2200m", [(135_700, 137_800, "cw", "CW", "QRSS")]),
+        (
+            "IARU-R1",
+            "630m",
+            [
+                (472_000, 475_000, "cw", "CW", "200 Hz max bandwidth"),
+                (475_000, 479_000, "digital", "NB", "500 Hz bandwidth suggested"),
+            ],
+        ),
+    ],
+)
+async def test_lf_band_edges_over_real_http(
+    tmp_path: Path,
+    region: str,
+    band: str,
+    expected: list[tuple[int, int, str, str, str]],
+) -> None:
+    plans = _copy_plans(tmp_path)
+    _write_region(plans, "IARU-R3")
+    srv = WebServer(None, WebConfig(host="127.0.0.1", port=0, band_plans_dir=plans))
+    try:
+        await srv.start()
+        host, port = _addr(srv)
+        status, _, raw = await _http_post_json(
+            host, port, "/api/v1/band-plan/config", {"region": region}
+        )
+        assert status == 200
+        assert json.loads(raw)["region"] == region
+        payload = await _get_segments_json(
+            host, port, expected[0][0] - 1, expected[-1][1] + 1
+        )
+        segments = _ham_only(payload)
+        assert [
+            (s["band"], s["start"], s["end"], s["mode"], s["label"]) for s in segments
+        ] == [
+            (band, start, end, mode, label) for start, end, mode, label, _ in expected
+        ]
+        for segment, (_, _, _, _, note) in zip(segments, expected, strict=True):
+            assert note in segment["notes"]
+    finally:
+        await srv.stop()
+
+
+@pytest.mark.asyncio
 async def test_region_selection_over_real_http(tmp_path: Path) -> None:
     """Select regions via POST, read segments/config via GET (finding 8a).
 

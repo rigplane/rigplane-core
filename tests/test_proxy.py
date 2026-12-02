@@ -9,7 +9,8 @@ import pytest
 
 from rigplane_testkit.ports import udp_ports as udp_ports
 
-from rigplane.proxy import _RelayProtocol, run_proxy
+from rigplane.proxy import SESSION_TIMEOUT, _RelayProtocol, _session_watchdog, run_proxy
+from rigplane.testing.timing import VirtualClock, await_until
 
 _LISTEN_HOST = "127.0.0.1"
 
@@ -100,10 +101,14 @@ class TestRelayProtocol:
         relay.datagram_received(b"from_radio", ("192.168.1.100", 50001))
         assert len(sent) == 0
 
-    def test_session_timeout(self) -> None:
-        """Client addr is cleared after timeout."""
-        import time
+    @pytest.mark.asyncio
+    async def test_session_timeout(self, virtual_clock: VirtualClock) -> None:
+        """Client addr is cleared after timeout.
 
+        Virtual time: the relay's ``time.monotonic`` stamp is pushed past
+        the session timeout and the real ``_session_watchdog`` performs
+        the expiry while ``elapse`` fires its sleep — no wall sleeps.
+        """
         relay = _RelayProtocol("192.168.1.100", 50001, "control")
 
         class FakeTransport:
@@ -117,13 +122,17 @@ class TestRelayProtocol:
         relay.datagram_received(b"hello", ("10.0.0.5", 12345))
         assert relay.client_addr is not None
 
-        # Simulate timeout
-        relay.last_activity = time.monotonic() - 120.0
-        from rigplane.proxy import SESSION_TIMEOUT
+        # Simulate timeout: push the stamp the production code set above
+        # 120 s into the past (no clock read in the test body).
+        relay.last_activity -= 120.0
 
-        now = time.monotonic()
-        if relay.client_addr and (now - relay.last_activity) > SESSION_TIMEOUT:
-            relay.client_addr = None
+        watchdog = asyncio.create_task(_session_watchdog([relay]))
+        try:
+            await virtual_clock.elapse(SESSION_TIMEOUT)
+        finally:
+            watchdog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog
 
         assert relay.client_addr is None
 
@@ -140,29 +149,33 @@ class TestRelayProtocol:
 async def test_run_proxy_starts_and_stops(
     caplog: pytest.LogCaptureFixture, udp_ports
 ) -> None:
-    """run_proxy binds its relay ports and releases them when cancelled."""
+    """run_proxy binds its relay ports and releases them when cancelled.
+
+    The "Proxy started" log is a real event (sockets bound on this loop),
+    so the wait uses ``await_until`` — no wall-clock polling.
+    """
     caplog.set_level(logging.INFO, logger="rigplane.runtime.proxy")
     ports = udp_ports.reserve(_RELAY_PORTS)
     base_port = ports[0]
 
     task = asyncio.create_task(run_proxy("192.168.1.100", _LISTEN_HOST, base_port))
     try:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 5.0
-        while not any(
-            record.getMessage().startswith(_STARTED_LOG_PREFIX)
-            for record in caplog.records
-        ):
-            if task.done():
-                raise AssertionError(
-                    f"run_proxy ended before reporting startup on {ports}: "
-                    f"{_why_it_ended(task)}"
+        await await_until(
+            lambda: (
+                task.done()
+                or any(
+                    record.getMessage().startswith(_STARTED_LOG_PREFIX)
+                    for record in caplog.records
                 )
-            if loop.time() > deadline:
-                raise AssertionError(
-                    f"run_proxy did not report startup on {ports} within 5s"
-                )
-            await asyncio.sleep(0.01)
+            ),
+            timeout=5.0,
+            description=f"run_proxy startup on {ports}",
+        )
+        if task.done():
+            raise AssertionError(
+                f"run_proxy ended before reporting startup on {ports}: "
+                f"{_why_it_ended(task)}"
+            )
 
         assert not task.done(), (
             f"run_proxy ended after reporting startup: {_why_it_ended(task)}"

@@ -45,7 +45,7 @@ const intentSpecs = [
   { names: ['scan_start'], params: { type: 'integer' } },
   { names: ['set_attenuator'], params: { db: 'integer', receiver: 'receiver' } },
   { names: ['set_band'], params: { band: 'integer' } },
-  { names: ['set_dash_ratio'], params: { ratio: 'integer' } },
+  { names: ['set_dash_ratio'], params: { value: 'integer' } },
   { names: ['set_filter'], params: { filter: 'integer', receiver: 'receiver?' } },
   { names: ['set_filter_shape'], params: { shape: 'integer', receiver: 'receiver' } },
   { names: ['set_filter_width'], params: { width: 'integer', receiver: 'receiver?' } },
@@ -89,9 +89,9 @@ export type RadioIntentName = RadioIntent['name'];
 const specEntries = intentSpecs.flatMap(({ names, params }) => names.map((name) => [name, params] as const));
 export const RADIO_INTENT_NAMES = Object.freeze(specEntries.map(([name]) => name)) as readonly RadioIntentName[];
 const specsByName = new Map<string, Readonly<Record<string, FieldSpec>>>(specEntries);
-/** Read-only view of each intent's declared parameter names, required and optional together. */
-export const RADIO_INTENT_PARAM_NAMES: Readonly<Record<string, readonly string[]>> = Object.freeze(
-  Object.fromEntries(specEntries.map(([name, params]) => [name, Object.freeze(Object.keys(params))])),
+/** Read-only view of each intent's declared parameters: name -> kind, a trailing `?` marks it optional. */
+export const RADIO_INTENT_PARAM_SPECS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze(
+  Object.fromEntries(specEntries.map(([name, params]) => [name, Object.freeze({ ...params })])),
 );
 
 export function isNormalizedLevel(value: unknown): value is number {
