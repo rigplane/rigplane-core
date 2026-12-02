@@ -6,6 +6,7 @@
 
 import { COLOR_SCHEMES, type ColorSchemeName, type WaterfallOptions } from './waterfall-renderer';
 import { estimateNoiseFloor, followNoiseFloor } from './noise-floor';
+import { readDrawingBuffer, type PixelFrame } from '../canvas/panorama-snapshot';
 import {
   defaultStackedTraceSettings, projectStackedDepth, projectStackedRow, stackedColumnCount,
   stackedGlidePhase, stackedRowGeometry,
@@ -536,6 +537,14 @@ export class StackedTraceRenderer {
     }
     this.drawRow((this.head + 1) % this.slots, 0, true);
     return phase < 1;
+  }
+
+  /** Paints the stack for `now` and reads it back in the same task (MOR-5011). */
+  snapshot(now: number): PixelFrame | null {
+    if (this.destroyed) return null;
+    this.draw(now);
+    if (this.width <= 0 || this.height <= 0) return null;
+    return readDrawingBuffer(this.gl, this.width, this.height);
   }
 
   /** Returns true when the change needs a repaint. */

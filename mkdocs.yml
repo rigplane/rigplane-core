@@ -9,12 +9,51 @@ repo_name: rigplane/rigplane-core
 # end users or search indexing.
 exclude_docs: |
   EXTENDED_PROTOCOL_RESEARCH.md
+  PROJECT.md
+  PERFORMANCE.md
+  AUDIO_STREAMING_PROFILE.md
   architecture/
+  internals/
+  validation/
+  i18n/core-string-inventory.md
+  i18n/faceplate-locale-invariance.md
+  i18n/locale-contract.md
   contracts/
+  development/
   operations/
   parity/
   plans/
+  superpowers/
+  validation/cat-audits/
+  validation/cross-surface-artifact-proof.md
+  validation/desktop-v2-v3-parity.md
+  validation/tci-capture-c0.md
+  validation/workspace-v1-verification.md
+  internals/audio-capture-health.md
+  internals/backend-neutral-readiness-gap-register.md
+  internals/base-controlled-required-gates.md
+  internals/bench-nightly.md
+  internals/ci-platform-subset.md
+  internals/cli-design.md
+  internals/coordinator-policy.md
+  internals/github-project-workflow.md
+  internals/hamlib-provider-rollout.md
+  internals/ic7610-control-readback-audit.md
+  internals/ic7610-fake-fidelity.md
+  internals/legacy-state-writer-inventory.md
+  internals/radio-acquisition-policy.md
+  internals/radio-acquisition-scheduler.md
+  internals/radio-state-pipeline-contracts.md
+  internals/radio-state-pipeline-regression-matrix.md
+  internals/radio-state-pipeline-validation.md
+  internals/radio-state-store.md
   internals/rfc-audio-v1-mini.md
+  internals/sim-architecture.md
+  internals/sim-serve-contract.md
+  internals/skins-presentation-boundary-gate.md
+  internals/soak.md
+  internals/ui-statestore-authority-contract.md
+  internals/usb-audio-pairing.md
   overrides/
 
 theme:
@@ -88,6 +127,7 @@ nav:
       - Installation: guide/installation.md
       - Migrating to 3.0: migrate.md
       - What's New in 3.0: whats-new.md
+      - 3.0 Known Limitations: release-notes/2026-beta-known-limitations.md
       - Quick Start: guide/quickstart.md
       - CLI Reference: guide/cli.md
       - Configuration: guide/configuration.md
@@ -110,16 +150,15 @@ nav:
       - TCI Setup (Control Phase): guide/tci-setup.md
       - Audio Recipes: guide/audio-recipes.md
       - Web UI: guide/web-ui.md
+      - SDR Panadapter: guide/sdr-panadapter.md
       - Operating Away From Home: guide/remote-operation.md
       - Diagnostic Reports: guide/diagnostic-reports.md
       - Radio Probe: guide/radio-probe.md
+      - TX Safety in Validation: guide/tx-safety.md
       - CI-V Commands: guide/commands.md
       - Troubleshooting: guide/troubleshooting.md
   - Localization:
       - Translator guide: i18n/translating.md
-      - Core string inventory: i18n/core-string-inventory.md
-      - Locale preference contract: i18n/locale-contract.md
-      - Faceplate locale-invariance policy: i18n/faceplate-locale-invariance.md
   - API Reference:
       - Public API Surface: api/public-api-surface.md
       - IcomRadio: api/radio.md
@@ -141,22 +180,9 @@ nav:
       - Scope: api/scope.md
       - Web: api/web.md
       - Command Catalog: api/command-catalog.md
-  - Internals:
-      - Architecture: internals/architecture.md
-      - Hamlib provider rollout: internals/hamlib-provider-rollout.md
-      - Project Overview: PROJECT.md
-      - Protocol Deep Dive: internals/protocol.md
+  - Reference:
       - Radio Protocol: radio-protocol.md
-      - Reliability semantics: internals/reliability-semantics.md
-      - Raw CI-V transactions: internals/raw-civ-transactions.md
-      - GitHub Project workflow: internals/github-project-workflow.md
       - Capabilities Matrix: capabilities-matrix.md
-      - Running validation: validation/running-validation.md
-      - Universal validation matrix: validation/universal-matrix.md
-      - CLI design: internals/cli-design.md
-      - Performance: PERFORMANCE.md
-      - Audio Streaming Profile: AUDIO_STREAMING_PROFILE.md
-      - Contributing: internals/contributing.md
       - Changelog: CHANGELOG.md
       - Security: SECURITY.md
 

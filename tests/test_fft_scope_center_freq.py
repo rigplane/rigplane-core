@@ -2,6 +2,8 @@
 
 import pytest
 
+from rigplane.audio.scope_source import AudioFftSource
+from rigplane.scope.models import Coverage, FollowView
 from rigplane.web.scope_sources import WebScopePcmTap
 from rigplane.web.server import WebServer, WebConfig
 from test_audio_scope_dispatch import _seed_audio_facts
@@ -37,6 +39,49 @@ def test_audio_passband_refuses_missing_facts():
         WebScopePcmTap(server).facts()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model,mode,observed,slot,width,low,high",
+    [
+        ("IC-705", "WFM", None, None, 200_000, -24_000, 24_000),
+        ("FTX-1", "FM", None, None, 16_000, -8_000, 8_000),
+        ("FTX-1", "AM", None, None, 9_000, -4_500, 4_500),
+        ("FTX-1", "FM-N", None, None, 9_000, -4_500, 4_500),
+        ("FTX-1", "DATA-FM-N", None, None, 9_000, -4_500, 4_500),
+        ("FTX-1", "DATA-FM", None, None, 16_000, -8_000, 8_000),
+        ("FTX-1", "AM-N", None, None, 6_000, -3_000, 3_000),
+        ("IC-705", "AM", None, None, 9_000, -4_500, 4_500),
+        ("IC-705", "AM", None, 4, 9_000, -4_500, 4_500),
+        ("IC-705", "AM", None, 2, 6_000, -3_000, 3_000),
+        ("IC-705", "AM", 2400, 2, 2400, -1200, 1200),
+        ("X6200", "FM", None, None, 48_000, -24_000, 24_000),
+    ],
+)
+async def test_audio_scope_grants_mode_width_or_pcm_bandwidth(
+    model, mode, observed, slot, width, low, high
+):
+    from test_handlers_coverage import _RelayRadio
+
+    frequency = 98_500_000 if mode == "WFM" else 14_074_000
+    server = WebServer(_RelayRadio(), WebConfig(radio_model=model))
+    _seed_audio_facts(
+        server, mode=mode, frequency=frequency, width=observed, filter_num=slot
+    )
+    source = server._audio_scope_source
+    assert isinstance(source, AudioFftSource)
+    grant = await source.set_view(FollowView("vfo", 2400))
+    assert grant.coverage == Coverage(frequency + low, frequency + high)
+    assert server._audio_scope_tap is not None
+    facts = server._audio_scope_tap.facts()
+    assert facts.high_offset_hz - facts.low_offset_hz == width
+    snapshot = server.command_state_store.snapshot()
+    status = server._build_public_state_from_snapshot(snapshot)["fieldStatus"][
+        "main.filterWidth"
+    ]
+    assert status["observed"] is (observed is not None)
+    assert ("default" in status.get("quality", ())) is (observed is None)
+
+
 @pytest.mark.parametrize(
     "model,mode,half",
     [
@@ -48,13 +93,7 @@ def test_audio_passband_refuses_missing_facts():
         ("IC-7300", "RTTY", 1350),
     ],
 )
-def test_ambiguous_modes_map_main_symmetric_crop(model, mode, half):
-    """CW/CW-R/RTTY/RTTY-R keep main's symmetric VFO-centered RF placement.
-
-    Main's AudioFftScope crops symmetrically to the mode filter rule
-    (set_mode_bandwidth(rule.max_hz)); the new source must grant the same
-    coverage instead of refusing the mapping.
-    """
+def test_ambiguous_modes_keep_the_legacy_observed_crop(model, mode, half):
     server = WebServer(None, WebConfig(radio_model=model))
     _seed_audio_facts(server, mode=mode)
     facts = WebScopePcmTap(server).facts()
@@ -76,6 +115,7 @@ def test_ambiguous_modes_map_main_symmetric_crop(model, mode, half):
         ("FTX-1", "CW-R"),
         ("FTX-1", "RTTY"),
         ("FTX-1", "RTTY-R"),
+        ("FTX-1", "WFM"),
     ],
 )
 def test_unruled_modes_map_full_spectrum(model, mode):
@@ -83,7 +123,7 @@ def test_unruled_modes_map_full_spectrum(model, mode):
     from rigplane.audio.scope_source import AudioPassband
 
     server = WebServer(None, WebConfig(radio_model=model))
-    _seed_audio_facts(server, mode=mode)
+    _seed_audio_facts(server, mode=mode, width=None)
     assert WebScopePcmTap(server, sample_rate=48000).facts() == AudioPassband(
         14_074_000, -24000, 24000, "both"
     )

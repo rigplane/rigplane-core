@@ -17,6 +17,7 @@
   import { getHostUi, powerRequestAllowed } from '$lib/local-extensions/host-ui';
   import { runtime } from '$lib/runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
+  import { faultMessage } from './semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
 
   let {
@@ -117,8 +118,12 @@
   {/if}
 
   {#if txState.fault}
+    <!-- MOR-4978 round 4: the badge reads the same operator sentence as the
+         TX panel (`faultMessage`) — a named cut in its own words, an unknown
+         code in the generic fault text — never the bare wire code. `data-fault`
+         stays the machine channel for support. -->
     <div class="global-tx-fault" role="alert" data-testid="global-tx-fault" data-fault={txState.fault}>
-      TX FAULT: {txState.fault}
+      {faultMessage(txState)}
     </div>
   {/if}
 

@@ -23,6 +23,7 @@ import time
 from collections import deque
 from collections.abc import (
     AsyncIterator,
+    Awaitable,
     Callable,
     Iterable,
     Iterator,
@@ -36,7 +37,9 @@ from typing import Any
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
+import serial
 
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
@@ -69,10 +72,16 @@ from rigplane.radio_state import RadioState
 from rigplane.runtime._civ_rx import _profile_path_for_observation
 from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.radio_initial_state import fetch_initial_state
+from rigplane.startup_abort import (
+    StartupAbortReason,
+    parse_startup_abort_reason,
+    parse_startup_os_error,
+)
 from rigplane.web import web_startup
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import (
     ManagedTransmitDocumentPublic,
+    RadioHealthPublic,
     ServerStatePublic,
 )
 from rigplane.web.web_startup import (
@@ -3096,8 +3105,13 @@ async def test_ftx1_refused_operating_mode_still_aborts_startup() -> None:
             assert str(caught.value) == (
                 "web startup aborted: declared read 'main.mode' "
                 "(receiver.main.active.freq_mode.mode); command 'MD0;'; frame '?;': "
-                "Radio rejected command 'MD0;' (returned '?;'). "
+                "Radio rejected command 'MD0;' (returned '?;') "
+                "[reason=declared_read_refused]. "
                 "Refusing to start a half-working server."
+            )
+            assert (
+                parse_startup_abort_reason(str(caught.value))
+                is StartupAbortReason.DECLARED_READ_REFUSED
             )
         finally:
             await server.stop()
@@ -3503,6 +3517,8 @@ def _read_value(request: CivFrame) -> bytes:
         return bcd_encode(14_074_000)
     if request.command == 0x26:
         return b"\x01\x00\x01"
+    if (request.command, request.sub) == (0x15, 0x01):
+        return b"\x01"
     if request.command in (0x14, 0x15):
         return b"\x01\x28"
     if (request.command, request.sub) == (0x21, 0x00):
@@ -3920,7 +3936,62 @@ async def test_never_answered_critical_path_fails_startup_after_three_attempts()
     assert message.endswith("Refusing to start a half-working server.")
     assert "receiver.main.active.freq_mode.freq_hz" in message
     assert "still unanswered after 3 failed reads of its request group" in message
+    assert "[reason=critical_path_unanswered]" in message
     assert scheduler.startup_defect is not None
+    assert (
+        parse_startup_abort_reason(message)
+        is StartupAbortReason.CRITICAL_PATH_UNANSWERED
+    )
+
+
+@pytest.mark.asyncio
+async def test_refused_critical_path_fails_startup_as_refused_after_three_attempts() -> (
+    None
+):
+    """MOR-4972: three refused reads on a critical path abort as refused.
+
+    Gate-level twin of the unanswered proof above, with the same
+    ``IcomRadio``, ``_critical_wait_profile(path=FREQ)``, ``_GateClock``
+    and ``_fake_gate_clock`` setup. Its ``on_tick`` calls
+    ``scheduler.record_read_refusal((FREQ,), now=now)`` — what
+    ``_civ_rx.py`` does on an ``FA`` (recording no defect) — instead of
+    letting reads time out. The gate's own refused-vs-unanswered choice
+    (``web_startup.py``) picks ``DECLARED_READ_REFUSED`` here, so
+    dropping ``reason_code=reason_code`` at the call site would turn
+    this red.
+    """
+
+    FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
+    radio = IcomRadio("192.168.1.100", model="IC-7300")
+    server = WebServer(radio, _gated_config())
+    scheduler = AcquisitionScheduler(profile=_critical_wait_profile(path=FREQ))
+    radio._acquisition_scheduler = scheduler
+    radio._INITIAL_STATE_GAP_LAN = radio._INITIAL_STATE_GAP_SERIAL = 0.05
+    assert scheduler.unobserved_startup_paths(()) == (FREQ,)
+
+    def _re_read_with_refusal(now: float) -> None:
+        # What the drain does with a refused cadence group: the CI-V
+        # layer answers ``FA`` and records the refusal without a defect;
+        # the gate counts the refusals toward the attempt budget.
+        scheduler.record_read_refusal((FREQ,), now=now)
+
+    clock = _GateClock(stop_at=6.0)
+    clock.on_tick = _re_read_with_refusal
+    with _fake_gate_clock(clock):
+        with pytest.raises(RuntimeError) as caught:
+            await _await_initial_state_acquisition(server, sweep=True)
+
+    message = str(caught.value)
+    assert message.startswith("web startup aborted: ")
+    assert message.endswith("Refusing to start a half-working server.")
+    assert "receiver.main.active.freq_mode.freq_hz" in message
+    assert scheduler.startup_defect is not None
+    assert scheduler.startup_defect.label == "startup gate"
+    assert "read refused after 3 failed reads of its request group" in message
+    assert "[reason=declared_read_refused]" in message
+    assert (
+        parse_startup_abort_reason(message) is StartupAbortReason.DECLARED_READ_REFUSED
+    )
 
 
 @pytest.mark.asyncio
@@ -4713,14 +4784,17 @@ def _startup_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_station_survives_ftx1_mode_zero(
+async def test_station_survives_an_unassigned_ftx1_mode_code(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     from rigplane.backends.yaesu_cat.observations import _MAIN_FREQ, _MAIN_MODE
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
     # Fault injection bypasses the simulator's write-side mode validation.
-    fake._mode_code = "0"
+    # G and J are the codes the FTX-1 CAT manual still marks unused. Code 0
+    # used to stand in here; it is WFM since MOR-5170 (bench: ``MD00`` at
+    # 96.9 MHz), so it is an assigned mode at the end of this test instead.
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4741,19 +4815,19 @@ async def test_station_survives_ftx1_mode_zero(
             assert radio._acquisition_scheduler.startup_defect is None
 
             assert await radio.read_mode() == ("UNKNOWN", None)
-            fake._mode_code = "G"
+            fake._mode_code = "J"
             assert await radio.read_mode() == ("UNKNOWN", None)
             fake._mode_code = "2"
             assert await radio.read_mode() == ("USB", None)
             fake._mode_code = "0"
-            assert await radio.read_mode() == ("UNKNOWN", None)
+            assert await radio.read_mode() == ("WFM", None)
             diagnostics = server._state_acquisition_diagnostics_payload()
             events = [
                 event
                 for event in diagnostics["events"]["events"]
                 if event["kind"] == "unknown_status"
             ]
-            assert [event["details"]["raw"] for event in events] == ["0", "G"]
+            assert [event["details"]["raw"] for event in events] == ["G", "J"]
             assert (
                 sum(
                     "Unrecognized radio status" in message
@@ -4765,6 +4839,81 @@ async def test_station_survives_ftx1_mode_zero(
         await fake.stop()
 
 
+def _mode_quality(server: WebServer) -> list[str]:
+    return list(server.build_public_state()["fieldStatus"]["main.mode"]["quality"])
+
+
+@pytest.mark.asyncio
+async def test_ftx1_unknown_mode_field_status_names_the_reason_until_a_valid_read() -> (
+    None
+):
+    from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
+    from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE
+
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
+    fake._mode_code = "G"
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            assert server.command_state_store.field(_MAIN_MODE).value == "UNKNOWN"
+            assert server.build_public_state()["main"]["mode"] == "UNKNOWN"
+            assert UNKNOWN_MODE_CODE in _mode_quality(server)
+
+            fake._mode_code = "2"
+            assert await await_until(
+                lambda: server.command_state_store.field(_MAIN_MODE).value == "USB",
+                timeout=10.0,
+            )
+            assert UNKNOWN_MODE_CODE not in _mode_quality(server)
+            assert server.build_public_state()["main"]["mode"] == "USB"
+    finally:
+        await fake.stop()
+
+
+def test_civ_unassigned_mode_byte_satisfies_startup_with_the_reason() -> None:
+    """An IC-7300 answering an unassigned CI-V mode byte (0x0A) still starts.
+
+    The mode path counts as observed for the start-up gate, the state shows
+    ``UNKNOWN`` with the ``unknown_mode_code`` reason, and a later valid
+    mode answer clears the reason.
+    """
+
+    from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE
+
+    radio = IcomRadio("192.168.1.100", model="IC-7300")
+    server = WebServer(radio, _gated_config())
+    scheduler = _acquisition_scheduler(server)
+    assert scheduler is not None
+    assert MODE in scheduler.unobserved_startup_paths(())
+    store_mode = FieldPath.active("0", "freq_mode", "mode")
+
+    def mode_answer(raw: int) -> None:
+        radio._civ_runtime._apply_state_store_observations(
+            CivFrame(
+                to_addr=0xE0,
+                from_addr=0x94,
+                command=0x04,
+                sub=None,
+                data=bytes([raw, 0x01]),
+            )
+        )
+
+    mode_answer(0x0A)
+    assert MODE not in scheduler.unobserved_startup_paths(
+        _observed_paths(server, scheduler)
+    )
+    field = server.command_state_store.field(store_mode)
+    assert field.value == "UNKNOWN"
+    assert UNKNOWN_MODE_CODE in field.quality
+
+    mode_answer(0x01)
+    field = server.command_state_store.field(store_mode)
+    assert field.value == "USB"
+    assert UNKNOWN_MODE_CODE not in field.quality
+
+
 @pytest.mark.asyncio
 async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> None:
     from rigplane.rigctld.contract import ClientSession, HamlibError, RigctldConfig
@@ -4772,7 +4921,8 @@ async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> Non
     from rigplane.rigctld.protocol import format_response, parse_line
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4792,6 +4942,30 @@ async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> Non
 
 
 @pytest.mark.asyncio
+async def test_rigctld_reports_wfm_for_ftx1_mode_code_zero() -> None:
+    """MOR-5170: FTX-1 code 0 is an assigned mode, so rigctld ``get_mode``
+    answers ``WFM`` with no passband instead of ``ENAVAIL``. The fake's
+    constructor accepts the code without fault injection."""
+    from rigplane.rigctld.contract import HamlibError, RigctldConfig
+    from rigplane.rigctld.handler import RigctldHandler
+    from rigplane.rigctld.protocol import parse_line
+
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), mode_code="0")
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            handler = RigctldHandler(
+                radio, RigctldConfig(), state_store=server.command_state_store
+            )
+            response = await handler.execute(parse_line(b"m"))
+            assert response.error == HamlibError.OK
+            assert response.values == ["WFM", "0"]
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
 async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
     from rigplane.audio.route import TxAudioSource, resolve_audio_route
     from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
@@ -4800,7 +4974,8 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
     from rigplane.tci_adapter.notifier import tx_role_tci
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4816,30 +4991,368 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
             assert resolve_audio_route(radio).tx_audio_source is TxAudioSource.USB
             assert tx_role_tci(server.command_state_store, split=False) == (None, None)
 
+            assert fake.mode_code == "G"
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_wfm_mode_dependent_paths_on_ftx1() -> None:
+    """MOR-5170: FTX-1 WFM has no width table and no DATA partner.
+
+    The width read carries no Hz value (none is invented for a mode with
+    no Table 5 row) and both mode-dependent writes refuse."""
+    from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
+    from rigplane.backends.yaesu_cat.radio import FilterWidthReading
+    from rigplane.core.exceptions import CommandError
+
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), mode_code="0")
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            assert server.command_state_store.field(_MAIN_MODE).value == "WFM"
+            assert await radio.read_filter_width_reading() == FilterWidthReading(
+                hz=None, radio_default=False
+            )
+            with pytest.raises(CommandError, match="without a width table"):
+                await radio.set_filter_width(2400)
+            with pytest.raises(CommandError, match="No DATA mode partner"):
+                await radio.set_data_mode(True)
             assert fake.mode_code == "0"
+    finally:
+        await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# MOR-5170: WFM through the public API (capabilities, command, public state)
+# ---------------------------------------------------------------------------
+
+# Bound for one wait on the real listener. The production poller, the CAT
+# fake and the client sockets run on real time here, so this bounds a stuck
+# run; it is never the expected wait.
+_PUBLIC_API_DEADLINE_S = 30.0
+
+
+def _answering_ftx1_fake(**kwargs: Any) -> FakeCatRadio:
+    """The bench FTX-1 recording, answering every poll the station makes.
+
+    ``FT;`` is silent in ``_ftx1_table_silent_on_ft``; held as a register
+    answering ``FT0;`` (MAIN transmits), no poll read times out, so the
+    command queue drains at the medium cadence.
+    """
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), **kwargs)
+    fake.hold("FT", "0")
+    return fake
+
+
+def _fake_usb_audio() -> tuple["UsbAudioDriver", "FakeAudioBackend"]:  # noqa: F821
+    """The FTX-1's USB CODEC on the suite's fake audio backend.
+
+    The real ``UsbAudioDriver`` over ``FakeAudioBackend``, the shape
+    ``test_no_port_start_runs_the_real_deferred_bridge_once_connected``
+    gives its serial radio: the audio relay a scope subscription arms
+    opens a real RX stream with no OS device behind it. Returns the
+    driver and its backend, whose ``rx_streams`` show what opened.
+    """
+    from rigplane.audio.backend import (
+        AudioDeviceId,
+        AudioDeviceInfo,
+        FakeAudioBackend,
+    )
+    from rigplane.audio.usb_driver import UsbAudioDriver
+
+    device = AudioDeviceInfo(
+        id=AudioDeviceId(0),
+        name="USB Audio CODEC",
+        input_channels=2,
+        output_channels=2,
+    )
+    backend = FakeAudioBackend(devices=[device])
+    driver = UsbAudioDriver(
+        rx_device=device.name, tx_device=device.name, backend=backend
+    )
+    return driver, backend
+
+
+@asynccontextmanager
+async def _served_ftx1(
+    fake: FakeCatRadio, *, audio_driver: Any = None
+) -> AsyncIterator[tuple[WebServer, aiohttp.ClientSession, str]]:
+    """The real FTX-1 backend over *fake*, served on a real listener.
+
+    The production path of
+    ``test_yaesu_silent_tx_func_still_opens_with_tx_target_unknown``:
+    ``FakeCatRadio`` behind the real ``YaesuCatRadio`` and its observation
+    poller, through ``WebServer.start()``. Yields the server, a real
+    ``aiohttp`` client session and its ``http://127.0.0.1:<port>`` base.
+    *audio_driver* (``_fake_usb_audio``) replaces the radio's PortAudio
+    driver, so an audio consumer in the test opens fake streams only.
+    """
+    radio = YaesuCatRadio(
+        device=fake.device_url, profile="ftx1", audio_driver=audio_driver
+    )
+    await asyncio.wait_for(radio.connect(), 30)
+    assert radio.connected
+    config = _gated_config()
+    config.radio_model = "FTX-1"
+    server = WebServer(radio, config)
+    try:
+        await asyncio.wait_for(server.start(), 60)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=_PUBLIC_API_DEADLINE_S)
+        ) as session:
+            yield server, session, f"http://127.0.0.1:{server.port}"
+    finally:
+        await server.stop()
+        await radio.disconnect()
+
+
+async def _get_json(
+    session: aiohttp.ClientSession, base: str, path: str
+) -> dict[str, Any]:
+    async with session.get(base + path) as response:
+        assert response.status == 200, await response.text()
+        return await response.json()  # type: ignore[no-any-return]
+
+
+async def _await_public_mode(
+    session: aiohttp.ClientSession, base: str, mode: str
+) -> dict[str, Any]:
+    """``GET /api/v1/state`` polled until ``main.mode`` is *mode*."""
+    seen: object = None
+    try:
+        async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+            while True:
+                state = await _get_json(session, base, "/api/v1/state")
+                seen = state["main"]["mode"]
+                if seen == mode:
+                    return state
+                await asyncio.sleep(0.1)
+    except TimeoutError:
+        raise AssertionError(
+            f"public state still reports main.mode={seen!r}, waiting for {mode!r}"
+        ) from None
+
+
+def _mode_writes(fake: FakeCatRadio, sent: int) -> tuple[str, ...]:
+    """The mode writes the fake received after its *sent*-th line
+    (``MD0;``/``MD1;`` are the poller's reads)."""
+    return tuple(
+        line
+        for line in fake.commands[sent:]
+        if line.startswith("MD") and line not in ("MD0;", "MD1;")
+    )
+
+
+async def _await_mode_writes(fake: FakeCatRadio, sent: int) -> tuple[str, ...]:
+    """``_mode_writes`` polled until at least one write has arrived."""
+    try:
+        async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+            while not _mode_writes(fake, sent):
+                await asyncio.sleep(0.01)
+    except TimeoutError:
+        raise AssertionError(
+            f"the radio received no mode write; it got {fake.commands[sent:]!r}"
+        ) from None
+    return _mode_writes(fake, sent)
+
+
+@asynccontextmanager
+async def _command_entry(
+    session: aiohttp.ClientSession, base: str, entry: str
+) -> AsyncIterator[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]]:
+    """One public command entry point, held open for the commands it sends.
+
+    ``http`` is ``POST /api/v1/commands``, which answers once the poller
+    has run the command. ``websocket`` is the ``cmd`` frame the UI sends
+    over ``/api/v1/ws``; its reply is only the enqueue ack, and the poller
+    runs the command later — only while the session is live — so the
+    socket stays open until the block exits.
+    """
+    if entry == "http":
+
+        async def send(command: dict[str, Any]) -> dict[str, Any]:
+            async with session.post(
+                base + "/api/v1/commands", json={"id": "wfm-1", **command}
+            ) as response:
+                assert response.status == 200, await response.text()
+                return await response.json()  # type: ignore[no-any-return]
+
+        yield send
+        return
+    async with session.ws_connect(base.replace("http", "ws") + "/api/v1/ws") as ws:
+
+        async def send(command: dict[str, Any]) -> dict[str, Any]:
+            await ws.send_json({"type": "cmd", "id": "wfm-1", **command})
+            async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+                while True:
+                    message = json.loads((await ws.receive()).data)
+                    if (
+                        message.get("type") == "response"
+                        and message.get("id") == "wfm-1"
+                    ):
+                        return message
+
+        yield send
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real HTTP and WebSocket sockets and the production poller on real time"
+)
+@pytest.mark.parametrize("entry", ["http", "websocket"])
+async def test_wfm_selection_through_the_public_api(entry: str) -> None:
+    """MOR-5170: WFM is selectable, and the selection visible, through the
+    public API.
+
+    ``GET /api/v1/capabilities`` lists WFM for the FTX-1; ``set_mode`` WFM
+    through the public command entry point (``POST /api/v1/commands``, or
+    the ``cmd`` frame the UI's mode panel sends over ``/api/v1/ws``)
+    reaches the radio as ``MD00;``; ``GET /api/v1/state`` then reports
+    ``main.mode == "WFM"``.
+    """
+    fake = _answering_ftx1_fake(mode_code="2")
+    await fake.start()
+    try:
+        async with _served_ftx1(fake) as (_server, session, base):
+            capabilities = await _get_json(session, base, "/api/v1/capabilities")
+            assert "WFM" in capabilities["modes"]
+
+            # Not vacuous: the station starts in USB and the change is seen.
+            before = await _get_json(session, base, "/api/v1/state")
+            assert before["main"]["mode"] == "USB"
+            sent = len(fake.commands)
+
+            command = {"name": "set_mode", "params": {"mode": "WFM", "receiver": 0}}
+            async with _command_entry(session, base, entry) as send:
+                reply = await send(command)
+                assert reply["ok"] is True, reply
+
+                # The wire is read until the write lands — the websocket
+                # reply came before it. The radio took code 0, and the
+                # selection made exactly one mode write.
+                assert await _await_mode_writes(fake, sent) == ("MD00;",)
+                assert fake.mode_code == "0"
+                await _await_public_mode(session, base, "WFM")
+                assert _mode_writes(fake, sent) == ("MD00;",)
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="real HTTP socket and the production poller on real time")
+async def test_station_starting_on_broadcast_fm_publishes_wfm() -> None:
+    """MOR-5170: a station that starts on a radio parked at 96.9 MHz in WFM
+    (CAT code ``0``, the bench answer) serves ``main.mode == "WFM"`` — not
+    ``UNKNOWN`` — from ``GET /api/v1/state``."""
+    fake = _answering_ftx1_fake(frequency_hz=96_900_000, mode_code="0")
+    await fake.start()
+    try:
+        async with _served_ftx1(fake) as (_server, session, base):
+            state = await _await_public_mode(session, base, "WFM")
+            assert state["main"]["freqHz"] == 96_900_000
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real HTTP and scope WebSocket sockets and the production poller on real time"
+)
+async def test_audio_scope_grant_for_broadcast_fm_covers_the_pcm_span() -> None:
+    """MOR-5170: the audio scope is granted for WFM, over the full PCM span.
+
+    The station starts on the radio parked at 96.9 MHz answering CAT code
+    ``0``; the production poller reads that state — nothing is seeded by
+    hand. The UI's full-band ``audio_fft`` request over ``/api/v1/scope``
+    is then granted — not refused, as it is for an unassigned code, whose
+    station reports ``UNKNOWN`` — covering ±24 kHz around the dial: half
+    of the station's 48 kHz audio on each side. The profile declares no
+    width for WFM, so the span is the one the audio source derives from
+    its sample rate; no passband number is invented for the mode.
+    """
+    from rigplane.scope.models import Coverage, FollowView, Subscription, View
+    from rigplane.web.protocol import decode_scope_granted, encode_scope_subscription
+
+    driver, audio = _fake_usb_audio()
+    # Injected past the fake's constructor check (its domain is the
+    # profile's declared codes): a radio may answer a code the profile
+    # does not map, and this test must then fail on the product's refusal
+    # — an ``UNKNOWN`` station with no scope grant — not on the fake's.
+    fake = _answering_ftx1_fake(frequency_hz=96_900_000)
+    fake._mode_code = "0"
+    await fake.start()
+    try:
+        async with _served_ftx1(fake, audio_driver=driver) as (
+            _server,
+            session,
+            base,
+        ):
+            state = await _await_public_mode(session, base, "WFM")
+            assert state["main"]["freqHz"] == 96_900_000
+
+            # What the UI's audio surface requests while no passband is
+            # observed (scope-adapter.ts: AUDIO_FFT_FULL_BAND_VIEW).
+            request = Subscription(
+                "audio_fft", None, FollowView("vfo", 48_000), 1024, 20
+            )
+            async with session.ws_connect(
+                base.replace("http", "ws") + "/api/v1/scope"
+            ) as ws:
+                await ws.send_str(encode_scope_subscription(request))
+                async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+                    message = await ws.receive()
+                assert message.type is aiohttp.WSMsgType.TEXT, message
+                document = json.loads(message.data)
+                assert document["type"] == "granted", document
+                grant = decode_scope_granted(message.data)
+
+            assert (grant.source_id, grant.receiver) == ("audio_fft", None)
+            assert grant.view == View(96_876_000, 96_924_000)
+            assert grant.coverage == Coverage(96_876_000, 96_924_000)
+            # The grant is live: its subscription armed the radio's RX.
+            assert [stream.running for stream in audio.rx_streams] == [True]
     finally:
         await fake.stop()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error_number", "reason"),
-    [(errno.EACCES, "Permission denied"), (errno.EBUSY, "Device or resource busy")],
+    ("kind", "error_number", "name", "reason"),
+    [
+        ("posix", errno.EACCES, "EACCES", "Permission denied"),
+        ("posix", errno.EBUSY, "EBUSY", "Device or resource busy"),
+        ("win32", 5, "ERROR_ACCESS_DENIED", "Access is denied."),
+        ("win32", 32, "ERROR_SHARING_VIOLATION", "Sharing violation."),
+    ],
 )
 async def test_station_reports_nonmissing_yaesu_port_open_error(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    kind: str,
     error_number: int,
+    name: str,
     reason: str,
 ) -> None:
     from rigplane.backends.yaesu_cat import transport
+    from rigplane.core.serial_open import SerialOpenOsError
 
-    device = "/dev/test-yaesu"
+    device = "COM3" if kind == "win32" else "/dev/test-yaesu"
     attempts: list[str] = []
+    error = (
+        serial.SerialException(
+            f"could not open port {device!r}: PermissionError(13, {reason!r}, None, {error_number})"
+        )
+        if kind == "win32"
+        else serial.SerialException(
+            error_number, f"could not open port {device}: {reason}"
+        )
+    )
 
     async def open_port(port: str, **_kwargs: Any) -> Any:
         attempts.append(port)
-        raise OSError(error_number, reason, port)
+        raise error
 
     monkeypatch.setattr(transport, "open_serial_port", open_port)
     radio = YaesuCatRadio(device=device, profile="ftx1")
@@ -4847,8 +5360,51 @@ async def test_station_reports_nonmissing_yaesu_port_open_error(
         assert radio.serial_open_error is None
     assert attempts == [device]
     stderr = capsys.readouterr().err
-    assert f"Error: Failed to open serial port {device}:" in stderr
-    assert reason in stderr
+    assert (
+        f"Error: Failed to open serial port {device}: {error}"
+        f" [os_error={kind}:{error_number}]"
+    ) in stderr.splitlines()
+    assert parse_startup_os_error(stderr) == SerialOpenOsError(kind, error_number, name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-7610", "FTX-1"])
+async def test_one_shot_reports_serial_open_os_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], model: str
+) -> None:
+    from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+    from rigplane.backends.icom7610.serial import Icom7610SerialRadio
+    from rigplane.backends.yaesu_cat import transport
+    from rigplane.cli import _build_parser, _run
+    from rigplane.core.serial_open import SerialOpenOsError
+
+    device = "COM3"
+    if model == "IC-7610":
+        error = serial.SerialException(errno.EACCES, "could not open port")
+        link = SerialCivLink(
+            device=device, open_serial_connection=AsyncMock(side_effect=error)
+        )
+        radio = Icom7610SerialRadio(device=device, civ_link=link)
+        prefix = f"Error: Failed to connect serial session on {device}:"
+        expected = SerialOpenOsError("posix", errno.EACCES, "EACCES")
+    else:
+        error = serial.SerialException(
+            "could not open port 'COM3': FileNotFoundError(2, 'File not found.', None, 2)"
+        )
+        monkeypatch.setattr(transport, "open_serial_port", AsyncMock(side_effect=error))
+        radio = YaesuCatRadio(device=device, profile="ftx1")
+        prefix = "Error: serial_not_found"
+        expected = SerialOpenOsError("win32", 2, "ERROR_FILE_NOT_FOUND")
+    monkeypatch.setattr("rigplane.cli.create_radio", lambda _: radio)
+    monkeypatch.setattr("rigplane.cli.acquire_resident_lock", lambda _: None)
+    args = _build_parser().parse_args(
+        ["--model", model, "--serial-port", device, "status"]
+    )
+
+    assert await _run(args) == 1
+    stderr = capsys.readouterr().err
+    assert any(line.startswith(prefix) for line in stderr.splitlines())
+    assert parse_startup_os_error(stderr) == expected
 
 
 @pytest.mark.asyncio
@@ -4863,11 +5419,14 @@ async def test_station_waits_for_missing_yaesu_port(
     try:
         original_open = transport.open_serial_port
         port_present = False
+        port_busy = False
         attempts = 0
 
         async def open_port(device: str, **kwargs: Any) -> Any:
             nonlocal attempts
             attempts += 1
+            if port_busy:
+                raise serial.SerialException(errno.EBUSY, "could not open port")
             if not port_present:
                 raise FileNotFoundError(
                     errno.ENOENT, "No such file or directory", device
@@ -4882,9 +5441,29 @@ async def test_station_waits_for_missing_yaesu_port(
             assert health["likelyCause"] == "radio_not_connected"
             assert health["radioLink"] == "reconnecting"
             assert health["lastError"] == "serial_not_found: ENOENT"
+            assert RadioHealthPublic.model_validate(health).model_dump()["osError"] == {
+                "kind": "posix",
+                "code": errno.ENOENT,
+                "name": "ENOENT",
+            }
             authority = radio._managed_tx_composition.authority
             assert await authority.transmit_on() is ManagedTxOutcome.REJECTED
 
+            busy_error = {"kind": "posix", "code": errno.EBUSY, "name": "EBUSY"}
+            port_busy = True
+            assert await await_until(
+                lambda: (
+                    server.build_public_state()["radioHealth"].get("osError")
+                    == busy_error
+                ),
+                timeout=10.0,
+            )
+            assert (
+                server.build_public_state()["radioHealth"]["lastError"]
+                == "serial_not_found: ENOENT"
+            )
+
+            port_busy = False
             port_present = True
             assert await await_until(lambda: radio.connected, timeout=10.0)
             assert await await_until(
@@ -4893,8 +5472,52 @@ async def test_station_waits_for_missing_yaesu_port(
             )
             assert "ID;" in fake.commands
             assert server.build_public_state()["radioHealth"]["lastError"] is None
+            assert server.build_public_state()["radioHealth"].get("osError") is None
+
+            port_busy = True
+            with pytest.raises(transport.CatTransportError, match="Failed to open"):
+                await radio._transport.reconnect()
+            health = server.build_public_state()["radioHealth"]
+            assert health["osError"] == busy_error
+            assert health["lastError"] is None
+            await radio.disconnect()
+            assert server.build_public_state()["radioHealth"].get("osError") is None
     finally:
         await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_yaesu_disconnect_clears_error_from_pending_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.backends.yaesu_cat import transport
+
+    open_started = asyncio.Event()
+    release_open = asyncio.Event()
+    radio = YaesuCatRadio(device="COM3", profile="ftx1")
+
+    async def open_port(*_args: Any, **_kwargs: Any) -> Any:
+        open_started.set()
+        await release_open.wait()
+        raise serial.SerialException(errno.EBUSY, "could not open port")
+
+    async def connect() -> None:
+        with pytest.raises(transport.CatTransportError, match="Failed to open"):
+            await radio.connect()
+
+    monkeypatch.setattr(transport, "open_serial_port", open_port)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(connect())
+        try:
+            assert await await_until(open_started.is_set, timeout=5.0)
+            generation = radio._identity_generation
+            tasks.create_task(radio.disconnect())
+            assert await await_until(
+                lambda: radio._identity_generation != generation, timeout=5.0
+            )
+        finally:
+            release_open.set()
+    assert radio.serial_open_os_error is None
 
 
 @pytest.mark.asyncio
@@ -5030,10 +5653,15 @@ async def test_present_but_silent_port_still_serves_not_answering(
     radio._SERIAL_WATCHDOG_INTERVAL_S = 3600.0
     radio._civ_link_down_ever_declared = True
 
-    # One failed read decides a critical path, so the gate reaches the
-    # MOR-2841 decision on its first pass instead of after real timeouts.
+    # Zero decides a critical path, so the gate reaches the MOR-2841
+    # decision on its first pass instead of after real timeouts. With
+    # honest counting (MOR-4995) the old value 1 worked only through the
+    # phantom +1 for the initial fetch — a serial link never runs that
+    # fetch, so 1 + 0 >= 1 fired on no real read at all. 0 means the
+    # budget is already exhausted on the first pass, and the restored
+    # abort-point MOR-2841 check decides before any read can land.
     with (
-        patch.object(web_startup, "_STARTUP_GATE_CRITICAL_ATTEMPTS", 1),
+        patch.object(web_startup, "_STARTUP_GATE_CRITICAL_ATTEMPTS", 0),
         caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"),
     ):
         async with _served_through_cli(radio) as server:

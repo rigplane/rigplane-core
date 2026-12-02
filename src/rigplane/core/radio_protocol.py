@@ -75,8 +75,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Radio",
+    "ReplyObservable",
     "VfoSlotState",
     "AudioCapable",
+    "AudioRetryCapable",
     "AudioTransport",
     "CivCommandCapable",
     "CivTransactionCapable",
@@ -289,6 +291,9 @@ class Radio(Protocol):
     generation. Declared with a ``None`` default so implementers only ever
     assign the stamp; consumers read it duck-typed (``getattr``) and treat
     ``None`` as "never answered".
+
+    Providers that also observe protocol replies can implement
+    :class:`ReplyObservable`.
     """
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
@@ -314,6 +319,16 @@ class Radio(Protocol):
 # ---------------------------------------------------------------------------
 
 # --- Capabilities split from Radio (P1 slim) -------------------------------
+
+
+@runtime_checkable
+class ReplyObservable(Protocol):
+    """Optional protocol reply evidence for the public connection age."""
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        """Latest reply time, or ``None`` until one arrives in this generation."""
+        ...
 
 
 @runtime_checkable
@@ -1193,6 +1208,21 @@ class AudioCapable(Protocol):
     async def get_audio_stats(self) -> dict[str, Any]: ...
     async def start_audio_tx_opus(self) -> None: ...
     async def stop_audio_tx_opus(self) -> None: ...
+
+
+@runtime_checkable
+class AudioRetryCapable(Protocol):
+    """Optional explicit retry command for session-managed audio."""
+
+    async def retry_audio(self, *, wait: bool = True) -> bool:
+        """Request or join a bounded repair episode without replacing demand.
+
+        True means a repair task was accepted or joined, not that RX frames
+        have arrived. False means the backend cannot retry in its current
+        state. Observe audio recovery events and RX frames for the outcome.
+        With ``wait=False``, return acceptance without awaiting repair.
+        """
+        ...
 
 
 @runtime_checkable

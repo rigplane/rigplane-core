@@ -84,7 +84,7 @@ Plug in the USB cable:
 
 ```bash
 ls /dev/cu.usbserial-* | head -5
-# Output example: /dev/cu.usbserial-A602RVBV
+# Output example: /dev/cu.usbserial-XXXX
 ```
 
 Verify audio devices:
@@ -103,7 +103,7 @@ from rigplane import SerialBackendConfig, create_radio
 
 async def main():
     # Serial radio for IC-9700
-    config = SerialBackendConfig(device="/dev/cu.usbserial-A602RVBV", model="IC-9700")
+    config = SerialBackendConfig(device="/dev/cu.usbserial-XXXX", model="IC-9700")
 
     async with create_radio(config) as radio:
         # MAIN receiver operations (default)
@@ -125,19 +125,19 @@ asyncio.run(main())
 
 ```bash
 # Check connection
-rigplane --backend serial --model IC-9700 --serial-port /dev/cu.usbserial-A602RVBV status
+rigplane --backend serial --model IC-9700 --serial-port /dev/cu.usbserial-XXXX status
 
 # Set the frequency
-rigplane --backend serial --model IC-9700 --serial-port /dev/cu.usbserial-A602RVBV freq 144100000
+rigplane --backend serial --model IC-9700 --serial-port /dev/cu.usbserial-XXXX freq 144100000
 
 # Read the meters
-rigplane --backend serial --model IC-9700 --serial-port /dev/cu.usbserial-A602RVBV meter
+rigplane --backend serial --model IC-9700 --serial-port /dev/cu.usbserial-XXXX meter
 ```
 
 ### 5. Web UI (Serial)
 
 ```bash
-rigplane --model IC-9700 --serial-port /dev/cu.usbserial-A602RVBV web
+rigplane --model IC-9700 --serial-port /dev/cu.usbserial-XXXX web
 # Open http://localhost:8080
 # Use MAIN/SUB selector in web UI
 ```

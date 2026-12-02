@@ -97,6 +97,10 @@ vi.mock('$lib/audio/audio-manager', () => ({
 vi.mock('$lib/stores/radio.svelte', () => ({
   radio: { current: null },
   getRadioState: vi.fn(() => null),
+  subscribeRadioState: vi.fn((listener: (state: null) => void) => {
+    listener(null);
+    return () => {};
+  }),
   setRadioState: vi.fn(),
   patchActiveReceiver: vi.fn(),
   patchRadioState: vi.fn(),

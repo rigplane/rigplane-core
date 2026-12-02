@@ -144,7 +144,13 @@ def _make_hardware_and_pcm_radio() -> IcomRadio:
 
 
 def _seed_audio_facts(
-    server, receiver="0", mode="USB", frequency=14_074_000, width=2400
+    server,
+    receiver="0",
+    mode="USB",
+    frequency=14_074_000,
+    width=2400,
+    *,
+    filter_num=None,
 ):
     from rigplane.core.state_pipeline_contracts import (
         FieldPath,
@@ -156,7 +162,10 @@ def _seed_audio_facts(
         ("freq_hz", frequency),
         ("mode", mode),
         ("filter_width", width),
+        ("filter_num", filter_num),
     ):
+        if value is None:
+            continue
         server.command_state_store.apply_current(
             Observation(
                 path=FieldPath.active(receiver, "freq_mode", name),
