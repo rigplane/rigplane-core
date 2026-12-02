@@ -2095,8 +2095,7 @@ class AudioHandler:
                 # session. The client already counts and warns; this is the
                 # copy that reaches support.
                 logger.info(
-                    "browser RX playback silent while frames arrive "
-                    "(rxSilentWhileFed)"
+                    "browser RX playback silent while frames arrive (rxSilentWhileFed)"
                 )
                 self._rx_silent_logged = True
 
