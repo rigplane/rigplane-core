@@ -1,15 +1,20 @@
 """Explicit scope subscriptions on the shared v2 WebSocket channel."""
 
 import asyncio
+import json
 
 import pytest
 
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.radio_scope_source import RadioScopeSource
 from rigplane.scope import ScopeFrame
-from rigplane.scope.models import Coverage, ScopeTarget, Subscription, View
+from rigplane.scope.models import Coverage, ScopeDemand, ScopeTarget, Subscription, View
 from rigplane.testing.timing import await_until
-from rigplane.web.api_contract import STABLE_WEBSOCKET_ROUTES
+from rigplane.web.api_contract import (
+    RESPONSE_FIELD_CONTRACTS,
+    SCOPE_SUMMARY_PATH,
+    STABLE_WEBSOCKET_ROUTES,
+)
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import decode_scope_granted, encode_scope_subscription
 from rigplane.web.server import WebServer
@@ -61,6 +66,210 @@ class Socket:
     async def send_binary(self, data):
         self.binary.append(data)
         self.events.append(("binary", data))
+
+
+@pytest.fixture
+async def summary_source():
+    server = WebServer(None)
+    writer = Writer()
+    source = RadioScopeSource(resolve_radio_profile(model="ic705"), writer)
+    demand = []
+
+    async def on_demand(value: ScopeDemand) -> None:
+        demand.append(value)
+
+    server.scope_hub.register("radio", source, on_demand=on_demand)
+    return server, source, writer.output, demand
+
+
+@pytest.fixture
+def summary_requests(monkeypatch):
+    responses = []
+
+    async def respond(writer, status, reason, body, headers):
+        responses.append((status, json.loads(body)))
+
+    monkeypatch.setattr("rigplane.web.server._send_response", respond)
+
+    async def request(server, **query):
+        await server._handle_http(
+            None, "GET", SCOPE_SUMMARY_PATH, {"host": "localhost"}, query=query
+        )
+
+    return request, responses
+
+
+def _summary_frame(level=28, start=14_090_000, *, pixels=True):
+    data = bytes([20, 20, level, 20, 20, 20, 20, 20, 20, 20]) if pixels else b""
+    return ScopeFrame(0, 1, start, start + 20_000, data, not pixels)
+
+
+@pytest.mark.timeout(5)
+async def test_scope_summary_contract_and_native_demand(
+    summary_source, summary_requests
+):
+    server, source, output, demand = summary_source
+    request, responses = summary_requests
+    task = asyncio.create_task(request(server, frames=["1"]))
+    await await_until(lambda: demand == [ScopeDemand(1, 1)])
+    source.feed_frame(_summary_frame())
+    await task
+    [(status, body)] = responses
+    assert status == 200
+    assert set(body) == set(RESPONSE_FIELD_CONTRACTS[SCOPE_SUMMARY_PATH]["required"])
+    assert (body["source_id"], body["receiver"], body["mode"]) == ("radio", 0, "fixed")
+    assert (body["start_hz"], body["end_hz"]) == (14_090_000, 14_110_000)
+    assert (body["center_hz"], body["span_hz"]) == (14_100_000, 20_000)
+    assert body["frames"] == body["signals_over_6db"] == body["signals_over_12db"] == 1
+    assert body["age_ms"] >= 0
+    assert body["level_unit"] == "relative"
+    assert body["noise_floor"] == 20 and not body["out_of_range"]
+    assert body["peaks"] == [
+        {"freq_hz": 14_095_000, "level_db_over_floor": 12.0, "width_hz": 2000}
+    ]
+    assert output == [True, False]
+    assert demand == [ScopeDemand(1, 1), ScopeDemand(0, 0)]
+
+
+@pytest.mark.timeout(5)
+async def test_scope_summary_fresh_after_and_existing_viewer(
+    summary_source, summary_requests, virtual_clock
+):
+    server, source, output, demand = summary_source
+    request, responses = summary_requests
+    viewer = await server.scope_hub.subscribe(
+        Subscription("radio", 0, View(14_090_000, 14_110_000), 6, 30)
+    )
+    try:
+        task = asyncio.create_task(request(server, frames=["1"], fresh_after=["1"]))
+        await await_until(lambda: demand[-1] == ScopeDemand(2, 2))
+        source.feed_frame(_summary_frame(42))
+        await virtual_clock.elapse(0.1)
+        assert not task.done()
+        source.feed_frame(_summary_frame(28, 7_090_000))
+        await task
+        assert responses[0][0] == 200
+        assert responses[0][1]["start_hz"] == 7_090_000
+        assert responses[0][1]["marker"] == 2
+        assert demand[-1] == ScopeDemand(1, 1)
+        assert output == [True]
+    finally:
+        await viewer.close()
+    assert demand[-1] == ScopeDemand(0, 0)
+    assert output == [True, False]
+
+
+@pytest.mark.timeout(5)
+async def test_scope_summary_returns_only_latest_geometry_at_deadline(
+    summary_source, summary_requests, virtual_clock
+):
+    server, source, _, demand = summary_source
+    request, responses = summary_requests
+    task = asyncio.create_task(request(server, timeout_ms=["200"]))
+    await await_until(lambda: demand == [ScopeDemand(1, 1)])
+    source.feed_frame(_summary_frame(50))
+    await virtual_clock.elapse(0.1)
+    source.feed_frame(_summary_frame(24, 7_090_000))
+    await virtual_clock.elapse(0.101)
+    await task
+    [(status, body)] = responses
+    assert status == 200
+    assert (body["frames"], body["start_hz"]) == (1, 7_090_000)
+    assert 100 <= body["age_ms"] <= 101
+    assert (body["signals_over_6db"], body["signals_over_12db"]) == (1, 0)
+    assert demand[-1] == ScopeDemand(0, 0)
+
+
+@pytest.mark.timeout(5)
+async def test_scope_summary_reports_out_of_range(
+    summary_source, summary_requests, virtual_clock
+):
+    server, source, _, demand = summary_source
+    request, responses = summary_requests
+    task = asyncio.create_task(request(server))
+    await await_until(lambda: demand == [ScopeDemand(1, 1)])
+    source.feed_frame(_summary_frame())
+    await virtual_clock.elapse(0.1)
+    source.feed_frame(_summary_frame(pixels=False))
+    await task
+    [(status, body)] = responses
+    assert status == 200
+    assert body["frames"] == 0
+    assert body["out_of_range"] and body["noise_floor"] is None and body["peaks"] == []
+    assert demand[-1] == ScopeDemand(0, 0)
+
+
+@pytest.mark.timeout(5)
+async def test_scope_summary_times_out_and_releases_demand(
+    summary_source, summary_requests, virtual_clock
+):
+    server, _, output, demand = summary_source
+    request, responses = summary_requests
+    task = asyncio.create_task(request(server, timeout_ms=["200"]))
+    await await_until(lambda: demand == [ScopeDemand(1, 1)])
+    await virtual_clock.elapse(0.2)
+    await task
+    assert responses[0][0] == 504
+    assert responses[0][1]["error"] == "scope_timeout"
+    assert demand[-1] == ScopeDemand(0, 0)
+    assert output == [True, False]
+
+
+@pytest.mark.timeout(5)
+async def test_scope_summary_http_disconnect_releases_demand(
+    summary_source, virtual_clock
+):
+    server, _, output, demand = summary_source
+    async with await asyncio.start_server(
+        server._accept_client, "127.0.0.1", 0
+    ) as listener:
+        _, client = await asyncio.open_connection(
+            "127.0.0.1", listener.sockets[0].getsockname()[1]
+        )
+        try:
+            client.write(
+                f"GET {SCOPE_SUMMARY_PATH} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+            )
+            await client.drain()
+            await await_until(lambda: demand == [ScopeDemand(1, 1)])
+        finally:
+            client.close()
+            await client.wait_closed()
+        await await_until(lambda: output == [True, False] and not server._client_tasks)
+    assert demand[-1] == ScopeDemand(0, 0)
+
+
+async def test_scope_summary_without_source(summary_requests):
+    request, responses = summary_requests
+    await request(WebServer(None))
+    assert responses[0][0] == 404
+    assert responses[0][1]["error"] == "scope_unavailable"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"frames": ["0"]},
+        {"frames": ["11"]},
+        {"frames": ["1", "2"]},
+        {"timeout_ms": ["199"]},
+        {"timeout_ms": ["5001"]},
+        {"timeout_ms": [""]},
+        {"receiver": ["1"]},
+        {"receiver": ["-1"]},
+        {"fresh_after": ["NaN"]},
+        {"fresh_after": ["-1"]},
+    ],
+)
+async def test_scope_summary_rejects_bad_parameters(
+    summary_source, summary_requests, query
+):
+    server, _, output, demand = summary_source
+    request, responses = summary_requests
+    await request(server, **query)
+    assert responses[0][0] == 400
+    assert responses[0][1]["error"] == "invalid_parameters"
+    assert output == demand == []
 
 
 @pytest.mark.asyncio
@@ -1083,27 +1292,42 @@ async def test_cancelling_multiplex_socket_releases_every_subscription():
     assert all(writer.output == [True, False] for writer in writers)
 
 
-async def test_tagged_audio_fft_grant_is_settled_before_any_frame():
+@pytest.mark.parametrize(
+    "model,mode,frequency,observed,offsets",
+    [
+        ("IC-7610", "USB", 14_074_000, 2400, (0, 2400)),
+        ("IC-705", "WFM", 98_500_000, None, (-24_000, 24_000)),
+        ("FTX-1", "FM", 14_100_000, None, (-8000, 8000)),
+        ("FTX-1", "AM", 14_100_000, None, (-4500, 4500)),
+        ("IC-705", "CW", 14_100_000, 1200, (-1800, 1800)),
+        ("IC-705", "CW-R", 14_100_000, 1200, (-1800, 1800)),
+        ("IC-7300", "CW", 14_100_000, 1200, (-1800, 1800)),
+        ("IC-7300", "CW-R", 14_100_000, 1200, (-1800, 1800)),
+    ],
+)
+async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
+    model, mode, frequency, observed, offsets
+):
     """MOR-4532: a tagged audio_fft subscription through the real scope
     WebSocket, real AudioFftSource, faked audio: the first message is the
     grant, echoing requestSeq and already settled (the FFT crop writes
     nothing to a radio)."""
     import aiohttp
-    from rigplane.audio.scope_source import AudioFftSource
-    from rigplane.web.handlers.audio import AudioBroadcaster
-    from rigplane.web.scope_sources import WebScopePcmTap
+    import numpy as np
+    from rigplane.audio.bus import STAGE_RX_POST_DSP
+    from rigplane.scope.models import FollowView
+    from rigplane.web.protocol import decode_scope_frame_v2
     from rigplane.web.server import WebConfig
     from test_handlers_coverage import _RelayRadio
     from test_audio_scope_dispatch import _seed_audio_facts
     from test_web_server import _addr
 
-    server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
-    server._audio_broadcaster = AudioBroadcaster(_RelayRadio())
-    _seed_audio_facts(server)
-    tap = WebScopePcmTap(server)
-    server.scope_hub.register(
-        "audio_fft", AudioFftSource(tap, tap.facts, fft_size=2048)
-    )
+    radio = _RelayRadio()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, radio_model=model))
+    # The relay fixture provides PCM only. Keep its production audio tap
+    # and use the canonical store to supply the receiver observations.
+    server._radio = None
+    _seed_audio_facts(server, mode=mode, frequency=frequency, width=observed)
     await server.start()
     host, port = _addr(server)
     try:
@@ -1114,7 +1338,7 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame():
                         Subscription(
                             "audio_fft",
                             None,
-                            View(14_074_000, 14_076_400),
+                            FollowView("vfo", 1500),
                             1024,
                             20,
                             request_seq=7,
@@ -1125,5 +1349,28 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame():
                 assert message.type == aiohttp.WSMsgType.TEXT
                 grant = decode_scope_granted(message.data)
                 assert (grant.request_seq, grant.request_state) == (7, "settled")
+                assert grant.coverage == Coverage(
+                    frequency + offsets[0], frequency + offsets[1]
+                )
+                radio._start_rx.assert_awaited_once()
+                if observed is None:
+                    async with client.get(f"http://{host}:{port}/api/v1/state") as resp:
+                        assert resp.status == 200
+                        status = (await resp.json())["fieldStatus"]["main.filterWidth"]
+                        assert not status["observed"]
+                        assert "default" in status["quality"]
+                pcm = (
+                    16000 * np.sin(2 * np.pi * 700 * np.arange(8192) / 48000)
+                ).astype("<i2")
+                server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm.tobytes())
+                async with asyncio.timeout(5):
+                    while True:
+                        message = await ws.receive()
+                        if message.type == aiohttp.WSMsgType.BINARY:
+                            break
+                        assert message.type == aiohttp.WSMsgType.TEXT
+                frame = decode_scope_frame_v2(message.data)
+                assert frame.source_id == "audio_fft"
+                assert frame.pixels is not None and max(frame.pixels) >= 100
     finally:
         await server.stop()

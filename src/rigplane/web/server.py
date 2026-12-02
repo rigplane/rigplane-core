@@ -89,6 +89,7 @@ from ..core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from ..core.radio_transport import control_transport_of
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
@@ -96,13 +97,19 @@ from ..core.tx_observation import (
     TxMeterLog,
     project_observed_ptt,
 )
+from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
 )
 from ..runtime.managed_tx_authority import ManagedTxAuthority
-from ..runtime.managed_tx_state import ManagedTxIntentKind
+from ..runtime.managed_tx_state import (
+    ManagedTxActuationRefused,
+    ManagedTxIntentKind,
+    ManagedTxRefusalReason,
+    submission_refusal_reason,
+)
 from ..runtime.tx_gate import tx_gate_open
 from ..runtime.tx_interlock import (
     RfState,
@@ -124,7 +131,7 @@ from ..sdr import (
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
 from ..scope.hub import ScopeHub
-from ..scope.models import SourceKind
+from ..scope.models import ScopeTarget, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource
 from .scope_sources import WebScopePcmTap  # noqa: TID251
 from ..runtime.scope_session import ScopeSession, ScopeSessionProvider
@@ -146,11 +153,18 @@ from ._delta_encoder import (  # noqa: TID251
     top_level_delta,
 )
 from .api_contract import (  # noqa: TID251
+    SCOPE_SUMMARY_PATH,
     WEB_API_CONTRACT_VERSION,
     CivIngressPayload,
     ConnectionIdentityRecord,
     ConnectionSessionRecord,
+    ManagedTransmitCommandReply,
     ManagedTransmitDocument,
+)
+from .handlers.scope_summary import (  # noqa: TID251
+    ScopeSummaryQuery,
+    collect_scope_summary,
+    scope_summary_or_disconnect,
 )
 from .api_channel import ApiChannelHandler  # noqa: TID251
 from .channel_attach import (  # noqa: TID251
@@ -201,6 +215,7 @@ from .runtime_helpers import (  # noqa: TID251
     build_public_state_payload_from_snapshot,
     classify_radio_health,
     connection_liveness_payload,
+    connection_reply_stamp,
     primary_receiver_snapshot_ids,
     projected_af_level_sub_tag,
     projected_receiver_control_tags,
@@ -272,6 +287,7 @@ class _PublicStatePayloadFromSnapshotFn(Protocol):
         availability: Mapping[FieldPath, bool | None] | None = None,
         declared: Collection[FieldPath] | None = None,
         read_refusals: Mapping[FieldPath, str] | None = None,
+        mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
         updated_at: str | None = None,
         scope_clients: int = 0,
         control_clients: int = 0,
@@ -945,7 +961,7 @@ class PublicStateDeliveryKey(NamedTuple):
 
     ``liveness`` holds the evidence that only proves the radio still answers:
     ``StateSnapshot.observation_seq`` and the radio's
-    ``last_valid_frame_monotonic``. The ``FieldSnapshot`` attributes that
+    latest reply stamp. The ``FieldSnapshot`` attributes that
     describe only the latest read (``last_observed_monotonic``, ``max_age``,
     the ``SourceMetadata`` fields other than ``source`` and ``provider``) are
     in no part of the key: they move together with ``observation_seq``.
@@ -1429,6 +1445,7 @@ class WebServer:
                 )
         self._audio_broadcaster = AudioBroadcaster(
             radio,
+            state_store=self.command_state_store,
             on_client_count_change=self._broadcast_ws_client_state_update,
             on_rx_start_status_change=self._on_rx_start_status_change,
             adaptive_egress=self._config.audio_adaptive_egress,
@@ -1439,9 +1456,11 @@ class WebServer:
         self._production_managed_tx_port: ManagedTxCompositionPort | None = None
         self._webrtc_sessions: WebRtcSessionManager | None = None
         self._audio_scope_source: AudioFftSource | None = None
+        self._audio_scope_tap: WebScopePcmTap | None = None
         pcm_tap_source = self._audio_broadcaster.rx_pcm_tap_source
         if pcm_tap_source is not None:
             tap = WebScopePcmTap(self, sample_rate=pcm_tap_source.sample_rate)
+            self._audio_scope_tap = tap
             # MOR-4604: 4096 points (11.7 Hz bins at 48 kHz) give a 2.4 kHz
             # SSB passband about 205 native bins, enough for the Audio Scope
             # trapezoid to read a distinct bin in at least every other column.
@@ -2484,11 +2503,7 @@ class WebServer:
         health_revision: int,
     ) -> PublicStateDeliveryKey:
         liveness = connection_liveness_payload(self._radio)
-        frame_stamp = (
-            getattr(self._radio, "last_valid_frame_monotonic", None)
-            if liveness is not None and liveness["lastFrameAgeMs"] is not None
-            else None
-        )
+        frame_stamp = connection_reply_stamp(self._radio)
         liveness_declaration = (
             (frame_stamp is not None, liveness["staleAfterMs"], liveness["source"])
             if liveness is not None
@@ -2621,8 +2636,11 @@ class WebServer:
         )
         availability: Mapping[FieldPath, bool | None] | None = None
         declared: Collection[FieldPath] | None = None
+        mode_blocked_fields: dict[FieldPath, str | None] = {}
         if acquisition is not None:
-            availability, declared = snapshot_field_status_inputs(acquisition, snapshot)
+            availability, declared = snapshot_field_status_inputs(
+                acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
+            )
         payload = _build_public_state_payload_from_snapshot_impl(
             snapshot,
             radio=self._radio,
@@ -2630,6 +2648,7 @@ class WebServer:
             availability=availability,
             declared=declared,
             read_refusals=self._declared_read_refusals(),
+            mode_blocked_fields=mode_blocked_fields,
             updated_at=updated_at,
             scope_clients=len(self._scope_handlers),
             control_clients=len(self._control_event_queues),
@@ -2639,6 +2658,10 @@ class WebServer:
             monitor_mute=self.monitor_mute.public(receiver_count),
         )
         payload["publicStateSeq"] = public_state_seq
+        tap = self._audio_scope_tap
+        if tap is not None and tap.uses_default_width(snapshot):
+            width_status = payload["fieldStatus"]["main.filterWidth"]
+            width_status["quality"] = [*width_status.get("quality", ()), "default"]
         payload["connection"]["liveness"] = liveness
         payload["stateContractVersion"] = 1
         payload["providerGeneration"] = snapshot.provider_generation
@@ -3014,6 +3037,7 @@ class WebServer:
             health.get("readiness"),
             health.get("likelyCause"),
             health.get("lastError"),
+            health.get("osError"),
         )
         if self._health_signature != signature:
             self._health_signature = signature
@@ -3583,9 +3607,7 @@ class WebServer:
 
         Reads the Radio contract's public decode-point liveness stamp
         (:attr:`rigplane.core.radio_protocol.Radio.last_valid_frame_monotonic`)
-        — the same evidence ``connection.liveness`` serves
-        (``runtime_helpers.connection_liveness_payload``), so this stays
-        radio-agnostic with no per-model branch. A missing or non-numeric
+        so this stays radio-agnostic with no per-model branch. A missing or non-numeric
         stamp (a producer that never answered on this connection
         generation) means "cannot tell" and counts as not flowing.
         """
@@ -3751,6 +3773,7 @@ class WebServer:
         self.broadcast_event(
             "audio_session", _audio_session_event_json(event, rx_silent=rx_silent)
         )
+        self._on_rx_start_status_change()
 
     def _attach_reconnect_status_listener(self) -> None:
         """Forward radio reconnect-status updates to control WS clients and
@@ -4142,7 +4165,9 @@ class WebServer:
         # Decode path (preserve query string separately)
         parsed = urllib.parse.urlparse(raw_path)
         path = urllib.parse.unquote(parsed.path)
-        query = urllib.parse.parse_qs(parsed.query)
+        query = urllib.parse.parse_qs(
+            parsed.query, keep_blank_values=path == SCOPE_SUMMARY_PATH
+        )
 
         headers: dict[str, str] = {}
         while True:
@@ -4881,6 +4906,54 @@ class WebServer:
             ),
         )
 
+    async def _serve_scope_summary(
+        self,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+        query: dict[str, list[str]],
+    ) -> None:
+        try:
+            params = ScopeSummaryQuery.parse(query)
+        except ValueError as exc:
+            await _send_diag_error(writer, 400, "invalid_parameters", str(exc))
+            return
+
+        hub = self.scope_hub
+        available: tuple[str, ...] = hub.source_ids()
+        source_id = self._default_scope_source(available)
+        if source_id is None or source_id not in available or self._stopping:
+            await _send_diag_error(writer, 404, "scope_unavailable", "No scope source")
+            return
+
+        receivers: tuple[int | None, ...] = hub.capabilities(source_id).receivers
+        receiver = receivers[0] if params.receiver is None else params.receiver
+        if receiver not in receivers:
+            await _send_diag_error(
+                writer,
+                400,
+                "invalid_parameters",
+                "Receiver is not supported by this source",
+            )
+            return
+
+        target = ScopeTarget(source_id, receiver)
+        try:
+            # The api data channel supplies a synthetic reader already at EOF.
+            if reader is not None and isinstance(writer, asyncio.StreamWriter):
+                payload = await scope_summary_or_disconnect(hub, target, params, reader)
+            else:
+                payload = await collect_scope_summary(hub, target, params)
+        except TimeoutError:
+            await _send_diag_error(
+                writer, 504, "scope_timeout", "No fresh scope frame received"
+            )
+            return
+        if payload is not None:
+            await _send_json(
+                writer, json.dumps(payload, separators=(",", ":")).encode(), headers
+            )
+
     async def _serve_audio_analysis(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
@@ -4985,19 +5058,20 @@ class WebServer:
             available.append("audio_fft")
         if self._config.sdr_config is not None:
             available.append("iq_fft")
-        if self._config.scope_source == "hardware":
-            facts["scopeDefaultSourceId"] = "radio"
-        elif self._config.scope_source == "audio_fft":
-            facts["scopeDefaultSourceId"] = "audio_fft"
-        elif self._config.scope_source == "sdr":
-            facts["scopeDefaultSourceId"] = "iq_fft"
-        else:
-            priority: tuple[SourceKind, ...] = ("iq_fft", "radio", "audio_fft")
-            for source_id in priority:
-                if source_id in available:
-                    facts["scopeDefaultSourceId"] = source_id
-                    break
+        facts["scopeDefaultSourceId"] = self._default_scope_source(available)
         return facts
+
+    def _default_scope_source(self, available: Collection[str]) -> SourceKind | None:
+        if self._config.scope_source == "hardware":
+            return "radio"
+        if self._config.scope_source == "audio_fft":
+            return "audio_fft"
+        if self._config.scope_source == "sdr":
+            return "iq_fft"
+        priority: tuple[SourceKind, ...] = ("iq_fft", "radio", "audio_fft")
+        return next(
+            (source_id for source_id in priority if source_id in available), None
+        )
 
     async def _serve_capabilities(
         self,
@@ -5098,6 +5172,18 @@ class WebServer:
                     # leaving ``power_on`` undeclared (a level-only profile, see
                     # ``RadioProfile.infers_power_on_from_liveness``).
                     "powerOnCommand": profile.supports_command("power_on"),
+                    # MOR-5021: ``[power].power_on_by_command``: whether the
+                    # power-on command turns the radio back on, for the active
+                    # connection's transport and per transport. Unlike
+                    # ``powerOnCommand`` (the command exists) this says it
+                    # works. Receivers treat unknown values as unsupported.
+                    "powerOnByCommand": profile.power_on_by_command.for_transport(
+                        control_transport_of(self._radio)
+                    ),
+                    "powerOnByCommandByTransport": {
+                        "serial": profile.power_on_by_command.serial,
+                        "lan": profile.power_on_by_command.lan,
+                    },
                     "cwText": _serialize_cw_text(profile, self._radio),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": profile.vfo_readback,
@@ -5490,10 +5576,10 @@ class WebServer:
                 body,
                 {"Content-Type": "application/json"},
             )
-        except Exception as exc:
+        except Exception:
             logger.exception("eibi fetch failed")
             err = json.dumps(
-                {"error": str(exc)},
+                {"error": "eibi_fetch_failed"},
                 separators=(",", ":"),
             ).encode()
             await _send_response(
@@ -5906,6 +5992,7 @@ class WebServer:
             {
                 "error": "managed_tx_unavailable",
                 "message": "Managed transmit authority unavailable",
+                "code": ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
             },
         )
 
@@ -5947,7 +6034,13 @@ class WebServer:
                 return
             if operation == "transmit_on" and self._controller.mode == "remote":
                 await self._send_json(
-                    writer, 403, "Forbidden", {"error": "controller_tx_unsupported"}
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "error": "controller_tx_unsupported",
+                        "code": ManagedTxRefusalReason.CONTROLLER_REFUSED,
+                    },
                 )
                 return
             if operation == "transmit_on" and self._config.read_only:
@@ -5958,9 +6051,12 @@ class WebServer:
                     {
                         "error": "read_only",
                         "message": "Server is in read-only mode",
+                        "code": ManagedTxRefusalReason.READ_ONLY,
                     },
                 )
                 return
+            pending_submission: asyncio.Task[Any] | None = None
+            refusal_reason = ManagedTxRefusalReason.OTHER
             try:
                 if operation == "transmit_on":
                     loop = asyncio.get_running_loop()
@@ -5969,13 +6065,13 @@ class WebServer:
                     connection_generation = (
                         self._command_queue.capture_connection_generation()
                     )
-                    pending = authority.start_transmit_on_submission(
+                    pending_submission = authority.start_transmit_on_submission(
                         ready=ready,
                         expires_at_monotonic=expires_at,
                     )
                     submission = await self.enqueue_managed_positive_tx(
                         ready=ready,
-                        submission=pending,
+                        submission=pending_submission,
                         source="http",
                         session_id=None,
                         expires_at_monotonic=expires_at,
@@ -5989,33 +6085,61 @@ class WebServer:
             except ControllerError as exc:
                 # Controller currency failed after routing (MOR-3534): e.g. ended.
                 await self._send_json(
-                    writer, exc.status, "Forbidden", {"error": exc.code}
+                    writer,
+                    exc.status,
+                    "Forbidden",
+                    {
+                        "error": exc.code,
+                        "code": ManagedTxRefusalReason.CONTROLLER_REFUSED
+                        if exc.code.startswith("controller_")
+                        else ManagedTxRefusalReason.OTHER,
+                    },
                 )
                 return
-            except CommandError:
+            except CommandError as exc:
                 # The queue reports a refused or no-longer-current transmit_on
                 # (another owner holds TX, MOR-3534) as a command error.
                 submission = None
+                if isinstance(exc, ManagedTxActuationRefused):
+                    refusal_reason = exc.reason
+                if (
+                    type(exc) is CommandError
+                    and str(exc) == POSITIVE_TX_ADMISSION_REJECTED
+                    and pending_submission is not None
+                    and pending_submission.done()
+                    and not pending_submission.cancelled()
+                    and pending_submission.exception() is None
+                ):
+                    refusal_reason = submission_refusal_reason(
+                        pending_submission.result()
+                    )
             accepted = submission is not None and submission.outcome.value == "accepted"
+            if not accepted and submission is not None:
+                refusal_reason = submission_refusal_reason(submission)
             # An offline release is retained for provider rearm, not settled.
             pending = (
                 accepted
                 and operation == "force_off"
                 and getattr(submission, "pending_release", False)
             )
+            reply: ManagedTransmitCommandReply = {
+                "ok": accepted,
+                "operation": "transmit_on"
+                if operation == "transmit_on"
+                else "force_off",
+                "result": "pending"
+                if pending
+                else "accepted"
+                if accepted
+                else "rejected",
+            }
+            if not accepted:
+                reply["code"] = refusal_reason
             await self._send_json(
                 writer,
                 202 if accepted else 409,
                 "Accepted" if accepted else "Conflict",
-                {
-                    "ok": accepted,
-                    "operation": operation,
-                    "result": "pending"
-                    if pending
-                    else "accepted"
-                    if accepted
-                    else "rejected",
-                },
+                reply,
             )
             return
 
@@ -7549,7 +7673,10 @@ class WebServer:
 
         try:
             result = await self._webrtc_session_manager().negotiate(
-                offer.sdp, offer.type, offer.ice_servers
+                offer.sdp,
+                offer.type,
+                offer.ice_servers,
+                correlation_id=offer.correlation_id,
             )
         except WebRtcSessionError as exc:
             await self._webrtc_error(
@@ -8556,6 +8683,7 @@ async def _send_diag_error(
         429: "Too Many Requests",
         500: "Internal Server Error",
         502: "Bad Gateway",
+        504: "Gateway Timeout",
     }
     reason = reason_map.get(status, "Error")
     await _send_response(

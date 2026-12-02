@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rigplane"
-version = "3.3.1.dev0"
+version = "3.5.0.dev0"
 description = "Multi-vendor radio control library and Web UI with native providers and planned Hamlib-backed CAT coverage"
 readme = "README.md"
 license = "MIT"
@@ -199,7 +199,15 @@ module = ["rigplane.web.state_schema"]
 disable_error_code = ["misc"]
 
 [[tool.mypy.overrides]]
-module = ["rigplane.tci", "rigplane.tci.*", "rigplane.ws", "rigplane.core.host_guard"]
+# ``rigplane.core.exceptions`` is a dependency-free leaf: following it gives the
+# strict web boundary real exception types (web subclasses CommandRejectedError).
+module = [
+    "rigplane.tci",
+    "rigplane.tci.*",
+    "rigplane.ws",
+    "rigplane.core.host_guard",
+    "rigplane.core.exceptions",
+]
 follow_imports = "normal"
 
 [[tool.mypy.overrides]]

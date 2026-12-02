@@ -60,6 +60,8 @@ from rigplane.commands import (
     parse_scope_vbw_response,
 )
 from rigplane.commands.scope import _span_index_for_hz
+from rigplane.commands._frame import unwrap_receiver_prefix
+from rigplane.commands.cw import stop_cw
 from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
@@ -68,6 +70,7 @@ from rigplane.core.exceptions import (
     TimeoutError,
 )
 from rigplane.core.transport import IcomTransport
+from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
 from rigplane.core.tx_safety import ProviderPttObservation, RadioTx
 from rigplane.core.tx_target import (
     KnownTxTarget,
@@ -102,6 +105,7 @@ from rigplane.core.types import (
 from rigplane.runtime.scope_session import ScopeSession, ScopeSetting
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
+from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
@@ -109,6 +113,10 @@ from rigplane.runtime._state_queries import (
     tx_target_max_age,
 )
 from rigplane.runtime.meter_cal import interpolate_meter
+from rigplane.runtime.tx_interlock import (
+    classify_raw_civ_frame_tx_family,
+    is_exact_raw_dekey_frame,
+)
 
 if TYPE_CHECKING:
     from ._runtime_protocols import CivRuntimeHost
@@ -736,6 +744,7 @@ class CivRuntime:
 
     def __init__(self, host: "CivRuntimeHost") -> None:
         self._host = host
+        self.reply_health = SerialLinkHealth()
         self._ptt_ledger: PttReplyLedger | None = None
         self._ptt_reply_packets: dict[bytes, float] = {}
         # Detached reconnect task spawned from the watchdog escalation path.
@@ -1055,12 +1064,18 @@ class CivRuntime:
         self._managed_tx_retirements.clear()
 
     async def write_managed_ptt(
-        self, civ_frame: bytes, provider_generation: int
+        self,
+        civ_frame: bytes,
+        provider_generation: int,
+        *,
+        is_current: Callable[[], bool] | None = None,
     ) -> None:
         token = self._managed_tx_ports.get(provider_generation)
         if token is None or not self._managed_tx_port_is_current(token):
             raise ConnectionError("managed TX physical port is stale")
-        await self.execute_civ_transaction(civ_frame, expect="none", owner=token)
+        await self.execute_civ_transaction(
+            civ_frame, expect="none", owner=token, is_current=is_current
+        )
 
     async def retire_managed_tx_port(self, provider_generation: int) -> None:
         token = self._managed_tx_ports.get(provider_generation)
@@ -1191,6 +1206,7 @@ class CivRuntime:
         """Advance CI-V request generation and fail stale waiters."""
         source_generation = self._host._civ_epoch
         self._host.last_valid_frame_monotonic = None
+        self.reply_health.last_reply_monotonic = None
         self._host._scope_assembler.shed_incomplete()
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
             ConnectionError(f"CI-V generation advanced: {reason}")
@@ -1204,6 +1220,9 @@ class CivRuntime:
         # A new generation may face a different selection: unknown until
         # the radio answers 0x07 0xD2 again (MOR-3591, fail closed).
         self._host._forget_selection()
+        fallback = self._selected_read_fallback()
+        if fallback is not None:
+            fallback.reset()
         for token in self._managed_tx_ports.values():
             if token.civ_source_generation == source_generation:
                 self._poison_managed_tx_port(token)
@@ -1230,6 +1249,7 @@ class CivRuntime:
         timeout: float | None = None,
         owner: object | None = None,
         nak_terminal: bool = True,
+        is_current: Callable[[], bool] | None = None,
     ) -> RawCivTransactionResult:
         """Execute one explicitly-scoped raw CI-V transaction.
 
@@ -1276,7 +1296,9 @@ class CivRuntime:
 
         if expect == "none":
             self.start_pump()
-            await self._send_civ_frame_now(civ_frame, owner=owner)
+            await self._send_civ_frame_now(
+                civ_frame, owner=owner, is_current=is_current
+            )
             # No waiter claims whatever FB/FA answers this frame.
             self._host._civ_request_tracker.note_ack_unclaimed()
             return RawCivTransactionResult(status="sent")
@@ -1309,7 +1331,10 @@ class CivRuntime:
 
             self.start_pump()
             await self._send_civ_frame_now(
-                civ_frame, owner=owner, waiters=tuple(pending_waiters)
+                civ_frame,
+                owner=owner,
+                waiters=tuple(pending_waiters),
+                is_current=is_current,
             )
             done, _ = await asyncio.wait(
                 pending_waiters,
@@ -1426,6 +1451,7 @@ class CivRuntime:
         dedupe: bool = False,
         wait_response: bool = True,
         timeout: "float | None" = None,
+        reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
@@ -1437,6 +1463,7 @@ class CivRuntime:
             dedupe=dedupe,
             wait_response=wait_response,
             timeout=timeout,
+            reply_timeout=reply_timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
         )
@@ -1447,6 +1474,7 @@ class CivRuntime:
         *,
         owner: object | None = None,
         waiters: tuple[asyncio.Future[CivFrame], ...] = (),
+        is_current: Callable[[], bool] | None = None,
     ) -> None:
         """Send one CI-V frame directly through the runtime transport.
 
@@ -1459,6 +1487,8 @@ class CivRuntime:
         if delta < self._host._civ_min_interval:
             await asyncio.sleep(self._host._civ_min_interval - delta)
 
+        if is_current is not None and not is_current():
+            raise StaleBeforeWireError("PTT key superseded before dispatch")
         token = owner if isinstance(owner, _ManagedTxPortToken) else None
         if isinstance(owner, _AuthoritativePttRead) and owner.managed:
             token = owner.token
@@ -1489,7 +1519,12 @@ class CivRuntime:
                 self._host._civ_request_tracker.mark_sent(
                     time.monotonic(), futures=waiters
                 )
-            await self._send_ptt_accounted(transport, pkt, parse_civ_frame(civ_frame))
+            await self._send_ptt_accounted(
+                transport,
+                pkt,
+                parse_civ_frame(civ_frame),
+                write_guard=is_current,
+            )
 
         task = asyncio.create_task(send())
         tasks = None
@@ -2159,10 +2194,14 @@ class CivRuntime:
                         self._remember_raw_received_frame_bytes(frame, frame_bytes)
                         self.deliver_raw_civ(frame_bytes)
                         try:
+                            response_kwargs: dict[str, Any] = {}
+                            if isinstance(pkt, SerialResponse):
+                                response_kwargs["record_response"] = pkt.record_response
                             await self._route_civ_frame(
                                 frame,
                                 generation=source_generation,
                                 store_provider_generation=store_provider_generation,
+                                **response_kwargs,
                             )
                         except Exception:
                             logger.exception(
@@ -2181,6 +2220,7 @@ class CivRuntime:
         *,
         generation: int,
         store_provider_generation: int | None = None,
+        record_response: Callable[[], None] | None = None,
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
         if is_directed_ptt_reply(frame, self._host._radio_addr):
@@ -2207,6 +2247,8 @@ class CivRuntime:
             self._host._scope_activity_event.set()
             scope_frame = self._host._scope_assembler.feed(frame.data[1:], receiver)
             if scope_frame is not None:
+                if record_response is not None:
+                    record_response()
                 self._stamp_liveness()
                 self._publish_scope_mode_observation(
                     scope_frame, receiver=receiver, frame=frame
@@ -2217,14 +2259,25 @@ class CivRuntime:
                 self._publish_scope_frame(scope_frame)
             return
 
+        previous_frame_stamp = self._host.last_valid_frame_monotonic
+        is_ack_or_nak = frame.command in (0xFB, 0xFA)
+        counts_as_reply = (
+            frame.to_addr == CONTROLLER_ADDR
+            and (
+                store_provider_generation is None
+                or store_provider_generation
+                == self._host._state_store.provider_generation
+            )
+            and (not is_ack_or_nak or (frame.sub is None and not frame.data))
+        )
+        if counts_as_reply:
+            self.reply_health.record_reply(time.monotonic())
+
         self._host._civ_request_tracker.expire_ack_sinks(
             answer_window=self._host._civ_get_timeout
         )
         transport = self._host._civ_transport
-        if frame.command not in (
-            0xFB,
-            0xFA,
-        ) and self._host._civ_request_tracker.resolve_write_echo(
+        if not is_ack_or_nak and self._host._civ_request_tracker.resolve_write_echo(
             frame,
             generation=generation,
             ordered_ingress=transport is not None and transport.ordered_ingress is True,
@@ -2238,7 +2291,13 @@ class CivRuntime:
                 frame,
                 source_generation=generation,
                 store_provider_generation=store_provider_generation,
+                record_response=record_response,
             )
+            if (
+                counts_as_reply
+                and self._host.last_valid_frame_monotonic == previous_frame_stamp
+            ):
+                self._notify_change("liveness", {})
             return
 
         if frame.command == 0xFB:
@@ -2251,7 +2310,15 @@ class CivRuntime:
                 frame,
                 source_generation=generation,
                 store_provider_generation=store_provider_generation,
+                record_response=record_response,
             )
+        if (
+            event.type in (CivEventType.ACK, CivEventType.NAK)
+            and frame.sub is None
+            and not frame.data
+            and record_response is not None
+        ):
+            record_response()
         claimed: _CivDataTransaction | None = None
         transport = self._host._civ_transport
         if self._host._civ_request_tracker.resolve(
@@ -2275,6 +2342,11 @@ class CivRuntime:
                     else self._active_rx_source_generation
                 ),
             )
+        if (
+            counts_as_reply
+            and self._host.last_valid_frame_monotonic == previous_frame_stamp
+        ):
+            self._notify_change("liveness", {})
 
     def _emit_authoritative_ptt(
         self,
@@ -2343,6 +2415,7 @@ class CivRuntime:
         *,
         source_generation: int | None = None,
         store_provider_generation: int | None = None,
+        record_response: Callable[[], None] | None = None,
     ) -> None:
         """Best-effort update of state cache from an incoming CI-V frame."""
         self._apply_state_store_observations(
@@ -2352,6 +2425,7 @@ class CivRuntime:
                 if store_provider_generation is None
                 else store_provider_generation
             ),
+            record_response=record_response,
         )
 
         host = self._host
@@ -2526,6 +2600,7 @@ class CivRuntime:
         frame: CivFrame,
         *,
         generation: int | None = None,
+        record_response: Callable[[], None] | None = None,
     ) -> None:
         """Project supported CI-V ingress fields into the runtime StateStore."""
 
@@ -2542,6 +2617,8 @@ class CivRuntime:
                 and store_provider_generation
                 == self._host._state_store.provider_generation
             ):
+                if record_response is not None:
+                    record_response()
                 self._stamp_liveness(notify=True)
             return
         try:
@@ -2577,6 +2654,8 @@ class CivRuntime:
             and store_provider_generation == self._host._state_store.provider_generation
         )
         if qualifies_liveness:
+            if record_response is not None:
+                record_response()
             self._stamp_liveness(notify=not observations)
         observations = tuple(
             _replace_dataclass(
@@ -2585,6 +2664,10 @@ class CivRuntime:
             )
             for observation in observations
         )
+        fallback = self._selected_read_fallback()
+        if fallback is not None and observations:
+            # MOR-5004: label which plain read answered, replies only.
+            fallback.note_reply(frame, observations, matches=_field_paths_match)
 
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
@@ -2871,16 +2954,25 @@ class CivRuntime:
         }
         paths = []
         delivered = set()
+        fallback = self._selected_read_fallback()
         for path in scheduler.declared_paths():
             query = resolve(path)
             if query is None:
                 continue
+            queries = [query]
+            # MOR-5004: a refused plain 03/04 belongs to the path only while
+            # that plain read is the path's last read; otherwise it stays
+            # unmapped and is re-queued below (MOR-4384).
+            plain = None if fallback is None else fallback.refusal_query(path)
+            if plain is not None:
+                queries.append(plain)
             matched = {
                 identity
+                for candidate in queries
                 for receiver in receiver_candidates
                 if (
                     identity := read_identity_for_query(
-                        query, receiver, profile.supports_cmd29
+                        candidate, receiver, profile.supports_cmd29
                     )
                 )
                 is not None
@@ -3161,22 +3253,19 @@ class CivRuntime:
                             frame=frame,
                         )
                     )
-        elif (
-            frame.command == 0x15
-            and frame.sub in _OBSERVABLE_CMD15_SQL_OPEN_SUBS
-            and frame.data
-        ):
+        elif frame.command == 0x15 and frame.sub in _OBSERVABLE_CMD15_SQL_OPEN_SUBS:
             # Squelch-open / DCD (RX-busy): single-byte bool under sub 0x01 and
             # sub 0x05, both promoted to the neutral receiver ``dcd`` toggle
             # (MOR-466). The legacy ``RadioState.s_meter_sql_open`` mirror write
             # in ``_handle_15`` is removed; the StateStore is the source of truth.
-            observations.append(
-                self._observation(
-                    self._field_path(_CMD15_DCD_FIELD, receiver_id=receiver_id),
-                    bool(frame.data[0]),
-                    frame=frame,
+            if frame.data in (b"\x00", b"\x01"):
+                observations.append(
+                    self._observation(
+                        self._field_path(_CMD15_DCD_FIELD, receiver_id=receiver_id),
+                        frame.data == b"\x01",
+                        frame=frame,
+                    )
                 )
-            )
         elif frame.command == 0x15 and len(frame.data) >= 2:
             mapping = _OBSERVABLE_CMD15_FIELDS.get(frame.sub or 0)
             if mapping is not None:
@@ -3636,6 +3725,12 @@ class CivRuntime:
             )
             for name, value in pairs
         ]
+
+    def _selected_read_fallback(self) -> SelectedReadFallback | None:
+        """The radio's MOR-5004 fallback owner (``None`` on a host without one)."""
+
+        fallback = getattr(self._host, "_selected_read_fallback", None)
+        return fallback if isinstance(fallback, SelectedReadFallback) else None
 
     def _receiver_context(self, frame: CivFrame) -> tuple[str, str]:
         """Return receiver id and name for a frame."""
@@ -4736,21 +4831,50 @@ class CivRuntime:
         dedupe: bool = False,
         wait_response: bool = True,
         timeout: "float | None" = None,
+        reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
         if self._host._civ_transport is None or not self._host._connected:
-            await self._wait_for_civ_transport_recovery(timeout=timeout)
+            command_map = self._host._profile.command_map
+            body = unwrap_receiver_prefix(civ_frame[4:-1])
+            cw_start = (
+                command_map is not None
+                and command_map.has("send_cw")
+                and body.startswith(bytes(command_map.get("send_cw")))
+                and (
+                    not command_map.has("stop_cw")
+                    or body
+                    != stop_cw(to_addr=self._host._radio_addr, cmd_map=command_map)[
+                        4:-1
+                    ]
+                )
+            )
+            if cw_start or (
+                classify_raw_civ_frame_tx_family(civ_frame) is not False
+                and not is_exact_raw_dekey_frame(civ_frame)
+            ):
+                raise StaleBeforeWireError("CI-V transport unavailable before dispatch")
+            try:
+                await self._wait_for_civ_transport_recovery(timeout=timeout)
+            except (ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
+                raise StaleBeforeWireError(
+                    "CI-V transport unavailable before dispatch"
+                ) from exc
         assert self._host._civ_transport is not None
         self._ensure_civ_runtime()
 
-        if self._host._commander is None:
-            coro = self._execute_civ_raw(
+        async def dispatch() -> CivFrame | None:
+            return await self._execute_civ_raw(
                 civ_frame,
                 wait_response=wait_response,
                 is_current=is_current,
+                reply_timeout=reply_timeout,
             )
+
+        if self._host._commander is None:
+            coro = dispatch()
             if timeout is not None:
                 return await asyncio.wait_for(coro, timeout=timeout)
             return await coro
@@ -4764,6 +4888,7 @@ class CivRuntime:
             timeout=timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
+            **({"dispatch": dispatch} if reply_timeout is not None else {}),
         )
 
     @staticmethod
@@ -4882,6 +5007,7 @@ class CivRuntime:
         *,
         is_current: Callable[[], bool] | None = None,
         deferred_read: _ReadReceipt | None = None,
+        reply_timeout: float | None = None,
     ) -> "CivFrame | None":
         """Execute one CI-V command via request tracker (serialized by worker).
 
@@ -4898,7 +5024,7 @@ class CivRuntime:
         ``nak_terminal=True`` default already carry.
         """
         if self._host._civ_transport is None:
-            raise ConnectionError("Not connected to radio")
+            raise StaleBeforeWireError("Not connected to radio")
         self._ensure_civ_runtime()
         transport = self._host._civ_transport
         tracker = self._host._civ_request_tracker
@@ -4910,7 +5036,8 @@ class CivRuntime:
                 or self._host._civ_request_tracker is not tracker
                 or self._host._civ_epoch != epoch
             ):
-                return ConnectionError("CI-V execution belongs to a retired session")
+                error_type = StaleBeforeWireError if pre_wire else ConnectionError
+                return error_type("CI-V execution belongs to a retired session")
             try:
                 current = is_current is None or is_current()
             except Exception:
@@ -5106,7 +5233,11 @@ class CivRuntime:
             )
             done, _ = await asyncio.wait(
                 waiters,
-                timeout=self._host._civ_get_timeout,
+                timeout=(
+                    self._host._civ_get_timeout
+                    if reply_timeout is None
+                    else reply_timeout
+                ),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
@@ -5116,6 +5247,8 @@ class CivRuntime:
                     "CI-V command 0x%02X timed out",
                     request_key.command,
                 )
+                if reply_timeout is not None:
+                    return None
                 raise TimeoutError("CI-V response timed out")
             if pending in done:
                 check_current()

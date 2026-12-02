@@ -15,8 +15,9 @@ from rigplane.core.acquisition_scheduler import (
     DeclaredReadFailure,
     resolve_available_when,
 )
-from rigplane.core.exceptions import CommandError
+from rigplane.core.exceptions import CatReplyValidationError, CommandError
 from rigplane.core.observation_adapter import ProviderObservationAdapter
+from rigplane.core.serial_health import serial_poll_timeout_evidence
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -72,6 +73,7 @@ _TX_TARGET = FieldPath.global_("tx_state", "tx_target")
 _MAIN_AF = FieldPath.receiver("main", "operator_controls", "af_level")
 _MAIN_RF = FieldPath.receiver("main", "operator_controls", "rf_gain")
 _MAIN_SQL = FieldPath.receiver("main", "operator_controls", "squelch")
+_MAIN_DCD = FieldPath.receiver("main", "operator_toggles", "dcd")
 _SUB_AF = FieldPath.receiver("sub", "operator_controls", "af_level")
 _SUB_RF = FieldPath.receiver("sub", "operator_controls", "rf_gain")
 _SUB_SQL = FieldPath.receiver("sub", "operator_controls", "squelch")
@@ -296,6 +298,8 @@ class YaesuObservationRadio(Protocol):
 
     async def read_squelch(self, receiver: int = 0) -> int: ...
 
+    async def read_dcd(self) -> bool | None: ...
+
     async def read_attenuator(self, receiver: int = 0) -> bool: ...
 
     async def read_preamp(self, band: int = 0) -> int: ...
@@ -495,7 +499,8 @@ class YaesuObservationAdapter:
                         logger.warning("Yaesu PTT error callback failed", exc_info=True)
 
             try:
-                reading = await self.radio.read_transmit_state()
+                with serial_poll_timeout_evidence(counts_for_link=False):
+                    reading = await self.radio.read_transmit_state()
             except asyncio.CancelledError:
                 raise
             except (
@@ -772,14 +777,15 @@ class YaesuObservationAdapter:
             reconnects if type(reconnects) is int else 0,
         )
         try:
-            before = await self._read_tx_func()
-            if isinstance(before, UnknownTxTarget):
-                return before
-            ok, raw_frequency = await self._safe_read(
-                "tx_target.freq",
-                lambda: self.radio.read_freq(before),
-            )
-            after = await self._read_tx_func()
+            with serial_poll_timeout_evidence(counts_for_link=False):
+                before = await self._read_tx_func()
+                if isinstance(before, UnknownTxTarget):
+                    return before
+                ok, raw_frequency = await self._safe_read(
+                    "tx_target.freq",
+                    lambda: self.radio.read_freq(before),
+                )
+                after = await self._read_tx_func()
         except CatTimeoutError:
             return UnknownTxTarget(reason="not-observed")
         current_reconnects = getattr(stats, "reconnects", 0)
@@ -820,6 +826,16 @@ class YaesuObservationAdapter:
     ) -> tuple[Observation, ...]:
         adapter = self._adapter()
         observations: list[Observation] = []
+        if self._can_poll(_MAIN_DCD) and self._available(_MAIN_DCD):
+            read_dcd = getattr(self.radio, "read_dcd", None)
+            if read_dcd is not None:
+                ok, opened = await self._safe_read(
+                    "main.dcd", read_dcd, paths=(_MAIN_DCD,), contain_timeout=True
+                )
+                if ok and isinstance(opened, bool):
+                    observations.append(
+                        adapter.observation(_MAIN_DCD, opened, native_id="get_dcd")
+                    )
         if self._has_runtime_capability("meters") and self._can_poll(_MAIN_S_METER):
             ok, raw = await self._safe_read(
                 "main.s_meter",
@@ -1019,7 +1035,11 @@ class YaesuObservationAdapter:
                         native_id="read_af_level",
                     )
                 )
-        if self._has_runtime_capability("rf_gain") and self._can_poll(_MAIN_RF):
+        if (
+            self._has_runtime_capability("rf_gain")
+            and self._can_poll(_MAIN_RF)
+            and self._available(_MAIN_RF)
+        ):
             ok, value = await self._safe_read(
                 "main.rf_gain",
                 lambda: self.radio.read_rf_gain(0),
@@ -1341,7 +1361,11 @@ class YaesuObservationAdapter:
                             native_id="read_nr_level",
                         )
                     )
-        if self._has_runtime_capability("notch") and self._can_poll(_MAIN_AUTO_NOTCH):
+        if (
+            self._has_runtime_capability("notch")
+            and self._can_poll(_MAIN_AUTO_NOTCH)
+            and self._available(_MAIN_AUTO_NOTCH)
+        ):
             ok, value = await self._safe_read(
                 "main.auto_notch",
                 lambda: self.radio.read_auto_notch(0),
@@ -1370,7 +1394,11 @@ class YaesuObservationAdapter:
                         _SUB_AUTO_NOTCH, value, native_id="read_auto_notch"
                     )
                 )
-        if self._has_runtime_capability("notch") and self._can_poll(_MAIN_MANUAL_NOTCH):
+        if (
+            self._has_runtime_capability("notch")
+            and self._can_poll(_MAIN_MANUAL_NOTCH)
+            and self._available(_MAIN_MANUAL_NOTCH)
+        ):
             ok, value = await self._safe_read(
                 "main.manual_notch",
                 lambda: self.radio.read_manual_notch(0),
@@ -1543,43 +1571,39 @@ class YaesuObservationAdapter:
                 cn_routes += ((_SUB_TONE_FREQ, _SUB_TSQL_FREQ, 1, "sub"),)
             for tone_path, tsql_path, receiver, label in cn_routes:
 
-                async def _remake_tone_index() -> int:
-                    return await self.radio.read_ctcss_tone_index(receiver)
+                async def _remake_tone_centihz() -> int:
+                    # MOR-4828: the domain mapping runs INSIDE the shared
+                    # parse-failure contract, so an out-of-range index the
+                    # radio reports marks the field unavailable with a
+                    # reason (and recovers on the next valid reply) exactly
+                    # like a malformed frame — no second mechanism.
+                    return _ctcss_index_to_centihz(
+                        await self.radio.read_ctcss_tone_index(receiver),
+                        domain=self.radio.profile.ctcss_tones_centihz,
+                    )
 
-                ok, tone_index = await self._safe_read(
+                ok, tone_centihz = await self._safe_read(
                     f"{label}.ctcss_tone_index",
-                    _remake_tone_index,
+                    _remake_tone_centihz,
                     paths=(tone_path, tsql_path),
                 )
-                if ok and tone_index is not None:
-                    try:
-                        tone_centihz = _ctcss_index_to_centihz(
-                            tone_index,
-                            domain=self.radio.profile.ctcss_tones_centihz,
-                        )
-                    except ValueError as exc:
-                        logger.warning(
-                            "Skipping CTCSS observations for invalid profile domain: %s",
-                            exc,
-                        )
-                        tone_centihz = None
-                    if tone_centihz is not None:
-                        if self._can_poll(tone_path):
-                            observations.append(
-                                adapter.observation(
-                                    tone_path,
-                                    tone_centihz,
-                                    native_id="read_ctcss_tone_index",
-                                )
+                if ok and tone_centihz is not None:
+                    if self._can_poll(tone_path):
+                        observations.append(
+                            adapter.observation(
+                                tone_path,
+                                tone_centihz,
+                                native_id="read_ctcss_tone_index",
                             )
-                        if self._can_poll(tsql_path):
-                            observations.append(
-                                adapter.observation(
-                                    tsql_path,
-                                    tone_centihz,
-                                    native_id="read_ctcss_tone_index",
-                                )
+                        )
+                    if self._can_poll(tsql_path):
+                        observations.append(
+                            adapter.observation(
+                                tsql_path,
+                                tone_centihz,
+                                native_id="read_ctcss_tone_index",
                             )
+                        )
         # Repeater shift direction (MOR-2111/MOR-2160). OS0 and OS1 are read
         # independently so one side's malformed/rejected answer never hides
         # or relabels the other side. P2 is already the neutral 0-3 value.
@@ -1987,16 +2011,28 @@ class YaesuObservationAdapter:
         ) and scheduler.declared_read_deferred(paths, now=self.clock()):
             return False, None
         try:
-            value = await read()
+            with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                value = await read()
         except CatTimeoutError as exc:
             if count_timeout:
                 self._count_critical_read_timeouts(label, exc, paths)
             if contain_timeout:
                 return False, None
             raise
-        except (CatParseError, CatFormatError, ValueError, KeyError) as exc:
+        except (
+            CatParseError,
+            CatFormatError,
+            CatReplyValidationError,
+            ValueError,
+            KeyError,
+        ) as exc:
             # ValueError covers _read_meter / int() malformed-frame failures;
             # CatParse/FormatError subclass ValueError but are listed for clarity.
+            # CatReplyValidationError (MOR-4828) is a CommandError subclass for
+            # replies that parsed but are semantically invalid (bad enum code,
+            # receiver mismatch): the same field-level contract as a malformed
+            # frame. Transport/connection failures are never CommandError here
+            # (RadioConnectionError/CatTransportError), so they still propagate.
             if not self._record_declared_failure(label, exc, paths):
                 self._log_field_skip(
                     label, "Skipping field %s — malformed CAT response: %s", exc
@@ -2004,7 +2040,8 @@ class YaesuObservationAdapter:
             return False, None
         except CatCommandRejected:
             try:
-                value = await read()
+                with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                    value = await read()
             except CatTimeoutError as retry_exc:
                 if count_timeout:
                     self._count_critical_read_timeouts(label, retry_exc, paths)
@@ -2019,7 +2056,13 @@ class YaesuObservationAdapter:
                         retry_exc,
                     )
                 return False, None
-            except (CatParseError, CatFormatError, ValueError, KeyError) as retry_exc:
+            except (
+                CatParseError,
+                CatFormatError,
+                CatReplyValidationError,
+                ValueError,
+                KeyError,
+            ) as retry_exc:
                 if not self._record_declared_failure(label, retry_exc, paths):
                     self._log_field_skip(
                         label,

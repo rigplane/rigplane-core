@@ -126,13 +126,13 @@ rigplane --model IC-7610 --backend lan status
 rigplane --backend serial --model IC-7610 status
 
 # Explicit port (--backend serial is inferred)
-rigplane --serial-port /dev/tty.usbmodem-IC7610 --model IC-7610 status
+rigplane --serial-port /dev/cu.usbserial-XXXX --model IC-7610 status
 ```
 
 Set via environment variable to avoid repeating:
 
 ```bash
-export ICOM_SERIAL_DEVICE=/dev/tty.usbmodem-IC7610
+export ICOM_SERIAL_DEVICE=/dev/cu.usbserial-XXXX
 rigplane --model IC-7610 status    # auto-infers --backend serial
 ```
 
@@ -140,8 +140,8 @@ rigplane --model IC-7610 status    # auto-infers --backend serial
 
 ```bash
 # The FTX-1 profile selects the Yaesu CAT backend (--backend yaesu-cat does the same)
-rigplane --model FTX-1 --serial-port /dev/tty.usbserial-FTX1 status
-rigplane --model FTX-1 --serial-port /dev/tty.usbserial-FTX1 freq
+rigplane --model FTX-1 --serial-port /dev/cu.usbserial-XXXX status
+rigplane --model FTX-1 --serial-port /dev/cu.usbserial-XXXX freq
 ```
 
 ### External rigctld backend
@@ -179,7 +179,7 @@ rigplane --list-audio-devices
 rigplane --list-audio-devices --json
 
 # Specify explicit devices
-rigplane --backend serial --model IC-7610 --serial-port /dev/tty.usbmodem-IC7610 \
+rigplane --backend serial --model IC-7610 --serial-port /dev/cu.usbserial-XXXX \
     --rx-device "IC-7610 USB Audio" \
     --tx-device "IC-7610 USB Audio" \
     audio rx --out rx.wav --seconds 10
@@ -287,18 +287,18 @@ Available modes: `LSB`, `USB`, `AM`, `CW`, `RTTY`, `FM`, `WFM`, `CW_R`, `RTTY_R`
 
 ### `power`
 
-Get or set the RF power level (0–255).
+Get or set the RF power level. Units and supported operations depend on the selected backend and profile (for example, 0–255 on Icom CI-V, or watts on Yaesu CAT; reading requires meter support and setting requires power-control support).
 
 ```bash
 # Get current power
 rigplane --model IC-7610 power
 
-# Set power level
+# Set power level (0-255 on Icom CI-V)
 rigplane --model IC-7610 power 128
 ```
 
 !!! note "Power Scale"
-    The 0–255 value is the radio's internal representation. The mapping to actual watts depends on your radio model and mode.
+    In the Icom CI-V example above, 0–255 is the radio's normalized internal representation; the mapping to actual watts depends on your radio model and mode. Other backends (such as Yaesu CAT) use watts directly.
 
 ### `meter`
 
@@ -315,9 +315,6 @@ POWER    50
 SWR      n/a
 ALC      n/a
 ```
-
-!!! info
-    SWR and ALC are only available during TX. They show `n/a` when receiving.
 
 ### `audio caps`
 
@@ -345,21 +342,25 @@ JSON output example:
 {
   "supported_codecs": [
     {"name": "ULAW_1CH", "value": 1},
-    {"name": "PCM_1CH_8BIT", "value": 2}
+    {"name": "PCM_1CH_8BIT", "value": 2},
+    {"name": "PCM_1CH_16BIT", "value": 4},
+    {"name": "PCM_2CH_8BIT", "value": 8},
+    {"name": "PCM_2CH_16BIT", "value": 16},
+    {"name": "ULAW_2CH", "value": 32},
+    {"name": "OPUS_1CH", "value": 64},
+    {"name": "OPUS_2CH", "value": 65}
   ],
   "supported_sample_rates_hz": [8000, 16000, 24000, 48000],
   "supported_channels": [1, 2],
-  "default_codec": {"name": "PCM_1CH_16BIT", "value": 4},
+  "default_codec": {"name": "PCM_2CH_16BIT", "value": 16},
   "default_sample_rate_hz": 48000,
-  "default_channels": 1,
-  "runtime_stats": {
-    "active": false,
-    "state": "idle",
-    "packet_loss_percent": 0.0,
-    "reorder_depth_ema_ms": 0.0
-  }
+  "default_channels": 2
 }
 ```
+
+With `--stats` the payload gains a `runtime_stats` object — the full
+`AudioStats` snapshot (`active`, `state`, packet counters, loss and jitter
+figures), zeroed while the stream is idle.
 
 ### `audio rx`
 
@@ -538,7 +539,7 @@ Key or unkey the transmitter.
 rigplane --model IC-7610 ptt on
 ```
 
-`ptt on` keys the rig and **blocks**, holding the key for as long as the command runs. Press Ctrl-C to unkey and exit; SIGTERM and SIGHUP do the same. The exit code says which one ended the hold — `130` (Ctrl-C / SIGINT), `143` (SIGTERM), `129` (SIGHUP) — while a signal arriving before the key completes skips the key entirely, so the rig never transmits.
+`ptt on` keys the rig and **blocks**. Press Ctrl-C to unkey and exit; SIGTERM and SIGHUP do the same. The exit code says which one ended the hold — `130` (Ctrl-C / SIGINT), `143` (SIGTERM), `129` (SIGHUP) — while a signal arriving before keying begins skips the key entirely.
 
 For a timed or scripted transmission, use `--for` instead of waiting on a signal:
 
@@ -546,7 +547,7 @@ For a timed or scripted transmission, use `--for` instead of waiting on a signal
 rigplane --model IC-7610 ptt --for 10
 ```
 
-This keys the rig, holds for 10 seconds, then unkeys on its own and exits `0` — `on` is implied by `--for`, so it doesn't need to be written out.
+`on` is implied by `--for`, so it doesn't need to be written out.
 
 Either way, the unkey on the way out is bounded to 5 seconds. If it fails or hangs past that, the command exits `1` and warns that the radio may still be transmitting.
 
@@ -554,16 +555,7 @@ Either way, the unkey on the way out is bounded to 5 seconds. If it fails or han
 rigplane --model IC-7610 ptt off
 ```
 
-`ptt off` unkeys immediately and returns promptly — it never holds the key the way `ptt on` does, and a forced unkey is bounded at 5 seconds, so it always gets the chance to run. Use it to recover a rig left keyed by a crash, a killed process, or an older rigplane build: when no TX lease of this invocation's own matches — the normal case for a rig some *other* process keyed — it escalates to an operator-forced unkey instead of giving up, and says so on stderr.
-
-Its exit code answers one question: did an unkey reach the radio?
-
-| Code | Meaning |
-|---|---|
-| `0` | An unkey reached the wire, or one was already in flight. |
-| `1` | rigplane did not get an unkey out — **the rig may still be transmitting.** |
-
-The refusal worth calling out is a busy radio. If another TX session holds a *live* lease on this rig, `ptt off` exits `1` and refuses rather than cutting that transmission off: recovering a stranded key is not the same thing as preempting somebody who is talking. Stop that session and retry. On a managed rig (the LAN Icom path) you can also wait for its max-key-down watchdog. Legacy serial/USB Icom, Yaesu CAT, and rigctld-client rigs arm no supervisor (pending MOR-1219/MOR-1190), so there is no cross-session lease to wait on, and what bounds a key there depends on which seat issued it. A key from the Web UI carries the poller's 180-second backstop (MOR-1220), which fires on its deadline whatever the rig is doing: it is cancelled by that poller's own unkey, by a re-key, or by the poller stopping — **not** by the rig being seen back in receive. A key from a `rigctld` client carries rigctld's own 180 seconds (MOR-1904), cancelled by any `rigctld` PTT write of either polarity, by the server stopping, **and** — unlike the poller's — by an observed return to receive after that key. A `ptt on --for` hold is bounded by the command, not by a watchdog: it unkeys when the hold ends or on Ctrl-C, so a hard-killed process leaves the rig keyed. And a key rigplane did not issue at all — the front panel, or another CAT application — has no bound of any kind. Nothing will time the rig out in either of those last two cases, which is exactly what `ptt off` is for.
+The refusal worth calling out is a busy radio. If another TX session holds a *live* lease on this rig, `ptt off` exits `1` and refuses rather than cutting that transmission off: recovering a stranded key is not the same thing as preempting somebody who is talking. Stop that session and retry.
 
 !!! danger "Caution"
     Activating PTT will key your transmitter. Ensure your antenna is connected and you are authorized to transmit on the current frequency.
@@ -573,7 +565,7 @@ The refusal worth calling out is a busy radio. If another TX session holds a *li
 Send CW text via the radio's built-in keyer.
 
 ```bash
-rigplane --model IC-7610 cw "CQ CQ DE KN4KYD K"
+rigplane --model IC-7610 cw "CQ CQ DE N0CALL K"
 ```
 
 ### `power-on` / `power-off`
@@ -586,7 +578,10 @@ rigplane --model IC-7610 power-off
 ```
 
 !!! warning
-    `power-on` only works if the radio supports wake-on-LAN and the network connection is maintained in standby mode.
+    `power-on` sends the backend's power-on command (`set_powerstat(True)`),
+    which requires an available control link (a live network connection for LAN
+    or an open serial link for CI-V serial) and depends on the radio model's
+    standby power-on support and settings.
 
 ### `discover`
 
@@ -613,9 +608,9 @@ Found 3 radios with 3 connection methods:
 192.168.1.50:
   • LAN: 192.168.1.50
 IC-7610:
-  • Serial: /dev/cu.usbserial-11320 (19200 baud)
+  • Serial: /dev/cu.usbserial-XXXX (19200 baud)
 IC-705:
-  • Serial: /dev/cu.usbserial-54321 (115200 baud)
+  • Serial: /dev/cu.usbserial-XXXX (115200 baud)
 ```
 
 | Flag | Default | Description |
@@ -756,10 +751,13 @@ IC-705      Icom IC-705      LAN, USB CI-V  lan, serial                   icom_i
 IC-7300     Icom IC-7300     USB CI-V       serial                        icom_ic7300
 IC-7300MK2  Icom IC-7300MK2  LAN, USB CI-V  lan, serial                   icom_ic7300mk2
 IC-7610     Icom IC-7610     LAN, USB CI-V  lan, serial                   icom_ic7610
+IC-905      Icom IC-905      LAN, USB CI-V  lan, serial                   icom_ic905
 IC-9700     Icom IC-9700     LAN, USB CI-V  lan, serial                   icom_ic9700
 TX-500      Lab599 TX-500    USB CAT        profile only, no backend yet  lab599_tx500
+G7250       Xiegu G7250      LAN, USB CI-V  lan, serial                   xiegu_g7250
 X6100       Xiegu X6100      USB CI-V       profile only, no backend yet  xiegu_x6100
 X6200       Xiegu X6200      USB CI-V       serial                        xiegu_x6200
+FT-991A     Yaesu FT-991A    USB CAT        yaesu-cat                     yaesu_ft991a
 FTX-1       Yaesu FTX-1      USB CAT        yaesu-cat                     yaesu_ftx1
 Matching is case-insensitive; the profile id (last column) also works.
 ```
@@ -1003,10 +1001,10 @@ rigplane --model IC-7610 scope --capture-timeout 20
 
 ## PID File (optional)
 
-For daemon-like commands (`web`, `serve`), you can opt in to writing a PID file by setting the **`ICOM_PID_FILE`** environment variable to the desired path. The file is created only when starting `web` or `serve` and is removed automatically on clean exit or SIGTERM.
+For daemon-like commands (`web`, `serve`, `station`), you can opt in to writing a PID file by setting the **`ICOM_PID_FILE`** environment variable to the desired path. The file is created only when starting `web`, `serve` or `station` and is removed automatically on clean exit or SIGTERM.
 
 ```bash
-# Enable PID file for web/serve (e.g. in systemd or a wrapper script)
+# Enable PID file for web/serve/station (e.g. in systemd or a wrapper script)
 export ICOM_PID_FILE=/var/run/rigplane.pid
 rigplane --model IC-7610 web
 
@@ -1020,11 +1018,23 @@ test -f /var/run/rigplane.pid && ps -p $(cat /var/run/rigplane.pid)
 If `ICOM_PID_FILE` is unset or empty, no PID file is written. This avoids PID-file conflicts between instances or in tests.
 
 !!! warning "One RigPlane server per radio"
-    Run exactly one RigPlane server per radio. An Icom radio accepts a single LAN remote-control session. Measured on an IC-7610: while one server holds the session, a second server started on the same computer is refused with `error=0xFFFFFFFF`, and about 90 seconds after that login the radio also drops the first server's session; a second server started on another computer is refused with `error=0xFDFFFFFF`, and the first session keeps running. With systemd, enable one unit per radio.
+    Run exactly one RigPlane server per radio. With systemd, enable one unit per radio.
 
-    On an IC-7610, a server that starts on a computer where another client already holds the radio's session is refused with `error=0xFFFFFFFF`. It keeps retrying, and stops with `radio busy: another client holds the session` (followed by a hint) and exit code 3, when its first attempt that starts at or after 90 s from the start of its first refused attempt is refused again (`runtime/_control_phase.py`: `ControlPhaseRuntime.STARTUP_BUSY_LIVE_HOLDER_AFTER_S`; the exit code comes from `RadioSessionHeldError` in `cli/__init__.py`: `_run`). The radio drops the existing session about 90 s after the starting server's first login, so in the IC-7610 measurement that last attempt landed within about a second of the drop. If the attempt falls between the drop and the existing client's reconnect, the starting server takes the session; on an IC-7610 on 2026-10-12 the existing client reconnected about 1 s before the starting server's attempt. Only a same-computer client outside RigPlane's single-instance lock is exposed to this: another LAN remote-control program, a RigPlane server under a different user account (the lock lives in the per-user cache directory: `cli/_instance_guard.py`: `lock_file_for_identity`), or a RigPlane server that names the radio by a different host or control port, since the lock matches on host and port. A second server under the same user account that names the radio the same way is refused before it logs in (finding the radio by discovery sends only a discovery broadcast, not a login). In the measurement across computers the first session kept running, so this window did not arise.
+    On the IC-7610, `error=0xFFFFFFFF` was observed when a client on the same
+    computer tried to log in while a session was active. That login caused the
+    radio to drop the first session about 90 seconds later. A login from a
+    different computer was refused with `error=0xFDFFFFFF` and the first
+    session stayed active. The IC-7610-specific hints are in
+    `runtime/_control_phase.py` (`_session_reject_hint()`).
 
-    On an IC-9700 with two enabled units, the two servers produced CI-V data stalls, repeated OpenClose from the watchdog (`civ-data-watchdog: no CI-V data`), the radio's LAN indicator dropping, and `error=0xFFFFFFFF` rejections (`Radio rejected session allocation (civ_port=0, error=0xFFFFFFFF). A previous session may still be active. Wait 30-60s and retry.`).
+    Separately, RigPlane's startup retry threshold for a live-holder refusal is
+    90 seconds from the start of the first refused attempt. If an attempt that
+    starts at or after that threshold is refused again, startup stops with
+    `radio busy: another client holds the session` and exit code 3
+    (`ControlPhaseRuntime.STARTUP_BUSY_LIVE_HOLDER_AFTER_S` and the CLI's
+    `RadioSessionHeldError` handling). A retry can succeed if the session has
+    become available. The single-instance lock prevents duplicate logins by
+    servers under the same account using the same host and control port.
 
     Find the duplicate with `systemctl list-unit-files --state=enabled`, then disable one unit.
 
@@ -1172,7 +1182,7 @@ rigplane --model IC-7610 web --bridge "RigPlane Virtual Cable Output" --bridge-t
 rigplane --model IC-7610 web --static-dir /opt/icom-ui/dist
 
 # Connect to a DX cluster and show spot overlays on the waterfall
-rigplane --model IC-7610 web --dx-cluster dxc.nc7j.com:7373 --callsign KN4KYD
+rigplane --model IC-7610 web --dx-cluster dxc.nc7j.com:7373 --callsign N0CALL
 ```
 
 ## Exit Codes
@@ -1186,7 +1196,7 @@ The table below applies to `web`, `station`, `serve` and the radio commands.
 | `2` | Usage error (argument parsing) |
 | `3` | Radio session held by a live owner — a deliberate stop, not a crash |
 
-`validate`, `radio-validate`, `convert` and `diagnose` use their own exit codes.
+`validate`, `radio-validate`, `convert` and `diagnose` use their own exit codes. The two validation commands key nothing by default: see [TX Safety in Validation](tx-safety.md).
 
 ## Examples
 
