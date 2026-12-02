@@ -226,7 +226,7 @@ async def _auto_discover_lan(timeout: float = _DISCOVER_TIMEOUT) -> str:
     sys.exit(1)
 
 
-async def _auto_discover_serial() -> tuple[str, int | None]:
+async def _auto_discover_serial(*, model: str | None) -> tuple[str, int | None]:
     """Run serial discovery and return (device_path, baudrate | None).
 
     Exits with an error message if zero or multiple radios are found.
@@ -237,7 +237,8 @@ async def _auto_discover_serial() -> tuple[str, int | None]:
     radios = await discover_serial_radios()
     if len(radios) == 1:
         r = radios[0]
-        print(f"  Found {r.model} on {r.port} ({r.baudrate} baud)")
+        name = r.model if model is None else "radio"
+        print(f"  Found {name} on {r.port} ({r.baudrate} baud)")
         return r.port, r.baudrate
     if len(radios) == 0:
         print(
@@ -250,7 +251,8 @@ async def _auto_discover_serial() -> tuple[str, int | None]:
     # Multiple
     print(f"  Found {len(radios)} radios — please specify one with --serial-port:")
     for i, r in enumerate(radios, 1):
-        print(f"    {i}. {r.model} on {r.port} ({r.baudrate} baud)")
+        name = f"{r.model} on " if model is None else ""
+        print(f"    {i}. {name}{r.port} ({r.baudrate} baud)")
     sys.exit(1)
 
 
@@ -2215,7 +2217,7 @@ async def _build_backend_config(
             )
         device = serial_port
         if not device:
-            device, discovered_baud = await _auto_discover_serial()
+            device, discovered_baud = await _auto_discover_serial(model=model_name)
             if discovered_baud and not getattr(args, "serial_baud", None):
                 args.serial_baud = discovered_baud
         return YaesuCatBackendConfig(
@@ -2253,7 +2255,7 @@ async def _build_backend_config(
             )
         device = serial_port
         if not device:
-            device, discovered_baud = await _auto_discover_serial()
+            device, discovered_baud = await _auto_discover_serial(model=model_name)
             if discovered_baud and not getattr(args, "serial_baud", None):
                 args.serial_baud = discovered_baud
         return SerialBackendConfig(
