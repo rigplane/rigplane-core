@@ -91,7 +91,7 @@ env:
 
 jobs:
   classify:
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     outputs:
       core: ${{ steps.paths.outputs.core }}
       frontend: ${{ steps.paths.outputs.frontend }}
@@ -863,7 +863,7 @@ jobs:
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false)
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     steps:
       - name: Summarize quick-check selection
