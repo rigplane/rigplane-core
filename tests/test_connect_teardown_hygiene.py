@@ -20,6 +20,7 @@ import pytest
 from rigplane.commander import IcomCommander, Priority
 from rigplane.exceptions import ConnectionError, TimeoutError
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.transport import ConnectionState, IcomTransport
 from rigplane.types import CivFrame
 
@@ -106,7 +107,12 @@ class TestTransportDisconnectHygiene:
 
 
 class TestCommanderStopHygiene:
-    async def test_stop_retrieves_fire_and_forget_future_exceptions(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_stop_retrieves_fire_and_forget_future_exceptions(
+        self, virtual_clock: VirtualClock
+    ) -> None:
+        # The virtual_clock fixture owns this test's loop time, so the
+        # worker's queue wakeups stay event-driven and need no wall sleep.
         release = asyncio.Event()
 
         async def execute(cmd: bytes, wait_response: bool = True) -> CivFrame | None:
@@ -129,7 +135,12 @@ class TestCommanderStopHygiene:
                     wait_response=False,
                     wait_dispatch=False,
                 )
-            await asyncio.sleep(0.01)  # worker picks up the first item
+            # The worker wakes event-driven on the queue (no timers), so
+            # wait for it to dequeue the first item instead of wall-sleeping.
+            await await_until(
+                lambda: commander._queue is not None and commander._queue.qsize() < 5,
+                description="the worker to pick up the first background poll",
+            )
             await commander.stop()
             release.set()
             await _force_gc_turns()
