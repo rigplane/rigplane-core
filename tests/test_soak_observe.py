@@ -28,7 +28,6 @@ from typing import Any, Callable
 import aiohttp
 import pytest
 
-from rigplane_testkit.ports import unavailable_tcp_port as unavailable_tcp_port
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 

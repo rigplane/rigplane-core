@@ -8,8 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from rigplane_testkit.ports import unavailable_tcp_port as unavailable_tcp_port
-
 import fake_rigctld
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane.backends.config import RigctldBackendConfig

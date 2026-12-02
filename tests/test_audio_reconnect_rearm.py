@@ -57,8 +57,6 @@ import struct
 
 import pytest
 
-from rigplane_testkit.ports import udp_ports as udp_ports
-
 from rigplane.audio import AudioStream, build_audio_packet
 from rigplane.audio.bus import AudioBus
 from rigplane.core.exceptions import ConnectionError, TimeoutError

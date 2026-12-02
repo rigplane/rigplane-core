@@ -16,7 +16,6 @@ import struct
 
 import pytest
 
-from rigplane_testkit.ports import udp_ports as udp_ports
 from rigplane_testkit.ports import UdpPorts
 
 from rigplane.core.auth import (

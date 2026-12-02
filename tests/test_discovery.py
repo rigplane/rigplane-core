@@ -17,8 +17,6 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
-from rigplane_testkit.ports import udp_ports as udp_ports
-
 from civ_fake import CivRadioFake, CivSerialPort
 from rigplane.discovery import (
     CivProbeResult,

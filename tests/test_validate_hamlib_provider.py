@@ -13,7 +13,6 @@ import asyncio
 from typing import Any
 
 from fake_rigctld import FakeRigctldServer
-from rigplane_testkit.ports import unavailable_tcp_port as unavailable_tcp_port
 
 from rigplane.backends.config import RigctldBackendConfig
 from rigplane.backends.hamlib_models import HamlibCaps

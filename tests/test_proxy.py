@@ -7,8 +7,6 @@ import socket
 
 import pytest
 
-from rigplane_testkit.ports import udp_ports as udp_ports
-
 from rigplane.proxy import SESSION_TIMEOUT, _RelayProtocol, _session_watchdog, run_proxy
 from rigplane.testing.timing import VirtualClock, await_until
 
