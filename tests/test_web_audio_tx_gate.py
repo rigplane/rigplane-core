@@ -11,24 +11,27 @@ is keyed or a fresh ``ObservedPtt.ON`` is observed.
 
 from __future__ import annotations
 
-import asyncio
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from test_managed_tx_web_projection import _GatePort, _gate_authority
 from test_web_audio_tx_session import _SessionLanRadio, _pcm_tx_frame, _start_tx
 
 from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
+from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers import AudioHandler
 from rigplane.web.server import WebConfig, WebServer
 
 _SOURCE = SourceMetadata(source="poll_response", provider="test")
 
 
-def _gated_server(managed: object) -> WebServer:
+def _gated_server(managed: object, store: StateStore | None = None) -> WebServer:
     server = WebServer(None, WebConfig(host="127.0.0.1", port=0, radio_model="IC-7610"))
+    if store is not None:
+        server.command_state_store = store
     server._production_managed_tx_port = _GatePort(managed)  # type: ignore[assignment]
     return server
 
@@ -76,11 +79,19 @@ async def test_web_tx_frames_follow_the_managed_key() -> None:
         await managed.close()
 
 
-async def test_web_tx_frame_dropped_when_observation_goes_stale() -> None:
+@pytest.mark.timeout(30)
+async def test_web_tx_frame_dropped_when_observation_goes_stale(
+    virtual_clock: VirtualClock,
+) -> None:
     """A stale ``ObservedPtt.ON`` never keeps the web gate open (fail closed)."""
     managed = _gate_authority()
     try:
-        server = _gated_server(managed)
+        # The store's freshness clock is seeded from the virtual clock and
+        # advanced with it (the radio-poller precedent): the snapshot's
+        # ``generated_at`` and the observation's ``timestamp_monotonic`` live
+        # in one virtual time domain instead of on the wall clock.
+        freshness = FreshnessClock(start=virtual_clock())
+        server = _gated_server(managed, store=StateStore(freshness_clock=freshness))
         radio = _SessionLanRadio()
         handler = _make_handler(radio, server)
         await _start_tx(handler)
@@ -91,7 +102,7 @@ async def test_web_tx_frame_dropped_when_observation_goes_stale() -> None:
                 path=OBSERVED_PTT_PATH,
                 value=ObservedPtt.ON,
                 source=_SOURCE,
-                timestamp_monotonic=time.monotonic(),
+                timestamp_monotonic=virtual_clock(),
                 max_age=0.05,
             )
         )
@@ -100,7 +111,8 @@ async def test_web_tx_frame_dropped_when_observation_goes_stale() -> None:
 
         # The observation goes stale (→ UNKNOWN) while the intent is RX —
         # the gate closes and the frame is dropped.
-        await asyncio.sleep(0.15)
+        await virtual_clock.elapse(0.15)
+        freshness.advance(0.15)
         await handler._handle_tx_audio(_pcm_tx_frame(b"stale-on"))
         assert radio.pushed == [b"fresh-on"]
         assert handler._tx_warn_counts["tx_gate_closed"] == 1
