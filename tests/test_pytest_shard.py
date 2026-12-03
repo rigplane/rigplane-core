@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / ".github" / "scripts" / "pytest_shard.py"
-_DURATIONS_PATH = ROOT / "tests/fixtures/pytest_durations.json"
 
 _SPEC = importlib.util.spec_from_file_location("pytest_shard_ci", PLUGIN)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -258,6 +257,26 @@ def test_shard_contents_are_stable_between_runs(
     assert first == second
 
 
+def test_default_durations_are_relative_to_plugin(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scripts = tmp_path / ".github" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / PLUGIN.name).write_bytes(PLUGIN.read_bytes())
+    baseline = tmp_path / "tests" / "fixtures" / "pytest_durations.json"
+    baseline.parent.mkdir(parents=True)
+    baseline.write_text('{"test_example.py::test_b": 1}', encoding="utf-8")
+
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(test_example="def test_a(): pass\ndef test_b(): pass")
+    monkeypatch.setenv("PYTHONPATH", str(scripts))
+    result = pytester.runpytest_subprocess(
+        "--collect-only", "-q", "-p", "pytest_shard", "--shard", "1/2"
+    )
+    assert result.ret == 0, result.stdout
+    assert _collected_lines(result) == ["test_example.py::test_b"]
+
+
 def test_bad_spec_fails_the_run_with_a_usage_error(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -288,26 +307,33 @@ def test_shard_composes_with_marker_deselection(
             "def test_fast_four(): pass\n"
         )
     )
-    unfiltered, _, _ = _collect_shard(pytester, monkeypatch)
+    pytester.makeini("[pytest]\nmarkers =\n    slow: a slow test\n")
+    heavy = "test_mixed.py::test_fast_four"
+    durations = pytester.path / "custom-durations.json"
+    durations.write_text(
+        json.dumps({"test_mixed.py::test_a_slow_one": 30, heavy: 8}), encoding="utf-8"
+    )
+
     fast, collected, deselected = _collect_shard(
         pytester, monkeypatch, "-m", "not slow"
     )
-    assert collected == 4
-    assert deselected == 2
-    # Balance the selected tests after pytest's own -m deselection.
-    durations = _pytest_shard.load_durations(_DURATIONS_PATH)
-    assert durations is not None
-    assignment = _pytest_shard.assign_shards(fast, 2, durations)
-    assigned: list[str] = []
-    for index in (1, 2):
-        lines, shard_collected, _ = _collect_shard(
-            pytester, monkeypatch, "-m", "not slow", "--shard", f"{index}/2"
+    assert (collected, deselected) == (4, 2)
+    # Including the slow test in the partition would put every fast test in shard 2.
+    expected_shards = ([heavy], [nodeid for nodeid in fast if nodeid != heavy])
+    for index, expected in enumerate(expected_shards, start=1):
+        lines, kept, dropped = _collect_shard(
+            pytester,
+            monkeypatch,
+            "-m",
+            "not slow",
+            "--shard",
+            f"{index}/2",
+            "--shard-durations",
+            str(durations),
         )
-        assert shard_collected == len(lines)
-        assert lines == [nodeid for nodeid in fast if assignment[nodeid] == index]
-        assigned.extend(lines)
-    assert sorted(assigned) == sorted(fast)
-    assert set(unfiltered) > set(fast)
+        assert lines == expected
+        assert kept == len(expected)
+        assert kept + dropped == collected + deselected
 
 
 def test_unsharded_run_is_unchanged_by_the_loaded_plugin(

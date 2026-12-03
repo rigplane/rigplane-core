@@ -118,6 +118,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="I/N",
         help="Run only the tests of duration-balanced shard I of N (1-based).",
     )
+    group.addoption(
+        "--shard-durations",
+        type=Path,
+        default=_DURATIONS_PATH,
+        metavar="PATH",
+        help="Override the repository's pytest duration baseline for --shard.",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -134,9 +141,8 @@ def pytest_collection_modifyitems(
     if shard is None:
         return
     index, total = shard
-    assignment = assign_shards(
-        (item.nodeid for item in items), total, load_durations(_DURATIONS_PATH)
-    )
+    durations = load_durations(config.getoption("shard_durations"))
+    assignment = assign_shards((item.nodeid for item in items), total, durations)
     kept: list[pytest.Item] = []
     dropped: list[pytest.Item] = []
     for item in items:
