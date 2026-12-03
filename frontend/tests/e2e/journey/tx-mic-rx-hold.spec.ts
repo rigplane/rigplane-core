@@ -3,15 +3,16 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { validateManagedTransmitDocument } from '../../../src/lib/types/managed-transmit';
-import { startJourneyServer, type JourneyServerHandle } from './server-process';
-import { expectControlLink, simState, simUnkeyLatencyMs, STATION_ORIGIN, STATION_PORT } from '../remote/station';
+import { journeyPort, startJourneyServer, type JourneyServerHandle } from './server-process';
+import { expectControlLink, simState, simUnkeyLatencyMs, STATION_ORIGIN } from '../remote/station';
 
 /**
  * MOR-4594 / MOR-4591, end to end against the Core simulator: the real UI
  * PTT, the real page audio stack and the real server, over the IC-7610 LAN
  * simulator of tests/e2e/remote_web_server.py (the station of the remote
  * rows). That station is started here through startJourneyServer on the
- * remote rows' own ports, 18780 for the server and 18781 for its sidecar,
+ * remote rows' own base ports, 18780 for the server and 18781 for its
+ * sidecar (both shifted together by JOURNEY_PORT_OFFSET on sharded legs),
  * which report the simulator's keyed state and the TX audio frames it
  * received; the remote matrix is not part of the journey leg, so the ports
  * are free there. No radio, no transmission.
@@ -80,6 +81,10 @@ const CHROMIUM_ARGS = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-
 interface PageWitness {
   /** AudioBufferSource.start() calls: receive audio scheduled to play. */
   starts: number;
+  /** Explicit AudioBufferSource.stop() calls: the hold flushing queued receive audio. */
+  stops: number;
+  /** stop() calls already made when the microphone was first requested. */
+  stopsBeforeMic: number | null;
   /** Sources started and not yet ended or stopped. */
   active: number;
   /** Binary frames received on /api/v1/audio sockets. */
@@ -96,7 +101,7 @@ type MicOverride = { __MIC__?: (constraints?: MediaStreamConstraints) => Promise
 async function installWitness(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const witness: PageWitness & { sockets: WebSocket[] } = {
-      starts: 0, active: 0, rxFrames: 0, audioSockets: 0, mic: null, sockets: [],
+      starts: 0, stops: 0, stopsBeforeMic: null, active: 0, rxFrames: 0, audioSockets: 0, mic: null, sockets: [],
     };
     (window as unknown as WitnessHost).__W__ = witness;
     const nativeStart = AudioBufferSourceNode.prototype.start;
@@ -105,6 +110,11 @@ async function installWitness(page: Page): Promise<void> {
       witness.active += 1;
       this.addEventListener('ended', () => { witness.active -= 1; }, { once: true });
       return nativeStart.apply(this, args);
+    };
+    const nativeStop = AudioBufferSourceNode.prototype.stop;
+    AudioBufferSourceNode.prototype.stop = function (...args: [number?]) {
+      witness.stops += 1;
+      return nativeStop.apply(this, args);
     };
     const NativeWebSocket = window.WebSocket;
     window.WebSocket = new Proxy(NativeWebSocket, {
@@ -127,6 +137,9 @@ async function installWitness(page: Page): Promise<void> {
       configurable: true,
       writable: true,
       value: async function (this: MediaDevices, constraints?: MediaStreamConstraints) {
+        // Snapshot the explicit stop() calls so far: the TX hold must flush
+        // the queued receive sources before microphone acquisition proceeds.
+        if (witness.stopsBeforeMic === null) witness.stopsBeforeMic = witness.stops;
         const override = (window as unknown as MicOverride).__MIC__;
         const stream: MediaStream = await (override ? override(constraints) : nativeGetUserMedia.call(this, constraints));
         const probe = stream.getAudioTracks()[0].clone();
@@ -202,7 +215,9 @@ async function openUi(page: Page): Promise<void> {
 
 let station: JourneyServerHandle;
 test.beforeAll(async () => {
-  station = await startJourneyServer(STATION_PORT, null, [], 'tests/e2e/remote_web_server.py');
+  // Same shifted port the station helpers read back: STATION_ORIGIN and the
+  // sidecar both derive from journeyPort(18780) in remote/station.ts.
+  station = await startJourneyServer(journeyPort(18780), null, [], 'tests/e2e/remote_web_server.py');
 });
 test.afterAll(async () => {
   await station?.kill();
@@ -314,9 +329,15 @@ async function receiveMore(page: Page, count: number): Promise<void> {
   await expect.poll(async () => (await witnessOf(page)).rxFrames - from).toBeGreaterThanOrEqual(count);
 }
 
-/** Playback is held: everything queued has ended and nothing new is scheduled
- * although receive frames keep arriving. */
+/** Playback is held: everything queued was stopped explicitly before the
+ *  microphone started — not left to end on its own — and nothing new is
+ *  scheduled although receive frames keep arriving. */
 async function expectHeld(page: Page): Promise<void> {
+  // With the hold's flush removed the queued sources still end by
+  // themselves, so `active` drains to 0 on its own: only the explicit stop()
+  // calls observed before the microphone request pin the flush.
+  await expect.poll(async () => (await witnessOf(page)).stopsBeforeMic).not.toBeNull();
+  expect((await witnessOf(page)).stopsBeforeMic ?? 0).toBeGreaterThan(0);
   await expect.poll(async () => (await witnessOf(page)).active).toBe(0);
   const held = (await witnessOf(page)).starts;
   await receiveMore(page, 10);
