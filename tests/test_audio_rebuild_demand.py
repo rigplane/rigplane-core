@@ -9,6 +9,7 @@ from typing import get_args
 
 import pytest
 import pytest_asyncio
+from _audio_rx_heartbeat import await_rx_heartbeat
 from test_audio import _make_audio_bytes
 from test_audio_reconnect_rearm import _connect_fd_only, _reserve_audio_socket
 from test_managed_tx_authority import FakeConfigStore, FakeFence, FakeLane
@@ -234,6 +235,12 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
     assert initial_transport is not None
     initial_transport._handle_packet(_make_audio_bytes(b"before-cut", send_seq=1))
     assert await sub.get(timeout=2.0) is not None
+    # Establish the real heartbeat while RX is healthy, before the cut
+    # (MOR-5247): the first queued packet may be concealment filler,
+    # which subscribers receive but which never stamps
+    # ``last_rx_frame_monotonic``; without a real stamp no silence is
+    # ever detected after the cut.
+    await await_rx_heartbeat(session.bus, timeout=2.0)
     connect = IcomTransport.connect
     reestablish = session._reestablish_locked
     attempts: list[float] = []
@@ -276,8 +283,10 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             if cut_seconds == 60.0:
                 assert len(attempts) == 3
                 assert recovery == [AudioRecoveryState.FAILED]
-                assert failed_after == [(3, 36.0)]
-                assert attempts == [3.0, 14.0, 26.0]
+                assert len(failed_after) == 1
+                assert failed_after[0][0] == 3
+                assert failed_after[0][1] == pytest.approx(36.0, abs=1e-6)
+                assert attempts == pytest.approx([3.0, 14.0, 26.0], abs=1e-6)
                 assert radio._audio_silence_repair_attempts == 3
                 assert radio._audio_transport is None
                 assert reestablished == []
