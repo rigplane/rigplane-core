@@ -6,10 +6,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
-import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import sys
 from typing import Literal
@@ -17,16 +17,12 @@ from typing import Literal
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import pre_push_scope
 
-_SPEC = importlib.util.spec_from_file_location(
-    "classify_quick_paths", Path(__file__).with_name("classify-quick-paths.py")
-)
-assert _SPEC and _SPEC.loader
-PATHS = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(PATHS)
+EXCLUDED_MODULES = {"__init__.py", "__main__.py", "conftest.py", "_optional_deps.py"}
+CONSUMER_DIRS = ("src", "tests", "rigplane_testkit", "scripts", ".github")
 
 
 def changed_paths(repo: Path, base: str, head: str) -> list[str]:
-    if not all(PATHS.SHA_RE.fullmatch(sha) for sha in (base, head)):
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)):
         raise ValueError("base and head must be exact lowercase commit SHAs")
     # The classify step already made both commits available. Use the same
     # NUL-delimited diff so both sides of a rename are considered.
@@ -46,7 +42,7 @@ class ShadowReport:
     total_test_files: int
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
+        return json.dumps(asdict(self), separators=(",", ":"))
 
     @classmethod
     def parse(cls, source: str) -> ShadowReport:
@@ -69,37 +65,81 @@ class ShadowReport:
         return cls(**data)
 
 
-def needs_all(path: str, matches: set[str], test_files: set[str]) -> bool:
-    parts = PurePosixPath(path).parts
-    return (
-        not matches
-        or not matches.issubset(test_files)
-        or path in {"pyproject.toml", "uv.lock"}
-        or parts[0] == ".github"
-        or parts[-1] in {"__init__.py", "conftest.py", "_optional_deps.py"}
-        or (parts[0] == "tests" and matches != {path})
-        or (parts[:2] == ("src", "rigplane") and len(parts) == 3)
-        or parts[:2] == ("src", "icom_lan")
+def mappable(path: PurePosixPath, test_files: set[str]) -> bool:
+    if {"fixtures", "test_fixtures", "test-fixtures"}.intersection(path.parts[:-1]):
+        return False
+    return path.as_posix() in test_files or (
+        path.parts[:2] == ("src", "rigplane")
+        and len(path.parts) > 3
+        and path.suffix == ".py"
+        and path.name not in EXCLUDED_MODULES
     )
+
+
+def consumers(path: str, sources: dict[str, str]) -> set[str]:
+    module = PurePosixPath(path)
+    name = re.escape(module.stem)
+    patterns = [re.escape(needle) for needle in pre_push_scope._needles(path)]
+    if path.startswith("tests/"):
+        patterns.append(rf"\b{name}\b")
+    else:
+        package = re.escape(".".join(module.parts[1:-1]))
+        relative = r"\.+(?:\w+\.)*"
+        patterns += [
+            rf"\bfrom\s+(?:{package}|{relative}\w*)\s+import\s*\(?\s*"
+            rf"(?:\w+(?:\s+as\s+\w+)?\s*,\s*)*{name}\b",
+            rf"\bfrom\s+{relative}{name}\s+import\b",
+        ]
+    reference = re.compile("|".join(patterns))
+    return {
+        file
+        for file, source in sources.items()
+        if file != path and reference.search(source)
+    }
 
 
 def make_report(repo: Path, paths: Iterable[str], *, event: str) -> ShadowReport:
     changed = sorted(set(paths))
-    changes = [
-        pre_push_scope.Change("M" if (repo / path).is_file() else "D", path)
-        for path in changed
-    ]
-    matches, tests = pre_push_scope.resolve_related_tests(
-        repo, changes, include_indirect=True
+    tests = sorted(
+        file.relative_to(repo).as_posix()
+        for file in (repo / "tests").rglob("test_*.py")
+        if file.is_file() and not file.is_symlink()
     )
     test_files = set(tests)
-    fallback = [path for path in changed if needs_all(path, matches[path], test_files)]
+    sources: dict[str, str] = {}
+    fallback = set(changed)
+    selected: set[str] = set()
+    for path in changed:
+        if not mappable(PurePosixPath(path), test_files) or (repo / path).is_symlink():
+            continue
+        status = "M" if (repo / path).is_file() else "D"
+        change = pre_push_scope.Change(status, path)
+        direct = set(pre_push_scope.related_tests(repo, [change]))
+        if not direct:
+            continue
+        if not sources:
+            sources = {
+                file.relative_to(repo).as_posix(): file.read_text(
+                    errors="replace", encoding="utf-8"
+                )
+                for directory in CONSUMER_DIRS
+                for file in (repo / directory).rglob("*.py")
+                if file.is_file() and not file.is_symlink()
+            }
+        matches = direct | consumers(path, sources)
+        allowed = {path} if path in test_files else test_files
+        if matches <= allowed and not any(
+            consumers(test, sources) - matches for test in matches - {path}
+        ):
+            fallback.remove(path)
+            selected.update(matches)
     if fallback:
         return ShadowReport(
-            event, changed, "all", ", ".join(fallback), tests, len(tests)
+            event, changed, "all", ", ".join(sorted(fallback)), tests, len(tests)
         )
-    selected = sorted({test for related in matches.values() for test in related})
-    return ShadowReport(event, changed, "mapped", "path-mapping", selected, len(tests))
+    return ShadowReport(
+        event, changed, "mapped", "path-mapping", sorted(selected), len(tests)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

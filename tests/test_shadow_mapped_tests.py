@@ -42,7 +42,8 @@ def checkout(tmp_path: Path) -> Path:
         "from rigplane.core import (\n    types, civ as cat,\n)",
     )
     write(tmp_path, "tests/test_b.py", "from rigplane.core import civ_extra")
-    write(tmp_path, "tests/test_c.py", 'PROFILE = Path("rigs/ic705.toml")')
+    inputs = ["rigs/_ctcss_tables_v1.toml", "scripts/local-ci.sh"]
+    write(tmp_path, "tests/test_c.py", repr(inputs))
     return tmp_path
 
 
@@ -59,30 +60,34 @@ def test_module_matches_imports_and_dotted_references_in_sorted_order(
     assert report.total_test_files == 4
 
 
-def test_package_init_and_data_references(checkout: Path) -> None:
-    assert shadow(checkout, "src/rigplane/core/__init__.py").mode == "all"
-    assert shadow(checkout, "rigs/ic705.toml").tests == ["tests/test_c.py"]
-
-
 def test_changed_test_maps_to_itself(checkout: Path) -> None:
-    assert shadow(checkout, "tests/test_z.py").tests == ["tests/test_z.py"]
+    report = shadow(checkout, "tests/test_z.py")
+    assert (report.mode, report.tests) == ("mapped", ["tests/test_z.py"])
     assert shadow(checkout, "tests/test_deleted.py").mode == "all"
 
 
-def test_shadow_and_pre_push_use_the_same_resolver(checkout: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("src/rigplane/core/civ.py", ["tests/test_z.py"]),
+        ("tests/test_z.py", ["tests/test_z.py"]),
+        ("rigs/_ctcss_tables_v1.toml", ["tests/test_c.py"]),
+        ("scripts/local-ci.sh", ["tests/test_c.py"]),
+    ],
+)
+def test_pre_push_related_tests_keep_original_selection(
+    checkout: Path, path: str, expected: list[str]
+) -> None:
     scope = MAPPER.pre_push_scope
+    assert scope.related_tests(checkout, [scope.Change("M", path)]) == expected
+
+
+def test_module_requires_a_match_from_pre_push_resolver(checkout: Path) -> None:
+    write(checkout, "tests/test_z.py")  # Leave only the from-import match.
     path = "src/rigplane/core/civ.py"
-    test = "tests/test_b.py"
-    calls = []
-
-    def resolve(root, changes, *, include_indirect=False):
-        calls.append((root, [change.path for change in changes], include_indirect))
-        return {path: {test}}, [test]
-
-    monkeypatch.setattr(scope, "resolve_related_tests", resolve)
-    assert scope.related_tests(checkout, [scope.Change("M", path)]) == [test]
-    assert shadow(checkout, path).tests == [test]
-    assert calls == [(checkout, [path], False), (checkout, [path], True)]
+    report = shadow(checkout, "tests/test_c.py", path)
+    assert (report.mode, report.reason) == ("all", path)
+    assert len(report.tests) == report.total_test_files == 4
 
 
 @pytest.mark.parametrize(
@@ -91,48 +96,37 @@ def test_shadow_and_pre_push_use_the_same_resolver(checkout: Path, monkeypatch) 
         "pyproject.toml",
         "uv.lock",
         ".github/workflows/quick.yml",
+        "rigs/_ctcss_tables_v1.toml",
+        "scripts/local-ci.sh",
+        "contracts/schema.json",
         "other/script.py",
-        "tests/support.py",
-        "tests/fixtures/example.json",
-        "frontend/conftest.py",
+        "src/rigplane/core/__init__.py",
+        "src/rigplane/core/data.json",
+        "tests/fixtures/test_input.py",
+        "tests/conftest.py",
     ],
 )
 def test_global_or_unplaced_change_falls_back_to_all(checkout: Path, path: str) -> None:
+    write(checkout, path)
     report = shadow(checkout, path)
     assert report.mode == "all"
     assert report.reason == path
-    assert len(report.tests) == report.total_test_files == 4
+    assert len(report.tests) == report.total_test_files
 
 
-@pytest.mark.parametrize(
-    "path",
-    ["src/rigplane/core/unmatched.py", "docs/guide/new.md", "frontend/src/new.ts"],
-)
-def test_one_unmatched_path_forces_all(checkout: Path, path: str) -> None:
-    report = shadow(checkout, "src/rigplane/core/civ.py", path)
-    assert (report.mode, report.reason) == ("all", path)
-    assert len(report.tests) == report.total_test_files == 4
-
-
-def test_compatibility_import_falls_back_even_with_a_direct_match(
-    checkout: Path,
-) -> None:
+def test_compatibility_and_optional_imports_fall_back(checkout: Path) -> None:
     shim = "src/rigplane/old_civ.py"
     canonical = "src/rigplane/core/civ.py"
+    optional = "src/rigplane/core/_optional_deps.py"
     write(checkout, shim, "import rigplane.core.civ as _canonical")
-    write(checkout, "tests/test_b.py", "import rigplane.old_civ")
-    for path in (shim, canonical):
+    write(
+        checkout,
+        "tests/test_b.py",
+        "import rigplane.old_civ, rigplane.core._optional_deps",
+    )
+    for path in (shim, canonical, optional):
         report = shadow(checkout, path)
         assert (report.mode, report.reason) == ("all", path)
-
-
-def test_shared_optional_dependency_falls_back_with_a_direct_match(
-    checkout: Path,
-) -> None:
-    path = "src/rigplane/core/_optional_deps.py"
-    write(checkout, "tests/test_b.py", "import rigplane.core._optional_deps")
-    report = shadow(checkout, path)
-    assert (report.mode, report.reason) == ("all", path)
 
 
 @pytest.mark.parametrize("module", ["support", "test_support"])
@@ -148,6 +142,7 @@ def test_imported_test_helper_falls_back(checkout: Path, module: str) -> None:
     ("consumer", "source"),
     [
         ("tests/support.py", "from rigplane.core import civ"),
+        ("tests/test_b.py", "from tests.test_z import TARGET"),
         ("src/rigplane/core/consumer.py", "from .civ import decode"),
     ],
 )
@@ -175,6 +170,7 @@ def test_report_is_deterministic(checkout: Path) -> None:
 def test_report_round_trip_pins_artifact_fields_and_types(checkout: Path) -> None:
     report = shadow(checkout, "src/rigplane/core/civ.py")
     source = report.to_json()
+    assert "\n" not in source  # The workflow writes it as a single job-output value.
     fields = json.loads(source)
     assert {name: type(value) for name, value in fields.items()} == {
         "event": str,
@@ -199,38 +195,37 @@ def test_report_round_trip_pins_artifact_fields_and_types(checkout: Path) -> Non
 def test_quick_shadow_is_bounded_and_does_not_gate_other_jobs() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/quick.yml").read_text())["jobs"]
     classify = jobs["classify"]
-    record = next(
-        step for step in classify["steps"] if step.get("id") == "shadow-mapped"
-    )
-    upload = next(
-        step
-        for step in classify["steps"]
-        if step.get("with", {}).get("name") == "shadow-mapped-tests"
-    )
+    record = next(s for s in classify["steps"] if s.get("id") == "shadow-mapped")
+    upload_job = jobs["shadow-mapped-upload"]
+    write_report, upload = upload_job["steps"]
     pr_only = "github.event_name == 'pull_request'"
-    assert record["if"] == pr_only
-    assert upload["if"] == f"{pr_only} && steps.shadow-mapped.outcome == 'success'"
-    for step in (record, upload):
-        assert step["continue-on-error"] is True
-        assert step["timeout-minutes"] == 1
-    assert (
-        "timeout 20s python3 -B .github/scripts/shadow_mapped_tests.py" in record["run"]
-    )
+    assert record["if"] == upload_job["if"] == pr_only
+    assert record["continue-on-error"] is upload_job["continue-on-error"] is True
+    assert record["timeout-minutes"] == 1
+    assert upload_job["timeout-minutes"] == 3
+    assert upload_job["runs-on"] == ["self-hosted", "Linux", "light"]
+    assert upload_job["needs"] == "classify"
+    script = ".github/scripts/shadow_mapped_tests.py"
+    assert f"timeout 20s python3 -B {script}" in record["run"]
     assert '--summary-file "$GITHUB_STEP_SUMMARY"' in record["run"]
-    assert '> "$RUNNER_TEMP/shadow-mapped-tests.json"' in record["run"]
-    assert "GITHUB_OUTPUT" not in record["run"]
-    assert "PR_NUMBER" not in record["env"]
-    assert "--pr " not in record["run"]
+    assert 'printf \'report=%s\\n\' "$report" >> "$GITHUB_OUTPUT"' in record["run"]
+    assert write_report["env"] == {
+        "SHADOW_REPORT": "${{ needs.classify.outputs.shadow_report }}"
+    }
+    assert (
+        '"$SHADOW_REPORT" > "$RUNNER_TEMP/shadow-mapped-tests.json"'
+        in write_report["run"]
+    )
+    assert upload["if"] == "needs.classify.outputs.shadow_report != ''"
     assert upload["uses"].startswith("actions/upload-artifact@")
+    assert upload["with"]["name"] == "shadow-mapped-tests"
     assert upload["with"]["path"] == "${{ runner.temp }}/shadow-mapped-tests.json"
-    assert classify["outputs"] == {
-        name: f"${{{{ steps.paths.outputs.{name} }}}}"
-        for name in ("core", "frontend", "ci", "docs", "web")
-    } | {"reuse": "${{ steps.reuse.outputs.reuse }}"}
-    other_jobs = {name: job for name, job in jobs.items() if name != "classify"}
-    assert "shadow-mapped" not in yaml.safe_dump(other_jobs)
-    other_steps = [step for step in classify["steps"] if step not in (record, upload)]
-    assert "shadow-mapped" not in yaml.safe_dump(other_steps)
+    outputs = classify["outputs"]
+    assert outputs["shadow_report"] == "${{ steps.shadow-mapped.outputs.report }}"
+    other_names = jobs.keys() - {"classify", "shadow-mapped-upload"}
+    other_jobs = yaml.safe_dump({name: jobs[name] for name in other_names})
+    assert "shadow-mapped" not in other_jobs and "shadow_report" not in other_jobs
+    assert "actions/upload-artifact" not in yaml.safe_dump(classify["steps"])
     assert (
         tuple(map(str, jobs["quick-python-tests"]["strategy"]["matrix"]["shard"]))
         == COMPARE.EXPECTED_SHARDS

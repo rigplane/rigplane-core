@@ -100,6 +100,7 @@ jobs:
       docs: ${{ steps.paths.outputs.docs }}
       web: ${{ steps.paths.outputs.web }}
       reuse: ${{ steps.reuse.outputs.reuse }}
+      shadow_report: ${{ steps.shadow-mapped.outputs.report }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -132,21 +133,11 @@ jobs:
           QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           QUICK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          timeout 20s python3 -B .github/scripts/shadow_mapped_tests.py \
+          report=$(timeout 20s python3 -B .github/scripts/shadow_mapped_tests.py \
             --repo . --base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA" \
             --event "$GITHUB_EVENT_NAME" \
-            --summary-file "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/shadow-mapped-tests.json"
-
-      - name: Upload mapped-test shadow
-        if: github.event_name == 'pull_request' && steps.shadow-mapped.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/upload-artifact@v7
-        with:
-          name: shadow-mapped-tests
-          path: ${{ runner.temp }}/shadow-mapped-tests.json
-          if-no-files-found: ignore
-          retention-days: 14
+            --summary-file "$GITHUB_STEP_SUMMARY")
+          printf 'report=%s\n' "$report" >> "$GITHUB_OUTPUT"
 
       # MOR-3878: the first entry of a merge group is its pull request on the
       # current main. When that tree is byte-identical to the tree of the PR
@@ -174,6 +165,27 @@ jobs:
         run: |
           python3 trusted/.github/scripts/queue-tree-reuse.py --check quick \
             || echo "reuse=false" >> "$GITHUB_OUTPUT"
+
+  shadow-mapped-upload:
+    needs: classify
+    if: github.event_name == 'pull_request'
+    continue-on-error: true
+    runs-on: [self-hosted, Linux, light]
+    timeout-minutes: 3
+    steps:
+      - name: Write mapped-test shadow
+        env:
+          SHADOW_REPORT: ${{ needs.classify.outputs.shadow_report }}
+        run: printf '%s\n' "$SHADOW_REPORT" > "$RUNNER_TEMP/shadow-mapped-tests.json"
+
+      - name: Upload mapped-test shadow
+        if: needs.classify.outputs.shadow_report != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: shadow-mapped-tests
+          path: ${{ runner.temp }}/shadow-mapped-tests.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The frontend and Python halves run as parallel jobs on separate build
   # runners (MOR-3875). In series a core+frontend run took ~28-30 minutes and

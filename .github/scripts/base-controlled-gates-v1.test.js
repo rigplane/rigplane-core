@@ -219,6 +219,9 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   ];
   const ok = {ok: true, code: 'terminal_match', routeConcordance: true};
   assert.deepEqual(observer.evaluateJobTopology(run, valid, routes, false), ok);
+  const upload = {...ran('shadow-mapped-upload', light, 'mm-light-core-2'), conclusion: 'failure'};
+  assert.deepEqual(observer.evaluateJobTopology(run, [...valid, upload], routes, false), ok);
+  assert.equal(observer.evaluateJobTopology(run, [...valid, upload, upload], routes, false).code, 'route_mismatch');
   // A frontend run selects quick-frontend AND its e2e matrix in full
   // (MOR-4685: the journey leg is itself three --shard legs).
   const both = structuredClone(valid);
@@ -357,7 +360,8 @@ test('draft legacy quick (classify only, everything else skipped) is observed as
     skipped('quick-python-tests', pythonPool),
     skipped('quick', light),
   ];
-  assert.deepEqual(observer.evaluateJobTopology(run, draftJobs, routes, true), {ok: false, pending: true, code: 'draft', routeConcordance: false});
+  const upload = {...draftJobs[0], name: 'shadow-mapped-upload'};
+  assert.deepEqual(observer.evaluateJobTopology(run, [...draftJobs, upload], routes, true), {ok: false, pending: true, code: 'draft', routeConcordance: false});
   // The same shape on a ready pull request is still a skipped-substantive failure.
   assert.equal(observer.evaluateJobTopology(run, draftJobs, routes, false).code, 'skipped_substantive');
   // A draft run that did not succeed, or whose classify did not succeed, is not the draft shape.
