@@ -23,6 +23,7 @@ import time
 from collections import deque
 from collections.abc import (
     AsyncIterator,
+    Awaitable,
     Callable,
     Iterable,
     Iterator,
@@ -36,6 +37,7 @@ from typing import Any
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 import serial
 
@@ -4782,14 +4784,17 @@ def _startup_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_station_survives_ftx1_mode_zero(
+async def test_station_survives_an_unassigned_ftx1_mode_code(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     from rigplane.backends.yaesu_cat.observations import _MAIN_FREQ, _MAIN_MODE
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
     # Fault injection bypasses the simulator's write-side mode validation.
-    fake._mode_code = "0"
+    # G and J are the codes the FTX-1 CAT manual still marks unused. Code 0
+    # used to stand in here; it is WFM since MOR-5170 (bench: ``MD00`` at
+    # 96.9 MHz), so it is an assigned mode at the end of this test instead.
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4810,19 +4815,19 @@ async def test_station_survives_ftx1_mode_zero(
             assert radio._acquisition_scheduler.startup_defect is None
 
             assert await radio.read_mode() == ("UNKNOWN", None)
-            fake._mode_code = "G"
+            fake._mode_code = "J"
             assert await radio.read_mode() == ("UNKNOWN", None)
             fake._mode_code = "2"
             assert await radio.read_mode() == ("USB", None)
             fake._mode_code = "0"
-            assert await radio.read_mode() == ("UNKNOWN", None)
+            assert await radio.read_mode() == ("WFM", None)
             diagnostics = server._state_acquisition_diagnostics_payload()
             events = [
                 event
                 for event in diagnostics["events"]["events"]
                 if event["kind"] == "unknown_status"
             ]
-            assert [event["details"]["raw"] for event in events] == ["0", "G"]
+            assert [event["details"]["raw"] for event in events] == ["G", "J"]
             assert (
                 sum(
                     "Unrecognized radio status" in message
@@ -4845,8 +4850,9 @@ async def test_ftx1_unknown_mode_field_status_names_the_reason_until_a_valid_rea
     from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
     from rigplane.core.state_diagnostics import UNKNOWN_MODE_CODE
 
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4915,7 +4921,8 @@ async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> Non
     from rigplane.rigctld.protocol import format_response, parse_line
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4935,6 +4942,30 @@ async def test_rigctld_reports_unavailable_for_an_unassigned_radio_mode() -> Non
 
 
 @pytest.mark.asyncio
+async def test_rigctld_reports_wfm_for_ftx1_mode_code_zero() -> None:
+    """MOR-5170: FTX-1 code 0 is an assigned mode, so rigctld ``get_mode``
+    answers ``WFM`` with no passband instead of ``ENAVAIL``. The fake's
+    constructor accepts the code without fault injection."""
+    from rigplane.rigctld.contract import HamlibError, RigctldConfig
+    from rigplane.rigctld.handler import RigctldHandler
+    from rigplane.rigctld.protocol import parse_line
+
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), mode_code="0")
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            handler = RigctldHandler(
+                radio, RigctldConfig(), state_store=server.command_state_store
+            )
+            response = await handler.execute(parse_line(b"m"))
+            assert response.error == HamlibError.OK
+            assert response.values == ["WFM", "0"]
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
 async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
     from rigplane.audio.route import TxAudioSource, resolve_audio_route
     from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
@@ -4943,7 +4974,8 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
     from rigplane.tci_adapter.notifier import tx_role_tci
 
     fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft())
-    fake._mode_code = "0"
+    # G is a code the manual marks unused (0 is WFM since MOR-5170).
+    fake._mode_code = "G"
     await fake.start()
     try:
         radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
@@ -4959,7 +4991,328 @@ async def test_unassigned_mode_refuses_mode_dependent_writes() -> None:
             assert resolve_audio_route(radio).tx_audio_source is TxAudioSource.USB
             assert tx_role_tci(server.command_state_store, split=False) == (None, None)
 
+            assert fake.mode_code == "G"
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_wfm_mode_dependent_paths_on_ftx1() -> None:
+    """MOR-5170: FTX-1 WFM has no width table and no DATA partner.
+
+    The width read carries no Hz value (none is invented for a mode with
+    no Table 5 row) and both mode-dependent writes refuse."""
+    from rigplane.backends.yaesu_cat.observations import _MAIN_MODE
+    from rigplane.backends.yaesu_cat.radio import FilterWidthReading
+    from rigplane.core.exceptions import CommandError
+
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), mode_code="0")
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(device=fake.device_url, profile="ftx1")
+        async with _served_through_cli(radio, command="station") as server:
+            assert server.command_state_store.field(_MAIN_MODE).value == "WFM"
+            assert await radio.read_filter_width_reading() == FilterWidthReading(
+                hz=None, radio_default=False
+            )
+            with pytest.raises(CommandError, match="without a width table"):
+                await radio.set_filter_width(2400)
+            with pytest.raises(CommandError, match="No DATA mode partner"):
+                await radio.set_data_mode(True)
             assert fake.mode_code == "0"
+    finally:
+        await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# MOR-5170: WFM through the public API (capabilities, command, public state)
+# ---------------------------------------------------------------------------
+
+# Bound for one wait on the real listener. The production poller, the CAT
+# fake and the client sockets run on real time here, so this bounds a stuck
+# run; it is never the expected wait.
+_PUBLIC_API_DEADLINE_S = 30.0
+
+
+def _answering_ftx1_fake(**kwargs: Any) -> FakeCatRadio:
+    """The bench FTX-1 recording, answering every poll the station makes.
+
+    ``FT;`` is silent in ``_ftx1_table_silent_on_ft``; held as a register
+    answering ``FT0;`` (MAIN transmits), no poll read times out, so the
+    command queue drains at the medium cadence.
+    """
+    fake = FakeCatRadio(recorded_answers=_ftx1_table_silent_on_ft(), **kwargs)
+    fake.hold("FT", "0")
+    return fake
+
+
+def _fake_usb_audio() -> tuple["UsbAudioDriver", "FakeAudioBackend"]:  # noqa: F821
+    """The FTX-1's USB CODEC on the suite's fake audio backend.
+
+    The real ``UsbAudioDriver`` over ``FakeAudioBackend``, the shape
+    ``test_no_port_start_runs_the_real_deferred_bridge_once_connected``
+    gives its serial radio: the audio relay a scope subscription arms
+    opens a real RX stream with no OS device behind it. Returns the
+    driver and its backend, whose ``rx_streams`` show what opened.
+    """
+    from rigplane.audio.backend import (
+        AudioDeviceId,
+        AudioDeviceInfo,
+        FakeAudioBackend,
+    )
+    from rigplane.audio.usb_driver import UsbAudioDriver
+
+    device = AudioDeviceInfo(
+        id=AudioDeviceId(0),
+        name="USB Audio CODEC",
+        input_channels=2,
+        output_channels=2,
+    )
+    backend = FakeAudioBackend(devices=[device])
+    driver = UsbAudioDriver(
+        rx_device=device.name, tx_device=device.name, backend=backend
+    )
+    return driver, backend
+
+
+@asynccontextmanager
+async def _served_ftx1(
+    fake: FakeCatRadio, *, audio_driver: Any = None
+) -> AsyncIterator[tuple[WebServer, aiohttp.ClientSession, str]]:
+    """The real FTX-1 backend over *fake*, served on a real listener.
+
+    The production path of
+    ``test_yaesu_silent_tx_func_still_opens_with_tx_target_unknown``:
+    ``FakeCatRadio`` behind the real ``YaesuCatRadio`` and its observation
+    poller, through ``WebServer.start()``. Yields the server, a real
+    ``aiohttp`` client session and its ``http://127.0.0.1:<port>`` base.
+    *audio_driver* (``_fake_usb_audio``) replaces the radio's PortAudio
+    driver, so an audio consumer in the test opens fake streams only.
+    """
+    radio = YaesuCatRadio(
+        device=fake.device_url, profile="ftx1", audio_driver=audio_driver
+    )
+    await asyncio.wait_for(radio.connect(), 30)
+    assert radio.connected
+    config = _gated_config()
+    config.radio_model = "FTX-1"
+    server = WebServer(radio, config)
+    try:
+        await asyncio.wait_for(server.start(), 60)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=_PUBLIC_API_DEADLINE_S)
+        ) as session:
+            yield server, session, f"http://127.0.0.1:{server.port}"
+    finally:
+        await server.stop()
+        await radio.disconnect()
+
+
+async def _get_json(
+    session: aiohttp.ClientSession, base: str, path: str
+) -> dict[str, Any]:
+    async with session.get(base + path) as response:
+        assert response.status == 200, await response.text()
+        return await response.json()  # type: ignore[no-any-return]
+
+
+async def _await_public_mode(
+    session: aiohttp.ClientSession, base: str, mode: str
+) -> dict[str, Any]:
+    """``GET /api/v1/state`` polled until ``main.mode`` is *mode*."""
+    seen: object = None
+    try:
+        async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+            while True:
+                state = await _get_json(session, base, "/api/v1/state")
+                seen = state["main"]["mode"]
+                if seen == mode:
+                    return state
+                await asyncio.sleep(0.1)
+    except TimeoutError:
+        raise AssertionError(
+            f"public state still reports main.mode={seen!r}, waiting for {mode!r}"
+        ) from None
+
+
+def _mode_writes(fake: FakeCatRadio, sent: int) -> tuple[str, ...]:
+    """The mode writes the fake received after its *sent*-th line
+    (``MD0;``/``MD1;`` are the poller's reads)."""
+    return tuple(
+        line
+        for line in fake.commands[sent:]
+        if line.startswith("MD") and line not in ("MD0;", "MD1;")
+    )
+
+
+async def _await_mode_writes(fake: FakeCatRadio, sent: int) -> tuple[str, ...]:
+    """``_mode_writes`` polled until at least one write has arrived."""
+    try:
+        async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+            while not _mode_writes(fake, sent):
+                await asyncio.sleep(0.01)
+    except TimeoutError:
+        raise AssertionError(
+            f"the radio received no mode write; it got {fake.commands[sent:]!r}"
+        ) from None
+    return _mode_writes(fake, sent)
+
+
+@asynccontextmanager
+async def _command_entry(
+    session: aiohttp.ClientSession, base: str, entry: str
+) -> AsyncIterator[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]]:
+    """One public command entry point, held open for the commands it sends.
+
+    ``http`` is ``POST /api/v1/commands``, which answers once the poller
+    has run the command. ``websocket`` is the ``cmd`` frame the UI sends
+    over ``/api/v1/ws``; its reply is only the enqueue ack, and the poller
+    runs the command later — only while the session is live — so the
+    socket stays open until the block exits.
+    """
+    if entry == "http":
+
+        async def send(command: dict[str, Any]) -> dict[str, Any]:
+            async with session.post(
+                base + "/api/v1/commands", json={"id": "wfm-1", **command}
+            ) as response:
+                assert response.status == 200, await response.text()
+                return await response.json()  # type: ignore[no-any-return]
+
+        yield send
+        return
+    async with session.ws_connect(base.replace("http", "ws") + "/api/v1/ws") as ws:
+
+        async def send(command: dict[str, Any]) -> dict[str, Any]:
+            await ws.send_json({"type": "cmd", "id": "wfm-1", **command})
+            async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+                while True:
+                    message = json.loads((await ws.receive()).data)
+                    if (
+                        message.get("type") == "response"
+                        and message.get("id") == "wfm-1"
+                    ):
+                        return message
+
+        yield send
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real HTTP and WebSocket sockets and the production poller on real time"
+)
+@pytest.mark.parametrize("entry", ["http", "websocket"])
+async def test_wfm_selection_through_the_public_api(entry: str) -> None:
+    """MOR-5170: WFM is selectable, and the selection visible, through the
+    public API.
+
+    ``GET /api/v1/capabilities`` lists WFM for the FTX-1; ``set_mode`` WFM
+    through the public command entry point (``POST /api/v1/commands``, or
+    the ``cmd`` frame the UI's mode panel sends over ``/api/v1/ws``)
+    reaches the radio as ``MD00;``; ``GET /api/v1/state`` then reports
+    ``main.mode == "WFM"``.
+    """
+    fake = _answering_ftx1_fake(mode_code="2")
+    await fake.start()
+    try:
+        async with _served_ftx1(fake) as (_server, session, base):
+            capabilities = await _get_json(session, base, "/api/v1/capabilities")
+            assert "WFM" in capabilities["modes"]
+
+            # Not vacuous: the station starts in USB and the change is seen.
+            before = await _get_json(session, base, "/api/v1/state")
+            assert before["main"]["mode"] == "USB"
+            sent = len(fake.commands)
+
+            command = {"name": "set_mode", "params": {"mode": "WFM", "receiver": 0}}
+            async with _command_entry(session, base, entry) as send:
+                reply = await send(command)
+                assert reply["ok"] is True, reply
+
+                # The wire is read until the write lands — the websocket
+                # reply came before it. The radio took code 0, and the
+                # selection made exactly one mode write.
+                assert await _await_mode_writes(fake, sent) == ("MD00;",)
+                assert fake.mode_code == "0"
+                await _await_public_mode(session, base, "WFM")
+                assert _mode_writes(fake, sent) == ("MD00;",)
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="real HTTP socket and the production poller on real time")
+async def test_station_starting_on_broadcast_fm_publishes_wfm() -> None:
+    """MOR-5170: a station that starts on a radio parked at 96.9 MHz in WFM
+    (CAT code ``0``, the bench answer) serves ``main.mode == "WFM"`` — not
+    ``UNKNOWN`` — from ``GET /api/v1/state``."""
+    fake = _answering_ftx1_fake(frequency_hz=96_900_000, mode_code="0")
+    await fake.start()
+    try:
+        async with _served_ftx1(fake) as (_server, session, base):
+            state = await _await_public_mode(session, base, "WFM")
+            assert state["main"]["freqHz"] == 96_900_000
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="real HTTP and scope WebSocket sockets and the production poller on real time"
+)
+async def test_audio_scope_grant_for_broadcast_fm_covers_the_pcm_span() -> None:
+    """MOR-5170: the audio scope is granted for WFM, over the full PCM span.
+
+    The station starts on the radio parked at 96.9 MHz answering CAT code
+    ``0``; the production poller reads that state — nothing is seeded by
+    hand. The UI's full-band ``audio_fft`` request over ``/api/v1/scope``
+    is then granted — not refused, as it is for an unassigned code, whose
+    station reports ``UNKNOWN`` — covering ±24 kHz around the dial: half
+    of the station's 48 kHz audio on each side. The profile declares no
+    width for WFM, so the span is the one the audio source derives from
+    its sample rate; no passband number is invented for the mode.
+    """
+    from rigplane.scope.models import Coverage, FollowView, Subscription, View
+    from rigplane.web.protocol import decode_scope_granted, encode_scope_subscription
+
+    driver, audio = _fake_usb_audio()
+    # Injected past the fake's constructor check (its domain is the
+    # profile's declared codes): a radio may answer a code the profile
+    # does not map, and this test must then fail on the product's refusal
+    # — an ``UNKNOWN`` station with no scope grant — not on the fake's.
+    fake = _answering_ftx1_fake(frequency_hz=96_900_000)
+    fake._mode_code = "0"
+    await fake.start()
+    try:
+        async with _served_ftx1(fake, audio_driver=driver) as (
+            _server,
+            session,
+            base,
+        ):
+            state = await _await_public_mode(session, base, "WFM")
+            assert state["main"]["freqHz"] == 96_900_000
+
+            # What the UI's audio surface requests while no passband is
+            # observed (scope-adapter.ts: AUDIO_FFT_FULL_BAND_VIEW).
+            request = Subscription(
+                "audio_fft", None, FollowView("vfo", 48_000), 1024, 20
+            )
+            async with session.ws_connect(
+                base.replace("http", "ws") + "/api/v1/scope"
+            ) as ws:
+                await ws.send_str(encode_scope_subscription(request))
+                async with asyncio.timeout(_PUBLIC_API_DEADLINE_S):
+                    message = await ws.receive()
+                assert message.type is aiohttp.WSMsgType.TEXT, message
+                document = json.loads(message.data)
+                assert document["type"] == "granted", document
+                grant = decode_scope_granted(message.data)
+
+            assert (grant.source_id, grant.receiver) == ("audio_fft", None)
+            assert grant.view == View(96_876_000, 96_924_000)
+            assert grant.coverage == Coverage(96_876_000, 96_924_000)
+            # The grant is live: its subscription armed the radio's RX.
+            assert [stream.running for stream in audio.rx_streams] == [True]
     finally:
         await fake.stop()
 

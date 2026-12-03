@@ -181,7 +181,7 @@ def test_matrix_runs_on_comes_from_each_entry() -> None:
         re.MULTILINE,
     ), "each matrix entry must supply runs_on; the job must not hard-code one runner"
     assert 'runs_on: \'["self-hosted", "macOS", "ARM64", "bench"]\'' in job_text
-    assert 'runs_on: \'["self-hosted", "Linux", "ARM64", "light"]\'' in job_text
+    assert 'runs_on: \'["self-hosted", "Linux", "light"]\'' in job_text
 
 
 def test_strategy_matrix_does_not_reference_secrets() -> None:

@@ -208,7 +208,7 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // MOR-4789: lowercase scheme spelling; build/queue remain reservation exceptions.
 const BUILD_POOL_LABELS = Object.freeze(['self-hosted', 'linux', 'build']);
 const ARM64_VISUAL_LABELS = Object.freeze(['self-hosted', 'linux', 'arm64', 'queue-arm64']);
-const LIGHT_LABELS = Object.freeze(['self-hosted', 'linux', 'arm64', 'light']);
+const LIGHT_LABELS = Object.freeze(['self-hosted', 'linux', 'light']);
 const PYTHON_TEST_LEGS = Object.freeze(['quick-python-tests (1)', 'quick-python-tests (2)', 'quick-python-tests (3)', 'quick-python-tests (4)', 'quick-python-tests (1-py3.12)', 'quick-python-tests (1-py3.13)']);
 const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (guards)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
