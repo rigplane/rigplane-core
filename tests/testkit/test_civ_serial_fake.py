@@ -109,6 +109,49 @@ async def test_frequency_get_set_roundtrip() -> None:
     assert parse_civ_frame(get_reply).data == b"\x00\x50\x13\x07\x00"
 
 
+async def test_g7250_absolute_frequency_reads_survive_vfo_selection() -> None:
+    fake = CivSerialFake(
+        model="G7250", model_id=b"\xa0", frequency_hz=7_278_000, echo=False
+    )
+    reader, writer = await fake.open_serial_connection()
+
+    async def request(command: int, data: bytes = b"") -> bytes:
+        writer.write(
+            build_civ_frame(fake.civ_addr, CONTROLLER_ADDR, command, data=data)
+        )
+        return await reader.readuntil(b"\xfd")
+
+    # Both slots initially use the constructor frequency, then B is tuned apart.
+    assert await request(0x25, b"\x01") == bytes.fromhex("fefee0a025010080270700fd")
+    assert (
+        parse_civ_frame(await request(0x25, bytes.fromhex("010040241400"))).command
+        == 0xFB
+    )
+    for selected in (0, 1, 0):
+        assert parse_civ_frame(await request(0x07, bytes([selected]))).command == 0xFB
+        assert await request(0x25, b"\x00") == bytes.fromhex("fefee0a025000080270700fd")
+        assert await request(0x25, b"\x01") == bytes.fromhex("fefee0a025010040241400fd")
+        operating = "fefee0a0030040241400fd" if selected else "fefee0a0030080270700fd"
+        assert await request(0x03) == bytes.fromhex(operating)
+
+    fake.frequency_hz = 7_135_000
+    assert await request(0x25, b"\x00") == bytes.fromhex("fefee0a025000050130700fd")
+    assert (
+        parse_civ_frame(await request(0x05, bytes.fromhex("0040071400"))).command
+        == 0xFB
+    )
+    assert await request(0x25, b"\x00") == bytes.fromhex("fefee0a025000040071400fd")
+
+
+@pytest.mark.parametrize("data", [b"", b"\x02", b"\x01\x00", b"\x00" * 7])
+async def test_g7250_refuses_invalid_frequency_selector_shapes(data: bytes) -> None:
+    fake = CivSerialFake(model="G7250", model_id=b"\xa0", echo=False)
+    reader, writer = await fake.open_serial_connection()
+    writer.write(build_civ_frame(fake.civ_addr, CONTROLLER_ADDR, 0x25, data=data))
+    reply = await reader.readuntil(b"\xfd")
+    assert parse_civ_frame(reply).command == 0xFA
+
+
 async def test_mode_and_filter_roundtrip() -> None:
     fake = CivSerialFake(mode=0x01, filter_width=1)
     _, reply = await _roundtrip(
