@@ -324,12 +324,13 @@ export function toSpectrumAuthority(
   const activeVfo = activeVfos[0];
   const receiver: 0 | 1 = receiverName === 'SUB' ? 1 : 0;
   const key = receiver === 1 ? 'sub' : 'main';
-  const base = activeVfoPath(receiverName, activeVfo.slot);
+  const receiverReadout = caps.vfoReadback === 'absolute';
+  const base = receiverReadout ? `${key}.` : activeVfoPath(receiverName, activeVfo.slot);
   const frequencyHz = strictlySeen(state, `${base}freqHz`) && finiteNumber(activeVfo.frequencyHz)
     ? activeVfo.frequencyHz : null;
   const mode = strictlySeen(state, `${base}mode`) && typeof activeVfo.mode === 'string'
     && activeVfo.mode.length > 0 ? activeVfo.mode : null;
-  const filter = strictlySeen(state, `${base}${activeVfo.slot.kind === 'slotted' ? 'filterNum' : 'filter'}`)
+  const filter = strictlySeen(state, `${base}${!receiverReadout && activeVfo.slot.kind === 'slotted' ? 'filterNum' : 'filter'}`)
     && typeof activeVfo.filter === 'string' ? activeVfo.filter : null;
   const modeFilter = model.modeFilter;
   const passband = model.filterPassband;

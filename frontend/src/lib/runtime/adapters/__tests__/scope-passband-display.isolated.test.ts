@@ -1081,6 +1081,38 @@ describe('coherent RF passband display', () => {
     status(input, 'active', { observed: false }); expect(project(input).display.state).toBe('unknown');
   });
 
+  it.each(['A', 'B', 'unknown'] as const)('absolute %s selection uses the operating tuple', (slot) => {
+    const input = fixture(); slotted(input);
+    editCapabilities(input, c => { c.vfoReadback = 'absolute'; });
+    edit(input, s => {
+      s.main.activeSlot = slot === 'unknown' ? null : slot;
+      s.main.vfoA!.mode = 'LSB';
+      s.main.vfoB!.mode = 'LSB';
+      s.main.vfoA!.freqHz = 7_278_000;
+      s.main.vfoB!.freqHz = 14_244_000;
+      for (const key of ['vfoA', 'vfoB']) {
+        s.fieldStatus![`main.${key}.mode`].observed = false;
+        s.fieldStatus![`main.${key}.filterNum`].observed = false;
+      }
+    });
+    input.selection = { receiver: 'MAIN', slot: slot === 'unknown' ? 'single' : slot };
+    if (slot === 'unknown') status(input, 'main.activeSlot', { observed: false });
+    const result = project(input);
+    expect(result.display.state).toBe('current');
+    expect(tuple(result)).toMatchObject({ frequencyHz: 14_074_000, mode: 'USB', widthHz: 2400, shiftHz: 0 });
+    expect(result.observations).not.toHaveProperty('main.vfoA.mode');
+    expect(result.observations).not.toHaveProperty('main.vfoB.mode');
+    status(input, 'main.mode', { observed: false });
+    expect(project(input).display.state).toBe('unknown');
+  });
+
+  it('rejects a single selection when absolute slot identity is known', () => {
+    const input = fixture(); slotted(input);
+    editCapabilities(input, c => { c.vfoReadback = 'absolute'; });
+    input.selection = { receiver: 'MAIN', slot: 'single' };
+    expect(project(input).display.state).toBe('unknown');
+  });
+
   it('does not fabricate an absolute slot from relative selected/unselected readback', () => {
     const input = fixture(); slotted(input); editCapabilities(input, (c) => { c.vfoReadback = 'selected_unselected'; });
     status(input, 'main.activeSlot', { observed: false });

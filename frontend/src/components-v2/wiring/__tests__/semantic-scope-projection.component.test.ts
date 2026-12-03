@@ -273,6 +273,30 @@ describe('one managed scope owner through the real region and panel', () => {
     expect(target.querySelector('.spectrum-area canvas')).not.toBeNull();
     expect(overlay()).toBeNull();
   });
+  it.each(['A', 'B', 'unknown'] as const)('absolute %s selection keeps the shared scope passband', async slot => {
+    fixture('ab');
+    setCapabilities({ ...getCapabilities()!, vfoReadback: 'absolute' });
+    deliver(state => {
+      state.main.activeSlot = slot === 'unknown' ? null : slot;
+      state.fieldStatus!['main.activeSlot'].observed = slot !== 'unknown';
+      for (const key of ['vfoA', 'vfoB'] as const) {
+        state.main[key]!.mode = null;
+        state.fieldStatus![`main.${key}.mode`].observed = false;
+        state.fieldStatus![`main.${key}.filterNum`].observed = false;
+      }
+    });
+    publishAuthority();
+    const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+    await render(false);
+    expect(project.mock.lastCall?.[1].selection).toEqual({ receiver: 'MAIN', slot: slot === 'unknown' ? 'single' : slot });
+    expect(region!()!.geometryAdmitted).toBe(true);
+    expect(region!()!.passband).toMatchObject({ state: 'current',
+      tuple: { frequencyHz: 14_050_000, mode: 'USB', widthHz: 2400, shiftHz: 0 } });
+    await unmount(component!); component = null;
+    await render();
+    expect(overlay()).not.toBeNull();
+    expect(wire.count()).toBe(1);
+  });
   it('runs no surface effects for 100 pixel-only deliveries and once at most per geometry change', async () => {
     await render(false);
     expect(surfaceEffects.runs.size).toBeGreaterThan(0);

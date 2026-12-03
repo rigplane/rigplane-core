@@ -1455,7 +1455,8 @@
     }
     const active = canonicalView?.vfos.filter(vfo => vfo.isActive) ?? [];
     const vfo = active.length === 1 ? active[0] : null;
-    const selection = vfo && (vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unslotted')
+    const selection = vfo && (vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unslotted'
+      || (runtime.caps?.vfoReadback === 'absolute' && vfo.slot.kind === 'relative' && vfo.slot.role === 'selected'))
       ? { receiver: vfo.receiver, slot: vfo.slot.kind === 'slotted' ? vfo.slot.id : 'single' as const } : null;
     const stream = scopeStream;
     const authority = scopeAuthority;

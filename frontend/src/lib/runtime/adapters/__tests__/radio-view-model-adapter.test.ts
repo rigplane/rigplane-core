@@ -223,8 +223,8 @@ describe('qualified VFO display observations', () => {
     const state = editState(ds(), (s) => { s.fieldStatus!['main.freqHz'] = status as FieldStatus; });
     expect(display(state)?.frequencyHz.state).toBe('unknown');
   });
-  it.each(['main', 'main.vfoA'])('honors ancestor veto and ancestor staleness at %s', (path) => {
-    const c = { ...dc, vfoScheme: 'ab' as const, vfoReadback: 'absolute' as const };
+  it.each(['main', 'main.vfoA'])('honors slot ancestor veto and ancestor staleness at %s', (path) => {
+    const c = { ...dc, vfoScheme: 'ab' as const };
     let state = editState(ds(), (s) => {
       s.fieldStatus![path] = { ...fresh, observed: false, lastObservedMonotonic: 0 };
     });
@@ -232,7 +232,7 @@ describe('qualified VFO display observations', () => {
     state = editState(state, (s) => { s.fieldStatus![path] = { ...stale, lastObservedMonotonic: 0 }; });
     expect(display(state, c)?.frequencyHz).toEqual({ state: 'stale', value: 14250000 });
   });
-  it('fences capability generation, contract, reset and unresolved slot identity without caching', () => {
+  it('fences generation, contract and reset while absolute readout survives absent slot payloads', () => {
     expect(display(ds())?.frequencyHz.state).toBe('current');
     for (const c of [{ ...dc, providerGeneration: 2 }, { ...dc, stateContractVersion: undefined }]) {
       expect(display(ds(), c)?.frequencyHz).toEqual({ state: 'unknown', reason: 'identity-unresolved' });
@@ -240,7 +240,7 @@ describe('qualified VFO display observations', () => {
     expect(display(null)?.frequencyHz.state).toBe('unknown');
     const state = editState(ds(), (s) => { s.main = { ...s.main, vfoA: undefined, vfoB: undefined }; });
     expect(display(state, { ...dc, vfoScheme: 'ab', vfoReadback: 'absolute' })?.frequencyHz)
-      .toEqual({ state: 'unknown', reason: 'identity-unresolved' });
+      .toEqual({ state: 'current', value: 14250000 });
     expect(display(ds(true))?.frequencyHz).toEqual({ state: 'stale', value: 14250000 });
   });
   it.each([
@@ -953,7 +953,7 @@ describe('unobserved facts survive as the explicit unknown branch', () => {
     expect(toMemoryPanelProps(state, capabilities).vfoIdentityKnown).toBe(false);
   });
 
-  it('leaves an explicitly absolute single-RX A/B contract literal', () => {
+  it('keeps the absolute operating readout relative until selection is observed', () => {
     const base = observedState();
     const fieldStatus = { ...base.fieldStatus } as Record<string, FieldStatus>;
     delete fieldStatus['main.activeSlot'];
@@ -961,8 +961,11 @@ describe('unobserved facts survive as the explicit unknown branch', () => {
       vfoScheme: 'ab', receivers: 1, capabilities: SINGLE, vfoReadback: 'absolute',
     }));
     expect(view.vfos.map((vfo) => vfo.slot)).toEqual([
-      { kind: 'slotted', id: 'A' }, { kind: 'slotted', id: 'B' },
+      { kind: 'relative', role: 'selected' }, { kind: 'relative', role: 'unselected' },
     ]);
+    expect(view.vfos[0].isActive).toBe(true);
+    expect(view.vfos[0].frequencyHz).toBe(base.main.freqHz);
+    expect(view.vfos[0].mode).toBe(base.main.mode);
   });
 
   // MUTATION KILLED: `activeReceiver: { status: 'known', receiver: state.active ?? 'MAIN' }`

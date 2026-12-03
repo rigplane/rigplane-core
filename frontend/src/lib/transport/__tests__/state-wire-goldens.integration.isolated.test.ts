@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { validateCapabilities } from '../../types/capabilities';
+import { toMemoryPanelProps } from '../../runtime/props/panel-props';
 import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import { toRadioViewModel } from '../../runtime/adapters/radio-view-model-adapter';
 import { MockWebSocket, instances } from './support/fake-ws-backend';
@@ -144,22 +145,14 @@ describe('state wire goldens → real client chain', () => {
     if (!observed) expect(currentDisplayCount(viewModel!)).toBe(0);
   });
 
-  // ─── MOR-4562: no-readback A/B profiles show the selected VFO's readout ───
-  //
-  // G7250 and X6200 declare `vfoScheme: 'ab'` with `vfoReadback: 'none'`, so
-  // their `allObserved` envelopes (built by the Python producers) observe the
-  // active freq/mode/filter and never an activeSlot or vfoA/vfoB leaf. The
-  // readout must still render: frequency, mode and filter of the selected VFO,
-  // current, with no A/B letter invented (MOR-988).
-  it.each(['G7250', 'X6200'])('%s allObserved: the selected VFO readout is current, no slot letter', async (model) => {
-    const entry = goldens[model];
+  it('X6200 allObserved: the selected VFO readout is current, no slot letter', async () => {
+    const entry = goldens.X6200;
     const caps = validateCapabilities(structuredClone(entry.capabilities));
     expect(caps.vfoScheme).toBe('ab');
     expect(caps.vfoReadback).toBe('none');
     fetchCapabilities.mockResolvedValue(caps);
     const { wsClient, store, capabilities } = await loadModules();
     expect(capabilities.setCapabilities(caps)).toBe(true);
-
     wsClient.connect('ws://test/api/v1/ws');
     instances[0].simulateOpen();
     sendStateUpdate(instances[0], structuredClone(entry.allObserved!));
@@ -170,10 +163,69 @@ describe('state wire goldens → real client chain', () => {
     expect(selected[0].label).toBe('Selected VFO');
     expect(selected[0].display!.frequencyHz.state).toBe('current');
     expect(selected[0].display!.mode.state).toBe('current');
-    // The producers' allObserved set declares no filter_num for these profiles;
-    // the real G7250 capture (mor4562-no-readback-readout.test.ts) asserts the filter.
     expect(viewModel!.vfos.some((vfo) => vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unknown')).toBe(false);
   });
+
+  it.each(['A', 'B', 'ambiguous', 'unobserved', 'contradictory'] as const)(
+    'G7250 absolute readback: current operating readout with %s selection', async (selection) => {
+      const entry = goldens.G7250;
+      const caps = validateCapabilities(structuredClone(entry.capabilities));
+      expect(caps.vfoScheme).toBe('ab');
+      expect(caps.vfoReadback).toBe('absolute');
+      const envelope = structuredClone(entry.allObserved!);
+      const data = envelope.data as Record<string, any>;
+      const main = data.main;
+      const known = selection === 'A' || selection === 'B';
+      // The unmodified producer golden has equal A/B frequencies and no selection.
+      if (selection !== 'ambiguous') {
+        main.vfoA.freqHz = 7_278_000;
+        main.vfoB.freqHz = 14_244_000;
+        main.freqHz = selection === 'A' ? main.vfoA.freqHz : main.vfoB.freqHz;
+      }
+      if (known) {
+        main.activeSlot = selection;
+        data.fieldStatus['main.activeSlot'] = {
+          ...data.fieldStatus['main.freqHz'], storePath: 'receiver.main.vfo.active_slot',
+        };
+      } else if (selection === 'unobserved') {
+        for (const slot of ['vfoA', 'vfoB']) {
+          main[slot].freqHz = null;
+          data.fieldStatus[`main.${slot}.freqHz`].observed = false;
+        }
+      } else if (selection === 'contradictory') main.freqHz = 7_279_000;
+      fetchCapabilities.mockResolvedValue(caps);
+      const { wsClient, store, capabilities } = await loadModules();
+      expect(capabilities.setCapabilities(caps)).toBe(true);
+      wsClient.connect('ws://test/api/v1/ws');
+      instances[0].simulateOpen();
+      sendStateUpdate(instances[0], envelope);
+
+      const state = store.getRadioState();
+      const view = toRadioViewModel(state, capabilities.getCapabilities())!;
+      const active = view.vfos.filter(vfo => vfo.isActive);
+      expect(active).toHaveLength(1);
+      expect(active[0].slot).toEqual(known
+        ? { kind: 'slotted', id: selection } : { kind: 'relative', role: 'selected' });
+      expect(active[0].label).toBe(known ? `MAIN ${selection}` : 'Selected VFO');
+      expect(active[0].display).toEqual({
+        frequencyHz: { state: 'current', value: main.freqHz },
+        mode: { state: 'current', value: main.mode },
+        filter: { state: 'unknown', reason: 'not-observed' },
+      });
+      expect(active[0].frequencyHz).toBe(main.freqHz);
+      expect(active[0].mode).toBe(main.mode);
+      expect(toMemoryPanelProps(state, caps).vfoIdentityKnown).toBe(known);
+      if (known) {
+        const other = view.vfos.find(vfo => !vfo.isActive)!;
+        expect(other.slot).toEqual({ kind: 'slotted', id: selection === 'A' ? 'B' : 'A' });
+        expect(other.display!.frequencyHz).toEqual({ state: 'current',
+          value: main[selection === 'A' ? 'vfoB' : 'vfoA'].freqHz });
+        expect(other.display!.mode.state).toBe('unknown');
+      } else {
+        expect(view.vfos.some(vfo => vfo.slot.kind === 'slotted' || /\b[AB]$/.test(vfo.label))).toBe(false);
+      }
+    },
+  );
 
   // ─── MOR-4434: narrow/wide control on a producer-paired envelope ─────
   //
