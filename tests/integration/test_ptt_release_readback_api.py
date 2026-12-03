@@ -47,6 +47,7 @@ async def api(tmp_path, monkeypatch):
             "b": None,
             "a_owner": lambda: True,
             "held": [],
+            "a_held": 0,
         }
         read_sent, off_sent = asyncio.Event(), asyncio.Event()
         runtime, pending = stack.radio._civ_runtime, deque()
@@ -86,8 +87,18 @@ async def api(tmp_path, monkeypatch):
                         and script["b"] is not None
                     ):
                         if not isinstance(owner, _PttReadContext):
+                            # MOR-5246: every non-readback reply stays
+                            # withheld so late delivery keeps receipt order,
+                            # but only read A counts toward the delivery
+                            # assertion below. Any other in-flight PTT read
+                            # in the window — e.g. the web poller's periodic
+                            # TX-state acquisition (owner None), which a real
+                            # IC-7610 / IC-7300 session also sends — lands
+                            # here too on a slow loop.
                             script["held"].append(response)
-                        return None
+                            if owner is script["a_owner"]:
+                                script["a_held"] += 1
+                            return None
             return response
 
         monkeypatch.setattr(stack.sim, "_dispatch_civ", scripted)
@@ -143,7 +154,7 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
     if case == "earlier-late-read":
         # A's answer arrives now, behind the newer ``ptt_off`` on the wire.
         script["case"] = None
-        assert len(script["held"]) == 1
+        assert script["a_held"] == 1
         for reply in script["held"]:
             await runtime._route_civ_frame(
                 parse_civ_frame(reply), generation=stack.radio._civ_epoch
