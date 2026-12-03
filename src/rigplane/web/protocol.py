@@ -106,7 +106,13 @@ def audio_frame_duration_us(data: bytes) -> int | None:
     if len(data) <= AUDIO_HEADER_SIZE:
         return None
     _, codec, _, sample_rate_div100, channels, _ = _AUDIO_HEADER.unpack_from(data)
-    if codec == AUDIO_CODEC_PCM16 and sample_rate_div100 and channels in (1, 2):
+    if (
+        codec == AUDIO_CODEC_PCM16
+        and isinstance(sample_rate_div100, int)
+        and sample_rate_div100
+        and isinstance(channels, int)
+        and channels in (1, 2)
+    ):
         byte_rate = sample_rate_div100 * 100 * channels * 2
         payload_size = len(data) - AUDIO_HEADER_SIZE
         return (payload_size * 1_000_000 + byte_rate - 1) // byte_rate
