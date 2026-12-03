@@ -53,7 +53,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
@@ -68,7 +68,7 @@ from rigplane.commands import (
 )
 from rigplane.core import serial_open
 from rigplane.core.acquisition_scheduler import AcquisitionScheduler
-from rigplane.core.types import bcd_decode, bcd_encode
+from rigplane.core.types import Mode, bcd_decode, bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -77,6 +77,11 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import (
+    KnownTxTargetPublic,
+    ServerStatePublic,
+    UnknownTxTargetPublic,
+)
 from rigplane_testkit.serial import CivSerialFake
 from test_web_server import _addr, _http_get
 from test_web_split_writes import _request
@@ -229,6 +234,34 @@ class _G7250OperatorFake(CivSerialFake):
             ):
                 self.frequency_hz = bcd_decode(parsed.data[1:])
                 return self._ack()
+            # Unselected-slot SETs the profile newly admits (MOR-5171 P1-1):
+            # `25 01` + 5 BCD bytes stores the unselected frequency and
+            # `26 01` + mode/DATA/filter stores the unselected mode tuple —
+            # the same registers the 25 01 / 26 01 GETs above answer from.
+            # The shared fake models neither SET (only the 26 00 one), so a
+            # real unselected write through the command handler would NAK
+            # without this overlay. Malformed shapes fall through to
+            # ``super()`` and NAK there, like on the wire.
+            if (
+                parsed.command == 0x25
+                and parsed.sub is None
+                and len(parsed.data) == 6
+                and parsed.data[:1] == b"\x01"
+            ):
+                self.unselected_frequency_hz = bcd_decode(parsed.data[1:])
+                return self._ack()
+            if (
+                parsed.command == 0x26
+                and parsed.sub is None
+                and len(parsed.data) == 4
+                and parsed.data[:1] == b"\x01"
+                and parsed.data[3:4] in (b"\x01", b"\x02", b"\x03")
+            ):
+                _, mode, data, filt = parsed.data
+                self.unselected_mode = mode
+                self._unselected_data_mode = data
+                self._unselected_filter_width = filt
+                return self._ack()
         return super()._answer(parsed, connection, frame)
 
 
@@ -304,6 +337,28 @@ async def _http_capabilities(host: str, port: int) -> dict:
     status, _, body = await _http_get(host, port, "/api/v1/capabilities")
     assert status == 200, f"GET /api/v1/capabilities: HTTP {status}"
     return json.loads(body)
+
+
+async def _wait_state(
+    host: str, port: int, predicate: Callable[[ServerStatePublic], bool]
+) -> ServerStatePublic:
+    """Poll the served state until *predicate* holds, through the typed contract.
+
+    Same bounded yield-loop shape as ``_wait_served`` (``asyncio.timeout`` +
+    ``asyncio.sleep(0)``), but every poll parses
+    ``GET /api/v1/state`` with ``ServerStatePublic.model_validate_json``
+    (``strict=True``, like
+    ``tests/test_served_state_contract.py``) and the caller asserts on
+    typed fields — never on raw keys.
+    """
+    async with asyncio.timeout(5.0):
+        while True:
+            status, _, body = await _http_get(host, port, "/api/v1/state")
+            assert status == 200, f"GET /api/v1/state: HTTP {status}"
+            state = ServerStatePublic.model_validate_json(body, strict=True)
+            if predicate(state):
+                return state
+            await asyncio.sleep(0)
 
 
 async def _wait_served(
@@ -649,6 +704,148 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         assert state["main"]["freqHz"] == 7_280_000
 
 
+# ── MOR-5171 P1-1: the newly admitted writes through the real handler ──
+# ``readback = "selected_unselected"`` also admits ``vfo_freq_direct`` and
+# the relative frequency/mode writes. The capability test pins them with a
+# mocked ``write_relative_vfo_frequency``; these two drive them through the
+# real HTTP command handler against the shipped profile and the shared
+# serial CI-V fake, with slot identity seeded by the production connect
+# selection — no parallel fake, no weakened assertions.
+
+
+@pytest.mark.asyncio
+async def test_unselected_freq_writes_25_01_and_serves_vfoB(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tuning the UNSELECTED slot emits ``25 01`` and moves only vfoB.
+
+    Slot identity comes from the production selection (``SelectVfo("A")``
+    over the wire, like the TX-target test below); the HTTP
+    ``set_vfo_freq`` then tunes slot B. The emitted SET must carry
+    selector 01, the fake's selected register must stay at 7 138 000 Hz,
+    the served ``main.freqHz`` (derived from the active slot) must stay
+    there too, and the served unselected slot must show the new
+    frequency. The previous profile (no ``readback`` model, no 25/26
+    SETs) refuses the command (``CommandError`` → HTTP 500), so the
+    200/ok assertions fail there — and without the unselected-register
+    overlay a write to a profile that did declare the keys would NAK on
+    the shared fake instead of applying.
+    """
+    async with _station(monkeypatch) as (web, radio, fake, entries, executed, poller):
+        host, port = _addr(web)
+        await poller.select_vfo_a_on_connect(read_only=False)
+        generation = web.command_state_store.provider_generation
+
+        status, result = await _request(
+            web,
+            "http",
+            "set_vfo_freq",
+            {
+                "freq": 14_244_000,
+                "receiver": 0,
+                "slot": "B",
+                "expected_active_slot": "A",
+                "provider_generation": generation,
+            },
+        )
+        assert status == 200, result
+        assert result["ok"] is True
+        await asyncio.wait_for(executed.wait(), 5)
+        assert len(entries) == 1
+
+        # FE FE A0 E0 25 01 <5 BCD bytes> FD on the wire. 0x25 carries no
+        # sub-command byte, so the 01 selector rides in the payload ahead
+        # of the 5 BCD bytes; the bare `25 01` GETs the polls send carry a
+        # 1-byte payload and never match the 6-byte SET shape.
+        sets = [
+            frame
+            for frame in fake.commands
+            if frame.command == 0x25 and frame.sub is None and len(frame.data) == 6
+        ]
+        assert len(sets) == 1, (
+            f"expected exactly one 25 SET, got {len(sets)}: "
+            f"{[(f.command, f.sub, bytes(f.data)) for f in fake.commands]}"
+        )
+        assert sets[0].to_addr == _CIV_ADDR
+        assert bytes(sets[0].data) == b"\x01" + bcd_encode(14_244_000)
+
+        # The selected VFO is untouched on the wire fake...
+        assert fake.frequency_hz == 7_138_000
+        assert fake.unselected_frequency_hz == 14_244_000
+
+        # ...and in the served contract: the active slot still reads
+        # 7 138 000 Hz while vfoB carries the write.
+        state = await _wait_state(
+            host, port, lambda s: s.main.vfoB.freqHz == 14_244_000
+        )
+        assert state.main.activeSlot == "A"
+        assert state.main.vfoA.freqHz == 7_138_000
+        assert state.main.freqHz == 7_138_000
+        assert state.main.vfoB.freqHz == 14_244_000
+
+
+@pytest.mark.asyncio
+async def test_unselected_mode_writes_26_01_and_serves_vfoB(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The relative mode write emits ``26 01`` and moves only vfoB's mode.
+
+    Same real-handler shape as the frequency case above:
+    ``set_split_mode`` binds ``selected=False`` and drives
+    ``write_relative_vfo_mode`` through the HTTP path. The emitted SET
+    must carry selector 01 (USB, DATA off, FIL1), the fake's selected
+    mode must stay LSB, and the served unselected slot must read USB
+    while the served active mode stays LSB. The previous profile (no
+    ``set_unselected_mode`` key) refuses the command, so the 200/ok
+    assertions fail there.
+    """
+    async with _station(monkeypatch) as (web, radio, fake, entries, executed, poller):
+        host, port = _addr(web)
+        await poller.select_vfo_a_on_connect(read_only=False)
+
+        status, result = await _request(
+            web,
+            "http",
+            "set_split_mode",
+            {"mode": int(Mode.USB), "data": False, "filter_width": 1},
+        )
+        assert status == 200, result
+        assert result["ok"] is True
+        await asyncio.wait_for(executed.wait(), 5)
+        assert len(entries) == 1
+
+        # FE FE A0 E0 26 01 01 00 01 FD on the wire: selector 01, USB,
+        # DATA off, FIL1. Bare `26 01` GETs carry a 1-byte payload and
+        # never match the 4-byte SET shape.
+        sets = [
+            frame
+            for frame in fake.commands
+            if frame.command == 0x26 and frame.sub is None and len(frame.data) == 4
+        ]
+        assert len(sets) == 1, (
+            f"expected exactly one 26 SET, got {len(sets)}: "
+            f"{[(f.command, f.sub, bytes(f.data)) for f in fake.commands]}"
+        )
+        assert sets[0].to_addr == _CIV_ADDR
+        assert bytes(sets[0].data) == bytes((0x01, int(Mode.USB), 0x00, 0x01))
+
+        # The selected VFO is untouched on the wire fake...
+        assert fake.mode == int(Mode.LSB)
+        assert fake.unselected_mode == int(Mode.USB)
+
+        # ...and in the served contract. The split-mode path carries no
+        # store target of its own, so the served readback arrives through
+        # the profile-declared cadence poll of the unselected pair —
+        # production acquisition, run here like the readback tests above.
+        scheduler = radio._acquisition_scheduler  # noqa: SLF001
+        assert isinstance(scheduler, AcquisitionScheduler)
+        await _drive_cadence_poll(poller, scheduler)
+        state = await _wait_state(host, port, lambda s: s.main.vfoB.mode == "USB")
+        assert state.main.activeSlot == "A"
+        assert state.main.mode == "LSB"
+        assert state.main.vfoB.mode == "USB"
+
+
 # ── MOR-5171: a skipped connect policy does not leave main.freqHz empty ──
 # With readback = "selected_unselected" every 03/04/25/26 answer goes
 # through the retention bootstrap, which publishes the active VFO's
@@ -736,16 +933,18 @@ async def test_skipped_connect_policy_main_freqhz_appears_after_polling(
     async with _civ_station(monkeypatch, model) as (web, radio, fake, poller):
         host, port = _addr(web)
         await poller.select_vfo_a_on_connect(read_only=True)
-        state = await _http_state(host, port)
-        assert not state["main"].get("freqHz")
+        status, _, body = await _http_get(host, port, "/api/v1/state")
+        assert status == 200, f"GET /api/v1/state: HTTP {status}"
+        state = ServerStatePublic.model_validate_json(body, strict=True)
+        assert state.main.freqHz is None
         sent_before_polling = len(fake.commands)
 
         scheduler = radio._acquisition_scheduler  # noqa: SLF001
         assert isinstance(scheduler, AcquisitionScheduler)
         await _drive_cadence_poll(poller, scheduler)
 
-        state = await _wait_served(host, port, ("main", "freqHz"), freq_hz)
-        assert state["main"]["mode"] == mode_name
+        state = await _wait_state(host, port, lambda s: s.main.freqHz == freq_hz)
+        assert state.main.mode == mode_name
 
         # No VFO selection went out after the skip: polling never selects —
         # the unselected pair rides the plain 25 01 / 26 01 GETs. The frame
@@ -784,28 +983,25 @@ async def test_skipped_connect_policy_main_freqhz_appears_after_polling(
 # before — the G7250 change moves no Icom behavior.
 
 _TX_TARGET_MODELS = (
-    # (model, selected-VFO freq, expected served txTarget)
+    # (model, expected served txTarget) — the selected-VFO frequencies
+    # live in _POLL_MODELS above; the targets are built with the typed
+    # contract, never handwritten dicts.
     (
         "G7250",
-        7_138_000,
-        {
-            "status": "known",
-            "receiver": "MAIN",
-            "slot": "A",
-            "frequencyHz": 7_138_000,
-        },
+        KnownTxTargetPublic(
+            status="known", receiver="MAIN", slot="A", frequencyHz=7_138_000
+        ),
     ),
-    ("IC-7300", 14_074_000, {"status": "unknown", "reason": "not-observed"}),
+    ("IC-7300", UnknownTxTargetPublic(reason="not-observed")),
 )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model,freq_hz,expected_target", _TX_TARGET_MODELS)
+@pytest.mark.parametrize("model,expected_target", _TX_TARGET_MODELS)
 async def test_served_tx_target_g7250_derived_ic7300_unchanged(
     monkeypatch: pytest.MonkeyPatch,
     model: str,
-    freq_hz: int,
-    expected_target: dict,
+    expected_target: KnownTxTargetPublic | UnknownTxTargetPublic,
 ) -> None:
     """The served TX target becomes available on G7250 (split OFF + VFO A
     selected ⇒ MAIN/A on the selected frequency) and stays as before on
@@ -845,4 +1041,5 @@ async def test_served_tx_target_g7250_derived_ic7300_unchanged(
             ), "the G7250 cadence poll never asked for the split read"
         poller._publish_tx_target()  # noqa: SLF001  # store reads only, no wire I/O
 
-        await _wait_served(host, port, ("txTarget",), expected_target)
+        state = await _wait_state(host, port, lambda s: s.txTarget == expected_target)
+        assert state.txTarget == expected_target
