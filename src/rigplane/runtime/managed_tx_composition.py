@@ -235,17 +235,19 @@ class ManagedTxComposition:
 
     async def transport_unavailable(self, identity: object) -> None:
         async with self._transition_lock:
-            if self._shutdown_task is not None:
-                return
-            if self._live_transport_identity is not identity:
-                return
-            if self._active_provider is not None:
-                submission = await self._authority.submit_force_off()
-                await submission.wait_settlement()
-            self._stale_transport_identities.append(identity)
-            self._live_transport_identity = None
-            self._poison_active()
-            await self._join_transition_locked()
+            shutdown = self._shutdown_task
+            if shutdown is None:
+                if self._live_transport_identity is not identity:
+                    return
+                if self._active_provider is not None:
+                    submission = await self._authority.submit_force_off()
+                    await submission.wait_settlement()
+                self._stale_transport_identities.append(identity)
+                self._live_transport_identity = None
+                self._poison_active()
+                await self._join_transition_locked()
+        if shutdown is not None:
+            await asyncio.shield(shutdown)
 
     def validate_state_store(
         self, store: StateStore, *, transport_pending: bool = False

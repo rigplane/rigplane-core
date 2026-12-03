@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
+from ...core.transport_close import TransportCloseHook
 from ...exceptions import CommandError
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...exceptions import TimeoutError as RadioTimeoutError
@@ -79,6 +80,8 @@ class RigctldTransport:
         self._lifecycle_lock = asyncio.Lock()
         self._provider_generation_advance: Callable[[], int] | None = None
         self._connection_retired = True
+        self._close_hook: TransportCloseHook | None = None
+        self._closing_writer: asyncio.StreamWriter | None = None
         self._fresh_read_provenance = fresh_read_provenance
         self.last_valid_frame_monotonic: float | None = None
 
@@ -95,15 +98,20 @@ class RigctldTransport:
         return writer is not None and not writer.is_closing()
 
     async def connect(self) -> None:
-        async with self._lifecycle_lock:
-            await self._connect_locked()
+        while True:
+            async with self._lifecycle_lock:
+                if self.connected and self._closing_writer is not self._writer:
+                    return
+                reader, writer = self._reader, self._writer
+                if reader is None and writer is None:
+                    await self._connect_locked()
+                    return
+            await self._close_connection(reader, writer)
 
     async def _connect_locked(self) -> None:
         if self.connected:
             return
         self.last_valid_frame_monotonic = None
-        if self._reader is not None or self._writer is not None:
-            await self._close_locked()
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port),
@@ -121,10 +129,30 @@ class RigctldTransport:
             ) from exc
         self._reader, self._writer = reader, writer
         self._connection_retired = False
+        self._closing_writer = None
+
+    def set_close_hook(self, hook: TransportCloseHook) -> None:
+        self._close_hook = hook
+
+    async def _prepare_close(
+        self,
+        reader: asyncio.StreamReader | None,
+        writer: asyncio.StreamWriter | None,
+    ) -> None:
+        if (
+            writer is not None
+            and self._writer is writer
+            and self._reader is reader
+            and not self._connection_retired
+        ):
+            self._closing_writer = writer
+            if self._close_hook is not None:
+                await self._close_hook.before_close()
 
     async def close(self) -> None:
         async with self._lifecycle_lock:
-            await self._close_locked()
+            reader, writer = self._reader, self._writer
+        await self._close_connection(reader, writer)
 
     async def _close_locked(self) -> None:
         writer = self._writer
@@ -167,23 +195,62 @@ class RigctldTransport:
         reader: asyncio.StreamReader | None,
         writer: asyncio.StreamWriter | None,
     ) -> None:
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await self._prepare_close(reader, writer)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
         async with self._lifecycle_lock:
-            if self._reader is reader and self._writer is writer:
+            if self._writer is writer:
                 await self._close_locked()
+        if cancelled is not None:
+            raise cancelled
 
     @asynccontextmanager
     async def _exchange(
         self, *, urgent: bool = False
     ) -> AsyncIterator[tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None]]:
         tier = ExchangeTier.FORCE_RELEASE if urgent else ExchangeTier.ORDINARY
-        async with self._exchange_gate.exchange(tier=tier):
-            reader, writer = self._reader, self._writer
-            try:
-                yield reader, writer
-            except asyncio.CancelledError:
-                # No await: quarantine precedes release of transaction ownership.
-                self._retire_connection(reader, writer)
-                raise
+        reader, writer = None, None
+        try:
+            async with self._exchange_gate.exchange(tier=tier):
+                reader, writer = self._reader, self._writer
+                if (
+                    writer is not None
+                    and self._closing_writer is writer
+                    and not (
+                        urgent
+                        and self._close_hook is not None
+                        and self._close_hook.in_release_scope
+                    )
+                ):
+                    raise CommandError("External rigctld connection is retiring.")
+                try:
+                    yield reader, writer
+                except (
+                    asyncio.CancelledError,
+                    RadioConnectionError,
+                    RadioTimeoutError,
+                ):
+                    if writer is not None and self._writer is writer:
+                        self._closing_writer = writer
+                    raise
+        except asyncio.CancelledError:
+            await self._prepare_cancelled_exchange(reader, writer)
+            raise
+        except (RadioConnectionError, RadioTimeoutError):
+            await self._close_connection(reader, writer)
+            raise
+
+    async def _prepare_cancelled_exchange(
+        self,
+        reader: asyncio.StreamReader | None,
+        writer: asyncio.StreamWriter | None,
+    ) -> None:
+        try:
+            await self._prepare_close(reader, writer)
+        finally:
+            self._retire_connection(reader, writer)
 
     async def _drain_stale(
         self,
@@ -199,13 +266,11 @@ class RigctldTransport:
             except (asyncio.TimeoutError, TimeoutError):
                 return
             except OSError as exc:
-                await self._close_connection(reader, writer)
                 raise RadioConnectionError(
                     f"Connection to external rigctld at {self.host}:{self.port} "
                     f"failed while reading response to {command!r}: {exc}"
                 ) from exc
             if not chunk:
-                await self._close_connection(reader, writer)
                 raise RadioConnectionError(
                     f"External rigctld at {self.host}:{self.port} closed the "
                     f"connection while handling {command!r}."
@@ -365,13 +430,11 @@ class RigctldTransport:
                     # Nothing else buffered — `line` is the actual response.
                     break
                 except OSError as exc:
-                    await self._close_connection(reader, writer)
                     raise RadioConnectionError(
                         f"Connection to external rigctld at {self.host}:{self.port} "
                         f"failed while reading response to {command!r}: {exc}"
                     ) from exc
                 if not raw:
-                    await self._close_connection(reader, writer)
                     raise RadioConnectionError(
                         f"External rigctld at {self.host}:{self.port} closed the "
                         f"connection while handling {command!r}."
@@ -410,13 +473,11 @@ class RigctldTransport:
             writer.write(f"{line}\n".encode("ascii"))
             await asyncio.wait_for(writer.drain(), timeout=self.timeout)
         except TimeoutError as exc:
-            await self._close_connection(reader, writer)
             raise RadioTimeoutError(
                 f"External rigctld command {line!r} timed out while writing "
                 f"after {self.timeout:.3g}s."
             ) from exc
         except (OSError, RuntimeError) as exc:
-            await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"Connection to external rigctld at {self.host}:{self.port} "
                 f"failed while sending {line!r}: {exc}"
@@ -444,19 +505,16 @@ class RigctldTransport:
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=self.timeout)
         except TimeoutError as exc:
-            await self._close_connection(reader, writer)
             raise RadioTimeoutError(
                 f"External rigctld command {command!r} timed out after "
                 f"{self.timeout:.3g}s."
             ) from exc
         except OSError as exc:
-            await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"Connection to external rigctld at {self.host}:{self.port} "
                 f"failed while reading response to {command!r}: {exc}"
             ) from exc
         if raw == b"":
-            await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"External rigctld at {self.host}:{self.port} closed the "
                 f"connection while handling {command!r}."

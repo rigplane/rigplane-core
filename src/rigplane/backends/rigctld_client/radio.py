@@ -25,6 +25,7 @@ from ...core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from ...core.tx_observation import TxStateReading
+from ...core.transport_close import TransportCloseHook
 from ...radio_state import RadioState
 from ...runtime._poller_types import (
     canonicalize_level_command,
@@ -770,6 +771,7 @@ class RigctldClientRadio:
             port=port,
             timeout=timeout,
         )
+        self._transport.set_close_hook(self._transport_close_hook)
         self._model = model or "External rigctld"
         self._state = RadioState()
         self._vfo_supported = False
@@ -843,6 +845,22 @@ class RigctldClientRadio:
     async def disconnect(self) -> None:
         self._intentional_disconnect = True
         await self._transport.close()
+
+    @property
+    def _transport_close_hook(self) -> TransportCloseHook:
+        hook = getattr(self, "_managed_transport_close_hook", None)
+        if hook is None:
+            hook = TransportCloseHook(self._release_tx_before_close)
+            self._managed_transport_close_hook = hook
+        return hook
+
+    async def _release_tx_before_close(self) -> None:
+        composition = getattr(self, "_managed_tx_composition", None)
+        if composition is not None:
+            writer = self._transport._writer
+            await composition.transport_unavailable(self)
+            if writer is not None:
+                await composition.transport_unavailable(writer)
 
     async def __aenter__(self) -> "RigctldClientRadio":
         await self.connect()
@@ -1113,6 +1131,18 @@ class RigctldClientRadio:
         return False
 
     async def actuate(
+        self,
+        token: EffectToken,
+        operation: ActuationOperation | AbortOperation,
+        *,
+        is_current: Callable[[], bool],
+    ) -> ActuationResult:
+        if operation is ActuationOperation.FORCE_RECEIVE:
+            with self._transport_close_hook.release_scope():
+                return await self._actuate(token, operation, is_current=is_current)
+        return await self._actuate(token, operation, is_current=is_current)
+
+    async def _actuate(
         self,
         token: EffectToken,
         operation: ActuationOperation | AbortOperation,

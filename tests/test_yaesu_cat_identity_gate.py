@@ -42,6 +42,7 @@ from rigplane.core.serial_health import (
     serial_poll_timeout_evidence,
 )
 from rigplane.core.serial_open import SerialOpenOsError
+from rigplane.core.transport_close import TransportCloseHook
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.rig_loader import load_rig
 from rigplane.testing.timing import VirtualClock, await_until
@@ -90,6 +91,7 @@ class FakeCatTransport:
     ) -> None:
         self._port_open = False
         self._writer: object | None = None
+        self._close_hook: TransportCloseHook | None = None
         self._link_health = SerialLinkHealth()
         self.stats = SimpleNamespace(reconnects=0)
         self._last_valid_frame_monotonic: float | None = None
@@ -162,7 +164,15 @@ class FakeCatTransport:
             self._writer = object()
             self._link_health.record_open()
 
+    def set_close_hook(self, hook: TransportCloseHook) -> None:
+        self._close_hook = hook
+
+    async def prepare_close(self) -> None:
+        if self._writer is not None and self._close_hook is not None:
+            await self._close_hook.before_close()
+
     async def close(self) -> None:
+        await self.prepare_close()
         self.close_calls += 1
         self.last_valid_frame_monotonic = None
         self._port_open = False
@@ -241,6 +251,7 @@ def make_radio(
     radio = YaesuCatRadio("/dev/fake-cat", profile=config, audio_driver=driver)
     transport = FakeCatTransport(answers, open_port=open_port)
     radio._transport = transport
+    transport.set_close_hook(radio._transport_close_hook)
     return radio, transport
 
 
@@ -506,6 +517,7 @@ async def test_profile_without_identity_read_connects_unverified() -> None:
     )
     transport = FakeCatTransport([_IF_FRAME])
     radio._transport = transport
+    transport.set_close_hook(radio._transport_close_hook)
 
     await radio.connect()
 

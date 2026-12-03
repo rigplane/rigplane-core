@@ -160,10 +160,10 @@ async def test_managed_reconnect_restores_current_provider_without_replaying_on(
             await original_connect()
             before = await authority.snapshot()
             assert before.provider_generation is None
-            assert before.state.release_required
+            assert not before.state.release_required
             actuator.finish_on.set()
             await old.wait_settlement()
-            assert (await authority.snapshot()).state.release_required
+            assert not (await authority.snapshot()).state.release_required
 
         radio._transport.connect = AsyncMock(side_effect=connect)
         old_currency = actuator.currency[0]
@@ -188,8 +188,12 @@ async def test_managed_reconnect_restores_current_provider_without_replaying_on(
                 sum(op is ActuationOperation.PTT_ON for _, op in actuator.operations)
                 == generation
             )
-            assert actuator.operations[-1][1] is ActuationOperation.FORCE_RECEIVE
-            assert actuator.operations[-1][0].provider_generation == generation + 1
+            releases = [
+                token
+                for token, operation in actuator.operations
+                if operation is ActuationOperation.FORCE_RECEIVE
+            ]
+            assert releases[-1].provider_generation == generation
 
             assert (
                 await authority.ptt_down(f"fresh-{generation}")
@@ -245,7 +249,12 @@ async def test_managed_reconnect_does_not_publish_failed_or_stale_readiness(
         assert (
             await composition.authority.ptt_down("fresh") is ManagedTxOutcome.REJECTED
         )
-        assert not actuator.operations
+        assert actuator.operations
+        assert all(
+            token.provider_generation == 1
+            and operation in (ActuationOperation.FORCE_RECEIVE, AbortOperation.STOP_CW)
+            for token, operation in actuator.operations
+        )
         with pytest.raises(RuntimeError, match="not current"):
             composition.validate_state_store(store)
     finally:

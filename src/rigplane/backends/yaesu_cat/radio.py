@@ -11,6 +11,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
@@ -24,6 +25,7 @@ from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeV
 from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
+from ...core.transport_close import TransportCloseHook
 from ...core.types import MemoryEntry, ToneSquelchType
 from ...exceptions import (
     AudioFormatError,
@@ -314,6 +316,7 @@ class YaesuCatRadio:
         self._transport = YaesuCatTransport(
             device=device, baudrate=baudrate, reply_heads=frozenset(reply_heads)
         )
+        self._transport.set_close_hook(self._transport_close_hook)
         self._state = RadioState()
         self._mode_write_evidence = ModeWriteEvidence(self.profile.radio_owned_modes)
         self._audio_bus: AudioBus | None = None
@@ -452,6 +455,7 @@ class YaesuCatRadio:
             # The identity phase already owns the open port — a reopen
             # would toggle DTR/RTS on a radio that may merely be off.
             return
+        await self._transport.prepare_close()
         self._transport.last_valid_frame_monotonic = None
         self._cancel_identity_reread()
         self._identity_generation += 1
@@ -540,6 +544,11 @@ class YaesuCatRadio:
 
     async def disconnect(self) -> None:
         """Close the serial port."""
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await self._transport.prepare_close()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
         self._waiting_for_serial_port = False
         self.last_error = None
         self._transport.last_valid_frame_monotonic = None
@@ -556,6 +565,25 @@ class YaesuCatRadio:
         health = getattr(self._transport, "_link_health", None)
         if health is not None:
             health.end_session()
+        if cancelled is not None:
+            raise cancelled
+
+    @property
+    def _transport_close_hook(self) -> TransportCloseHook:
+        hook = getattr(self, "_managed_transport_close_hook", None)
+        if hook is None:
+            hook = TransportCloseHook(self._release_tx_before_close)
+            self._managed_transport_close_hook = hook
+        return hook
+
+    async def _release_tx_before_close(self) -> None:
+        composition = getattr(self, "_managed_tx_composition", None)
+        if composition is not None:
+            writer = getattr(self._transport, "_writer", None)
+            # CLI startup publishes the radio; poller recovery publishes the writer.
+            await composition.transport_unavailable(self)
+            if writer is not None:
+                await composition.transport_unavailable(writer)
 
     async def __aenter__(self) -> "YaesuCatRadio":
         await self.connect()
@@ -2187,6 +2215,22 @@ class YaesuCatRadio:
         return command is not None and self.supports_command(command)
 
     async def actuate(
+        self,
+        token: EffectToken,
+        operation: ActuationOperation | AbortOperation,
+        *,
+        is_current: Callable[[], bool],
+    ) -> ActuationResult:
+        releasing = operation is ActuationOperation.FORCE_RECEIVE or isinstance(
+            operation, AbortOperation
+        )
+        scope = (
+            self._transport_close_hook.release_scope() if releasing else nullcontext()
+        )
+        with scope:
+            return await self._actuate(token, operation, is_current=is_current)
+
+    async def _actuate(
         self,
         token: EffectToken,
         operation: ActuationOperation | AbortOperation,

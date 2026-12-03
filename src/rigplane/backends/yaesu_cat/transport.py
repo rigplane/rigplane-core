@@ -43,6 +43,7 @@ from typing import Any
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
 from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
+from ...core.transport_close import TransportCloseHook
 from ...core.serial_open import (
     SerialOpenOsError,
     open_serial_port,
@@ -235,6 +236,9 @@ class YaesuCatTransport:
         self._silent_reopen_generation: int | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
         self._last_valid_frame_monotonic: float | None = None
+        self._close_hook: TransportCloseHook | None = None
+        self._closing_writer: asyncio.StreamWriter | None = None
+        self._retirement: tuple[asyncio.StreamWriter, asyncio.Task[None]] | None = None
 
     def bind_provider_generation(self, capture: Callable[[], int]) -> None:
         self._capture_provider_generation = capture
@@ -287,10 +291,18 @@ class YaesuCatTransport:
 
     async def connect(self) -> None:
         """Open serial connection."""
-        if self._connected:
-            if not self._link_health.io_failed:
+        if self._writer is None and self._retirement is not None:
+            await self.close()
+        if self._writer is not None:
+            if (
+                self._connected
+                and not self._link_health.io_failed
+                and self._closing_writer is not self._writer
+            ):
                 return
             await self.close()
+            if self._connected:
+                return
         self.last_valid_frame_monotonic = None
 
         try:
@@ -313,6 +325,7 @@ class YaesuCatTransport:
             )
             self.serial_open_os_error = None
             self._connected = True
+            self._closing_writer = None
             self._link_health.record_open()
             self._stats.record_port_open()
             logger.info("CAT serial port opened: %s", self._device)
@@ -364,25 +377,68 @@ class YaesuCatTransport:
             port.reset_input_buffer()
         return True
 
+    def set_close_hook(self, hook: TransportCloseHook) -> None:
+        self._close_hook = hook
+
+    async def prepare_close(self) -> None:
+        if self._writer is not None:
+            self._closing_writer = self._writer
+            if self._close_hook is not None:
+                await self._close_hook.before_close()
+
+    def _require_exchange_admission(self, tier: ExchangeTier) -> None:
+        if self._writer is not None and self._closing_writer is self._writer:
+            if (
+                tier not in (ExchangeTier.FORCE_RELEASE, ExchangeTier.ABORT)
+                or self._close_hook is None
+                or not self._close_hook.in_release_scope
+            ):
+                raise CatTransportError("CAT serial connection is retiring")
+
     async def close(self) -> None:
-        """Close serial connection gracefully."""
-        self.last_valid_frame_monotonic = None
-        if not self._connected:
-            return
-
-        logger.info("Closing CAT serial port: %s", self._device)
-        self._connected = False
-
-        if self._writer:
+        """Release managed TX before detaching the captured serial writer."""
+        writer = self._writer
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await self.prepare_close()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        owned = self._writer is writer
+        if owned:
+            self._connected = False
+            self.last_valid_frame_monotonic = None
+            self._reader = None
+            self._writer = None
+        retirement = self._retirement
+        if (
+            owned
+            and writer is not None
+            and (retirement is None or retirement[0] is not writer)
+        ):
             try:
-                self._writer.close()
-                await asyncio.wait_for(self._writer.wait_closed(), timeout=2.0)
+                writer.close()
             except Exception:
-                pass  # Best-effort close
+                logger.debug("CAT writer close failed", exc_info=True)
+            retirement = (writer, asyncio.create_task(self._finish_close(writer)))
+            self._retirement = retirement
+        elif writer is not None and (retirement is None or retirement[0] is not writer):
+            retirement = None
+        if retirement is not None:
+            task = retirement[1]
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            task.result()
+        if cancelled is not None:
+            raise cancelled
 
-        self._reader = None
-        self._writer = None
-        logger.info("CAT serial port closed: %s", self._device)
+    async def _finish_close(self, writer: asyncio.StreamWriter) -> None:
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+        except Exception:
+            pass
 
     async def reconnect(self) -> None:
         """Close and re-open the serial port (with cooldown)."""
@@ -615,6 +671,7 @@ class YaesuCatTransport:
             CatTransportError: On serial I/O failure.
         """
         async with self._exchange_gate.exchange(tier=tier):
+            self._require_exchange_admission(tier)
             await self.flush_rx()
             response_is_current = self._capture_response_currency()
             self._require_write_currency(is_current)
@@ -674,6 +731,7 @@ class YaesuCatTransport:
             CatTransportError: On serial I/O failure.
         """
         async with self._exchange_gate.exchange(tier=tier):
+            self._require_exchange_admission(tier)
             await self.flush_rx()
             health_generation = self._link_health.generation
             response_is_current = self._capture_response_currency()

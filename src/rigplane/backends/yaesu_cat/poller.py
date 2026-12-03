@@ -659,14 +659,22 @@ class YaesuCatPoller:
             return
 
         self._reconnecting = True
-        self._reopened_provider = None
-        self._cancel_deferred_entry("serial reconnect")
-        transport.last_valid_frame_monotonic = None
-        advance = self._advance_provider_generation
-        provider_generation = None if advance is None else advance()
-        reconnect_generation = self._captured_provider_generation()
         previous_writer = getattr(transport, "_writer", None)
         try:
+            prepare = getattr(transport, "prepare_close", None)
+            if prepare is not None:
+                await prepare()
+            if (
+                transport is not getattr(self._radio, "_transport", None)
+                or getattr(transport, "_writer", None) is not previous_writer
+            ):
+                return
+            self._reopened_provider = None
+            self._cancel_deferred_entry("serial reconnect")
+            transport.last_valid_frame_monotonic = None
+            advance = self._advance_provider_generation
+            provider_generation = None if advance is None else advance()
+            reconnect_generation = self._captured_provider_generation()
             if not waiting_for_port:
                 logger.warning("YaesuCatPoller: triggering auto-reconnect")
             self._invalidate_ptt_observation()

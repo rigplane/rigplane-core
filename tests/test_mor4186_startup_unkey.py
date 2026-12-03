@@ -104,6 +104,9 @@ class _YaesuStartupFake:
     """FTX-1 fake: the real backend's TX methods over fake wire primitives."""
 
     actuate = YaesuCatRadio.actuate
+    _actuate = YaesuCatRadio._actuate
+    _transport_close_hook = YaesuCatRadio._transport_close_hook
+    _release_tx_before_close = YaesuCatRadio._release_tx_before_close
     read_ptt = YaesuCatRadio.read_ptt
     read_transmit_state = YaesuCatRadio.read_transmit_state
     _interpret_ptt_token = YaesuCatRadio._interpret_ptt_token

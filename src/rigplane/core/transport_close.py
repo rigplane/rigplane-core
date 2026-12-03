@@ -20,6 +20,10 @@ class TransportCloseHook:
         self._inside: ContextVar[bool] = ContextVar("transport_release", default=False)
         self._pending: asyncio.Task[None] | None = None
 
+    @property
+    def in_release_scope(self) -> bool:
+        return self._inside.get()
+
     @contextmanager
     def release_scope(self) -> Iterator[None]:
         token = self._inside.set(True)
@@ -30,7 +34,7 @@ class TransportCloseHook:
 
     async def _run(self) -> None:
         with self.release_scope():
-            release = asyncio.create_task(self._release())
+            release = asyncio.ensure_future(self._release())
             done, _ = await asyncio.wait((release,), timeout=self._timeout)
             if not done:
                 release.cancel()
@@ -48,7 +52,7 @@ class TransportCloseHook:
                     )
 
     @staticmethod
-    def _harvest(task: asyncio.Task[None]) -> None:
+    def _harvest(task: asyncio.Future[None]) -> None:
         if not task.cancelled():
             task.exception()
 
