@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,6 +8,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from rigplane.radio import IcomRadio
+from rigplane.runtime import radio as runtime_radio_module
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.leaked_radio_guard import fake_connected
 
@@ -30,13 +31,19 @@ def _assert_doc_patterns(rel_path: str, patterns: list[str]) -> None:
         )
 
 
-def test_runtime_invariant_radio_ready_tracks_civ_health() -> None:
+def test_runtime_invariant_radio_ready_tracks_civ_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # MOR-4075: the CI-V idle window is driven by the shared virtual clock, never
+    # the real wall clock. Only this module's own ``time`` name sees the clock.
+    clock = VirtualClock(start=1_000.0)
+    clock.scope_to(monkeypatch, runtime_radio_module)
     radio = IcomRadio("127.0.0.1", model="IC-7610")
     fake_connected(radio)
     radio._civ_transport = SimpleNamespace(_udp_error_count=0)
     radio._civ_stream_ready = True
     radio._civ_recovering = False
-    radio._last_civ_data_received = time.monotonic()
+    radio._last_civ_data_received = clock()
 
     assert radio.radio_ready is True
 
@@ -44,9 +51,7 @@ def test_runtime_invariant_radio_ready_tracks_civ_health() -> None:
     assert radio.radio_ready is False
 
     radio._civ_recovering = False
-    radio._last_civ_data_received = time.monotonic() - (
-        radio._civ_ready_idle_timeout + 0.1
-    )
+    clock.advance(radio._civ_ready_idle_timeout + 0.1)
     assert radio.radio_ready is False
 
 

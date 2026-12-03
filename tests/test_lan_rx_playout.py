@@ -429,6 +429,41 @@ async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
         await fake.stream.stop_rx()
 
 
+@virtual_clock
+async def test_parked_playout_reanchors_after_loss_beyond_receive_window(
+    clock: VirtualClock,
+) -> None:
+    """A 2.2 s loss on the stereo stream parks playout, then live packets resume.
+
+    150 datagrams/s: the loss advances the sender by 330 sequence numbers,
+    but concealment parks the cursor after about 90, so the first live
+    datagram lands roughly 240 numbers ahead of the parked cursor — beyond
+    the 192-datagram receive window. Paced live packets must re-anchor
+    playout, reach the callback, and advance the AudioBus heartbeat well
+    before the 3 s liveness timeout would reopen the stream.
+    """
+    fake = LanAudioFake(clock)
+    bus = AudioBus(IcomRadio("192.0.2.1", model="IC-7610"), monotonic=clock)
+    fake.stream.add_rx_tap(bus._on_opus_packet)
+    await fake.stream.start_rx(fake.record)
+    try:
+        # 2 s of live audio, 2.2 s of loss (indexes 300..629), then live again.
+        await fake.feed(5, loss=frozenset(range(300, 630)))
+        delivered = [
+            media_index(packet) for _, packet in fake.output if not packet.concealed
+        ]
+        assert delivered[:300] == list(range(300))
+        tail = delivered[300:]
+        assert tail, "no real frame reached the callback after the 2.2 s loss"
+        assert tail == list(range(630, 750))
+        # The newest live datagram arrived at 4.98 s; the heartbeat must
+        # carry it, not the last frame before the loss (at 1.98 s).
+        assert bus.last_rx_frame_monotonic == pytest.approx(4.98)
+        assert clock.now - bus.last_rx_frame_monotonic < RX_LIVENESS_TIMEOUT_S
+    finally:
+        await fake.stream.stop_rx()
+
+
 @pytest.mark.parametrize("held_pairs", [0, 52])
 @virtual_clock
 async def test_playout_recovers_after_concealment_budget_is_exhausted(

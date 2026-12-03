@@ -22,11 +22,11 @@ from __future__ import annotations
 
 import asyncio
 import struct
-import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock
 from rigplane.ws import (
     WS_OP_BINARY,
     WS_OP_CLOSE,
@@ -357,18 +357,23 @@ async def test_close_idempotent_still_closes_writer_each_call() -> None:
     assert writer.close.call_count == 2
 
 
-async def test_keepalive_loop_pong_timeout_forces_real_teardown() -> None:
+@pytest.mark.timeout(30)
+async def test_keepalive_loop_pong_timeout_forces_real_teardown(
+    virtual_clock: VirtualClock,
+) -> None:
     """MOR-1429: keepalive's pong-timeout branch must force real teardown
     (writer.close()), not just flip the logical _closed flag -- otherwise a
     reader parked in recv() on a half-open peer never unblocks even though
     the pong timeout correctly detected it as stale."""
     reader = asyncio.StreamReader()
     writer = _make_writer()
-    ws = WebSocketConnection(reader, writer)
-    ws._last_pong = time.monotonic() - 1000.0
+    ws = WebSocketConnection(reader, writer, clock=virtual_clock)
+    ws._last_pong = virtual_clock() - 1000.0
     ws._pong_timeout = 0.01
 
-    await ws.keepalive_loop(interval=0.001)
+    task = asyncio.create_task(ws.keepalive_loop(interval=0.001))
+    await virtual_clock.elapse(0.01)
+    await task
 
     assert ws.closed is True
     writer.close.assert_called_once()

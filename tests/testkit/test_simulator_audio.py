@@ -1445,6 +1445,14 @@ async def test_audio_port_silence_honours_delayed_start(
     still answers and streams during the delay, goes quiet for the window,
     and answers again after."""
     await _open_audio(client, server)
+    # The open's IAH arrives before the first burst is emitted, so a fixed
+    # window from here races a loaded loop (MOR-5270: zero frames in 0.1 s
+    # on the merge queue). Wait for the stream's own first emission, then
+    # measure the window.
+    await await_until(
+        lambda: server.audio_rx_frames_sent > 0,
+        description="first simulator RX audio emission",
+    )
     assert _rx_frames(await _collect_audio(client, 0.1))
 
     t0 = time.monotonic()

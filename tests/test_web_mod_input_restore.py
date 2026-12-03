@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.radio_poller import CommandQueue
 
@@ -39,25 +40,42 @@ class TestRunTeardownWiring:
     """A handler without managed authority cannot invent a teardown release."""
 
     @pytest.mark.asyncio
-    async def test_run_without_authority_enqueues_no_disconnect_ptt(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_run_without_authority_enqueues_no_disconnect_ptt(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         handler, q = _make_run_handler()
-        await handler.run()
+        run = asyncio.ensure_future(handler.run())
+        # The 10 ms ``recv`` head-start above now runs on the virtual loop:
+        # advance it instead of waiting it out in wall time.
+        await virtual_clock.elapse(0.05)
+        await run
         assert q.drain() == []
 
     @pytest.mark.asyncio
-    async def test_dead_egress_does_not_add_a_legacy_release(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_dead_egress_does_not_add_a_legacy_release(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         handler, q = _make_run_handler()
         handler._ws.send_text = AsyncMock(
             side_effect=[None, None, ConnectionResetError("egress socket closed")]
         )
         handler._event_queue.put_nowait({"type": "state_update"})
+        run = asyncio.ensure_future(handler.run())
+        await virtual_clock.elapse(0.05)
         with pytest.raises(ConnectionResetError):
-            await handler.run()
+            await run
         assert q.drain() == []
 
     @pytest.mark.asyncio
-    async def test_unregister_failure_does_not_add_a_legacy_release(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_unregister_failure_does_not_add_a_legacy_release(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         handler, q = _make_run_handler(unregister=MagicMock(side_effect=RuntimeError))
+        run = asyncio.ensure_future(handler.run())
+        await virtual_clock.elapse(0.05)
         with pytest.raises(RuntimeError):
-            await handler.run()
+            await run
         assert q.drain() == []

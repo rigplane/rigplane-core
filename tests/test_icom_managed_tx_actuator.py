@@ -278,10 +278,27 @@ async def test_pre_wire_release_failure_still_requires_verified_rx_readback(
 
 
 @pytest.mark.asyncio
-async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next() -> None:
+async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-2860: FB names no command, so an FB in the second unkey's window
     may be the first one's late answer; one answer window later an FB counts
-    again."""
+    again.
+
+    MOR-5267: the timestamps that decide this (the timed-out unkey's
+    unclaimed-answer stamp and the next actuation's start) read one
+    ``VirtualClock`` scoped to the modules that stamp them, so a slow loop
+    cannot stretch the real time between the two unkeys past the answer
+    window before the second starts; the window's expiry before the third
+    unkey is a clock step, not a sleep.
+    """
+    from rigplane.core import civ as civ_module
+    from rigplane.runtime import _civ_rx, radio as radio_module
+    from rigplane.testing.timing import VirtualClock
+
+    clock = VirtualClock()
+    for module in (radio_module, civ_module, _civ_rx):
+        clock.scope_to(monkeypatch, module)
     link = _FakeSerialCivLink(ptt_off_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
@@ -293,7 +310,7 @@ async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next() -> 
             build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFB),
         )
         results.append(await _force_receive(radio))
-        await asyncio.sleep(radio._civ_get_timeout)
+        clock.advance(radio._civ_get_timeout + 0.1)
         link.ptt_off_answer = 0xFB
         results.append(await _force_receive(radio))
     finally:

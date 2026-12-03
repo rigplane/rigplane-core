@@ -19,7 +19,12 @@ from _mor3777_pool_observer import (
     current_for,
     set_current,
 )
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import (
+    VirtualClock,
+    await_until,
+    virtual_clock,
+    wait_until,
+)
 
 _WORKERS = usb_driver._CAPTURE_OPEN_MAX_WORKERS
 
@@ -42,15 +47,27 @@ async def _teardown_observed_pool(
             await asyncio.gather(queued, return_exceptions=True)
     finally:
         try:
+            # MOR-4075: the drain bound stays on ``asyncio.timeout`` (the
+            # injected-drain test below patches that exact name), but the
+            # poll itself waits on the real pool event instead of wall-clock
+            # ``asyncio.sleep`` polling, so a virtual loop needs no elapse.
             async with asyncio.timeout(10):
-                while pool.inflight:
-                    await asyncio.sleep(0.01)
+                await await_until(
+                    lambda: pool.inflight == 0,
+                    timeout=10.0,
+                    description="observed pool to drain",
+                )
         finally:
             try:
                 for blocker_future in blockers:
                     if not blocker_future.cancelled():
                         try:
-                            blocker_future.result(timeout=10)
+                            wait_until(
+                                blocker_future.done,
+                                timeout=10.0,
+                                description="pool blocker to settle",
+                            )
+                            blocker_future.result()
                         except Exception:  # noqa: BLE001 — never mask the original
                             pass
             finally:
@@ -71,9 +88,17 @@ async def _teardown_observed_pool(
 
 
 @pytest.mark.timeout(30)
+@virtual_clock(inline_threads=False)
 async def test_pool_phase_observer_qualification(
+    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Virtual-clock (MOR-4075): pool bounds arm virtual timers that never need
+    to fire here; every wait is a real worker-thread event (``await_until`` on
+    the loop, ``wait_until`` on the threads). ``inline_threads=False`` keeps
+    the blocking gates on real pool workers — inlining them onto the loop
+    thread would wedge it. ``clock`` itself is unused: nothing in this
+    qualification may advance time to make progress."""
     pool = usb_driver._BoundedPortAudioPool()
     observer = PoolPhaseObserver(pool)
     logger = usb_driver.logger
@@ -88,7 +113,13 @@ async def test_pool_phase_observer_qualification(
 
     def blocker(index: int) -> None:
         entered[index].set()
-        assert release_blockers.wait(10)
+        # MOR-4075: sync worker thread — wait on the real event with the
+        # shared bound instead of a bare Event.wait timeout.
+        assert wait_until(
+            release_blockers.is_set,
+            timeout=10.0,
+            description="pool blockers to be released",
+        )
 
     try:
         logger.setLevel(logging.WARNING)
@@ -105,7 +136,11 @@ async def test_pool_phase_observer_qualification(
 
         def gated_body() -> int:
             body_entered.set()
-            assert release_body.wait(10)
+            assert wait_until(
+                release_body.is_set,
+                timeout=10.0,
+                description="gated body to be released",
+            )
             return 7
 
         queued = asyncio.create_task(
@@ -151,7 +186,11 @@ async def test_pool_phase_observer_qualification(
         before_cancel = observer.latest_sub()
 
         def cancelled_body() -> None:
-            release_cancel.wait(10)
+            wait_until(
+                release_cancel.is_set,
+                timeout=10.0,
+                description="cancelled body to be released",
+            )
 
         victim = asyncio.create_task(
             pool.run_bounded(cancelled_body, what="qual", direction="rx", timeout=10.0)
@@ -210,10 +249,17 @@ async def test_pool_phase_observer_qualification(
 
 
 @pytest.mark.timeout(30)
+@virtual_clock(inline_threads=False)
 async def test_pool_phase_observer_cleanup_restores_after_drain_timeout(
+    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Injected drain timeout must propagate after restoring every resource."""
+    """Injected drain timeout must propagate after restoring every resource.
+
+    Virtual-clock (MOR-4075): the injected timeout is a deterministic stub,
+    not wall time, and the drain poll is a real-event ``await_until``; the
+    clock only pins that no wall-clock wait remains. ``clock`` is unused by
+    the body itself."""
     pool = usb_driver._BoundedPortAudioPool()
     observer = PoolPhaseObserver(pool)
     logger = usb_driver.logger
@@ -259,10 +305,17 @@ async def test_pool_phase_observer_cleanup_restores_after_drain_timeout(
 
 
 @pytest.mark.timeout(30)
+@virtual_clock(inline_threads=False)
 async def test_pool_phase_observer_cleanup_restores_after_cancellation(
+    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancel a suspended drain; preserve cancellation and restore resources."""
+    """Cancel a suspended drain; preserve cancellation and restore resources.
+
+    Virtual-clock (MOR-4075): the suspended drain waits on the real pool
+    event via ``await_until``; cancelling the task still propagates the
+    original ``CancelledError`` through the guarded cleanup. ``clock`` is
+    unused by the body itself."""
     inflight_reads = [0]
 
     class _HangingDrainPool:

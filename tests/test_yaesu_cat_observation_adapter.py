@@ -37,7 +37,11 @@ from rigplane.profiles import get_radio_profile, resolve_radio_profile
 from rigplane.radio_state import RadioState
 from rigplane.testing.timing import ManualClock, VirtualClock
 from rigplane.web.server import WebConfig, WebServer
-from rigplane.web.state_schema import ServerStatePublic, UnknownTxTargetPublic
+from rigplane.web.state_schema import (
+    KnownTxTargetPublic,
+    ServerStatePublic,
+    UnknownTxTargetPublic,
+)
 
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.parser import CatParseError
@@ -4769,13 +4773,19 @@ def _is_unsupported(state: ServerStatePublic) -> bool:
     return isinstance(target, UnknownTxTargetPublic) and target.reason == "unsupported"
 
 
-def _unsupported_with_freq(freq_hz: int) -> Callable[[ServerStatePublic], bool]:
-    """Ready when the served target is ``unsupported`` and the poller has
-    read that exact real frequency around it (not vacuous: acquisition ran,
-    and it ran against this radio's wire personality)."""
+def _known_tx_target(freq_hz: int) -> Callable[[ServerStatePublic], bool]:
+    """Ready when the served target is a real (derived) TX target on the
+    selected slot, carrying that exact frequency — the MOR-5171 contract
+    for a G7250 session with split read as off."""
 
     def ready(state: ServerStatePublic) -> bool:
-        return _is_unsupported(state) and state.main.freqHz == freq_hz
+        target = state.txTarget
+        return (
+            isinstance(target, KnownTxTargetPublic)
+            and target.receiver == "MAIN"
+            and target.slot == "A"
+            and target.frequencyHz == freq_hz
+        )
 
     return ready
 
@@ -4809,22 +4819,28 @@ async def test_yaesu_sourceless_serves_unsupported_over_http(
 
 @pytest.mark.realtime(reason="real HTTP socket and the production CI-V acquisition")
 @pytest.mark.asyncio
-async def test_g7250_serves_unsupported_over_http(
+async def test_g7250_serves_derived_tx_target_over_http(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """G7250 serves the sticky ``unsupported`` TX target through production
-    acquisition: the poller falls through to ``_compute_tx_target`` (no
-    native ``get_tx_target``, no selected/unselected readback) while the
-    bench fake's real 7.138 MHz answer is served next to it."""
+    """G7250 serves the derived TX target through production acquisition
+    (MOR-5171 review r2 P1): the poller falls through to
+    ``_compute_tx_target`` (no native ``get_tx_target``; the profile's
+    readback = "selected_unselected" selects the derivation), and the
+    profile-declared split read (``get_split = [0x0F]``, polled through
+    polling_only — LIVE G7250 2026-11-09 the GET answered 00, split off)
+    supplies the third input the derivation requires. With split off the
+    target is the selected slot: MAIN/A on the bench fake's 7.138 MHz."""
     async with _serve_g7250(monkeypatch) as (web, fake):
         host, port = _addr(web)
         state = await _wait_served_state(
-            host, port, _unsupported_with_freq(7_138_000), "G7250 txTarget"
+            host, port, _known_tx_target(7_138_000), "G7250 txTarget"
         )
         assert fake.commands, "the poller never spoke CI-V"
         target = state.txTarget
-        assert isinstance(target, UnknownTxTargetPublic)
-        assert target.reason == "unsupported"
+        assert isinstance(target, KnownTxTargetPublic)
+        assert target.receiver == "MAIN"
+        assert target.slot == "A"
+        assert target.frequencyHz == 7_138_000
 
 
 @pytest.mark.realtime(reason="real HTTP socket and the production Yaesu command path")
