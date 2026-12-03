@@ -2352,6 +2352,7 @@ class _IcomSerialRadioBase(CoreRadio):
             self._civ_link_down_note,
         )
         self._count_serial_link_episode()
+        self._conn_state = RadioConnectionState.RECONNECTING
         self._civ_link_down_ever_declared = True
         self._civ_stream_ready = False
         self._civ_recovering = True
@@ -2362,7 +2363,6 @@ class _IcomSerialRadioBase(CoreRadio):
         self._serial_identity_answer_epoch = None
         await self._park_managed_tx()
         await self._stop_serial_audio_driver()
-        self._conn_state = RadioConnectionState.RECONNECTING
         await self._serial_session.disconnect()
 
     # ------------------------------------------------------------------

@@ -48,7 +48,7 @@ async def test_release_scope_does_not_bypass_another_hooks_barrier():
     assert releases == ["first", "second"]
 
 
-async def test_serial_link_down_stops_audio_before_publishing_reconnecting(
+async def test_serial_link_down_publishes_loss_before_waiting_for_release(
     virtual_clock,
 ):
     from rigplane.backends.icom7610 import Icom7610SerialRadio
@@ -56,9 +56,10 @@ async def test_serial_link_down_stops_audio_before_publishing_reconnecting(
     from test_icom7610_serial_radio import _FakeSerialCivLink, _FakeUsbAudioDriver
 
     audio = _FakeUsbAudioDriver()
+    link = _FakeSerialCivLink()
     radio = Icom7610SerialRadio(
         device="/nonexistent/mor4936",
-        civ_link=_FakeSerialCivLink(),
+        civ_link=link,
         audio_driver=audio,
     )
     entered, gate = asyncio.Event(), asyncio.Event()
@@ -80,14 +81,18 @@ async def test_serial_link_down_stops_audio_before_publishing_reconnecting(
         declaring = asyncio.create_task(radio._declare_serial_link_down())
         await virtual_clock.elapse(0)
         assert entered.is_set() and audio.rx_running
-        assert radio.conn_state is RadioConnectionState.CONNECTED
+        assert radio.conn_state is RadioConnectionState.RECONNECTING
+        assert not radio.connected
         assert not radio.radio_ready
+        assert not declaring.done()
+        assert link.connected
 
         gate.set()
         await virtual_clock.elapse(0)
         declaring.result()
         assert radio.conn_state is RadioConnectionState.RECONNECTING
         assert not audio.rx_running
+        assert not link.connected
     finally:
         gate.set()
         if declaring is not None:
