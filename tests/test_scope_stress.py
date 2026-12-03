@@ -314,7 +314,6 @@ async def test_scope_stress_clean_teardown_no_lingering_tasks(
     for pkt in _make_scope_udp_packets(150):
         transport.queue_response(pkt)
 
-    radio._civ_runtime.start_pump()
     received: list[ScopeFrame] = []
     consumer_done: asyncio.Event = asyncio.Event()
 
@@ -330,10 +329,8 @@ async def test_scope_stress_clean_teardown_no_lingering_tasks(
 
     consumer_task = asyncio.create_task(consume(radio.scope_stream()))
     try:
-        await await_until(
-            lambda: received,
-            description="the pump to deliver scope frames to the consumer",
-        )
+        await virtual_clock.elapse(0)
+        radio._civ_runtime.start_pump()
         await virtual_clock.elapse(0.5)
         assert received
         radio._connected = False
