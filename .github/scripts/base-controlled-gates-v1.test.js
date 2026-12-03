@@ -203,7 +203,7 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const light = ['self-hosted', 'Linux', 'light'];
   const ran = (name, labels, runner) => ({name, status: 'completed', conclusion: 'success', run_attempt: 2, runner_name: runner, labels});
   const skipped = (name, labels) => ({name, status: 'completed', conclusion: 'skipped', run_attempt: 2, runner_name: null, labels});
-  // MOR-4373: a core-only run. quick-python-tests runs in full (four legs on
+  // MOR-4373: a core-only run. quick-python-tests runs in full (seven legs on
   // the X64 build pool); the frontend tier is job-level skipped, which
   // collapses each matrix to exactly one bare entry named after the job id.
   const valid = [
@@ -211,7 +211,7 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
     skipped('quick-frontend', frontendPool),
     skipped('quick-frontend-e2e', frontendPool),
     ran('quick-python', pythonPool, 'nsu-build-core-1'),
-    ...[1, 2, 3, 4].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
+    ...[1, 2, 3, 4, 5, 6, 7].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
     ran('quick', light, 'mm-light-core-1'),
   ];
   const ok = {ok: true, code: 'terminal_match', routeConcordance: true};

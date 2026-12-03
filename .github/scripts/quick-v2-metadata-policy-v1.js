@@ -174,7 +174,7 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // `quick` aggregator on the light pool. classify sits on the light pool. The
 // halves run on build pools (MOR-4214), not on the 2 GiB gate pool.
 // MOR-4373: each half additionally has a sharded matrix tier —
-// `quick-python-tests (1)`..`(4)` beside quick-python and
+// `quick-python-tests (1)`..`(7)` beside quick-python and
 // `quick-frontend-e2e (visual|guards|journey-N)` beside quick-frontend
 // (MOR-4685: the journey leg is itself QUICK_JOURNEY_SHARDS
 // `playwright --shard=i/n` legs). A
@@ -205,7 +205,15 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 const BUILD_POOL_LABELS = Object.freeze(['self-hosted', 'linux', 'build']);
 const ARM64_VISUAL_LABELS = Object.freeze(['self-hosted', 'linux', 'arm64', 'queue-arm64']);
 const LIGHT_LABELS = Object.freeze(['self-hosted', 'linux', 'light']);
-const PYTHON_TEST_LEGS = Object.freeze(['quick-python-tests (1)', 'quick-python-tests (2)', 'quick-python-tests (3)', 'quick-python-tests (4)']);
+const PYTHON_TEST_LEGS = Object.freeze([
+  'quick-python-tests (1)',
+  'quick-python-tests (2)',
+  'quick-python-tests (3)',
+  'quick-python-tests (4)',
+  'quick-python-tests (5)',
+  'quick-python-tests (6)',
+  'quick-python-tests (7)',
+]);
 const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (guards)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
 // Neutral or ARM64 build request (the pre-2026-11-20 frontend shape) is
