@@ -376,32 +376,36 @@ class TestRecordSession:
     async def test_fixed_listen_ports(self, tmp_path, udp_ports) -> None:
         """listen_port=N binds control=N, civ=N+1, audio=N+2, and a full
         client session through the pinned ports still logs in."""
-        base = udp_ports.reserve(3)[0]
         mock = MockIcomRadio(username=_USER, password=_PASS)
         await mock.start()
-        out = tmp_path / "fixed.jsonl"
-        recorder = IcomSessionRecorder(
-            "127.0.0.1", mock.control_port, out, listen_port=base
-        )
-        await recorder.start()
         try:
-            assert recorder.control_port == base
-            assert recorder.civ_port == base + 1
-            assert recorder.audio_port == base + 2
-            radio = IcomRadio(
-                host="127.0.0.1",
-                port=recorder.control_port,
-                username=_USER,
-                password=_PASS,
-                model="IC-7610",
+            base = udp_ports.reserve(3)[0]
+            recorder = IcomSessionRecorder(
+                "127.0.0.1",
+                mock.control_port,
+                tmp_path / "fixed.jsonl",
+                listen_port=base,
             )
-            with fast_connect():
-                await radio.connect()
-            assert radio.connected
-            await radio.get_freq()
-            await radio.disconnect()
+            await recorder.start()
+            try:
+                assert recorder.control_port == base
+                assert recorder.civ_port == base + 1
+                assert recorder.audio_port == base + 2
+                radio = IcomRadio(
+                    host="127.0.0.1",
+                    port=recorder.control_port,
+                    username=_USER,
+                    password=_PASS,
+                    model="IC-7610",
+                )
+                with fast_connect():
+                    await radio.connect()
+                assert radio.connected
+                await radio.get_freq()
+                await radio.disconnect()
+            finally:
+                await recorder.stop()
         finally:
-            await recorder.stop()
             await mock.stop()
 
     async def test_fixed_upstream_ports(self, tmp_path, udp_ports) -> None:

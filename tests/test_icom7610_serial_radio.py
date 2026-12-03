@@ -153,11 +153,33 @@ async def _silence_clock_reset_gap(radio) -> None:  # type: ignore[no-untyped-de
     delta (a timeout is itself silence evidence), so back-to-back timed-out
     commands would let it run continuously across their windows and declare
     at 2 x answer window + one tick — before the consecutive-timeout
-    threshold the MOR-1440 tests pin. Sleeping past two watchdog ticks
-    lets one tick see nothing outstanding and clear the clock, keeping each
-    command's accrued silence below the limit.
+    threshold the MOR-1440 tests pin. Only a tick that sees nothing
+    outstanding clears the clock, keeping each command's accrued silence
+    below the limit. The gap waits for that tick instead of sleeping a
+    fixed number of ticks: a stalled loop (MOR-5212) can run the
+    delta-consuming tick alone inside a timed gap, and the next command is
+    outstanding again before the watchdog looks. Once the link is declared
+    down the watchdog stops evaluating evidence (``_serial_civ_watchdog_loop``
+    checks it only while CONNECTED) and rebaselines on the next transport, so
+    a link no longer CONNECTED ends the gap too.
     """
-    await asyncio.sleep(radio._SERIAL_WATCHDOG_INTERVAL_S * 3)
+    await await_until(
+        lambda: (
+            radio._civ_silence_started_monotonic is None
+            or radio.conn_state != RadioConnectionState.CONNECTED
+        ),
+        description="the serial watchdog clearing its silence clock",
+    )
+
+
+# MOR-5212, ``test_serial_link_down_gap_is_a_watchdog_observation_not_a_duration``:
+# the forced stall between the watchdog's delta-consuming tick and the next one,
+# for that test's 0.02 s answer window and 0.005 s tick. Longer than the three
+# ticks a timed gap sleeps, so a timed gap's next command is outstanding before
+# the watchdog looks again; that look comes inside the command's answer window,
+# so no tick sees the gap, and the silence clock kept running from the previous
+# command's window crosses its 0.045 s limit while the command is outstanding.
+_FORCED_STALL_S = 0.020
 
 
 class _FakeSerialCivLink:
@@ -1420,6 +1442,88 @@ async def test_serial_link_down_settles_after_successful_reconnect_same_node(
     )
     assert radio.conn_state == RadioConnectionState.CONNECTED
     assert radio.radio_ready is True
+
+    await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_serial_link_down_gap_is_a_watchdog_observation_not_a_duration(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MOR-5212: the quiet gap between timed-out commands must be seen by the
+    watchdog, not merely last three ticks.
+
+    The gap keeps the MOR-1440 tests on the consecutive-timeout rule: the tick
+    that consumes a command's timeout delta keeps the silence clock running (a
+    timeout is silence evidence too, ``SerialLinkHealth.observe_poll``) and the
+    next idle tick clears it. A gap measured in real time gets that clearing
+    tick only while the event loop is on time. When the loop stalls so that
+    the delta-consuming tick is the only one inside the gap, the next command
+    is already outstanding when the watchdog looks again, the clock has been
+    running since the previous command's window, and the silence rule
+    declares link-down before three timeouts; the command after that raises
+    ``ConnectionError`` because the recovery reopens the link.
+
+    Forced here: after every delta-consuming tick the watchdog sees nothing
+    for ``_FORCED_STALL_S``, longer than three ticks, so with a timed gap the
+    next command is outstanding at the following tick. The gap that waits for
+    the clock to be cleared absorbs the stall, and link-down is declared once,
+    by three consecutive command timeouts.
+    """
+    import logging
+
+    link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
+    radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
+    radio._civ_min_interval = 0.001
+    radio._civ_get_timeout = 0.02
+    radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
+
+    await radio.connect()
+    assert radio.radio_ready is True
+
+    tick = radio._SERIAL_WATCHDOG_INTERVAL_S
+    real_check = radio._serial_civ_timeout_evidence_crossed_threshold
+
+    def stalled_check() -> bool:
+        # The watchdog loop reads the interval afresh before every sleep:
+        # the tick after a delta-consuming one comes late by the stall, and
+        # the cadence resumes with it.
+        if radio._SERIAL_WATCHDOG_INTERVAL_S != tick:
+            radio._SERIAL_WATCHDOG_INTERVAL_S = tick
+        delta_pending = (
+            radio._civ_request_tracker.timeout_count
+            > radio._civ_watchdog_last_seen_timeouts
+        )
+        crossed = real_check()
+        if delta_pending and not crossed:
+            radio._SERIAL_WATCHDOG_INTERVAL_S = _FORCED_STALL_S
+        return crossed
+
+    radio._serial_civ_timeout_evidence_crossed_threshold = stalled_check  # type: ignore[method-assign]
+
+    frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
+    with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
+        for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD):
+            with pytest.raises(RigplaneTimeoutError):
+                await radio._send_civ_raw(frame, wait_response=True)
+            await _silence_clock_reset_gap(radio)
+
+        assert await await_until(
+            lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
+        )
+
+    error_lines = [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.ERROR and "link-down" in r.getMessage()
+    ]
+    assert len(error_lines) == 1, (
+        f"expected exactly one link-down ERROR line, got {len(error_lines)}"
+    )
+    assert "consecutive command timeout" in error_lines[0].getMessage(), (
+        "link-down came from the silence rule, not from three consecutive "
+        f"timeouts: {error_lines[0].getMessage()}"
+    )
 
     await radio.disconnect()
 
