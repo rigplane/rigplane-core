@@ -13,11 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.6.0rc2] — 2026-12-03
 
-Second release candidate of 3.6.0: the code of `v3.6.0rc1` plus the LAN RX playout fix cherry-picked from main at 2f6ea6bbfb.
+Second release candidate of 3.6.0: the code of `v3.6.0rc1` plus two LAN RX playout fixes cherry-picked from main (#5076 at 2f6ea6bbfb, #5089 at 5518c1de75).
 
 ### Fixed
 
 - LAN audio receive keeps delivering after packet loss and reordering instead of going silent while the radio keeps sending. (MOR-5193, #5076)
+- After a loss longer than the receive window parks RX playout, paced live packets re-anchor it instead of being rejected, so audio resumes without waiting for a stream reopen. (MOR-5193, #5089)
 
 ## [3.6.0rc1] — 2026-12-02
 
