@@ -329,6 +329,8 @@ def _identity_model_id(probe: ProbeFile) -> bytes:
 #: skips. A future plan change fails here on purpose: extend this set
 #: consciously, never loosen the comparison.
 EXTRA_SINCE_CAPTURE = (
+    # MOR-5171: the profile declares the split read after this capture.
+    "get_split",
     "get_tx_band_count",
     "get_tx_band_edge",
     # MOR-4436 scope PR: the profile declares the LAN scope after this USB
@@ -438,7 +440,11 @@ def test_civ_round_trip_through_real_cli(tmp_path, monkeypatch) -> None:
     freq = replayed_by_row["get_freq"]
     assert freq.reply_hex == "fefee0a0030010211400fd"  # the capture's 14.211 MHz
     assert sum(row.outcome == "silent" for row in probe.commands) == 2
-    assert {replayed_by_name[name] for name in EXTRA_SINCE_CAPTURE} == {"refused"}
+    # The fake models the split read natively (MOR-5171), so it alone answers.
+    assert replayed_by_name["get_split"] == "data"
+    assert {
+        replayed_by_name[name] for name in EXTRA_SINCE_CAPTURE if name != "get_split"
+    } == {"refused"}
     assert [(row.name, row.reason) for row in replayed.skipped] == [
         (row.name, row.reason)
         for row in probe.skipped
