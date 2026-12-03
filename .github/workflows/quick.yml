@@ -122,6 +122,32 @@ jobs:
           --base "$QUICK_BASE_SHA"
           --head "$QUICK_HEAD_SHA"
 
+      - name: Record mapped-test shadow (MOR-5324)
+        id: shadow-mapped
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          QUICK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 -B .github/scripts/shadow_mapped_tests.py \
+            --repo . --base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA" \
+            --event "$GITHUB_EVENT_NAME" --pr "$PR_NUMBER" \
+            --summary-file "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/shadow-mapped-tests.json"
+
+      - name: Upload mapped-test shadow
+        if: github.event_name == 'pull_request' && steps.shadow-mapped.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: shadow-mapped-tests
+          path: ${{ runner.temp }}/shadow-mapped-tests.json
+          if-no-files-found: ignore
+          retention-days: 14
+
       # MOR-3878: the first entry of a merge group is its pull request on the
       # current main. When that tree is byte-identical to the tree of the PR
       # head, `quick` already passed on exactly this code, so the queue run
