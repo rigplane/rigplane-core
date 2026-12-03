@@ -112,6 +112,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+          # Persistent gate runners retain sparse checkout config. Isolate it so
+          # other workflows' plain checkouts see the full tree.
+          path: .gate-script
           sparse-checkout: |
             .github/scripts/agent-review-gate.js
             .github/scripts/codex-review-gate.js
@@ -142,7 +145,7 @@ jobs:
                 issue_number: pull_number,
                 per_page: 100,
               });
-              const parserPath = `${process.env.GITHUB_WORKSPACE}/.github/scripts/agent-review-gate.js`;
+              const parserPath = `${process.env.GITHUB_WORKSPACE}/.gate-script/.github/scripts/agent-review-gate.js`;
               const {evaluateReviewGate} = require(parserPath);
               result = evaluateReviewGate({
                 comments,
@@ -150,7 +153,7 @@ jobs:
                 committedAt: committed_at,
               });
               // Advisory Codex bot layer: the module is shared verbatim with rigplane-pro.
-              const codexPath = `${process.env.GITHUB_WORKSPACE}/.github/scripts/codex-review-gate.js`;
+              const codexPath = `${process.env.GITHUB_WORKSPACE}/.gate-script/.github/scripts/codex-review-gate.js`;
               const {
                 codexReviewedHead,
                 readReviewThreads,
@@ -192,7 +195,7 @@ jobs:
             const target_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             let status;
             try {
-              const parserPath = `${process.env.GITHUB_WORKSPACE}/.github/scripts/agent-review-gate.js`;
+              const parserPath = `${process.env.GITHUB_WORKSPACE}/.gate-script/.github/scripts/agent-review-gate.js`;
               const {buildCommitStatus} = require(parserPath);
               status = buildCommitStatus({
                 owner,
@@ -207,7 +210,7 @@ jobs:
               // with the Codex verdict.
               if (status.description !== 'Agent Review Gate evaluation failed closed.') {
                 const {buildCodexVerdict} = require(
-                  `${process.env.GITHUB_WORKSPACE}/.github/scripts/codex-review-gate.js`,
+                  `${process.env.GITHUB_WORKSPACE}/.gate-script/.github/scripts/codex-review-gate.js`,
                 );
                 const verdict = buildCodexVerdict({
                   ...codexParts,
