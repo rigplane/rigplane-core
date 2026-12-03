@@ -1770,7 +1770,9 @@ class TestRunErrorHandling:
         assert data["default_channels"] == 2
 
     @pytest.mark.asyncio
-    async def test_run_audio_caps_with_stats_connects(self, capsys, monkeypatch) -> None:
+    async def test_run_audio_caps_with_stats_connects(
+        self, capsys, monkeypatch
+    ) -> None:
         args = Namespace(
             host="192.168.1.100",
             control_port=50001,
