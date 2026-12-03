@@ -2456,18 +2456,13 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
         "and the RadioPoller derivation requires vfo_readback "
         '"selected_unselected", which this profile does not carry'
     ),
-    "G7250": (
-        "Xiegu-dialect CI-V profile (MOR-4352): same shape as the X6200 — "
-        "no transmit-frequency read is declared and vfo_readback is not "
-        '"selected_unselected"'
-    ),
 }
 
 
 def _declared_tx_target_source(profile: Any) -> str | None:
     """Name the mechanism that produces ``global.tx_state.tx_target``, if any."""
 
-    if profile.vfo_readback == "selected_unselected":
+    if profile.has_civ_ab_readback:
         return "RadioPoller selected/unselected derivation (MOR-1496)"
     acquisition = profile.state_acquisition
     if acquisition is None:

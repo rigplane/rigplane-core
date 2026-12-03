@@ -826,9 +826,7 @@ def projected_vfo_capability_tags(
     if (
         isinstance(getattr(radio, "profile", None), RadioProfile)
         and isinstance(radio, RelativeVfoFrequencyWritable)
-        and profile.receiver_count == 1
-        and profile.vfo_scheme == "ab"
-        and profile.vfo_readback == "selected_unselected"
+        and profile.has_civ_ab_readback
         and cmd_map is not None
         and all(
             cmd_map.has(key)

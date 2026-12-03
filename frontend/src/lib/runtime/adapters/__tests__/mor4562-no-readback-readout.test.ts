@@ -34,4 +34,27 @@ describe('G7250 snapshot (ab scheme, vfoReadback none)', () => {
     const view = toRadioViewModel(G7250_STATE, G7250_CAPABILITIES);
     expect(view!.vfos.every((vfo) => !/\b[AB]$/.test(vfo.label))).toBe(true);
   });
+
+  it('absolute frequency readback does not establish which slot is selected', () => {
+    const caps = { ...G7250_CAPABILITIES, vfoReadback: 'absolute' as const };
+    const view = toRadioViewModel(G7250_STATE, caps)!;
+    expect(view.vfos.every((vfo) => !vfo.isActive)).toBe(true);
+  });
+
+  it('publishes B as current after a confirmed selection with absolute slots', () => {
+    const caps = { ...G7250_CAPABILITIES, vfoReadback: 'absolute' as const };
+    const state = structuredClone(G7250_STATE);
+    state.main!.activeSlot = 'B';
+    state.main!.freqHz = 14_244_000;
+    state.main!.vfoA = { freqHz: 7_278_000, mode: 'LSB', filterNum: 1, dataMode: 0 };
+    state.main!.vfoB = { freqHz: 14_244_000, mode: 'LSB', filterNum: 1, dataMode: 0 };
+    for (const path of ['main.activeSlot', 'main.vfoA.freqHz', 'main.vfoB.freqHz', 'main.vfoB.mode', 'main.vfoB.filterNum']) {
+      state.fieldStatus![path] = { ...state.fieldStatus!['main.freqHz'], storePath: path };
+    }
+    const view = toRadioViewModel(state, caps)!;
+    const active = view.vfos.filter((vfo) => vfo.isActive);
+    expect(active).toHaveLength(1);
+    expect(active[0].slot).toEqual({ kind: 'slotted', id: 'B' });
+    expect(active[0].display!.frequencyHz).toMatchObject({ state: 'current', value: 14_244_000 });
+  });
 });

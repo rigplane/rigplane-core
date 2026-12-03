@@ -455,7 +455,11 @@ async def project_state(
 
     modulation = _project_modulation(store, fallback_modulation)
     data_a = _project_data(store)
-    if relative_b is not None and _store_first(store, _MODE_B_PATHS) is None:
+    if (
+        relative_b is not None
+        and relative_b.mode is not None
+        and _store_first(store, _MODE_B_PATHS) is None
+    ):
         # No published B mode: complete the tuple from the relative-VFO
         # readback instead of defaulting to A's modulation with DATA zero
         # (single-receiver profiles would otherwise refuse split DIGU keys

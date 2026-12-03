@@ -3378,6 +3378,8 @@ class RigctldHandler:
             unselected = await read_relative_vfo(selected=False)
         except CommandError:
             return _err(HamlibError.ENAVAIL)
+        if unselected.mode is None:
+            return _err(HamlibError.ENAVAIL)
         mode_str = self._profile_mode_name(unselected.mode)
         if unselected.data_mode:
             mode_str = HAMLIB_PACKET_MODES.get(mode_str, mode_str)

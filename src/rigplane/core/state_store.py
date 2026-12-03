@@ -533,10 +533,11 @@ class StateStore:
         generation: int,
         max_age: float,
         coherence_window: float,
+        require_mode: bool = True,
     ) -> None:
         """Enable generation-scoped retention for Selected/Unselected tuples.
 
-        A complete frequency+mode base is required before relative fields enter
+        The required frequency (and, by default, mode) base must arrive before fields enter
         the canonical store. After that bootstrap, each same-generation leaf is
         authoritative immediately; a complete coherent mandatory refresh is
         required only to advance the common finite expiry deadline.
@@ -573,7 +574,9 @@ class StateStore:
         self._relative_vfo_retention = _RelativeVfoRetention(
             generation=generation,
             required_paths=frozenset(
-                path for path in paths if path.name in {"freq_hz", "mode"}
+                path
+                for path in paths
+                if path.name in ({"freq_hz", "mode"} if require_mode else {"freq_hz"})
             ),
             paths=paths,
             max_age=float(max_age),
@@ -701,6 +704,10 @@ class StateStore:
                 return self._merge_changesets(changesets)
             retention.expires_at = max(required_times) + retention.max_age
             for path in retention.paths:
+                if path not in retention.required_paths and not any(
+                    required.name == "mode" for required in retention.required_paths
+                ):
+                    continue
                 entry = self._entries.get(path)
                 if entry is not None:
                     entry.max_age = retention.expires_at - entry.last_observed_monotonic

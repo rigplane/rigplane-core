@@ -1081,10 +1081,22 @@ describe('coherent RF passband display', () => {
     status(input, 'active', { observed: false }); expect(project(input).display.state).toBe('unknown');
   });
 
-  it('does not fabricate an absolute slot from relative selected/unselected readback', () => {
-    const input = fixture(); slotted(input); editCapabilities(input, (c) => { c.vfoReadback = 'selected_unselected'; });
+  it.each(['selected_unselected', 'absolute'] as const)('requires selection proof with %s readback', (readback) => {
+    const input = fixture(); slotted(input); editCapabilities(input, (c) => { c.vfoReadback = readback; });
     status(input, 'main.activeSlot', { observed: false });
     expect(project(input).display.state).toBe('unknown');
+  });
+
+  it('uses B passband after confirmed selection on an absolute CI-V A/B profile', () => {
+    const input = fixture(); slotted(input);
+    editCapabilities(input, (c) => { c.vfoReadback = 'absolute'; });
+    edit(input, (s) => {
+      s.main!.activeSlot = 'B';
+      s.main!.vfoB = { ...s.main!.vfoA! };
+      s.main!.vfoA!.freqHz = 7_278_000;
+    });
+    input.selection = { receiver: 'MAIN', slot: 'B' };
+    expect(project(input).display.state).toBe('current');
   });
 
   it.each(['freqHz', 'mode', 'filter'])('denies strict alias disagreement for %s', (field) => {

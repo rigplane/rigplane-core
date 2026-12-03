@@ -940,6 +940,16 @@ class RadioProfile:
             return None
         return non_zero[0]
 
+    @property
+    def has_civ_ab_readback(self) -> bool:
+        """Whether CI-V slot readbacks can serve one receiver's A/B pair."""
+        return (
+            self.protocol_type == "civ"
+            and self.receiver_count == 1
+            and self.vfo_scheme == "ab"
+            and self.vfo_readback in {"selected_unselected", "absolute"}
+        )
+
     def supports_command(self, command_name: str) -> bool:
         """Whether ``command_name`` is declared (with bytes or a CAT
         template) by this profile.

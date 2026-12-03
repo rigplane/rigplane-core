@@ -3072,8 +3072,7 @@ class CivRuntime:
 
         if (
             frame.command in (0x25, 0x26)
-            and getattr(self._host._profile, "vfo_readback", "none")
-            == "selected_unselected"
+            and self._host._profile.has_civ_ab_readback
             and getattr(self._host, "_relative_vfo_observations_suspended", False)
             is True
         ):
@@ -3141,6 +3140,38 @@ class CivRuntime:
                         )
                     )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
+            if (
+                self._host._profile.has_civ_ab_readback
+                and self._host._profile.vfo_readback == "absolute"
+            ):
+                slot = "B" if frame.data[0] else "A"
+                frequency = bcd_decode(frame.data[1:6])
+                observations.append(
+                    self._observation(
+                        FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz"),
+                        frequency,
+                        frame=frame,
+                    )
+                )
+                try:
+                    binding = self._host._state_store.field(FieldPath.active_slot("0"))
+                except KeyError:
+                    return tuple(observations)
+                if binding.freshness is FreshnessState.FRESH and binding.value in {
+                    "A",
+                    "B",
+                }:
+                    builder = (
+                        FieldPath.active
+                        if binding.value == slot
+                        else FieldPath.unselected
+                    )
+                    observations.append(
+                        self._observation(
+                            builder("0", "freq_mode", "freq_hz"), frequency, frame=frame
+                        )
+                    )
+                return tuple(observations)
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
@@ -3163,6 +3194,12 @@ class CivRuntime:
                 )
             )
         elif frame.command == 0x26 and len(frame.data) >= 2 and frame.data[0] in (0, 1):
+            if (
+                self._host._profile.has_civ_ab_readback
+                and self._host._profile.vfo_readback == "absolute"
+            ):
+                # The absolute frequency contract does not establish 0x26 addressing.
+                return ()
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
@@ -4314,6 +4351,21 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
+            if (
+                self._host._profile.has_civ_ab_readback
+                and self._host._profile.vfo_readback == "absolute"
+            ):
+                attr = "vfo_b" if frame.data[0] else "vfo_a"
+                main = rs.receiver("MAIN")
+                setattr(
+                    main,
+                    attr,
+                    _replace_dataclass(
+                        getattr(main, attr), freq_hz=bcd_decode(frame.data[1:6])
+                    ),
+                )
+                return
+
             rcvr_byte = frame.data[0]
             if (
                 getattr(self._host._profile, "split_tx_target", "none")
@@ -4343,6 +4395,11 @@ class CivRuntime:
     ) -> None:
         # cmd 0x26: dual-RX mode by receiver ID + optional data_mode + filter
         # (selector 00/01 only).
+        if (
+            self._host._profile.has_civ_ab_readback
+            and self._host._profile.vfo_readback == "absolute"
+        ):
+            return
         if len(frame.data) >= 2 and frame.data[0] in (0, 1):
             rcvr_byte = frame.data[0]
             if (

@@ -614,12 +614,13 @@ class RadioPoller:
         self._fast_interval: float = (
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
-        if self._profile.vfo_readback == "selected_unselected":
+        if self._profile.has_civ_ab_readback:
             retention_age, coherence_window = self._relative_vfo_retention_policy()
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
                 max_age=retention_age,
                 coherence_window=coherence_window,
+                require_mode=self._profile.vfo_readback != "absolute",
             )
         if self._acquisition_executor is None:
             raw_executor = getattr(radio, "__dict__", {}).get("_acquisition_executor")
@@ -2728,7 +2729,7 @@ class RadioPoller:
                     self._refuse_unsupported_receiver(
                         receiver, operation="select_vfo_slot"
                     )
-                    if self._profile.vfo_readback == "selected_unselected":
+                    if self._profile.has_civ_ab_readback:
                         await self._select_and_bind_vfo_slot(
                             slot,
                             receiver=receiver,
@@ -3730,7 +3731,7 @@ class RadioPoller:
         elif (
             self._profile.receiver_count != 1
             or self._profile.vfo_scheme != "ab"
-            or self._profile.vfo_readback != "selected_unselected"
+            or not self._profile.has_civ_ab_readback
         ):
             reason = "inapplicable_profile"
         else:
@@ -3836,7 +3837,7 @@ class RadioPoller:
                 FieldPath.unselected(receiver_id, "freq_mode", name)
                 for name in self._relative_vfo_fields()
             )
-            if self._profile.vfo_readback == "selected_unselected":
+            if self._profile.has_civ_ab_readback:
                 paths.extend(
                     FieldPath.active(receiver_id, "freq_mode", name)
                     for name in self._relative_vfo_fields()
@@ -3889,8 +3890,7 @@ class RadioPoller:
         each input is re-checked on every call, so the result's freshness is
         only ever as good as its weakest input.
 
-        Only radios that can never passively report VFO identity
-        (``vfo_readback == "selected_unselected"``) get a derivation; other
+        Only one-receiver CI-V A/B readback profiles get this derivation; other
         CI-V VFO schemes stay ``unsupported`` here rather than guess at
         unvalidated split semantics. MAIN/SUB-only radios whose profile
         declares the radio's own transmit-frequency read (CI-V 1C 03,
@@ -3898,7 +3898,7 @@ class RadioPoller:
         reply through the CI-V observation path instead, so this derivation
         never runs — and must never write — for them.
         """
-        if self._profile.vfo_readback != "selected_unselected":
+        if not self._profile.has_civ_ab_readback:
             return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
@@ -3991,15 +3991,14 @@ class RadioPoller:
         # publishes through the CI-V observation path instead, and this
         # method must not become a second writer for it: only a profile
         # that declares the native ``get_tx_target`` source keeps the
-        # early return. Any other radio without the selected_unselected
-        # readback (G7250; Yaesu profiles meet this poller only in tests)
+        # early return. Any other radio without CI-V A/B readback
+        # (Yaesu profiles meet this poller only in tests)
         # has no tx_target source visible here, so it falls through and
         # publishes ``_compute_tx_target()``'s sticky ``unsupported`` —
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).
-        if (
-            self._profile.vfo_readback != "selected_unselected"
-            and self._profile.supports_command("get_tx_target")
+        if not self._profile.has_civ_ab_readback and self._profile.supports_command(
+            "get_tx_target"
         ):
             return
 
@@ -4118,7 +4117,8 @@ class RadioPoller:
                         if relative_slot == "selected"
                         else FieldPath.unselected(receiver_id, "freq_mode", name)
                     )
-                    apply(relative_path, value)
+                    if value is not None:
+                        apply(relative_path, value)
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )
