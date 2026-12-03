@@ -175,7 +175,7 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // halves run on build pools (MOR-4214), not on the 2 GiB gate pool.
 // MOR-4373: each half additionally has a sharded matrix tier —
 // `quick-python-tests (1)`..`(7)` beside quick-python and
-// `quick-frontend-e2e (visual|guards|journey-N)` beside quick-frontend
+// `quick-frontend-e2e (visual|journey-N)` beside quick-frontend
 // (MOR-4685: the journey leg is itself QUICK_JOURNEY_SHARDS
 // `playwright --shard=i/n` legs). A
 // matrix job whose job-level `if` is false collapses to exactly ONE entry
@@ -186,7 +186,7 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // suite tier, because the base core route also covers unknown roots whose
 // runs legitimately skip it — the aggregator's own selection check is what
 // fails a skipped selected tier there.
-// Owner direction 2026-11-20: quick-frontend, the guards/journey e2e legs
+// Owner direction 2026-11-20: quick-frontend, the journey e2e legs
 // and the python halves request the arch-neutral build set, so any build
 // runner (ARM64 or X64) may serve them. A job's `labels` field is the
 // REQUESTED runs-on set, not the runner's architecture, so the rules below
@@ -214,7 +214,7 @@ const PYTHON_TEST_LEGS = Object.freeze([
   'quick-python-tests (6)',
   'quick-python-tests (7)',
 ]);
-const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (guards)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
+const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
 // Neutral or ARM64 build request (the pre-2026-11-20 frontend shape) is
 // valid; an X64 request on a frontend worker is not.
