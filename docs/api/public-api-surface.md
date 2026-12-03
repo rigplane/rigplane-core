@@ -408,6 +408,8 @@ without a major version.
   `audio.usb_driver.UsbAudioDriver` (and similar audio-stream primitives)
 - Audio pipeline types: `AudioPacket`, `AudioState`, `AudioStats`,
   `AudioStream`, `JitterBuffer`, `AUDIO_HEADER_SIZE`
+- WebRTC audio: `WebRtcAudioSender`, the binary writer for a lossy audio
+  data channel, available via `from rigplane import WebRtcAudioSender`.
 - WebRTC wire contracts for an out-of-process offerer or station agent
   (MOR-272). **Provisional until Pro ships remote access:** names and
   shapes may still change in a minor release without a deprecation cycle;

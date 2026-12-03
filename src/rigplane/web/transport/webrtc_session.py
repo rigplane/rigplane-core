@@ -123,6 +123,7 @@ class _Session:
         now: Callable[[], float] = time.time,
     ) -> None:
         self.pc = pc
+        self.channels: set[RTCDataChannel] = set()
         self.correlation_id = correlation_id
         self.ever_connected = False
         self._server = server
@@ -150,6 +151,22 @@ class _Session:
         # The split-kind half (scope/audio) waiting for its partner, at most
         # ONE per (kind, carriage); it already queues its frames.
         self.unpaired: dict[tuple[str, str], WebRtcDataChannelConnection] = {}
+
+    async def log_channel_buffers(self, session_id: str) -> None:
+        while True:
+            await asyncio.sleep(1)
+            if self.pc.connectionState != "connected":
+                continue
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "WebRTC session %s channel buffered bytes (label, stream id, bytes): %s",
+                    session_id,
+                    sorted(
+                        (channel.label, channel.id, channel.bufferedAmount)
+                        for channel in self.channels
+                        if channel.id is not None
+                    ),
+                )
 
     async def close(
         self, reason: WebRtcSessionEndReason = WebRtcSessionEndReason.CLOSE_REQUESTED
@@ -361,6 +378,11 @@ class WebRtcSessionManager:
             await self._drop(session_id, WebRtcSessionEndReason.NEGOTIATION_FAILED)
             raise WebRtcSessionError("Failed to generate SDP answer.")
 
+        if self._sessions.get(session_id) is session:
+            sample_task = asyncio.create_task(session.log_channel_buffers(session_id))
+            session.tasks.add(sample_task)
+            sample_task.add_done_callback(session.tasks.discard)
+
         logger.info("WebRTC session %s negotiated (answer generated)", session_id)
         return WebRtcAnswer(
             session_id=session_id, sdp=local_desc.sdp, type=local_desc.type
@@ -542,6 +564,11 @@ class WebRtcSessionManager:
         ):
             channel.close()
             return
+        # ``channels`` is debug-only buffer observability: tolerate channel
+        # doubles that are not hashable instead of breaking dispatch.
+        with contextlib.suppress(TypeError):
+            session.channels.add(channel)
+        channel.on("close", lambda: session.channels.discard(channel))  # type: ignore[no-untyped-call]
         if spec.carries == "all":
             conn = WebRtcDataChannelConnection(channel, session.pc)
         else:
