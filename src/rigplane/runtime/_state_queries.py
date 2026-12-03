@@ -32,6 +32,8 @@ from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.profiles import RadioProfile
 
+from .callable_support import _absolute_vfo_frequency_readback
+
 _RECEIVER_IDS = {"0": 0, "main": 0, "1": 1, "sub": 1}
 _RECEIVER_TOGGLE_GETTERS = {
     "dcd": "get_s_meter_sql_status",
@@ -282,6 +284,17 @@ def acquisition_query_resolver_for_profile(
 
     def resolve_freq_mode(path: FieldPath, receiver: int) -> AcquisitionQuery | None:
         slot = None if path.slot is None else path.slot.value
+        if _absolute_vfo_frequency_readback(profile):
+            if path.name == "freq_hz":
+                if slot in {"active", None}:
+                    return from_getter("get_freq")
+                if slot in {"A", "B"}:
+                    return from_getter(
+                        "get_selected_freq" if slot == "A" else "get_unselected_freq"
+                    )
+                return None
+            if slot == "unselected":
+                return None
         if slot in {"A", "B"} or (slot == "unselected" and receiver != 0):
             return None
         selected = receiver == 0 and slot != "unselected"

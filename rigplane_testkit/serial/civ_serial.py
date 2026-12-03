@@ -105,7 +105,8 @@ from pathlib import Path
 from typing import Any
 
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
-from rigplane.profiles import resolve_radio_profile
+from rigplane.profiles import RadioProfile, resolve_radio_profile
+from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
 from rigplane.profiles.rig_loader import load_rig
 from rigplane.types import CivFrame, bcd_decode, bcd_encode
 
@@ -283,6 +284,7 @@ class CivSerialFake:
             if value is not None and not 0.0 <= value < float("inf"):
                 raise ValueError(f"{name} must be a finite number >= 0: {value!r}")
         profile = resolve_radio_profile(model=model)
+        self._profile: RadioProfile = profile
         self._model = profile.model
         self._civ_addr = civ_addr if civ_addr is not None else profile.civ_addr
         # A dual-receiver profile's radio reports its selection (07 D2);
@@ -322,6 +324,12 @@ class CivSerialFake:
         else:
             self.echo = True
         self._frequency_hz = frequency_hz
+        self._absolute_vfo_frequencies = (
+            {0: frequency_hz, 1: frequency_hz}
+            if _absolute_vfo_frequency_readback(profile)
+            else None
+        )
+        self._selected_vfo = 0
         self._mode = mode
         self._data_mode = 0
         self._filter_width = filter_width
@@ -499,6 +507,12 @@ class CivSerialFake:
     @frequency_hz.setter
     def frequency_hz(self, value: int) -> None:
         self._frequency_hz = int(value)
+        if self._absolute_vfo_frequencies is not None:
+            self._absolute_vfo_frequencies[self._selected_vfo] = self._frequency_hz
+
+    @property
+    def profile(self) -> RadioProfile:
+        return self._profile
 
     @property
     def mode(self) -> int:
@@ -852,6 +866,29 @@ class CivSerialFake:
                 _CMD_FREQ_GET,
                 data=bcd_encode(self._frequency_hz),
             )
+        if self._absolute_vfo_frequencies is not None:
+            if cmd == _CMD_VFO and parsed.data in (b"\x00", b"\x01"):
+                self._selected_vfo = parsed.data[0]
+                self._frequency_hz = self._absolute_vfo_frequencies[self._selected_vfo]
+                return self._ack()
+            if cmd == _CMD_FREQ_SET:
+                return None
+            if cmd == _CMD_SEL_FREQ_GET:
+                if len(parsed.data) not in (1, 6) or parsed.data[0] not in (0, 1):
+                    return self._nak()
+                selector = parsed.data[0]
+                if len(parsed.data) == 6:
+                    self._absolute_vfo_frequencies[selector] = bcd_decode(parsed.data[1:])
+                    self._frequency_hz = self._absolute_vfo_frequencies[self._selected_vfo]
+                    return self._ack()
+                return build_civ_frame(
+                    CONTROLLER_ADDR,
+                    self._civ_addr,
+                    cmd,
+                    data=parsed.data + bcd_encode(self._absolute_vfo_frequencies[selector]),
+                )
+            if cmd == _CMD_SEL_MODE and parsed.data[:1] == b"\x01":
+                return self._nak()
         if cmd == _CMD_SEL_FREQ_GET and parsed.data == b"\x00":
             return build_civ_frame(
                 CONTROLLER_ADDR,

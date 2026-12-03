@@ -106,6 +106,7 @@ from ..core.radio_protocol import (
     ManagedTxApi,
     RelativeVfoFrequencyWritable,
     RelativeVfoReadbackCapable,
+    RelativeVfoState,
 )
 from ..core.radio_transport import RadioTransport, control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder
@@ -119,6 +120,7 @@ from ..core.tx_target import (
 )
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
+from ..runtime.callable_support import _absolute_vfo_frequency_readback
 from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
@@ -616,10 +618,18 @@ class RadioPoller:
         )
         if self._profile.vfo_readback == "selected_unselected":
             retention_age, coherence_window = self._relative_vfo_retention_policy()
+            absolute = _absolute_vfo_frequency_readback(self._profile)
+            if absolute:
+                acquisition = self._profile.state_acquisition
+                assert acquisition is not None
+                retention_age = coherence_window = (
+                    acquisition.default_policy.freshness_ttl_seconds
+                )
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
                 max_age=retention_age,
                 coherence_window=coherence_window,
+                absolute_frequencies=absolute,
             )
         if self._acquisition_executor is None:
             raw_executor = getattr(radio, "__dict__", {}).get("_acquisition_executor")
@@ -1469,6 +1479,11 @@ class RadioPoller:
             paths = (
                 *(path for path in paths if self._requestable(scheduler, path)),
                 *self._geometry_readback_paths(scheduler, receiver_id),
+                *(
+                    (FieldPath.active(receiver_id, "freq_mode", "mode"),)
+                    if _absolute_vfo_frequency_readback(self._profile)
+                    else ()
+                ),
             )
         if type(cmd) is SetMode and CAP_FILTER_WIDTH in self._caps:
             filter_width = FieldPath.active(
@@ -3836,7 +3851,10 @@ class RadioPoller:
                 FieldPath.unselected(receiver_id, "freq_mode", name)
                 for name in self._relative_vfo_fields()
             )
-            if self._profile.vfo_readback == "selected_unselected":
+            if (
+                self._profile.vfo_readback == "selected_unselected"
+                and not _absolute_vfo_frequency_readback(self._profile)
+            ):
                 paths.extend(
                     FieldPath.active(receiver_id, "freq_mode", name)
                     for name in self._relative_vfo_fields()
@@ -3846,6 +3864,10 @@ class RadioPoller:
             self._on_state_event("vfo_identity_reset", {})
 
     def _discard_vfo_identity(self, receiver: int) -> None:
+        if _absolute_vfo_frequency_readback(self._profile):
+            self._state_store.reset_relative_vfo_retention(
+                generation=self._provider_generation()
+            )
         self._state_store.discard(self._vfo_identity_paths(receiver))
 
     def _tx_target_receiver(self) -> tuple[int, TxReceiver]:
@@ -3898,7 +3920,10 @@ class RadioPoller:
         reply through the CI-V observation path instead, so this derivation
         never runs — and must never write — for them.
         """
-        if self._profile.vfo_readback != "selected_unselected":
+        if (
+            self._profile.vfo_readback != "selected_unselected"
+            or _absolute_vfo_frequency_readback(self._profile)
+        ):
             return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
@@ -4092,25 +4117,29 @@ class RadioPoller:
             if self._radio_state is not None:
                 self._radio_state.receiver(active_name).active_slot = slot
 
-            if not isinstance(self._radio, RelativeVfoReadbackCapable):
-                raise CommandError("provider lacks relative VFO readback")
-            selected = await self._radio.read_relative_vfo(selected=True)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
-            unselected = await self._radio.read_relative_vfo(selected=False)
+            absolute = _absolute_vfo_frequency_readback(self._profile)
+            states: tuple[tuple[RelativeVfoState, str], ...]
+            if absolute:
+                await self._radio.get_freq(receiver=receiver, bypass_cache=True)
+                states = ()
+            else:
+                if not isinstance(self._radio, RelativeVfoReadbackCapable):
+                    raise CommandError("provider lacks relative VFO readback")
+                selected = await self._radio.read_relative_vfo(selected=True)
+                if (
+                    generation != self._vfo_binding_generation
+                    or provider_generation != self._provider_generation()
+                ):
+                    return
+                unselected = await self._radio.read_relative_vfo(selected=False)
+                states = ((selected, "selected"), (unselected, "unselected"))
             if (
                 generation != self._vfo_binding_generation
                 or provider_generation != self._provider_generation()
             ):
                 return
             receiver_id = str(receiver)
-            for state, relative_slot in (
-                (selected, "selected"),
-                (unselected, "unselected"),
-            ):
+            for state, relative_slot in states:
                 for name in self._relative_vfo_fields():
                     value = getattr(state, name)
                     relative_path = (
@@ -4131,11 +4160,14 @@ class RadioPoller:
             if self._on_state_event:
                 self._on_state_event("vfo_changed", {"vfo": slot, "receiver": receiver})
         except BaseException:
-            # After ACK the target remains known even if passive readback fails.
+            # Relative providers keep their ACK binding on passive read failure.
             if (
                 generation == self._vfo_binding_generation
                 and provider_generation == self._provider_generation()
-                and not selection_confirmed
+                and (
+                    not selection_confirmed
+                    or _absolute_vfo_frequency_readback(self._profile)
+                )
             ):
                 self._discard_vfo_identity(receiver)
             raise

@@ -54,6 +54,8 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,15 +67,26 @@ from rigplane.commands import (
     _level_bcd_decode,
     _level_bcd_encode,
     build_civ_frame,
+    parse_civ_frame,
 )
 from rigplane.core import serial_open
-from rigplane.core.types import bcd_decode, bcd_encode
+from rigplane.core.exceptions import CommandError, StaleBeforeWireError
+from rigplane.core.radio_state import RadioState
+from rigplane.core.state_store import FreshnessClock, FreshnessState, StateStore
+from rigplane.profiles import get_radio_profile
+from rigplane.runtime._civ_rx import CivRuntime
+from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
+from rigplane.runtime.callable_support import (
+    _absolute_vfo_frequency_readback,
+    supports_callable,
+)
+from rigplane.core.types import bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
     SourceMetadata,
 )
-from rigplane.web.radio_poller import RadioPoller
+from rigplane.web.radio_poller import RadioPoller, SelectVfo
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.serial import CivSerialFake
 from test_web_server import _addr, _http_get
@@ -183,23 +196,6 @@ class _G7250OperatorFake(CivSerialFake):
                     sub=parsed.sub,
                     data=data,
                 )
-            # Frequency SET the profile now uses: `25 00` + 5 BCD bytes
-            # stores the frequency (the radio applies it and answers FB,
-            # like the real radio on serial — reference Table 1-1 — and
-            # over LAN, where bare `05` is only echoed, never applied).
-            # 0x25 carries no sub-command byte, so the 00 selector rides in
-            # the payload: the SET has 6 payload bytes, the bare `25 00`
-            # GET has 1 and falls through to the shared fake, which answers
-            # it from frequency_hz — as does `03`. `05` is deliberately
-            # unhandled here: whatever the shared fake does with it stands.
-            if (
-                parsed.command == 0x25
-                and parsed.sub is None
-                and len(parsed.data) == 6
-                and parsed.data[:1] == b"\x00"
-            ):
-                self.frequency_hz = bcd_decode(parsed.data[1:])
-                return self._ack()
         return super()._answer(parsed, connection, frame)
 
 
@@ -237,6 +233,8 @@ async def _station(
             max_age=60,
         )
     )
+    await radio.get_mode()
+    await poller._execute(SelectVfo("A"))
     web._server = await asyncio.start_server(web._accept_client, "127.0.0.1", 0)
     entries: list[Any] = []
     executed = asyncio.Event()
@@ -307,7 +305,10 @@ def _single_set(fake: CivSerialFake, command: int, sub: int | None) -> Any:
     writes = [
         frame
         for frame in fake.commands
-        if frame.command == command and frame.sub == sub and frame.data
+        if frame.command == command
+        and frame.sub == sub
+        and frame.data
+        and (command != 0x25 or len(frame.data) == 6)
     ]
     assert len(writes) == 1, (
         f"expected exactly one SET for {command:#04x}/{sub}, "
@@ -608,3 +609,281 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         await poller._send_query()
         state = await _wait_served(host, port, ("main", "freqHz"), 7_280_000)
         assert state["main"]["freqHz"] == 7_280_000
+
+
+_ACTIVE = FieldPath.active("0", "freq_mode", "freq_hz")
+_MODE = FieldPath.active("0", "freq_mode", "mode")
+_BINDING = FieldPath.active_slot("0")
+_OTHER = FieldPath.unselected("0", "freq_mode", "freq_hz")
+_A, _B = (
+    FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz") for slot in ("A", "B")
+)
+
+
+def _sample(store, path, value, at=100.0):
+    return Observation(
+        path=path,
+        value=value,
+        source=SourceMetadata(source="poll_response", provider="icom_civ"),
+        timestamp_monotonic=at,
+        provider_generation=store.provider_generation,
+        max_age=2.0,
+    )
+
+
+def _tuple(store, operating=7_100_000, a=7_100_000, b=14_200_000, at=100.0):
+    store.apply_relative_vfo_observations(
+        tuple(
+            _sample(store, path, value, at)
+            for path, value in ((_ACTIVE, operating), (_A, a), (_B, b))
+        ),
+        generation=store.provider_generation,
+    )
+
+
+@pytest.fixture
+def normalized_store():
+    store = StateStore(freshness_clock=FreshnessClock(start=100.0))
+    store.configure_relative_vfo_retention(
+        generation=store.provider_generation,
+        max_age=2.0,
+        coherence_window=0.5,
+        absolute_frequencies=True,
+    )
+    return store
+
+
+@pytest.mark.parametrize("known", [None, "A", "B"])
+def test_equal_frequency_identity_is_bounded(normalized_store, known):
+    store = normalized_store
+    store.apply(_sample(store, _MODE, "LSB"))
+    if known:
+        store.apply(_sample(store, _BINDING, known))
+    for at in (100.0, 101.0):
+        _tuple(store, b=7_100_000, at=at)
+        if known:
+            assert store.field(_BINDING).value == known
+            assert store.field(_BINDING).last_observed_monotonic == 100.0
+        else:
+            with pytest.raises(KeyError):
+                store.field(_BINDING)
+    _tuple(store, b=7_100_000, at=102.1)
+    with pytest.raises(KeyError):
+        store.field(_BINDING)
+    assert store.field(_ACTIVE).value == 7_100_000
+    assert store.field(_MODE).value == "LSB"
+
+
+@pytest.mark.parametrize("selected", ["A", "B"])
+def test_unique_match_and_partial_retune(normalized_store, selected):
+    store = normalized_store
+    frequency = 7_100_000 if selected == "A" else 14_200_000
+    _tuple(store, operating=frequency)
+    assert store.field(_BINDING).value == selected
+    assert store.field(_OTHER).value == (14_200_000 if selected == "A" else 7_100_000)
+    slot = _A if selected == "A" else _B
+    store.apply(_sample(store, slot, frequency + 1000, at=100.1))
+    with pytest.raises(KeyError):
+        store.field(_BINDING)
+    assert store.retained_vfo_slot == selected
+    assert store.field(_ACTIVE).value == frequency
+    store.apply(_sample(store, _ACTIVE, frequency + 1000, at=100.2))
+    store.apply(
+        _sample(
+            store,
+            _B if selected == "A" else _A,
+            14_200_000 if selected == "A" else 7_100_000,
+            at=100.3,
+        )
+    )
+    assert store.field(_BINDING).value == selected
+
+
+@pytest.mark.parametrize("reset", ["contradiction", "expiry", "reconnect", "selection"])
+def test_identity_reset_keeps_shared_mode(normalized_store, reset):
+    store = normalized_store
+    store.apply(_sample(store, _MODE, "LSB"))
+    _tuple(store)
+    if reset == "contradiction":
+        _tuple(store, operating=10_000_000, at=100.1)
+    elif reset == "expiry":
+        store.mark_stale_due(now=102.1)
+        assert store.field(_BINDING).freshness is FreshnessState.STALE
+    elif reset == "reconnect":
+        old = _sample(store, _BINDING, "B")
+        store.begin_provider_generation()
+        store.apply(old)
+        store.apply(_sample(store, _MODE, "LSB", at=100.1))
+    else:
+        store.reset_relative_vfo_retention(generation=store.provider_generation)
+    _tuple(store, b=7_100_000, at=102.2 if reset == "expiry" else 100.2)
+    with pytest.raises(KeyError):
+        store.field(_BINDING)
+    assert store.field(_ACTIVE).value == 7_100_000
+    assert store.field(_MODE).value == "LSB"
+    with pytest.raises(KeyError):
+        store.field(FieldPath.vfo_slot("0", "A", "freq_mode", "mode"))
+
+
+def test_retention_attachment_is_idempotent(normalized_store):
+    store = normalized_store
+    _tuple(store)
+    before = store.snapshot()
+    store.configure_relative_vfo_retention(
+        generation=store.provider_generation,
+        max_age=2.0,
+        coherence_window=0.5,
+        absolute_frequencies=True,
+    )
+    assert store.snapshot().state_revision == before.state_revision
+    assert store.field(_BINDING).value == "A"
+
+
+@pytest.mark.parametrize(
+    "model", ["G7250", "IC-705", "IC-7300", "IC-7610", "FT-991A"]
+)
+def test_frequency_policy_and_queries_are_profile_data(model):
+    profile = get_radio_profile(model)
+    assert _absolute_vfo_frequency_readback(profile) is (model == "G7250")
+    if model == "G7250":
+        profile = replace(profile, model="unrelated name")
+        assert _absolute_vfo_frequency_readback(profile)
+    if model not in {"G7250", "IC-705", "IC-7300"}:
+        return
+    resolve = acquisition_query_resolver_for_profile(profile)
+    current = resolve(_ACTIVE)
+    assert current is not None
+    assert current.command == (0x03 if model == "G7250" else 0x25)
+    mode = resolve(_MODE)
+    assert mode is not None and (mode.command, mode.data) == (0x26, b"\x00")
+    for path, selector in ((_A, 0), (_B, 1)):
+        query = resolve(path)
+        if model == "G7250":
+            assert query is not None
+            assert (query.command, query.data) == (0x25, bytes([selector]))
+        else:
+            assert query is None
+    if model == "G7250":
+        assert resolve(_OTHER) is None
+        assert resolve(FieldPath.unselected("0", "freq_mode", "mode")) is None
+        assert supports_callable(profile, "write_relative_vfo_frequency")
+        assert not supports_callable(profile, "write_relative_vfo_mode")
+
+
+def test_runtime_constructor_needs_no_profile():
+    CivRuntime(SimpleNamespace())
+
+
+def test_decoder_separates_absolute_frequencies_from_shared_mode(normalized_store):
+    host = SimpleNamespace(
+        _profile=get_radio_profile("G7250"),
+        _state_store=normalized_store,
+        _radio_state=RadioState(),
+        _radio_addr=_CIV_ADDR,
+    )
+    runtime = CivRuntime(host)
+    for command, data, expected in (
+        (0x03, bcd_encode(7_100_000), _ACTIVE),
+        (0x25, b"\x00" + bcd_encode(7_100_000), _A),
+        (0x25, b"\x01" + bcd_encode(14_200_000), _B),
+        (0x26, b"\x00\x00\x00\x01", _MODE),
+    ):
+        frame = parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, _CIV_ADDR, command, data=data)
+        )
+        assert runtime._observations_from_frame(frame)[0].path == expected
+    frame = parse_civ_frame(
+        build_civ_frame(CONTROLLER_ADDR, _CIV_ADDR, 0x26, data=b"\x01\x00")
+    )
+    assert runtime._observations_from_frame(frame) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selected,target", [("A", "A"), ("A", "B"), ("B", "A"), ("B", "B")]
+)
+async def test_direct_writes_keep_slot_identity_and_shared_mode(
+    monkeypatch, selected, target
+):
+    async with _station(monkeypatch) as (web, radio, fake, _, _, poller):
+        assert fake.profile is not None
+        await radio.send_civ(0x25, data=b"\x01" + bcd_encode(14_200_000))
+        await poller._execute(SelectVfo(selected))
+        assert radio.state_store.field(_MODE).value == "LSB"
+        fake.commands.clear()
+        observed = await radio.write_relative_vfo_frequency(
+            7_250_000, selected=target == selected
+        )
+        assert observed == 7_250_000
+        assert await radio.get_vfo_slot() == selected
+        assert radio.state_store.field(_A if target == "A" else _B).value == observed
+        assert radio.state_store.field(_MODE).value == "LSB"
+        writes = [f for f in fake.commands if f.command == 0x25 and len(f.data) == 6]
+        assert len(writes) == 1
+        assert writes[0].data == bytes([target == "B"]) + bcd_encode(observed)
+        assert not any(f.command in (0x05, 0x07) for f in fake.commands)
+        state = await _http_state(*_addr(web))
+        assert state["main"]["activeSlot"] == selected
+        assert state["main"]["mode"] == "LSB"
+        poller.reset_vfo_session()
+        assert radio.state_store.field(_MODE).value == "LSB"
+        with pytest.raises(CommandError, match="selection is unknown"):
+            await radio.get_vfo_slot()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [CommandError("selection failed"), asyncio.CancelledError()]
+)
+async def test_failed_selection_withdraws_identity_without_losing_mode(
+    monkeypatch, failure
+):
+    async with _station(monkeypatch) as (_, radio, _, _, _, poller):
+        async def fail(*args, **kwargs):
+            raise failure
+
+        monkeypatch.setattr(radio, "_send_civ_expect", fail)
+        with pytest.raises(type(failure)):
+            await poller._execute(SelectVfo("B"))
+        with pytest.raises(KeyError):
+            radio.state_store.field(_BINDING)
+        assert radio.state_store.field(_MODE).value == "LSB"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence", ["selection", "provider"])
+async def test_frequency_set_checks_fences_at_wire_dispatch(monkeypatch, fence):
+    async with _station(monkeypatch) as (_, radio, fake, _, _, _):
+        send = radio.send_civ
+
+        async def move_before_set(command, sub=None, *, data=b"", **kwargs):
+            if command == 0x25 and len(data) == 6:
+                if fence == "provider":
+                    radio.state_store.begin_provider_generation()
+                else:
+                    with radio._vfo_selection_change():
+                        pass
+            return await send(command, sub, data=data, **kwargs)
+
+        monkeypatch.setattr(radio, "send_civ", move_before_set)
+        fake.commands.clear()
+        with pytest.raises(StaleBeforeWireError):
+            await radio.set_freq(7_250_000)
+        assert not any(f.command == 0x25 and len(f.data) == 6 for f in fake.commands)
+        assert not any(f.command == 0x05 for f in fake.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contradiction", [False, True])
+async def test_unknown_frequency_target_refuses_without_writing(
+    monkeypatch, contradiction
+):
+    async with _station(monkeypatch) as (_, radio, fake, _, _, poller):
+        poller.reset_vfo_session()
+        if contradiction:
+            fake._frequency_hz = 10_000_000
+        fake.commands.clear()
+        with pytest.raises(CommandError, match="selection is unknown"):
+            await radio.set_freq(7_250_000)
+        assert not any(f.command == 0x25 and len(f.data) == 6 for f in fake.commands)
+        assert not any(f.command == 0x05 for f in fake.commands)

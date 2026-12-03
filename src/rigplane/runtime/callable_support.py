@@ -36,7 +36,24 @@ from rigplane.commands import (
     set_rx_antenna_ant1,
     stop_cw,
 )
+from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.profiles import RadioProfile, selector_one_is_sub
+
+
+def _absolute_vfo_frequency_readback(profile: RadioProfile) -> bool:
+    acquisition = profile.state_acquisition
+    return (
+        profile.protocol_type == "civ"
+        and profile.vfo_scheme == "ab"
+        and acquisition is not None
+        and all(
+            acquisition.capability_for(
+                FieldPath.vfo_slot("main", slot, "freq_mode", "freq_hz")
+            ).can_poll
+            for slot in ("A", "B")
+        )
+    )
+
 
 CommandBuilder: TypeAlias = Callable[..., object]
 
@@ -258,6 +275,11 @@ def _relation_supported(
     if isinstance(relation, Capability):
         return bool(profile.supports_capability(relation.capability))
     if isinstance(relation, RelativeVfoCommands):
+        if (
+            _absolute_vfo_frequency_readback(profile)
+            and relation.operation != "write_relative_vfo_frequency"
+        ):
+            return False
         command_map = profile.command_map
         if command_map is None:
             return False

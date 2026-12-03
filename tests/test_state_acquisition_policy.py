@@ -2457,9 +2457,8 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
         '"selected_unselected", which this profile does not carry'
     ),
     "G7250": (
-        "Xiegu-dialect CI-V profile (MOR-4352): same shape as the X6200 — "
-        "no transmit-frequency read is declared and vfo_readback is not "
-        '"selected_unselected"'
+        "Absolute A/B frequency readback does not establish a split TX target "
+        "and declares no transmit-frequency source"
     ),
 }
 
@@ -2467,7 +2466,12 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
 def _declared_tx_target_source(profile: Any) -> str | None:
     """Name the mechanism that produces ``global.tx_state.tx_target``, if any."""
 
-    if profile.vfo_readback == "selected_unselected":
+    from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
+
+    if (
+        profile.vfo_readback == "selected_unselected"
+        and not _absolute_vfo_frequency_readback(profile)
+    ):
         return "RadioPoller selected/unselected derivation (MOR-1496)"
     acquisition = profile.state_acquisition
     if acquisition is None:
