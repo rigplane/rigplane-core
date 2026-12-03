@@ -112,6 +112,10 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/agent-review-gate.js
+            .github/scripts/codex-review-gate.js
+          sparse-checkout-cone-mode: false
 
       - name: Update required Agent Review Gate status
         if: always() && steps.pr.outputs.head_sha != ''
