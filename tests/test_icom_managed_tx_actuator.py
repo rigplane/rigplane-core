@@ -222,7 +222,9 @@ async def test_release_and_abort_operations_use_profile_bytes_at_strict_priority
 async def test_force_receive_settles_on_the_radio_answer(
     answer: int | None, expected: ActuationResult
 ) -> None:
-    link = _FakeSerialCivLink(ptt_off_answer=answer)
+    link = _FakeSerialCivLink(
+        ptt_off_answer=answer, answer_data_reads=answer is not None
+    )
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
     await radio.connect()
@@ -299,7 +301,7 @@ async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
         virtual_clock.scope_to(monkeypatch, module)
         # Keep sleeps on the same loop clock as wait()/wait_for().
         monkeypatch.setattr(module, "asyncio", asyncio)
-    link = _FakeSerialCivLink(ptt_off_answer=None)
+    link = _FakeSerialCivLink(ptt_off_answer=None, answer_data_reads=False)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
     radio._civ_runtime._ptt_ledger = civ_module.PttReplyLedger(
@@ -352,14 +354,20 @@ async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
 async def test_an_unkey_after_a_dropped_write_sink_stays_uncertain() -> None:
     """MOR-2860: a fire-and-forget write still unanswered when the unkey starts
     loses its sink, so an FB in the unkey's window may be that write's."""
-    link = _FakeSerialCivLink()
+    link = _FakeSerialCivLink(ptt_off_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
     await radio.connect()
     try:
+        link.ptt = True
         await radio._send_civ_raw(
             build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x0F, data=b"\x01"),
             wait_response=False,
+        )
+        # The unkey goes unanswered and the earlier write's FB arrives late.
+        link.queue_response_on_send(
+            len(link.sent_frames) + 1,
+            build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFB),
         )
         result = await _force_receive(radio)
         assert parse_civ_frame(link.sent_frames[-1]).data == b""
@@ -417,6 +425,7 @@ async def test_a_refused_unkey_after_a_lost_write_fb_is_never_accepted_blind() -
     await radio.connect()
     try:
         runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
+        link.ptt = True
         await radio._send_civ_raw(
             build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x0F, data=b"\x01"),
             wait_response=False,

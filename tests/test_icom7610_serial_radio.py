@@ -192,6 +192,7 @@ class _FakeSerialCivLink:
         lifecycle_events: list[tuple[str, object | None]] | None = None,
         ptt_off_answer: int | None = 0xFB,
         answer_identity: bool = True,
+        answer_data_reads: bool = True,
         model_id: int = 0x98,
     ) -> None:
         self._fail_connect = fail_connect
@@ -214,6 +215,8 @@ class _FakeSerialCivLink:
         # it like a real radio would; tests that need an identity-silent
         # link (the no_response gate suite) pass answer_identity=False.
         self.answer_identity = answer_identity
+        # Disable automatic data replies while allowing explicit frame injection.
+        self.answer_data_reads = answer_data_reads
         self.model_id = model_id
         self.identity_queries = 0
         self.selection_reads: list[bytes] = []
@@ -249,13 +252,13 @@ class _FakeSerialCivLink:
         if self.lifecycle_events is not None:
             self.lifecycle_events.append(("send", payload))
         if payload[4:-1] == b"\x07\xd2":
-            # MOR-3591: the connect-time selection read. Answered MAIN and
-            # kept out of ``sent_frames`` so numbered sends keep counting
-            # the commands under test.
+            # MOR-3591: keep the connect-time selection read out of
+            # ``sent_frames`` so numbered sends count the commands under test.
             self.selection_reads.append(payload)
-            self._responses.put_nowait(
-                bytes((0xFE, 0xFE, payload[3], payload[2], 0x07, 0xD2, 0x00, 0xFD))
-            )
+            if self.answer_data_reads:
+                self._responses.put_nowait(
+                    bytes((0xFE, 0xFE, payload[3], payload[2], 0x07, 0xD2, 0x00, 0xFD))
+                )
             return
         self.sent_frames.append(payload)
         send_no = len(self.sent_frames)
@@ -273,7 +276,7 @@ class _FakeSerialCivLink:
                 ]
                 if state_replies:
                     self.scope_state[civ.sub] = bool(state_replies[0].data[0])
-                else:
+                elif self.answer_data_reads:
                     self._responses.put_nowait(
                         _scope_state_response(civ.sub, self.scope_state[civ.sub])
                     )
@@ -313,8 +316,7 @@ class _FakeSerialCivLink:
     def _answer_managed_tx(self, payload: bytes, scripted: list[bytes]) -> None:
         body = payload[4:-1]
         if body == b"\x1c\x00":
-            # An unanswered unkey models a radio silent to the release exchange.
-            if self.ptt_off_answer is None or any(
+            if not self.answer_data_reads or any(
                 reply[4:6] == body or reply[4:-1] in (b"\xfa", b"\xfb")
                 for reply in scripted
             ):

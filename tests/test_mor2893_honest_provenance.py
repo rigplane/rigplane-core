@@ -93,7 +93,7 @@ async def test_silent_serial_startup_writes_no_radio_confirmed_source() -> None:
     ``scan_resume_mode`` (and reads the NB/MOD controls) without a single
     byte from the radio — after it, no field in the store the public state
     reads may claim ``command_response`` or ``poll_response``."""
-    link = _FakeSerialCivLink()
+    link = _FakeSerialCivLink(answer_data_reads=False)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link, timeout=0.1)
     await radio.connect()
     store = radio.state_store
@@ -146,7 +146,7 @@ async def test_scan_command_echoes_write_no_radio_confirmed_source() -> None:
 async def test_answering_link_power_off_ack_records_command_response() -> None:
     """Regression pin for the honest direction: a parsed directed 0xFB ACK to
     the power-off set still records ``command_response`` on the same store."""
-    link = _PowerOffAckCivLink()
+    link = _PowerOffAckCivLink(answer_data_reads=False)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link, timeout=0.1)
     await radio.connect()
     assert await await_until(lambda: radio.connected, timeout=5.0)
