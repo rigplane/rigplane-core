@@ -1786,6 +1786,7 @@ class SoakDriver:
         self._tx_rng = random.Random(self._tx_seed)
         self._tx_modes: list[str] = []
         self._tx_cycles = 0
+        self._tx_rounds_done = 0
         self._tx_violations: list[str] = []
         self._session: aiohttp.ClientSession | None = None
         self._ws_session: aiohttp.ClientSession | None = None
@@ -2063,6 +2064,9 @@ class SoakDriver:
                 self._tx_keyed = False
         self._tx_cycles += 1
         self._counts[f"txSessionCycles.{mode}"] += 1
+        if not self._tx_modes:
+            # The open round ran every mode once.
+            self._tx_rounds_done += 1
         for problem in problems:
             logger.warning("soak: multi-session TX (%s): %s", mode, problem)
             self._tx_violations.append(f"{mode}: {problem} (seed {self._tx_seed})")
@@ -2721,8 +2725,35 @@ class SoakDriver:
                     await asyncio.gather(reconnect_task, return_exceptions=True)
                 # A multi-session TX cycle in flight ends on its own; cancelling
                 # it mid-transmission would only leave the stack to clean up.
+                settled = False
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._exclusive.acquire(), timeout=60.0)
+                    settled = True
+                if (
+                    settled
+                    and self._cfg.tx_sessions_interval_s > 0
+                    and self._tx_rounds_done == 0
+                    and not self._skip_operator_action()
+                ):
+                    # MOR-5260: the operated window is wall time and a slow
+                    # ready can consume it before the scenario's first cycle
+                    # starts (its only cycle at long intervals), leaving
+                    # NOT_EVALUATED where a verdict belongs. When no full
+                    # round completed in-window, finish the open round as
+                    # real events instead of cancelling it away; a run that
+                    # already certified a round is untouched.
+                    self._exclusive.release()
+                    try:
+                        while (
+                            self._tx_rounds_done == 0
+                            and not self._skip_operator_action()
+                        ):
+                            await self._tx_sessions_once()
+                    finally:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(
+                                self._exclusive.acquire(), timeout=60.0
+                            )
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
