@@ -1426,18 +1426,20 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         await self._transport_close_hook.before_close()
 
     async def _release_tx_before_close(self) -> None:
-        async with self._managed_tx_arm_lock:
-            composition = self._managed_tx_composition
-            if composition is not None:
+        composition = self._managed_tx_composition
+        if composition is not None:
+            async with self._managed_tx_arm_lock:
                 transport = self._civ_transport
                 if transport is not None:
                     await composition.transport_unavailable(transport)
-            elif (runtime := self._managed_tx_runtime) is not None:
-                await runtime.park_provider()
-                if runtime.tx_snapshot.lease_id is not None:
-                    logger.warning(
-                        "Managed TX OFF unconfirmed before transport close; the rig may still be keyed"
-                    )
+        elif (runtime := self._managed_tx_runtime) is not None:
+            # Rearm awaits provider retirement while holding the arm lock;
+            # parking the legacy runtime must not acquire that lock again.
+            await runtime.park_provider()
+            if runtime.tx_snapshot.lease_id is not None:
+                logger.warning(
+                    "Managed TX OFF unconfirmed before transport close; the rig may still be keyed"
+                )
 
     # ------------------------------------------------------------------
     # Backwards-compatible property shims for _connected / _intentional_disconnect

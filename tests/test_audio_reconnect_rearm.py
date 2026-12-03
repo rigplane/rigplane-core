@@ -66,6 +66,7 @@ from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime._audio_runtime_mixin import AudioRuntimeMixin
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._control_phase import ControlPhaseRuntime
+from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import await_until
 
 
@@ -312,7 +313,12 @@ class _FakeAudioRuntime:
 class _SoftReconnectHost:
     """Fake radio host: holds all state for the real ``soft_reconnect``."""
 
+    _transport_close_hook = CoreRadio._transport_close_hook
+    _release_tx_before_close = CoreRadio._release_tx_before_close
+
     def __init__(self) -> None:
+        self._managed_tx_composition = None
+        self._managed_tx_runtime = None
         self._host = "127.0.0.1"
         self._civ_port = 50002
         self._audio_port = 50003

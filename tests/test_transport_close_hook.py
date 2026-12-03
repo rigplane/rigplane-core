@@ -31,6 +31,72 @@ async def test_release_reentry_and_external_join(virtual_clock):
     await asyncio.gather(first, second)
 
 
+async def test_release_scope_does_not_bypass_another_hooks_barrier():
+    releases = []
+
+    async def release_first():
+        releases.append("first")
+        await first.before_close()
+        await second.before_close()
+
+    async def release_second():
+        releases.append("second")
+
+    first = TransportCloseHook(release_first)
+    second = TransportCloseHook(release_second)
+    await first.before_close()
+    assert releases == ["first", "second"]
+
+
+async def test_serial_link_down_stops_audio_before_publishing_reconnecting(
+    virtual_clock,
+):
+    from rigplane.backends.icom7610 import Icom7610SerialRadio
+    from rigplane.runtime._connection_state import RadioConnectionState
+    from test_icom7610_serial_radio import _FakeSerialCivLink, _FakeUsbAudioDriver
+
+    audio = _FakeUsbAudioDriver()
+    radio = Icom7610SerialRadio(
+        device="/nonexistent/mor4936",
+        civ_link=_FakeSerialCivLink(),
+        audio_driver=audio,
+    )
+    entered, gate = asyncio.Event(), asyncio.Event()
+    release = radio._release_tx_before_close
+
+    async def parked_release():
+        await release()
+        entered.set()
+        await gate.wait()
+
+    declaring = None
+    try:
+        connecting = asyncio.create_task(radio.connect())
+        await virtual_clock.elapse(1)
+        connecting.result()
+        await radio._stop_civ_data_watchdog()
+        await radio.start_rx(lambda _: None)
+        radio._managed_transport_close_hook = TransportCloseHook(parked_release)
+        declaring = asyncio.create_task(radio._declare_serial_link_down())
+        await virtual_clock.elapse(0)
+        assert entered.is_set() and audio.rx_running
+        assert radio.conn_state is RadioConnectionState.CONNECTED
+        assert not radio.radio_ready
+
+        gate.set()
+        await virtual_clock.elapse(0)
+        declaring.result()
+        assert radio.conn_state is RadioConnectionState.RECONNECTING
+        assert not audio.rx_running
+    finally:
+        gate.set()
+        if declaring is not None:
+            await declaring
+        stopping = asyncio.create_task(radio.disconnect())
+        await virtual_clock.elapse(5)
+        stopping.result()
+
+
 async def test_release_bound_does_not_join_resistant_cancellation(
     virtual_clock, monkeypatch
 ):

@@ -289,6 +289,40 @@ async def hold_tx(link: Link, owner: str) -> None:
     assert tx.tx_snapshot.lease_id is not None
 
 
+@pytest.mark.parametrize("recovery", ["soft", "session-notice"])
+async def test_recovery_rearms_without_waiting_for_the_close_budget(
+    link: Link, caplog: pytest.LogCaptureFixture, recovery: str
+) -> None:
+    radio = link.radio
+    await link.complete(radio.rearm_managed_tx())
+    runtime = radio._managed_tx_runtime
+    old_port = radio._civ_transport
+    assert runtime is not None and runtime.tx_snapshot.provider_ready
+
+    if recovery == "soft":
+        await link.complete(radio.soft_disconnect())
+        reconnecting = asyncio.create_task(radio.soft_reconnect())
+    else:
+        link.control.notice()
+        reconnecting = radio._civ_runtime._reconnect_task
+        assert reconnecting is not None
+    try:
+        await link.clock.elapse(2)
+        assert reconnecting.done(), "managed rearm waited on its own arm lock"
+        reconnecting.result()
+    finally:
+        if not reconnecting.done():
+            reconnecting.cancel()
+            await link.clock.elapse(6)
+            await asyncio.gather(reconnecting, return_exceptions=True)
+
+    assert radio._civ_transport is not None and radio._civ_transport is not old_port
+    assert radio._managed_tx_runtime is runtime
+    assert runtime.tx_snapshot.provider_ready
+    assert radio._managed_tx_binding_is_live()
+    assert not any("release timed out" in record.message for record in caplog.records)
+
+
 async def test_resident_reconnect_releases_before_retiring_generation(
     link: Link, monkeypatch: pytest.MonkeyPatch
 ) -> None:
