@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.6.0rc3] — 2026-12-03
+## [3.6.0] — 2026-12-03
 
 Third release candidate of 3.6.0: the code of `v3.6.0rc2` plus one startup fix.
 
