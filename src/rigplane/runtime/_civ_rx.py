@@ -1358,7 +1358,7 @@ class CivRuntime:
         except asyncio.TimeoutError:
             self._host._civ_request_tracker.note_timeout()
             if expect == "ack":
-                self._host._civ_request_tracker.note_ack_unclaimed()
+                self._host._civ_request_tracker.note_ack_unclaimed(abandoned_wait=True)
             logger.debug(
                 "CI-V transaction 0x%02X timed out",
                 request_key.command,
@@ -5281,7 +5281,7 @@ class CivRuntime:
                     and not expects_response
                     and (pending.cancelled() or pending.exception() is not None)
                 ):
-                    tracker.note_ack_unclaimed()
+                    tracker.note_ack_unclaimed(abandoned_wait=True)
             if nak_pending is not None:
                 tracker.unregister(nak_pending)
                 if not nak_pending.done():
