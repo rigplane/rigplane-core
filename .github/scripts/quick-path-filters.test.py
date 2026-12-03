@@ -706,6 +706,51 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
 
+    def test_relocated_guards_run_on_the_visual_leg(self) -> None:
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        body = quick.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
+        steps_block = jobs["quick-frontend-e2e"].split("\n    steps:\n", 1)[1]
+        steps = re.split(r"(?m)(?=^      - )", steps_block)[1:]
+        self.assertNotIn("'guards'", steps_block)
+
+        visual_condition = "matrix.group == 'visual'"
+        condition_pattern = r"(?m)^      (?:- |  )if: *(.*)$"
+        ftx1_run = "        run: npx playwright test --project ftx1-rit"
+        for run in (
+            "        run: npm run test:e2e:placeholder-guard",
+            "        run: npm run test:e2e:chrome-top-inset",
+            ftx1_run,
+        ):
+            matches = [step for step in steps if run in step.splitlines()]
+            self.assertEqual(len(matches), 1, run.strip())
+            (step,) = matches
+            self.assertEqual(
+                re.findall(condition_pattern, step), [visual_condition], run.strip()
+            )
+            self.assertNotRegex(
+                step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+            )
+
+        ftx1_index = next(
+            index for index, step in enumerate(steps) if ftx1_run in step.splitlines()
+        )
+        for setup in (
+            r"uses: astral-sh/setup-uv@",
+            r"run: uv python install 3\.11$",
+            r"run: uv sync --all-extras$",
+        ):
+            with self.subTest(setup=setup):
+                matches = [
+                    step
+                    for step in steps[:ftx1_index]
+                    if re.search(rf"(?m)^      (?:- |  ){setup}", step)
+                ]
+                self.assertEqual(len(matches), 1)
+                self.assertIn(
+                    re.findall(condition_pattern, matches[0]), ([], [visual_condition])
+                )
+
     def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
         # MOR-4718 (owner rule: do not store big artifacts in GitHub): the
         # live copies of these two uploads summed to 499 MB (worker
