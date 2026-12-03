@@ -70,6 +70,7 @@ from rigplane.runtime.managed_tx_composition import (  # noqa: E402
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore  # noqa: E402
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind  # noqa: E402
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
+from rigplane.testing.timing import await_until  # noqa: E402
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
     AUDIO_HEADER_SIZE,
@@ -475,15 +476,19 @@ def _cells() -> list[pytest.param]:
 
 async def _wait_ptt(sim: MockIcomRadio, expected: bool, deadline_s: float) -> float:
     """Wait until the simulated PTT equals ``expected``; return the elapsed."""
-    end = time.monotonic() + deadline_s
-    while time.monotonic() < end:
-        if sim.ptt_on is expected:
-            return deadline_s - (end - time.monotonic())
-        await asyncio.sleep(0.02)
-    raise AssertionError(
-        f"simulator PTT stayed {not expected} for {deadline_s:.1f}s; "
-        f"transitions={sim.ptt_transitions}"
-    )
+    started = time.monotonic()
+    try:
+        await await_until(
+            lambda: sim.ptt_on is expected,
+            timeout=deadline_s,
+            description=f"simulator PTT == {expected}",
+        )
+    except AssertionError:
+        raise AssertionError(
+            f"simulator PTT stayed {not expected} for {deadline_s:.1f}s; "
+            f"transitions={sim.ptt_transitions}"
+        ) from None
+    return time.monotonic() - started
 
 
 async def _wait_recovered(
@@ -618,17 +623,25 @@ async def test_tx_under_fault_matrix(
             )
             loss_task.add_done_callback(lambda task: task.exception())
 
-        # (1) The simulator's PTT is 0 within the budget.
-        ptt0_elapsed = await _wait_ptt(sim, False, budget)
-        cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after fault")
-
         if fault in _LINK_FAULTS:
-            # (2) Recovery: the session is re-claimed against the rotated
-            # token (the same composite tests/testkit/test_reconnect_storm.py
-            # waits for — ``connected`` alone stays true across a soft
-            # recovery round, so it is not recovery evidence).
+            # (2) Recovery first: while the session is down the dropped
+            # client is fenced off the CI-V stream, so no force-receive can
+            # land yet — the release bound runs from the provider's return
+            # (provider_available issues the retry force-receive), not from
+            # the drop. Wait for the real recovery event (the session is
+            # re-claimed against the rotated token; the same composite
+            # tests/testkit/test_reconnect_storm.py waits for —
+            # ``connected`` alone stays true across a soft recovery round,
+            # so it is not recovery evidence), then (1) the simulator's
+            # PTT is 0 within one release cadence of that event.
             recovered = await _wait_recovered(sim, radio, old_token, budget)
             cell.note(f"recovered in {recovered:.2f}s after fault")
+            ptt0_elapsed = await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+            cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after recovery")
+        else:
+            # (1) The simulator's PTT is 0 within the budget.
+            ptt0_elapsed = await _wait_ptt(sim, False, budget)
+            cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after fault")
         t_settled = time.monotonic()
 
         # …and nothing re-keys the radio across the settle window.
