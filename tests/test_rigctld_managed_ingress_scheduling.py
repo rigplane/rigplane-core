@@ -15,7 +15,8 @@ from rigplane.rigctld.contract import HamlibError, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler, _RigctldCommandExecutor, _RigctldCommandFailure
 from rigplane.rigctld.server import _MAX_PENDING_CLIENT_RESPONSES, RigctldServer
 from rigplane.runtime._poller_types import CommandQueue, execute_command_queue_entry, execute_positive_tx_queue_entry, validate_command_queue_entry_currency
-from rigplane.runtime.managed_tx_state import ActuationOperation, ActuationResult, ManagedTxIntentKind, ManagedTxOutcome
+from rigplane.runtime.managed_tx_authority import ManagedTxSubmission
+from rigplane.runtime.managed_tx_state import ActuationOperation, ActuationResult, ManagedTxIntentKind, ManagedTxOutcome, ManagedTxState, ManagedTxTransition
 from rigplane.testing.timing import VirtualClock, await_until
 from serial_stub import SerialMockRadio
 from test_managed_tx_authority import authority
@@ -386,13 +387,14 @@ async def test_pending_on_is_revoked_between_spawn_and_validation(managed, virtu
 async def test_revocation_marker_preserves_exact_submission_result(managed, virtual_clock: VirtualClock, outcome, first):
     entered, release = _gate_on_handler(managed)
     settle = asyncio.Event()
-    async def _already_settled():
-        return None
     async def controlled():
         await settle.wait()
         if outcome is None:
             raise RuntimeError("injected authority failure")
-        return SimpleNamespace(outcome=outcome, wait_settlement=_already_settled)
+        transition = ManagedTxTransition(state=ManagedTxState(), outcome=outcome)
+        async def complete():
+            return transition, None
+        return ManagedTxSubmission(transition=transition, _completion=asyncio.create_task(complete()))
     submissions, off_started = _observe_starts(managed, lambda: asyncio.create_task(controlled()))
     await _send(managed, "T 1")
     await entered.wait()
