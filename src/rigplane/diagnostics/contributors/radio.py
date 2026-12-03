@@ -154,5 +154,12 @@ class RadioContributor:
                 # otherwise), never a per-radio branch.
                 "connection": _connection_facts(radio),
             }
+        composition = _safe_attr(radio, "_managed_tx_composition")
+        if composition is not None:
+            state = composition.authority.snapshot_nowait().state
+            payload["managed_transmit"] = {
+                "release_required": state.release_required,
+                "last_error": _redact(state.last_error),
+            }
         text = json.dumps(payload, indent=2, sort_keys=True)
         (output_dir / "radio.json").write_text(text + "\n", encoding="utf-8")

@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
+from .managed_tx_composition import release_managed_tx_before_retirement
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -1961,7 +1962,13 @@ class CivRuntime:
                 pending = self._pending_replacement
                 if pending is not None and pending[0] is asyncio.current_task():
                     self._pending_replacement = None
-            await self._host._force_cleanup_civ()
+            transport = self._host._civ_transport
+            async with release_managed_tx_before_retirement(
+                self._host,
+                transport,
+                eligible=getattr(transport, "_udp_transport", None) is not None,
+            ):
+                await self._host._force_cleanup_civ()
             self._recovery_cleaned_task = asyncio.current_task()
             if escalate:
                 if full_reconnect_reason is not None:
@@ -4836,7 +4843,15 @@ class CivRuntime:
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
-        if self._host._civ_transport is None or not self._host._connected:
+        transport = self._host._civ_transport
+        composition = getattr(self._host, "_managed_tx_composition", None)
+        retiring_release = (
+            transport is not None
+            and getattr(composition, "retiring_command_path", None) is transport
+            and priority in (Priority.FORCE_RELEASE, Priority.ABORT)
+            and is_current is not None
+        )
+        if transport is None or (not self._host._connected and not retiring_release):
             command_map = self._host._profile.command_map
             body = unwrap_receiver_prefix(civ_frame[4:-1])
             cw_start = (

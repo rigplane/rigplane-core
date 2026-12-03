@@ -40,6 +40,7 @@ from ...runtime.managed_tx_state import (
     EffectToken,
 )
 from .transport import RigctldCommandError, RigctldTransport
+from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
 if TYPE_CHECKING:
     from ..._poller_types import CommandQueue, CommandQueueEntry
@@ -841,8 +842,11 @@ class RigctldClientRadio:
         await self._probe_vfo_support()
 
     async def disconnect(self) -> None:
-        self._intentional_disconnect = True
-        await self._transport.close()
+        async with release_managed_tx_before_retirement(
+            self, self._transport, eligible=self._transport.connected
+        ):
+            self._intentional_disconnect = True
+            await self._transport.close()
 
     async def __aenter__(self) -> "RigctldClientRadio":
         await self.connect()
