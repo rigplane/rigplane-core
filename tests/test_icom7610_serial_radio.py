@@ -3350,6 +3350,16 @@ async def test_dead_link_during_identity_hold_hands_over_to_recovery(
     assert identity is not None and identity.status is RadioIdentityStatus.NO_RESPONSE
     assert (reread := radio._serial_identity_reread_task) is not None
 
+    # A clock step can run both the re-read and the next watchdog tick.
+    allow_reopen = asyncio.Event()
+    soft_reconnect = radio.soft_reconnect
+
+    async def reopen_after_handover_check() -> None:
+        await allow_reopen.wait()
+        await soft_reconnect()
+
+    monkeypatch.setattr(radio, "soft_reconnect", reopen_after_handover_check)
+
     # The cable is pulled: writes fail with OSError, the link reports
     # itself not ready while ``connected`` lingers, and the first recovery
     # reopen still finds no device; the replugged device answers again.
@@ -3371,6 +3381,7 @@ async def test_dead_link_during_identity_hold_hands_over_to_recovery(
     assert radio.connection_identity is None
     assert radio.conn_state is RadioConnectionState.RECONNECTING
     assert radio.last_error and "/dev/ttyUSB0" in radio.last_error
+    allow_reopen.set()
 
     # soft_reconnect reopened the port once the device was back; the
     # identity gate ran again on the new link.
@@ -3854,13 +3865,26 @@ async def test_connect_guard_agrees_with_watchdog_guard(
     link.ready = False
     link.healthy = False
 
-    await _connect_driven(radio, virtual_clock)
+    async def connect_and_check() -> None:
+        await radio.connect()
+        # Observe connect's result before the clock can tick the watchdog.
+        assert radio.conn_state is RadioConnectionState.CONNECTED
+        identity = radio.connection_identity
+        assert (
+            identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
+        )
+        assert link.connect_calls == 1  # the open link was reused, not reopened
+        assert radio._serial_identity_reread_task is None
 
-    assert radio.conn_state is RadioConnectionState.CONNECTED
-    identity = radio.connection_identity
-    assert identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
-    assert link.connect_calls == 1  # the open link was reused, not reopened
-    assert radio._serial_identity_reread_task is None
+    connect_task = asyncio.create_task(connect_and_check())
+    await _drive_task(
+        virtual_clock,
+        connect_task,
+        total=5.0,
+        step=0.01,
+        description="the connect to settle",
+    )
+    await connect_task
     await _disconnect_driven(radio, virtual_clock)
 
 
