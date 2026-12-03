@@ -259,6 +259,17 @@ async def test_continuing_menu_evidence_stays_fresh_past_the_grace_window(
             windows,
             between=lambda: _fresh_civ(radio, virtual_clock),
         )
+        # MOR-5263: the reconnect below reads the guard's freshness clock
+        # (ScopeSession.menu_guard_active), not the published verdict — a
+        # verdict can still read True while the last refresh handling lags
+        # behind the clock. Wait for the handled refresh (a real event via
+        # rigplane.testing.timing, no extra windows) so the grace check
+        # cannot run ahead of unhandled evidence.
+        await await_until(
+            srv._radio_scope_session.menu_guard_active,  # noqa: SLF001
+            timeout=5.0,
+            description="menu guard evidence refresh",
+        )
 
     await _run_monitor(srv, scenario())
     assert _scope_hidden_verdict(srv) is True
