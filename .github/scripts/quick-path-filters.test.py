@@ -634,6 +634,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         )
         self.assertIsNotNone(shard_matrix)
         assert shards is not None and shard_matrix is not None
+        self.assertEqual(int(shards.group(1)), 6)  # MOR-5314
         self.assertEqual(
             [int(value) for value in shard_matrix.group(1).split(",")],
             list(range(1, int(shards.group(1)) + 1)),
