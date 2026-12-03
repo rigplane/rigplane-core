@@ -93,7 +93,10 @@ _EXPECTED_COUNTS = {
     # LAN scope reads/writes it declares (mode, span, edge, ref).
     # MOR-3624 adds the get/set_repeater_offset alias pair: like every
     # profile without the 0C/0D opcodes, G7250 gains two unsupported rows.
-    "G7250": (19, 17),
+    # MOR-5171: [vfo] readback = "selected_unselected" (25/26 GETs LIVE
+    # 2026-11-09) plus the declared 25/26 SETs turn on the
+    # write_relative_vfo_frequency / write_relative_vfo_mode relations.
+    "G7250": (21, 15),
 }
 _ALIASES = {
     "get_scope_dual": ScopeRuntimeMixin,

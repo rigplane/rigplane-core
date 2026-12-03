@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { drainAfterFirstDraw, type GlDrainWindow } from '../../../../tests/e2e/journey/panorama-ready';
 
+// Isolated pool only (MOR-4946): this file mocks '@playwright/test' and
+// dynamically re-imports panorama-ready, so it must not share the fast
+// pool's module cache (isolate: false) — a sibling file pinning the real
+// '@playwright/test' in that cache made the real expect run here and
+// 2 of 13 cases failed with "toBeVisible can be only used with Locator".
 vi.mock('@playwright/test', () => ({
   expect: (control: { ready: (state: string, options: unknown) => Promise<void> }) => ({
     toBeVisible: (options: unknown) => control.ready('visible', options),
