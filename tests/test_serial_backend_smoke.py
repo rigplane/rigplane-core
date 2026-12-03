@@ -23,6 +23,7 @@ from rigplane.exceptions import CommandError
 from serial_stub import SerialMockRadio
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers import AudioBroadcaster
 from rigplane.web.protocol import AUDIO_CODEC_PCM16, AUDIO_HEADER_SIZE
 from rigplane.web.server import WebConfig, WebServer
@@ -481,7 +482,12 @@ async def test_serial_audio_rx_delivers_inline_when_already_on_owner_loop() -> N
 
 
 @pytest.mark.asyncio
-async def test_web_audio_broadcaster_smoke_with_serial_backend_audio_driver() -> None:
+async def test_web_audio_broadcaster_smoke_with_serial_backend_audio_driver(
+    virtual_clock: VirtualClock,
+) -> None:
+    # Installed as this loop's time: the relay delivery below must complete
+    # on loop turns alone, with no timer for the virtual clock to fire.
+    _ = virtual_clock
     serial_audio = _FakeUsbAudioDriver()
     radio = Icom7610SerialRadio(
         device="/dev/tty.usbmodem-IC7610",
@@ -494,7 +500,13 @@ async def test_web_audio_broadcaster_smoke_with_serial_backend_audio_driver() ->
     pcm_frame = b"\xab\xcd" * 960
     try:
         serial_audio.emit_rx_pcm(pcm_frame)
-        web_frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+        # Real event: the frame travels radio callback -> AudioBus ->
+        # relay task -> subscriber queue over loop turns, no timers.
+        await await_until(
+            lambda: not queue.empty(),
+            description="broadcaster relays the serial RX frame to the subscriber",
+        )
+        web_frame = queue.get_nowait()
         assert web_frame[1] == AUDIO_CODEC_PCM16
         assert web_frame[AUDIO_HEADER_SIZE:] == pcm_frame
     finally:
@@ -600,7 +612,9 @@ def _required_v2_field_keys(receiver_count: int) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_serial_mock_observation_backs_all_v2_fields() -> None:
+async def test_serial_mock_observation_backs_all_v2_fields(
+    virtual_clock: VirtualClock,
+) -> None:
     """Gate-8 regression: ``WebServer(SerialMockRadio())`` must observation-back
     every v2-rendered field so the desktop-v2 availability gate (MOR-429)
     renders the controls the live Playwright audit exercises (MOR-437).
@@ -613,8 +627,10 @@ async def test_serial_mock_observation_backs_all_v2_fields() -> None:
     )
     await server.start()
     try:
-        # Let the observation poller seed the StateStore baseline.
-        await asyncio.sleep(0.1)
+        # Let the observation poller seed the StateStore baseline: the
+        # poller's cadence sleeps are loop timers, so advance virtual time
+        # instead of sleeping on the wall clock.
+        await virtual_clock.elapse(0.1)
         state = server.build_public_state()
         field_status = state["fieldStatus"]
         receiver_count = server._get_profile().receiver_count
@@ -647,8 +663,16 @@ async def test_serial_mock_observation_backs_all_v2_fields() -> None:
 
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         server.command_queue.put_ordered(SetRfGain(level=42, receiver=0), future=future)
-        await asyncio.wait_for(future, timeout=2.0)
-        await asyncio.sleep(0.1)
+        # Real event: the poller wakes on the queued command over loop
+        # turns; the completion future carries no timeout of its own.
+        await await_until(
+            lambda: future.done(),
+            description="ordered SetRfGain command completes on the mock",
+        )
+        await future
+        # The re-read that publishes the new value rides the next poll
+        # cadence: advance virtual time past it, as the sleep did in real time.
+        await virtual_clock.elapse(0.1)
         updated = server.build_public_state()
         assert updated["main"]["rfGain"] == 42 / 255
         assert updated["fieldStatus"]["main.rfGain"]["availability"] == "available"
