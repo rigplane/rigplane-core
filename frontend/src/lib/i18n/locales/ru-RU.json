@@ -219,7 +219,7 @@
   "core.toast.txAudioCaptureUnsupported": "Этот браузер не поддерживает захват микрофона",
   "core.toast.txAudioInsecureContext": "Микрофону нужно защищённое соединение. Откройте страницу по адресу https:// (сервер с --tls) или на localhost.",
   "core.toast.txAudioStartFailed": "Не удалось запустить TX-аудио",
-  "core.toast.txAudioStartRefused": "Radio was not keyed: TX audio could not start. {reason}",
+  "core.toast.txAudioStartRefused": "Радио не перешло на передачу: не удалось запустить TX-аудио. {reason}",
   "core.statusbar.audio.restoreFailed": "Не удалось восстановить звук приёма (RX)",
   "core.statusbar.audio.retry": "Повторить",
   "core.statusbar.audio.retryUnsupported": "Повторное восстановление звука не поддерживается.",

@@ -311,4 +311,36 @@ describe('local TX refusals (MOR-4934)', () => {
     expect(managedTransmitIsStale()).toBe(false);
     expect(h.command).not.toHaveBeenCalled();
   });
+
+  it('keeps the fault line through a real session disconnect without any press', async () => {
+    const host = provideManagedAppTxHost({
+      registerPreDisconnectBarrier: () => () => {}, lifecycleReleaseSource: () => () => {},
+    });
+    cleanup.push(() => host.dispose());
+    const controller = getManagedAppTxController();
+
+    host.refreshAuthority(3);
+    session('connected', 4);
+    await vi.waitFor(() => expect(controller.snapshot().fresh).toBe(true));
+    expect(controller.snapshot())
+      .toMatchObject({ fresh: true, everFresh: true, refusedStalePress: false });
+
+    // The loss travels the real session-transition path: no direct call to
+    // the invalidate helper, no press, no notification.
+    session('disconnected', 5);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // "Was fresh, then stale": PTT stays disabled and the fault line that
+    // `everFresh` drives remains visible.
+    expect(controller.snapshot())
+      .toMatchObject({ fresh: false, everFresh: true, refusedStalePress: false });
+    expect(managedTransmitIsStale()).toBe(true);
+    expect(h.notify).not.toHaveBeenCalled();
+    expect(h.get).toHaveBeenCalledTimes(1);
+
+    // A genuinely new context — a different radio — resets the history.
+    host.refreshAuthority(5);
+    expect(controller.snapshot())
+      .toMatchObject({ fresh: false, everFresh: false, refusedStalePress: false });
+  });
 });

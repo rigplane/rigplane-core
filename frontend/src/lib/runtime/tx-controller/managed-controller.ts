@@ -40,12 +40,12 @@ type OnCycle = { pending: true } | { cycle: number } | null;
 /** Gesture/media orchestration around server-owned TX state. */
 export class ManagedTxController {
   #state: ManagedTxState;
-  /** MOR-4934: latched on the first fresh publish, reset on the session /
-   *  provider-generation boundary (`invalidate`). Owns the "was it ever
-   *  fresh" fact the surface reads; the pure projection carries none. */
+  /** MOR-4934: latched on the first fresh publish, reset only when a new
+   *  authority context begins (`resetForNewAuthority`). Owns the "was it
+   *  ever fresh" fact the surface reads; the pure projection carries none. */
   #everFresh = false;
   /** MOR-4934: latched when a press is refused for unavailable authority,
-   *  cleared by the recovering fresh publish or the session boundary. */
+   *  cleared by the recovering fresh publish or a new authority context. */
   #refusedStalePress = false;
   #listeners = new Set<(state: ManagedTxState) => void>();
   #generation = 0;
@@ -93,9 +93,25 @@ export class ManagedTxController {
     }
   }
 
+  /**
+   * The current authority went stale (connection loss, failed read): the
+   * store projection goes stale, but the history stays — a fresh-then-stale
+   * context must keep its fault line, and a refused press must stay visible
+   * until a fresh snapshot supersedes it.
+   */
   invalidate(): void {
-    // A session or provider-generation boundary: the next authority context
-    // starts at "never fresh" with no pending refusal.
+    this.dependencies.invalidate();
+    this.#publish();
+  }
+
+  /**
+   * A genuinely new authority context begins (a different provider
+   * generation, i.e. a different radio): the next context starts at "never
+   * fresh" with no pending refusal, so one radio's history never leaks onto
+   * another. Connection loss, reconnects, and teardown keep calling
+   * `invalidate()` and preserve the history.
+   */
+  resetForNewAuthority(): void {
     this.#everFresh = false;
     this.#refusedStalePress = false;
     this.dependencies.invalidate();

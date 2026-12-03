@@ -70,7 +70,10 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
     if (providerGeneration !== next) {
       providerGeneration = next;
       contextRevision++;
-      controller.invalidate();
+      // A different provider generation is a different radio/authority: drop
+      // the latched history so it cannot leak across radios. Connection loss
+      // and reconnects below keep the history through `invalidate()`.
+      controller.resetForNewAuthority();
     }
     startRefresh();
   };

@@ -14,16 +14,17 @@ export interface ManagedTxState {
   fresh: boolean;
   /**
    * MOR-4934 — controller memory, not server state. True once a fresh
-   * snapshot has been published since the last session/provider-generation
-   * boundary. The pure projection below carries no history and always
-   * reports false; the owning `ManagedTxController` latches the real value.
+   * snapshot has been published since the last provider-generation boundary
+   * (a different radio). The pure projection below carries no history and
+   * always reports false; the owning `ManagedTxController` latches the real
+   * value. Connection loss and reconnects preserve it.
    */
   everFresh: boolean;
   /**
    * MOR-4934 — controller memory, not server state. True after a press
    * refused for unavailable authority, until a fresh snapshot supersedes it
-   * (the refusal toast already recorded it) or the session boundary resets
-   * it. Keeps a refused press visible instead of silently vanishing.
+   * (the refusal toast already recorded it) or a new authority context
+   * resets it. Keeps a refused press visible instead of silently vanishing.
    */
   refusedStalePress: boolean;
   releaseRequired: boolean;

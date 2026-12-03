@@ -114,10 +114,11 @@ describe('managed TX controller publication (MOR-2551)', () => {
     lastOperation: 'ptt_on',
   };
 
-  // MOR-4934: `everFresh` is controller memory latched on fresh (and reset on
-  // the session boundary), not a projection of the fake snapshot — a fake
-  // that merely carries it cannot drive the latch, so it stays out of this
-  // loop. Its behavior is pinned by the MOR-4934 refusal-visibility tests.
+  // MOR-4934: `everFresh` is controller memory latched on fresh (and reset
+  // only for a new authority context), not a projection of the fake
+  // snapshot — a fake that merely carries it cannot drive the latch, so it
+  // stays out of this loop. Its behavior is pinned by the MOR-4934
+  // refusal-visibility tests.
   const PROJECTION_FIELDS = (Object.keys(CHANGED) as Array<keyof ManagedTxState>)
     .filter((field) => field !== 'everFresh');
 
