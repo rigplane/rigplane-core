@@ -991,7 +991,7 @@ async def test_silent_link_with_ready_session_declares_link_down(
     assert len(error_lines) == 1, (
         f"expected exactly one link-down ERROR line, got {len(error_lines)}"
     )
-    assert managed_tx.ready_calls == [False]
+    assert set(managed_tx.ready_calls) == {False}
 
     await radio.disconnect()
 
@@ -1215,7 +1215,7 @@ async def test_serial_link_down_while_ptt_active_parks_managed_tx_safely() -> No
         lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
     )
 
-    assert managed_tx.ready_calls == [False]
+    assert set(managed_tx.ready_calls) == {False}
 
     await radio.disconnect()
 

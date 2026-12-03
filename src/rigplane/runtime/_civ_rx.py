@@ -4836,7 +4836,27 @@ class CivRuntime:
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
-        if self._host._civ_transport is None or not self._host._connected:
+        releasing = (
+            priority in (Priority.FORCE_RELEASE, Priority.ABORT)
+            and is_current is not None
+            and (
+                is_exact_raw_dekey_frame(civ_frame)
+                or (
+                    priority is Priority.ABORT
+                    and self._host._profile.supports_command("stop_cw")
+                    and civ_frame
+                    == bytes(
+                        stop_cw(
+                            to_addr=self._host._radio_addr,
+                            cmd_map=self._host._profile.command_map,
+                        )
+                    )
+                )
+            )
+        )
+        if self._host._civ_transport is None or (
+            not self._host._connected and not releasing
+        ):
             command_map = self._host._profile.command_map
             body = unwrap_receiver_prefix(civ_frame[4:-1])
             cw_start = (

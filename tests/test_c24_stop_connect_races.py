@@ -289,6 +289,38 @@ async def hold_tx(link: Link, owner: str) -> None:
     assert tx.tx_snapshot.lease_id is not None
 
 
+async def test_resident_reconnect_releases_before_retiring_generation(
+    link: Link, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio = link.radio
+    await hold_tx(link, "resident-reconnect")
+    port = radio._civ_transport
+    disconnect = radio._session_lifecycle.disconnect
+
+    async def release_and_stop() -> None:
+        await disconnect()
+        radio._owner_stop_epoch += 1
+
+    monkeypatch.setattr(radio._session_lifecycle, "disconnect", release_and_stop)
+    radio._conn_state = radio_reconnect.RadioConnectionState.RECONNECTING
+    await link.complete(radio_reconnect.reconnect_loop(radio), budget=6)
+    events = [kind for kind, transport in link.wire if transport is port]
+    assert events[:3] == ["on", "off", "close"]
+
+
+async def test_control_watchdog_releases_before_retiring_generation(
+    link: Link, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio = link.radio
+    await hold_tx(link, "control-watchdog")
+    radio._control_phase._stop_watchdog()
+    monkeypatch.setattr(radio, "_reconnect_loop", AsyncMock())
+    monkeypatch.setattr(radio, "WATCHDOG_CHECK_INTERVAL", 0.02)
+    radio._watchdog_timeout = 0.01
+    await link.complete(radio_reconnect.watchdog_loop(radio), budget=6)
+    assert [kind for kind, _ in link.wire][:2] == ["on", "off"]
+
+
 @pytest.mark.parametrize(
     ("stalled", "owed"),
     [(False, False), (True, False), (True, True)],

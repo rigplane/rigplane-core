@@ -131,6 +131,9 @@ async def watchdog_loop(radio: IcomRadio) -> None:
                     "Watchdog: no activity for %.1fs, triggering reconnect",
                     idle,
                 )
+                await radio._park_managed_tx()
+                if not radio._connected:
+                    return
                 radio._conn_state = RadioConnectionState.RECONNECTING
                 # Surface the trigger immediately — first attempt is imminent.
                 _emit_reconnect_status(
@@ -168,6 +171,9 @@ async def reconnect_loop(radio: IcomRadio) -> None:
                 radio, "reconnecting", attempt=attempt, next_retry_seconds=delay
             )
             try:
+                await radio._park_managed_tx()
+                if radio._owner_stop_epoch != owner_stop_epoch:
+                    return
                 radio._civ_runtime.advance_generation("reconnect-attempt")
                 # Capture audio state for auto-recovery.
                 audio_snapshot = radio._audio_runtime.capture_snapshot()

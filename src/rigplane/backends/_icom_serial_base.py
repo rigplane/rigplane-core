@@ -557,6 +557,9 @@ class _IcomSerialRadioBase(CoreRadio):
             # with the watchdog's guard.
             return
 
+        if self._civ_transport is not None:
+            await self._park_managed_tx()
+
         # MOR-3071 round 4: a committed attempt opens a NEW link. The
         # answer recorded for the old link no longer applies, and a live
         # re-read task from an earlier hold must be cancelled before the
@@ -692,6 +695,7 @@ class _IcomSerialRadioBase(CoreRadio):
         await self.disconnect()
 
     async def disconnect(self) -> None:
+        await self._park_managed_tx()
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._advance_civ_generation("serial-disconnect")
         self.serial_open_error = None
@@ -758,8 +762,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # MOR-3436: per-attempt owner-stop epoch, captured before the
         # first await, for the audio tail at this reconnect's completion.
         owner_stop_epoch = self._owner_stop_epoch
-        if self._managed_tx_composition is not None:
-            await self._park_managed_tx()
+        await self._park_managed_tx()
         self._count_serial_link_episode()
         self.serial_baud_notice = None
         self._conn_state = RadioConnectionState.RECONNECTING
