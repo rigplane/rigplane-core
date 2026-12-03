@@ -560,6 +560,25 @@ class _RxPlayoutBuffer:
             if missed_at is not None and now - missed_at <= 2 * _RX_MAX_DELAY:
                 self._observe(now, now - missed_at)
             return
+        if delta >= _RX_MAX_DATAGRAMS and advanced and self.deadline is None:
+            # MOR-5193: playout parked after a loss longer than the receive
+            # window (concealment budget exhausted, no timer, empty buffer).
+            # A fresh forward datagram — not a stale retransmit, which is
+            # not ``advanced`` — re-anchors the cursor on itself so paced
+            # live packets are buffered again instead of rejected forever
+            # by the window check below.
+            self._buffer.clear()
+            self._payload_bytes = 0
+            self._next_seq = seq
+            self._media_at = now
+            self._silence_elapsed = 0.0
+            self._lag = 0.0
+            self._waiting = None
+            self._behind = False
+            self._missed.clear()
+            # Like startup, let the re-anchored block's fragments reorder.
+            self._committed = False
+            delta = 0
         if seq in self._buffer:
             self.duplicate_count += 1
             return
