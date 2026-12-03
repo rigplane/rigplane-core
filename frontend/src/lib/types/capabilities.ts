@@ -264,7 +264,9 @@ export interface Capabilities {
   agcModes?: number[];    // AGC mode values (e.g. [1,2,3] = FAST/MID/SLOW)
   agcLabels?: Record<string, string>;  // AGC mode labels (e.g. {"1":"FAST","2":"MID","3":"SLOW"})
   scanTypeValues?: number[];    // Profile-declared scan start types
+  scanTypeLabels?: Record<string, string>;
   scanResumeValues?: number[];  // Profile-declared scan resume modes
+  scanResumeLabels?: Record<string, string>;
   /** Profile-declared Manual Notch Width choices (MOR-1685), in value
    *  order — present with the profile's choices, `[]` when the radio
    *  declares none, absent on older servers (scalar fallback). */

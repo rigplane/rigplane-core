@@ -23,6 +23,8 @@ from rigplane.exceptions import CommandError
 from serial_stub import SerialMockRadio
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
+from rigplane.runtime import _civ_rx as civ_runtime_module
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers import AudioBroadcaster
 from rigplane.web.protocol import AUDIO_CODEC_PCM16, AUDIO_HEADER_SIZE
 from rigplane.web.server import WebConfig, WebServer
@@ -164,19 +166,6 @@ class _BridgeSoundDevice:
 
 def _addr_from_asyncio_server(server: asyncio.Server) -> tuple[str, int]:
     return server.sockets[0].getsockname()
-
-
-async def _yield_until(predicate, timeout: float = 1.0) -> None:  # type: ignore[no-untyped-def]
-    """Yield to the event loop until ``predicate()`` is truthy (or timeout).
-
-    A fixed number of ``asyncio.sleep(0)`` yields is interpreter-sensitive:
-    pre-3.12 ``asyncio.wait_for`` wraps its awaitable in an extra Task
-    (gh-96764), so frame propagation through AudioBus → bridge loops needs
-    more event-loop iterations on 3.11 than on 3.12+.
-    """
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate() and asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(0)
 
 
 async def _read_http_response(
@@ -484,25 +473,77 @@ async def test_serial_audio_rx_delivers_inline_when_already_on_owner_loop() -> N
 
 
 @pytest.mark.asyncio
-async def test_web_audio_broadcaster_smoke_with_serial_backend_audio_driver() -> None:
+@pytest.mark.timeout(30)
+async def test_web_audio_broadcaster_smoke_with_serial_backend_audio_driver(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    virtual_clock.scope_to(monkeypatch, civ_runtime_module)
+    # Keep pacing sleeps driven by loop timers while monotonic reads use
+    # the same clock (as in test_credential_refresh.py).
+    monkeypatch.setattr(civ_runtime_module, "asyncio", asyncio)
     serial_audio = _FakeUsbAudioDriver()
     radio = Icom7610SerialRadio(
         device="/dev/tty.usbmodem-IC7610",
         civ_link=_FakeSerialCivLink(),
         audio_driver=serial_audio,
     )
-    await radio.connect()
     broadcaster = AudioBroadcaster(radio)
-    queue = await broadcaster.subscribe()
-    pcm_frame = b"\xab\xcd" * 960
+    queue: asyncio.Queue[bytes] | None = None
+    tasks: list[asyncio.Task] = []
     try:
+        connecting = asyncio.create_task(radio.connect())
+        tasks.append(connecting)
+        await await_until(connecting.done, description="serial radio connects")
+        await connecting
+        subscribing = asyncio.create_task(broadcaster.subscribe())
+        tasks.append(subscribing)
+        # AudioBroadcaster._apply_phones_mix_off sends after the identity
+        # read; drive CivRuntime._execute_civ_raw's pacing sleep.
+        await virtual_clock.elapse(radio._civ_min_interval)
+        await await_until(subscribing.done, description="audio relay subscribes")
+        queue = await subscribing
+        pcm_frame = b"\xab\xcd" * 960
         serial_audio.emit_rx_pcm(pcm_frame)
-        web_frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+        # Real event: the frame travels radio callback -> AudioBus ->
+        # relay task -> subscriber queue over loop turns, no timers.
+        await await_until(
+            lambda: not queue.empty(),
+            timeout=1.0,
+            description="broadcaster relays the serial RX frame to the subscriber",
+        )
+        web_frame = queue.get_nowait()
         assert web_frame[1] == AUDIO_CODEC_PCM16
         assert web_frame[AUDIO_HEADER_SIZE:] == pcm_frame
     finally:
-        await broadcaster.unsubscribe(queue)
-        await radio.disconnect()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        try:
+            await await_until(
+                lambda: all(task.done() for task in tasks),
+                description="serial audio setup tasks settle",
+            )
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if queue is None and len(tasks) == 2 and not tasks[1].cancelled():
+                if tasks[1].exception() is None:
+                    queue = tasks[1].result()
+            if queue is not None:
+                stopping = asyncio.create_task(broadcaster.unsubscribe(queue))
+                try:
+                    await await_until(stopping.done, description="audio relay stops")
+                    await stopping
+                finally:
+                    stopping.cancel()
+        finally:
+            disconnecting = asyncio.create_task(radio.disconnect())
+            try:
+                await await_until(
+                    disconnecting.done, description="serial radio disconnects"
+                )
+                await disconnecting
+            finally:
+                disconnecting.cancel()
 
 
 @pytest.mark.asyncio
@@ -534,10 +575,12 @@ async def test_audio_bridge_smoke_with_serial_backend_audio_driver() -> None:
         await asyncio.sleep(0)
 
         # RX path: serial driver → AudioBus → _rx_loop → FakeTxStream.
-        # _yield_until: the number of event-loop hops differs across Python
-        # versions (see helper docstring), so poll instead of a fixed yield.
         serial_audio.emit_rx_pcm(b"\x10\x20" * 960)
-        await _yield_until(lambda: backend.tx_streams[0].written_frames)
+        await await_until(
+            lambda: backend.tx_streams[0].written_frames,
+            timeout=1.0,
+            description="RX frame reaches bridge output",
+        )
         assert backend.tx_streams[0].written_frames, (
             "RX frame did not reach bridge output"
         )
@@ -548,7 +591,11 @@ async def test_audio_bridge_smoke_with_serial_backend_audio_driver() -> None:
         backend.rx_streams[0].inject_frame(pcm_tx)
         # inject_frame calls _on_tx_capture via call_soon_threadsafe, then
         # _tx_loop must process the queued frame — again hop-count-sensitive.
-        await _yield_until(lambda: serial_audio.tx_frames)
+        await await_until(
+            lambda: serial_audio.tx_frames,
+            timeout=1.0,
+            description="TX frame reaches serial radio",
+        )
         assert serial_audio.tx_frames, "TX frame did not reach radio"
 
         await bridge.stop()
@@ -603,7 +650,10 @@ def _required_v2_field_keys(receiver_count: int) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_serial_mock_observation_backs_all_v2_fields() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_mock_observation_backs_all_v2_fields(
+    virtual_clock: VirtualClock,
+) -> None:
     """Gate-8 regression: ``WebServer(SerialMockRadio())`` must observation-back
     every v2-rendered field so the desktop-v2 availability gate (MOR-429)
     renders the controls the live Playwright audit exercises (MOR-437).
@@ -614,10 +664,14 @@ async def test_serial_mock_observation_backs_all_v2_fields() -> None:
         radio,
         WebConfig(host="127.0.0.1", port=0, keepalive_interval=9999.0),
     )
-    await server.start()
+    starting = asyncio.create_task(server.start())
     try:
-        # Let the observation poller seed the StateStore baseline.
-        await asyncio.sleep(0.1)
+        await await_until(starting.done, description="mock web server starts")
+        await starting
+        # Let the observation poller seed the StateStore baseline: the
+        # poller's cadence sleeps are loop timers, so advance virtual time
+        # instead of sleeping on the wall clock.
+        await virtual_clock.elapse(0.1)
         state = server.build_public_state()
         field_status = state["fieldStatus"]
         receiver_count = server._get_profile().receiver_count
@@ -650,10 +704,26 @@ async def test_serial_mock_observation_backs_all_v2_fields() -> None:
 
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         server.command_queue.put_ordered(SetRfGain(level=42, receiver=0), future=future)
-        await asyncio.wait_for(future, timeout=2.0)
-        await asyncio.sleep(0.1)
+        await virtual_clock.elapse(0.1)
+        await await_until(
+            lambda: future.done(),
+            timeout=2.0,
+            description="ordered SetRfGain command completes on the mock",
+        )
+        await future
+        # The re-read that publishes the new value rides the next poll
+        # cadence: advance virtual time past it, as the sleep did in real time.
+        await virtual_clock.elapse(0.1)
         updated = server.build_public_state()
         assert updated["main"]["rfGain"] == 42 / 255
         assert updated["fieldStatus"]["main.rfGain"]["availability"] == "available"
     finally:
-        await server.stop()
+        starting.cancel()
+        await await_until(starting.done, description="mock server startup settles")
+        await asyncio.gather(starting, return_exceptions=True)
+        stopping = asyncio.create_task(server.stop())
+        try:
+            await await_until(stopping.done, description="mock web server stops")
+            await stopping
+        finally:
+            stopping.cancel()

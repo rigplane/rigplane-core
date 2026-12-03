@@ -27,6 +27,7 @@ from rigplane.diagnostics import (
     UploadFailed,
     upload_bundle,
 )
+from rigplane.testing.timing import VirtualClock, await_until
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -336,14 +337,37 @@ async def test_upload_network_error_on_unreachable(bundle_file: Path) -> None:
 async def test_upload_timeout_raises_network_error(
     make_server: Callable[[HandlerType], Awaitable[TestServer]],
     bundle_file: Path,
+    virtual_clock: VirtualClock,
 ) -> None:
+    """A server slower than the client timeout raises a typed NetworkError.
+
+    Virtual time: the 2 s server delay and the 0.1 s client timeout both run
+    on the loop clock, so the test advances the clock past the timeout
+    instead of sleeping it out in wall time.
+    """
+    received = asyncio.Event()
+
     async def handler(_request: web.Request) -> web.Response:
+        received.set()
         await asyncio.sleep(2.0)
         return web.json_response(_success_body())
 
     server = await make_server(handler)
+    task = asyncio.ensure_future(
+        upload_bundle(bundle_file, {}, endpoint=_url(server), timeout_s=0.1)
+    )
+    # The client timeout timer is scheduled when the request starts; wait for
+    # the real arrival first so the elapse below fires that timer.
+    await await_until(
+        received.is_set,
+        timeout=5.0,
+        description="the server receiving the upload",
+    )
+    await virtual_clock.elapse(0.2)
     with pytest.raises(NetworkError):
-        await upload_bundle(bundle_file, {}, endpoint=_url(server), timeout_s=0.1)
+        await task
+    # Let the slow handler run out so the server teardown closes cleanly.
+    await virtual_clock.elapse(2.0)
 
 
 async def test_upload_missing_bundle_raises_network_error(tmp_path: Path) -> None:

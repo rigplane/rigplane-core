@@ -23,6 +23,7 @@ from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
 from rigplane.runtime.managed_tx_fence import TxAbortFence
+from rigplane.testing.timing import await_until
 from test_managed_tx_authority import FakeConfigStore, FakeLane
 
 from tci_adapter_stub import StubCommandQueue, StubCommandService, StubIcomRadio
@@ -143,8 +144,25 @@ class _E2E:
 
     async def stop_web(self, web_task: "asyncio.Task[int]") -> int:
         self.stop_event.set()
-        async with asyncio.timeout(10.0):
-            return await web_task
+        # The web task exits on the stop event; wait for that real
+        # shutdown, bounded in real time (MOR-4075). On a stuck shutdown
+        # (or test cancellation) cancel the task and await it so its
+        # finally restores the global patches before the error propagates.
+        try:
+            await await_until(
+                web_task.done,
+                timeout=10.0,
+                description="web task to stop after the stop event",
+            )
+        except BaseException:
+            if not web_task.done():
+                web_task.cancel()
+                try:
+                    await web_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            raise
+        return await web_task
 
 
 @pytest.fixture()
@@ -158,24 +176,34 @@ def tcp_available() -> None:
         probe.close()
 
 
-async def _wait_until(predicate, timeout: float = 5.0) -> None:  # type: ignore[no-untyped-def]
-    async with asyncio.timeout(timeout):
-        while not predicate():
-            await asyncio.sleep(0.005)
+def _port_or_none(server: TciAdapterServer) -> int | None:
+    """The bound port once the adapter has bound its socket, else None."""
+    try:
+        port: int = server.bound_port
+    except RuntimeError:
+        return None
+    return port
 
 
 async def _bound_port(server: TciAdapterServer) -> int:
-    async with asyncio.timeout(10.0):
-        while True:
-            try:
-                return server.bound_port
-            except RuntimeError:
-                await asyncio.sleep(0.005)
+    # The adapter binds its socket on start; wait for that real event,
+    # bounded in real time (MOR-4075).
+    await await_until(
+        lambda: _port_or_none(server) is not None,
+        timeout=10.0,
+        description="TCI adapter to bind its port",
+    )
+    return server.bound_port
 
 
 async def _drive_session(e2e: _E2E) -> None:
-    async with asyncio.timeout(10.0):
-        await _wait_until(lambda: len(e2e.servers) == 1)
+    # The web seat starts the TCI adapter on its own task; wait for that
+    # real startup, bounded in real time (MOR-4075).
+    await await_until(
+        lambda: len(e2e.servers) == 1,
+        timeout=5.0,
+        description="TCI adapter server to appear",
+    )
     server = e2e.servers[0]
     port = await _bound_port(server)
     assert server._authority is e2e.authority  # noqa: SLF001
@@ -191,19 +219,35 @@ async def _drive_session(e2e: _E2E) -> None:
     await listener.start()
     try:
         await listener.ready()
-        await _wait_until(lambda: ("READY", None, None, None) in observed)
+        await await_until(
+            lambda: ("READY", None, None, None) in observed,
+            timeout=5.0,
+            description="READY burst to arrive",
+        )
         assert ("VFO", 0, 0, 14074000) in observed
         assert ("RECEIVE_ONLY", None, None, False) in observed
         assert ("TX_ENABLE", 0, None, True) in observed
 
         await listener.send("vfo:0,0,14074001;")
-        await _wait_until(lambda: ("VFO", 0, 0, 14074001) in observed)
+        await await_until(
+            lambda: ("VFO", 0, 0, 14074001) in observed,
+            timeout=5.0,
+            description="VFO echo to arrive",
+        )
 
         await listener.send("modulation:0,DIGU;")
-        await _wait_until(lambda: ("MODULATION", 0, None, "DIGU") in observed)
+        await await_until(
+            lambda: ("MODULATION", 0, None, "DIGU") in observed,
+            timeout=5.0,
+            description="MODULATION echo to arrive",
+        )
 
         await listener.send("trx:0,true;")
-        await _wait_until(lambda: ("TRX", 0, None, True) in observed)
+        await await_until(
+            lambda: ("TRX", 0, None, True) in observed,
+            timeout=5.0,
+            description="TRX keyed echo to arrive",
+        )
         assert [e.operation.name for e in e2e.lane.effects] == ["PTT_ON"]
         snapshot = await e2e.authority.snapshot()
         from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
@@ -217,7 +261,11 @@ async def _drive_session(e2e: _E2E) -> None:
         # the unkey send below leaves the authority keyed and fails here.
         await listener.send("trx:0,false;")
         mark = len(observed)
-        await _wait_until(lambda: ("TRX", 0, None, False) in observed[mark:])
+        await await_until(
+            lambda: ("TRX", 0, None, False) in observed[mark:],
+            timeout=5.0,
+            description="fresh TRX unkeyed echo to arrive",
+        )
         snapshot = await e2e.authority.snapshot()
         from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
 
@@ -235,6 +283,11 @@ async def _drive_session(e2e: _E2E) -> None:
     assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
 
 
+# Real socket integration: the eesdr_tci Listener handshake and the TCI
+# adapter run on real loop time (protocol timers need loop.time to
+# advance, so no virtual clock here — MOR-4075). Every wait is a real
+# event bounded by await_until; the mark below only fires on a stuck run.
+@pytest.mark.timeout(120)
 async def test_tci_wiring_end_to_end(tcp_available: None) -> None:
     e2e = _E2E()
     web_task = asyncio.ensure_future(e2e.run_web())
@@ -245,6 +298,7 @@ async def test_tci_wiring_end_to_end(tcp_available: None) -> None:
     await e2e.authority.close()
 
 
+@pytest.mark.timeout(120)
 async def test_tci_wiring_start_stop_twice(tcp_available: None) -> None:
     for _ in range(2):
         e2e = _E2E()

@@ -492,13 +492,14 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E (p.3): 01 programmed/memory, 02 programmed, 03 dF, 12 fine
-# programmed, 13 fine dF, 22 memory, 23 select memory, 24 mode select.
+# CI-V 0x0E: IC-905 CI-V Reference Guide, p.3.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23, 0x24]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan", "36" = "Mode select scan" }
 
 [scan_resume]
-# CI-V 0x0E (p.3): D0 = resume OFF, D3 = resume ON (close & delay).
+# CI-V 0x0E: IC-905 CI-V Reference Guide, p.3 (D3: Close&Delay).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 # No 0x12 antenna-select or 0x16 0x53 RX-antenna row in the guide.

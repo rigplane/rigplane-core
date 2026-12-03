@@ -13,10 +13,11 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import (
     SerialFrameOverflowError,
     SerialFrameTimeoutError,
 )
+from rigplane.backends.icom7610.drivers import serial_civ_link as serial_link_module
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.commands import parse_civ_frame
 from rigplane.exceptions import CommandError
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 _ON = b"\x98\xe0\x1c\x00\x01"
 _OFF = b"\x98\xe0\x1c\x00\x00"
@@ -118,7 +119,12 @@ async def _make_link(
         max_write_queue=queue_size,
         open_serial_connection=_open,
     )
-    await link.connect()
+    connecting = asyncio.create_task(link.connect())
+    try:
+        await await_until(connecting.done, description="fake serial link connects")
+        await connecting
+    finally:
+        connecting.cancel()
     return link, fake_reader, fake_writer
 
 
@@ -128,7 +134,7 @@ def _wire(payload: bytes) -> bytes:
 
 async def _cleanup_writes(
     link: SerialCivLink,
-    tasks: list[asyncio.Task[None]],
+    tasks: list[asyncio.Task],
     *writers: _FakeWriter,
     old_worker: asyncio.Task[None] | None = None,
 ) -> None:
@@ -139,16 +145,32 @@ async def _cleanup_writes(
             writer._close_gate.set()
     # Release controlled drains before cancellation, including the fake which
     # deliberately resists cancellation. This helper is cleanup only.
-    for _ in range(3):
-        await asyncio.sleep(0)
     for task in tasks:
         if not task.done():
             task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    if old_worker is not None and old_worker is not link._writer_task:
-        old_worker.cancel()
-        await asyncio.gather(old_worker, return_exceptions=True)
-    await link.disconnect()
+    try:
+        await await_until(
+            lambda: all(task.done() for task in tasks),
+            description="released serial write tasks settle",
+        )
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        try:
+            if old_worker is not None and old_worker is not link._writer_task:
+                old_worker.cancel()
+                await await_until(
+                    old_worker.done, description="retired serial writer stops"
+                )
+                await asyncio.gather(old_worker, return_exceptions=True)
+        finally:
+            stopping = asyncio.create_task(link.disconnect())
+            try:
+                await await_until(
+                    stopping.done, description="serial link cleanup completes"
+                )
+                await stopping
+            finally:
+                stopping.cancel()
 
 
 def _install_replacement(link: SerialCivLink, writer: _FakeWriter) -> None:
@@ -162,28 +184,45 @@ def _install_replacement(link: SerialCivLink, writer: _FakeWriter) -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_written_waits_for_drain_and_preserves_raw_enqueue() -> None:
+@pytest.mark.timeout(30)
+async def test_send_written_waits_for_drain_and_preserves_raw_enqueue(
+    virtual_clock: VirtualClock,
+) -> None:
     gate = asyncio.Event()
     link, _, writer = await _make_link(writer=_FakeWriter(drain_gate=gate))
     tasks: list[asyncio.Task[None]] = []
     try:
         written = asyncio.create_task(link.send_written(_ON))
         tasks.append(written)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the keyed write",
+        )
         await link.send(_QUERY)
         assert writer.writes == [_wire(_ON)]
         assert not written.done(), "send_written completed before drain"
         gate.set()
-        await asyncio.wait_for(written, timeout=1)
-        await asyncio.wait_for(link.send_written(_OFF), timeout=1)
+        await await_until(
+            lambda: written.done(), description="drain releases the keyed write"
+        )
+        await written
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(
+            lambda: off.done(), description="fresh session drains the new write"
+        )
+        await off
         assert writer.writes == [_wire(_ON), _wire(_QUERY), _wire(_OFF)]
     finally:
         await _cleanup_writes(link, tasks, writer)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("guard_failure", ["false", "raises"])
-async def test_send_written_rechecks_guard_at_writer(guard_failure: str) -> None:
+async def test_send_written_rechecks_guard_at_writer(
+    virtual_clock: VirtualClock, guard_failure: str
+) -> None:
     gate = asyncio.Event()
     link, _, writer = await _make_link(writer=_FakeWriter(drain_gate=gate))
     current = True
@@ -197,16 +236,20 @@ async def test_send_written_rechecks_guard_at_writer(guard_failure: str) -> None
 
     try:
         await link.send(_QUERY)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the blocking write",
+        )
         pending = asyncio.create_task(link.send_written(_ON, is_current=is_current))
         tasks.append(pending)
         await asyncio.sleep(0)
         assert not pending.done()
         current = False
         gate.set()
-        result = await asyncio.wait_for(
-            asyncio.gather(pending, return_exceptions=True), timeout=1
+        await await_until(
+            lambda: pending.done(), description="retired guard fails the parked send"
         )
+        result = await asyncio.gather(pending, return_exceptions=True)
         assert writer.writes == [_wire(_QUERY)], "stale ON reached serial writer"
         if guard_failure == "raises":
             assert result[0] is failure
@@ -214,15 +257,22 @@ async def test_send_written_rechecks_guard_at_writer(guard_failure: str) -> None
             assert isinstance(result[0], CommandError)
         assert not writer.closed
         assert link.ready
-        await asyncio.wait_for(link.send_written(_OFF), timeout=1)
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(
+            lambda: off.done(), description="fresh session drains the new write"
+        )
+        await off
         assert writer.writes == [_wire(_QUERY), _wire(_OFF)]
     finally:
         await _cleanup_writes(link, tasks, writer)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("replacement", ["queue", "writer", "both"])
 async def test_send_written_captures_session_before_backpressure(
+    virtual_clock: VirtualClock,
     replacement: str,
 ) -> None:
     gate = asyncio.Event()
@@ -233,7 +283,10 @@ async def test_send_written_captures_session_before_backpressure(
     tasks: list[asyncio.Task[None]] = []
     try:
         await link.send(_QUERY)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the blocking write",
+        )
         await link.send(_QUERY)
         pending = asyncio.create_task(link.send_written(_ON, is_current=lambda: True))
         tasks.append(pending)
@@ -243,9 +296,11 @@ async def test_send_written_captures_session_before_backpressure(
             link._write_queue = asyncio.Queue(maxsize=1)
         if replacement in {"writer", "both"}:
             link._writer = newer
-        result = await asyncio.wait_for(
-            asyncio.gather(pending, return_exceptions=True), timeout=1
+        await await_until(
+            lambda: pending.done(),
+            description="replaced session fails the parked send",
         )
+        result = await asyncio.gather(pending, return_exceptions=True)
         assert writer.writes == [_wire(_QUERY)]
         assert newer.writes == [], "old queued ON crossed serial session identity"
         assert isinstance(result[0], ConnectionError)
@@ -257,7 +312,10 @@ async def test_send_written_captures_session_before_backpressure(
 
 
 @pytest.mark.asyncio
-async def test_admitted_write_rechecks_writer_identity_before_write() -> None:
+@pytest.mark.timeout(30)
+async def test_admitted_write_rechecks_writer_identity_before_write(
+    virtual_clock: VirtualClock,
+) -> None:
     gate = asyncio.Event()
     link, _, writer = await _make_link(
         queue_size=1, writer=_FakeWriter(drain_gate=gate)
@@ -266,7 +324,10 @@ async def test_admitted_write_rechecks_writer_identity_before_write() -> None:
     tasks: list[asyncio.Task[None]] = []
     try:
         await link.send(_QUERY)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the blocking write",
+        )
         pending = asyncio.create_task(link.send_written(_ON, is_current=lambda: True))
         tasks.append(pending)
         await asyncio.sleep(0)
@@ -274,9 +335,11 @@ async def test_admitted_write_rechecks_writer_identity_before_write() -> None:
         assert not pending.done()
         link._writer = newer
         gate.set()
-        result = await asyncio.wait_for(
-            asyncio.gather(pending, return_exceptions=True), timeout=1
+        await await_until(
+            lambda: pending.done(),
+            description="replaced writer fails the admitted send",
         )
+        result = await asyncio.gather(pending, return_exceptions=True)
         assert writer.writes == [_wire(_QUERY)], "admitted ON used retired writer"
         assert newer.writes == [], "admitted ON crossed writer identity"
         assert isinstance(result[0], ConnectionError)
@@ -288,8 +351,10 @@ async def test_admitted_write_rechecks_writer_identity_before_write() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("waiting_for_space", [False, True])
 async def test_cancelled_queued_write_keeps_active_neighbor_and_successor(
+    virtual_clock: VirtualClock,
     waiting_for_space: bool,
 ) -> None:
     gate = asyncio.Event()
@@ -299,7 +364,10 @@ async def test_cancelled_queued_write_keeps_active_neighbor_and_successor(
     tasks: list[asyncio.Task[None]] = []
     try:
         await link.send(_QUERY)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the blocking write",
+        )
         if waiting_for_space:
             await link.send(_QUERY)
         pending = asyncio.create_task(link.send_written(_ON))
@@ -307,12 +375,18 @@ async def test_cancelled_queued_write_keeps_active_neighbor_and_successor(
         await asyncio.sleep(0)
         assert not pending.done()
         pending.cancel()
+        await await_until(pending.done, description="queued send cancellation settles")
         with pytest.raises(asyncio.CancelledError):
             await pending
         assert not writer.closed, "queued cancellation retired active neighbor"
         assert link.ready
         gate.set()
-        await asyncio.wait_for(link.send_written(_OFF), timeout=1)
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(
+            lambda: off.done(), description="fresh session drains the new write"
+        )
+        await off
         queries = [_wire(_QUERY)] * (2 if waiting_for_space else 1)
         assert writer.writes == [*queries, _wire(_OFF)]
     finally:
@@ -320,7 +394,10 @@ async def test_cancelled_queued_write_keeps_active_neighbor_and_successor(
 
 
 @pytest.mark.asyncio
-async def test_active_write_cancellation_closes_captured_not_replacement() -> None:
+@pytest.mark.timeout(30)
+async def test_active_write_cancellation_closes_captured_not_replacement(
+    virtual_clock: VirtualClock,
+) -> None:
     gate = asyncio.Event()
     link, _, writer = await _make_link(writer=_FakeWriter(drain_gate=gate))
     newer = _FakeWriter()
@@ -329,16 +406,25 @@ async def test_active_write_cancellation_closes_captured_not_replacement() -> No
     try:
         pending = asyncio.create_task(link.send_written(_ON))
         tasks.append(pending)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the keyed write",
+        )
         _install_replacement(link, newer)
         pending.cancel()
+        await await_until(lambda: pending.done(), description="cancelled send settles")
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(pending, timeout=1)
+            await pending
         assert writer.closed, "active cancellation left captured writer open"
         assert not newer.closed, "old cancellation closed replacement writer"
         assert link._writer is newer
         assert link.ready
-        await asyncio.wait_for(link.send_written(_OFF), timeout=1)
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(
+            lambda: off.done(), description="fresh session drains the new write"
+        )
+        await off
         assert writer.writes == [_wire(_ON)]
         assert newer.writes == [_wire(_OFF)]
     finally:
@@ -346,7 +432,10 @@ async def test_active_write_cancellation_closes_captured_not_replacement() -> No
 
 
 @pytest.mark.asyncio
-async def test_replacement_off_follows_last_possible_old_session_on() -> None:
+@pytest.mark.timeout(30)
+async def test_replacement_off_follows_last_possible_old_session_on(
+    virtual_clock: VirtualClock,
+) -> None:
     gate = asyncio.Event()
     writer = _FakeWriter(drain_gate=gate, resist_cancel=True)
     link, _, _ = await _make_link(writer=writer)
@@ -356,21 +445,38 @@ async def test_replacement_off_follows_last_possible_old_session_on() -> None:
     try:
         pending = asyncio.create_task(link.send_written(_ON))
         tasks.append(pending)
-        await asyncio.wait_for(writer.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the keyed write",
+        )
         await link.send(_ON)
         pending.cancel()
-        await asyncio.wait_for(writer.close_called.wait(), timeout=1)
+        await await_until(
+            lambda: writer.close_called.is_set(),
+            description="cancelled drain retires the captured writer",
+        )
         _install_replacement(link, newer)
-        await asyncio.wait_for(link.send_written(_OFF), timeout=1)
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(
+            lambda: off.done(), description="replacement drains the OFF write"
+        )
+        await off
         assert writer.closed
         assert writer.writes == [_wire(_ON)]
         assert newer.writes == [_wire(_OFF)]
         gate.set()
+        await await_until(lambda: pending.done(), description="cancelled send settles")
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(pending, timeout=1)
+            await pending
         # A further completed write puts the assertion after the released old
         # drain as well as after the replacement's receive command.
-        await asyncio.wait_for(link.send_written(_QUERY), timeout=1)
+        query = asyncio.create_task(link.send_written(_QUERY))
+        tasks.append(query)
+        await await_until(
+            lambda: query.done(), description="replacement drains the QUERY write"
+        )
+        await query
         assert writer.writes == [_wire(_ON)], "old queued ON escaped after new OFF"
         assert newer.writes == [_wire(_OFF), _wire(_QUERY)]
         assert not newer.closed
@@ -380,8 +486,10 @@ async def test_replacement_off_follows_last_possible_old_session_on() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("failure_type", [OSError, RuntimeError])
 async def test_retired_worker_exits_after_cancel_resistant_drain_error(
+    virtual_clock: VirtualClock,
     failure_type: type[Exception],
 ) -> None:
     gate = asyncio.Event()
@@ -395,49 +503,71 @@ async def test_retired_worker_exits_after_cancel_resistant_drain_error(
     assert old_worker is not None
     newer = _FakeWriter()
     pending = asyncio.create_task(link.send_written(_ON))
+    tasks = [pending]
     try:
-        await writer.drain_started.wait()
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the keyed write",
+        )
         pending.cancel()
-        await writer.cancel_resisted.wait()
+        await await_until(
+            lambda: writer.cancel_resisted.is_set(),
+            description="drain resists the cancellation",
+        )
         _install_replacement(link, newer)
         gate.set()
-        _, unfinished = await asyncio.wait({pending, old_worker}, timeout=1)
-        assert not unfinished, "retired error path left worker or sender unfinished"
+        await await_until(
+            lambda: pending.done() and old_worker.done(),
+            description="retired error path left worker or sender unfinished",
+        )
         assert pending.cancelled()
         assert writer.closed
         assert writer.writes == [_wire(_ON)]
         assert not newer.closed
         assert link.ready
-        await link.send_written(_OFF)
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(off.done, description="replacement writer drains OFF")
+        await off
         assert newer.writes == [_wire(_OFF)]
     finally:
-        await _cleanup_writes(link, [pending], writer, newer, old_worker=old_worker)
+        await _cleanup_writes(link, tasks, writer, newer, old_worker=old_worker)
 
 
 @pytest.mark.asyncio
-async def test_idle_disconnect_joins_worker_before_raising_close_error() -> None:
+@pytest.mark.timeout(30)
+async def test_idle_disconnect_joins_worker_before_raising_close_error(
+    virtual_clock: VirtualClock,
+) -> None:
     close_gate = asyncio.Event()
     failure = OSError("serial close failed")
     writer = _FakeWriter(close_gate=close_gate, close_error=failure)
     link, _, _ = await _make_link(writer=writer)
     old_worker = link._writer_task
     assert old_worker is not None
-    await asyncio.sleep(0)
+    await virtual_clock.elapse(0)
     assert not old_worker.done()
     stopping = asyncio.create_task(link.disconnect())
     try:
-        await asyncio.wait_for(writer.close_called.wait(), timeout=1)
-        done, _ = await asyncio.wait({stopping}, timeout=0.05)
-        assert not done, "close error escaped before idle writer retirement"
-        await asyncio.wait_for(writer.wait_closed_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer.close_called.is_set(),
+            description="disconnect closes the idle writer",
+        )
+        await virtual_clock.elapse(0.05)
+        assert not stopping.done(), "close error escaped before idle writer retirement"
+        await await_until(
+            lambda: writer.wait_closed_started.is_set(),
+            description="retirement reaches wait_closed",
+        )
         assert old_worker.done()
         assert not stopping.done()
         assert not link.ready
         assert writer.writes == []
         close_gate.set()
-        result = await asyncio.wait_for(
-            asyncio.gather(stopping, return_exceptions=True), timeout=1
+        await await_until(
+            lambda: stopping.done(), description="disconnect surfaces the close error"
         )
+        result = await asyncio.gather(stopping, return_exceptions=True)
         assert result[0] is failure
         assert old_worker.done()
     finally:
@@ -445,9 +575,11 @@ async def test_idle_disconnect_joins_worker_before_raising_close_error() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("initiator", ["disconnect", "active-cancel"])
 @pytest.mark.parametrize("close_raises", [False, True])
 async def test_overlapping_disconnect_joins_drain_and_wait_closed(
+    virtual_clock: VirtualClock,
     initiator: str,
     close_raises: bool,
 ) -> None:
@@ -463,35 +595,53 @@ async def test_overlapping_disconnect_joins_drain_and_wait_closed(
     pending = asyncio.create_task(link.send_written(_ON))
     tasks = [pending]
     try:
-        await writer.drain_started.wait()
+        await await_until(
+            lambda: writer.drain_started.is_set(),
+            description="writer takes the keyed write",
+        )
         if initiator == "disconnect":
             first = asyncio.create_task(link.disconnect())
             tasks.append(first)
         else:
             pending.cancel()
             first = pending
-        await asyncio.wait_for(writer.close_called.wait(), timeout=1)
+        await await_until(
+            lambda: writer.close_called.is_set(),
+            description="retirement closes the captured writer",
+        )
         second = asyncio.create_task(link.disconnect())
         tasks.append(second)
-        done, _ = await asyncio.wait({first, second}, timeout=0.05)
-        assert not done, "overlapping disconnect skipped active drain retirement"
+        await virtual_clock.elapse(0.05)
+        assert not (first.done() or second.done()), (
+            "overlapping disconnect skipped active drain retirement"
+        )
         assert not old_worker.done()
-        await asyncio.wait_for(writer.cancel_resisted.wait(), timeout=1)
+        await await_until(
+            lambda: writer.cancel_resisted.is_set(),
+            description="drain resists the cancellation",
+        )
         assert link._retirement is not None
         cleanup = link._retirement[1]
         assert not cleanup.done()
         _install_replacement(link, newer)
         gate.set()
-        await writer.wait_closed_started.wait()
-        done, _ = await asyncio.wait({first, second}, timeout=0.05)
-        assert not done, "overlapping disconnect skipped captured wait_closed"
+        await await_until(
+            lambda: writer.wait_closed_started.is_set(),
+            description="retirement reaches wait_closed",
+        )
+        await virtual_clock.elapse(0.05)
+        assert not (first.done() or second.done()), (
+            "overlapping disconnect skipped captured wait_closed"
+        )
         assert old_worker.done()
         assert not cleanup.done()
         assert not newer.closed
         assert link.ready
         close_gate.set()
-        _, unfinished = await asyncio.wait(set(tasks), timeout=1)
-        assert not unfinished, "retirement callers did not settle after writer close"
+        await await_until(
+            lambda: all(task.done() for task in tasks),
+            description="retirement callers did not settle after writer close",
+        )
         results = await asyncio.gather(*tasks, return_exceptions=True)
         if initiator == "active-cancel":
             assert isinstance(results[0], asyncio.CancelledError)
@@ -508,7 +658,10 @@ async def test_overlapping_disconnect_joins_drain_and_wait_closed(
         assert cleanup.done()
         assert not newer.closed
         assert link._writer is newer
-        await link.send_written(_OFF)
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(off.done, description="replacement writer drains OFF")
+        await off
         assert newer.writes == [_wire(_OFF)]
     finally:
         await _cleanup_writes(link, tasks, writer, newer, old_worker=old_worker)
@@ -578,15 +731,24 @@ async def test_receive_drops_collision_abort_pattern() -> None:
 
 
 @pytest.mark.asyncio
-async def test_partial_frame_timeout_raises() -> None:
+@pytest.mark.timeout(30)
+async def test_partial_frame_timeout_raises(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    virtual_clock.scope_to(monkeypatch, serial_link_module)
+    monkeypatch.setattr(serial_link_module, "asyncio", asyncio)
     codec = SerialFrameCodec(max_frame_len=64, frame_timeout_s=0.001)
     link, reader, _ = await _make_link(codec=codec)
+    receiving = asyncio.create_task(link.receive(timeout=0.02))
     try:
         reader.push(b"\xfe\xfe\x98")
+        await virtual_clock.elapse(0.02)
+        assert receiving.done()
         with pytest.raises(SerialFrameTimeoutError):
-            await link.receive(timeout=0.02)
+            await receiving
     finally:
-        await link.disconnect()
+        receiving.cancel()
+        await _cleanup_writes(link, [receiving])
 
 
 @pytest.mark.asyncio
@@ -603,42 +765,68 @@ async def test_overflow_guard_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_writer_serialization_and_backpressure() -> None:
+@pytest.mark.timeout(30)
+async def test_writer_serialization_and_backpressure(
+    virtual_clock: VirtualClock,
+) -> None:
     drain_gate = asyncio.Event()
     writer = _FakeWriter(drain_gate=drain_gate)
     link, _reader, fake_writer = await _make_link(queue_size=1, writer=writer)
+    tasks: list[asyncio.Task[None]] = []
     try:
         t1 = asyncio.create_task(link.send(b"\x98\xe0\x03"))
-        await asyncio.sleep(0)
+        tasks.append(t1)
+        await await_until(
+            fake_writer.drain_started.is_set, description="first write reaches drain"
+        )
         t2 = asyncio.create_task(link.send(b"\x98\xe0\x04"))
-        await asyncio.sleep(0)
+        tasks.append(t2)
+        await await_until(t2.done, description="second write fills the serial queue")
         t3 = asyncio.create_task(link.send(b"\x98\xe0\x05"))
+        tasks.append(t3)
         await asyncio.sleep(0)
 
         assert t1.done()
         assert not t3.done()
 
         drain_gate.set()
-        await asyncio.wait_for(asyncio.gather(t1, t2, t3), timeout=0.2)
+        await await_until(
+            lambda: (
+                t1.done() and t2.done() and t3.done() and len(fake_writer.writes) == 3
+            ),
+            description="released drain serializes the queued writes",
+        )
+        await asyncio.gather(t1, t2, t3)
         assert fake_writer.writes == [
             b"\xfe\xfe\x98\xe0\x03\xfd",
             b"\xfe\xfe\x98\xe0\x04\xfd",
             b"\xfe\xfe\x98\xe0\x05\xfd",
         ]
     finally:
-        await link.disconnect()
+        await _cleanup_writes(link, tasks, fake_writer)
 
 
 @pytest.mark.asyncio
-async def test_receive_recoverable_io_error_returns_next_valid_frame() -> None:
+@pytest.mark.timeout(30)
+async def test_receive_recoverable_io_error_returns_next_valid_frame(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    virtual_clock.scope_to(monkeypatch, serial_link_module)
+    monkeypatch.setattr(serial_link_module, "asyncio", asyncio)
     link, reader, _ = await _make_link()
     radio = Icom7610SerialRadio(device="COM3", civ_link=link)
+    receiving: asyncio.Task | None = None
     try:
         reader.push_error(OSError("temporary serial read failure"))
         response = b"\xfe\xfe\xe0\x98\x03\x00\x40\x07\x14\x00\xfd"
         reader.push(response)
         # Timeout must exceed backoff (0.5s in _read_once) to allow recovery
-        received = await link.receive(timeout=1.0)
+        receiving = asyncio.create_task(link.receive(timeout=1.0))
+        await virtual_clock.elapse(0.5)
+        await await_until(
+            receiving.done, timeout=1.0, description="serial read recovers"
+        )
+        received = await receiving
         assert received == response
         record_response = getattr(received, "record_response", None)
         if record_response is not None:
@@ -650,7 +838,7 @@ async def test_receive_recoverable_io_error_returns_next_valid_frame() -> None:
         assert link.connected is True
         assert link.healthy is True
     finally:
-        await link.disconnect()
+        await _cleanup_writes(link, [receiving] if receiving is not None else [])
 
 
 @pytest.mark.asyncio
@@ -693,12 +881,20 @@ async def test_send_when_disconnected_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_receive_returns_none_on_timeout_without_data() -> None:
+@pytest.mark.timeout(30)
+async def test_receive_returns_none_on_timeout_without_data(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    virtual_clock.scope_to(monkeypatch, serial_link_module)
+    monkeypatch.setattr(serial_link_module, "asyncio", asyncio)
     link, _reader, _writer = await _make_link()
+    receiving = asyncio.create_task(link.receive(timeout=0.005))
     try:
-        assert await link.receive(timeout=0.005) is None
+        await virtual_clock.elapse(0.005)
+        assert receiving.done()
+        assert await receiving is None
     finally:
-        await link.disconnect()
+        await _cleanup_writes(link, [receiving])
 
 
 @pytest.mark.asyncio
@@ -803,26 +999,40 @@ async def test_disconnect_drops_stale_tx_queue_before_reconnect() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_backpressure_unblocks_on_disconnect() -> None:
+@pytest.mark.timeout(30)
+async def test_send_backpressure_unblocks_on_disconnect(
+    virtual_clock: VirtualClock,
+) -> None:
     drain_gate = asyncio.Event()
     writer = _FakeWriter(drain_gate=drain_gate)
     link, _reader, _writer = await _make_link(queue_size=1, writer=writer)
+    tasks: list[asyncio.Task[None]] = []
     try:
         await link.send(b"\x98\xe0\x01")
-        await asyncio.sleep(0)
+        await await_until(
+            writer.drain_started.is_set, description="first write reaches serial drain"
+        )
         await link.send(b"\x98\xe0\x02")
-        await asyncio.sleep(0)
 
         blocked_send = asyncio.create_task(link.send(b"\x98\xe0\x03"))
+        tasks.append(blocked_send)
         await asyncio.sleep(0)
         assert not blocked_send.done()
 
-        await link.disconnect()
+        stopping = asyncio.create_task(link.disconnect())
+        tasks.append(stopping)
+        await await_until(
+            stopping.done, description="disconnect retires the serial writer"
+        )
+        await stopping
+        await await_until(
+            lambda: blocked_send.done(),
+            description="disconnect fails the backpressured send",
+        )
         with pytest.raises(ConnectionError):
-            await asyncio.wait_for(blocked_send, timeout=0.1)
+            await blocked_send
     finally:
-        drain_gate.set()
-        await link.disconnect()
+        await _cleanup_writes(link, tasks, writer)
 
 
 def test_codec_encodes_unframed_payload() -> None:
@@ -873,7 +1083,10 @@ async def test_set_device_rejects_while_connected(
 
 
 @pytest.mark.asyncio
-async def test_stacked_retirement_joins_prior_before_current_close_error() -> None:
+@pytest.mark.timeout(30)
+async def test_stacked_retirement_joins_prior_before_current_close_error(
+    virtual_clock: VirtualClock,
+) -> None:
     close_a, drain_b, close_b = asyncio.Event(), asyncio.Event(), asyncio.Event()
     error_a, error_b = OSError("close A failed"), OSError("close B failed")
     writer_a = _FakeWriter(close_gate=close_a, close_error=error_a)
@@ -887,7 +1100,10 @@ async def test_stacked_retirement_joins_prior_before_current_close_error() -> No
     first = asyncio.create_task(link.disconnect())
     tasks = [first, worker_a]
     try:
-        await asyncio.wait_for(writer_a.wait_closed_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer_a.wait_closed_started.is_set(),
+            description="first retirement reaches wait_closed",
+        )
         assert worker_a.done()
         assert link._retirement is not None
         cleanup_a = link._retirement[1]
@@ -896,10 +1112,16 @@ async def test_stacked_retirement_joins_prior_before_current_close_error() -> No
         assert worker_b is not None
         tasks.append(worker_b)
         await link.send(_ON)
-        await asyncio.wait_for(writer_b.drain_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer_b.drain_started.is_set(),
+            description="second writer takes the keyed write",
+        )
         second = asyncio.create_task(link.disconnect())
         tasks.append(second)
-        await asyncio.wait_for(writer_b.close_called.wait(), timeout=1)
+        await await_until(
+            lambda: writer_b.close_called.is_set(),
+            description="second retirement closes its writer",
+        )
         assert link._retirement is not None
         cleanup_b = link._retirement[1]
         assert cleanup_b is not cleanup_a
@@ -908,10 +1130,13 @@ async def test_stacked_retirement_joins_prior_before_current_close_error() -> No
         joiner = asyncio.create_task(link.disconnect())
         tasks.append(joiner)
         drain_b.set()
-        await asyncio.wait_for(writer_b.wait_closed_started.wait(), timeout=1)
+        await await_until(
+            lambda: writer_b.wait_closed_started.is_set(),
+            description="second retirement reaches wait_closed",
+        )
         assert worker_b.done()
         close_b.set()
-        await asyncio.sleep(0)
+        await virtual_clock.elapse(0)
         assert not cleanup_a.done()
         assert not cleanup_b.done(), "current retirement skipped its predecessor"
         assert not first.done()
@@ -920,9 +1145,11 @@ async def test_stacked_retirement_joins_prior_before_current_close_error() -> No
         _install_replacement(link, newer)
         new_worker, new_queue = link._writer_task, link._write_queue
         close_a.set()
-        results = await asyncio.wait_for(
-            asyncio.gather(first, second, joiner, return_exceptions=True), timeout=1
+        await await_until(
+            lambda: first.done() and second.done() and joiner.done(),
+            description="stacked retirements settle after the prior close",
         )
+        results = await asyncio.gather(first, second, joiner, return_exceptions=True)
         assert results[0] is error_a
         assert results[1] is error_b, "prior close error replaced current close error"
         assert results[2] is error_b
@@ -933,14 +1160,17 @@ async def test_stacked_retirement_joins_prior_before_current_close_error() -> No
         assert link._write_queue is new_queue
         assert not newer.closed
         assert link.ready
-        await asyncio.wait_for(link.send_written(_OFF), timeout=1)
+        off = asyncio.create_task(link.send_written(_OFF))
+        tasks.append(off)
+        await await_until(
+            lambda: off.done(), description="fresh session drains the new write"
+        )
+        await off
         assert writer_a.writes == []
         assert writer_b.writes == [_wire(_ON)]
         assert newer.writes == [_wire(_OFF)]
     finally:
-        await asyncio.wait_for(
-            _cleanup_writes(link, tasks, writer_a, writer_b, newer), timeout=1
-        )
+        await _cleanup_writes(link, tasks, writer_a, writer_b, newer)
 
 
 @pytest.mark.asyncio
