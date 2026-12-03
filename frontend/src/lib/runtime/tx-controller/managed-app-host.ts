@@ -43,6 +43,11 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   let disposed = false;
   let controlSessionEpoch: number | null = null;
   let providerGeneration: number | null = null;
+  // Last CONFIRMED generation. `providerGeneration` goes null when the
+  // generation is unknown (a disconnect cleared the radio state); this one
+  // survives that, so a reconnect can tell "same radio again" from "new
+  // radio" without the unknown interval looking like a change.
+  let lastKnownProviderGeneration: number | null = null;
   let contextRevision = 0;
   let refreshInFlight: { revision: number; promise: Promise<void>; queued: boolean } | null = null;
   let sessionBoundaryRevision = 0;
@@ -67,13 +72,32 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
     const next = Number.isSafeInteger(nextProviderGeneration) && nextProviderGeneration! >= 0
       ? nextProviderGeneration
       : null;
+    if (next === null) {
+      // Generation unknown (disconnect cleared the radio state): only
+      // freshness is invalidated. The last known generation and the latched
+      // history survive, so the fault line stays until a fresh snapshot
+      // supersedes it — and a same-generation reconnect finds it intact.
+      if (providerGeneration !== null) {
+        providerGeneration = null;
+        contextRevision++;
+        controller.invalidate();
+      }
+      startRefresh();
+      return;
+    }
+    const isNewAuthority = lastKnownProviderGeneration !== null
+      && lastKnownProviderGeneration !== next;
+    lastKnownProviderGeneration = next;
     if (providerGeneration !== next) {
       providerGeneration = next;
       contextRevision++;
-      // A different provider generation is a different radio/authority: drop
-      // the latched history so it cannot leak across radios. Connection loss
-      // and reconnects below keep the history through `invalidate()`.
-      controller.resetForNewAuthority();
+      // A confirmed generation that differs from the previous KNOWN one is
+      // a different radio/authority: drop the latched history so it cannot
+      // leak across radios. A first known generation, and a return to the
+      // known generation after an unknown interval, only invalidate
+      // freshness and keep the history through `invalidate()`.
+      if (isNewAuthority) controller.resetForNewAuthority();
+      else controller.invalidate();
     }
     startRefresh();
   };
