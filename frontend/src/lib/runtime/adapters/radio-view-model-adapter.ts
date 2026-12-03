@@ -2225,11 +2225,11 @@ function deriveRadioViewModel(
               src: rx?.unselectedVfo ?? null,
             },
           ]
-        : caps.vfoReadback === 'absolute' || slots.every((id) => rx?.[SLOT_KEY[id]] != null)
-          ? slots.map((id) => caps.vfoReadback === 'absolute' && id === activeSlot
-            ? { slot: { kind: 'slotted', id }, base: `${key}.`, filterKey: 'filter', src: rx }
-            : { slot: { kind: 'slotted', id }, base: `${key}.${SLOT_KEY[id]}.`,
-              filterKey: 'filterNum', src: rx?.[SLOT_KEY[id]] ?? null })
+        : slots.every((id) => rx?.[SLOT_KEY[id]] != null)
+          ? slots.map((id) => ({
+            slot: { kind: 'slotted', id }, base: `${key}.${SLOT_KEY[id]}.`,
+            filterKey: 'filterNum', src: rx?.[SLOT_KEY[id]] ?? null,
+          }))
         // A slotted scheme whose slot view was never observed: ONE position of
         // unknown slot identity. Synthesising 'A' here is exactly the
         // fabrication MOR-988 §3.2 forbids.

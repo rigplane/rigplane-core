@@ -258,6 +258,11 @@ def _relation_supported(
     if isinstance(relation, Capability):
         return bool(profile.supports_capability(relation.capability))
     if isinstance(relation, RelativeVfoCommands):
+        if (
+            profile.operating_frequency_from_03
+            and relation.operation != "write_relative_vfo_frequency"
+        ):
+            return False
         command_map = profile.command_map
         if command_map is None:
             return False

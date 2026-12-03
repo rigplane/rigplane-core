@@ -1166,7 +1166,11 @@ class RigConfig:
             swap_main_sub_code=swap_main_sub,
             equal_main_sub_code=equal_main_sub,
             vfo_scheme=self.vfo_scheme,
-            vfo_readback=self.vfo_readback,
+            vfo_readback=(
+                "selected_unselected"
+                if self.operating_frequency_from_03
+                else self.vfo_readback
+            ),
             operating_frequency_from_03=self.operating_frequency_from_03,
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,

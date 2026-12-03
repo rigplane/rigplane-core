@@ -322,15 +322,13 @@ def _identity_model_id(probe: ProbeFile) -> bytes:
     raise AssertionError("sample has no 19 00 identity row")
 
 
-#: Reads the 2026-11-14 capture predates: the current plan asks them,
-#: but the capture never sent them.
+#: Reads the 2026-11-14 capture predates: declared-absent borrows
+#: (``1e00``/``1e01``) the current plan asks and the capture never sent.
 #: The replay answers them with the fake's NAK fallback (unrecorded),
 #: so they compare as ``refused`` and are absent from the replay's
 #: skips. A future plan change fails here on purpose: extend this set
 #: consciously, never loosen the comparison.
 EXTRA_SINCE_CAPTURE = (
-    # MOR-5291 declares the split read (0F); the old capture has no answer.
-    "get_split",
     "get_tx_band_count",
     "get_tx_band_edge",
     # MOR-4436 scope PR: the profile declares the LAN scope after this USB

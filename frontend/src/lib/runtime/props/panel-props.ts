@@ -97,11 +97,9 @@ export function relativeVfoIdentityUnknown(
   receiverKey: 'main' | 'sub' = 'main',
 ): boolean {
   if (!state || !caps || caps.receivers !== 1 || caps.vfoScheme !== 'ab') return false;
-  const slot = state[receiverKey]?.activeSlot;
-  if (fieldObserved(state, `${receiverKey}.activeSlot`)
-    && (caps.vfoReadback !== 'absolute' || slot === 'A' || slot === 'B')) return false;
-  if (caps.vfoReadback === 'selected_unselected' || caps.vfoReadback === 'absolute') return true;
-  // `none` (a provider with no A/B readback, e.g. the Xiegu X6100/X6200
+  if (fieldObserved(state, `${receiverKey}.activeSlot`)) return false;
+  if (caps.vfoReadback === 'selected_unselected') return true;
+  // `none` (a provider with no A/B readback, e.g. the Xiegu G7250/X6100/X6200
   // over CI-V) names no slot either: it takes the same evidence rule as an
   // older payload, so the selected VFO's readout is not blanked (MOR-4562).
   if (caps.vfoReadback !== undefined && caps.vfoReadback !== 'none') return false;

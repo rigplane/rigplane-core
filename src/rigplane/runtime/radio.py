@@ -2500,7 +2500,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: "Callable[[], bool] | None" = None,
-        pre_wire_only: bool = False,
     ) -> CivFrame | None:
         """Delegate to CI-V runtime (keeps existing call sites unchanged).
 
@@ -2530,7 +2529,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 reply_timeout=reply_timeout,
                 wait_dispatch=wait_dispatch,
                 is_current=is_current,
-                **({"pre_wire_only": True} if pre_wire_only else {}),
             )
         receiver = admission.receiver
 
@@ -2551,7 +2549,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 reply_timeout=reply_timeout,
                 wait_dispatch=wait_dispatch,
                 is_current=admitted_is_current,
-                **({"pre_wire_only": True} if pre_wire_only else {}),
             )
         except StaleBeforeWireError as exc:
             # Only a refusal proven before the wire is a receiver refusal; a
@@ -2641,7 +2638,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         priority: Priority = Priority.NORMAL,
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
-        pre_wire_only: bool = False,
     ) -> CivFrame | None:
         """Send a CI-V command.
 
@@ -2660,8 +2656,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 arrives via the RX path). Defaults to True so user commands
                 keep their blocking contract.
             is_current: Optional request currency predicate for wire dispatch.
-            pre_wire_only: Validate currency only before submission; session
-                retirement is still checked while awaiting the reply.
 
         Returns:
             Parsed response CivFrame, or None if wait_response=False.
@@ -2670,15 +2664,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         frame = build_civ_frame(
             self._radio_addr, CONTROLLER_ADDR, command, sub=sub, data=data
         )
-        if pre_wire_only:
-            return await self._send_civ_raw(
-                frame,
-                wait_response=wait_response,
-                priority=priority,
-                wait_dispatch=wait_dispatch,
-                is_current=is_current,
-                pre_wire_only=True,
-            )
         if is_current is not None:
             return await self._send_civ_raw(
                 frame,

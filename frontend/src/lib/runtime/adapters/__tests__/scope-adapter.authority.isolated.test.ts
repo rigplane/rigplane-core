@@ -285,7 +285,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
     expect(toSpectrumAuthority(s, caps())).toBeNull();
   });
 
-  it('uses the observed operating readout when absolute A/B selection is unknown', () => {
+  it('rejects zero active canonical VFOs in an unobserved absolute A/B slot view', () => {
     const s = state({
       main: {
         ...receiver(14_074_000), activeSlot: 'A',
@@ -296,7 +296,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
     expect(toSpectrumAuthority(s, caps({
       receivers: 1, vfoScheme: 'ab', vfoReadback: 'absolute',
       capabilities: ['scope', 'filter_width', 'data_mode', 'pbt', 'if_shift'],
-    }))).toMatchObject({ receiver: 0, frequencyHz: 14_074_000, mode: 'USB', filter: 'FIL2' });
+    }))).toBeNull();
   });
 
   it('rejects a delegated model with multiple active canonical VFOs', () => {

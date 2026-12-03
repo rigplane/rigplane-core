@@ -290,6 +290,8 @@ def acquisition_query_resolver_for_profile(
                     "get_selected_freq" if slot == "A" else "get_unselected_freq"
                 )
             return None
+        if profile.operating_frequency_from_03 and slot == "unselected":
+            return None
         if slot in {"A", "B"} or (slot == "unselected" and receiver != 0):
             return None
         selected = receiver == 0 and slot != "unselected"

@@ -614,7 +614,10 @@ class RadioPoller:
         self._fast_interval: float = (
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
-        if self._profile.vfo_readback == "selected_unselected":
+        if (
+            self._profile.vfo_readback == "selected_unselected"
+            and not self._profile.operating_frequency_from_03
+        ):
             retention_age, coherence_window = self._relative_vfo_retention_policy()
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
@@ -1469,6 +1472,12 @@ class RadioPoller:
             paths = (
                 *(path for path in paths if self._requestable(scheduler, path)),
                 *self._geometry_readback_paths(scheduler, receiver_id),
+                *(
+                    path
+                    for path in (FieldPath.active(receiver_id, "freq_mode", "mode"),)
+                    if self._profile.operating_frequency_from_03
+                    and self._requestable(scheduler, path)
+                ),
             )
         if type(cmd) is SetMode and CAP_FILTER_WIDTH in self._caps:
             filter_width = FieldPath.active(
@@ -2753,8 +2762,6 @@ class RadioPoller:
                                 )
                                 return None
                             await legacy_set_vfo(slot)
-                        if self._profile.operating_frequency_from_03:
-                            await radio.get_freq(receiver=receiver)
                         if self._radio_state is not None:
                             self._radio_state.receiver(active_name).active_slot = slot
                         if self._on_state_event:
@@ -3732,10 +3739,7 @@ class RadioPoller:
         elif (
             self._profile.receiver_count != 1
             or self._profile.vfo_scheme != "ab"
-            or not (
-                self._profile.vfo_readback == "selected_unselected"
-                or self._profile.operating_frequency_from_03
-            )
+            or self._profile.vfo_readback != "selected_unselected"
         ):
             reason = "inapplicable_profile"
         else:
@@ -3845,7 +3849,10 @@ class RadioPoller:
                 FieldPath.unselected(receiver_id, "freq_mode", name)
                 for name in self._relative_vfo_fields()
             )
-            if self._profile.vfo_readback == "selected_unselected":
+            if (
+                self._profile.vfo_readback == "selected_unselected"
+                and not self._profile.operating_frequency_from_03
+            ):
                 paths.extend(
                     FieldPath.active(receiver_id, "freq_mode", name)
                     for name in self._relative_vfo_fields()
@@ -3907,7 +3914,10 @@ class RadioPoller:
         reply through the CI-V observation path instead, so this derivation
         never runs — and must never write — for them.
         """
-        if self._profile.vfo_readback != "selected_unselected":
+        if (
+            self._profile.vfo_readback != "selected_unselected"
+            or self._profile.operating_frequency_from_03
+        ):
             return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
@@ -4101,33 +4111,41 @@ class RadioPoller:
             if self._radio_state is not None:
                 self._radio_state.receiver(active_name).active_slot = slot
 
-            if not isinstance(self._radio, RelativeVfoReadbackCapable):
-                raise CommandError("provider lacks relative VFO readback")
-            selected = await self._radio.read_relative_vfo(selected=True)
+            if self._profile.operating_frequency_from_03:
+                await self._radio.get_freq(receiver=receiver)
+            else:
+                if not isinstance(self._radio, RelativeVfoReadbackCapable):
+                    raise CommandError("provider lacks relative VFO readback")
+                selected = await self._radio.read_relative_vfo(selected=True)
+                if (
+                    generation != self._vfo_binding_generation
+                    or provider_generation != self._provider_generation()
+                ):
+                    return
+                unselected = await self._radio.read_relative_vfo(selected=False)
+                if (
+                    generation != self._vfo_binding_generation
+                    or provider_generation != self._provider_generation()
+                ):
+                    return
+                receiver_id = str(receiver)
+                for state, relative_slot in (
+                    (selected, "selected"),
+                    (unselected, "unselected"),
+                ):
+                    for name in self._relative_vfo_fields():
+                        value = getattr(state, name)
+                        relative_path = (
+                            FieldPath.active(receiver_id, "freq_mode", name)
+                            if relative_slot == "selected"
+                            else FieldPath.unselected(receiver_id, "freq_mode", name)
+                        )
+                        apply(relative_path, value)
             if (
                 generation != self._vfo_binding_generation
                 or provider_generation != self._provider_generation()
             ):
                 return
-            unselected = await self._radio.read_relative_vfo(selected=False)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
-            receiver_id = str(receiver)
-            for state, relative_slot in (
-                (selected, "selected"),
-                (unselected, "unselected"),
-            ):
-                for name in self._relative_vfo_fields():
-                    value = getattr(state, name)
-                    relative_path = (
-                        FieldPath.active(receiver_id, "freq_mode", name)
-                        if relative_slot == "selected"
-                        else FieldPath.unselected(receiver_id, "freq_mode", name)
-                    )
-                    apply(relative_path, value)
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )

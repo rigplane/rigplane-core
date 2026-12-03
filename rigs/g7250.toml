@@ -205,7 +205,6 @@ polling_only = [
     "global.operator_controls.mic_gain",
     "global.operator_controls.monitor_gain",
     "global.tx_state.ptt",
-    "global.tx_state.split",
     # MOR-4454: SWR is read like the IC-7300's, TX only (policy below).
     "global.meters.swr",
     # LIVE G7250 LAN 2026-11-13 (MOR-4436): 27 14 00 / 27 15 00 / 27 16 /
@@ -772,7 +771,6 @@ set_vfo          = [0x07]  # 07 00/01/A0/B0 are real sets; inherited from X6200,
 
 # Split. LIVE G7250 2026-11-09: 0x0F read answered 00 (split off); SET
 # inherited.
-get_split        = [0x0F]
 set_split        = [0x0F]
 
 # Attenuator / preamp (reads LIVE: 11 00, 16 02 00)

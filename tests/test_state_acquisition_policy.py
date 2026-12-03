@@ -2456,6 +2456,10 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
         "and the RadioPoller derivation requires vfo_readback "
         '"selected_unselected", which this profile does not carry'
     ),
+    "G7250": (
+        "Absolute A/B frequency readback does not validate split TX semantics "
+        "and declares no transmit-frequency source"
+    ),
 }
 
 
@@ -2464,9 +2468,9 @@ def _declared_tx_target_source(profile: Any) -> str | None:
 
     if (
         profile.vfo_readback == "selected_unselected"
-        or profile.operating_frequency_from_03
+        and not profile.operating_frequency_from_03
     ):
-        return "RadioPoller selected/unselected derivation (MOR-1496, MOR-5291)"
+        return "RadioPoller selected/unselected derivation (MOR-1496)"
     acquisition = profile.state_acquisition
     if acquisition is None:
         return None

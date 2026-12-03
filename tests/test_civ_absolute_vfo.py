@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rigplane.commands import build_civ_frame, parse_civ_frame
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.commander import IcomCommander
 from rigplane.core.exceptions import CommandError, StaleBeforeWireError
 from rigplane.commands.commander import Priority
@@ -28,6 +28,7 @@ from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo, SetF
 from rigplane.web.server import WebServer
 from rigplane.testing.timing import VirtualClock
 
+from rigplane_testkit.serial import CivSerialFake
 from serial_stub import SplitIcomTransport
 
 # Trimmed from the receive-only G7250 LAN capture, 2026-12-03,
@@ -64,7 +65,7 @@ class VfoPeer(SplitIcomTransport):
         request = parse_civ_frame(packet[packet.rindex(b"\xfe\xfe") :])
         command, data = request.command, request.data
         self.bodies.append(bytes([command]) + data)
-        absolute = self.radio.profile.vfo_readback == "absolute"
+        absolute = self.radio.profile.operating_frequency_from_03
         if command == 0x07:
             self.selected = "B" if data == b"\x01" else "A"
             reply = bytes([command]) + data if absolute else b"\xfb"
@@ -757,7 +758,7 @@ async def test_shared_mechanism_uses_profile_fact_without_model_identity(pair):
     radio, wire, _ = pair
     radio._profile = replace(
         get_radio_profile("IC-705"),
-        vfo_readback="absolute",
+        vfo_readback="selected_unselected",
         operating_frequency_from_03=True,
     )
     wire.selected = "B"
@@ -855,3 +856,231 @@ async def test_03_before_old_selected_slot_cannot_change_legacy_current(pair):
     assert await radio.get_vfo_slot() == "A"
     assert radio.radio_state.main.vfo_a.freq_hz == 7_278_000
     assert radio.radio_state.main.vfo_b.freq_hz == 14_244_000
+
+
+@pytest.mark.parametrize("pair", ["G7250", "IC-705"], indirect=True)
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("outcome", ["success", "nak", "unacknowledged", "unavailable"])
+async def test_frequency_write_lifecycle_is_shared(
+    pair, monkeypatch, selected, outcome
+):
+    radio, wire, _ = pair
+    wire.selected = "B"
+    events = []
+    wrote = False
+
+    async def intercept(command, data, execute):
+        nonlocal wrote
+        if command == 0x25 and len(data) == 6:
+            wrote = True
+            events.append("set")
+            if outcome in {"nak", "unacknowledged"}:
+                return (
+                    parse_civ_frame(build_civ_frame(0xE0, radio._radio_addr, 0xFA))
+                    if outcome == "nak"
+                    else None
+                )
+        elif command == 0x25 and wrote:
+            events.append("read")
+            if outcome == "unavailable":
+                return None
+        return await execute()
+
+    if radio.profile.operating_frequency_from_03:
+        execute = radio._civ_runtime._execute_civ_raw
+
+        async def raw(frame, **kwargs):
+            request = parse_civ_frame(frame)
+            return await intercept(
+                request.command, request.data, lambda: execute(frame, **kwargs)
+            )
+
+        monkeypatch.setattr(radio._civ_runtime, "_execute_civ_raw", raw)
+    else:
+        send = radio.send_civ
+
+        async def relative(command, sub=None, *, data=b"", **kwargs):
+            return await intercept(
+                command, data, lambda: send(command, sub, data=data, **kwargs)
+            )
+
+        monkeypatch.setattr(radio, "send_civ", relative)
+
+    async def write():
+        return await radio.write_relative_vfo_frequency(
+            7_100_000,
+            selected=selected,
+            before_set=lambda: events.append("before"),
+            after_ack=lambda: events.append("ack"),
+            after_readback=lambda: events.append("readback"),
+        )
+
+    if outcome == "success":
+        assert await write() == 7_100_000
+        assert wire.frequencies["B" if selected else "A"] == 7_100_000
+    else:
+        with pytest.raises(CommandError):
+            await write()
+    phases = [event for event in events if event != "before"]
+    assert phases == (
+        ["set"]
+        if outcome in {"nak", "unacknowledged"}
+        else ["set", "ack", "read", "readback"]
+    )
+    assert events[0] == "before"
+    if "ack" in events:
+        assert "before" not in events[events.index("ack") :]
+
+
+async def test_normalized_public_contract_does_not_claim_unselected_mode(pair):
+    radio, _, _ = pair
+    assert radio.profile.vfo_readback == "selected_unselected"
+    resolve = acquisition_query_resolver_for_profile(radio.profile)
+    assert resolve(FieldPath.unselected("0", "freq_mode", "mode")) is None
+    for selector in (0, 1):
+        await radio.send_civ(0x26, data=bytes([selector]), wait_response=True)
+    assert value(radio, FieldPath.active("0", "freq_mode", "mode")) == "LSB"
+    with pytest.raises(KeyError):
+        value(radio, FieldPath.unselected("0", "freq_mode", "mode"))
+    assert get_radio_profile("FT-991A").vfo_readback == "absolute"
+
+
+async def test_select_vfo_refreshes_current_mode_before_decoding_width(monkeypatch):
+    from test_g7250_local_api import _station
+    from test_web_controller import request
+    from rigplane.testing.timing import await_until
+
+    async with _station(monkeypatch, bind=False) as station:
+        web, radio, fake, _, executed, poller = station
+        capabilities = await request(web, "GET", "/api/v1/capabilities")
+        assert capabilities.status == 200
+        assert capabilities.payload["vfoReadback"] == "selected_unselected"
+        fake.vfo_settings[1] = (0x02, 2, 0x29)  # AM FIL2, 6000 Hz
+        for command, sub, data in (
+            (0x03, None, b""),
+            (0x26, None, b"\x00"),
+            (0x1A, 0x03, b""),
+        ):
+            await radio.send_civ(command, sub, data=data, wait_response=True)
+        assert web.build_public_state()["main"]["filterWidth"] == 1700
+        for slot, expected in (
+            ("B", (7_050_000, "AM", 2, 6000)),
+            ("A", (7_138_000, "LSB", 1, 1700)),
+        ):
+            executed.clear()
+            response = await request(
+                web,
+                "POST",
+                "/api/v1/commands",
+                {"id": f"select-{slot}", "name": "select_vfo", "params": {"vfo": slot}},
+            )
+            assert response.status == 200, response.payload
+            assert response.payload["ok"] is True
+            await asyncio.wait_for(executed.wait(), 5)
+            state = web.build_public_state()
+            assert state["main"]["freqHz"] == expected[0]
+            for name in ("mode", "filter", "filterWidth"):
+                assert state["fieldStatus"][f"main.{name}"]["observed"] is False
+            await poller._send_query()
+            await await_until(
+                lambda: web.build_public_state()["main"]["filterWidth"] == expected[3],
+                timeout=5,
+            )
+            current = web.build_public_state()["main"]
+            assert (
+                current["freqHz"],
+                current["mode"],
+                current["filter"],
+                current["filterWidth"],
+            ) == expected
+            assert current["activeSlot"] == slot
+            selected = current["vfoA" if slot == "A" else "vfoB"]
+            assert (
+                selected["freqHz"],
+                selected["mode"],
+                selected["filterNum"],
+            ) == expected[:3]
+
+
+async def test_g7250_absolute_frequency_reads_survive_vfo_selection() -> None:
+    fake = CivSerialFake(
+        model="G7250", model_id=b"\xa0", frequency_hz=7_278_000, echo=False
+    )
+    reader, writer = await fake.open_serial_connection()
+
+    async def request(command: int, data: bytes = b"") -> bytes:
+        writer.write(
+            build_civ_frame(fake.civ_addr, CONTROLLER_ADDR, command, data=data)
+        )
+        return await reader.readuntil(b"\xfd")
+
+    # Both slots initially use the constructor frequency, then B is tuned apart.
+    assert await request(0x25, b"\x01") == bytes.fromhex("fefee0a025010080270700fd")
+    assert (
+        parse_civ_frame(await request(0x25, bytes.fromhex("010040241400"))).command
+        == 0xFB
+    )
+    for selected in (0, 1, 0):
+        assert parse_civ_frame(await request(0x07, bytes([selected]))).command == 0xFB
+        assert await request(0x25, b"\x00") == bytes.fromhex("fefee0a025000080270700fd")
+        assert await request(0x25, b"\x01") == bytes.fromhex("fefee0a025010040241400fd")
+        operating = "fefee0a0030040241400fd" if selected else "fefee0a0030080270700fd"
+        assert await request(0x03) == bytes.fromhex(operating)
+
+    fake.frequency_hz = 7_135_000
+    assert await request(0x25, b"\x00") == bytes.fromhex("fefee0a025000050130700fd")
+    assert (
+        parse_civ_frame(await request(0x05, bytes.fromhex("0040071400"))).command
+        == 0xFB
+    )
+    assert await request(0x25, b"\x00") == bytes.fromhex("fefee0a025000040071400fd")
+
+
+@pytest.mark.parametrize("data", [b"", b"\x02", b"\x01\x00", b"\x00" * 7])
+async def test_g7250_refuses_invalid_frequency_selector_shapes(data: bytes) -> None:
+    fake = CivSerialFake(model="G7250", model_id=b"\xa0", echo=False)
+    reader, writer = await fake.open_serial_connection()
+    writer.write(build_civ_frame(fake.civ_addr, CONTROLLER_ADDR, 0x25, data=data))
+    reply = await reader.readuntil(b"\xfd")
+    assert parse_civ_frame(reply).command == 0xFA
+
+
+async def test_first_frequency_reply_preserves_already_observed_current_mode(pair):
+    radio, _, _ = pair
+    await radio.send_civ(0x26, data=b"\x00", wait_response=True)
+    path = FieldPath.active("0", "freq_mode", "mode")
+    before = radio.state_store.field(path)
+    await refresh(radio)
+    after = radio.state_store.field(path)
+    assert after.value == before.value == "LSB"
+    assert after.last_observed_monotonic == before.last_observed_monotonic
+
+
+def test_normalized_frequency_support_does_not_advertise_relative_mode_write():
+    radio = IcomRadio("127.0.0.1", model="G7250")
+    assert radio.supports_command("write_relative_vfo_frequency")
+    assert not radio.supports_command("write_relative_vfo_mode")
+
+
+async def test_selection_reset_during_03_does_not_schedule_retired_refresh(
+    pair, monkeypatch
+):
+    radio, _, poller = pair
+    get_freq = radio.get_freq
+    refreshed = []
+
+    async def reset_during_read(*args, **kwargs):
+        result = await get_freq(*args, **kwargs)
+        poller.reset_vfo_session()
+        return result
+
+    monkeypatch.setattr(radio, "get_freq", reset_during_read)
+    monkeypatch.setattr(
+        poller,
+        "_request_post_write_readback",
+        lambda *args, **kwargs: refreshed.append(args),
+    )
+    await poller._execute(SelectVfo("B"))
+    assert refreshed == []
+    with pytest.raises(KeyError):
+        value(radio, BINDING)

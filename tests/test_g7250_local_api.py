@@ -67,7 +67,7 @@ from rigplane.commands import (
     build_civ_frame,
 )
 from rigplane.core import serial_open
-from rigplane.core.types import bcd_decode, bcd_encode
+from rigplane.core.types import bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -137,9 +137,10 @@ class _G7250OperatorFake(CivSerialFake):
             400  # write 400+10*round(N*80/255), read round(255*(x-400)/800)
         )
         self._mic_native = 0  # write floor(N*30/255), read floor(x*255/30)
-        self.vfo_frequencies = {"A": 7_138_000, "B": 7_050_000}
-        self.selected_slot = selected_slot
-        self.frequency_hz = self.vfo_frequencies[selected_slot]
+        self._absolute_vfo_frequencies = {0: 7_138_000, 1: 7_050_000}
+        self._selected_vfo = int(selected_slot == "B")
+        self.frequency_hz = self._absolute_vfo_frequencies[self._selected_vfo]
+        self.vfo_settings = {0: (0x00, 1, 0x21), 1: (0x01, 2, 0x28)}
 
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
@@ -186,26 +187,21 @@ class _G7250OperatorFake(CivSerialFake):
                     sub=parsed.sub,
                     data=data,
                 )
-            if parsed.command == 0x07 and parsed.data in (b"\x00", b"\x01"):
-                self.selected_slot = "B" if parsed.data == b"\x01" else "A"
-                self.frequency_hz = self.vfo_frequencies[self.selected_slot]
-                return self._ack()
-            if (
-                parsed.command == 0x25
-                and parsed.sub is None
-                and len(parsed.data) in (1, 6)
-                and parsed.data[0] in (0, 1)
-            ):
-                slot = "B" if parsed.data[0] else "A"
-                if len(parsed.data) == 6:
-                    self.vfo_frequencies[slot] = bcd_decode(parsed.data[1:])
-                    self.frequency_hz = self.vfo_frequencies[self.selected_slot]
-                    return self._ack()
+            mode, filt, width_index = self.vfo_settings[self._selected_vfo]
+            if parsed.command == 0x26 and parsed.data == b"\x00":
                 return build_civ_frame(
                     CONTROLLER_ADDR,
                     self._civ_addr,
-                    0x25,
-                    data=bytes(parsed.data) + bcd_encode(self.vfo_frequencies[slot]),
+                    0x26,
+                    data=bytes([0, mode, 0, filt]),
+                )
+            if parsed.command == 0x1A and parsed.sub == 0x03 and not parsed.data:
+                return build_civ_frame(
+                    CONTROLLER_ADDR,
+                    self._civ_addr,
+                    0x1A,
+                    sub=0x03,
+                    data=bytes([width_index]),
                 )
         return super()._answer(parsed, connection, frame)
 
@@ -215,6 +211,7 @@ async def _station(
     monkeypatch: pytest.MonkeyPatch,
     *,
     selected_slot: str = "A",
+    bind: bool = True,
 ) -> AsyncIterator[
     tuple[WebServer, Any, _G7250OperatorFake, list[Any], asyncio.Event, RadioPoller]
 ]:
@@ -246,7 +243,12 @@ async def _station(
             max_age=60,
         )
     )
-    web._server = await asyncio.start_server(web._accept_client, "127.0.0.1", 0)
+    try:
+        if bind:
+            web._server = await asyncio.start_server(web._accept_client, "127.0.0.1", 0)
+    except BaseException:
+        await radio.disconnect()
+        raise
     entries: list[Any] = []
     executed = asyncio.Event()
 
@@ -263,9 +265,10 @@ async def _station(
     try:
         yield web, radio, fake, entries, executed, poller
     finally:
-        web._server.close()
-        await web._server.wait_closed()
-        web._server = None
+        if web._server is not None:
+            web._server.close()
+            await web._server.wait_closed()
+            web._server = None
         tasks = (consumer, *tuple(web._client_tasks))
         for task in tasks:
             if not task.done():
@@ -594,7 +597,7 @@ async def test_set_freq_writes_selected_slot_to_a0_and_serves_readback(
     """Write absolute A/B via 25 00/01 and serve the selected frequency."""
     async with _station(monkeypatch, selected_slot=selected_slot) as station:
         web, _radio, fake, entries, executed, poller = station
-        initial_frequencies = dict(fake.vfo_frequencies)
+        initial_frequencies = dict(fake._absolute_vfo_frequencies)
         host, port = _addr(web)
         status, result = await _request(
             web, "http", "set_freq", {"freq": 7_280_000, "receiver": 0}
@@ -610,12 +613,86 @@ async def test_set_freq_writes_selected_slot_to_a0_and_serves_readback(
         assert bytes(written.data) == bytes([selector]) + bcd_encode(7_280_000)
         assert bcd_encode(7_280_000) == bytes.fromhex("00 00 28 07 00")
         assert not any(frame.command == 0x05 for frame in fake.commands)
-        assert fake.vfo_frequencies == {
+        assert fake._absolute_vfo_frequencies == {
             **initial_frequencies,
-            selected_slot: 7_280_000,
+            selector: 7_280_000,
         }
         assert not any(frame.command == 0x07 for frame in fake.commands)
 
         await poller._send_query()
         state = await _wait_served(host, port, ("main", "freqHz"), 7_280_000)
         assert state["main"]["freqHz"] == 7_280_000
+
+
+@pytest.mark.asyncio
+async def test_http_select_vfo_refreshes_operating_tuple_and_geometry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _station(monkeypatch) as station:
+        web, radio, fake, entries, executed, poller = station
+        host, port = _addr(web)
+        status, _, body = await _http_get(host, port, "/api/v1/capabilities")
+        assert status == 200
+        assert json.loads(body)["vfoReadback"] == "selected_unselected"
+        assert radio.profile.vfo_readback == "selected_unselected"
+        for command, sub, data in (
+            (0x03, None, b""),
+            (0x26, None, b"\x00"),
+            (0x1A, 0x03, b""),
+        ):
+            await radio.send_civ(command, sub, data=data, wait_response=True)
+        initial = await _http_state(host, port)
+        assert (
+            initial["main"]["freqHz"],
+            initial["main"]["mode"],
+            initial["main"]["filter"],
+            initial["main"]["filterWidth"],
+        ) == (
+            7_138_000,
+            "LSB",
+            1,
+            1700,
+        )
+        for slot, selector, expected in (
+            ("B", 1, (7_050_000, "USB", 2, 2400)),
+            ("A", 0, (7_138_000, "LSB", 1, 1700)),
+        ):
+            executed.clear()
+            start = len(fake.commands)
+            status, result = await _request(web, "http", "select_vfo", {"vfo": slot})
+            assert status == 200, result
+            assert result["ok"] is True
+            await asyncio.wait_for(executed.wait(), 5)
+            pending = await _http_state(host, port)
+            assert pending["main"]["freqHz"] == expected[0]
+            assert pending["fieldStatus"]["main.filterWidth"]["observed"] is False
+            await poller._send_query()
+            state = await _wait_served(host, port, ("main", "filterWidth"), expected[3])
+            assert (
+                state["main"]["freqHz"],
+                state["main"]["mode"],
+                state["main"]["filter"],
+                state["main"]["filterWidth"],
+            ) == expected
+            assert state["main"]["activeSlot"] == slot
+            selected = state["main"]["vfoA" if slot == "A" else "vfoB"]
+            assert (
+                selected["freqHz"],
+                selected["mode"],
+                selected["filterNum"],
+            ) == expected[:3]
+            for key in ("freqHz", "mode", "filter", "filterWidth"):
+                assert state["fieldStatus"][f"main.{key}"]["observed"] is True
+            writes = fake.commands[start:]
+            assert any(
+                frame.command == 0x07 and frame.data == bytes([selector])
+                for frame in writes
+            )
+            assert any(
+                frame.command == 0x26 and frame.data == b"\x00" for frame in writes
+            )
+            assert any(frame.command == 0x1A and frame.sub == 0x03 for frame in writes)
+            assert not any(
+                frame.command == 0x26 and frame.data == b"\x01" for frame in writes
+            )
+        assert len(entries) == 2

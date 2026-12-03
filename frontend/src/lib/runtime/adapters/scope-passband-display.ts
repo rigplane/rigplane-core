@@ -3,7 +3,7 @@ import type { ServerState } from '$lib/types/state';
 import {
   deriveIfShift, measuredPbtRawToHz, pbtRangeFromCaps,
 } from '$lib/radio/filter-controls';
-import { modeHasTwinPbt, relativeVfoIdentityUnknown, resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
+import { modeHasTwinPbt, resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
 import { flattenBands } from '$lib/radio/band-plan';
 import type { ScopeGeometry } from '$lib/runtime/scope-frame';
 import { qualifyDisplayObservation, qualifyRadioDisplayObservation } from './display-observation';
@@ -228,8 +228,7 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   const outer = native ? undefined : read(`${key}.pbtOuter`, rx.pbtOuter);
   if (topology.structuralCount === 2) read('active', state.active, true);
   const slots = topology.slots[selection.receiver];
-  const absolute = caps.vfoReadback === 'absolute';
-  const slotted = slots !== null && !(absolute && relativeVfoIdentityUnknown(state, caps, key));
+  const slotted = slots !== null;
   if (slotted) {
     const slot = read(`${key}.activeSlot`, rx.activeSlot);
     if ((selection.slot !== 'A' && selection.slot !== 'B') || slot !== selection.slot
@@ -242,16 +241,15 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
       result.explicitSelectionBind = state.fieldStatus?.[`${key}.activeSlot`]?.source?.source === 'command_response';
     }
   } else if (selection.slot !== 'single') return result;
-  const slotReadout = slotted && !absolute;
-  const position = slotReadout ? (selection.slot === 'A' ? rx.vfoA : rx.vfoB) : rx;
-  const base = slotReadout ? `${key}.${selection.slot === 'A' ? 'vfoA' : 'vfoB'}` : key;
+  const position = slotted ? (selection.slot === 'A' ? rx.vfoA : rx.vfoB) : rx;
+  const base = slotted ? `${key}.${selection.slot === 'A' ? 'vfoA' : 'vfoB'}` : key;
   let frequency = read(`${base}.freqHz`, position?.freqHz);
   let frequencyAligned = true;
   let frequencyCurrent = currentPaths.has(`${base}.freqHz`);
   const mode = modeName(read(`${base}.mode`, position?.mode));
-  const filter = read(`${base}.${slotReadout ? 'filterNum' : 'filter'}`,
-    slotReadout ? (selection.slot === 'A' ? rx.vfoA?.filterNum : rx.vfoB?.filterNum) ?? undefined : rx.filter ?? undefined);
-  if (slotReadout) {
+  const filter = read(`${base}.${slotted ? 'filterNum' : 'filter'}`,
+    slotted ? (selection.slot === 'A' ? rx.vfoA?.filterNum : rx.vfoB?.filterNum) ?? undefined : rx.filter ?? undefined);
+  if (slotted) {
     if (modeName(read(`${key}.mode`, rx.mode)) !== mode
       || read(`${key}.filter`, rx.filter ?? undefined) !== filter) invalid = true;
     const mirror = read(`${key}.freqHz`, rx.freqHz);

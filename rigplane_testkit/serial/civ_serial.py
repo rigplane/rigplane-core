@@ -324,7 +324,7 @@ class CivSerialFake:
         self._frequency_hz = frequency_hz
         self._absolute_vfo_frequencies = (
             {0: frequency_hz, 1: frequency_hz}
-            if profile.vfo_readback == "absolute"
+            if profile.operating_frequency_from_03
             else None
         )
         self._selected_vfo = 0

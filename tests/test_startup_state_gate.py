@@ -3945,10 +3945,9 @@ async def test_never_answered_critical_path_fails_startup_after_three_attempts()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("slot", ["active", "A", "B"])
-async def test_refused_critical_path_fails_startup_as_refused_after_three_attempts(
-    slot: str,
-) -> None:
+async def test_refused_critical_path_fails_startup_as_refused_after_three_attempts() -> (
+    None
+):
     """MOR-4972: three refused reads on a critical path abort as refused.
 
     Gate-level twin of the unanswered proof above, with the same
@@ -3962,11 +3961,7 @@ async def test_refused_critical_path_fails_startup_as_refused_after_three_attemp
     this red.
     """
 
-    FREQ = (
-        FieldPath.active("main", "freq_mode", "freq_hz")
-        if slot == "active"
-        else FieldPath.vfo_slot("main", slot, "freq_mode", "freq_hz")
-    )
+    FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
     radio = IcomRadio("192.168.1.100", model="IC-7300")
     server = WebServer(radio, _gated_config())
     scheduler = AcquisitionScheduler(profile=_critical_wait_profile(path=FREQ))
@@ -3989,7 +3984,7 @@ async def test_refused_critical_path_fails_startup_as_refused_after_three_attemp
     message = str(caught.value)
     assert message.startswith("web startup aborted: ")
     assert message.endswith("Refusing to start a half-working server.")
-    assert str(FREQ) in message
+    assert "receiver.main.active.freq_mode.freq_hz" in message
     assert scheduler.startup_defect is not None
     assert scheduler.startup_defect.label == "startup gate"
     assert "read refused after 3 failed reads of its request group" in message
