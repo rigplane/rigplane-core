@@ -276,8 +276,10 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             if cut_seconds == 60.0:
                 assert len(attempts) == 3
                 assert recovery == [AudioRecoveryState.FAILED]
-                assert failed_after == [(3, 36.0)]
-                assert attempts == [3.0, 14.0, 26.0]
+                assert len(failed_after) == 1
+                assert failed_after[0][0] == 3
+                assert failed_after[0][1] == pytest.approx(36.0, abs=1e-6)
+                assert attempts == pytest.approx([3.0, 14.0, 26.0], abs=1e-6)
                 assert radio._audio_silence_repair_attempts == 3
                 assert radio._audio_transport is None
                 assert reestablished == []
