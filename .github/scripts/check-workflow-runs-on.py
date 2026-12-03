@@ -28,6 +28,7 @@ HEAVY_LABELS = frozenset({"self-hosted", "linux", "arm64", "heavy"})
 SCHEME_LABEL_SETS = frozenset(
     {
         frozenset({"self-hosted", "linux", "light"}),
+        frozenset({"self-hosted", "linux", "light", "home"}),
         frozenset({"self-hosted", "linux", "arm64", "light"}),
         HEAVY_LABELS,
     }

@@ -136,8 +136,8 @@ A candidate of a different `X.Y.Z`, a malformed sha, a missing repo/commit/tag, 
 
 | Workflow | Trigger | Runner labels | What it does |
 |---|---|---|---|
-| `docs.yml` | `push` to `main` when `docs/**`, `mkdocs.yml`, `src/rigplane/**`, the build script or the workflow file change; `workflow_dispatch` | `[self-hosted, linux, light]` | Builds the versioned documentation site, deploys it to GitHub Pages from `main`, then pings IndexNow. No `pull_request` trigger |
-| `dispatch-downstream.yml` | `release` `published`, only when the release is not a pre-release and its body lacks `[no-downstream-bump]` | `[self-hosted, linux, light]` | Opens version-bump pull requests in downstream repositories when its app secrets are set |
+| `docs.yml` | `push` to `main` when `docs/**`, `mkdocs.yml`, `src/rigplane/**`, the build script or the workflow file change; `workflow_dispatch` | `deploy`: `[self-hosted, linux, light, home]`; `build` and `indexnow`: `[self-hosted, linux, light]` | Builds the versioned documentation site, deploys it to GitHub Pages from `main`, then pings IndexNow. No `pull_request` trigger |
+| `dispatch-downstream.yml` | `release` `published`, only when the release is not a pre-release and its body lacks `[no-downstream-bump]` | `[self-hosted, linux, light, home]` | Opens version-bump pull requests in downstream repositories when its app secrets are set |
 | `fleet-native-focused.yml` | `workflow_call` only | Selected by its matrix | Native Core CLI checks, run when another workflow calls it |
 | `private-core-artifact.yml`, `private-core-b14-artifact.yml` | `workflow_dispatch` only | `[self-hosted, linux, build, X64]` | Build Core artifacts from a commit pinned in the workflow and upload them |
 
