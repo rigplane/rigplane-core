@@ -82,7 +82,11 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
     radio._connected = True
     radio._civ_transport = IcomTransport()
     radio._audio_port = 50001
-    clock = ManualClock(start=1000.0)
+    # One time base per test (MOR-5247): root the decision clock at the
+    # running loop's time — the same base VirtualClock.on_running_loop()
+    # uses — so a heartbeat stamped here and a silence check run later
+    # under a virtual clock never compare two bases.
+    clock = ManualClock(start=asyncio.get_running_loop().time())
     session = AudioSession(radio, monotonic=clock)
     radio._audio_session = session
     session.bus._monotonic = clock
