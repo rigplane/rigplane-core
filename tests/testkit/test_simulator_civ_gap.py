@@ -45,6 +45,7 @@ from pathlib import Path
 import pytest
 
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio
 
@@ -194,6 +195,51 @@ async def client():
     proto.close()
 
 
+@pytest.fixture
+async def pacing_clock(request: pytest.FixtureRequest):
+    loop = asyncio.get_running_loop()
+    clock = VirtualClock(start=request.param)
+    clock.install(loop)
+    try:
+        yield clock
+    finally:
+        clock.uninstall(loop)
+
+
+@pytest.fixture
+async def paced_server(pacing_clock: VirtualClock):
+    """A simulator whose repeat loop runs on the test's virtual clock.
+
+    ``clock=`` is the pacing clock and the same clock is the event loop's
+    ``loop.time``, so the 0.1 s tick timer and the round decision read one
+    clock that moves only on ``pacing_clock.elapse``.
+    """
+    s = MockIcomRadio(clock=pacing_clock)
+    await s.start()
+    yield s
+    await s.stop()
+
+
+async def _recv_soon(client: _UdpClient, description: str) -> bytes:
+    """One datagram under a REAL deadline (``await_until``).
+
+    ``_UdpClient.recv`` bounds its wait in loop time: on a virtual loop
+    frozen between two ``elapse`` calls it never expires. ``await_until``
+    keeps a real deadline and still turns the loop so the socket callbacks
+    run.
+    """
+    got: list[bytes] = []
+
+    def _poll() -> bool:
+        if client.queue.empty():
+            return False
+        got.append(client.queue.get_nowait())
+        return True
+
+    await await_until(_poll, description=description)
+    return got[0]
+
+
 # ---------------------------------------------------------------------------
 # gap_lost_buffered: single missing number, resent, delayed answer
 # ---------------------------------------------------------------------------
@@ -255,11 +301,23 @@ async def test_lost_tracked_packet_gets_single_requests_then_fill(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("pacing_clock", [2**19 + 0.5, 2**23 + 0.5], indirect=True)
 async def test_unfilled_gap_repeats_ranges_twice_per_round(
-    server: MockIcomRadio, client: _UdpClient
+    paced_server: MockIcomRadio, client: _UdpClient, pacing_clock: VirtualClock
 ) -> None:
     """Skipped 154-156: the radio repeats ``ranges [[154, 156]]`` twice per
-    0.1 s round, answers no CI-V data, and still answers pings."""
+    0.1 s round, answers no CI-V data, and still answers pings.
+
+    Time is the virtual clock: the gap opens at one instant and
+    ``elapse(0.55)`` fires the 0.1 s repeat loop exactly five times, so the
+    count is exact and a loaded runner (a loop thread that gets a tick
+    late) cannot change it (MOR-5231). Every receive waits for the real
+    datagram under a real deadline.
+
+    At both fixed starts, subtracting consecutive tick times gives a
+    difference just below 0.1 s, so a subtraction-based gate skips rounds.
+    """
     rows = _fixture_rows("gap_never_filled")
     script = _client_side(rows)
     # The file opens the window with an idle 153 and the gap-opening
@@ -277,38 +335,39 @@ async def test_unfilled_gap_repeats_ranges_twice_per_round(
         for kind, seq, ranges in _radio_requests(rows)
     )
 
-    await _open_stream(client, server, 152)
+    server = paced_server
+    client.send(_openclose(seq=152), server.civ_port)  # the open consumes 152
+    assert _parse_retransmit(await _recv_soon(client, "the stream marker")) is None
     client.send(_idle(153), server.civ_port)
     held = _freq_get(seq=157)
     client.send(held, server.civ_port)
-    first = [await client.recv() for _ in range(2)]
+    first = [await _recv_soon(client, "the first retransmit pair") for _ in range(2)]
     assert all(_parse_retransmit(p) == ("ranges", expected_ranges) for p in first)
+    assert server.civ_gap_open is True
 
-    # A 0.55 s window holds the immediate pair plus ~3-5 paced fallback
-    # rounds of two (the first timer fire lands inside the pacing window):
-    # every packet is the same ranges request, never the held echo.
-    window = await _collect(client, 0.55)
-    assert 6 <= len(window) <= 12
-    assert len(window) % 2 == 0
+    # 0.55 s: the repeat loop ticks at +0.1 ... +0.5 (the sixth tick is past
+    # the window) and every tick draws one round of two — the immediate pair
+    # plus five rounds. Every packet is the same ranges request, never the
+    # held echo.
+    await pacing_clock.elapse(0.55)
+    assert server.civ_retransmit_requests == 12
+    stamps = [at for at, _ in server.civ_retransmit_request_log]
+    assert len(stamps) == 6  # one stamp per round, on the virtual clock
+    gaps = [after - before for before, after in zip(stamps, stamps[1:])]
+    assert all(0.1 - 1e-6 <= gap <= 0.1 + 1e-6 for gap in gaps), gaps
+    window = [await _recv_soon(client, "a repeat round") for _ in range(10)]
     assert all(_parse_retransmit(p) == ("ranges", expected_ranges) for p in window)
     assert all(p != held for p in window)
     assert server.civ_gap_open is True
 
-    # Pings are answered while tracked-packet processing is stalled.
-    await _collect(client, 0.2)  # drain in-flight requests
+    # No virtual time passes, so the loop stays quiet: the ping is answered
+    # while tracked-packet processing is stalled, and nothing else arrives.
     client.send(_ping(), server.civ_port)
-    answered = False
-    for _ in range(20):
-        pkt = await client.recv(timeout=2.0)
-        if (
-            len(pkt) == 0x15
-            and struct.unpack_from("<H", pkt, 4)[0] == _PT_PING
-            and pkt[0x10] == 0x01
-        ):
-            answered = True
-            break
-        assert _parse_retransmit(pkt) is not None  # only requests otherwise
-    assert answered
+    pkt = await _recv_soon(client, "the ping reply")
+    assert len(pkt) == 0x15
+    assert struct.unpack_from("<H", pkt, 4)[0] == _PT_PING
+    assert pkt[0x10] == 0x01
+    assert server.civ_retransmit_requests == 12
 
 
 # ---------------------------------------------------------------------------
