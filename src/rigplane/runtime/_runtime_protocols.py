@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from rigplane.radio_state import RadioState
     from rigplane.profiles import RadioProfile
     from rigplane.core.state_store import StateStore
+    from rigplane.core.transport_close import TransportCloseHook
     from rigplane.runtime.session_lifecycle import CoreRadioSessionLifecycle
     from rigplane.scope import ScopeAssembler, ScopeFrame
     from rigplane.transport import IcomTransport
@@ -126,6 +127,9 @@ class ControlPhaseHost(Protocol):
     _ctrl_transport: "IcomTransport"
     _civ_transport: "IcomTransport | None"
     _audio_transport: "IcomTransport | None"
+
+    @property
+    def _transport_close_hook(self) -> TransportCloseHook: ...
 
     # Ports and local bind ports
     _civ_port: int

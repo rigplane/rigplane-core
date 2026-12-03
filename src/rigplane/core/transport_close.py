@@ -9,6 +9,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 logger = logging.getLogger(__name__)
+_releasing_hooks: ContextVar[tuple[object, ...]] = ContextVar(
+    "transport_release", default=()
+)
 
 
 class TransportCloseHook:
@@ -17,16 +20,15 @@ class TransportCloseHook:
     ) -> None:
         self._release = release
         self._timeout = timeout
-        self._inside: ContextVar[bool] = ContextVar("transport_release", default=False)
         self._pending: asyncio.Task[None] | None = None
 
     @contextmanager
     def release_scope(self) -> Iterator[None]:
-        token = self._inside.set(True)
+        token = _releasing_hooks.set((*_releasing_hooks.get(), self))
         try:
             yield
         finally:
-            self._inside.reset(token)
+            _releasing_hooks.reset(token)
 
     async def _run(self) -> None:
         with self.release_scope():
@@ -53,7 +55,7 @@ class TransportCloseHook:
             task.exception()
 
     async def before_close(self) -> None:
-        if self._inside.get():
+        if self in _releasing_hooks.get():
             return
         task = self._pending
         if task is None or task.done():
