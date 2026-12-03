@@ -23,6 +23,7 @@ from rigplane.audio.backend import (
     TxStream,
     TxStreamHealth,
 )
+from rigplane.testing.timing import VirtualClock
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1231,15 +1232,23 @@ class TestPortAudioBackendDeps:
 
         await stream.stop()
 
+    @pytest.mark.timeout(30)
     @pytest.mark.asyncio()
     async def test_portaudio_tx_callback_consumes_realtime_without_blocking_write(
         self,
+        virtual_clock: VirtualClock,
     ) -> None:
         """TX-to-radio streams (``playout="immediate"``) keep the free-running
         ring: the callback consumes frames in real time with the exact
         bit-copy path, and a fully queued second drains to empty — the
         pre-MOR-4013 behaviour, byte-identical. The adaptive variant of this
         test lives in TestPortAudioTxFillTargetAndDrift.
+
+        The enqueue path never parks on a timer (writes enqueue into the
+        ring synchronously), so the test requires completion without
+        advancing the clock at all: a blocking-write regression leaves the
+        task pending and fails here instead of passing on a frozen
+        deadline. The real watchdog stays only as a hang guard.
         """
         created: list[object] = []
 
@@ -1285,7 +1294,21 @@ class TestPortAudioBackendDeps:
             for pcm in input_frames:
                 await stream.write(pcm)
 
-        await asyncio.wait_for(enqueue_one_second(), timeout=0.25)
+        enqueue_task = asyncio.ensure_future(enqueue_one_second())
+        try:
+            # Settle without advancing the clock, then require completion:
+            # the old wall-clock 0.25 s bound cannot expire on a virtual
+            # loop nobody advances, so only an explicit done-check enforces
+            # the nonblocking contract.
+            await virtual_clock.elapse(0)
+            assert enqueue_task.done(), (
+                "enqueue parked instead of completing without waiting"
+            )
+            await enqueue_task
+        finally:
+            if not enqueue_task.done():
+                enqueue_task.cancel()
+            await asyncio.gather(enqueue_task, return_exceptions=True)
         assert stream.write_health.buffered_audio_ms == pytest.approx(1000.0)
 
         for _ in range(50):
@@ -1508,8 +1531,16 @@ class TestPortAudioBackendDeps:
         assert health.underrun_events == 1
         assert health.refill_events == 0
 
+    @pytest.mark.timeout(30)
     @pytest.mark.asyncio()
-    async def test_portaudio_tx_stop_closes_without_drain_wait(self) -> None:
+    async def test_portaudio_tx_stop_closes_without_drain_wait(
+        self, virtual_clock: VirtualClock
+    ) -> None:
+        # stop() closes the handle synchronously without parking on a
+        # timer, so the test requires completion without advancing the
+        # clock at all: a drain-wait regression leaves the task pending
+        # and fails here instead of passing on a frozen deadline. The
+        # real watchdog stays only as a hang guard.
         created: list[object] = []
 
         class FakeSd:
@@ -1533,7 +1564,19 @@ class TestPortAudioBackendDeps:
         await stream.start()
         await stream.write(b"x" * (320 * 16 * 2))
 
-        await asyncio.wait_for(stream.stop(), timeout=0.05)
+        stop_task = asyncio.ensure_future(stream.stop())
+        try:
+            # Settle without advancing the clock, then require completion:
+            # the old wall-clock 0.05 s bound cannot expire on a virtual
+            # loop nobody advances, so only an explicit done-check enforces
+            # the no-drain-wait contract.
+            await virtual_clock.elapse(0)
+            assert stop_task.done(), "stop parked instead of closing without waiting"
+            await stop_task
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
 
         output = created[0]
         assert output.stopped is True  # type: ignore[attr-defined]
