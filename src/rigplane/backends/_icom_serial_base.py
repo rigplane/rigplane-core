@@ -625,6 +625,7 @@ class _IcomSerialRadioBase(CoreRadio):
 
         self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
         self._civ_transport = self._serial_session.civ_transport  # type: ignore[assignment]
+        self._civ_transport.set_close_hook(self._transport_close_hook)
         self._civ_last_waiter_gc_monotonic = time.monotonic()
         self._last_civ_data_received = time.monotonic()
         self._start_civ_rx_pump()
@@ -816,6 +817,7 @@ class _IcomSerialRadioBase(CoreRadio):
 
         self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
         self._civ_transport = self._serial_session.civ_transport  # type: ignore[assignment]
+        self._civ_transport.set_close_hook(self._transport_close_hook)
         self._civ_last_waiter_gc_monotonic = time.monotonic()
         self._last_civ_data_received = time.monotonic()
         self._start_civ_rx_pump()

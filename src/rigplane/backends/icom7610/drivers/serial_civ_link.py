@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ....core.transport_close import TransportCloseHook
 from ....core.exceptions import CommandError
 from ....core.serial_health import SerialLinkHealth, SerialResponse
 from ....core.serial_open import open_serial_port
@@ -318,6 +319,9 @@ class SerialCivLink:
         self._codec.reset()
         return True
 
+    def set_close_hook(self, hook: TransportCloseHook) -> None:
+        self._close_hook = hook
+
     async def disconnect(self) -> None:
         """Close serial CI-V transport and worker tasks."""
         if not self._connected and self._writer is None:
@@ -334,9 +338,23 @@ class SerialCivLink:
         writer: Any,
         worker: asyncio.Task[None] | None,
     ) -> None:
+        hook = getattr(self, "_close_hook", None)
+        hook_cancelled: asyncio.CancelledError | None = None
+        was_current = self._writer is writer
+        if was_current and hook is not None:
+            try:
+                await hook.before_close()
+            except asyncio.CancelledError as exc:
+                hook_cancelled = exc
         previous = self._retirement
         if previous is not None and previous[0] is writer:
             await self._join_retirement(previous[1])
+            if hook_cancelled is not None:
+                raise hook_cancelled
+            return
+        if writer is not None and getattr(self, "_last_retired_writer", None) is writer:
+            if hook_cancelled is not None:
+                raise hook_cancelled
             return
         # Detach and close captured resources before joining a worker whose
         # drain may resist cancellation. Never clear a replacement after await.
@@ -350,6 +368,7 @@ class SerialCivLink:
         self._fail_queued_writes(queue)
         close_error: Exception | None = None
         if writer is not None:
+            self._last_retired_writer = writer
             try:
                 writer.close()
             except Exception as exc:
@@ -367,6 +386,8 @@ class SerialCivLink:
         )
         self._retirement = (writer, cleanup)
         await self._join_retirement(cleanup)
+        if hook_cancelled is not None:
+            raise hook_cancelled
 
     async def _join_retirement(self, cleanup: asyncio.Task[None]) -> None:
         try:

@@ -187,6 +187,7 @@ async def reconnect_loop(radio: IcomRadio) -> None:
 
                 # Re-initialize transport
                 radio._ctrl_transport = IcomTransport()
+                radio._ctrl_transport._close_hook = radio._transport_close_hook
                 await radio.connect()
                 if radio._owner_stop_epoch != owner_stop_epoch:
                     # Finish the owner's stop on the session this round opened.

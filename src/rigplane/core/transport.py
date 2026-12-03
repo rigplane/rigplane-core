@@ -18,6 +18,7 @@ from typing import ClassVar
 
 from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core._queue_pressure import PRESSURE_THRESHOLD
+from .transport_close import TransportCloseHook
 from .exceptions import CommandError
 from .exceptions import DiscoveryTimeout as _DiscoveryTimeout
 from .types import HEADER_SIZE, PacketType
@@ -186,6 +187,7 @@ class IcomTransport:
     ordered_ingress: ClassVar[bool] = False
 
     def __init__(self) -> None:
+        self._close_hook: TransportCloseHook | None = None
         self.state: ConnectionState = ConnectionState.DISCONNECTED
         self.my_id: int = 0
         self.remote_id: int = 0
@@ -564,6 +566,9 @@ class IcomTransport:
         # Some radios don't send an explicit reply; proceed anyway
         logger.warning("No explicit 'I Am Ready' reply, proceeding")
 
+    def set_close_hook(self, hook: TransportCloseHook) -> None:
+        self._close_hook = hook
+
     async def disconnect(self) -> None:
         """Close the UDP connection and stop background tasks.
 
@@ -578,6 +583,30 @@ class IcomTransport:
         Idempotent — safe to call again after a partial start.
         A sent DISCONNECT also forgets the learned ids (MOR-3807).
         """
+        udp_before = self._udp_transport
+        close_before = self._udp_close_event
+        hook_cancelled: asyncio.CancelledError | None = None
+        if self._close_hook is not None:
+            try:
+                await self._close_hook.before_close()
+            except asyncio.CancelledError as exc:
+                hook_cancelled = exc
+        if self._udp_transport is not udp_before:
+            if (
+                udp_before is not None
+                and getattr(self, "_last_retired_udp", None) is not udp_before
+            ):
+                udp_before.close()
+                if close_before is not None:
+                    try:
+                        await asyncio.wait_for(close_before.wait(), 1.0)
+                    except asyncio.TimeoutError:
+                        logger.debug(
+                            "Replaced UDP socket close not confirmed within 1s"
+                        )
+            if hook_cancelled is not None:
+                raise hook_cancelled
+            return
         tasks = [
             task
             for task in (self._ping_task, self._idle_task, self._retransmit_task)
@@ -609,6 +638,7 @@ class IcomTransport:
         close_event = self._udp_close_event if udp is not None else None
         close_error: BaseException | None = None
         if udp is not None:
+            self._last_retired_udp = udp
             try:
                 udp.close()
             except BaseException as exc:
@@ -661,6 +691,8 @@ class IcomTransport:
             raise send_error
         if cancelled is not None:
             raise cancelled
+        if hook_cancelled is not None:
+            raise hook_cancelled
 
     def start_ping_loop(self) -> None:
         """Start the periodic ping task."""

@@ -74,6 +74,7 @@ from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
+from rigplane.core.transport_close import TransportCloseHook
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -533,6 +534,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._audio_stream_request: AudioStreamRequest | None = None
         self._audio_stream_contract: AudioStreamContract | None = None
         self._ctrl_transport = IcomTransport()
+        self._ctrl_transport._close_hook = self._transport_close_hook
         self._civ_transport: IcomTransport | None = None
         self._audio_transport: IcomTransport | None = None
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
@@ -1351,6 +1353,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 exc_info=True,
             )
 
+    @property
+    def _transport_close_hook(self) -> TransportCloseHook:
+        hook = getattr(self, "_managed_transport_close_hook", None)
+        if hook is None:
+            hook = TransportCloseHook(self._release_tx_before_close)
+            self._managed_transport_close_hook = hook
+        return hook
+
     async def _shutdown_managed_tx(self) -> None:
         """Stop supervised TX while the CI-V path can still carry the OFF.
 
@@ -1379,65 +1389,55 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Ordered inside the ``finally`` with the members it belongs to, so a
         shutdown that timed out or raised still leaves a connectable radio.
         """
-        composition = self._managed_tx_composition
-        if composition is not None:
-            async with self._managed_tx_arm_lock:
+        if self._managed_tx_composition is not None:
+            await self._park_managed_tx()
+            return
+        with self._transport_close_hook.release_scope():
+            runtime = self._managed_tx_runtime
+            if runtime is None:
+                return
+            try:
+                await asyncio.wait_for(
+                    runtime.shutdown(
+                        release_provider=_managed_tx_provider_released_by_disconnect
+                    ),
+                    timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                logger.error(
+                    "managed TX shutdown for %s did not settle within %.1fs; "
+                    "disconnecting anyway — the rig may still be keyed",
+                    runtime.target_id,
+                    _MANAGED_TX_TEARDOWN_TIMEOUT_S,
+                )
+            except Exception:
+                logger.error(
+                    "managed TX shutdown for %s failed; disconnecting anyway",
+                    runtime.target_id,
+                    exc_info=True,
+                )
+            finally:
+                self._managed_tx_runtime = None
+                self._managed_tx_bound_port = None
+                self._managed_tx_armed_epoch = None
+                self._civ_runtime.reset_managed_tx_generations()
+
+    async def _park_managed_tx(self) -> None:
+        await self._transport_close_hook.before_close()
+
+    async def _release_tx_before_close(self) -> None:
+        async with self._managed_tx_arm_lock:
+            composition = self._managed_tx_composition
+            if composition is not None:
                 transport = self._civ_transport
                 if transport is not None:
                     await composition.transport_unavailable(transport)
-            return
-        runtime = self._managed_tx_runtime
-        if runtime is None:
-            return
-        try:
-            await asyncio.wait_for(
-                runtime.shutdown(
-                    release_provider=_managed_tx_provider_released_by_disconnect
-                ),
-                timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
-            )
-        except asyncio.TimeoutError:
-            logger.error(
-                "managed TX shutdown for %s did not settle within %.1fs; "
-                "disconnecting anyway — the rig may still be keyed",
-                runtime.target_id,
-                _MANAGED_TX_TEARDOWN_TIMEOUT_S,
-            )
-        except Exception:
-            logger.error(
-                "managed TX shutdown for %s failed; disconnecting anyway",
-                runtime.target_id,
-                exc_info=True,
-            )
-        finally:
-            self._managed_tx_runtime = None
-            self._managed_tx_bound_port = None
-            self._managed_tx_armed_epoch = None
-            self._civ_runtime.reset_managed_tx_generations()
-
-    async def _park_managed_tx(self) -> None:
-        """Attempt the owed OFF before a CI-V gap, keeping TX ingress parked."""
-        try:
-            async with asyncio.timeout(_MANAGED_TX_TEARDOWN_TIMEOUT_S):
-                async with self._managed_tx_arm_lock:
-                    composition = self._managed_tx_composition
-                    if composition is not None:
-                        transport = self._civ_transport
-                        if transport is not None:
-                            await composition.transport_unavailable(transport)
-                    elif (runtime := self._managed_tx_runtime) is not None:
-                        await runtime.park_provider()
-                        if runtime.tx_snapshot.lease_id is not None:
-                            logger.warning(
-                                "managed TX OFF is unconfirmed before CI-V retirement; "
-                                "the rig may still be keyed"
-                            )
-        except Exception:
-            logger.warning(
-                "managed TX did not park before CI-V retirement; "
-                "continuing teardown — the rig may still be keyed",
-                exc_info=True,
-            )
+            elif (runtime := self._managed_tx_runtime) is not None:
+                await runtime.park_provider()
+                if runtime.tx_snapshot.lease_id is not None:
+                    logger.warning(
+                        "Managed TX OFF unconfirmed before transport close; the rig may still be keyed"
+                    )
 
     # ------------------------------------------------------------------
     # Backwards-compatible property shims for _connected / _intentional_disconnect
@@ -4788,10 +4788,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
         else:
             self._raw_ptt_release_epoch += 1
-            await self._civ_runtime.write_managed_ptt(civ, provider_generation)
+            with self._transport_close_hook.release_scope():
+                await self._civ_runtime.write_managed_ptt(civ, provider_generation)
 
     async def _retire_managed_tx_port(self, provider_generation: int) -> None:
-        await self._civ_runtime.retire_managed_tx_port(provider_generation)
+        await self._transport_close_hook.before_close()
+        with self._transport_close_hook.release_scope():
+            await self._civ_runtime.retire_managed_tx_port(provider_generation)
 
     def _unbind_authoritative_ptt_observer(self) -> None:
         """Detach the managed-provider PTT readback observer."""

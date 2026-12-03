@@ -479,6 +479,7 @@ class ControlPhaseRuntime:
         from rigplane.transport import IcomCivTransport
 
         h._civ_transport = IcomCivTransport()
+        h._civ_transport._close_hook = h._transport_close_hook
         h._civ_transport._scope_shed_callback = h._scope_assembler.shed_incomplete
         civ_sock = getattr(h, "_civ_sock_pending", None)
         try:
@@ -988,6 +989,7 @@ class ControlPhaseRuntime:
 
         requested_local_port = getattr(h, "_civ_local_port", 0)
         h._civ_transport = IcomCivTransport()
+        h._civ_transport._close_hook = h._transport_close_hook
         try:
             await h._civ_transport.connect(
                 h._host,

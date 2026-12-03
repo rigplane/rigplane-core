@@ -7,6 +7,7 @@ import struct
 from collections.abc import Callable
 from typing import ClassVar, Protocol
 
+from ....core.transport_close import TransportCloseHook
 from ....core.exceptions import CommandError
 from ....core.serial_health import SerialLinkHealth, SerialResponse
 from ....types import PacketType
@@ -153,6 +154,12 @@ class SerialCivTransport:
         self.rx_packet_count = 0
         self._udp_error_count = 0
         self._packet_queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def set_close_hook(self, hook: TransportCloseHook) -> None:
+        self._close_hook = hook
+        bind = getattr(self._civ_link, "set_close_hook", None)
+        if bind is not None:
+            bind(hook)
 
     @property
     def connected(self) -> bool:

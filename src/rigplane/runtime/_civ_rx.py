@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import logging
 import time
 from collections.abc import Callable
@@ -4885,13 +4886,21 @@ class CivRuntime:
         assert self._host._civ_transport is not None
         self._ensure_civ_runtime()
 
+        release_dispatch = (
+            priority in (Priority.FORCE_RELEASE, Priority.ABORT)
+            and is_current is not None
+        )
+        hook = getattr(self._host, "_transport_close_hook", None)
+
         async def dispatch() -> CivFrame | None:
-            return await self._execute_civ_raw(
-                civ_frame,
-                wait_response=wait_response,
-                is_current=is_current,
-                reply_timeout=reply_timeout,
-            )
+            scope = hook.release_scope() if release_dispatch and hook else nullcontext()
+            with scope:
+                return await self._execute_civ_raw(
+                    civ_frame,
+                    wait_response=wait_response,
+                    is_current=is_current,
+                    reply_timeout=reply_timeout,
+                )
 
         if self._host._commander is None:
             coro = dispatch()
@@ -4908,7 +4917,11 @@ class CivRuntime:
             timeout=timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
-            **({"dispatch": dispatch} if reply_timeout is not None else {}),
+            **(
+                {"dispatch": dispatch}
+                if reply_timeout is not None or release_dispatch
+                else {}
+            ),
         )
 
     @staticmethod
