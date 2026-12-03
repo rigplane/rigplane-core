@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
+
+from rigplane.testing.timing import wait_until
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SIM_SCRIPT = REPO_ROOT / "scripts" / "bench" / "ic7610_lan_simulator.py"
@@ -33,19 +34,24 @@ def test_workflow_invocation_writes_control_port(tmp_path: Path) -> None:
         start_new_session=True,
     )
     try:
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            if port_file.is_file() and port_file.read_text(encoding="utf-8").strip():
-                break
+
+        def _port_text() -> str:
             if proc.poll() is not None:
-                err = proc.stderr.read() if proc.stderr else ""
+                err = proc.stderr.read() if proc.stderr is not None else ""
                 pytest.fail(
                     f"simulator exited {proc.returncode} before writing port file: {err}"
                 )
-            time.sleep(0.1)
-        else:
-            pytest.fail("simulator never wrote the control port file")
-        port = int(port_file.read_text(encoding="utf-8").strip())
+            if port_file.is_file():
+                return port_file.read_text(encoding="utf-8").strip()
+            return ""
+
+        port = int(
+            wait_until(
+                _port_text,
+                timeout=15.0,
+                description="the simulator to write the control port file",
+            )
+        )
         assert 1 <= port <= 65535
     finally:
         if proc.poll() is None:

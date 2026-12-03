@@ -9,6 +9,7 @@ import pytest
 
 from rigplane.runtime.local_tx_work import LocalTxWorkRunner
 from rigplane.runtime.managed_tx_fence import TxAbortFence
+from rigplane.testing.timing import await_until
 
 
 @pytest.mark.asyncio
@@ -31,8 +32,11 @@ async def test_force_off_is_immediate_and_registered_cleanup_cancels_work() -> N
 
     result = await cleanup
     assert result.failures == ()
+    await await_until(
+        task.done, timeout=5.0, description="cancelled runner task to finish"
+    )
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 0.1)
+        await task
 
 
 @pytest.mark.asyncio

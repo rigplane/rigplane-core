@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 from rigplane.core._bounded_queue import BoundedQueue
+from rigplane.testing.timing import VirtualClock
 
 
 def test_put_get_preserves_fifo_order() -> None:
@@ -77,7 +78,8 @@ async def test_async_get_returns_item() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_put_blocks_until_space() -> None:
+@pytest.mark.timeout(30)
+async def test_async_put_blocks_until_space(virtual_clock: VirtualClock) -> None:
     q: BoundedQueue[int] = BoundedQueue(maxsize=1)
     q.put_nowait(1)
 
@@ -86,12 +88,17 @@ async def test_async_put_blocks_until_space() -> None:
         assert q.get_nowait() == 1
 
     consumer = asyncio.create_task(consume_after_delay())
-    await q.put(2)
+    putter = asyncio.create_task(q.put(2))
+    await virtual_clock.elapse(0)
+    assert not putter.done()
+    await virtual_clock.elapse(0.02)
     await consumer
+    await putter
     assert q.get_nowait() == 2
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_task_done_allows_join() -> None:
     q: BoundedQueue[int] = BoundedQueue(maxsize=2)
     q.put_nowait(1)
@@ -100,10 +107,11 @@ async def test_task_done_allows_join() -> None:
     q.task_done()
     assert q.get_nowait() == 2
     q.task_done()
-    await asyncio.wait_for(q._queue.join(), timeout=0.1)
+    await q._queue.join()
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_replace_matching_with_front_keeps_nonmatches_fifo_and_joinable() -> None:
     q: BoundedQueue[dict[str, object]] = BoundedQueue(maxsize=5)
     for item in (
@@ -127,7 +135,7 @@ async def test_replace_matching_with_front_keeps_nonmatches_fifo_and_joinable() 
     ]
     for _ in drained:
         q.task_done()
-    await asyncio.wait_for(q._queue.join(), timeout=0.1)
+    await q._queue.join()
 
 
 def test_replace_matching_with_front_evicts_only_oldest_nonmatch_when_full() -> None:
