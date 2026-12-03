@@ -37,7 +37,7 @@ import weakref
 from collections import Counter, deque
 from collections.abc import Iterable
 from contextvars import Context, ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
@@ -61,6 +61,7 @@ from rigplane.web.web_startup import (
 )
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 from rigplane_testkit.icom.simulator import MockIcomRadio
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S
 
 logger = logging.getLogger("soak")
 
@@ -97,11 +98,7 @@ _TRANSIENT_DRAIN_TIMEOUT_S = 40.0
 # A post-reconnect median above pre + tolerance may be teardown still
 # draining (MOR-3575): settle first — gc once, then resample in small
 # steps until _STABILITY_SETTLE_STABLE_READINGS consecutive resamples
-# show no decrease and no surplus over pre — and take the median again.
-# A plateau still above tolerance keeps sampling until the window (or
-# its resample budget) expires; the caller always re-probes, so a
-# persistent surplus still fails. The window bounds the settle wait (its
-# samples and step sleeps), not the median re-probe after it.
+# show no decrease and no surplus over pre, then validate with a new trio.
 _STABILITY_SETTLE_WINDOW_S = 5.0
 _STABILITY_SETTLE_STEP_S = 0.25
 _STABILITY_SETTLE_STABLE_READINGS = 3
@@ -1220,6 +1217,14 @@ async def _start_simulator_stack(
     sim = MockIcomRadio(
         radio_addr=profile.civ_addr,
         single_owner=True,
+        # The recorded IC-7610 dead-session hold (83.4-85.9 s, MOR-3391; the
+        # standalone simulator's default), not the constructor's accelerated
+        # 0.5 s. That equals one PING_PERIOD, so a live, pinging client has
+        # no margin: one late control ping on a loaded runner let the hold
+        # expire, which retired the token, and the stack's data watchdog
+        # reconnected mid-window, under the post probe (MOR-5229; MOR-4946
+        # is the same defect in the test fixtures).
+        keepalive_hold_s=DEFAULT_KEEPALIVE_HOLD_S,
         unsolicited_civ=True,
         unsolicited_interval_s=0.1,
         enable_audio=enable_audio,
@@ -1372,6 +1377,29 @@ def _stability_counts_decreased(before: ProcessSample, after: ProcessSample) -> 
         if old is not None and new is not None and new < old:
             return True
     return False
+
+
+def _lower_counts(first: ProcessSample, second: ProcessSample | None) -> ProcessSample:
+    """``first`` with each count lowered to ``second``'s where both are known.
+
+    Transient work only ever adds to a count, so the lowest reading is the
+    one free of it. A missing field on either side never wins.
+    """
+    if second is None:
+        return first
+
+    def lower(a: int | None, b: int | None) -> int | None:
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return min(a, b)
+
+    return replace(
+        first,
+        fds=lower(first.fds, second.fds),
+        asyncio_tasks=lower(first.asyncio_tasks, second.asyncio_tasks),
+    )
 
 
 def _stability_surplus(
@@ -1767,6 +1795,7 @@ class SoakDriver:
         self._tx_rng = random.Random(self._tx_seed)
         self._tx_modes: list[str] = []
         self._tx_cycles = 0
+        self._tx_rounds_done = 0
         self._tx_violations: list[str] = []
         self._session: aiohttp.ClientSession | None = None
         self._ws_session: aiohttp.ClientSession | None = None
@@ -2044,9 +2073,30 @@ class SoakDriver:
                 self._tx_keyed = False
         self._tx_cycles += 1
         self._counts[f"txSessionCycles.{mode}"] += 1
+        if not self._tx_modes:
+            # The open round ran every mode once.
+            self._tx_rounds_done += 1
         for problem in problems:
             logger.warning("soak: multi-session TX (%s): %s", mode, problem)
             self._tx_violations.append(f"{mode}: {problem} (seed {self._tx_seed})")
+
+    async def _finish_tx_at_shutdown(self, periodic_task: asyncio.Task[None]) -> None:
+        """Wait for in-flight TX and finish the first round within the shutdown bound."""
+        try:
+            async with asyncio.timeout(60.0):
+                async with self._exclusive:
+                    # Stop the periodic task while it cannot start a cycle.
+                    # From here on the shutdown drain owns the TX round.
+                    periodic_task.cancel()
+                    await asyncio.gather(periodic_task, return_exceptions=True)
+                while self._tx_rounds_done == 0 and not self._skip_operator_action():
+                    await self._tx_sessions_once()
+        except asyncio.TimeoutError:
+            self._tx_violations.append(
+                "completion: multi-session TX did not finish "
+                "in the 60 s shutdown bound "
+                f"(seed {self._tx_seed})"
+            )
 
     async def _tx_sessions_cycle(self, mode: str) -> list[str]:
         problems: list[str] = []
@@ -2202,24 +2252,32 @@ class SoakDriver:
                 self._transient_condition.notify_all()
 
     async def _stability_probe(
-        self, phase: str = "pre", *, settle_baseline: bool = False
+        self,
+        phase: str = "pre",
+        *,
+        settle_baseline: bool = False,
+        pre: ProcessSample | None = None,
     ) -> ProcessSample:
         async with self._quiesce_transient_actions():
-            if settle_baseline:
-                # Preserve the count settle for transport work without a
-                # completion handle. A flat streak alone cannot confirm that
-                # a managed channel has finished closing.
-                await self._settle_quiesced_counts(None)
-            if self._runtime_task_adapter is not None:
-                async with asyncio.timeout(_TRANSIENT_DRAIN_TIMEOUT_S):
-                    await self._runtime_task_adapter.wait_for_transient_work()
+            if settle_baseline or pre is not None:
+                return await self._settle_quiesced_counts(phase, pre)
             return await self._stability_probe_samples(phase)
 
-    async def _stability_probe_samples(self, phase: str) -> ProcessSample:
+    async def _stability_probe_samples(
+        self, phase: str, *, retry: bool = False
+    ) -> ProcessSample:
         """Median of three samples with periodic actions paused and drained."""
         assert self._sampler is not None
+        if self._runtime_task_adapter is not None:
+            async with asyncio.timeout(_TRANSIENT_DRAIN_TIMEOUT_S):
+                await self._runtime_task_adapter.wait_for_transient_work()
         diagnostics = self._probe_diagnostics if self._capture_cycle else None
         provenance = self._task_provenance
+        if retry:
+            if diagnostics is not None:
+                diagnostics.drop_phase(phase)
+            if provenance is not None:
+                provenance.drop_phase(phase)
         if diagnostics is None and provenance is None:
             probes = [
                 await self._sampler.sample(self._elapsed())
@@ -2293,26 +2351,15 @@ class SoakDriver:
                 return await self._sampler.sample(self._elapsed())
         return None
 
-    async def _settle_stability_counts(self, pre: ProcessSample) -> None:
-        async with self._quiesce_transient_actions():
-            await self._settle_quiesced_counts(pre)
+    async def _settle_quiesced_counts(
+        self, phase: str, pre: ProcessSample | None
+    ) -> ProcessSample:
+        """Use the lower of the probe median and the settle floor (MOR-5212).
 
-    async def _settle_quiesced_counts(self, pre: ProcessSample | None) -> None:
-        """Resample while the counts still decrease, within a window.
-
-        ``pre`` is None when settling the baseline itself (nothing to be
-        within tolerance of): the counts then read as settled after the
-        calm streak alone.
-
-        A flat pair may be a plateau before further decay: the counts
-        read as settled only after _STABILITY_SETTLE_STABLE_READINGS
-        consecutive resamples without a decrease AND within tolerance
-        of pre. A plateau still above tolerance keeps sampling until
-        the window expires; the resample budget (one per step) bounds
-        the loop when sleeps do not advance the clock. The deadline
-        bounds the first sample, every resample and the step sleeps; a
-        timeout ends the settle and the caller re-probes regardless, so
-        a persistent surplus still fails.
+        After a calm post streak, validate with a trio inside the settle
+        window. If it shows a surplus, start a fresh streak and floor.
+        Only another calm streak within tolerance can confirm that the
+        surplus was transient. Otherwise report the trio as measured.
         """
         assert self._sampler is not None
         gc.collect()
@@ -2321,30 +2368,52 @@ class SoakDriver:
             _STABILITY_SETTLE_STABLE_READINGS,
             int(_STABILITY_SETTLE_WINDOW_S // _STABILITY_SETTLE_STEP_S),
         )
-        previous = await self._settle_sample(deadline)
-        if previous is None:
-            return
+        owned_counts = self._runtime_task_adapter is not None
+        floor: ProcessSample | None = None
+        previous: ProcessSample | None = None
+        probe: ProcessSample | None = None
+        settled = False
         calm = 0
-        for _ in range(budget):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            await asyncio.sleep(min(_STABILITY_SETTLE_STEP_S, remaining))
+        for step in range(budget + 1):
+            if step:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(_STABILITY_SETTLE_STEP_S, remaining))
             current = await self._settle_sample(deadline)
             if current is None:
-                return
-            if _stability_counts_decreased(previous, current):
-                calm = 0
-            else:
-                calm += 1
+                break
+            floor = _lower_counts(current, floor)
+            if previous is not None:
+                calm = 0 if _stability_counts_decreased(previous, current) else calm + 1
             previous = current
-            if calm >= _STABILITY_SETTLE_STABLE_READINGS and (
-                pre is None
-                or not _stability_surplus(
-                    pre, current, self._runtime_task_adapter is not None
-                )
+            if calm < _STABILITY_SETTLE_STABLE_READINGS or (
+                pre is not None and _stability_surplus(pre, current, owned_counts)
             ):
-                return
+                continue
+            if pre is not None and probe is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(remaining):
+                        probe = await self._stability_probe_samples(phase, retry=True)
+                if probe is None:
+                    break
+                if _stability_surplus(pre, probe, owned_counts):
+                    # An earlier low reading cannot rule out a leak that
+                    # started during validation. Look for a new floor.
+                    previous = probe
+                    floor = None
+                    calm = 0
+                    continue
+            settled = True
+            break
+        if probe is None:
+            # Baseline probe, or the final measurement when a post settle
+            # ran out of time before completing a validating trio.
+            probe = await self._stability_probe_samples(phase, retry=pre is not None)
+        return _lower_counts(probe, floor if pre is None or settled else None)
 
     def _record_unrecovered_cycle(self, reason: str) -> None:
         self._reconnects.append(
@@ -2480,18 +2549,7 @@ class SoakDriver:
                 diagnostics.boundary("settleEnd")
             post = await self._stability_probe("post")
             if _stability_surplus(pre, post, self._runtime_task_adapter is not None):
-                # A surplus right after recovery may be teardown still
-                # draining (MOR-3575): settle, then take the median again.
-                # The settle's own samples are uncaptured; the transient
-                # trio is dropped so the settled re-probe fits the
-                # six-probe bound. Observation never changes the verdict:
-                # a surplus surviving the settle still fails.
-                await self._settle_stability_counts(pre)
-                if diagnostics is not None:
-                    diagnostics.drop_phase("post")
-                if self._task_provenance is not None:
-                    self._task_provenance.drop_phase("post")
-                post = await self._stability_probe("post")
+                post = await self._stability_probe("post", pre=pre)
             entry["fdsPost"] = post.fds
             entry["tasksPost"] = post.asyncio_tasks
         entry["windowEndS"] = round(self._elapsed(), 3)
@@ -2661,23 +2719,23 @@ class SoakDriver:
                     name="soak-metrics",
                 ),
             ]
+            tx_task = None
             if self._cfg.tx_sessions_interval_s > 0:
-                tasks.append(
-                    asyncio.create_task(
-                        self._run_periodic(
-                            "tx-sessions",
-                            self._cfg.tx_sessions_interval_s,
-                            self._tx_sessions_once,
-                        ),
-                        name="soak-tx-sessions",
-                    )
+                tx_task = asyncio.create_task(
+                    self._run_periodic(
+                        "tx-sessions",
+                        self._cfg.tx_sessions_interval_s,
+                        self._tx_sessions_once,
+                    ),
+                    name="soak-tx-sessions",
                 )
+                tasks.append(tx_task)
             reconnect_task = asyncio.create_task(
                 self._reconnect_loop(), name="soak-reconnect"
             )
+            tasks.append(reconnect_task)
             try:
                 await asyncio.sleep(max(0.0, self._cfg.duration_s - self._elapsed()))
-            finally:
                 # The reconnect loop starts no new cycles past the
                 # deadline; let an in-flight one conclude (its post probe
                 # needs the operator loops still running) before the
@@ -2692,10 +2750,9 @@ class SoakDriver:
                 except asyncio.TimeoutError:
                     reconnect_task.cancel()
                     await asyncio.gather(reconnect_task, return_exceptions=True)
-                # A multi-session TX cycle in flight ends on its own; cancelling
-                # it mid-transmission would only leave the stack to clean up.
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self._exclusive.acquire(), timeout=60.0)
+                if tx_task is not None:
+                    await self._finish_tx_at_shutdown(tx_task)
+            finally:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

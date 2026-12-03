@@ -53,7 +53,7 @@ export interface CommandReconciliationDeliveryEvent {
 }
 type MessageHandler = (msg: WsIncoming) => void;
 type BinaryHandler = (data: ArrayBuffer) => void;
-type StateHandler = (state: ConnectionState) => void;
+type StateHandler = (state: ConnectionState, outcome?: 'pre-open-close') => void;
 export type ControlSessionTransitionHandler = (transition: ControlSessionTransition) => void;
 type CommandDeliveryHandler = (event: CommandDeliveryEvent) => void;
 type CommandLifecycleDeliveryHandler = (event: CommandLifecycleDeliveryEvent) => void;
@@ -251,10 +251,10 @@ export class WsChannel {
     return this._state;
   }
 
-  private setState(s: ConnectionState) {
+  private setState(s: ConnectionState, outcome?: 'pre-open-close') {
     const changed = this._state !== s;
     this._state = s;
-    this.stateHandlers.forEach((h) => h(s));
+    this.stateHandlers.forEach((h) => h(s, outcome));
     if (changed) {
       this._emitSessionTransition({ state: s, epoch: this.transportEpoch });
     }
@@ -326,10 +326,13 @@ export class WsChannel {
     }
     const ws = createMessageTransport();
     let socketEpoch = 0;
+    let opened = false;
     this.ws = ws;
     ws.open(target, protocols.length > 0 ? { protocols, role: controllerClient.role } : undefined);
 
     ws.onOpen(() => {
+      if (this.ws !== ws || this.intentionalClose) return;
+      opened = true;
       if (protocols.length > 0) {
         if (!controllerClient.valid(epoch) || ws.attachedProtocol !== protocols[0]) { ws.close(); return; }
         if (this.control) controllerClient.controlOpened((message) => ws.send(JSON.stringify(message)));
@@ -432,7 +435,7 @@ export class WsChannel {
         controllerClient.lose();
         return;
       }
-      this.setState('disconnected');
+      this.setState('disconnected', !opened && !this.intentionalClose ? 'pre-open-close' : undefined);
       if (!this.intentionalClose) {
         if (isTabHidden()) {
           // Don't burn attempts against a throttled handshake — resume from

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -23,6 +23,8 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.types import CivFrame
 from rigplane.radio import IcomRadio
 from rigplane.rig_loader import load_rig
+from rigplane.runtime import radio as radio_module
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from support.command_consumer import run_command_consumer
@@ -134,6 +136,27 @@ async def test_ftx1_memory_reads_do_not_interleave_across_callers() -> None:
     assert order == ["MR00025;", "MT00025;", "MR00026;"]
 
 
+async def _await_task(task: asyncio.Task[Any], description: str) -> Any:
+    """Drive a socket-backed task through the shared real-event helper.
+
+    ``_request`` / ``_http_get`` carry loop-clock deadlines
+    (``asyncio.wait_for``), which cannot fire while the virtual clock is
+    frozen: a missing response would stall inside the helper until the
+    watchdog. Waiting for the task with ``await_until`` (a real-time bound)
+    surfaces a stuck request as a named failed wait instead, and the task is
+    cancelled and reaped so a failed test leaves no pending request behind.
+    The task's own result/exception propagates unchanged.
+    """
+    try:
+        await await_until(lambda: task.done(), description=description)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    return task.result()
+
+
 class _GatedIc705Transport(MockTransport):
     """Answers each ``1A 00`` slot read only after its test-owned gate opens.
 
@@ -153,7 +176,10 @@ class _GatedIc705Transport(MockTransport):
         self._gates[channel].set()
 
     async def wait_in_flight(self, channel: int) -> None:
-        await asyncio.wait_for(self._in_flight[channel].wait(), timeout=5)
+        await await_until(
+            self._in_flight[channel].is_set,
+            description=f"slot read {channel} to dispatch",
+        )
 
     async def send_tracked(self, data: bytes) -> None:
         civ = data[CIV_HEADER_SIZE:]
@@ -178,14 +204,24 @@ class _GatedIc705Transport(MockTransport):
 
 
 @pytest.mark.asyncio
-async def test_web_memory_clear_runs_between_the_listed_slot_reads() -> None:
+@pytest.mark.timeout(30)
+async def test_web_memory_clear_runs_between_the_listed_slot_reads(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``IcomRadio.radio_ready`` subtracts ``_last_civ_data_received`` from the
+    # radio module's own ``time.monotonic``: scope that module to the shared
+    # virtual clock so the seed below and the reader share one time domain no
+    # matter how much real time passes before the first client connects (the
+    # 5 s idle window would otherwise flip a slow setup to not-ready, and the
+    # control handler's 0.1 s readiness polls could never elapse).
+    virtual_clock.scope_to(monkeypatch, radio_module)
     transport = _GatedIc705Transport([0, 1, 2])
     radio = _icom_recall_radio("IC-705", transport)
     # The slot-lock ordering pinned here is profile-agnostic; the shipped
     # IC-705 profile now declares its verified write layout (MOR-3644 part
     # 2), so the clear reaches the wire in the declared 1A 00 + FF form.
     radio._civ_stream_ready = True
-    radio._last_civ_data_received = time.monotonic()
+    radio._last_civ_data_received = virtual_clock()
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     poller = RadioPoller(radio, web.command_queue, state_store=web.command_state_store)
     web.command_state_store.apply_current(
@@ -219,7 +255,9 @@ async def test_web_memory_clear_runs_between_the_listed_slot_reads() -> None:
         post = asyncio.create_task(
             _request(web, "http", "memory_clear", {"channel": 5, "group": 0})
         )
-        await asyncio.wait_for(entry_taken.wait(), timeout=5)
+        await await_until(
+            entry_taken.is_set, description="the consumer to take the queued entry"
+        )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
 
@@ -229,8 +267,12 @@ async def test_web_memory_clear_runs_between_the_listed_slot_reads() -> None:
         await transport.wait_in_flight(2)
         transport.release(2)
 
-        status, _headers, body = await asyncio.wait_for(get, timeout=5)
-        post_status, post_result = await asyncio.wait_for(post, timeout=5)
+        status, _headers, body = await _await_task(
+            get, "the memory list request to complete"
+        )
+        post_status, post_result = await _await_task(
+            post, "the memory clear request to complete"
+        )
     finally:
         web._server.close()
         await web._server.wait_closed()

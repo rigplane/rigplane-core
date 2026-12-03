@@ -23,6 +23,7 @@ from tci_adapter_stub import (
     StubProfile,
     build_store,
     make_handler,
+    observe,
 )
 
 
@@ -306,6 +307,48 @@ async def test_key_truncated_tuple_refused() -> None:
     # A refused admission leaves the documented release debt (RX intent,
     # release owed; cf. the authority's own before_on tests): the explicit
     # unkey still answers, then force_off settles the debt before close.
+    assert (await handler.on_command("trx", ("0", "false"))).to_sender == (
+        "trx:0,false;",
+    )
+    await authority.force_off()
+    await authority.close()
+
+
+@pytest.mark.parametrize("receiver", ["main", "0"])
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_key_refused_while_the_mode_is_unknown(
+    receiver: str, unknown: bool
+) -> None:
+    """A mode the profile does not know keeps refusing TCI key-down.
+
+    ``main`` is the Yaesu CAT adapter's receiver spelling and ``0`` the
+    CI-V one; the store value is the shared ``UNKNOWN`` status. The known
+    mode row is the control: the same tuple keys.
+    """
+    from rigplane.core.state_diagnostics import UNKNOWN_STATUS
+
+    mode_path = FieldPath.active(receiver, "freq_mode", "mode")
+    store = build_store(
+        {
+            FieldPath.active(receiver, "freq_mode", "freq_hz"): 14_074_000,
+            mode_path: "USB",
+            FieldPath.active(receiver, "freq_mode", "data_mode"): 0,
+            FieldPath.global_("tx_state", "split"): False,
+        }
+    )
+    handler, authority, lane, _queue = _seam(store=store)
+    await handler.on_command("modulation", ("0", "USB"))
+    if unknown:
+        observe(store, mode_path, UNKNOWN_STATUS, at=2.0)
+    outcome = await handler.on_command("trx", ("0", "true"))
+    keyed = [e.operation.name for e in lane.effects if e.operation.name == "PTT_ON"]
+    if unknown:
+        assert outcome.to_sender == ("trx:0,false;",)
+        assert outcome.to_others == ()
+        assert keyed == []
+    else:
+        assert outcome.to_sender == ("trx:0,true;",)
+        assert keyed == ["PTT_ON"]
     assert (await handler.on_command("trx", ("0", "false"))).to_sender == (
         "trx:0,false;",
     )

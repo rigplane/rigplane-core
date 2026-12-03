@@ -21,7 +21,7 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
-from ...core.serial_open import serial_open_diagnostic
+from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
 from ...core.types import MemoryEntry, ToneSquelchType
@@ -29,6 +29,7 @@ from ...exceptions import (
     AudioFormatError,
     CatReplyValidationError,
     CommandError,
+    CommandNotSupportedError,
     CommandRejectedError,
     ModeReadbackError,
 )
@@ -52,6 +53,8 @@ from ...runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
     EffectToken,
+    ManagedTxActuationRefused,
+    ManagedTxRefusalReason,
 )
 from ...types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
 from .memory import memory_entry_from_cat
@@ -467,13 +470,15 @@ class YaesuCatRadio:
                 cause = exc if isinstance(exc, OSError) else exc.__cause__
                 if not isinstance(cause, OSError):
                     raise
-                diagnostic = serial_open_diagnostic(cause)
+                diagnostic, os_error = serial_open_details(cause)
                 if not diagnostic.startswith("serial_not_found"):
                     raise
                 logger.debug("Waiting for CAT serial port %s: %s", self._device, exc)
                 if generation == self._identity_generation:
                     self.last_error = diagnostic
-                raise RadioConnectionError(diagnostic) from cause
+                failure = RadioConnectionError(diagnostic)
+                failure.serial_open_os_error = os_error
+                raise failure from cause
             if generation != self._identity_generation:
                 await self._transport.close()
                 return
@@ -547,6 +552,7 @@ class YaesuCatRadio:
         await self._audio_driver.stop_tx()
         async with self._serial_open_lock:
             await self._transport.close()
+            self._transport.serial_open_os_error = None
         health = getattr(self._transport, "_link_health", None)
         if health is not None:
             health.end_session()
@@ -577,6 +583,10 @@ class YaesuCatRadio:
         return self._transport.connected
 
     @property
+    def serial_no_reply(self) -> bool:
+        return getattr(self._transport, "no_reply", False) is True
+
+    @property
     def radio_ready(self) -> bool:
         """Whether the backend is ready for commands."""
         return self.connected
@@ -591,6 +601,10 @@ class YaesuCatRadio:
     @property
     def serial_open_error(self) -> str | None:
         return self.last_error if self._waiting_for_serial_port else None
+
+    @property
+    def serial_open_os_error(self) -> SerialOpenOsError | None:
+        return self._transport.serial_open_os_error
 
     def start_reconnect_recovery(self) -> None:
         """Let the existing CAT poller retry a failed startup port open."""
@@ -915,6 +929,10 @@ class YaesuCatRadio:
     def last_valid_frame_monotonic(self) -> float | None:
         """Monotonic time of the last response accepted by the profile parser."""
         return self._transport.last_valid_frame_monotonic
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._transport.last_reply_monotonic
 
     @property
     def liveness_stale_after_ms(self) -> int:
@@ -1467,14 +1485,16 @@ class YaesuCatRadio:
     # -- Internal helpers ---------------------------------------------------
 
     def _get_spec(self, name: str) -> CatCommandSpec:
-        """Return the CatCommandSpec for *name*, raising CommandError if absent."""
+        """Return a CAT spec or raise CommandNotSupportedError before sending."""
         spec = self._config.commands.get(name)
         if spec is None:
-            raise CommandError(
+            raise CommandNotSupportedError(
                 f"Command {name!r} not found in profile {self._config.model!r}"
             )
         if not isinstance(spec, CatCommandSpec):
-            raise CommandError(f"Command {name!r} is not a CAT command spec")
+            raise CommandNotSupportedError(
+                f"Command {name!r} is not a CAT command spec"
+            )
         return spec
 
     def _require_connected(self) -> None:
@@ -1612,7 +1632,9 @@ class YaesuCatRadio:
         self._require_connected()
         spec = self._get_spec(cmd_name)
         if spec.write is None:
-            raise CommandError(f"Command {cmd_name!r} has no write template")
+            raise CommandNotSupportedError(
+                f"Command {cmd_name!r} has no write template"
+            )
 
         cmd = format_command(spec.write, **kwargs)
         try:
@@ -2208,6 +2230,13 @@ class YaesuCatRadio:
                 on_committed=on_committed,
                 **params,
             )
+        except CommandNotSupportedError as exc:
+            if operation in (
+                ActuationOperation.PTT_ON,
+                ActuationOperation.TRANSMIT_ON,
+            ):
+                raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
+            return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
         if operation is not ActuationOperation.FORCE_RECEIVE:
@@ -2575,6 +2604,11 @@ class YaesuCatRadio:
         cmd = "get_squelch" if receiver == 0 else "get_squelch_sub"
         result = await self._query(cmd)
         return int(result["level"])
+
+    async def read_dcd(self) -> bool | None:
+        """Read the profile's receive-busy status."""
+        state = (await self._query("get_dcd"))["state"]
+        return {"0": False, "1": True}.get(state)
 
     async def get_squelch(self, receiver: int = 0) -> int:
         """Get the squelch level (0–255)."""

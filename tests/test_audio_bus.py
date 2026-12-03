@@ -10,6 +10,7 @@ import pytest
 
 from rigplane.audio import AudioPacket
 from rigplane.audio_bus import AudioBus, AudioSubscription
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 
 def _parked_on_queue_get(task: asyncio.Task[object]) -> bool:
@@ -146,7 +147,10 @@ async def test_multiple_subscribers(bus, mock_radio):
     mock_radio.stop_audio_rx_opus.assert_awaited_once()
 
 
-async def test_aclose_blocks_rapid_restart_until_rx_stop_completes(bus, mock_radio):
+@virtual_clock
+async def test_aclose_blocks_rapid_restart_until_rx_stop_completes(
+    clock: VirtualClock, bus, mock_radio
+):
     stop_entered = asyncio.Event()
     release_stop = asyncio.Event()
     stop_finished = False
@@ -171,12 +175,12 @@ async def test_aclose_blocks_rapid_restart_until_rx_stop_completes(bus, mock_rad
     await old_sub.start()
 
     close_task = asyncio.create_task(old_sub.aclose())
-    await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+    await await_until(stop_entered.is_set, timeout=5.0, description="rx stop to begin")
     assert bus.subscriber_count == 0
 
     new_sub = bus.subscribe(name="new")
     start_task = asyncio.create_task(new_sub.start())
-    await asyncio.sleep(0)
+    await clock.elapse(0)
     assert not start_task.done()
 
     release_stop.set()
@@ -352,7 +356,10 @@ async def test_next_cancel_racing_a_delivered_packet_ends_cancelled(bus, mock_ra
     await sub.aclose()
 
 
-async def test_next_during_cancellation_cleanup_returns_the_packet(bus, mock_radio):
+@virtual_clock
+async def test_next_during_cancellation_cleanup_returns_the_packet(
+    clock: VirtualClock, bus, mock_radio
+):
     """A consumer that caught CancelledError and awaits an already queued
     packet during cleanup must get that packet, not a fresh CancelledError
     (MOR-3575). The old ``Task.cancelling()`` guard broke exactly this:
@@ -371,7 +378,7 @@ async def test_next_during_cancellation_cleanup_returns_the_packet(bus, mock_rad
         return await sub.__anext__()
 
     task = asyncio.create_task(cleanup_consumer())
-    await asyncio.sleep(0)  # the consumer parks in the sleep
+    await clock.elapse(0)  # the consumer parks in the sleep
     assert not task.done()
     task.cancel()
 
@@ -510,12 +517,17 @@ async def test_rx_start_failure_raises_to_first_subscriber(mock_radio):
     await sub.aclose()
 
 
-async def test_get_with_timeout(bus, mock_radio):
+@virtual_clock
+async def test_get_with_timeout(clock: VirtualClock, bus, mock_radio):
     sub = bus.subscribe(name="s1")
     await sub.start()
 
+    # The queue stays empty, so the generous bound fires on the virtual clock
+    # instead of the wall clock; the outcome is the same TimeoutError.
+    getter = asyncio.create_task(sub.get(timeout=5.0))
+    await clock.elapse(5.0)
     with pytest.raises(asyncio.TimeoutError):
-        await sub.get(timeout=0.01)
+        await getter
 
     await sub.aclose()
 

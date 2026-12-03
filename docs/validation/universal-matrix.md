@@ -16,8 +16,14 @@ public and independently reproducible.
 > **Safety is non-negotiable.** Hardware execution is opt-in and
 > read-modify-verify-restore (RMVR): every write reads the original, writes a
 > different value, verifies the readback, and **always restores** the original.
-> TX (PTT) and the antenna tuner are **never** auto-actuated by any of the tools
-> below — not by a flag, not by an override file. See [Safety](#safety-can-never-be-relaxed).
+> `radio-validate`, the entry point on this page, never actuates TX (PTT) or
+> the antenna tuner, and no override file can change that. One related tool
+> is different: the older `validate` command has an opt-in `--tx-actuate`
+> flag that **does transmit** — it keys PTT and can run a tuner tune cycle,
+> behind its full gate stack, including `--interactive` on a TTY stdin and
+> an interactive YES. See
+> [Safety](#safety-can-never-be-relaxed) and
+> [Running validation](running-validation.md).
 
 ---
 
@@ -66,9 +72,22 @@ checks set a different value, verify it, and restore the original. Pass
 `--read-only` to run reads only — every write check reports `skip` and the radio
 is never mutated. Read-only is the right first pass on an unfamiliar radio.
 
-Regardless of mode, **TX and tuner are never auto-actuated.** Even with
-`--tx-allowed` / `--tuner-allowed`, those checks are operator-verified
-(`manual_required`), never keyed by the tool.
+Regardless of mode, **`radio-validate` never actuates TX or the tuner**: it
+has no flag that keys them. Even with `--tx-allowed` / `--tuner-allowed`,
+those checks are operator-verified (`manual_required`). The older
+`validate` command is the exception: its `--tx-actuate` flag actually keys
+PTT and can run a tuner tune cycle — that is, the radio transmits. Where
+the radio exposes RF-power control, the PTT check sets minimum power first
+(and refuses to transmit if that cannot be confirmed); a radio with no
+power-control API transmits at the power it is already set to. The planned
+key-down is about a second, but the transmit-state read-back that follows
+can extend it to about 6 s in total (about 1 s plus the per-check timeout,
+5 s by default). And it keys only when the full gate stack is present:
+`--tx-allowed`, the hardware gates, `--interactive` with stdin attached to
+a real TTY (without the flag no prompter is built and the confirmation is
+never asked; on a piped or CI stdin the flag is ignored with a warning),
+and an interactive YES at the terminal. With any of them missing,
+`validate` also leaves those checks `manual_required` and keys nothing.
 
 ### Inspect the matrix without a radio
 
@@ -240,7 +259,11 @@ write discipline, and each check's `CheckKind` safety class come from the
 pre-gate for `tx`/`tuner` capabilities regardless of what the template's
 `tx_adjacent` flag says. If an override attempts an unsafe relaxation, it is
 **refused** and recorded in `metadata.overrides.rejected` — you can see exactly
-what was rejected and why.
+what was rejected and why. In particular, no override can turn on actual
+transmission: `validate --tx-actuate` (the one mode that keys PTT and runs a
+tune cycle) is enabled only by its command-line gate stack — including
+`--interactive` on a TTY stdin — plus the interactive YES, never by a
+template or override file.
 
 ---
 

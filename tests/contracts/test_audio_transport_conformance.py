@@ -57,6 +57,7 @@ from rigplane.backends.yaesu_cat import YaesuCatRadio
 from rigplane.core.radio_protocol import AudioCapable, AudioTransport
 from rigplane.core.types import AudioCodec
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock, await_until
 
 # ---------------------------------------------------------------------------
 # 1. Backend structural conformance
@@ -274,8 +275,15 @@ def _neutral_radio(
     return radio
 
 
-async def test_bridge_uses_neutral_tx_surface() -> None:
+@pytest.mark.timeout(30)
+async def test_bridge_uses_neutral_tx_surface(
+    virtual_clock: VirtualClock,
+) -> None:
     """start/push/stop go through the neutral methods, never the legacy."""
+    # The virtual_clock fixture owns this test's loop time, so the TX loop's
+    # 1 s queue wait can never fire spuriously mid-test; the captured frame
+    # is delivered event-to-event via await_until below.
+    _ = virtual_clock
     radio = _neutral_radio()
     backend = _bridge_backend()
     bridge = AudioBridge(
@@ -287,7 +295,10 @@ async def test_bridge_uses_neutral_tx_surface() -> None:
     radio.start_audio_tx_pcm.assert_not_called()
 
     backend.rx_streams[0].inject_frame(_LOUD_FRAME)
-    await asyncio.sleep(0.05)
+    await await_until(
+        lambda: radio.push_tx.await_count >= 1,
+        description="the bridge pushing the captured frame",
+    )
     await bridge.stop()
 
     radio.push_tx.assert_awaited_with(_LOUD_FRAME)
@@ -327,8 +338,14 @@ async def test_bridge_degrades_to_rx_only_on_non_pcm_tx_codec(
     radio.stop_tx.assert_not_called()
 
 
-async def test_bridge_legacy_radio_keeps_pcm_path() -> None:
+@pytest.mark.timeout(30)
+async def test_bridge_legacy_radio_keeps_pcm_path(
+    virtual_clock: VirtualClock,
+) -> None:
     """Radios without the neutral surface stay on the legacy PCM methods."""
+    # Same virtual-clock ownership as the neutral-surface test above: the
+    # frame delivery below is purely event-driven, no wall-clock wait.
+    _ = virtual_clock
     radio = types.SimpleNamespace(
         start_audio_rx_opus=AsyncMock(),
         stop_audio_rx_opus=AsyncMock(),
@@ -345,7 +362,10 @@ async def test_bridge_legacy_radio_keeps_pcm_path() -> None:
     radio.start_audio_tx_pcm.assert_awaited_once()
 
     backend.rx_streams[0].inject_frame(_LOUD_FRAME)
-    await asyncio.sleep(0.05)
+    await await_until(
+        lambda: radio.push_audio_tx_pcm.await_count >= 1,
+        description="the bridge pushing the captured frame",
+    )
     await bridge.stop()
 
     radio.push_audio_tx_pcm.assert_awaited_with(_LOUD_FRAME)
