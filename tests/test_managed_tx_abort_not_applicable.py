@@ -80,12 +80,8 @@ class _ManagedReleaseCivLink(_FakeSerialCivLink):
     ``17 FF``, tuner off ``1C 01 00``) are recorded on the wire sink but
     left unanswered -- the ``_QuietAbortCivLink`` discipline from
     test_managed_tx_tuner_preservation, so no stray FB can name the wrong
-    write (MOR-2860). The bare ``1C 00`` PTT read IS answered with RX:
-    every fire-and-forget send stamps the request tracker's
-    unclaimed-ack clock at send time, so the unkey immediately after a
-    key-down always verifies through that read instead of its own FB;
-    answering it settles the release deterministically the way the live
-    G7250 did (back in RX, release confirmed).
+    write (MOR-2860). The key still takes effect, and the parent link
+    answers the ``1C 00`` read from the resulting PTT state.
     """
 
     _UNANSWERED_WRITES = frozenset({b"\x1c\x00\x01", b"\x17\xff", b"\x1c\x01\x00"})
@@ -93,16 +89,14 @@ class _ManagedReleaseCivLink(_FakeSerialCivLink):
     async def send(self, frame: bytes) -> None:
         payload = bytes(frame)
         body = payload[4:-1]
-        if body in self._UNANSWERED_WRITES or body == b"\x1c\x00":
+        if body in self._UNANSWERED_WRITES:
             if not self.connected:
                 raise ConnectionError("Serial CI-V link is disconnected.")
             self.sent_frames.append(payload)
             for response in self._responses_by_send.pop(len(self.sent_frames), []):
                 self._responses.put_nowait(response)
-            if body == b"\x1c\x00":
-                self._responses.put_nowait(
-                    bytes((0xFE, 0xFE, payload[3], payload[2], 0x1C, 0x00, 0x00, 0xFD))
-                )
+            if body == b"\x1c\x00\x01":
+                self.ptt = True
             return
         await super().send(frame)
 

@@ -7,9 +7,12 @@ import pytest
 
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
+from rigplane.commands.commander import Priority
 from rigplane.profiles import resolve_radio_profile
 from rigplane.core.civ import CivRequestTracker
 from rigplane.core.state_store import StateStore
+from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
@@ -73,13 +76,25 @@ class _IcomActuator(_DelayedWire):
             "Commands",
             (),
             {
-                "ptt_on": staticmethod(lambda **_kw: b"ON"),
-                "ptt_off": staticmethod(lambda **_kw: b"OFF"),
+                "ptt_on": staticmethod(
+                    lambda *, to_addr: build_civ_frame(
+                        to_addr, CONTROLLER_ADDR, 0x1C, sub=0x00, data=b"\x01"
+                    )
+                ),
+                "ptt_off": staticmethod(
+                    lambda *, to_addr: build_civ_frame(
+                        to_addr, CONTROLLER_ADDR, 0x1C, sub=0x00, data=b"\x00"
+                    )
+                ),
                 "stop_cw": staticmethod(lambda **_kw: b"CW-OFF"),
                 "set_tuner_status": staticmethod(lambda *_a, **_kw: b"TUNE-OFF"),
             },
         )()
-        self._radio_addr = 0x94
+        self._profile = resolve_radio_profile(model="IC-7300")
+        self._radio_addr = self._profile.civ_addr
+        self._ptt_read = build_civ_frame(
+            self._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0x00
+        )
         # ``CoreRadio.actuate`` distrusts the unkey's answer while the tracker
         # holds another write's unclaimed answer (MOR-2860); none here does.
         self._civ_request_tracker = CivRequestTracker()
@@ -93,12 +108,41 @@ class _IcomActuator(_DelayedWire):
         wait_response: bool,
         **_kw: Any,
     ) -> CivFrame | None:
-        if frame in (b"ON", b"OFF"):
-            await self.finish(frame == b"ON", is_current)
+        if frame == self._ptt_read:
+            if wait_response and is_current():
+                return CivFrame(
+                    to_addr=CONTROLLER_ADDR,
+                    from_addr=self._radio_addr,
+                    command=0x1C,
+                    sub=0x00,
+                    data=bytes((self.wire[-1] if self.wire else False,)),
+                )
+            return None
+        body = frame[4:-1]
+        if body in (b"\x1c\x00\x00", b"\x1c\x00\x01"):
+            await self.finish(body[-1] == 0x01, is_current)
         # The production actuator awaits FB/FA for both key and unkey writes.
         if wait_response:
             return CivFrame(to_addr=0xE0, from_addr=self._radio_addr, command=0xFB)
         return None
+
+    async def read_transmit_state(
+        self,
+        *,
+        priority: Priority = Priority.NORMAL,
+        is_current: Callable[[], bool] | None = None,
+    ) -> TxStateReading:
+        reply = await self._send_civ_raw(
+            self._ptt_read,
+            is_current=is_current or (lambda: True),
+            wait_response=True,
+            priority=priority,
+        )
+        if reply is None:
+            return TxStateReading(value=None, failure="read-error")
+        return TxStateReading(
+            value=reply.data == b"\x01", source="poll_response", verified_readback=True
+        )
 
 
 @pytest.mark.asyncio

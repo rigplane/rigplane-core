@@ -1,9 +1,8 @@
 """A stateful CI-V radio fake for wire-level tests (MOR-2492, PR 1).
 
-``CivRadioFake`` is a transport-free radio: it holds wire-level identity
-(model name, CI-V address, model-id bytes) and answers one frame at a
-time via :meth:`CivRadioFake.handle`, which is deterministic, performs no
-I/O, and needs no event loop. ``CivSerialPort`` adapts a radio to the
+``CivRadioFake`` holds wire-level identity (model name, CI-V address,
+model-id bytes) and Icom PTT state. :meth:`CivRadioFake.handle` answers one
+frame at a time without I/O or an event loop. ``CivSerialPort`` adapts a radio to the
 ``(reader, writer)`` pair that ``open_serial_port`` returns, behind an
 ``opener`` callable suitable for the discovery probes' ``_open_serial=``
 seam.
@@ -50,6 +49,7 @@ _BROADCAST_ADDR = 0x00  # CI-V broadcast: every radio answers, none NAKs it
 # no), else the first payload byte.
 _TRANSCEIVER_ID_OPCODE = b"\x19\x00"  # read transceiver ID — every CI-V radio
 _XIEGU_MODEL_ID_OPCODE = b"\x1d\x19"  # Xiegu-only (X6200 CI-V V1.0.6, p.9)
+_PTT_OPCODE = b"\x1c\x00"
 
 # Wire-level identity per model: the transceiver-ID reply payload, plus the
 # extra opcodes the model implements mapped to their reply payloads. Every
@@ -72,7 +72,7 @@ _IDENTITY_TABLE: dict[str, tuple[bytes, dict[bytes, bytes]]] = {
 
 
 class CivRadioFake:
-    """A CI-V radio reduced to identity: what it is decides what it answers.
+    """A CI-V radio that answers identity queries and models Icom PTT.
 
     The CI-V address defaults to the resolved profile's ``civ_addr`` (no
     hardcoded address table here); ``civ_addr=`` overrides it explicitly.
@@ -97,6 +97,7 @@ class CivRadioFake:
         self._model_id = transceiver_id
         self._opcodes = {_TRANSCEIVER_ID_OPCODE: transceiver_id, **extra_opcodes}
         self._commands: list[CivFrame] = []
+        self._ptt = False
 
     @property
     def model(self) -> str:
@@ -136,6 +137,12 @@ class CivRadioFake:
         elif parsed.data:
             opcode += parsed.data[:1]
         reply_data = self._opcodes.get(opcode)
+        if opcode == _PTT_OPCODE and self._model.startswith("IC-"):
+            if parsed.data in (b"\x00", b"\x01"):
+                self._ptt = parsed.data == b"\x01"
+                return build_civ_frame(CONTROLLER_ADDR, self._civ_addr, 0xFB)
+            if not parsed.data:
+                reply_data = bytes((self._ptt,))
         if reply_data is None:
             if parsed.to_addr == _BROADCAST_ADDR:
                 return None

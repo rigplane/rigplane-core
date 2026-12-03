@@ -208,6 +208,7 @@ class _FakeSerialCivLink:
         self.device_history: list[str] = []
         self.lifecycle_events = lifecycle_events
         self.ptt_off_answer = ptt_off_answer
+        self.ptt = False
         # MOR-3071: every serial connect now gates CONNECTED on the
         # profile's identity read (19 00), so by default the fake answers
         # it like a real radio would; tests that need an identity-silent
@@ -307,6 +308,23 @@ class _FakeSerialCivLink:
                     )
                 )
             return
+        self._answer_managed_tx(payload, scripted)
+
+    def _answer_managed_tx(self, payload: bytes, scripted: list[bytes]) -> None:
+        body = payload[4:-1]
+        if body == b"\x1c\x00":
+            # An unanswered unkey models a radio silent to the release exchange.
+            if self.ptt_off_answer is None or any(
+                reply[4:6] == body or reply[4:-1] in (b"\xfa", b"\xfb")
+                for reply in scripted
+            ):
+                return
+            self.queue_response(
+                build_civ_frame(
+                    payload[3], payload[2], 0x1C, sub=0x00, data=bytes((self.ptt,))
+                )
+            )
+            return
         # ``CoreRadio.actuate`` waits for the answer to the ``1C 00 00`` unkey
         # and distrusts it while another write's answer may be unclaimed
         # (MOR-2860), so the managed TX writes are answered here: FB for PTT ON
@@ -317,7 +335,13 @@ class _FakeSerialCivLink:
             b"\x17\xff": 0xFB,
             b"\x1c\x01\x00": 0xFB,
             b"\x1c\x00\x00": self.ptt_off_answer,
-        }.get(payload[4:-1])
+        }.get(body)
+        if (
+            body in (b"\x1c\x00\x00", b"\x1c\x00\x01")
+            and answer == 0xFB
+            and not any(reply[4:-1] == b"\xfa" for reply in scripted)
+        ):
+            self.ptt = body[-1] == 0x01
         if answer is not None:
             self._responses.put_nowait(
                 bytes((0xFE, 0xFE, payload[3], payload[2], answer, 0xFD))
@@ -2738,16 +2762,7 @@ class _GateSerialLink(_FakeSerialCivLink):
                     )
                 )
             return
-        answer = {
-            b"\x1c\x00\x01": 0xFB,
-            b"\x17\xff": 0xFB,
-            b"\x1c\x01\x00": 0xFB,
-            b"\x1c\x00\x00": self.ptt_off_answer,
-        }.get(payload[4:-1])
-        if answer is not None:
-            self._responses.put_nowait(
-                bytes((0xFE, 0xFE, payload[3], payload[2], answer, 0xFD))
-            )
+        self._answer_managed_tx(payload, scripted)
 
 
 def _gate_radio(

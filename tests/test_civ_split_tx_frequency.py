@@ -45,14 +45,13 @@ class SplitLink(_FakeSerialCivLink):
         super().__init__(model_id=model_id)
         self.operating_hz = 29_600_000
         self.split = False
-        self.ptt = False
         self.answer_frequency = True
 
     async def send(self, frame: bytes) -> None:
         await super().send(frame)
         query = frame[4:-1]
         payload: bytes | None
-        if query in (b"\x19\x00", b"\x07\xd2"):
+        if query in (b"\x19\x00", b"\x07\xd2", b"\x1c\x00"):
             return
         if query == b"\x03":
             payload = (
@@ -64,8 +63,6 @@ class SplitLink(_FakeSerialCivLink):
             payload = b"\x04\x01\x02"
         elif query == b"\x0f":
             payload = bytes((0x0F, self.split))
-        elif query == b"\x1c\x00":
-            payload = bytes((0x1C, 0x00, self.ptt))
         elif query in (b"\x25\x00", b"\x25\x01"):
             payload = query + bcd_encode(29_600_000 if query[-1] == 0 else 29_100_000)
         elif query in (b"\x26\x00", b"\x26\x01"):

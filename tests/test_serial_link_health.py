@@ -119,8 +119,10 @@ class _Writer:
                     self.reader.feed_data(self.cable.unanswered_ingress or payload)
                 continue
             if self.cable.personality == "icom":
-                await self.cable.peer.send(payload)
                 body = payload[4:-1]
+                # The cable separately models applied writes whose ACK was lost.
+                if body != b"\x1c\x00":
+                    await self.cable.peer.send(payload)
                 response = {
                     b"\x03": b"\x03\x00\x40\x07\x14\x00",
                     b"\x1c\x00": b"\x1c\x00" + bytes((self.cable.transmitting,)),
