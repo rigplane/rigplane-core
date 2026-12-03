@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rigplane"
-version = "3.3.1.dev0"
+version = "3.5.0.dev0"
 description = "Multi-vendor radio control library and Web UI with native providers and planned Hamlib-backed CAT coverage"
 readme = "README.md"
 license = "MIT"
@@ -54,7 +54,8 @@ scope = [
     "pillow>=10.0",
 ]
 dsp = ["scipy>=1.11"]
-webrtc = ["aiortc>=1.9"]
+# aioice must cancel and settle connectivity checks before closing their sockets.
+webrtc = ["aioice>=0.13.0", "aiortc>=1.9"]
 tls = ["cryptography>=41.0"]
 # SoapySDR Python bindings have no official PyPI wheel — they come from the
 # system (`python3-soapysdr` on Debian/Raspberry Pi OS) or a SoapySDR build.
@@ -198,7 +199,15 @@ module = ["rigplane.web.state_schema"]
 disable_error_code = ["misc"]
 
 [[tool.mypy.overrides]]
-module = ["rigplane.tci", "rigplane.tci.*", "rigplane.ws", "rigplane.core.host_guard"]
+# ``rigplane.core.exceptions`` is a dependency-free leaf: following it gives the
+# strict web boundary real exception types (web subclasses CommandRejectedError).
+module = [
+    "rigplane.tci",
+    "rigplane.tci.*",
+    "rigplane.ws",
+    "rigplane.core.host_guard",
+    "rigplane.core.exceptions",
+]
 follow_imports = "normal"
 
 [[tool.mypy.overrides]]

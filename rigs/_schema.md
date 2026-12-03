@@ -491,6 +491,28 @@ Optional section for radios that support the spectrum scope.
 | `list` | string[] | yes      | Supported operating modes (e.g. `"USB"`, `"CW"`)  |
 | `codes` | string[] | no | One single-character code per mode, parallel to `list` (validated: same length, one character each, unique). Yaesu CAT `MD` P2 codes. |
 | `families` | table | no | Family name -> non-empty list of mode names from `list`, e.g. `families = { cw = ["CW-U", "CW-L"] }`. The only family name is `cw` (MOR-3679); the loader rejects any other name, a mode that is not in `list` (names compare exactly as written in `list`), and a mode listed twice. Published as `modeFamilies` by `/api/v1/info` and `/api/v1/capabilities`; `{}` when absent. |
+| `entries` | table | no | Optional attributes keyed by native name from `list`. `hamlib` overrides the rigctld name. `data_partner` names the plain native mode paired with a native DATA mode. Unknown attributes are ignored. |
+
+If `hamlib` is omitted, rigctld uses the native name as written when that name
+has a supported Hamlib mask bit. The loader rejects explicit Hamlib names
+without a supported mask bit and duplicate claims, including a claim on a
+name used by default. A DATA partner must be another mode in `list`, with at
+most one DATA entry per plain mode. For radios that use a separate DATA flag,
+`[data_mode]` continues to describe the overlay and its eligible modes.
+
+A Yaesu CAT profile whose `list` carries DATA-named modes (e.g. `DATA-U`)
+needs a `data_partner` entry pairing each of them with its plain mode. The
+Yaesu backend has no separate DATA flag: `set_data_mode(on)` resolves the
+DATA partner of the live mode, and a plain mode without a partner raises
+`CommandError` "No DATA mode partner"
+(`backends/yaesu_cat/radio.py: YaesuCatRadio.set_data_mode`). This is a
+runtime requirement on the profile data, not a loader check.
+
+```toml
+[modes.entries]
+"CW-U" = { hamlib = "CW" }
+"DATA-U" = { hamlib = "PKTUSB", data_partner = "USB" }
+```
 
 ## `[filters]` — IF Filters
 
@@ -583,6 +605,29 @@ Valid VFO schemes:
 - **`main_sub`** — 2 VFOs + 2 receivers (IC-7610, IC-R8600)
 - **`ab_shared`** — 1 VFO shared between 2 receivers (FTX-1)
 - **`single`** — 1 VFO, 1 receiver (simple QRP rigs)
+
+### `[vfo.selected_vfo_read_fallback]` (MOR-5004)
+
+Optional, CI-V only. For firmware that never answers a selected-VFO read
+(IC-9700 before firmware 1.10 leaves CI-V `25 00` and `26 00` unanswered),
+each key names a selected-VFO getter and its value the plain getter Core may
+read instead. Only these pairs are allowed, and every getter named must be
+declared in `[commands]`:
+
+| Key                 | Value        | Meaning                              |
+|---------------------|--------------|--------------------------------------|
+| `get_selected_freq` | `"get_freq"` | `25 00` may fall back to `03`        |
+| `get_selected_mode` | `"get_mode"` | `26 00` may fall back to `04`        |
+| `firmware_note`     | string       | Optional plain hint added to the start-up abort when the selected-VFO read stays silent |
+
+Declare it only where a source documents the firmware gap, and cite that
+source in a comment. The plain read answers for the selected receiver and,
+in split, can carry the TX side, so Core sends it only after the
+selected-VFO read failed, only while that read has never answered since
+the CI-V link came up, and only while the answer can only be MAIN's: one
+receiver, or the radio's own `07 D2` answer says MAIN is selected (fresh),
+and split is observed off. After one failed plain read the next read is the
+selected-VFO read again.
 
 ## `[[freq_ranges.ranges]]` — Frequency Ranges
 
@@ -713,9 +758,36 @@ These optional sections provide detailed configuration for specific capabilities
 | `[rit]`        | RIT range in Hz                                |
 | `[cw]`         | CW pitch, speed, dash ratio ranges             |
 | `[nb]`         | Noise blanker depth and width ranges            |
-| `[power]`      | Maximum TX power in watts                      |
+| `[power]`      | Maximum TX power in watts; power-on by command |
 | `[memory]`     | How stored memory channels are addressed       |
 | `[iq_lan]`     | Radio-owned LAN IQ wire protocol and rates     |
+
+### `[power]` `power_on_by_command`
+
+Whether a power-on command turns the radio back on, per control transport
+(MOR-5021): an inline table `{ serial = "...", lan = "..." }`, published as
+`powerOnByCommand` (active transport) and `powerOnByCommandByTransport` in
+`GET /api/v1/capabilities`. Values:
+
+- `"from_standby"`: the command turns the radio back on, but only from
+  standby: the radio stays powered and its control link (USB serial port,
+  LAN server) stays up after power-off. On radios with a "Power OFF Setting
+  (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB
+  as well as LAN, also needs that menu set to Standby;
+- `"unsupported"`: the radio cannot be turned back on by command (for
+  example the IC-7300: two bench power cycles by command over USB passed,
+  but after a later power-off by command Windows lost USB enumeration of the
+  radio (code 43) until the cable was replugged, so it is not reliable). A
+  value that no source or bench check proves stays `"unsupported"`; the
+  IC-7610, IC-905 and IC-9700 `"from_standby"` values are from Icom
+  documentation, not bench-proven.
+
+A transport left out, or the whole key left out, is `"unsupported"`. Every
+shipped profile declares it. Any other key or value is a load error.
+`"from_standby"` needs the `power_control` capability, a writable power-on
+command (CI-V `power_on`, CAT `set_powerstat`) and `global.tx_state.power_on`
+not listed in `[state_acquisition.capabilities]` `unsupported`; `lan` also
+needs `has_lan = true`. See `profiles/rig_loader.py: _parse_power_on_by_command`.
 
 ### `[iq_lan]`
 

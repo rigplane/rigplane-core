@@ -15,15 +15,12 @@ import {
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import { hasEverConnected } from '$lib/stores/connection.svelte';
+import { stubResizeObserver } from './support/stub-resize-observer';
 
 const txHarness = new ManagedAppTxHarness({ stale: true });
 import { mount, unmount, flushSync } from 'svelte';
 
-vi.stubGlobal('ResizeObserver', class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-});
+stubResizeObserver();
 
 vi.mock('$lib/transport/ws-client', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/transport/ws-client')>(),
@@ -196,6 +193,8 @@ import App from '../../../App.svelte';
 import { hasLiveAudioFromState } from '../layout-utils';
 import { isValidServerState, radio } from '$lib/stores/radio.svelte';
 import { resolveSkinId, type SkinId } from '../../../skins/registry';
+import '../../../skins/desktop-v2/DesktopSkin.svelte';
+import '../../../skins/sdr-test/SdrTestSkin.svelte';
 
 // ---------------------------------------------------------------------------
 // hasLiveAudioFromState
@@ -543,6 +542,9 @@ describe('SpectrumPanel hideAutoStepToggle channel (MOR-1486 ruling B)', () => {
 
 describe('App presentation selection', () => {
   type RendererNode = HTMLButtonElement & { readonly rendererLease: ContinuousScalarRendererLease };
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
 
   it('keeps the actual hosted instruments alive across a Standard to SDR switch', async () => {
     vi.mocked(resolveSkinId).mockReturnValue('desktop-v2');

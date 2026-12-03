@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import socket
 import threading
 import time
 import types
+from collections.abc import Callable
+from unittest.mock import Mock
 
 import pytest
 
 from rigplane_testkit.sim.engine import ManualClock
 from rigplane.testing.timing import VirtualClock, await_until, wait_until
 from rigplane.testing.timing import virtual_clock as clocked
+from rigplane.testing import timing
 
 
 def _globals() -> tuple[object, ...]:
@@ -132,6 +137,75 @@ async def test_the_loop_gets_its_own_clock_back_after_the_fixture() -> None:
     assert abs(loop.time() - time.monotonic()) < 60
 
 
+@pytest.mark.timeout(30)
+async def test_install_swaps_the_loop_timer_resolution_and_uninstall_restores_it() -> (
+    None
+):
+    """MOR-3938: the virtual time comes with a virtual timer resolution.
+
+    ``_run_once`` fires a timer while its deadline is inside ``time() +
+    _clock_resolution``, so the install must not leave the host clock's
+    resolution (Windows: 1/64 s) on the loop, and the uninstall must put the
+    real one back.
+    """
+    loop = asyncio.get_running_loop()
+    real_resolution = loop._clock_resolution  # type: ignore[attr-defined]
+    clock = VirtualClock(start=0.0)
+    clock.install(loop)
+    try:
+        assert 0 < loop._clock_resolution <= 1e-6  # type: ignore[attr-defined]
+    finally:
+        clock.uninstall(loop)
+    assert loop._clock_resolution == real_resolution  # type: ignore[attr-defined]
+
+
+@pytest.mark.timeout(30)
+async def test_an_exactly_due_timer_completes_at_a_large_clock_offset() -> None:
+    """MOR-3938 review follow-up: the resolution must stay representable.
+
+    ``on_running_loop()`` starts at the host monotonic offset, which on a
+    long-running host sits at ``2**24`` seconds and beyond. There the float
+    ulp (~3.7 ns) exceeds ``1e-9``: ``time() + _clock_resolution`` rounded
+    back to ``time()``, so an exactly-due timer stayed scheduled and
+    ``elapse()`` kept advancing by zero until the real-time watchdog
+    tripped."""
+    loop = asyncio.get_running_loop()
+    clock = VirtualClock(start=2**24)
+    clock.install(loop)
+    try:
+        assert loop._clock_resolution >= 2 * math.ulp(2**24)  # type: ignore[attr-defined]
+        done = asyncio.Event()
+        loop.call_later(0.0, done.set)
+        await clock.elapse(0.0)
+        assert done.is_set()
+    finally:
+        clock.uninstall(loop)
+
+
+@pytest.mark.timeout(30)
+async def test_a_coarse_host_resolution_does_not_fire_virtual_timers_early() -> None:
+    """MOR-3938 regression: a Windows-scale host resolution must not leak
+    into virtual time. With the real resolution left on the loop, a settle
+    after ``elapse(0.005)`` fires a 10 ms ``wait_for`` inside the coarse
+    window; with the virtual resolution it waits for its own deadline."""
+    loop = asyncio.get_running_loop()
+    real_resolution = loop._clock_resolution  # type: ignore[attr-defined]
+    loop._clock_resolution = 0.01  # type: ignore[attr-defined]
+    clock = VirtualClock(start=0.0)
+    clock.install(loop)
+    try:
+        waiter = asyncio.ensure_future(
+            asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+        )
+        await clock.elapse(0.005)
+        assert not waiter.done()
+        await clock.elapse(0.006)
+        assert waiter.done()
+    finally:
+        clock.uninstall(loop)
+        loop._clock_resolution = real_resolution  # type: ignore[attr-defined]
+
+
 def test_scope_to_changes_only_the_named_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -181,14 +255,232 @@ async def test_await_until_polls_real_time_on_a_real_loop() -> None:
     assert await await_until(lambda: box and box[0], timeout=10.0) == 1
 
 
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+async def test_default_wait_keeps_real_deadline_when_virtual_time_advances(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    synchronous: bool,
+) -> None:
+    monkeypatch.setattr(
+        timing,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: 10.0, sleep=lambda _: None),
+    )
+    samples: list[float] = []
+
+    def delivered() -> int:
+        samples.append(virtual_clock.advance(0.5))
+        return 42 if len(samples) == 3 else 0
+
+    if synchronous:
+        assert wait_until(delivered, timeout=0.25) == 42
+    else:
+        assert await await_until(delivered, timeout=0.25) == 42
+    assert len(samples) == 3
+
+
 @pytest.mark.timeout(30)
-async def test_await_until_waits_for_a_real_thread_without_moving_the_virtual_clock(
+async def test_await_until_delivers_real_socket_io_without_advancing_virtual_time(
     virtual_clock: VirtualClock,
 ) -> None:
     started = virtual_clock()
-    box: list[int] = []
-    threading.Timer(0.05, lambda: box.append(1)).start()
-    assert await await_until(lambda: box and box[0], timeout=10.0) == 1
+    timer_fired = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    handle = loop.call_later(0.01, timer_fired.set)
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    received = asyncio.create_task(loop.sock_recv(reader, 1))
+    loop.call_soon(writer.sendall, b"x")
+    try:
+        assert await await_until(received.done, description="the socket byte")
+        assert await received == b"x"
+        assert virtual_clock() == started
+        assert not timer_fired.is_set()
+    finally:
+        handle.cancel()
+        received.cancel()
+        await asyncio.gather(received, return_exceptions=True)
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.timeout(30)
+async def test_await_until_observes_explicit_elapse_without_driving_the_clock(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    delivered: list[int] = []
+    handle = asyncio.get_running_loop().call_later(0.25, delivered.append, 42)
+    waiter = asyncio.create_task(
+        await_until(lambda: delivered and delivered[0], clock=virtual_clock)
+    )
+    try:
+        await asyncio.sleep(0)
+        assert virtual_clock() == started
+        assert not waiter.done()
+        await virtual_clock.elapse(0.25)
+        assert await waiter == 42
+        assert virtual_clock() - started == pytest.approx(0.25)
+    finally:
+        handle.cancel()
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+async def test_virtual_wait_observes_explicit_clock_advances_and_deadline(
+    virtual_clock: VirtualClock,
+    synchronous: bool,
+) -> None:
+    started = virtual_clock()
+
+    def missing_event() -> bool:
+        virtual_clock.advance(0.125)
+        return False
+
+    with pytest.raises(
+        AssertionError,
+        match=r"condition not met.*a missing event.*virtual clock not advanced\?",
+    ):
+        if synchronous:
+            wait_until(
+                missing_event,
+                timeout=0.25,
+                description="a missing event",
+                clock=virtual_clock,
+            )
+        else:
+            await await_until(
+                missing_event,
+                timeout=0.25,
+                description="a missing event",
+                clock=virtual_clock,
+            )
+    assert virtual_clock() - started == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+async def test_opt_in_virtual_deadline_does_not_read_wall_time(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    synchronous: bool,
+) -> None:
+    started = virtual_clock()
+    wall = Mock(side_effect=AssertionError("virtual bound read wall time"))
+    monkeypatch.setattr(
+        timing, "time", types.SimpleNamespace(monotonic=wall, sleep=lambda _: None)
+    )
+
+    def delivered() -> bool:
+        virtual_clock.advance(0.125)
+        return virtual_clock() - started >= 0.25
+
+    if synchronous:
+        assert wait_until(delivered, timeout=0.5, clock=virtual_clock)
+    else:
+        assert await await_until(delivered, timeout=0.5, clock=virtual_clock)
+    wall.assert_not_called()
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+async def test_virtual_wait_returns_a_real_thread_event_without_advancing_time(
+    virtual_clock: VirtualClock,
+    synchronous: bool,
+) -> None:
+    started = virtual_clock()
+    delivered = threading.Event()
+    worker = threading.Timer(0.02, delivered.set)
+    worker.start()
+    try:
+        if synchronous:
+            assert wait_until(delivered.is_set, clock=virtual_clock)
+        else:
+            assert await await_until(delivered.is_set, clock=virtual_clock)
+        assert virtual_clock() == started
+    finally:
+        worker.cancel()
+        worker.join()
+
+
+@pytest.mark.timeout(30)
+async def test_await_until_timeout_observes_an_explicit_elapse(
+    virtual_clock: VirtualClock,
+) -> None:
+    waiter = asyncio.create_task(
+        await_until(
+            lambda: False,
+            timeout=0.25,
+            description="a missing event",
+            clock=virtual_clock,
+        )
+    )
+    try:
+        await asyncio.sleep(0)
+        await virtual_clock.elapse(0.25)
+        with pytest.raises(
+            AssertionError, match=r"condition not met.*virtual clock not advanced\?"
+        ):
+            await waiter
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.timeout(5)
+async def test_cancelling_a_virtual_wait_releases_its_real_poll_timer(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timers: list[threading.Timer] = []
+
+    def timer(
+        interval: float,
+        function: Callable[..., object],
+        *,
+        args: tuple[Callable[[], None]],
+    ) -> threading.Timer:
+        result = threading.Timer(interval, function, args=args)
+        timers.append(result)
+        return result
+
+    monkeypatch.setattr(timing, "threading", types.SimpleNamespace(Timer=timer))
+    waiter = asyncio.create_task(
+        await_until(lambda: False, interval=10.0, clock=virtual_clock)
+    )
+    await asyncio.sleep(0)
+    try:
+        assert timers
+    finally:
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    assert all(not timer.is_alive() for timer in timers)
+
+
+async def test_await_until_real_loop_timeout_keeps_wall_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wall = Mock(wraps=time.monotonic)
+    monkeypatch.setattr(timing, "time", types.SimpleNamespace(monotonic=wall))
+    with pytest.raises(AssertionError, match="waiting for a missing event"):
+        await await_until(lambda: False, timeout=0.01, description="a missing event")
+    assert wall.call_count >= 2
+
+
+@pytest.mark.parametrize("interval", [0.0, -0.01, math.nan, math.inf])
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+async def test_virtual_wait_rejects_invalid_poll_intervals(
+    virtual_clock: VirtualClock,
+    interval: float,
+    synchronous: bool,
+) -> None:
+    started = virtual_clock()
+    with pytest.raises(ValueError, match="finite and positive"):
+        if synchronous:
+            wait_until(lambda: False, interval=interval, clock=virtual_clock)
+        else:
+            await await_until(lambda: False, interval=interval, clock=virtual_clock)
     assert virtual_clock() == started
 
 

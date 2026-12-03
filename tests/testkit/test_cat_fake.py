@@ -22,14 +22,22 @@ from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.backends.yaesu_cat.transport import (
     CatGarbledFrameError,
     CatTimeoutError,
+    CatTransportError,
 )
 from rigplane.core.radio_protocol import RadioIdentityStatus
-from rigplane.exceptions import CommandRejectedError
+from rigplane.exceptions import CommandError, CommandRejectedError
 from rigplane.rig_loader import load_rig
+from rigplane.runtime._poller_types import (
+    CommandQueue,
+    PttOn,
+    validate_command_queue_entry_currency,
+)
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.fixture_rows import CatPairRow
 from rigplane_testkit.yaesu import FakeCatRadio
 from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable
+import rigplane_testkit.yaesu.cat_fake as cat_fake_module
 
 _RIGS_DIR = Path(__file__).parents[2] / "rigs"
 
@@ -204,17 +212,37 @@ async def test_reject_fault_answers_question_mark(
     assert await client.ask("PS;") == "PS1"  # other commands unaffected
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.asyncio
 async def test_silence_fault_then_recovery(
-    client: _CatClient, fake: FakeCatRadio
+    client: _CatClient,
+    fake: FakeCatRadio,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The fake's mute window reads time.monotonic(): scope it to the virtual
+    # clock so the window and the test's advances share one clock.
+    virtual_clock.scope_to(monkeypatch, cat_fake_module)
     fake.silence(0.4)
     await client.send("FA;")
-    await client.assert_silent(timeout=0.3)  # swallowed: not even dispatched
+    # Swallowed: recorded but never answered — nothing reaches the wire
+    # within 0.3 virtual seconds of the 0.4 s mute window. The delivery wait
+    # is a real socket event; the quiet window is virtual time.
+    await await_until(
+        lambda: fake.commands == ("FA;",),
+        description="fake records the swallowed line",
+    )
+    await virtual_clock.elapse(0.3)
+    reader = client.reader
+    assert reader is not None
+    assert not reader._buffer
     assert fake.commands == ("FA;",)
     assert fake.frequency_hz == 14_074_000
-    await asyncio.sleep(0.25)
+    await virtual_clock.elapse(0.25)
     assert await client.ask("FA;") == "FA014074000"
+    # Ordered barrier: a stale FA reply from a broken mute would shift every
+    # later line, so the distinct PS; answer cannot be a masquerading FA echo.
+    assert await client.ask("PS;") == "PS1"
 
 
 @pytest.mark.asyncio
@@ -338,17 +366,36 @@ async def test_reject_fault_surfaces_as_the_backends_typed_rejection(
         await radio.disconnect()
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.asyncio
 async def test_silence_fault_drives_the_backend_timeout_path(
     fake: FakeCatRadio,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The fake's mute window reads time.monotonic(): scope it to the virtual
+    # clock so the window and the backend's read timeout share one clock.
+    virtual_clock.scope_to(monkeypatch, cat_fake_module)
     radio = _radio_for(fake)
     await radio.connect()
     try:
         fake.silence(1.2)
+        # The backend's single read attempt times out on the virtual clock;
+        # no retry loop hides behind it (transport raises first attempt).
+        pending = asyncio.ensure_future(radio.get_freq())
+        # The request must reach the fake while time is frozen: otherwise the
+        # timeout could fire before the request is processed, instead of
+        # because the silence fault swallowed it (elapse() settles loop
+        # callbacks, not kernel delivery).
+        request_count = len(fake.commands)
+        await await_until(
+            lambda: len(fake.commands) > request_count,
+            description="fake receives the frequency request",
+        )
+        await virtual_clock.elapse(1.0)
         with pytest.raises(CatTimeoutError):
-            await radio.get_freq()
-        await asyncio.sleep(0.3)  # let the silence window lapse
+            await pending
+        await virtual_clock.elapse(0.3)  # let the silence window lapse
         assert await radio.get_freq() == 14_074_000
     finally:
         await radio.disconnect()
@@ -367,6 +414,115 @@ async def test_garbled_fault_surfaces_as_garbled_frame_error(
         assert await radio.get_freq() == 14_074_000  # one-shot, then clean
     finally:
         await radio.disconnect()
+
+
+# ---------------------------------------------------------------------------
+# No-replay pins: a key queued or in flight before a link drop is never
+# delivered after the reconnect.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stalled_key_before_kill_is_never_replayed_on_replacement_fake() -> None:
+    """A key stalled before a link kill is never delivered after the reconnect.
+
+    Pins the teardown contract at the wire level: the in-flight ``set_ptt ON``
+    fails when its link dies instead of parking for later, so the reconnected
+    radio sends nothing until fresh intent arrives — the replacement fake
+    records no ``TX1;`` and stays unkeyed.
+    """
+    old = FakeCatRadio()
+    await old.start()
+    radio = _radio_for(old)
+    await radio.connect()
+    try:
+        # Hold the transport's single exchange slot from the test side, so the
+        # key parks before a single byte reaches the wire — deterministically
+        # stalled, with no timing window to hit.
+        gate = radio._transport._exchange_gate  # noqa: SLF001
+        async with gate.exchange():
+            keyed = asyncio.create_task(radio.set_ptt(True))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not keyed.done(), "key slipped past the held exchange slot"
+            assert "TX1;" not in old.commands
+            await old.stop()  # kill the link mid-write
+        with pytest.raises(CatTransportError):
+            await asyncio.wait_for(keyed, timeout=5)
+        assert "TX1;" not in old.commands
+        assert old.ptt is False
+
+        await radio.disconnect()
+        new = FakeCatRadio()
+        await new.start()
+        try:
+            # Repoint the transport at the replacement fake (the radio object
+            # owns no other functional device handle; ``radio._device`` only
+            # names ports in diagnostics).
+            radio._device = new.device_url  # noqa: SLF001
+            radio._transport._device = new.device_url  # noqa: SLF001
+            await radio.connect()
+            assert radio.connected
+            assert "TX1;" not in new.commands, "pre-drop key replayed after reconnect"
+            assert new.ptt is False
+            assert await radio.get_ptt() is False
+        finally:
+            await radio.disconnect()
+            await new.stop()
+    finally:
+        await radio.disconnect()
+        await old.stop()
+
+
+@pytest.mark.asyncio
+async def test_queued_ptt_before_transport_reconnect_fails_currency_without_writing() -> (
+    None
+):
+    """A queued PTT key is failed, not replayed, when the transport reconnects.
+
+    Pins the generation fence at the queue level: ``transport.reconnect()``
+    bumps ``stats.reconnects``, so the pre-drop generation stamped on the
+    queued entry no longer validates at drain time — the entry fails currency
+    and the fake records no ``TX1;``.
+    """
+    fake = FakeCatRadio()
+    await fake.start()
+    try:
+        radio = _radio_for(fake)
+        await radio.connect()
+        try:
+            queue = CommandQueue()
+            poller = radio.create_observation_poller(
+                callback=lambda observations: None, command_queue=queue
+            )
+            reply = asyncio.get_running_loop().create_future()
+            entry = queue.put_ordered(
+                PttOn(),
+                future=reply,
+                command_id="pin-reconnect",
+                provider_generation=poller._captured_provider_generation(),  # noqa: SLF001
+                connection_generation=poller._current_tx_target_generation(),  # noqa: SLF001
+            )
+            await radio._transport.reconnect()  # noqa: SLF001
+            drained = queue.take_entry()
+            assert drained is entry
+            with pytest.raises(CommandError, match="connection generation changed"):
+                validate_command_queue_entry_currency(
+                    drained,
+                    now=asyncio.get_running_loop().time(),
+                    provider_generation=poller._captured_provider_generation(),  # noqa: SLF001
+                    connection_generation=poller._current_tx_target_generation(),  # noqa: SLF001
+                    session_is_live=queue.session_is_live,
+                )
+            reply.set_exception(CommandError("fixture: entry failed currency"))
+            with pytest.raises(CommandError):
+                await reply
+            assert "TX1;" not in fake.commands
+            assert fake.ptt is False
+        finally:
+            await radio.disconnect()
+    finally:
+        await fake.stop()
 
 
 # ---------------------------------------------------------------------------

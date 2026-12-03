@@ -22,7 +22,7 @@ import pytest
 
 from rigplane.audio_bus import AudioBus
 from rigplane.radio_protocol import AudioCapable
-from rigplane.testing.timing import VirtualClock, virtual_clock
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.types import AudioCodec
 from rigplane.web.handlers import AudioBroadcaster, AudioHandler
 from rigplane.web.protocol import (
@@ -78,11 +78,16 @@ def _make_ws() -> MagicMock:
 
 
 async def _inject(bus: AudioBus, count: int = 1) -> None:
+    """Deliver ``count`` packets to subscribers; the caller awaits delivery.
+
+    Injection itself is synchronous (``bus._on_opus_packet`` fans out to
+    subscribers inline). Each caller then awaits its own precise delivery
+    condition with :func:`await_until` — no wall-clock sleep.
+    """
     for _ in range(count):
         pkt = MagicMock()
         pkt.data = PCM_PAYLOAD
         bus._on_opus_packet(pkt)
-    await asyncio.sleep(0.1)
 
 
 class TestAudioStatsUplink:
@@ -222,13 +227,17 @@ class TestQueueDropCounter:
         # MOR-2743: the relay task fans the injected frames out on this same
         # loop, but under CI load its scheduling trailed the old fixed 0.1 s
         # sleep once (quick run 36339733417 attempt 1: 0 drops counted). Await
-        # the eviction itself — loop-yield until both evictions are counted —
-        # instead of a wall-clock delay.
-        for _ in range(2000):
-            snapshot = broadcaster.client_link_quality(handler._frame_queue)
-            if snapshot["ws_queue_drops"] == 2 and handler._frame_queue.qsize() == 2:
-                break
-            await asyncio.sleep(0)
+        # the eviction itself — the relay delivery is a real event, so wait
+        # for both evictions to be counted instead of a wall-clock delay.
+        await await_until(
+            lambda: (
+                broadcaster.client_link_quality(handler._frame_queue)["ws_queue_drops"]
+                == 2
+                and handler._frame_queue.qsize() == 2
+            ),
+            timeout=10.0,
+            description="both evictions counted and queue holding newest frames",
+        )
         snapshot = broadcaster.client_link_quality(handler._frame_queue)
         assert snapshot["ws_queue_drops"] == 2
         # Eviction kept the stream flowing: queue still holds newest frames.
@@ -242,6 +251,17 @@ class TestQueueDropCounter:
         await handler._start_rx()
         await handler._handle_control(dict(STATS_MSG))
         await _inject(bus, count=4)
+        # Let the relay fan the frames out first, so unsubscribe clears
+        # populated link-quality state (not state the relay never reached).
+        await await_until(
+            lambda: (
+                broadcaster.client_link_quality(handler._frame_queue)["ws_queue_drops"]
+                == 2
+                and handler._frame_queue.qsize() == 2
+            ),
+            timeout=10.0,
+            description="injected frames fanned out before unsubscribe",
+        )
 
         await broadcaster.unsubscribe(handler._frame_queue)
 
@@ -262,6 +282,11 @@ class TestNoStatsClientUnchanged:
         handler = AudioHandler(ws, radio, broadcaster)
         await handler._handle_control({"type": "audio_start", "direction": "rx"})
         await _inject(bus)
+        await await_until(
+            lambda: not handler._frame_queue.empty(),
+            timeout=10.0,
+            description="injected frame reaching the client queue",
+        )
 
         frame = handler._frame_queue.get_nowait()
         assert frame[1] == AUDIO_CODEC_PCM16
@@ -284,6 +309,7 @@ def test_playback_diagnostics_is_bounded_anonymous_and_detached() -> None:
     snapshot = broadcaster.playback_diagnostics()
     assert snapshot == {
         "schemaVersion": 1,
+        "rxSilentWhileFed": False,
         "state": "available",
         "activeClients": 10,
         "reportedClients": 10,
@@ -305,6 +331,7 @@ def test_playback_diagnostics_missing_legacy_invalid_and_disconnected() -> None:
     broadcaster = AudioBroadcaster(None)
     assert broadcaster.playback_diagnostics() == {
         "schemaVersion": 1,
+        "rxSilentWhileFed": False,
         "state": "no_clients",
         "activeClients": 0,
         "reportedClients": 0,
@@ -326,6 +353,7 @@ def test_playback_diagnostics_missing_legacy_invalid_and_disconnected() -> None:
         broadcaster._client_link_quality[id(queue)] = stats
         assert broadcaster.playback_diagnostics() == {
             "schemaVersion": 1,
+            "rxSilentWhileFed": False,
             "state": "no_playback_reports",
             "activeClients": 1,
             "reportedClients": 0,

@@ -76,7 +76,7 @@ describe('ManagedTransmitClient credential-free HTTP', () => {
 
   it('preserves a command rejection without application credentials', async () => {
     localStorage.setItem('rigplane-auth-token', 'synthetic-test-token');
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 409 });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ result: 'rejected' }) });
     vi.stubGlobal('fetch', fetchMock);
     await expect(new ManagedTransmitClient().command('force_off')).resolves.toBe('rejected');
     expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Authorization')).toBeNull();
@@ -84,8 +84,27 @@ describe('ManagedTransmitClient credential-free HTTP', () => {
 });
 describe('ManagedTransmitClient', () => {
   afterEach(() => vi.unstubAllGlobals());
+  it.each(['tx_held_by_other', 'release_in_progress', 'future_refusal'])('keeps the typed 409 refusal %s for presentation and support', async (code) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ ok: false, operation: 'transmit_on', result: 'rejected', code }) }));
+    await expect(new ManagedTransmitClient().command('transmit_on')).rejects.toMatchObject({ code, status: 409 });
+  });
+  it.each([[403, 'read_only'], [503, 'authority_unavailable']])('prefers the additive reason over legacy error at %i', async (status, code) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status, json: async () => ({ error: 'legacy_error', code }) }));
+    await expect(new ManagedTransmitClient().command('transmit_on')).rejects.toMatchObject({ code, status });
+  });
   it('uses only managed authority routes and exact command body', async () => { vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 202, json: async () => document })); const client = new ManagedTransmitClient(); await client.command('force_off'); expect(fetch).toHaveBeenCalledWith('/api/v1/managed-transmit/command', expect.objectContaining({ body: JSON.stringify({ operation: 'force_off' }) })); });
   it('rejects a malformed document rather than deriving legacy truth', async () => { vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...document, txObservation: { observedPtt: true } }) })); await expect(new ManagedTransmitClient().snapshot()).rejects.toThrow('txObservation.observedPtt'); });
   it.each([{ operation: 'unknown', result: 'accepted', attemptId: 'x' }, { operation: 'ptt_on', result: 'future', attemptId: 'x' }, { operation: 'ptt_on', result: 'accepted' }])('rejects malformed last actuation', async (lastActuation) => { vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...document, managedTransmit: { ...document.managedTransmit, lastActuation } }) })); await expect(new ManagedTransmitClient().snapshot()).rejects.toThrow('lastActuation'); });
   it.each([[{ operation: 'unknown', error: 'x' }], [{ operation: 'stop_cw' }], [{ operation: 'stop_cw', error: 'x', extra: true }]])('rejects malformed abort errors', async (abortErrors) => { vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...document, managedTransmit: { ...document.managedTransmit, abortErrors } }) })); await expect(new ManagedTransmitClient().snapshot()).rejects.toThrow('abortErrors'); });
+  it('tolerates an unknown lastError value and a new managed-transmit key (MOR-4978 round 2)', async () => {
+    // Receivers tolerate the unknown: a future code next to `lastError` —
+    // and a future key on the managed block — must not fail the snapshot.
+    // Nested shapes stay strict (see the abort-errors case above).
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...document, managedTransmit: { ...document.managedTransmit, lastError: 'tot_expired', futureDiagnostic: { cutoff: true } } }) }));
+    const snapshot = await new ManagedTransmitClient().snapshot();
+    expect(snapshot.managedTransmit.status).toBe('available');
+    if (snapshot.managedTransmit.status === 'available') {
+      expect(snapshot.managedTransmit.lastError).toBe('tot_expired');
+    }
+  });
 });

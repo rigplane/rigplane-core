@@ -14,6 +14,7 @@ from rigplane.audio.lan_stream import SYNTHETIC_RX_IDENT
 from rigplane.audio.usb_driver import UsbAudioDriver
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.exceptions import AudioFormatError
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import AudioCodec
 
 
@@ -128,7 +129,7 @@ def radio(
         AsyncMock(),
     )
     monkeypatch.setattr(
-        "rigplane.backends.yaesu_cat.transport.YaesuCatTransport.connected",
+        "rigplane.backends.yaesu_cat.transport.YaesuCatTransport.io_available",
         True,
     )
     monkeypatch.setattr(
@@ -145,6 +146,11 @@ def radio(
 # ---------------------------------------------------------------------------
 # audio_codec property
 # ---------------------------------------------------------------------------
+
+
+def test_radio_fixture_has_open_cat_stream(radio: YaesuCatRadio) -> None:
+    assert radio._transport.io_available is True
+    assert radio.connected is True
 
 
 class TestAudioCodecProperty:
@@ -381,15 +387,22 @@ class TestRxAudio:
 
 
 class TestTxAudio:
+    @pytest.mark.timeout(30)
     @pytest.mark.asyncio
     async def test_push_tx_delegates_to_driver(
-        self, radio: YaesuCatRadio, fake_driver: FakeAudioDriver
+        self,
+        radio: YaesuCatRadio,
+        fake_driver: FakeAudioDriver,
+        virtual_clock: VirtualClock,
     ) -> None:
         await radio.connect()
         await radio.start_audio_tx_pcm()
         frame = b"\x42" * 1920
         await radio._push_pcm_tx(frame)
-        queued = await asyncio.wait_for(fake_driver._tx_queue.get(), timeout=1)
+        # The put above already completed, so the frame is queued; wait for
+        # the queued (real) event instead of bounding a wall-clock wait_for.
+        await await_until(lambda: not fake_driver._tx_queue.empty())
+        queued = fake_driver._tx_queue.get_nowait()
         assert queued == frame
         await radio.stop_audio_tx_pcm()
 
@@ -590,7 +603,7 @@ def _make_traced_radio(
         AsyncMock(),
     )
     monkeypatch.setattr(
-        "rigplane.backends.yaesu_cat.transport.YaesuCatTransport.connected",
+        "rigplane.backends.yaesu_cat.transport.YaesuCatTransport.io_available",
         True,
     )
     monkeypatch.setattr(
@@ -600,6 +613,12 @@ def _make_traced_radio(
     driver = TracingAudioDriver()
     r = YaesuCatRadio(device="/dev/fake0", audio_driver=driver)  # type: ignore[arg-type]
     return r, driver
+
+
+def test_traced_radio_has_open_cat_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    radio, _driver = _make_traced_radio(monkeypatch)
+    assert radio._transport.io_available is True
+    assert radio.connected is True
 
 
 class TestAudioTransportNeutral:

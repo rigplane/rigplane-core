@@ -11,6 +11,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isFieldAvailable } from '$lib/state/field-status';
 import type { Capabilities, FilterModeConfig } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
@@ -607,7 +608,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
       ['set_break_in_delay', { level: 75 }],
       ['set_cw_pitch', { value: 650 }],
       ['set_monitor_gain', { level: 44 }],
-      ['set_dash_ratio', { ratio: -1 }],
+      ['set_dash_ratio', { value: -1 }],
     ]);
     expectIntentTransport();
     expect(h.patchActiveReceiver).not.toHaveBeenCalled();
@@ -687,6 +688,21 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
       display_min: '10', display_max: '3200', display_step: '10', display_origin: '10',
       display_unit: 'Hz', quantization: 'reject', restoration: 'exact',
     };
+
+    it('sends no notch command when the active receiver reports the controls unavailable', () => {
+      h.caps = { ...h.caps, controls: { manual_notch_freq: FTX1_MANUAL_NOTCH_FREQ } };
+      h.state!.main!.manualNotchFreq = 160;
+      h.unavailable.add('main.autoNotch');
+      h.unavailable.add('main.manualNotch');
+      h.unavailable.add('main.manualNotchFreq');
+      const dsp = makeDspHandlers();
+      dsp.onNotchModeChange('off');
+      dsp.onNotchModeChange('auto');
+      dsp.onNotchModeChange('manual');
+      dsp.onAutoNotchToggle();
+      dsp.onNotchFreqChange(1600);
+      expect(exactCalls()).toEqual([]);
+    });
 
     it('dispatches the slider value verbatim when no domain is published (Icom pin)', () => {
       const dsp = makeDspHandlers();
@@ -3513,6 +3529,41 @@ describe('MOR-1679 FTX-1 Table 5 filter-width write path', () => {
 
     expect(exactCalls()).toEqual([['set_filter_width', { width: 3200, receiver: 0 }]]);
     expectIntentTransport();
+  });
+
+  it('sends no width adjustment, reset, or RF gain write for mode-unavailable fields', async () => {
+    const { isFieldAvailable: realIsFieldAvailable } =
+      await vi.importActual<typeof import('$lib/state/field-status')>('$lib/state/field-status');
+    const current = ftx1State('USB');
+    h.caps = {
+      ...h.caps,
+      capabilities: [...ftx1Caps().capabilities, 'filter_width_radio_default'],
+    };
+    const unavailable = {
+      observed: false, freshness: 'unknown', availability: 'unavailable',
+      unavailableMode: 'USB', message: 'Control is unavailable in USB mode.',
+    } as const;
+    h.state = {
+      ...current,
+      main: { ...current.main!, filterWidth: null, rfGain: null },
+      fieldStatus: {
+        ...current.fieldStatus,
+        'main.filterWidth': { ...unavailable, storePath: 'receiver.main.active.freq_mode.filter_width' },
+        'main.rfGain': { ...unavailable, storePath: 'receiver.main.operator_controls.rf_gain' },
+      },
+    };
+
+    vi.mocked(isFieldAvailable).withImplementation(realIsFieldAvailable, () => {
+      const filter = makeFilterHandlers();
+      filter.onFilterWidthChange(3200);
+      filter.onFilterWidthCommit(3200, 0, 31);
+      filter.onFilterWidthReset();
+      makeRfFrontEndHandlers().onRfGainChange(100);
+      vi.advanceTimersByTime(200);
+    });
+
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    expect(getCommandLifecycles()).toHaveLength(0);
   });
 });
 

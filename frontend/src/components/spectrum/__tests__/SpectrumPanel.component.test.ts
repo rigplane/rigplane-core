@@ -1618,7 +1618,7 @@ describe('SpectrumPanel component', () => {
     const fields: { [K in keyof ScopePassbandDiagnostics]: true } = {
       tuneVisible: true, confirmed: true, freqHz: true, viewStartHz: true, viewEndHz: true,
       inView: true, proportional: true, mode: true, widthHz: true, shiftHz: true,
-      tuple: true, tupleState: true, tupleReason: true, tupleStale: true, passbandHz: true,
+      tuple: true, tupleState: true, tupleFrameMode: true, tupleReason: true, tupleStale: true, passbandHz: true,
       spanPositive: true, overlay: true,
     };
     expect(Object.keys(doc).sort()).toEqual(Object.keys(fields).sort());
@@ -2541,6 +2541,40 @@ describe('SpectrumPanel component', () => {
     expect(spectrumPanelSource).not.toContain('resolveFilterModeConfig');
     expect(spectrumPanelSource).not.toContain('tuneBy');
     expect(spectrumPanelSource).not.toContain('getDragInterval');
+  });
+});
+
+describe('SpectrumPanel no-source overlay precedence (MOR-4798)', () => {
+  beforeEach(() => {
+    runtimeHarness.state.currentCaps = Object.freeze({ scope: false });
+  });
+
+  it('clears the no-source note when live frames arrive without a capability update', () => {
+    const target = mountPanel();
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).not.toBeNull();
+
+    emitFrame();
+
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).toBeNull();
+    expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+  });
+
+  it.each(['transmitting', 'hidden'] as const)('prioritizes %s over no source until live frames return', (state) => {
+    if (state === 'transmitting') txHarness.emitServerSnapshot({ observedPtt: 'on' });
+    else runtimeHarness.state.currentRadioHealth = {
+      serverReachable: true, radioLink: 'connected', readiness: 'ready', likelyCause: 'unknown',
+      sinceMs: 0, lastError: null, scopeHidden: true,
+    };
+    const target = mountPanel();
+    const selector = state === 'transmitting' ? '[data-testid="scope-tx-overlay"]' : '[data-testid="scope-hidden-overlay"]';
+    expect(target.querySelector(selector)).not.toBeNull();
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).toBeNull();
+
+    emitFrame();
+
+    expect(target.querySelector(selector)).toBeNull();
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).toBeNull();
+    expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
   });
 });
 
@@ -3834,6 +3868,32 @@ describe('SDR scope source routing (MOR-3158)', () => {
   });
 });
 
+it('hides the unmanaged passband during frame silence even with current radio controls', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+  try {
+    authorityHarness.state.current = authority();
+    const target = mountPanel();
+    const overlay = () => target.querySelector('.passband-overlay');
+    emitFrame();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(overlay()).not.toBeNull();
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    flushSync();
+    expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+    expect(overlay()).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
+
+    emitFrame({ sequence: 2 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+    expect(overlay()).not.toBeNull();
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+  } finally { vi.useRealTimers(); }
+});
+
 describe('managed scope projection (MOR-2367)', () => {
   // MOR-4270: the managed region carries the passband display; frames and
   // geometry come from the shared stream (emitFrame drives the fake
@@ -3932,6 +3992,101 @@ describe('managed scope projection (MOR-2367)', () => {
     flushSync();
     emitFrame({ pixels });
   }
+
+  it.each((['scope only', 'all CI-V'] as const).flatMap(leg =>
+    [500, 2_200, 2_800].map(gap => [leg, gap] as const)))(
+    'holds the panorama during a %s gap of %i ms', async (leg, gap) => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+      const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
+      try {
+        const receiver = leg === 'all CI-V' ? 1 : 0;
+        authorityHarness.state.current = authority({ receiver });
+        const { target, props } = managed(projection());
+        emitFrame({ receiver, sequence: 2, pixels: new Uint8Array([80, 81]) });
+        await vi.advanceTimersByTimeAsync(1);
+        const trace = target.querySelector('.spectrum-area canvas');
+        const history = target.querySelector<HTMLElement>('.waterfall-history')!;
+        expect(trace).not.toBeNull();
+        expect(target.querySelector('.passband-overlay')).not.toBeNull();
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(80);
+
+        if (leg === 'all CI-V') {
+          props.set('projection', projection('stale'));
+          authorityHarness.state.current = null;
+          refreshSpectrumAuthority();
+        }
+        await vi.advanceTimersByTimeAsync(gap - 1);
+        flushSync();
+        expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+        expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+        expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
+        expect(history.style.visibility).toBe('visible');
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(target.querySelector('.passband-overlay')).toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
+
+        const { spectrum, waterfall } = prepareGeometry(target);
+        pointer(spectrum, 'pointerdown', 80, 100);
+        pointer(spectrum, 'pointerup', 80, 100);
+        pointer(spectrum, 'pointerdown', 81, 100);
+        pointer(spectrum, 'pointermove', 81, 140);
+        pointer(spectrum, 'pointerup', 81, 140);
+        const canvas = waterfall.querySelector('canvas')!;
+        pointer(canvas, 'pointerdown', 82, 150);
+        pointer(canvas, 'pointerup', 82, 150);
+        pointer(canvas, 'pointerdown', 84, 150);
+        expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+
+        props.set('projection', projection());
+        authorityHarness.state.current = authority({ receiver });
+        refreshSpectrumAuthority();
+        emitFrame({ receiver, sequence: 3, pixels: new Uint8Array([88, 89]) });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+        expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
+        expect(history.style.visibility).toBe('visible');
+        expect(push).toHaveBeenCalledTimes(2);
+        expect(target.querySelector('.passband-overlay')).not.toBeNull();
+        expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+        expect(push.mock.lastCall?.[0][0]).toBe(88);
+        expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(88);
+        pointer(canvas, 'pointerup', 84, 150);
+        expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+        pointer(spectrum, 'pointerdown', 83, 160);
+        pointer(spectrum, 'pointerup', 83, 160);
+        expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledOnce();
+      } finally { push.mockRestore(); vi.useRealTimers(); }
+    },
+  );
+
+  it.each(['3.5 s of silence', 'a new scope session'] as const)('clears held pixels after %s', async boundary => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    const clear = vi.spyOn(WaterfallRenderer.prototype, 'clear');
+    const draw = vi.spyOn(WaterfallRenderer.prototype, 'draw');
+    try {
+      const { target } = managed(projection());
+      await vi.advanceTimersByTimeAsync(500);
+      flushSync();
+      expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      const waitingDraws = draw.mock.calls.length;
+      if (boundary === 'a new scope session') {
+        const channel = harnessChannels.scope!;
+        channel.sessionEpoch += 1;
+        channel.setState('connected');
+      } else await vi.advanceTimersByTimeAsync(3_000);
+      flushSync();
+      expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+      expect(target.querySelector('.spectrum-area canvas')).toBeNull();
+      expect(target.querySelector<HTMLElement>('.waterfall-history')?.style.visibility).toBe('hidden');
+      expect(target.querySelector('.scope-disconnected-overlay')).not.toBeNull();
+      expect(clear).toHaveBeenCalledOnce();
+      if (boundary === '3.5 s of silence') expect(draw).toHaveBeenCalledTimes(waitingDraws);
+    } finally { draw.mockRestore(); clear.mockRestore(); vi.useRealTimers(); }
+  });
+
   function cleared(target: HTMLElement) {
     // The static CENTER tune-line is deliberately NOT in this list: it is
     // reference-only and survives projection/demand gaps per call-site
@@ -3940,6 +4095,17 @@ describe('managed scope projection (MOR-2367)', () => {
       expect(target.querySelector(selector), selector).toBeNull();
     }
   }
+
+  it('reports the displayed tuple frame mode and clears it when the tuple retires', () => {
+    const { target, props } = managed(projection('current', 1));
+    flushSync();
+    const read = () => JSON.parse(target.querySelector('.spectrum-panel')!
+      .getAttribute('data-passband-gates')!) as ScopePassbandDiagnostics;
+    expect(read().tupleFrameMode).toBe(1);
+    props.set('projection', projection('unknown'));
+    flushSync();
+    expect(read().tupleFrameMode).toBeNull();
+  });
 
   it.each(['managed', 'raw'] as const)('shows captured OOR edges and CTR action on the %s path, then recovers', (path) => {
     radio.current = structuredClone(IC7300_STATE);
@@ -5770,6 +5936,7 @@ describe('center panorama motion (MOR-2464)', () => {
     });
 
     it('drops the displayed burst reactively when a paced flush emits an already-failed lifecycle', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
       const emitted: { status: string }[] = [];
       const acc = createTuningAccumulator({
         emit: () => {
@@ -5779,22 +5946,23 @@ describe('center panorama motion (MOR-2464)', () => {
         },
         paceMs: 500, quietWindowMs: 4_000, visualHoldMs: 5_000,
       });
-      mountPanorama(panoramaProjection());
-      acc.step(0, 14_050_000, 14_051_000, 1);
-      acc.step(0, 14_050_000, 14_051_000, 1);
-      // Two rapid steps: the component chases the paced-unsent +2_000
-      // target through the real publication map (glide completes well
-      // inside the 500ms pace window).
-      await vi.waitFor(() => expect(recordedShifts().at(-1)).toBe(2_000), { timeout: 2_000 });
-      // The paced flush emits a lifecycle that is ALREADY terminal. The
-      // map must change so the panel's $derived re-reads it and falls back
-      // to the confirmed frequency — a shallow in-place mutation of the
-      // old record would leave the stale target painted.
-      await vi.waitFor(() => {
+      try {
+        const { target } = mountPanorama(panoramaProjection());
+        acc.step(0, 14_050_000, 14_051_000, 1);
+        acc.step(0, 14_050_000, 14_051_000, 1);
+        await vi.advanceTimersByTimeAsync(250);
+        expect(emitted).toHaveLength(1);
+        expect(recordedShifts().at(-1)).toBe(2_000);
+        // Keep the scope live while the paced command fails and the glide settles.
+        emitFrame();
+        await vi.advanceTimersByTimeAsync(400);
         expect(emitted).toHaveLength(2);
+        expect(target.querySelector('.scope-waiting-dot')).toBeNull();
         expect(recordedShifts().at(-1)).toBe(0);
-      });
-      acc.cancel();
+      } finally {
+        acc.cancel();
+        vi.useRealTimers();
+      }
     });
 
     it('ignores a burst target scoped to the other receiver', async () => {

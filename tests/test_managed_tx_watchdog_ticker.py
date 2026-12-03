@@ -16,10 +16,14 @@ watch the same wire.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 
+import pytest
+
 from rigplane.core.tx_safety import (
+    BACKEND_MAX_KEY_DOWN_SECONDS,
     TxOwner,
     TxPhase,
     TxReleaseReason,
@@ -284,3 +288,46 @@ async def test_effects_are_serviced_with_the_lifecycle_lock_released() -> None:
         assert managed.runtime._provider_state == "unbound"
     finally:
         await _quiesce(managed)
+
+
+_RUNTIME_LOGGER = "rigplane.runtime.managed_radio_runtime"
+
+
+@pytest.mark.realtime(
+    reason="drives the real watchdog ticker on millisecond ticks like its siblings; "
+    "the fake clock jumps past the bound, so it never sleeps 180 s"
+)
+async def test_a_max_key_down_cut_names_its_reason_and_bound(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MOR-4978 (S12): the supervisor watchdog cut must say so — one ERROR line.
+
+    The release reason already reaches ``tx_snapshot`` (acceptance 1 pins
+    it); what was silent was the log. The legacy effect service logs nothing,
+    so a held-over key ended at the bound with no line at all. The ticker
+    below runs on real millisecond intervals against a fake clock that jumps
+    straight past the bound: no 180 s sleep.
+    """
+    managed = await _armed()
+    assert managed.runtime.tx_snapshot.phase is TxPhase.KEYED
+
+    managed.clock.now += 181.0
+    with caplog.at_level(logging.ERROR, logger=_RUNTIME_LOGGER):
+        await _settles(lambda: managed.runtime.tx_snapshot.phase is TxPhase.IDLE)
+
+    assert managed.log == ["ptt(off)", "read_ptt"]
+    assert len(managed.serviced) == 1  # the cut, not a void and not a retry
+    assert (
+        managed.serviced[0].snapshot.release_reason
+        is TxReleaseReason.BACKEND_MAX_KEY_DOWN
+    )
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == _RUNTIME_LOGGER and record.levelno == logging.ERROR
+    ] == [
+        f"managed TX max key-down exceeded ({BACKEND_MAX_KEY_DOWN_SECONDS:.1f}s "
+        "bound); forcing unkey (reason=backend_max_key_down)"
+    ]
+    # Nothing left to watch: the driver retires instead of idling forever.
+    await _settles(lambda: managed.runtime._tick_task is None)

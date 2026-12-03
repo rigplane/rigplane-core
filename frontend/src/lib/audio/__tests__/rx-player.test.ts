@@ -607,6 +607,89 @@ describe('RxPlayer suspended-context recovery (MOR-239)', () => {
   });
 });
 
+describe('RxPlayer non-running context observability (MOR-4740)', () => {
+  // WebKit moves the playback context to 'interrupted' when the session's
+  // first capture opens the audio session. That state used to fall through
+  // _ensureRunning with no counter and no warn. This PR is instrumentation
+  // only: counting and warning cover EVERY non-running state, but playback
+  // behaviour is unchanged — resume() is still attempted for 'suspended'
+  // only, exactly as on main.
+  it('counts and warns naming the state while interrupted, without attempting resume (WebKit)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ctx.state = 'interrupted';
+    const p = new RxPlayer();
+    p.start();
+    ctx.resume.mockClear();
+
+    p.feed(pcm16(480));
+    p.feed(pcm16(480));
+
+    expect(ctx.createBufferSource).not.toHaveBeenCalled();
+    // Instrumentation only: no resume attempt for a non-'suspended' state.
+    expect(ctx.resume).not.toHaveBeenCalled();
+    expect(warn.mock.calls.some(([message]) => String(message).includes('interrupted'))).toBe(true);
+    expect(p.stats().droppedFrames).toBe(2);
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'interrupted', receivedFrames: 2, scheduledFrames: 0, suspendedDrops: 2,
+    });
+    p.stop();
+    warn.mockRestore();
+  });
+
+  it('keeps the per-drop warnings bounded while a non-running state persists', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ctx.state = 'interrupted';
+    const p = new RxPlayer();
+    p.start();
+    ctx.resume.mockClear();
+
+    for (let i = 0; i < 400; i++) p.feed(pcm16(480));
+    expect(ctx.createBufferSource).not.toHaveBeenCalled();
+    expect(ctx.resume).not.toHaveBeenCalled();
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'interrupted', receivedFrames: 400, scheduledFrames: 0, suspendedDrops: 400,
+    });
+    expect(warn).toHaveBeenCalledTimes(5);   // drops 1, 2, 3, 200 and 400
+    p.stop();
+    warn.mockRestore();
+  });
+
+  it('plays frames once an interrupted context returns to running — same context, no restart', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ctx.state = 'interrupted';
+    const p = new RxPlayer();
+    p.start();
+    p.feed(pcm16(480));           // dropped — interrupted
+    expect(ctx._lastSrc).toBeNull();
+
+    ctx.state = 'running';        // the audio-session interruption ended
+    ctx.currentTime = 0;
+    p.feed(pcm16(480));           // schedules again on the same context
+    expect(ctx.createBufferSource).toHaveBeenCalled();
+    expect(ctx._lastSrc.start).toHaveBeenCalled();
+    expect(ctx.close).not.toHaveBeenCalled();
+    p.stop();
+    warn.mockRestore();
+  });
+
+  it('counts and warns on a closed context, without attempting resume', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const p = new RxPlayer();
+    p.start();
+    ctx.resume.mockClear();
+    ctx.state = 'closed';
+    p.feed(pcm16(480));
+    p.feed(pcm16(480));
+    expect(ctx.resume).not.toHaveBeenCalled();
+    expect(warn.mock.calls.some(([message]) => String(message).includes('closed'))).toBe(true);
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'closed', receivedFrames: 2, scheduledFrames: 0, suspendedDrops: 2,
+    });
+    p.stop();
+    warn.mockRestore();
+  });
+});
+
 describe('RxPlayer link-quality stats (MOR-585)', () => {
   it('starts with zeroed stats', () => {
     const p = new RxPlayer();

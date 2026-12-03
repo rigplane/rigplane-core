@@ -243,6 +243,9 @@ class AudioFftSource:
             Coverage(start, end),
             bytes(positive[i] for i in selected),
             native_width=native_width,
+            mode="free",
+            db_per_pixel=frame.db_per_pixel,
+            db_floor=frame.db_floor,
         )
         for callback in tuple(self._callbacks):
             callback(native)
@@ -275,6 +278,9 @@ class AudioFftSource:
             ),
             bytes(selected),
             native_width=native_width,
+            mode="free",
+            db_per_pixel=frame.db_per_pixel,
+            db_floor=frame.db_floor,
         )
         for callback in tuple(self._callbacks):
             callback(native)

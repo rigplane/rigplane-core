@@ -24,6 +24,7 @@ export interface ServerStatePublic {
   updatedAt: string;
   stateContractVersion?: 1;
   providerGeneration?: number;
+  radioOwnedModes?: RadioOwnedModePublic[];
   active: ("MAIN" | "SUB") | null;
   powerOn?: boolean | null;
   ptt: boolean | null;
@@ -98,6 +99,52 @@ export interface ServerStatePublic {
     [k: string]: FieldStatusPublic;
   };
   publicStateSeq?: number;
+}
+export interface RadioOwnedModePublic {
+  id: string;
+  label: string;
+  scope: string;
+  activity: string;
+  certainty: string | null;
+  restrictions: OperatingModeRestrictionPublic[];
+  enterCapability: string;
+  leaveCapability: string;
+  enterInstruction: string;
+  enterProvenance: string;
+  leaveInstruction: string;
+  leaveProvenance: string;
+  evidenceRefs: string[];
+  evidence: OperatingModeEvidencePublic[];
+  message: string | null;
+  translationKey: string;
+  observation: OperatingModeObservationPublic | null;
+  [k: string]: unknown;
+}
+export interface OperatingModeRestrictionPublic {
+  operation: string;
+  receiver: string;
+  certainty: string;
+  [k: string]: unknown;
+}
+export interface OperatingModeEvidencePublic {
+  kind: string;
+  commandId: string;
+  target: string;
+  commandSource: string | null;
+  sessionId: string | null;
+  observedAtMonotonic: number | null;
+  providerGeneration: number | null;
+  [k: string]: unknown;
+}
+export interface OperatingModeObservationPublic {
+  source: {
+    [k: string]: unknown;
+  };
+  observedAtMonotonic: number;
+  maxAge: number | null;
+  quality: string[];
+  providerGeneration: number;
+  [k: string]: unknown;
 }
 /**
  * Spectrum-scope control state.
@@ -306,7 +353,13 @@ export interface RadioHealthPublic {
     | "unknown";
   sinceMs: number;
   lastError: string | null;
+  osError?: SerialOpenOsError | null;
   scopeHidden?: boolean | null;
+}
+export interface SerialOpenOsError {
+  kind: "posix" | "win32";
+  code: number;
+  name: string | null;
 }
 /**
  * WebSocket client counts per channel.
@@ -351,24 +404,28 @@ export interface SdrStatusPublic {
   lastError: string | null;
 }
 /**
- * Structured RX-audio start facts (MOR-4279), served by ``GET
+ * Structured RX-audio failure facts, served by ``GET
  * /api/v1/info`` and pushed on the control WS as a state-payload leaf.
  *
  * Produced by the one producer ``AudioBroadcaster.rx_start_status``;
- * ``failure`` is ``None`` while the last RX start succeeded. Optional on
- * :class:`ServerStatePublic`: only the web server injects it.
+ * ``failure`` is ``None`` when no start or restoration failure is retained.
+ * Optional on :class:`ServerStatePublic`: only the web server injects it.
  */
 export interface AudioReceivePublic {
   schemaVersion: number;
   failure: AudioReceiveFailurePublic | null;
 }
 /**
- * The latest RX-start failure Core retained (schema version 1).
+ * Retained RX-start or RX-restoration failure (schema version 1).
+ *
+ * Exhausted LAN repair uses ``stage=rx_recovery``,
+ * ``code=core_rx_restore_failed``, ``reason=retries_exhausted``.
  */
 export interface AudioReceiveFailurePublic {
   stage: string;
   code: string;
   reason: string;
+  message?: string | null;
   holder?: string | null;
   candidates?: AudioDeviceCandidatePublic[];
 }
@@ -386,11 +443,10 @@ export interface AudioDeviceCandidatePublic {
 /**
  * Per-field freshness / availability entry (snapshot path only).
  *
- * ``observed=False`` entries carry only the first four fields; observed
- * entries add ``lastObservedMonotonic`` / ``maxAge`` / ``source`` /
- * ``quality``. All five extras are therefore optional. ``quality`` (a
- * ``string[]``) is emitted at runtime but was absent from the old TS
- * interface (MOR-881 contract correction).
+ * Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
+ * ``source`` and ``quality``. A declared read failure adds a
+ * ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
+ * that contradicts a profile availability condition.
  *
  * ``available`` and ``stale`` come from an observed entry's freshness
  * (``runtime_helpers._freshness_availability``). ``missing``,
@@ -400,17 +456,16 @@ export interface AudioDeviceCandidatePublic {
  * carry it, ``unavailable`` when the caller's resolved availability map
  * reads its ``available_when`` clauses as ``False`` or ``None``
  * (``acquisition_scheduler.resolve_available_when``), ``missing``
- * otherwise. ``unavailable`` needs the availability argument and
- * ``undeclared`` needs the declared argument at
- * ``runtime_helpers.build_public_state_payload_from_snapshot``; either can
- * be emitted when its corresponding argument is passed alone. A caller that
- * passes neither gets ``missing``.
+ * otherwise. ``runtime_helpers.build_public_state_payload_from_snapshot``
+ * also projects an active declared read refusal as ``unavailable``.
  */
 export interface FieldStatusPublic {
   storePath: string;
   observed: boolean;
   freshness: "unknown" | "fresh" | "stale";
   availability: "missing" | "available" | "stale" | "unavailable" | "undeclared";
+  message?: string | null;
+  unavailableMode?: string | null;
   lastObservedMonotonic?: number | null;
   maxAge?: number | null;
   source?: {

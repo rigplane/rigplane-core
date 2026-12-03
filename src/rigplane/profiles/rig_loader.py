@@ -12,7 +12,7 @@ from fractions import Fraction
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 if TYPE_CHECKING:
     from rigplane.profiles.probe_checks import ProbeCheck
@@ -20,6 +20,11 @@ if TYPE_CHECKING:
 from rigplane.core.capabilities import (
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
     KNOWN_CAPABILITIES,
+)
+from rigplane.core.hamlib_modes import HAMLIB_MODE_MASKS
+from rigplane.core.radio_owned_modes import (
+    RadioOwnedModeDefinition,
+    parse_radio_owned_modes,
 )
 from rigplane.core.state_acquisition_policy import (
     AcquisitionPolicy,
@@ -82,9 +87,14 @@ from rigplane.profiles import (
     KeyboardConfig,
     MemoryProfile,
     MeterCalibrationPoint,
+    ModeEntry,
+    PowerOnByCommand,
+    PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
+    SELECTED_VFO_READ_FALLBACK_PAIRS,
+    SelectedVfoReadFallback,
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
@@ -167,6 +177,8 @@ VALID_TX_RECEIVER_RULES = {"main_unless_split", "none"}
 # SQL max/RF max); "separate" is the default two-independent-controls model
 # every other rig uses.
 VALID_RF_SQL_CONTROL_MODELS = {"separate", "combined"}
+VALID_POWER_ON_BY_COMMAND: frozenset[str] = frozenset(get_args(PowerOnByCommand))
+_POWER_ON_STATE_PATH = FieldPath.global_("tx_state", "power_on")
 DEFAULT_KEYBOARD_PROFILE_NAME = "_keyboard-default.toml"
 DEFAULT_CTCSS_TABLES_PROFILE_NAME = "_ctcss_tables_v1.toml"
 CTCSS_TONE_MIN_CENTIHZ = 6700
@@ -176,6 +188,61 @@ _CTCSS_CAPABILITIES = frozenset({"repeater_tone", "tsql", "sql_type"})
 _REQUIRED_SECTIONS = ("radio", "capabilities", "modes", "filters", "vfo")
 # MOR-3679: only ``cw`` has a consumer; add a family when a consumer needs it.
 KNOWN_MODE_FAMILIES = frozenset({"cw"})
+
+
+def _parse_mode_entries(
+    filename: str, raw: object, modes: list[str]
+) -> dict[str, ModeEntry]:
+    where = f"{filename}: [modes].entries"
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table")
+    entries: dict[str, ModeEntry] = {}
+    partners: set[str] = set()
+    for native, attrs in raw.items():
+        if native not in modes or not isinstance(attrs, dict):
+            raise RigLoadError(
+                f"{where}.{native} must be a table for a mode in [modes].list"
+            )
+        hamlib = attrs.get("hamlib")
+        if hamlib is not None and (
+            not isinstance(hamlib, str) or hamlib not in HAMLIB_MODE_MASKS
+        ):
+            raise RigLoadError(
+                f"{where}.{native}.hamlib {hamlib!r} has no rigctld mask bit"
+            )
+        partner = attrs.get("data_partner")
+        if partner is not None:
+            if (
+                not isinstance(partner, str)
+                or partner not in modes
+                or partner == native
+            ):
+                raise RigLoadError(
+                    f"{where}.{native}.data_partner {partner!r} must name another mode in [modes].list"
+                )
+            if partner in partners:
+                raise RigLoadError(
+                    f"{where}: more than one DATA mode partners with {partner!r}"
+                )
+            partners.add(partner)
+        entries[native] = ModeEntry(hamlib=hamlib, data_partner=partner)
+
+    claimed: dict[str, str] = {}
+    for native in modes:
+        entry = entries.get(native)
+        name = (entry.hamlib if entry else None) or native
+        if name not in HAMLIB_MODE_MASKS:
+            continue
+        prior = claimed.setdefault(name, native)
+        if prior != native:
+            raise RigLoadError(
+                f"{where}: Hamlib mode {name!r} claimed by both {prior!r} and {native!r}"
+            )
+    for native in partners:
+        entry = entries.get(native)
+        if entry is not None and entry.data_partner is not None:
+            raise RigLoadError(f"{where}.{native}: a DATA partner must be a plain mode")
+    return entries
 
 
 def _parse_mode_families(
@@ -805,6 +872,7 @@ class RigConfig:
     default_baud: int
     capabilities: tuple[str, ...]
     modes: tuple[str, ...]
+    mode_entries: dict[str, ModeEntry] = field(default_factory=dict, kw_only=True)
     filters: tuple[str, ...]
     vfo_scheme: str
     vfo_readback: str
@@ -862,6 +930,13 @@ class RigConfig:
     # MOR-4352: ``[controls.rf_power].write_quantum_w`` lifted beside the
     # other power facts. ``None`` for every radio that declares none.
     power_write_quantum: PowerWriteQuantum | None = None
+    # MOR-5021: ``[power].power_on_by_command``; see ``PowerOnByCommand``.
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport
+    )
+    # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; see
+    # ``SelectedVfoReadFallback``.
+    selected_vfo_read_fallback: SelectedVfoReadFallback | None = None
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
@@ -960,6 +1035,9 @@ class RigConfig:
     # positional argument shifts.
     transport_capability_gaps: TransportCapabilityGaps = field(
         default_factory=TransportCapabilityGaps, kw_only=True
+    )
+    radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
+        default=(), kw_only=True
     )
 
     def to_profile(self) -> RadioProfile:
@@ -1074,6 +1152,7 @@ class RigConfig:
 
         return RadioProfile(
             id=self.id,
+            radio_owned_modes=self.radio_owned_modes,
             model=self.model,
             civ_addr=self.civ_addr,
             receiver_count=self.receiver_count,
@@ -1093,6 +1172,7 @@ class RigConfig:
             has_lan=self.has_lan,
             freq_ranges=ranges,
             modes=tuple(self.modes),
+            mode_entries=dict(self.mode_entries),
             mode_families=dict(self.mode_families),
             filters=tuple(self.filters),
             command_names=frozenset(
@@ -1121,6 +1201,8 @@ class RigConfig:
             max_watts=self.max_watts,
             min_watts=self.min_watts,
             power_write_quantum=self.power_write_quantum,
+            power_on_by_command=self.power_on_by_command,
+            selected_vfo_read_fallback=self.selected_vfo_read_fallback,
             att_values=self.att_values,
             att_labels=self.att_labels,
             pre_values=self.pre_values,
@@ -1907,6 +1989,7 @@ _ACQUISITION_POLICY_KEYS = frozenset(
         "external_cat_pause",
         "meter_coalescing_window_seconds",
         "tx_only",
+        "rx_only",
         "available_when",
         "reason",
     }
@@ -2123,6 +2206,12 @@ def _parse_acquisition_policy(
                     "tx_only",
                     defaults.tx_only if defaults is not None else False,
                 ),
+            ),
+            rx_only=_strict_policy_bool(
+                filename,
+                prefix,
+                labels.get("rx_only", "rx_only"),
+                raw.get("rx_only", defaults.rx_only if defaults is not None else False),
             ),
             available_when=available_when,
         )
@@ -2687,6 +2776,130 @@ def _is_writable(spec: CommandSpec | None, protocol_type: str) -> bool:
     if protocol_type == "civ":
         return isinstance(spec, CivCommandSpec)
     return isinstance(spec, CatCommandSpec) and spec.write is not None
+
+
+_POWER_ON_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_power_on_by_command(
+    filename: str,
+    power_section: Any,
+    *,
+    protocol_type: str,
+    commands: dict[str, CommandSpec],
+    features: list[str],
+    state_acquisition: RadioAcquisitionProfile | None,
+    has_lan: bool,
+) -> PowerOnByCommandByTransport:
+    """Parse ``[power].power_on_by_command`` (MOR-5021).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out is ``unsupported``, and so is the whole table when
+    absent. A closed value set: an unknown key or value is a load error.
+    ``from_standby`` must agree with the profile's other power-on facts, so
+    they can never disagree: the ``power_control`` capability, a writable
+    power-on command (CI-V ``power_on``, CAT ``set_powerstat``) and
+    ``global.tx_state.power_on`` not marked unsupported in
+    ``[state_acquisition.capabilities]``; ``lan`` needs ``has_lan``. The other
+    direction stays open on purpose: a radio may bind the command and still
+    not come back on by it reliably (the IC-7300 over USB).
+    """
+    where = f"{filename}: [power].power_on_by_command"
+    raw: Any = {}
+    if isinstance(power_section, dict):
+        raw = power_section.get("power_on_by_command", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename, "[power].power_on_by_command", raw, frozenset(_POWER_ON_TRANSPORTS)
+    )
+    values: dict[str, PowerOnByCommand] = {}
+    for transport in _POWER_ON_TRANSPORTS:
+        value = raw.get(transport, "unsupported")
+        key = f"{where}.{transport}"
+        if not isinstance(value, str) or value not in VALID_POWER_ON_BY_COMMAND:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_POWER_ON_BY_COMMAND)}, got {value!r}"
+            )
+        values[transport] = cast(PowerOnByCommand, value)
+        if value == "unsupported":
+            continue
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        if "power_control" not in features:
+            raise RigLoadError(
+                f"{key} = {value!r} requires the power_control capability"
+            )
+        command = "power_on" if protocol_type == "civ" else "set_powerstat"
+        if not _is_writable(commands.get(command), protocol_type):
+            raise RigLoadError(
+                f"{key} = {value!r} requires a writable {command} command"
+            )
+        if (
+            state_acquisition is not None
+            and state_acquisition.capability_for(_POWER_ON_STATE_PATH).availability
+            is FieldAvailability.UNSUPPORTED
+        ):
+            raise RigLoadError(
+                f"{key} = {value!r} contradicts [state_acquisition.capabilities]"
+                f".unsupported {_POWER_ON_STATE_PATH}"
+            )
+    return PowerOnByCommandByTransport(serial=values["serial"], lan=values["lan"])
+
+
+_SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
+
+
+def _parse_selected_vfo_read_fallback(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    protocol_type: str,
+    commands: dict[str, CommandSpec],
+) -> SelectedVfoReadFallback | None:
+    """Parse ``[vfo.selected_vfo_read_fallback]`` (MOR-5004).
+
+    Absent: ``None``. Otherwise each key is a selected-VFO getter and its
+    value the plain getter that may stand in for it; only the pairs in
+    ``SELECTED_VFO_READ_FALLBACK_PAIRS`` are allowed, both getters must be
+    declared CI-V commands, and ``firmware_note`` is optional plain text.
+    """
+    where = f"{filename}: [vfo.selected_vfo_read_fallback]"
+    raw = vfo.get("selected_vfo_read_fallback")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table")
+    if protocol_type != "civ":
+        raise RigLoadError(f"{where} needs a CI-V profile")
+    _reject_unknown_keys(
+        filename,
+        "[vfo.selected_vfo_read_fallback]",
+        raw,
+        frozenset(SELECTED_VFO_READ_FALLBACK_PAIRS)
+        | {_SELECTED_VFO_READ_FALLBACK_NOTE},
+    )
+    note = raw.get(_SELECTED_VFO_READ_FALLBACK_NOTE, "")
+    if not isinstance(note, str):
+        raise RigLoadError(
+            f"{where}.{_SELECTED_VFO_READ_FALLBACK_NOTE} must be a string"
+        )
+    reads: list[tuple[str, str]] = []
+    for primary, allowed in SELECTED_VFO_READ_FALLBACK_PAIRS.items():
+        if primary not in raw:
+            continue
+        fallback = raw[primary]
+        if fallback != allowed:
+            raise RigLoadError(
+                f"{where}.{primary} must be {allowed!r}, got {fallback!r}"
+            )
+        for name in (primary, fallback):
+            if not isinstance(commands.get(name), CivCommandSpec):
+                raise RigLoadError(f"{where}.{primary} needs the CI-V command {name}")
+        reads.append((primary, fallback))
+    if not reads:
+        raise RigLoadError(f"{where} names no read")
+    return SelectedVfoReadFallback(reads=tuple(reads), firmware_note=note.strip())
 
 
 # KM P1 is one digit, keyer memory channel 1-5 (FTX-1 CAT 2508-C printed p.17).
@@ -3344,6 +3557,9 @@ def load_rig(path: Path) -> RigConfig:
             raise RigLoadError(f"{filename}: [modes].codes entries must be unique")
         mode_codes = tuple(raw_mode_codes)
     mode_families = _parse_mode_families(filename, data["modes"].get("families"), modes)
+    mode_entries = _parse_mode_entries(
+        filename, data["modes"].get("entries", {}), modes
+    )
 
     # Validate [filters]
     filter_section = data["filters"]
@@ -3397,6 +3613,22 @@ def load_rig(path: Path) -> RigConfig:
             defaults_raw = raw_rule.get("defaults", [])
             table_raw = raw_rule.get("table", [])
             narrow_table_raw = raw_rule.get("narrow_table", [])
+            # MOR-4442: coerce nothing silently. A float, bool or string in
+            # ``narrow_table`` used to pass through ``int()`` (so ``1800.9``
+            # became ``1800`` and ``true`` became ``1``) and a scalar raised
+            # a raw TypeError; both are load errors naming the table. Falsy
+            # scalars are values too (``0``, ``false``, ``0.0`` and ``''``
+            # used to skip this check: the numbers died on iteration and the
+            # empty string loaded as an empty table), so the type check is
+            # unconditional; an empty list stays a valid empty narrow table.
+            if not isinstance(narrow_table_raw, list) or any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in narrow_table_raw
+            ):
+                raise RigLoadError(
+                    f"{filename}: [filters.width.{mode_key}].narrow_table "
+                    "must be a list of integers"
+                )
             filter_config[str(mode_key).upper()] = FilterWidthRule(
                 defaults=tuple(int(value) for value in defaults_raw),
                 narrow_table=tuple(int(v) for v in narrow_table_raw),
@@ -4222,6 +4454,18 @@ def load_rig(path: Path) -> RigConfig:
         filename,
         data.get("state_acquisition"),
     )
+    power_on_by_command = _parse_power_on_by_command(
+        filename,
+        power_section,
+        protocol_type=protocol_type,
+        commands=commands,
+        features=features,
+        state_acquisition=state_acquisition,
+        has_lan=bool(radio["has_lan"]),
+    )
+    selected_vfo_read_fallback = _parse_selected_vfo_read_fallback(
+        filename, vfo, protocol_type=protocol_type, commands=commands
+    )
     tx_policy = _parse_tx_policy(filename, data.get("tx_policy"))
     iq_lan = _parse_iq_lan(filename, data.get("iq_lan"))
     expected_identity_ids = _parse_identity(filename, data.get("identity"))
@@ -4265,6 +4509,7 @@ def load_rig(path: Path) -> RigConfig:
 
     return RigConfig(
         id=radio["id"],
+        radio_owned_modes=parse_radio_owned_modes(data.get("radio_owned_modes", [])),
         model=radio["model"],
         civ_addr=civ_addr,
         xiegu_model_id=xiegu_model_id,
@@ -4276,6 +4521,7 @@ def load_rig(path: Path) -> RigConfig:
         default_baud=radio.get("default_baud", 19200),
         capabilities=capability_features,
         modes=tuple(modes),
+        mode_entries=mode_entries,
         mode_codes=mode_codes,
         mode_families=mode_families,
         filters=tuple(filters),
@@ -4288,6 +4534,8 @@ def load_rig(path: Path) -> RigConfig:
         max_watts=max_watts,
         min_watts=min_watts,
         power_write_quantum=power_write_quantum,
+        power_on_by_command=power_on_by_command,
+        selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         tx_receiver_rule=tx_receiver_rule,

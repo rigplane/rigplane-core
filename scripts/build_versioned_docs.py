@@ -11,10 +11,13 @@ version's ``site_url``, turns on Material's version selector
 analytics settings in its own ``mkdocs.yml``. Every exported version gets this
 checkout's analytics partial, so the whole published site shares one snippet
 and a plain ``mkdocs build`` or ``mkdocs serve`` never loads it.
+Use ``--api-ref`` to render tagged Python sources with working-tree Markdown.
 
 The site root then gets ``versions.json`` (read by the version selector), a
 redirect page for every page path of every version (the unversioned URL goes
 to the default version, or to the first listed version that has the page),
+a redirect tree for each retired archive's published page paths (removed
+pages go to the default version's home),
 the default version's ``404.html``, a ``sitemap.xml`` index of the version
 sitemaps, and the top-level non-Markdown files of this checkout's ``docs/``
 (dotfiles excepted).
@@ -22,9 +25,9 @@ sitemaps, and the top-level non-Markdown files of this checkout's ``docs/``
 Usage (from the repository root; versions are listed newest first, which is
 the selector's order):
 
-    uv run python scripts/build_versioned_docs.py --out site --default 3.0 \\
-        --version 3.0 3.0 . \\
-        --version 2.11 2.11 v2.11.1
+    uv run python scripts/build_versioned_docs.py --out site --default 3.5 \\
+        --version 3.5 3.5 . --api-ref v3.5.1 \\
+        --retired 2.11
 
 An exported version installs only its ``dev`` dependency group: mkdocstrings
 reads the package source through ``PYTHONPATH``, so the project itself (and
@@ -49,9 +52,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from mkdocs.config import load_config
+from mkdocs.structure.files import get_files
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OVERLAY_NAME = ".mkdocs-versioned.yml"
 WORKING_TREE = "."
+VERSION_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+RETIRED_REFS = {"2.11": "v2.11.1"}
 OVERRIDES = Path("docs/overrides")
 # Files of the theme custom_dir that the overlay's settings rely on, installed
 # into every exported version. Material includes
@@ -152,22 +160,52 @@ def _sitemap_index(site_url: str, version_ids: Sequence[str]) -> str:
     )
 
 
+def _validate_version_ids(live: Sequence[str], retired: Sequence[str]) -> None:
+    ids = set()
+    for version_id in (*live, *retired):
+        if not VERSION_SEGMENT.fullmatch(version_id) or version_id.endswith("."):
+            raise ValueError(f"invalid version segment: {version_id!r}")
+        if version_id.casefold() in ids:
+            raise ValueError(f"duplicate live or retired version: {version_id!r}")
+        ids.add(version_id.casefold())
+
+
 def assemble_root(
     out: Path,
     versions: Sequence[DocsVersion],
     default_id: str,
     site_url: str,
     static_dir: Path,
+    retired: dict[str, set[str]] | None = None,
 ) -> None:
-    """Write the site root around the built ``<out>/<version>/`` trees."""
+    """Write the site root and retired route redirects around the built versions."""
+    retired = retired or {}
     ids = [version.id for version in versions]
+    _validate_version_ids(ids, list(retired))
     if default_id not in ids:
         raise ValueError(f"default version {default_id!r} is not one of {ids}")
 
     pages = {version_id: page_dirs(out / version_id) for version_id in ids}
+    static_files = [
+        path
+        for path in sorted(static_dir.iterdir())
+        if path.is_file() and path.suffix != ".md" and not path.name.startswith(".")
+    ]
+    root_names = {path.name.casefold() for path in (*static_files, *out.iterdir())} | {
+        "404.html",
+        "index.html",
+        "sitemap.xml",
+        "versions.json",
+    }
+    for retired_id in retired:
+        if retired_id.casefold() in root_names:
+            raise ValueError(
+                f"retired version {retired_id!r} conflicts with a root path"
+            )
+    version_names = {version_id.casefold() for version_id in (*ids, *retired)}
     for version_id, version_pages in pages.items():
         for page in version_pages:
-            if page.split("/")[0] in ids:
+            if page.split("/")[0].casefold() in version_names:
                 raise ValueError(
                     f"page {page!r} of version {version_id} would be shadowed "
                     "by a version directory"
@@ -189,6 +227,18 @@ def assemble_root(
             )
         )
 
+    for retired_id, archive_pages in retired.items():
+        for page in sorted(archive_pages):
+            stub = out / retired_id / page / "index.html"
+            target = page if page in pages[default_id] else ""
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub.write_text(
+                _redirect_page(
+                    href=base_path + _url_path(default_id, target),
+                    canonical=site_url + _url_path(default_id, target),
+                )
+            )
+
     shutil.copyfile(out / default_id / "404.html", out / "404.html")
     (out / "versions.json").write_text(
         json.dumps(
@@ -201,9 +251,8 @@ def assemble_root(
         + "\n"
     )
     (out / "sitemap.xml").write_text(_sitemap_index(site_url, ids))
-    for path in sorted(static_dir.iterdir()):
-        if path.is_file() and path.suffix != ".md" and not path.name.startswith("."):
-            shutil.copyfile(path, out / path.name)
+    for path in static_files:
+        shutil.copyfile(path, out / path.name)
 
 
 def _site_url(repo: Path) -> str:
@@ -215,15 +264,27 @@ def _site_url(repo: Path) -> str:
     return match.group(1).rstrip("/") + "/"
 
 
-def _export(repo: Path, ref: str, dest: Path) -> None:
+def _export(repo: Path, ref: str, dest: Path, *paths: str) -> None:
     archive = subprocess.run(
-        ["git", "archive", "--format=tar", ref],
+        ["git", "archive", "--format=tar", ref, "--", *paths],
         cwd=repo,
         check=True,
         stdout=subprocess.PIPE,
     ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
         tar.extractall(dest, filter="data")
+
+
+def _retired_pages(repo: Path, version_id: str, source: Path) -> set[str]:
+    """Read the archive's MkDocs file inventory, including noindex pages."""
+    _export(repo, RETIRED_REFS[version_id], source)
+    config = load_config(config_file=str(source / "mkdocs.yml"))
+    return {
+        page.dest_uri.removesuffix("/index.html") if "/" in page.dest_uri else ""
+        for page in get_files(config).documentation_pages(
+            inclusion=lambda level: level.is_included()
+        )
+    }
 
 
 def _build_version(
@@ -233,6 +294,7 @@ def _build_version(
     site_url: str,
     out: Path,
     workdir: Path,
+    api_source: Path | None = None,
 ) -> None:
     env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
     if version.source == WORKING_TREE:
@@ -250,8 +312,9 @@ def _build_version(
             check=True,
         )
         mkdocs = ["uv", "run", "--no-sync", "mkdocs"]
+    api_root = (api_source or source) if version.source == WORKING_TREE else source
     env["PYTHONPATH"] = os.pathsep.join(
-        filter(None, [str(source / "src"), env.get("PYTHONPATH")])
+        filter(None, [str(api_root / "src"), env.get("PYTHONPATH")])
     )
 
     overlay = source / OVERLAY_NAME
@@ -289,26 +352,66 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         metavar=("ID", "TITLE", "SOURCE"),
         help='URL segment, selector title, and "." (working tree) or a git ref',
     )
+    parser.add_argument(
+        "--api-ref", help="git ref for the working tree's generated API reference"
+    )
+    parser.add_argument(
+        "--retired",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="retired version id: write redirect stubs to the default "
+        "version instead of building it (repeatable)",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     versions = [DocsVersion(*fields) for fields in args.version]
+    try:
+        _validate_version_ids([version.id for version in versions], args.retired)
+        if unknown := set(args.retired) - RETIRED_REFS.keys():
+            raise ValueError(
+                f"unknown retired version(s): {', '.join(sorted(unknown))}"
+            )
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     out = args.out.resolve()
-    if out.exists():
-        if not (out / "versions.json").is_file():
-            print(f"refusing to replace {out}: not a previous output", file=sys.stderr)
-            return 2
-        shutil.rmtree(out)
+    if out.exists() and not (out / "versions.json").is_file():
+        print(f"refusing to replace {out}: not a previous output", file=sys.stderr)
+        return 2
 
     site_url = _site_url(REPO_ROOT)
     with tempfile.TemporaryDirectory(prefix="rigplane-docs-") as workdir:
+        staging = Path(workdir) / "site"
+        api_source = Path(workdir) / "api" if args.api_ref else None
+        if api_source is not None:
+            _export(REPO_ROOT, args.api_ref, api_source, "src")
+        retired = {
+            version_id: _retired_pages(
+                REPO_ROOT, version_id, Path(workdir) / "archive" / version_id
+            )
+            for version_id in args.retired
+        }
         for version in versions:
             _build_version(
-                REPO_ROOT, version, args.default, site_url, out, Path(workdir)
+                REPO_ROOT,
+                version,
+                args.default,
+                site_url,
+                staging,
+                Path(workdir) / "versions",
+                api_source,
             )
-    assemble_root(out, versions, args.default, site_url, REPO_ROOT / "docs")
+        assemble_root(
+            staging, versions, args.default, site_url, REPO_ROOT / "docs", retired
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists():
+            shutil.rmtree(out)
+        shutil.move(staging, out)
     print(f"built {', '.join(v.id for v in versions)} into {out}")
     return 0
 

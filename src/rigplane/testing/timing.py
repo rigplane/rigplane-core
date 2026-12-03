@@ -36,17 +36,17 @@ the runtime path imports it: ``import rigplane`` must not load ``rigplane.testin
   stay the real functions and every other loop or thread keeps real time
   (``tests/testkit/test_timing.py`` pins it). Never patch them process-wide.
 * :func:`wait_until` / :func:`await_until` wait for a REAL event (child process,
-  socket, worker thread) against the real clock with one bound. They also work on a
-  loop that carries a virtual clock (the virtual clock does not move while they wait).
+  socket, worker thread). Polling never advances an installed :class:`VirtualClock`.
+  Deadlines use real time unless the caller passes ``clock=`` explicitly
+  (``tests/testkit/test_timing.py``).
 
 Inside a :func:`virtual_clock` test, ``run_in_executor`` / ``asyncio.to_thread`` run
 inline on the loop thread, so a thread hop cannot make the order depend on
 scheduling (switch it off with ``inline_threads=False``).
 
 Real I/O on a virtual loop: ``elapse`` settles the loop's own callbacks, not bytes
-still in the kernel. Wait for the event that proves a socket round trip happened
-(``await_until``, an ``asyncio.Event``) before advancing time past the timer that
-depends on it.
+still in the kernel. Wait for the delivery condition with ``await_until`` before
+advancing time past the timer that depends on it.
 
 Example::
 
@@ -65,6 +65,7 @@ import asyncio
 import contextlib
 import functools
 import inspect
+import math
 import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -151,6 +152,9 @@ class VirtualClock(ManualClock):
     def __init__(self, start: float = 0.0) -> None:
         super().__init__(start)
         self.sleeps: list[float] = []
+        # The loop resolution `install` replaced; restored by `uninstall`
+        # (MOR-3938). ``None`` while nothing is installed.
+        self._real_clock_resolution: float | None = None
 
     @property
     def now(self) -> float:
@@ -177,12 +181,27 @@ class VirtualClock(ManualClock):
             clock.uninstall(loop)
 
     def install(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Make this clock the ``loop.time`` of ``loop`` (that loop only)."""
+        """Make this clock the ``loop.time`` of ``loop`` (that loop only).
+
+        The loop's timer resolution follows (MOR-3938): without it the host
+        clock's coarse resolution (Windows: 1/64 s) keeps firing virtual
+        timers up to one resolution early during a settle.
+        """
+
         loop.time = self  # type: ignore[method-assign]
+        self._real_clock_resolution = loop._clock_resolution  # type: ignore[attr-defined]
+        # As fine as possible while still representable at the offset the
+        # clock starts from (see _representable_clock_resolution).
+        loop._clock_resolution = _representable_clock_resolution(self())  # type: ignore[attr-defined]
 
     def uninstall(self, loop: asyncio.AbstractEventLoop) -> None:
         """Give ``loop`` its own clock back."""
+
         loop.__dict__.pop("time", None)
+        real_resolution = self._real_clock_resolution
+        self._real_clock_resolution = None
+        if real_resolution is not None:
+            loop._clock_resolution = real_resolution  # type: ignore[attr-defined]
 
     async def elapse(self, delta: float) -> None:
         """Move time forward by ``delta``, firing every timer on the way."""
@@ -291,6 +310,31 @@ class VirtualClock(ManualClock):
         monkeypatch.setattr(module, "asyncio", _AsyncioView())
 
 
+#: The timer resolution a virtual install puts on the loop (MOR-3938).
+#:
+#: :meth:`BaseEventLoop._run_once` moves a timer to the ready queue while its
+#: deadline is inside ``time() + _clock_resolution``, so the REAL clock's
+#: resolution carried over a virtual install fires sub-resolution virtual
+#: timers early -- on Windows (1/64 s) a settle after ``elapse(0.005)``
+#: fires a 10 ms timer. A tiny positive value keeps an exactly-due timer
+#: firing (its deadline stays inside the window) while future ones wait for
+#: an ``elapse``, matching the fine-grained hosts the suite otherwise runs on.
+_VIRTUAL_CLOCK_RESOLUTION_S = 1e-9
+
+
+def _representable_clock_resolution(at_seconds: float) -> float:
+    """The floor above, but still representable at the clock's offset.
+
+    MOR-3938 review follow-up: ``on_running_loop()`` inherits the host
+    monotonic offset, and a long-running host can carry ``2**24`` seconds,
+    where the float ulp (~3.7 ns) exceeds ``1e-9``: ``time() + resolution``
+    then rounded back to ``time()`` and an exactly-due timer stayed
+    scheduled forever, ``elapse()`` advancing by zero until the real-time
+    watchdog tripped.
+    """
+    return max(_VIRTUAL_CLOCK_RESOLUTION_S, 2.0 * math.ulp(at_seconds))
+
+
 def _next_timer(loop: asyncio.AbstractEventLoop) -> float | None:
     """When the earliest live timer of ``loop`` is due (CPython: ``loop._scheduled``)."""
     due = [h.when() for h in loop._scheduled if not h.cancelled()]  # type: ignore[attr-defined]
@@ -364,26 +408,66 @@ def virtual_clock(
     return decorate if test is None else decorate(test)
 
 
+def _wait_clock(clock: VirtualClock | None, interval: float) -> Clock:
+    if clock is not None:
+        if not isfinite(interval) or interval <= 0:
+            raise ValueError("virtual wait interval must be finite and positive")
+        return clock
+    return time.monotonic
+
+
+async def _real_poll_delay(delay: float) -> None:
+    """Park on real time without adding a timer to the virtual loop."""
+    loop = asyncio.get_event_loop()
+    ready: asyncio.Future[None] = loop.create_future()
+
+    def wake() -> None:
+        if not ready.done():
+            ready.set_result(None)
+
+    timer = threading.Timer(delay, loop.call_soon_threadsafe, args=(wake,))
+    timer.daemon = True
+    timer.start()
+    try:
+        await ready
+    finally:
+        timer.cancel()
+        timer.join()
+
+
 def wait_until(
     condition: Callable[[], T],
     timeout: float = 5.0,
     *,
     interval: float = 0.01,
     description: str = "the condition",
+    clock: VirtualClock | None = None,
 ) -> T:
-    """Block until ``condition()`` is truthy and return its value (REAL time).
+    """Block until ``condition()`` is truthy and return its value.
 
     For an event that really happens elsewhere (child process, socket, worker
     thread). Fails with an ``AssertionError`` naming ``description`` when the
     ``timeout`` runs out. Give the timeout generously: it is a bound for a
     stuck run, not the expected wait.
+
+    The default deadline uses real monotonic time, including on a virtual loop.
+    Pass ``clock=`` to measure the bound only in virtual time; the caller must
+    advance that clock. Polling never advances it. An opt-in wait requires a
+    finite, positive ``interval``. This synchronous form sleeps in real time and
+    cannot run loop callbacks; use :func:`await_until` for loop-delivered events.
     """
-    deadline = time.monotonic() + timeout
+    now = _wait_clock(clock, interval)
+    deadline = now() + timeout
     while True:
         value = condition()
         if value:
             return value
-        if time.monotonic() >= deadline:
+        if now() >= deadline:
+            if clock is not None:
+                raise AssertionError(
+                    f"condition not met after {timeout}s of virtual time waiting for "
+                    f"{description}; virtual clock not advanced?"
+                )
             raise AssertionError(
                 f"timed out after {timeout}s waiting for {description}"
             )
@@ -396,24 +480,35 @@ async def await_until(
     *,
     interval: float = 0.01,
     description: str = "the condition",
+    clock: VirtualClock | None = None,
 ) -> T:
-    """:func:`wait_until` for async tests: polls on the loop, in REAL time.
+    """:func:`wait_until` for async tests, including loop callbacks.
 
-    On a loop that carries a :class:`VirtualClock` the pause is a short blocking
-    sleep plus a bare loop turn (so thread and socket callbacks still run); the
-    virtual clock does not move.
+    Defaults retain real deadlines. On a virtual loop the default pause is a
+    short blocking sleep plus a bare loop turn so I/O callbacks still run.
+    With explicit ``clock=``, real poll timers let a concurrent ``clock.elapse()``
+    settle the loop without the waiter spinning. Only that clock bounds the wait;
+    pair opt-in tests with a real-time watchdog, as for :class:`VirtualClock`.
     """
     virtual = isinstance(asyncio.get_running_loop().time, VirtualClock)
-    deadline = time.monotonic() + timeout
+    now = _wait_clock(clock, interval)
+    deadline = now() + timeout
     while True:
         value = condition()
         if value:
             return value
-        if time.monotonic() >= deadline:
+        if now() >= deadline:
+            if clock is not None:
+                raise AssertionError(
+                    f"condition not met after {timeout}s of virtual time waiting for "
+                    f"{description}; virtual clock not advanced?"
+                )
             raise AssertionError(
                 f"timed out after {timeout}s waiting for {description}"
             )
-        if virtual:
+        if clock is not None:
+            await _real_poll_delay(interval)
+        elif virtual:
             time.sleep(interval)
             await asyncio.sleep(0)
         else:

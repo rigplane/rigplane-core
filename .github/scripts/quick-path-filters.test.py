@@ -271,6 +271,27 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                 found = re.findall(r"(?m)^    runs-on: (\[.*\])$", text)
                 self.assertEqual([pool for pool in found if "light" not in pool], pools)
 
+    def test_development_and_trend_jobs_use_the_public_heavy_pool(self) -> None:
+        workflows = ROOT / ".github" / "workflows"
+        for name, job_count in (
+            ("focused.yml", 1),
+            ("mutmut-weekly.yml", 1),
+            ("soak-nightly.yml", 2),
+            ("stryker-nightly.yml", 1),
+        ):
+            with self.subTest(workflow=name):
+                text = (workflows / name).read_text(encoding="utf-8")
+                self.assertNotIn("ARM64, gate", text)
+                self.assertEqual(
+                    text.count(
+                        "    runs-on:\n"
+                        "      group: rigplane-ci\n"
+                        "      labels: [self-hosted, linux, arm64, heavy]\n"
+                    ),
+                    job_count,
+                )
+                self.assertIn("  workflow_dispatch:", text)
+
     def test_frontend_check_step_sets_the_node_heap_svelte_check_needs(self) -> None:
         quick = QUICK_YML.read_text(encoding="utf-8")
         step = quick.split(
@@ -516,13 +537,14 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             'fromJSON(\'["self-hosted", "Linux", "queue"]\') || '
             'fromJSON(\'["self-hosted", "Linux", "build"]\') }}\n'
         )
+        # The visual leg requests the ARM64 queue-arm64 lane for every event:
+        # on the build pool arch-neutral jobs took every ARM64 slot first and
+        # the leg starved (CiJobQueuedTooLong, 2026-11-25).
         e2e_runs_on = (
-            "    runs-on: ${{ github.event_name == 'merge_group' && "
-            "(matrix.group == 'visual' && "
+            "    runs-on: ${{ matrix.group == 'visual' && "
             'fromJSON(\'["self-hosted", "Linux", "ARM64", "queue-arm64"]\') || '
-            'fromJSON(\'["self-hosted", "Linux", "queue"]\')) || '
-            "(matrix.group == 'visual' && "
-            'fromJSON(\'["self-hosted", "Linux", "ARM64", "build"]\') || '
+            "(github.event_name == 'merge_group' && "
+            'fromJSON(\'["self-hosted", "Linux", "queue"]\') || '
             'fromJSON(\'["self-hosted", "Linux", "build"]\')) }}\n'
         )
         pools = {
@@ -584,7 +606,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             "quick-python, quick-python-tests]\n",
             aggregator,
         )
-        self.assertIn("    runs-on: [self-hosted, Linux, ARM64, light]\n", aggregator)
+        self.assertIn("    runs-on: [self-hosted, Linux, light]\n", aggregator)
         self.assertIn("    timeout-minutes: 5\n", aggregator)
         self.assertIn("needs.classify.outputs.reuse != 'true'", aggregator)
         self.assertNotIn("actions/checkout", aggregator)
@@ -681,6 +703,41 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
 
+    def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
+        # MOR-4718 (owner rule: do not store big artifacts in GitHub): the
+        # live copies of these two uploads summed to 499 MB (worker
+        # diagnostics) and 204 MB (journey reports) on 2026-11-24. Each
+        # stores its files for a failed leg only and for one day; the whole
+        # `if` line is pinned, so `always()` cannot return through an `||`.
+        # The finalize step that produces the diagnostics still runs on every
+        # core run.
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        body = quick.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
+        pinned = {
+            "quick-python-tests": (
+                "worker-diagnostics-quick-${{ matrix.shard }}",
+                "failure() && needs.classify.outputs.core == 'true'",
+            ),
+            "quick-frontend-e2e": (
+                "journey-e2e-report-${{ matrix.group }}",
+                "failure() && startsWith(matrix.group, 'journey')",
+            ),
+        }
+        for job, (artifact, condition) in pinned.items():
+            with self.subTest(job=job):
+                steps = jobs[job].split("\n      - name: ")[1:]
+                step = next(s for s in steps if f"name: {artifact}\n" in s)
+                self.assertIn(f"        if: {condition}\n", step)
+                self.assertIn("          retention-days: 1\n", step)
+                self.assertNotIn("always()", step)
+        finalize = (
+            jobs["quick-python-tests"]
+            .split("- name: Bound worker diagnostics", 1)[1]
+            .split("- name:", 1)[0]
+        )
+        self.assertIn("if: always() && needs.classify.outputs.core == 'true'", finalize)
+
     def test_workflows_pin_docs_skip_ready_guard_and_visual_exclusions(self) -> None:
         quick = QUICK_YML.read_text(encoding="utf-8")
         visual = VISUAL_YML.read_text(encoding="utf-8")
@@ -688,7 +745,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
 
         self.assertIn(event_types, quick)
         self.assertIn(event_types, visual)
-        self.assertIn("runs-on: [self-hosted, Linux, ARM64, light]", quick)
+        self.assertIn("runs-on: [self-hosted, Linux, light]", quick)
         self.assertIn("needs: classify", quick)
         self.assertIn("needs.classify.outputs.docs != 'true'", quick)
         self.assertIn("needs.classify.outputs.ci == 'true'", quick)

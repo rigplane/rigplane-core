@@ -106,7 +106,7 @@ On the IC-7610 front panel, set:
 After starting, check the bridge status:
 ```bash
 curl http://localhost:8080/api/v1/bridge
-# Should show: {"active": true, "rx_frames": ..., "rx_drops": 0, ...}
+# Should show: {"running": true, "rx_frames": ..., "rx_drops": 0, ...}
 ```
 
 Zero `rx_drops` = healthy bridge. If you see drops, check CPU load.
@@ -126,7 +126,7 @@ When `--wsjtx-compat` is used with a direct Icom LAN radio connection on a
 radio profile with multiple DATA sub-modes such as the IC-7610, rigplane treats
 WSJT-X packet-mode requests as LAN audio operation:
 
-- `PKTUSB`, `PKTLSB`, and `PKTRTTY` are mapped to DATA2 instead of DATA1.
+- `PKTUSB` and `PKTLSB` are mapped to DATA2 instead of DATA1.
 - DATA2 modulation input is set to LAN.
 - DATA1 modulation input is not changed.
 

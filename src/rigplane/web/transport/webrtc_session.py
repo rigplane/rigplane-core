@@ -43,7 +43,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 import uuid
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final
 
 from ...runtime.controller_authority import ControllerError  # noqa: TID251
@@ -57,7 +59,12 @@ from ..channel_attach import (  # noqa: TID251
     RigctlAttachErrorV1,
     data_channel_spec,
 )
-from .webrtc_contract import IceCandidateInit, WebRtcAnswer  # noqa: TID251
+from .webrtc_contract import (  # noqa: TID251
+    IceCandidateInit,
+    WebRtcAnswer,
+    WebRtcSessionEnded,
+    WebRtcSessionEndReason,
+)
 from .webrtc import (  # noqa: TID251
     WebRtcDataChannelConnection,
     webrtc_available,
@@ -98,12 +105,41 @@ class WebRtcSessionError(RuntimeError):
 
 
 class _Session:
-    """One live peer: its ``RTCPeerConnection`` plus spawned handler tasks."""
+    """One live peer: its ``RTCPeerConnection`` plus spawned handler tasks.
 
-    def __init__(self, pc: RTCPeerConnection) -> None:
+    The session also owns the in-flight ``negotiate()`` task and the
+    shielded ICE-gather calls it started (MOR-4671): closing while the
+    gather is still running cancels the negotiate first and settles the
+    gather before ``pc.close()``, so no orphaned aiortc/aioice task or
+    retry timer ever fails unretrieved after the close.
+    """
+
+    def __init__(
+        self,
+        pc: RTCPeerConnection,
+        *,
+        correlation_id: str | None = None,
+        server: WebServer | None = None,
+        now: Callable[[], float] = time.time,
+    ) -> None:
         self.pc = pc
         self.channels: set[RTCDataChannel] = set()
+        self.correlation_id = correlation_id
+        self.ever_connected = False
+        self._server = server
+        self._now = now
+        self._close_reason: WebRtcSessionEndReason | None = None
+        self._ended_emitted = False
         self.tasks: set[asyncio.Task[None]] = set()
+        # The task currently running ``negotiate()`` for this peer, if any:
+        # it drives ``setLocalDescription`` (and its ICE gather) and must be
+        # cancelled before the pc closes, or aiortc schedules its
+        # fire-and-forget ``__connect`` on a closed pc.
+        self.negotiate_task: asyncio.Task[Any] | None = None
+        # Shielded inner gather calls started under this peer's negotiate
+        # (registered by the gathering hook): the close awaits them before
+        # ``pc.close()`` so no STUN retry timer fires on a closed transport.
+        self.gather_inflight: set[asyncio.Task[Any]] = set()
         # Each attachment tracks its own owners, even when siblings share a key.
         self.controller_owners: dict[WebRtcDataChannelConnection, set[str]] = {}
         # MOR-4676: the peer's audio attachments, so the fence ends the
@@ -132,20 +168,72 @@ class _Session:
                     ),
                 )
 
-    async def close(self) -> None:
-        tasks = tuple(self.tasks)
-        for task in tasks:
+    async def close(
+        self, reason: WebRtcSessionEndReason = WebRtcSessionEndReason.CLOSE_REQUESTED
+    ) -> None:
+        if self._close_reason is None:
+            self._close_reason = reason
+        current = asyncio.current_task()
+        negotiate = self.negotiate_task
+        self.negotiate_task = None
+        pending: list[asyncio.Task[Any]] = [
+            task for task in self.tasks if task is not current
+        ]
+        if negotiate is not None and negotiate is not current:
+            pending.append(negotiate)
+        for task in pending:
             task.cancel()
-        for task in tasks:
+        for task in pending:
             try:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+        # Settle the shielded gather calls the cancelled negotiate left
+        # behind (bounded by the gather cap): their wait owns the STUN/TURN
+        # grandchildren, so awaiting them retrieves every late failure
+        # instead of leaving "never retrieved" noise. Only then close the
+        # pc, so no retry timer fires on a closed transport (MOR-4671).
+        # The whole tail runs shielded: a caller cancelled here (an HTTP
+        # close raced by server shutdown, which already removed this session
+        # from the registry) must not leave the peer half torn down — the
+        # teardown runs on in order, then the cancellation is re-raised.
+        settle = asyncio.ensure_future(
+            self._settle_gather_and_close(tuple(self.gather_inflight))
+        )
+        try:
+            await asyncio.shield(settle)
+        except asyncio.CancelledError:
+            await settle
+            raise
+
+    async def _settle_gather_and_close(
+        self, inflight: tuple[asyncio.Task[Any], ...]
+    ) -> None:
+        """Await the live gather calls, then close the peer connection."""
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
         # Shielded: aiortc resolves its internal "closed" future only at the
         # end of pc teardown, so a cancel landing here would poison every
         # later ``pc.close()`` await (MOR-1431). The shielded teardown still
         # runs to completion; the CancelledError is re-raised afterwards.
         await asyncio.shield(self.pc.close())
+        if (
+            self.correlation_id is not None
+            and self._server is not None
+            and not self._ended_emitted
+        ):
+            self._ended_emitted = True
+            assert self._close_reason is not None
+            self._server.broadcast_event(
+                "webrtc_session_ended",
+                WebRtcSessionEnded(
+                    correlation_id=self.correlation_id,
+                    ended_at=int(self._now()),
+                    reason=self._close_reason.value,
+                    ever_connected=self.ever_connected,
+                    path="unknown",
+                ).to_json(),
+            )
 
 
 class WebRtcSessionManager:
@@ -164,11 +252,13 @@ class WebRtcSessionManager:
         radio_model: str,
         *,
         gather_policy: "IceGatheringPolicy | None" = None,
+        now: Callable[[], float] = time.time,
     ) -> None:
         self._radio = radio
         self._server = server
         self._radio_model = radio_model
         self._gather_policy = gather_policy
+        self._now = now
         self._sessions: dict[str, _Session] = {}
         # Process-wide, installed once: the hooks read each negotiation's
         # policy from a ContextVar, so concurrent negotiations stay separate.
@@ -181,6 +271,8 @@ class WebRtcSessionManager:
         offer_sdp: str,
         offer_type: str,
         ice_servers: list[IceServer] | None = None,
+        *,
+        correlation_id: str | None = None,
     ) -> dict[str, Any]:
         """Process an SDP offer and return the :class:`WebRtcAnswer` wire body.
 
@@ -208,6 +300,7 @@ class WebRtcSessionManager:
 
         from .ice_gathering import (  # noqa: TID251
             IceGatheringPolicy,
+            apply_ice_gather_scope,
             apply_ice_gathering_policy,
         )
 
@@ -224,7 +317,12 @@ class WebRtcSessionManager:
             rtc_servers = []
         pc = RTCPeerConnection(RTCConfiguration(iceServers=rtc_servers))
         session_id = uuid.uuid4().hex
-        session = _Session(pc)
+        session = _Session(
+            pc, correlation_id=correlation_id, server=self._server, now=self._now
+        )
+        # Owned by the session from here on: a close racing the gather
+        # below cancels this task first (MOR-4671).
+        session.negotiate_task = asyncio.current_task()
         self._sessions[session_id] = session
 
         @pc.on("datachannel")  # type: ignore[misc, no-untyped-call, untyped-decorator]
@@ -232,11 +330,24 @@ class WebRtcSessionManager:
             self._dispatch_channel(session_id, session, channel)
 
         @pc.on("connectionstatechange")  # type: ignore[misc, no-untyped-call, untyped-decorator]
-        async def _on_state() -> None:
-            if pc.connectionState == "disconnected":
+        def _on_state() -> asyncio.Task[None] | None:
+            state = pc.connectionState
+            if state == "connected":
+                session.ever_connected = True
+            elif state == "disconnected":
                 self._fence_peer(session_id)
-            if pc.connectionState in ("closed", "failed"):
-                await self._drop(session_id)
+            elif state in ("failed", "closed") and session._close_reason is None:
+                reason = (
+                    WebRtcSessionEndReason.PEER_FAILED
+                    if state == "failed"
+                    else WebRtcSessionEndReason.PEER_CLOSED
+                )
+                session._close_reason = reason
+                task = asyncio.create_task(self._drop(session_id, reason))
+                session.tasks.add(task)
+                task.add_done_callback(session.tasks.discard)
+                return task
+            return None
 
         try:
             policy = (
@@ -244,19 +355,27 @@ class WebRtcSessionManager:
                 if self._gather_policy is not None
                 else IceGatheringPolicy()
             )
-            with apply_ice_gathering_policy(policy):
+            with (
+                apply_ice_gathering_policy(policy),
+                apply_ice_gather_scope(session.gather_inflight),
+            ):
                 offer = RTCSessionDescription(sdp=offer_sdp, type=offer_type)
                 await pc.setRemoteDescription(offer)
                 answer = await pc.createAnswer()
                 await pc.setLocalDescription(answer)
         except Exception as exc:
             logger.warning("WebRTC session negotiation failed: %s", exc)
-            await self._drop(session_id)
+            # A CancelledError (a close racing this gather) is not an
+            # Exception: it propagates without dropping here — the closer
+            # already popped and closed this session (MOR-4671).
+            await self._drop(session_id, WebRtcSessionEndReason.NEGOTIATION_FAILED)
             raise WebRtcSessionError(f"Failed to process SDP offer: {exc}") from exc
+        finally:
+            session.negotiate_task = None
 
         local_desc = pc.localDescription
         if local_desc is None:  # pragma: no cover - defensive
-            await self._drop(session_id)
+            await self._drop(session_id, WebRtcSessionEndReason.NEGOTIATION_FAILED)
             raise WebRtcSessionError("Failed to generate SDP answer.")
 
         if self._sessions.get(session_id) is session:
@@ -311,13 +430,16 @@ class WebRtcSessionManager:
         teardown raised is logged and left out of the returned ids.
         """
         sessions = list(self._sessions.items())
-        for session_id, _ in sessions:
+        for session_id, session in sessions:
+            if session._close_reason is None:
+                session._close_reason = WebRtcSessionEndReason.ALL_SESSIONS_CLOSED
+            self._log_close(session_id, WebRtcSessionEndReason.ALL_SESSIONS_CLOSED)
             self._fence_peer(session_id)
         self._sessions.clear()
         closed: list[str] = []
         for session_id, session in sessions:
             try:
-                await session.close()
+                await session.close(WebRtcSessionEndReason.ALL_SESSIONS_CLOSED)
             except Exception:  # noqa: BLE001 - best-effort shutdown
                 logger.debug("session close failed", exc_info=True)
                 continue
@@ -332,18 +454,26 @@ class WebRtcSessionManager:
         """
         if session_id not in self._sessions:
             raise WebRtcSessionError(f"Unknown session: {session_id}")
-        await self._drop(session_id)
+        await self._drop(session_id, WebRtcSessionEndReason.CLOSE_REQUESTED)
 
     @property
     def active_session_ids(self) -> list[str]:
         """Session ids currently held (test/diagnostic visibility)."""
         return list(self._sessions)
 
-    async def _drop(self, session_id: str) -> None:
+    @staticmethod
+    def _log_close(session_id: str, reason: WebRtcSessionEndReason) -> None:
+        logger.info(
+            "WebRTC session %s closing on answerer: %s", session_id, reason.value
+        )
+
+    async def _drop(self, session_id: str, reason: WebRtcSessionEndReason) -> None:
+        if session_id in self._sessions:
+            self._log_close(session_id, reason)
         self._fence_peer(session_id)
         session = self._sessions.pop(session_id, None)
         if session is not None:
-            await session.close()
+            await session.close(reason)
         if not self._sessions:
             # The manager holds the radio/server refs from its creation;
             # reset it once the last peer is gone so the next offer builds
@@ -434,7 +564,10 @@ class WebRtcSessionManager:
         ):
             channel.close()
             return
-        session.channels.add(channel)
+        # ``channels`` is debug-only buffer observability: tolerate channel
+        # doubles that are not hashable instead of breaking dispatch.
+        with contextlib.suppress(TypeError):
+            session.channels.add(channel)
         channel.on("close", lambda: session.channels.discard(channel))  # type: ignore[no-untyped-call]
         if spec.carries == "all":
             conn = WebRtcDataChannelConnection(channel, session.pc)

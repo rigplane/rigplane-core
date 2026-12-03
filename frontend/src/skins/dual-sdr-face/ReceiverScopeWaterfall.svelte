@@ -6,6 +6,7 @@
   import { getStageScale } from '../../primitives/stage/stage-scale';
   import { t } from '$lib/i18n';
   import { scopeFrameDisplayFacts, scopeSlotKey } from '../../lib/runtime/adapters/scope-adapter';
+  import type { ScopePanoramaState } from '$lib/runtime/scope-stream';
   import type { ScopeFrameSource } from './DualSdrFace.svelte';
 
   interface Props { scopeSource: ScopeFrameSource; slotKey: string; receiver: 0 | 1; }
@@ -19,11 +20,17 @@
   });
   let axis = $state<HTMLDivElement>();
   let notice = $state<HTMLDivElement>();
+  let waiting = $state(false);
 
   $effect(() => {
     const source = scopeSource, selected = slotKey;
     let pixels: Uint8Array | null = null;
     let facts: ReturnType<typeof scopeFrameDisplayFacts> | null = null;
+    let phase: ScopePanoramaState['phase'] | undefined;
+    function currentSlot(): string {
+      const stream = source.subscriptionStream;
+      return stream ? scopeSlotKey(stream.sourceId, stream.kind === 'radio' ? receiver : null) : selected;
+    }
     const scheduler = new ScopeRenderScheduler(() => {
       if (!canvas) return;
       const context = canvas.getContext('2d');
@@ -46,40 +53,50 @@
       if (!surfaceElement || !canvas || !axis || !notice) return;
       const outOfRange = facts?.outOfRange === true && !facts.hasPixels;
       const live = pixels !== null && pixels.length > 0;
-      surfaceElement.dataset.scopeState = outOfRange ? 'out-of-range' : live ? 'frame' : 'unknown';
+      waiting = phase === 'waiting';
+      surfaceElement.dataset.scopeState = waiting || phase === 'stalled' ? phase
+        : outOfRange ? 'out-of-range' : live ? 'frame' : 'unknown';
       canvas.dataset.suppliedPixels = String(pixels?.length ?? 0);
       axis.hidden = !facts || (!live && !outOfRange);
       axis.textContent = axis.hidden ? '' : `${facts!.view.startHz} · ${facts!.view.endHz}`;
-      notice.hidden = !outOfRange;
-      notice.textContent = outOfRange ? t('core.overlay.scopeOutOfRange', {
+      notice.hidden = !outOfRange && phase !== 'stalled';
+      notice.textContent = phase === 'stalled' ? t('core.overlay.scopeDisconnected')
+        : outOfRange ? t('core.overlay.scopeOutOfRange', {
         start: (facts!.view.startHz / 1e6).toFixed(3), end: (facts!.view.endHz / 1e6).toFixed(3),
       }) : '';
       untrack(() => scheduler.wake('frame'));
     }
     display();
     const unsubscribe = source.subscribe((frame, key) => {
-      const stream = source.subscriptionStream;
-      const currentSlot = stream ? scopeSlotKey(stream.sourceId, stream.kind === 'radio' ? receiver : null) : selected;
-      if (key !== currentSlot) return;
+      if (key !== currentSlot()) return;
       pixels = frame.pixels;
       facts = scopeFrameDisplayFacts(frame);
       display();
     });
     const unsubscribeHealth = source.subscribeHealth?.(live => {
-      if (live) return;
-      pixels = null; facts = null; display();
+      if (live || phase === 'waiting' || phase === 'stalled') return;
+      pixels = null; facts = null; phase = undefined; display();
     });
-    const unsubscribeGeometry = source.subscriptionStream?.geometry.subscribe(geometry => {
-      if (geometry === null) { pixels = null; facts = null; display(); }
+    const unsubscribePanorama = source.subscriptionStream?.panorama.subscribe(states => {
+      const slot = currentSlot();
+      const next = states.get(slot)?.phase;
+      if (next === phase) return;
+      phase = next;
+      if (next === undefined || next === 'stalled') { pixels = null; facts = null; }
+      display();
     });
     return () => {
       scheduler.dispose(); stopSize(); stopVisibility();
-      unsubscribe(); unsubscribeHealth?.(); unsubscribeGeometry?.();
+      unsubscribe(); unsubscribeHealth?.(); unsubscribePanorama?.();
     };
   });
 </script>
 
 <div bind:this={surfaceElement} class="scope" data-scope-state="unknown">
+  {#if waiting}
+    <span class="scope-waiting-dot" role="status" aria-label={t('core.statusbar.indicator.scope', { state: 'waiting' })}
+      title={t('core.statusbar.indicator.scope', { state: 'waiting' })}></span>
+  {/if}
   <canvas bind:this={canvas} use:scopeSubscriptionSurface={{ stream: scopeSource.subscriptionStream ?? null,
     receiver, view: { follow: 'vfo', spanHz: 100000 }, facts: surface.facts }}
     aria-label="Receiver spectrum" data-supplied-pixels="0"></canvas>

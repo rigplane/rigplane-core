@@ -17,21 +17,29 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypedDict, cast
 
 from rigplane.audio._codecs import decode_ulaw_to_pcm16
+from rigplane.audio.backend import AudioLibraryMissingError
 from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transcoder
 from ...audio import route as audio_route
 from ...audio.bus import STAGE_RX_POST_DSP
-from ...audio.session import RxSubscription
+from ...audio.session import AudioSession, RxSubscription
 from ...audio._usb_pairing import AudioCandidate
 from ...audio.usb_driver import (
     AudioAlreadyStartedError,
+    AudioStartFailureReason,
+    audio_start_failure_access_code,
     audio_start_failure_details,
     audio_start_failure_holder,
     audio_start_failure_reason,
 )
+from ...core.acquisition_scheduler import derive_active_receiver_value
+from ...core.radio_protocol import serial_identity_hold
+from ...core.state_pipeline_contracts import FieldPath
+from ...core.state_store import FreshnessState, StateStore
 from ...dsp.tap_registry import TapHandle, TapRegistry
 from ...env_config import (
     get_audio_broadcaster_high_watermark,
 )
+from ...profiles import RadioProfile
 from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ...types import AudioCodec
 from ..api_contract import (  # noqa: TID251
@@ -73,6 +81,15 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+_MAIN_DCD_PATHS = tuple(
+    FieldPath.receiver(receiver, "operator_toggles", "dcd")
+    for receiver in ("main", "0")
+)
+_MAIN_MODE_PATHS = tuple(
+    FieldPath.active(receiver, "freq_mode", "mode") for receiver in ("main", "0")
+)
+_DUAL_WATCH_PATH = FieldPath.global_("tx_state", "dual_watch")
 
 _PLAYBACK_COUNTERS = {
     "receivedFrames",
@@ -168,6 +185,11 @@ def _bounded_audio_stats(message: dict[str, Any]) -> dict[str, Any]:
     category = message.get("microphoneCaptureError")
     if isinstance(category, str) and category in _CAPTURE_ERROR_NAMES:
         stats["microphoneCaptureError"] = category
+    # MOR-4740: "frames arrive, playback silent" episode flag. Strict bool
+    # only; absence (legacy clients) and any other type are tolerated.
+    silent = message.get("rxSilentWhileFed")
+    if type(silent) is bool:
+        stats["rxSilentWhileFed"] = silent
     for key, maximum in (
         ("underruns", 0xFFFFFFFF),
         ("dropped_frames", 0xFFFFFFFF),
@@ -473,12 +495,14 @@ class AudioBroadcaster:
         self,
         radio: "Radio | None",
         *,
+        state_store: StateStore | None = None,
         on_client_count_change: Callable[[], None] | None = None,
         on_rx_start_status_change: Callable[[], None] | None = None,
         adaptive_egress: bool = False,
     ) -> None:
         self.HIGH_WATERMARK = get_audio_broadcaster_high_watermark()
         self._radio = radio
+        self._state_store = state_store
         self._on_client_count_change = on_client_count_change
         # MOR-4279: fired when a relay/RX start sets or drops the retained
         # failure, so the web server re-delivers the ``audioReceive`` state
@@ -534,6 +558,11 @@ class AudioBroadcaster:
         # One anonymous, allowlisted failure retained for this process lifetime.
         # A client report is not proof of an OS permission denial or freshness.
         self._last_capture_failure_category: str | None = None
+        # MOR-4740: process-lifetime latch — any subscribed client ever
+        # reported "frames arrive, playback silent". Like the capture
+        # category above, a client self-report retained for diagnostics,
+        # not a verdict on audible output.
+        self._rx_silent_while_fed = False
         self._client_queue_drops: dict[int, int] = {}
         # Adaptive egress codec controller (MOR-588, ADR §3.6): per-client
         # PCM16↔Opus switching driven by the MOR-585 link-quality signals.
@@ -582,6 +611,7 @@ class AudioBroadcaster:
         *,
         preferred_rx_codec: int | None = None,
         identity: str | None = None,
+        retry_start: bool = False,
     ) -> asyncio.Queue[bytes]:
         """Register a new WebSocket client and start relaying if first.
 
@@ -591,11 +621,24 @@ class AudioBroadcaster:
         socket is reaped — is dropped and its WS closed before the new
         client is registered, so subscribers converge to exactly one per
         browser on reconnect instead of leaking a zombie fan-out target.
+
+        ``retry_start`` is set by the client's ``audio_start`` action;
+        background tap demand leaves a missing-library failure latched.
         """
         queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=self.HIGH_WATERMARK)
         client_id = id(queue)
         stale_ws: list[Connection] = []
         async with self._lock:
+            if retry_start:
+                bus = getattr(self._radio, "audio_bus", None)
+                reset = getattr(bus, "reset_rx_start_failure", None)
+                if callable(reset):
+                    await reset()
+                if (
+                    self._rx_start_failure is not None
+                    and self._rx_start_failure[2] == "audio_library_missing"
+                ):
+                    self.invalidate_rx_start_status()
             if identity is not None:
                 for old_id in [
                     cid
@@ -636,7 +679,17 @@ class AudioBroadcaster:
                         self._relay_task = None
                     await self._release_subscription()
                 if self._radio:
+                    previous_failure = self._rx_start_failure
                     await self._start_relay()
+                    if (
+                        ws is not None
+                        and previous_failure is not None
+                        and self._rx_start_failure is previous_failure
+                        and previous_failure[2] == "audio_library_missing"
+                    ):
+                        await self._notify_relay_start_failure(
+                            AudioLibraryMissingError(), client=ws
+                        )
         # Close any superseded sockets OUTSIDE the lock — the close awaits a
         # drain and must never block subscribe under the broadcaster lock.
         for old_ws in stale_ws:
@@ -754,6 +807,16 @@ class AudioBroadcaster:
             )
 
     def rx_start_status(self) -> AudioReceiveRecord:
+        session = getattr(self._radio, "_audio_session", None)
+        if isinstance(session, AudioSession) and session.rx_restore_failed:
+            return {
+                "schemaVersion": 1,
+                "failure": {
+                    "stage": "rx_recovery",
+                    "code": "core_rx_restore_failed",
+                    "reason": "retries_exhausted",
+                },
+            }
         failure = self._rx_start_failure
         if failure is not None:
             try:
@@ -776,6 +839,8 @@ class AudioBroadcaster:
             }
             if holder:
                 payload["holder"] = holder
+            if reason == "audio_library_missing":
+                payload["message"] = AudioLibraryMissingError.MESSAGE
             if candidates:
                 payload["candidates"] = [
                     audio_candidate_record(candidate) for candidate in candidates
@@ -926,7 +991,8 @@ class AudioBroadcaster:
                 # so session RX demand never leaks across a restart.
                 await self._release_subscription()
                 await self._start_relay()
-                logger.info("audio-broadcaster: relay started for PCM tap")
+                if self._subscription is not None:
+                    logger.info("audio-broadcaster: relay started for PCM tap")
 
     async def reap_dead_clients(self) -> int:
         """Remove clients whose WebSocket is no longer alive. Returns count removed."""
@@ -1100,6 +1166,8 @@ class AudioBroadcaster:
         category = bounded.get("microphoneCaptureError")
         if category is not None:
             self._last_capture_failure_category = category
+        if bounded.get("rxSilentWhileFed") is True:
+            self._rx_silent_while_fed = True
         self._adaptive_evaluate(client_id)
 
     def record_client_queue_drop(self, queue: asyncio.Queue[bytes]) -> None:
@@ -1154,6 +1222,7 @@ class AudioBroadcaster:
         active = len(self._clients)
         return {
             "schemaVersion": 1,
+            "rxSilentWhileFed": self._rx_silent_while_fed,
             "state": (
                 "available"
                 if reported
@@ -1428,6 +1497,14 @@ class AudioBroadcaster:
             if route is None:
                 return
             route_kind, source = route
+            failure = self._rx_start_failure
+            if (
+                failure is not None
+                and failure[0] is radio
+                and failure[1] is source
+                and failure[2] == "audio_library_missing"
+            ):
+                return
             await self._apply_phones_mix_off()
             self._refresh_codec_state(first=True)
             if route_kind == "session":
@@ -1463,21 +1540,56 @@ class AudioBroadcaster:
                 attempt, radio, source
             ):
                 return
-            logger.exception("audio-broadcaster: failed to start relay")
+            if audio_start_failure_reason(exc) != "audio_library_missing":
+                logger.exception("audio-broadcaster: failed to start relay")
             self._subscription = None
             if source is not None:
                 reason, candidates = audio_start_failure_details(exc)
+                holder = audio_start_failure_holder(exc)
+                if reason == "device_access_denied":
+                    # P22: the refusal code is the one actionable detail the
+                    # frame must not carry (MOR-3823), so it goes to the
+                    # server log, which the support report bundles.
+                    logger.warning(
+                        "audio-broadcaster: RX start refused: radio audio "
+                        "device access denied (code %s); another program is "
+                        "using it or Windows privacy settings block it",
+                        audio_start_failure_access_code(exc),
+                    )
+                if reason == "other" and serial_identity_hold(radio) is not None:
+                    # MOR-4858: connection-state precedence. The
+                    # connect-time identity hold owns the radio (a
+                    # powered-off rig whose serial port is open but whose
+                    # identity read never answered), so an unclassified
+                    # failure is reported as the known not-connected
+                    # state rather than an unknown audio problem. That
+                    # also covers an unrelated unclassified failure that
+                    # lands during the hold: the hold is the only
+                    # connection evidence Core has. Classified reasons
+                    # keep their own (more specific) category.
+                    reason = "radio_not_connected"
                 self._rx_start_failure = (
                     radio,
                     source,
                     reason,
                     candidates,
-                    audio_start_failure_holder(exc),
+                    holder,
                 )
                 self._notify_rx_start_status_change()
-            await self._notify_relay_start_failure(exc)
+                await self._notify_relay_start_failure(
+                    exc, reason=reason, holder=holder
+                )
+            else:
+                await self._notify_relay_start_failure(exc)
 
-    async def _notify_relay_start_failure(self, exc: Exception) -> None:
+    async def _notify_relay_start_failure(
+        self,
+        exc: Exception,
+        *,
+        reason: AudioStartFailureReason | None = None,
+        holder: str | None = None,
+        client: Connection | None = None,
+    ) -> None:
         """Surface a relay/RX start failure to connected WS clients (MOR-582).
 
         Without this the browser was told nothing and waited on dead air
@@ -1487,25 +1599,38 @@ class AudioBroadcaster:
         MOR-3823: the frame never carries exception text — host-side refusal
         detail ("select explicit RX/TX devices") is meaningless to a remote
         client. ``message`` keeps the fixed prefix the frontend matches on
-        and appends only the category token; the same token rides in
+        and appends the category token or fixed library-install guidance;
+        the category token rides in
         ``reason`` so clients can branch without parsing the message. The one
         extra detail is ``holder``, the executable file name of the program
         holding the device, on the ``device_in_use`` category only (MOR-4030).
         """
         if not self._client_ws:
             return
-        reason = audio_start_failure_reason(exc)
-        holder = audio_start_failure_holder(exc)
+        # MOR-4858: the caller passes the admission's effective category so
+        # the frame and the retained ``audioReceive`` fact agree (the
+        # radio-not-connected override is known only where the radio is).
+        # Without an override the frame classifies the exception itself,
+        # exactly as before.
+        if reason is None:
+            reason = audio_start_failure_reason(exc)
+        if holder is None:
+            holder = audio_start_failure_holder(exc)
         payload = encode_json(
             {
                 "type": "error",
-                "message": f"audio_start: RX audio failed to start: {reason}",
+                "message": "audio_start: RX audio failed to start: "
+                + (
+                    AudioLibraryMissingError.MESSAGE
+                    if reason == "audio_library_missing"
+                    else reason
+                ),
                 "reason": reason,
                 # The holding program's file name for the in-use category only.
                 **({"holder": holder} if holder else {}),
             }
         )
-        for ws in list(self._client_ws.values()):
+        for ws in [client] if client is not None else list(self._client_ws.values()):
             try:
                 await ws.send_text(payload)
             except Exception:
@@ -1513,6 +1638,42 @@ class AudioBroadcaster:
                     "audio-broadcaster: failed to notify client of RX start failure",
                     exc_info=True,
                 )
+
+    def _monitor_squelch_closed(self) -> bool:
+        store = self._state_store
+        profile = getattr(self._radio, "profile", None)
+        if store is None or not isinstance(profile, RadioProfile):
+            return False
+        acquisition = profile.state_acquisition
+        if (
+            acquisition is None
+            or not acquisition.capability_for(_MAIN_DCD_PATHS[0]).can_poll
+        ):
+            return False
+
+        if profile.receiver_count > 1:
+            # A mixed or ambiguous stream cannot use MAIN's status for SUB.
+            if self._channels != 1 or derive_active_receiver_value(store) != "MAIN":
+                return False
+            if self._fresh_monitor_value(_DUAL_WATCH_PATH) is not False:
+                return False
+
+        if self._fresh_monitor_value(*_MAIN_DCD_PATHS) is not False:
+            return False
+        # FM's reported squelch also governs LIVE when DATA is enabled.
+        return self._fresh_monitor_value(*_MAIN_MODE_PATHS) in ("FM", "FM-N")
+
+    def _fresh_monitor_value(self, *paths: FieldPath) -> object:
+        store = self._state_store
+        assert store is not None
+        for path in paths:
+            try:
+                field = store.field(path)
+            except KeyError:
+                continue
+            if field.freshness is FreshnessState.FRESH:
+                return field.value
+        return None
 
     async def _relay_loop(self) -> None:
         """Read packets from AudioBus subscription and fan out to WS clients."""
@@ -1567,6 +1728,14 @@ class AudioBroadcaster:
                     AudioCodec.OPUS_2CH,
                 ):
                     self._tap_registry.feed(audio_data)
+
+                if (
+                    self._clients
+                    and self._radio_codec
+                    not in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH)
+                    and self._monitor_squelch_closed()
+                ):
+                    audio_data = bytes(len(audio_data))
 
                 # frame_ms is derived from the actual payload size (issue #765).
                 # The hardcoded 20 ms here was the root cause of the 2026-04-16
@@ -1753,6 +1922,9 @@ class AudioHandler:
         self._tx_stop_lock = asyncio.Lock()
         self._seq: int = 0
         self._last_logged_capture_category: str | None = None
+        # MOR-4740: the "playback silent while fed" diagnostic log fires at
+        # most once per session (connection), like the capture category.
+        self._rx_silent_logged = False
         self._frame_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._done = asyncio.Event()
         # Opus decoder for TX when radio uses PCM codec.
@@ -1967,6 +2139,15 @@ class AudioHandler:
                     "browser microphone capture rejected: category=%s", category
                 )
                 self._last_logged_capture_category = category
+            if stats.get("rxSilentWhileFed") is True and not self._rx_silent_logged:
+                # MOR-4740: same support-bundle path as the capture line
+                # above — one allowlisted, identity-free diagnostic event per
+                # session. The client already counts and warns; this is the
+                # copy that reaches support.
+                logger.info(
+                    "browser RX playback silent while frames arrive (rxSilentWhileFed)"
+                )
+                self._rx_silent_logged = True
 
     async def _abort_tx_start(
         self, previous_facts: BrowserTxAudioFacts | None, was_active: bool
@@ -2438,6 +2619,7 @@ class AudioHandler:
             ws=self._ws,
             preferred_rx_codec=preferred_rx_codec,
             identity=identity,
+            retry_start=True,
         )
         if old_queue is not None:
             await self._broadcaster.unsubscribe(old_queue)

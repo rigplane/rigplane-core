@@ -35,6 +35,8 @@ _MAIN_FLAG = FieldPath.active("main", "freq_mode", "filter_width_radio_default")
 _SUB_FLAG = FieldPath.active("sub", "freq_mode", "filter_width_radio_default")
 _MAIN_NARROW = FieldPath.receiver("main", "operator_toggles", "narrow")
 _SUB_NARROW = FieldPath.receiver("sub", "operator_toggles", "narrow")
+_MAIN_MODE = FieldPath.active("main", "freq_mode", "mode")
+_SUB_MODE = FieldPath.active("sub", "freq_mode", "mode")
 
 
 def _acquisition():
@@ -44,39 +46,37 @@ def _acquisition():
 
 
 @pytest.mark.parametrize(
-    ("width", "narrow"),
-    [(_MAIN_WIDTH, _MAIN_NARROW), (_SUB_WIDTH, _SUB_NARROW)],
+    ("width", "flag", "mode", "narrow"),
+    [
+        (_MAIN_WIDTH, _MAIN_FLAG, _MAIN_MODE, _MAIN_NARROW),
+        (_SUB_WIDTH, _SUB_FLAG, _SUB_MODE, _SUB_NARROW),
+    ],
 )
-def test_filter_width_is_declared_absent_while_narrow_is_on(
-    width: FieldPath, narrow: FieldPath
+def test_filter_width_and_default_flag_share_mode_and_narrow_conditions(
+    width: FieldPath, flag: FieldPath, mode: FieldPath, narrow: FieldPath
 ) -> None:
-    """Each receiver's width policy carries exactly its own narrow clause."""
-
-    assert _acquisition().policy_for(width).available_when == (
+    acquisition = _acquisition()
+    expected = (
+        AvailabilityClause(
+            field=mode,
+            operator="not_in",
+            value=("AM", "AM-N", "FM", "FM-N", "DATA-FM", "DATA-FM-N"),
+        ),
         AvailabilityClause(field=narrow, operator="equals", value=False),
     )
-
-
-@pytest.mark.parametrize(
-    ("flag", "narrow"),
-    [(_MAIN_FLAG, _MAIN_NARROW), (_SUB_FLAG, _SUB_NARROW)],
-)
-def test_radio_default_flag_is_declared_absent_while_narrow_is_on(
-    flag: FieldPath, narrow: FieldPath
-) -> None:
-    """MOR-3677: each flag policy carries its receiver's narrow clause, like
-    the width — otherwise a stale true would survive while the width is
-    discarded."""
-
-    assert _acquisition().policy_for(flag).available_when == (
-        AvailabilityClause(field=narrow, operator="equals", value=False),
-    )
+    assert acquisition.policy_for(width).available_when == expected
+    assert acquisition.policy_for(flag).available_when == expected
 
 
 def _narrow_store(main_narrow: bool, sub_narrow: bool) -> StateStore:
     store = StateStore()
     store.begin_provider_generation()
-    for path, value in ((_MAIN_NARROW, main_narrow), (_SUB_NARROW, sub_narrow)):
+    for path, value in (
+        (_MAIN_MODE, "USB"),
+        (_SUB_MODE, "LSB"),
+        (_MAIN_NARROW, main_narrow),
+        (_SUB_NARROW, sub_narrow),
+    ):
         store.apply_current(
             Observation(
                 path=path,
