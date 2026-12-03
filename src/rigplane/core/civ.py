@@ -297,7 +297,6 @@ class CivRequestTracker:
         self._ack_backlog_drops = 0
         self._ack_orphans = 0
         self._ack_unclaimed_at: float | None = None
-        self._awaiting_late_ack = False
         # MOR-4058: reads a refusal (bare FA) retired, oldest first, until
         # ``take_refused_reads`` hands them to the acquisition scheduler.
         self._refused_reads: list[CivRequestKey] = []
@@ -372,10 +371,9 @@ class CivRequestTracker:
         """
         return self._ack_unclaimed_at
 
-    def note_ack_unclaimed(self, *, abandoned_wait: bool = False) -> None:
-        """Record an unclaimed reply and remember if a write abandoned its wait."""
+    def note_ack_unclaimed(self) -> None:
+        """Record that a write's ACK/NAK can still arrive with no waiter."""
         self._ack_unclaimed_at = time.monotonic()
-        self._awaiting_late_ack = self._awaiting_late_ack or abandoned_wait
 
     def snapshot_stats(self) -> dict[str, int]:
         """Return tracker counters for monitoring."""
@@ -700,19 +698,11 @@ class CivRequestTracker:
                 )
             ]
             winner = self._oldest_sent(takers)
-            late_ack_possible = (
-                self._awaiting_late_ack
-                and event.type is CivEventType.ACK
-                and frame.to_addr != _BROADCAST_ADDR
-                and frame.sub is None
-                and not frame.data
-            )
-            if late_ack_possible:
-                self._awaiting_late_ack = False
             if winner is not None:
-                if late_ack_possible or len(takers) > 1:
-                    # A bare reply can belong to a previous write even after
-                    # its waiter and the original ambiguity window are gone.
+                if len(takers) > 1:
+                    # A bare reply another open entry could own: if an older
+                    # answer was lost this one is its neighbour's, so a PTT
+                    # release must verify by readback (MOR-2860, MOR-4384).
                     self.note_ack_unclaimed()
                 return self._claim(winner, event, ordered_ingress)
 
