@@ -1885,6 +1885,7 @@ def _parse_enumerated_domain(
     *,
     values_key: str = "values",
     labels_key: str = "labels",
+    require_complete_labels: bool = False,
 ) -> tuple[tuple[int, ...] | None, dict[str, str] | None]:
     """Parse a ``[section] <values_key>/<labels_key>`` enumerated-domain
     declaration, generalizing the ``[agc] modes/labels`` fail-loud pattern
@@ -1893,7 +1894,8 @@ def _parse_enumerated_domain(
     non-integer/empty value lists, orphan label keys, and — the MOR-1522 R1
     (B2) hole class — labels declared without a matching values list, which
     would otherwise load silently as a capability-present control with an
-    empty domain.
+    empty domain. With ``require_complete_labels``, a declared labels table
+    must name every value with a non-empty string.
     """
     if raw_section:
         _reject_unknown_keys(
@@ -1906,7 +1908,12 @@ def _parse_enumerated_domain(
         raise RigLoadError(
             f"{filename}: {section}.{values_key} must be a non-empty list of integers"
         )
-    labels = dict(raw_section[labels_key]) if labels_key in raw_section else None
+    labels = None
+    if labels_key in raw_section:
+        raw_labels = raw_section[labels_key]
+        if require_complete_labels and not isinstance(raw_labels, dict):
+            raise RigLoadError(f"{filename}: {section}.{labels_key} must be a table")
+        labels = dict(raw_labels)
     if labels is not None and values is None:
         raise RigLoadError(
             f"{filename}: {section}.{labels_key} declared without {section}.{values_key}"
@@ -1919,6 +1926,20 @@ def _parse_enumerated_domain(
                 f"{filename}: {section}.{labels_key} key {orphan_labels[0]!r} has no "
                 f"matching entry in {section}.{values_key} {sorted(values)}"
             )
+        if require_complete_labels:
+            missing_labels = sorted(declared - labels.keys())
+            if missing_labels:
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} missing entry for "
+                    f"{values_key} {missing_labels}"
+                )
+            if any(
+                not isinstance(label, str) or not label.strip()
+                for label in labels.values()
+            ):
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} values must be non-empty strings"
+                )
     return values, labels
 
 
@@ -4103,10 +4124,16 @@ def load_rig(path: Path) -> RigConfig:
     # generalizing the [agc]-style fail-loud pattern the way break_in/
     # notch/ssb_tx_bw/filter_shape above already did (MOR-1534).
     scan_type_values, scan_type_labels = _parse_enumerated_domain(
-        filename, "[scan_types]", data.get("scan_types", {})
+        filename,
+        "[scan_types]",
+        data.get("scan_types", {}),
+        require_complete_labels=True,
     )
     scan_resume_values, scan_resume_labels = _parse_enumerated_domain(
-        filename, "[scan_resume]", data.get("scan_resume", {})
+        filename,
+        "[scan_resume]",
+        data.get("scan_resume", {}),
+        require_complete_labels=True,
     )
 
     # Parse [data_mode] (optional)
