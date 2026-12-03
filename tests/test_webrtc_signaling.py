@@ -15,12 +15,17 @@ patched here without installing the ``[webrtc]`` extra.
 
 from __future__ import annotations
 
+import asyncio
+import builtins
 import json
-from unittest.mock import patch
+import threading
+from types import ModuleType
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.transport.webrtc import webrtc_available
 
 
 # ---------------------------------------------------------------------------
@@ -158,3 +163,76 @@ class TestCapabilitiesWebrtcBlock:
         _, body = _parse_response(writer)
         assert body["webrtc"]["available"] is True
         assert body["webrtc"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "aiortc_available", [True, False], ids=["installed", "missing"]
+)
+async def test_first_capabilities_uses_startup_webrtc_probe(
+    monkeypatch: pytest.MonkeyPatch, aiortc_available: bool
+) -> None:
+    server = WebServer(
+        None,
+        WebConfig(host="127.0.0.1", port=0, discovery=False, radio_model="IC-7610"),
+    )
+    loop_thread = threading.get_ident()
+    real_import = builtins.__import__
+    imports: list[str] = []
+    listener = Mock(spec=asyncio.Server)
+    listener.sockets = [Mock()]
+    listener.sockets[0].getsockname.return_value = ("127.0.0.1", 8080)
+    start_listener = AsyncMock(return_value=listener)
+
+    def track_import(name: str, *args, **kwargs):
+        if name in {"aiortc", "av"}:
+            assert not start_listener.await_count
+            assert threading.get_ident() != loop_thread
+            imports.append(name)
+            if not aiortc_available:
+                raise ModuleNotFoundError(name=name)
+            if name == "aiortc":
+                builtins.__import__("av")
+            return ModuleType(name)
+        return real_import(name, *args, **kwargs)
+
+    webrtc_available.cache_clear()
+    monkeypatch.setattr(builtins, "__import__", track_import)
+    monkeypatch.setattr(asyncio, "start_server", start_listener)
+    try:
+        async with server:
+            expected_imports = ["aiortc", "av"] if aiortc_available else ["aiortc"]
+            assert imports == expected_imports
+            writer = _FakeWriter()
+            await server._handle_http(writer, "GET", "/api/v1/capabilities")
+            status, body = _parse_response(writer)
+            assert status == 200
+            assert body["webrtc"]["available"] is aiortc_available
+            assert imports == expected_imports
+    finally:
+        webrtc_available.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_station_probes_webrtc_before_bundled_rigctld_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.cli import _build_parser, _cmd_web
+    from rigplane.core.radio_protocol import Radio
+
+    probe = Mock(return_value=False)
+
+    async def start_rigctld() -> None:
+        probe.assert_called_once_with()
+
+    monkeypatch.setattr("rigplane.web.transport.webrtc.webrtc_available", probe)
+    monkeypatch.setattr("rigplane.cli._detect_loopback_hint", lambda: None)
+    with (
+        patch("rigplane.web.server.WebServer", autospec=True),
+        patch("rigplane.rigctld.server.RigctldServer") as rigctld,
+    ):
+        rigctld.return_value.start = AsyncMock(side_effect=start_rigctld)
+        rigctld.return_value.stop = AsyncMock()
+        args = _build_parser().parse_args(["station", "--no-tci"])
+        assert await _cmd_web(AsyncMock(spec=Radio), args) == 0
+        rigctld.return_value.start.assert_awaited_once()
