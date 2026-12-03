@@ -149,6 +149,7 @@ from ..runtime.tx_interlock import (
 if TYPE_CHECKING:
     from ..radio_protocol import Radio
     from ..radio_state import RadioState
+    from ..runtime.radio import CoreRadio
 
 __all__ = [
     "RadioPoller",
@@ -622,8 +623,8 @@ class RadioPoller:
             if absolute:
                 acquisition = self._profile.state_acquisition
                 assert acquisition is not None
-                retention_age = coherence_window = (
-                    acquisition.default_policy.freshness_ttl_seconds
+                retention_age = coherence_window = cast(
+                    float, acquisition.default_policy.freshness_ttl_seconds
                 )
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
@@ -4120,7 +4121,9 @@ class RadioPoller:
             absolute = _absolute_vfo_frequency_readback(self._profile)
             states: tuple[tuple[RelativeVfoState, str], ...]
             if absolute:
-                await self._radio.get_freq(receiver=receiver, bypass_cache=True)
+                await cast("CoreRadio", self._radio).get_freq(
+                    receiver=receiver, bypass_cache=True
+                )
                 states = ()
             else:
                 if not isinstance(self._radio, RelativeVfoReadbackCapable):

@@ -2626,11 +2626,11 @@ class CivRuntime:
             if _absolute_vfo_frequency_readback(self._host._profile):
                 acquisition = self._host._profile.state_acquisition
                 assert acquisition is not None
-                policy = acquisition.default_policy
+                ttl = cast(float, acquisition.default_policy.freshness_ttl_seconds)
                 self._host._state_store.configure_relative_vfo_retention(
                     generation=self._host._state_store.provider_generation,
-                    max_age=policy.freshness_ttl_seconds,
-                    coherence_window=policy.freshness_ttl_seconds,
+                    max_age=ttl,
+                    coherence_window=ttl,
                     absolute_frequencies=True,
                 )
             observations, decoded = self._decode_state_frame(frame)
