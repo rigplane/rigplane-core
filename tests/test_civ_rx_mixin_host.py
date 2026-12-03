@@ -14,6 +14,7 @@ import pytest
 from rigplane.runtime._civ_rx import CivRuntime
 from rigplane.exceptions import ConnectionError
 from rigplane.core.state_store import StateStore
+from rigplane.profiles import resolve_radio_profile
 
 
 @dataclass
@@ -38,6 +39,7 @@ class _FakeCivHost:
     """Minimal host implementing just enough for targeted CivRuntime tests."""
 
     def __init__(self) -> None:
+        self._profile = resolve_radio_profile(model="IC-7300")
         self._civ_request_tracker = _DummyTracker()
         self._civ_epoch = self._civ_request_tracker.generation
         self._civ_transport = object()
