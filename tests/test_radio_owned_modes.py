@@ -492,8 +492,12 @@ async def test_simulator_modulation_never_identifies_hri(code: str) -> None:
         await radio.connect()
         fake.hold("MD0", code)
         name, _ = await radio.get_mode()
-        if code in ("0", "G", "J"):
+        # G and J are the codes the manual still marks unused; 0 is WFM
+        # since MOR-5170, so it reads back as a mode like H and I do.
+        if code in ("G", "J"):
             assert name == "UNKNOWN"
+        else:
+            assert name == {"H": "C4FM-DN", "I": "C4FM-VW", "0": "WFM"}[code]
         (state,) = radio._mode_write_evidence.project()
         assert state.activity == "unknown"
         assert state.certainty is None

@@ -79,7 +79,16 @@ _LONG_CIV_SILENCE_S = 20.0
 
 @pytest.fixture
 async def sim() -> AsyncGenerator[MockIcomRadio]:
-    server = MockIcomRadio(single_owner=True, keepalive_hold_s=0.5)
+    # MOR-5272: the hold must dwarf the client's 0.5 s ping period. At the
+    # simulator default (0.5 s, also the fixture's old value) any loop stall
+    # past one ping lets ``_expire_hold`` retire the token epoch a second
+    # time right after the re-login; the client (blind 60 s renewals, CI-V
+    # still flowing) stays CONNECTED with a stale token and ``_ride_out``
+    # never sees ``radio._token == sim.token``. The recorded real IC-7610
+    # holds 83.4-85.9 s (docs/internals/sim-serve-contract.md); none of
+    # these scenarios tests expiry, so 30 s (as the long-silence test below
+    # already uses) keeps the intent with margin.
+    server = MockIcomRadio(single_owner=True, keepalive_hold_s=30.0)
     await server.start()
     yield server
     await server.stop()

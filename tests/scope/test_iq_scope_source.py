@@ -61,6 +61,8 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
         provider.pump(1)
         source.producer.process_pending()
         assert frames[-1].coverage == Coverage(22_064_000, 22_112_000)
+        assert frames[-1].db_floor < 0
+        assert frames[-1].db_per_pixel is not None and frames[-1].db_per_pixel > 0
         assert (
             abs(np.argmax(np.frombuffer(frames[-1].pixels, dtype=np.uint8)) - peak) <= 1
         )

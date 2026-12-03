@@ -79,8 +79,8 @@ env:
   # down are literal; the pins in .github/scripts/quick-path-filters.test.py
   # tie each list to its constant, and the quick-v2 observer pins the leg
   # names they produce.
-  QUICK_PYTHON_SHARDS: "4"
-  QUICK_FRONTEND_E2E_LEGS: "visual guards journey-1 journey-2 journey-3"
+  QUICK_PYTHON_SHARDS: "7"
+  QUICK_FRONTEND_E2E_LEGS: "visual journey-1 journey-2 journey-3"
   # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
   # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
   # tests after 22m32s). Every journey-N leg shifts all journey server ports
@@ -91,7 +91,7 @@ env:
 
 jobs:
   classify:
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     outputs:
       core: ${{ steps.paths.outputs.core }}
       frontend: ${{ steps.paths.outputs.frontend }}
@@ -249,9 +249,9 @@ jobs:
           npm run lint
           npm run i18n:check
           npm run check
-          # Several quick jobs share one CI host; uncapped workers
-          # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          npx vitest run --maxWorkers=4
+          # The worker pool lives in frontend/vite.config.ts (vitest.workers.ts,
+          # MOR-2830/MOR-5212): every workflow gets the same CI cap, so no flag here.
+          npx vitest run
           npm run build
           rm -f ../src/rigplane/web/static
           mkdir -p ../src/rigplane/web/static
@@ -281,15 +281,15 @@ jobs:
   # parallel matrix legs on the same build pool. Every leg repeats its own
   # npm ci + build + browser provisioning: the groups that serve pages need
   # frontend/dist (the i18n preview, the FTX-1 RIT and journey fake servers),
-  # and there is no artifact hand-off between jobs. The guards and journey
-  # legs additionally install uv + Python 3.11 + `uv sync --all-extras`
+  # and there is no artifact hand-off between jobs. All legs also install
+  # uv + Python 3.11 + `uv sync --all-extras`
   # because their Playwright configs start Python web servers through
   # `uv run`. Deliberately no `name:` template: GitHub names the legs
   # `quick-frontend-e2e (<leg>)`, and a job-level skip collapses the matrix
   # to ONE entry named `quick-frontend-e2e` (verified for Pro's skipped
   # pytest matrix); the quick-v2 observer accepts both shapes. The leg ports
   # are pairwise distinct so parallel legs on one CI host (MOR-2830) cannot
-  # collide: visual 4173/5199, guards 5599/5601/18765, journey (MOR-4685)
+  # collide: visual 4173/5199/5599/5601/18765, journey (MOR-4685)
   # every port shifted by (shard - 1) * 4000 from the 18766..22346 base
   # range (webServers 18766/18767 and the per-spec fakes alike).
   quick-frontend-e2e:
@@ -306,7 +306,7 @@ jobs:
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false) &&
       needs.classify.outputs.frontend == 'true'
-    # The guards and journey legs request the arch-neutral build set (owner
+    # The journey legs request the arch-neutral build set (owner
     # direction 2026-11-20: any runner takes any test; both build pools carry
     # self-hosted,Linux,build). The visual leg alone keeps an architecture
     # pin: its pixel comparisons (i18n visual smoke, fixture-harness capture)
@@ -320,11 +320,11 @@ jobs:
     # the visual leg waited 19 minutes while the queue-arm64 slots sat idle
     # (CiJobQueuedTooLong, 2026-11-25). No arch-neutral job carries
     # queue-arm64, so the leg always finds an ARM64 slot there.
-    # Guards and journey legs: merge groups request the reserved queue lane
+    # Journey legs: merge groups request the reserved queue lane
     # [self-hosted, Linux, queue]; pull-request runs keep the build pool.
     # runs-on-allowlist: matrix- and event-conditional pool — visual
     # [self-hosted, Linux, ARM64, queue-arm64] (arm64 pixel baselines);
-    # guards/journey: merge_group [self-hosted, Linux, queue], other events
+    # journey: merge_group [self-hosted, Linux, queue], other events
     # [self-hosted, Linux, build].
     runs-on: ${{ matrix.group == 'visual' && fromJSON('["self-hosted", "Linux", "ARM64", "queue-arm64"]') || (github.event_name == 'merge_group' && fromJSON('["self-hosted", "Linux", "queue"]') || fromJSON('["self-hosted", "Linux", "build"]')) }}
     # stopgap (MOR-4685): lower back to 25 when the journey shards (#4768, #4773) are merged
@@ -335,7 +335,8 @@ jobs:
         # Pinned equal to env.QUICK_FRONTEND_E2E_LEGS by
         # quick-path-filters.test.py; the journey-N suffixes are pinned to
         # env.QUICK_JOURNEY_SHARDS by the same test.
-        group: [visual, guards, journey-1, journey-2, journey-3]
+        # CI audit MOR-5301: fold guards into visual, saving ~350 runner-min/day.
+        group: [visual, journey-1, journey-2, journey-3]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
@@ -353,7 +354,6 @@ jobs:
           fetch-depth: 2
 
       - name: Install uv
-        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         uses: astral-sh/setup-uv@v8.1.0
         with:
           enable-cache: true
@@ -362,11 +362,9 @@ jobs:
             uv.lock
 
       - name: Set up Python 3.11
-        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         run: uv python install 3.11
 
       - name: Install dependencies
-        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         # --all-extras, same rationale as quick-python-tests: the fake web
         # servers import the full rigplane package set.
         run: uv sync --all-extras
@@ -436,7 +434,7 @@ jobs:
       # frontend path filter as the rest of this job. Runs after the browser
       # provisioning step so the already-provisioned Chromium serves it too.
       - name: Frontend placeholder-guard page scan (MOR-2677)
-        if: matrix.group == 'guards'
+        if: matrix.group == 'visual'
         working-directory: frontend
         run: npm run test:e2e:placeholder-guard
 
@@ -445,7 +443,7 @@ jobs:
       # already-provisioned Chromium as the placeholder-guard scan above; the
       # unrelated harness-reach matrix in the same directory stays unwired.
       - name: Frontend page-chrome inset geometry (MOR-3845)
-        if: matrix.group == 'guards'
+        if: matrix.group == 'visual'
         working-directory: frontend
         run: npm run test:e2e:chrome-top-inset
 
@@ -454,7 +452,7 @@ jobs:
       # Playwright config starts through `uv run`. Serves the frontend/dist
       # built above. Blocking.
       - name: Frontend FTX-1 RIT fake-server E2E
-        if: matrix.group == 'guards'
+        if: matrix.group == 'visual'
         working-directory: frontend
         continue-on-error: false
         env:
@@ -462,7 +460,7 @@ jobs:
         run: npx playwright test --project ftx1-rit
 
       - name: Upload FTX-1 RIT E2E report on failure
-        if: failure() && matrix.group == 'guards'
+        if: failure() && matrix.group == 'visual'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
@@ -698,7 +696,7 @@ jobs:
   # the same PYTHONPATH the worker diagnostics ride). Only the core route
   # selects it: a ci-only change still runs quick-python's control tests but
   # not the suite, and the web subset stays in quick-python. Deliberately no
-  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(4)`,
+  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(7)`,
   # and a job-level skip collapses the matrix to ONE entry named
   # `quick-python-tests`; the quick-v2 observer accepts both shapes.
   quick-python-tests:
@@ -728,7 +726,7 @@ jobs:
       matrix:
         # Pinned equal to env.QUICK_PYTHON_SHARDS by
         # quick-path-filters.test.py.
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
@@ -779,6 +777,9 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/.github/scripts
           RIGPLANE_WORKER_DIAG_DIR: ${{ runner.temp }}/pytest-worker-diagnostics
+          # MOR-4924: the durable failures file, next to the tee'd terminal
+          # summary and the junit XML below; the upload step ships all three.
+          RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt
           SHARD: ${{ matrix.shard }}
         run: |
           # Without pipefail the pipe's exit status is tee's (always 0), so
@@ -787,7 +788,12 @@ jobs:
           # pytest's code so failing tests fail the step.
           # Several quick jobs share one CI host; uncapped workers
           # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
+          # MOR-4924: -p pytest_junit_durable records every failed test id
+          # to RIGPLANE_FAILURES_FILE as it happens and, on SIGTERM, flushes
+          # a partial junit XML to the --junitxml path naming the failures so
+          # far -- so a killed or timed-out shard still leaves the names
+          # behind. The full XML lands at session end on a clean finish.
+          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -p pytest_junit_durable --junitxml="pytest-junit-$SHARD.xml" -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
             | tee pytest-output.txt
           rc=${PIPESTATUS[0]}
           exit "$rc"
@@ -796,6 +802,29 @@ jobs:
         if: always() && needs.classify.outputs.core == 'true'
         continue-on-error: true
         run: uv run --no-sync python .github/scripts/pytest_worker_diagnostics.py --finalize "${{ runner.temp }}/pytest-worker-diagnostics" || true
+
+      # MOR-4924: the web UI truncates a long step log, so a red shard (or a
+      # shard killed by the job timeout, when `failure()` is false and the
+      # diagnostics upload below is skipped) needs an artifact naming its
+      # failures. The Run tests step already tees the terminal summary into
+      # pytest-output.txt; pytest writes the full junit XML at session end
+      # (the durable plugin flushes a partial one on SIGTERM); the failures
+      # file lists every failed test id incrementally. Uploaded
+      # unconditionally: these are small text logs (unlike the diagnostics).
+      - name: Upload shard pytest output
+        if: always() && needs.classify.outputs.core == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-pytest-output-${{ matrix.shard }}
+          path: |
+            pytest-output.txt
+            pytest-junit-*.xml
+            pytest-failures-*.txt
+          if-no-files-found: ignore
+          # MOR-4718 (owner rule: do not store big artifacts in GitHub): a
+          # shard's failure record is kept for one day.
+          retention-days: 1
 
       - name: Upload worker diagnostics
         if: failure() && needs.classify.outputs.core == 'true'
@@ -832,7 +861,7 @@ jobs:
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false)
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     steps:
       - name: Summarize quick-check selection

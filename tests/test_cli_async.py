@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import wave
 from argparse import Namespace
 from collections.abc import Callable
@@ -939,7 +940,6 @@ import rigplane.cli._instance_guard as instance_guard
 
 JOURNAL = sys.argv[1]
 LOCK_DIR = pathlib.Path(sys.argv[2])
-WIDEN = float(sys.argv[3]) if len(sys.argv) > 3 else None
 
 # The single-instance guard's lock directory is per computer, so every child
 # of every worker would share one lock for ``--host 127.0.0.1``. Each child
@@ -974,17 +974,22 @@ class FakeRadio:
 
 cli.create_radio = lambda config: FakeRadio()
 
-if WIDEN is not None:  # widen the arm-to-key window so a signal lands inside it
+if len(sys.argv) > 3:
     import contextlib
-    import time
 
+    from rigplane.testing.timing import wait_until
+
+    go = pathlib.Path(sys.argv[3])
+    budget_s = float(sys.argv[4])
     armed = cli._armed_for_ptt_hold
 
     @contextlib.contextmanager
     def slow_arm():
         with armed() as arm:
             note("armed")
-            time.sleep(WIDEN)
+            wait_until(
+                go.exists, timeout=budget_s, description="the parent releasing the arm-to-key window"
+            )
             yield arm
 
     cli._armed_for_ptt_hold = slow_arm
@@ -1001,10 +1006,80 @@ cli.main()
 _SIGNAL_CHILD_BUDGET_S = 120
 
 
+def _hung_child_triage(
+    *, signum_name: str | None, journal_before: str, journal_after: str
+) -> str:
+    """One triage line saying what the journal proves about a hung child.
+
+    A real-signal child that outlives its budget either never ran its
+    handler during the budget (the signal sits pending; the child unkeys
+    only once the stack request lets it run) or had already journalled the
+    unkey before the stack request and is still alive. The journal is read
+    twice — before the SIGUSR2 stack request and after — because one read
+    cannot tell the two apart: ``note()`` flushes every line, so ``key`` /
+    ``unkey`` are visible even when the child is descheduled right after
+    writing them. ``faulthandler`` prints thread frames only: it names no
+    task/future, and a hold parked in the wait looks like any other park
+    under ``_run``. So when the unkey predates the stack request the line
+    says only what holds (the hold path has no await after the unkey) and
+    that this evidence alone cannot tell a genuine post-unkey stall from a
+    starved or stopped child. Pure (no I/O, no clock) so it is
+    unit-tested directly (MOR-4941: SIGHUP outlived its budget once with
+    key+unkey already journalled — the lines below are what that
+    recurrence must carry).
+    """
+    before, after = journal_before.split(), journal_after.split()
+    if signum_name is None:
+        if "key" in after:
+            return (
+                "triage: the child keyed but never reached the hold's "
+                f"handshake (journal shows {journal_after!r}); the signal "
+                "was never sent — read the SIGUSR2 dump above for where "
+                "the child stands"
+            )
+        if "armed" in after:
+            return (
+                "triage: the child was still in the widened arm-to-key window "
+                "(journal shows 'armed', no key yet); the signal was never sent"
+            )
+        return (
+            "triage: the child never reached the hold (no 'armed'/key lines); "
+            "the signal was never sent — interpreter/CLI start starved"
+        )
+    if after == ["key", "unkey"] and before != ["key", "unkey"]:
+        return (
+            f"triage: the child did not run {signum_name} during the budget "
+            "(no unkey before the stack request, key+unkey after): it unkeyed "
+            "only once the stack request let it run. Not a post-unkey park; "
+            "the runner did not schedule the child"
+        )
+    if after == ["key", "unkey"]:
+        return (
+            "triage: the unkey was already journalled before the stack "
+            "request, yet the child is still alive. The hold path has no "
+            "await after the unkey, so this is inconsistent with it — but "
+            "this reading cannot tell a genuine post-unkey stall from a "
+            "starved or stopped child. Read the SIGUSR2 dump above for where "
+            "the child stands (thread frames only; it names no task/future)"
+        )
+    if after == ["key"]:
+        return (
+            f"triage: the child never processed {signum_name} (keyed, no "
+            "unkey even after the stack request): it got no CPU after the "
+            "handshake, so the signal sits pending — a saturated runner, "
+            "not a product hang; read the SIGUSR2 dump above for where the "
+            "child stands (thread frames only)"
+        )
+    return (
+        f"triage: unexpected journal {journal_after!r} after {signum_name}; "
+        "read the SIGUSR2 dump above"
+    )
+
+
 def _signal_a_real_ptt_hold(
     tmp_path,
     signum: signal.Signals,
-    widen: float | None = None,
+    pause_before_key: bool = False,
     *,
     child_source: str = _PTT_SIGNAL_CHILD,
     budget_s: float = _SIGNAL_CHILD_BUDGET_S,
@@ -1021,9 +1096,11 @@ def _signal_a_real_ptt_hold(
     child = tmp_path / "child.py"
     child.write_text(child_source)
     journal, err_path = tmp_path / "journal.txt", tmp_path / "err.txt"
+    go = tmp_path / "go"
     journal.write_text("")
     argv = [sys.executable, str(child), str(journal), str(tmp_path / "locks")]
-    argv += [] if widen is None else [str(widen)]
+    if pause_before_key:
+        argv += [str(go), str(budget_s)]
     with err_path.open("w") as err_fh:
         proc = subprocess.Popen(
             argv,
@@ -1033,20 +1110,24 @@ def _signal_a_real_ptt_hold(
             env={**os.environ, "PYTHONUNBUFFERED": "1", "ICOM_DEBUG": "0"},
         )
 
-        def _hung(what: str) -> AssertionError:
-            # Stacks first, while the child is still alive to print them.
+        def _hung(what: str, *, signum_name: str | None) -> AssertionError:
+            # Read the journal before the stack request as well as after:
+            # one read cannot tell a handler starved for the whole budget
+            # (unkey appears only after SIGUSR2 lets the child run) from an
+            # unkey that predates it. Stacks first, while the child is still
+            # alive to print them. Give it the full window to log an unkey.
+            journal_before = journal.read_text()
             proc.send_signal(signal.SIGUSR2)
-            logged = err_path.stat().st_size if err_path.exists() else 0
-            with contextlib.suppress(AssertionError):
-                wait_until(
-                    lambda: err_path.exists() and err_path.stat().st_size > logged,
-                    timeout=0.5,
-                    description="the child's stacks",
-                    interval=0.05,
-                )
+            time.sleep(0.5)
+            journal_after = journal.read_text()
             return AssertionError(
                 f"child {what}; stderr:\n{err_path.read_text()}\n"
-                f"journal: {journal.read_text()!r}"
+                f"journal: {journal_after!r}\n"
+                + _hung_child_triage(
+                    signum_name=signum_name,
+                    journal_before=journal_before,
+                    journal_after=journal_after,
+                )
             )
 
         try:
@@ -1055,7 +1136,7 @@ def _signal_a_real_ptt_hold(
             # and the journal's "armed" line once they are owned but before
             # the key.
             def _reached() -> bool:
-                if widen is not None:
+                if pause_before_key:
                     return "armed" in journal.read_text()
                 return "Ctrl-C" in err_path.read_text()
 
@@ -1079,17 +1160,25 @@ def _signal_a_real_ptt_hold(
             except _ExitedEarly:
                 raise
             except AssertionError:
-                raise _hung(f"never reached the hold within {budget_s:g} s") from None
+                raise _hung(
+                    f"never reached the hold within {budget_s:g} s",
+                    signum_name=None,
+                ) from None
             if before_signal is not None:
                 before_signal()
             proc.send_signal(signum)
+            if pause_before_key:
+                go.touch()
             # PYTHONUNBUFFERED above is load bearing: ``main()`` ends in
             # ``os._exit``, which flushes no stdio, so a piped stdout is lost
             # without it. Pre-existing and not specific to ``ptt``.
             try:
                 out, _ = proc.communicate(timeout=budget_s)
             except subprocess.TimeoutExpired:
-                raise _hung(f"still alive {budget_s:g} s after {signum.name}") from None
+                raise _hung(
+                    f"still alive {budget_s:g} s after {signum.name}",
+                    signum_name=signum.name,
+                ) from None
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1114,10 +1203,9 @@ def test_a_real_signal_unkeys_the_rig(signum, tmp_path) -> None:
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_a_signal_before_the_key_leaves_the_rig_unkeyed(signum, tmp_path) -> None:
-    # The window between owning the signals and issuing the key is real, and
-    # in it the process is interruptible while the rig is not yet keyed. It is
-    # widened here because unwidened it is too short to hit on purpose — and a
-    # rig keyed by a process on its way out is what the ordering prevents.
+    # The parent holds the child between owning the signals and issuing the key.
+    # It releases the child after sending the signal so the CLI can either
+    # skip the key or expose a regression in the journal.
     #
     # All three signals, because SIGINT alone cannot tell arming-first from
     # arming-after-the-key: unhandled, it raises KeyboardInterrupt, which
@@ -1125,7 +1213,7 @@ def test_a_signal_before_the_key_leaves_the_rig_unkeyed(signum, tmp_path) -> Non
     # the same output, the same code. Unhandled SIGHUP kills the process and
     # unhandled SIGTERM lands in ``main()``'s handler, so only these two prove
     # the hold's handlers were already installed when the signal arrived.
-    rc, out, journal = _signal_a_real_ptt_hold(tmp_path, signum, widen=1.0)
+    rc, out, journal = _signal_a_real_ptt_hold(tmp_path, signum, pause_before_key=True)
 
     assert journal == ["armed"]  # it never keyed, so there was nothing to unkey
     assert out == []  # and it never announced a transmission
@@ -1252,6 +1340,57 @@ def test_a_child_that_ignores_the_signal_is_killed_and_reaped(
         for child in children:
             child.kill()
             child.wait()
+
+
+@pytest.mark.parametrize(
+    ("signum_name", "journal_before", "journal_after", "expect"),
+    [
+        # The signal was never sent: the child never reached the hold.
+        (None, "", "", "never reached the hold"),
+        (None, "armed\n", "armed\n", "arm-to-key window"),
+        # Keyed without reaching the handshake: not the arm window, and not
+        # "no key yet" either — the tokens decide.
+        (None, "key\n", "key\n", "never reached the hold's handshake"),
+        (None, "armed\nkey\n", "armed\nkey\n", "never reached the hold's handshake"),
+        # MOR-4941: SIGHUP outlived its 120 s budget with no unkey before the
+        # stack request and key+unkey after — the handler never ran during
+        # the budget; the child unkeyed only once SIGUSR2 let it run. Not a
+        # post-unkey park, and not a "genuine" hang.
+        ("SIGHUP", "key\n", "key\nunkey\n", "did not run SIGHUP during the budget"),
+        ("SIGHUP", "key\n", "key\nunkey\n", "Not a post-unkey park"),
+        ("SIGTERM", "key\n", "key\nunkey\n", "did not schedule the child"),
+        ("SIGINT", "", "key\nunkey\n", "did not run SIGINT during the budget"),
+        # Unkey already journalled before the stack request, child still
+        # alive: inconsistent with the hold path (no await after the unkey),
+        # but this reading cannot tell a genuine post-unkey stall from a
+        # starved or stopped child — the message must say so, and must not
+        # claim the dump names a task/future.
+        ("SIGHUP", "key\nunkey\n", "key\nunkey\n", "no await after the unkey"),
+        ("SIGHUP", "key\nunkey\n", "key\nunkey\n", "cannot tell"),
+        ("SIGTERM", "key\nunkey\n", "key\nunkey\n", "starved or stopped child"),
+        ("SIGINT", "key\nunkey\n", "key\nunkey\n", "thread frames only"),
+        # Keyed but no unkey even after the stack request: the signal is
+        # still pending, the child never got CPU after the handshake — a
+        # saturated runner, not a product hang.
+        ("SIGHUP", "key\n", "key\n", "never processed SIGHUP"),
+        ("SIGTERM", "key\n", "key\n", "saturated runner"),
+        ("SIGINT", "key\n", "key\n", "thread frames only"),
+        # Anything else is unexpected and must say so.
+        ("SIGHUP", "armed\n", "armed\n", "unexpected journal"),
+        ("SIGHUP", "", "", "unexpected journal"),
+    ],
+)
+def test_hung_child_triage_names_what_the_journal_proves(
+    signum_name, journal_before, journal_after, expect
+) -> None:
+    # Pure function: no subprocess, no clock, no sleeps — fully deterministic.
+    # Fails without the triage (NameError); the real-signal failure message
+    # carries the line via ``_hung``.
+    assert expect in _hung_child_triage(
+        signum_name=signum_name,
+        journal_before=journal_before,
+        journal_after=journal_after,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1631,7 +1770,7 @@ class TestRunErrorHandling:
         assert data["default_channels"] == 2
 
     @pytest.mark.asyncio
-    async def test_run_audio_caps_with_stats_connects(self, capsys) -> None:
+    async def test_run_audio_caps_with_stats_connects(self, capsys, monkeypatch) -> None:
         args = Namespace(
             host="192.168.1.100",
             control_port=50001,
@@ -1670,9 +1809,9 @@ class TestRunErrorHandling:
         radio.stop_audio_rx_opus = AsyncMock()
         _add_capability_protocols(radio)
         radio.get_audio_stats = AsyncMock(return_value=runtime_stats)
+        VirtualClock().scope_to(monkeypatch, cli_module)
         with patch("rigplane.cli.create_radio", return_value=radio) as mock_create:
-            with patch("rigplane.cli.asyncio.sleep", new=AsyncMock()):
-                rc = await _run(args)
+            rc = await _run(args)
         assert rc == 0
         mock_create.assert_called_once()
         radio.start_audio_rx_opus.assert_awaited_once()
@@ -1709,9 +1848,10 @@ class TestRunErrorHandling:
     async def test_run_reports_unsupported_serial_model_cleanly(self, capsys) -> None:
         """create_radio's own ValueError reaches the user as `Error: ...`, not a traceback.
 
-        X6100 has a rig profile (so _resolve_model accepts --model X6100 and
+        TX-500 has a rig profile (so _resolve_model accepts --model TX-500 and
         _build_backend_config returns), but backends.factory.create_radio has no
         serial route for it and raises; that raise used to escape _run uncaught.
+        (MOR-4801 routed the X6100, so TX-500 carries this coverage now.)
         """
         args = Namespace(
             backend="serial",
@@ -1723,7 +1863,7 @@ class TestRunErrorHandling:
             user="",
             password="",
             timeout=0.1,
-            model="X6100",
+            model="TX-500",
             radio_addr=None,
             rx_device=None,
             tx_device=None,
@@ -1733,7 +1873,7 @@ class TestRunErrorHandling:
         rc = await _run(args)
         assert rc == 1
         err = capsys.readouterr().err
-        assert err.startswith("Error: Unsupported serial model 'X6100'")
+        assert err.startswith("Error: Unsupported serial model 'TX-500'")
         assert "Traceback" not in err
 
     @pytest.mark.asyncio

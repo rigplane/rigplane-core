@@ -23,4 +23,19 @@ export const FAULT_REASON_CODES = [
   'tx-permit-not-allowed', 'tx-target-unknown', 'ptt-not-off',
   'ptt-not-authoritative', 'no-confirmed-ptt-off', 'authority-epoch-mismatch',
 ] as const;
+
+/**
+ * MOR-4978 — the informational completed-cut fault code.
+ *
+ * A TOT cut that drained cleanly lands in `lastError` as `tot_expired`,
+ * but it is NOT a blocking fault: the over is over, the release is
+ * settled, and a new key is admitted at once. Every surface that
+ * classifies fault codes (the badge, the recovery note, the key-blocked
+ * hint, the narrow layout) reads this ONE predicate — never a second
+ * `=== 'tot_expired'` table elsewhere.
+ */
+export const COMPLETED_CUT_FAULT = 'tot_expired';
+/** True for a fault that reports a completed cut rather than a blocking fault. */
+export const isCompletedCutFault = (fault: string | null | undefined): boolean =>
+  fault === COMPLETED_CUT_FAULT;
 export type FaultReasonCode = (typeof FAULT_REASON_CODES)[number];

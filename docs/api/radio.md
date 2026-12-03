@@ -91,10 +91,12 @@ finally:
 def connected(self) -> bool
 ```
 
-Whether the radio session is connected at transport level.
+Whether the radio session is connected over a healthy CI-V transport.
 
-`connected` does **not** guarantee CI-V stream freshness. Use `radio_ready` for
-operation readiness.
+`connected` is `False` unless the session state is connected, a CI-V transport
+exists, and the transport has not crossed the consecutive UDP-error threshold
+(transient errors alone do not flip it). It still does **not** guarantee CI-V
+stream freshness. Use `radio_ready` for operation readiness.
 
 ### `radio_ready`
 
@@ -317,8 +319,6 @@ async def get_swr_meter(self) -> int
 
 Read the raw SWR meter value (TX only). **Returns:** `int` (0–255)
 
-**Raises:** `TimeoutError` if not transmitting.
-
 ### `get_alc_meter()`
 
 ```python
@@ -326,8 +326,6 @@ async def get_alc_meter(self) -> int
 ```
 
 Read the ALC meter value (TX only). **Returns:** `int` (0–255)
-
-**Raises:** `TimeoutError` if not transmitting.
 
 ---
 
@@ -392,27 +390,37 @@ Swap MAIN and SUB, or copy MAIN to SUB. Both require a dual-receiver profile.
 async def set_split(self, on: bool) -> None
 ```
 
-Enable or disable split mode (TX on VFO B, RX on VFO A).
+Enable or disable split mode (CI-V `0x0F`). Which receiver or VFO transmits depends on the active profile's split routing (for example, `sub_receiver` on IC-7610, `main_unselected` on IC-9700, or the unselected VFO on single-RX A/B profiles).
 
 ---
 
 ## Attenuator & Preamp
 
-All attenuator and preamp methods use **Command29 framing** for dual-receiver
-radio compatibility (IC-7610). The `receiver` parameter defaults to `RECEIVER_MAIN` (0).
+Command29 framing is used only when the connected profile declares it
+(`profile.supports_cmd29(...)` per command); otherwise the same reads and
+writes go out as plain CI-V frames. The `receiver` parameter defaults to
+`RECEIVER_MAIN` (0).
 
 ### `get_attenuator_level()`
 
 ```python
-async def get_attenuator_level(self, receiver: int = RECEIVER_MAIN) -> int
+async def get_attenuator_level(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> int
 ```
 
-Read attenuator level in dB (0, 3, 6, ..., 45).
+Read attenuator level in dB. The legal values are the active profile's
+`[attenuator] values` (`attenuator_db_steps()` returns them): 0, 3, 6, …,
+45 dB on the IC-7610, while the IC-7300 declares a single 20 dB step (0 or
+20). With the default `strict=False`, a timeout or an empty reply returns
+the mirror value that an earlier successful read or `set_attenuator_level()`
+wrote for that receiver; if that mirror is still empty — no read or setter
+has run for the receiver — the call raises `CommandError` instead. With
+`strict=True` a timeout re-raises `TimeoutError` and an empty reply raises
+`CommandError`.
 
 ### `get_attenuator()`
 
 ```python
-async def get_attenuator(self, receiver: int = RECEIVER_MAIN) -> bool
+async def get_attenuator(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> bool
 ```
 
 Read attenuator state as boolean (compatibility wrapper).
@@ -447,10 +455,15 @@ attenuator values at all.
 ### `get_preamp()`
 
 ```python
-async def get_preamp(self, receiver: int = RECEIVER_MAIN) -> int
+async def get_preamp(self, receiver: int = RECEIVER_MAIN, *, strict: bool = False) -> int
 ```
 
-Read preamp level.
+Read preamp level (0=off, 1=PREAMP1, 2=PREAMP2; the profile's `[preamp]
+values` say which exist). With the default `strict=False`, a timeout or an
+empty reply returns the mirror value that an earlier successful read or
+`set_preamp()` wrote; if that mirror is still empty — no read or setter has
+run — the call raises `CommandError` instead. With `strict=True` a timeout
+re-raises `TimeoutError` and an empty reply raises `CommandError`.
 
 ### `set_preamp()`
 
@@ -481,7 +494,7 @@ Set the preamp level.
 async def send_cw_text(self, text: str) -> None
 ```
 
-Send CW text via the radio's built-in keyer. Long messages are automatically split into 30-character chunks.
+Send CW text via the radio's built-in keyer. Requests exceeding the profile's `cw_text.max_length` (or on profiles where `cw_text.supported` is false) are rejected before transmission; accepted Icom messages are split into 30-character protocol frames.
 
 ### `stop_cw_text()`
 
@@ -501,7 +514,7 @@ Stop CW sending in progress.
 async def power_control(self, on: bool) -> None
 ```
 
-Remote power on/off. Requires the radio to maintain network connectivity in standby.
+Remote power on/off (delegates to `set_powerstat()`). Requires an available control link (a live network connection for LAN or an open serial link for CI-V serial) and depends on the radio model's standby power-on support and settings.
 
 ---
 
@@ -559,7 +572,12 @@ async def enable_scope(
 ) -> None
 ```
 
-Enable scope display and data output on the radio. Sends CI-V `0x27 0x10 0x01` (scope on) and `0x27 0x11 0x01` (data output on).
+Acquire SDK scope demand through the shared acknowledged scope session.
+Both values of `output` request the scope display. With `output=True`, the SDK
+also requests waveform output and the default `VERIFY` policy waits up to
+`timeout` seconds for the first scope frame. With `output=False`, the SDK
+adds no waveform demand and skips frame verification. Other subscribers can
+still request waveform output.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -567,8 +585,8 @@ Enable scope display and data output on the radio. Sends CI-V `0x27 0x10 0x01` (
 | `policy` | `ScopeCompletionPolicy \| str` | `VERIFY` | Completion policy (strict, fast, verify) |
 | `timeout` | `float` | `5.0` | Verification timeout in seconds |
 
-**Raises:** `CommandError` if the radio rejects the command (strict policy);
-`TimeoutError` if verification times out (verify policy).
+**Raises:** `TimeoutError` if frame verification times out with `output=True`
+and the `VERIFY` policy.
 
 ### `disable_scope()`
 
@@ -578,9 +596,9 @@ async def disable_scope(
 ) -> None
 ```
 
-Disable scope data output. Sends CI-V `0x27 0x11 0x00`.
-
-**Raises:** `CommandError` if the radio rejects the command.
+Release the SDK's scope demand. The shared session continues to serve any
+remaining subscribers, such as the Web UI. It restores the pre-session
+settings after the last subscriber leaves and the session can reconcile.
 
 ### `ScopeFrame`
 
@@ -594,7 +612,7 @@ from rigplane.scope import ScopeFrame
 | `mode` | `int` | 0=center, 1=fixed, 2=scroll-C, 3=scroll-F |
 | `start_freq_hz` | `int` | Lower edge frequency in Hz |
 | `end_freq_hz` | `int` | Upper edge frequency in Hz |
-| `pixels` | `bytes` | Amplitude values, each 0x00–0xA0 (0–160) |
+| `pixels` | `bytes` | Amplitude values as the radio sent them: raw bytes joined without scaling or clamping. Full scale is profile-dependent (`[spectrum] amp_max` — 200 on the IC-7610, 160 on the other Icom profiles that declare it), so do not assume 0–160. See [ScopeFrame](scope.md#scopeframe). |
 | `out_of_range` | `bool` | True if scope data is out of range |
 
 **Note:** In center mode, `start_freq_hz` and `end_freq_hz` are already expanded from center ± half-span to actual edge frequencies.
@@ -613,6 +631,7 @@ async def send_civ(
     wait_response: bool = True,
     priority: Priority = Priority.NORMAL,
     wait_dispatch: bool = True,
+    is_current: Callable[[], bool] | None = None,
 ) -> CivFrame | None
 ```
 
@@ -623,10 +642,13 @@ Send an arbitrary CI-V command through the active backend transport.
 | `command` | `int` | CI-V command byte |
 | `sub` | `int \| None` | Optional sub-command byte |
 | `data` | `bytes \| None` | Optional payload data |
-| `wait_response` | `bool` | When `True`, wait for and return the parsed response frame. When `False`, send the frame without registering a response waiter. |
+| `wait_response` | `bool` | When `True`, wait for and return the parsed response frame (unless `wait_dispatch=False` on the commander queue path, which returns `None` after enqueueing). When `False`, send the frame without registering a response waiter. |
+| `priority` | `Priority` | Commander lane priority, `NORMAL` by default; background pollers pass `Priority.BACKGROUND`. |
+| `wait_dispatch` | `bool` | On the commander queue path, when `False`, return `None` right after enqueueing instead of awaiting dispatch, response frames, or worker errors (a capped `Priority.BACKGROUND` enqueue can still raise `BackgroundSendDropped`). When no commander is present, dispatch is awaited directly regardless of `wait_dispatch`. |
+| `is_current` | `Callable[[], bool] \| None` | Optional request-currency predicate, checked before the frame goes on the wire (pre-wire refusal raises `StaleBeforeWireError` without sending) and again after submission and while waiting for the reply (post-wire staleness raises `ConnectionError`). |
 
-**Returns:** `CivFrame` with the radio's response when `wait_response=True`;
-`None` when `wait_response=False`.
+**Returns:** `CivFrame` with the radio's response when `wait_response=True` (unless `wait_dispatch=False` on the commander queue path);
+`None` when `wait_response=False` or when `wait_dispatch=False` on the commander queue path.
 
 Use `wait_response=False` for fire-and-forget writes where a later response is
 not needed. Use `send_civ_transaction()` when the caller needs explicit

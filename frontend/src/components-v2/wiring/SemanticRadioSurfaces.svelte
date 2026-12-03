@@ -31,6 +31,7 @@
 
 <script lang="ts">
   import { onDestroy, untrack, type Snippet } from 'svelte';
+  import { getReceiveBandPlanSegments } from '$lib/stores/band-plan-region.svelte';
   import type {
     InstrumentComposition,
     InstrumentVfoAppearance,
@@ -145,7 +146,7 @@
   import type {
     VfoOperationCallbacks, VfoOperationProjectionInput,
   } from '../../semantic/vfo-operation-projection';
-  import { keyBlockedReasons } from '../../semantic/rx-tx-surface';
+  import { faultMessage, isCompletedCutFault, keyBlockedReasons } from '../../semantic/rx-tx-surface';
   import VfoSurface, { type VfoSelection } from '../../semantic/VfoSurface.svelte';
   import SemanticControlPanel from '../layout/SemanticControlPanel.svelte';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
@@ -1573,6 +1574,7 @@
   // only comparable inside one provider generation and receiver stream.
   let pbtObservationFloors = $state(new Map<string, number>());
   let view = $state<RadioViewModel | null>(null);
+  const receiveBandSegments = $derived(getReceiveBandPlanSegments());
   const readControlSession = 'controlSession' in runtime ? () => runtime.controlSession : undefined;
   const subscribeControlSession = 'subscribeControlSession' in runtime ? runtime.subscribeControlSession : undefined;
   let controlSession = $state(readControlSession?.() ?? { state: 'disconnected' as const, epoch: -1 });
@@ -2030,6 +2032,7 @@
     {#if view}
       <VfoSurface
         viewModel={view}
+        {receiveBandSegments}
         {appearance}
         showVfoList={false}
         operationInput={vfoOperationInput ?? undefined}
@@ -2213,6 +2216,7 @@
             -->
             <VfoSurface
               viewModel={sliced}
+              {receiveBandSegments}
               selectionPoolSize={view.vfos.length}
               showRadioWideFacts={false}
               {groupLabel}
@@ -2268,6 +2272,7 @@
       {@const mountedView = view}
       <VfoSurface
         viewModel={mountedView}
+        {receiveBandSegments}
         {appearance}
         {vfoTiles}
         operationInput={vfoOperationInput ?? undefined}
@@ -2317,10 +2322,20 @@
   <!-- Server failure stays visible beside every RX/TX presentation. -->
   {#snippet txFaultRecovery()}
     {#if txState.phase === 'failed'}
+      <!-- MOR-4978 round 4: a drained TOT cut is a completed, clean release,
+           not pending recovery — the recovery note must not claim otherwise
+           once the state is settled back in RX. The narrow layout (which has
+           no RX/TX fault line since MOR-2816) then shows the same operator
+           sentence as the TX panel, through `faultMessage`. -->
+      {@const settledCut = isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none'}
       <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
-        <p class="tx-fault-note" data-testid="tx-fault-reset-blocked" role="status">
-          TX recovery is pending on the server. Force Off remains available.
-        </p>
+        {#if settledCut}
+          <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>
+        {:else}
+          <p class="tx-fault-note" data-testid="tx-fault-reset-blocked" role="status">
+            {t('core.rxTx.fault.recoveryPending')}
+          </p>
+        {/if}
       </div>
     {/if}
   {/snippet}

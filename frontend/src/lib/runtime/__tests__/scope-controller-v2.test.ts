@@ -2,7 +2,8 @@ import { get } from 'svelte/store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ScopeController } from '../scope-controller.svelte';
 import { scopeWire } from './scope-wire-fixture';
-import type { WsChannel } from '$lib/transport/ws-client';
+import { WsChannel } from '$lib/transport/ws-client';
+import { instances, MockWebSocket } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { scopeSubscriptionSurface } from '../scope-view';
 import type { CanvasSurfaceFacts } from '../../canvas/canvas-surface.svelte';
 
@@ -365,5 +366,68 @@ describe('MOR-4534: a mounting surface continues the follow request on its key',
     expect(port.sendRaw.mock.calls.every(call => !('requestSeq' in (call[0] as object)))).toBe(true);
     surface.destroy();
     await owner.audioFftDriver.stop(handle);
+  });
+});
+
+describe('scope attach failures', () => {
+  function startScope() {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    instances.length = 0;
+    const channel = new WsChannel(false);
+    const notify = vi.fn();
+    const owner = new ScopeController(() => channel, undefined, notify);
+    const handle = owner.hardwareScopeDriver.start();
+    return { channel, handle, notify, owner };
+  }
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('keeps the notice silent when a live binding cancels its opening socket', async () => {
+    const { channel, handle, notify, owner } = startScope();
+    try {
+      expect(channel.state).toBe('connecting');
+      expect(instances).toHaveLength(1);
+      channel.disconnect();
+      expect(channel.state).toBe('disconnected');
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      await owner.hardwareScopeDriver.stop(await handle);
+    }
+  });
+
+  it('reports a failed automatic attach once until the socket opens again', async () => {
+    const { handle, notify, owner } = startScope();
+    try {
+      const initial = instances[0];
+      initial.simulateOpen();
+      initial.simulateClose();
+      expect(notify).not.toHaveBeenCalled();
+
+      vi.advanceTimersToNextTimer();
+      expect(instances).toHaveLength(2);
+      instances[1].simulateClose();
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        'error',
+        "Couldn't connect to station scope. Try reconnecting; if it repeats, send a support report from the station.",
+        'scopeAttachFailed',
+      );
+
+      vi.advanceTimersToNextTimer();
+      expect(instances).toHaveLength(3);
+      instances[2].simulateClose();
+      expect(notify).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersToNextTimer();
+      expect(instances).toHaveLength(4);
+      instances[3].simulateOpen();
+      instances[3].simulateClose();
+      vi.advanceTimersToNextTimer();
+      expect(instances).toHaveLength(5);
+      instances[4].simulateClose();
+      expect(notify).toHaveBeenCalledTimes(2);
+    } finally {
+      await owner.hardwareScopeDriver.stop(await handle);
+    }
   });
 });

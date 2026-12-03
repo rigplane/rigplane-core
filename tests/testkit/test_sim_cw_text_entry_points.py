@@ -724,7 +724,27 @@ async def _end_pending_sends(s: SimpleNamespace, how: str) -> tuple[int, dict]:
                 {"operation": "force_off"},
             )
         )
-    await asyncio.sleep(0.05)
+    # The stop has to reach the radio BEFORE the held reply is released:
+    # the first send writes its KM the moment the exchange gate opens, and
+    # only a send already ended refuses it. A fixed 50 ms sleep lost that
+    # race on a loaded host -- the reply went out while the HTTP stop was
+    # still in flight and "AAA" landed in the keyer memory -- so wait for
+    # the real event instead: the stop bumps the send generation, a
+    # force-off invalidates the abort fence first (its managed CW stop and
+    # the generation bump follow).
+    generation = s.radio._cw_text_generation  # noqa: SLF001
+    runner = getattr(s.radio, "_local_tx_work", None)
+    fence = getattr(runner, "_abort_fence", None)
+    epoch = fence.epoch if fence is not None else None
+
+    def sends_ended() -> bool:
+        if s.radio._cw_text_generation > generation:  # noqa: SLF001
+            return True
+        return fence is not None and fence.epoch > epoch  # type: ignore[operator]
+
+    await await_until(
+        sends_ended, timeout=10, description="the stop never ended the pending sends"
+    )
     s.wire.release.set()
     return await asyncio.wait_for(stop, 10)
 

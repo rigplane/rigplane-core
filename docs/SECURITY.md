@@ -78,7 +78,7 @@ If you need remote control:
 
 | Input | Validation |
 |-------|-----------|
-| Frequency | Non-negative integer, BCD encoding limits to 10 digits (≤ 9,999,999,999 Hz) |
+| Frequency | Non-negative integer. BCD encoding limits it to the field width: 10 digits in the default 5-byte field (≤ 9,999,999,999 Hz) or 12 digits in the 6-byte field (`bcd_encode(freq_hz, width=6)`); anything wider raises `ValueError` |
 | Power level | 0–255 range check |
 | Mode | Enum validation |
 | Credentials | Truncated to 16 characters (protocol limit) |

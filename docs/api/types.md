@@ -113,10 +113,11 @@ Stable audio capability structure returned by `get_audio_capabilities()`.
 ### `bcd_encode()`
 
 ```python
-def bcd_encode(freq_hz: int) -> bytes
+def bcd_encode(freq_hz: int, *, width: int = 5) -> bytes
 ```
 
-Encode a frequency (Hz) to Icom's 5-byte BCD format (little-endian BCD).
+Encode a frequency (Hz) to Icom BCD format (little-endian BCD, `width`
+bytes; 5 is the standard 10-digit field, 6 covers SHF microwave bands).
 
 ```python
 >>> from rigplane import bcd_encode

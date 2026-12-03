@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+from collections.abc import Iterator
+import contextlib
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -11,7 +14,14 @@ from pathlib import Path
 
 import pytest
 
+from rigplane.backends import _icom_serial_base
+from rigplane.backends.icom7610.drivers import serial_civ_link
+from rigplane.core import civ as civ_module
+from rigplane.runtime import _civ_rx
+from rigplane.testing.timing import VirtualClock
 from rigplane_testkit.serial import CivSerialFake
+from rigplane_testkit.serial import civ_serial as civ_serial_module
+from rigplane_testkit.serial import recorder as recorder_module
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -83,7 +93,58 @@ class _StubAudio:
         return {"format": "stub"}
 
 
-async def test_clip_on_the_fake_tunes_records_and_restores(tmp_path) -> None:
+@contextlib.contextmanager
+def _virtual_clip_time(
+    monkeypatch: pytest.MonkeyPatch, clock: VirtualClock
+) -> Iterator[None]:
+    """Run the clip (radio, fake, bridge, capture script) on ``clock``.
+
+    Same shape as the serial identity-chain helper: the test's own loop is
+    already virtual (the ``virtual_clock`` fixture covers ``asyncio.sleep`` /
+    ``wait_for``), and the modules below also read the monotonic clock
+    directly, so the clock is scoped into them; their real ``asyncio`` API is
+    kept so their sleeps stay timers a pump ``elapse()`` fires in order.
+    """
+
+    with monkeypatch.context() as scoped:
+        for module in (
+            _icom_serial_base,
+            serial_civ_link,
+            _civ_rx,
+            civ_module,
+            civ_serial_module,
+            recorder_module,
+            air,
+        ):
+            clock.scope_to(scoped, module)
+            scoped.setattr(module, "asyncio", asyncio)
+        yield
+
+
+async def _pump_clock(clock: VirtualClock) -> None:
+    """Advance virtual time in small steps until cancelled.
+
+    ``run_clip`` is one monolithic coroutine: its settle sleeps and the
+    radio's CI-V answer windows are timers on the virtual loop that nobody
+    else would fire. Small steps keep every window far from lapsing while
+    real socket I/O between the radio, the bridge and the fake flows during
+    each settle.
+    """
+    while True:
+        await clock.elapse(0.05)
+
+
+@pytest.mark.timeout(60)
+async def test_clip_on_the_fake_tunes_records_and_restores(
+    tmp_path, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MOR-5261: the tune used to race a real 2.0 s CI-V answer window
+    # (``CoreRadio._civ_get_timeout``) against the in-process fake on the
+    # same loop a loaded CI runner shares, and lost it about once per few
+    # hundred runs (``TimeoutError: CI-V response timed out`` on the 05
+    # set-frequency write). The clip now runs on the virtual clock: a real
+    # stall freezes the answer window with the loop, so the reply still
+    # arrives "in time" however late the host is.
     fake = CivSerialFake(echo=False, frequency_hz=7_100_000, mode=0x00)
     args = argparse.Namespace(
         clip="ft8",
@@ -109,7 +170,14 @@ async def test_clip_on_the_fake_tunes_records_and_restores(tmp_path) -> None:
         audios.append(_StubAudio(path))
         return audios[-1]
 
-    code = await air.run_clip(args, opener=fake.opener, audio_factory=factory)
+    with _virtual_clip_time(monkeypatch, virtual_clock):
+        pump = asyncio.get_running_loop().create_task(_pump_clock(virtual_clock))
+        try:
+            code = await air.run_clip(args, opener=fake.opener, audio_factory=factory)
+        finally:
+            pump.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pump
     assert code == 0
     assert fake.frequency_hz == 7_100_000 and fake.mode == 0x00  # restored
     assert audios[0].started and audios[0].stopped

@@ -445,27 +445,33 @@ export class RxPlayer {
     this._resumeListenersAttached = false;
   }
 
-  /** Returns true when frames can be scheduled (context running). When the
-   *  context is suspended this re-attempts resume() and warns — rather than
-   *  silently dropping every frame, which previously made a stuck-suspended
-   *  context (no sound, blank scope) impossible to diagnose. */
+  /** Returns true when frames can be scheduled (context running). For ANY
+   *  non-running state — 'suspended', WebKit 'interrupted', anything else —
+   *  this counts the drop and warns naming the state, rather than silently
+   *  dropping every frame, which previously made a stuck non-running context
+   *  (no sound, blank scope) impossible to diagnose. MOR-4740: a
+   *  non-'suspended' state (an 'interrupted' context after the session's
+   *  first mic capture) used to fall through here with no counter and no
+   *  warn — minutes of silence while frames kept arriving. Playback
+   *  behaviour is unchanged: only 'suspended' re-attempts resume(), exactly
+   *  as before. */
   private _ensureRunning(): boolean {
     if (!this.ctx) return false;
     if (this.ctx.state === 'running') {
       this._droppedSuspendedFrames = 0;
       return true;
     }
-    if (this.ctx.state === 'suspended') {
-      this._resume();
-      this._droppedSuspendedFrames++;
-      this._droppedFrames++;
-      this._playback.suspendedDrops = Math.min(MAX_COUNTER, this._playback.suspendedDrops + 1);
-      if (this._droppedSuspendedFrames <= 3 || this._droppedSuspendedFrames % 200 === 0) {
-        console.warn(
-          `RxPlayer: AudioContext suspended — dropped ${this._droppedSuspendedFrames} ` +
-          `frame(s), retrying resume(). Audio needs a user gesture (click LIVE).`,
-        );
-      }
+    const state = this.ctx.state;
+    if (state === 'suspended') this._resume();
+    this._droppedSuspendedFrames++;
+    this._droppedFrames++;
+    this._playback.suspendedDrops = Math.min(MAX_COUNTER, this._playback.suspendedDrops + 1);
+    if (this._droppedSuspendedFrames <= 3 || this._droppedSuspendedFrames % 200 === 0) {
+      console.warn(
+        `RxPlayer: AudioContext ${state} — dropped ${this._droppedSuspendedFrames} frame(s)` +
+        (state === 'suspended' ? ', retrying resume()' : '') +
+        '. Audio needs a user gesture (click LIVE).',
+      );
     }
     return false;
   }
