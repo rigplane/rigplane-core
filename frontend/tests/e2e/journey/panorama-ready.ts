@@ -1,16 +1,56 @@
 import { expect, type Page } from '@playwright/test';
+import type { ScopePassbandDiagnostics } from '../../../src/lib/runtime/adapters/scope-passband-display';
 
-interface PanoramaWork { raf: number; rafMs: number; texture: number; draw: number; static: number; labels: string[] }
+/** The two legs of the producer's diagnostic document that move the spectrum renderer's static keys. */
+export type PassbandTuple = Pick<ScopePassbandDiagnostics, 'tupleState' | 'tupleReason'>;
+
+/**
+ * One entry of the ordered log that attributes renderer work to its cause
+ * (MOR-5192). A paint is one 2D `fillText`. A passband-state entry is the
+ * tuple state the first animation frame after a change found on the panel
+ * — the state that frame's spectrum draw consumes. `ScopeRenderScheduler`
+ * coalesces every wake inside one animation frame into one paint, and the
+ * renderer repaints its cached static layer only when a static key differs
+ * from the previous draw's, so a transition no animation frame saw (a
+ * suspension and its restore inside one frame) moves no brush and is not an
+ * entry. `frame` is the animation frame's own timestamp (the same for every
+ * callback of one frame; a paint outside any frame carries `null`): an entry
+ * and the paints of its frame land in the same task, so no snapshot can fall
+ * between them, and paints of two frames are never one redraw.
+ */
+export type PanoramaEvent =
+  | { kind: 'paint'; t: number; text: string; frame: number | null }
+  | { kind: 'passband-state'; t: number; frame: number; from: PassbandTuple | null; to: PassbandTuple };
+
+export interface PanoramaWork {
+  raf: number; rafMs: number; texture: number; draw: number; static: number; labels: string[]; events: PanoramaEvent[];
+}
 declare global { interface Window { panoramaWork: PanoramaWork } }
 
 export async function installPanoramaWorkProbe(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    const work: PanoramaWork = { raf: 0, rafMs: 0, texture: 0, draw: 0, static: 0, labels: [] };
+    const work: PanoramaWork = { raf: 0, rafMs: 0, texture: 0, draw: 0, static: 0, labels: [], events: [] };
     window.panoramaWork = work;
+    // The panel's own document (SpectrumPanel.svelte, `satisfies ScopePassbandDiagnostics`).
+    const tuple = (): PassbandTuple | null => {
+      const raw = document.querySelector('.spectrum-panel')?.getAttribute('data-passband-gates');
+      return raw ? JSON.parse(raw) as ScopePassbandDiagnostics : null;
+    };
+    let seen: PassbandTuple | null = null;
+    let frame: number | null = null;
+    const record = (frame: number) => {
+      const current = tuple();
+      if (current === null || (seen !== null && seen.tupleState === current.tupleState
+        && seen.tupleReason === current.tupleReason)) return;
+      work.events.push({ kind: 'passband-state', t: performance.now(), frame, from: seen, to: current });
+      seen = current;
+    };
     const raf = window.requestAnimationFrame.bind(window);
     window.requestAnimationFrame = callback => raf(time => {
+      frame = time;
+      record(time);
       const start = performance.now(); work.raf++;
-      try { callback(time); } finally { work.rafMs += performance.now() - start; }
+      try { callback(time); } finally { frame = null; work.rafMs += performance.now() - start; }
     });
     const gl = WebGL2RenderingContext.prototype;
     const texture = gl.texImage2D, draw = gl.drawArrays;
@@ -24,9 +64,103 @@ export async function installPanoramaWorkProbe(page: Page): Promise<void> {
         if (args[1] === 20) work.labels = [];
         work.labels.push(args[0]);
       }
-      work.static++; return Reflect.apply(paint, this, args);
+      work.static++;
+      work.events.push({ kind: 'paint', t: performance.now(), text: String(args[0]), frame });
+      return Reflect.apply(paint, this, args);
     };
   });
+}
+
+type PassbandStateChange = Extract<PanoramaEvent, { kind: 'passband-state' }>;
+export type PaintEvent = Extract<PanoramaEvent, { kind: 'paint' }>;
+
+/** The product's own declaration that the scope went silent (`SCOPE_FRAME_SILENCE_MS` without a frame). */
+const isSuspension = (event: PassbandStateChange): boolean =>
+  event.from?.tupleState !== 'unknown' && event.to.tupleState === 'unknown' && event.to.tupleReason === 'frame-unavailable';
+/**
+ * Recovery from a frame-unavailable suspension and nothing else: the tuple
+ * leaves that `unknown` for any other state. Leaving an `unknown` another
+ * reason caused (`retired`, ...) repainted just as much and explains nothing.
+ */
+const isRestore = (event: PassbandStateChange): boolean =>
+  event.from?.tupleState === 'unknown' && event.from.tupleReason === 'frame-unavailable' && event.to.tupleState !== 'unknown';
+
+export interface StaticAxisWork {
+  /** Text paints between the two snapshots (`end.static - start.static`). */
+  paints: number;
+  /** Suspensions and restores an animation frame's draw consumed. */
+  suspensions: number;
+  restores: number;
+  /** State changes a draw consumed that are neither a suspension nor a restore. */
+  otherTransitions: Array<{ from: string | null; to: string | null }>;
+  /** Maximal runs of paints not separated by a state entry: one static redraw each. */
+  redraws: Array<{ texts: string[]; explained: boolean }>;
+  /** What the consumed suspensions and restores account for: one axis redraw each. */
+  explained: number;
+  /** Paints of every redraw no consumed suspension or restore explains, or that is not exactly one axis redraw. */
+  unexplained: PaintEvent[];
+  summary: string;
+}
+
+/**
+ * MOR-5192: attributes the text paints between two `panoramaWork` snapshots
+ * to the passband-state changes the animation frames in the same interval
+ * consumed. `spectrum-renderer.ts` repaints its cached static layer (the
+ * frequency axis, `end.labels`) only when a static key changed, and a
+ * frame-unavailable suspension and its restore each change `tuneHz` /
+ * `passbandHz` / `showTuneIndicator` — so each explains exactly one axis
+ * redraw, painted inside the frame that consumed it, and nothing else does.
+ * A redraw is the paints of one animation frame. It is explained only when
+ * it is exactly one axis redraw, painted by the same animation frame that
+ * consumed a suspension or restore; each consumed transition explains at
+ * most one redraw, and one whose own frame left the axis unpainted still
+ * counts in `explained` and licenses no later frame's paint.
+ *
+ * Both snapshots are read atomically with their log (one `page.evaluate`),
+ * and an entry and its paints share one animation frame (one task), so a
+ * redraw and the transition that caused it can never be split by a window
+ * edge.
+ */
+export function staticAxisRedraws(start: PanoramaWork, end: PanoramaWork): StaticAxisWork {
+  const axis = end.labels;
+  const events = end.events.slice(start.events.length);
+  const transitions = events.filter((event): event is PassbandStateChange => event.kind === 'passband-state');
+  const suspensions = transitions.filter(isSuspension).length;
+  const restores = transitions.filter(isRestore).length;
+  const unexplained: PaintEvent[] = [];
+  const redraws: Array<{ texts: string[]; explained: boolean }> = [];
+  let consumed: PassbandStateChange | undefined;
+  let run: PaintEvent[] = [];
+  const closeRun = () => {
+    if (run.length === 0) return;
+    const texts = run.map(paint => paint.text);
+    const explained = consumed !== undefined && consumed.frame === run[0]!.frame
+      && texts.length === axis.length && texts.every((text, i) => text === axis[i]);
+    redraws.push({ texts, explained });
+    if (!explained) unexplained.push(...run);
+    // One transition explains at most one redraw, matched or not.
+    consumed = undefined;
+    run = [];
+  };
+  for (const event of events) {
+    if (event.kind === 'paint') {
+      if (run.length > 0 && run[0]!.frame !== event.frame) closeRun();
+      run.push(event);
+      continue;
+    }
+    closeRun();
+    if (isSuspension(event) || isRestore(event)) consumed = event;
+  }
+  closeRun();
+  return {
+    paints: end.static - start.static, suspensions, restores,
+    otherTransitions: transitions.filter(event => !isSuspension(event) && !isRestore(event))
+      .map(event => ({ from: event.from?.tupleState ?? null, to: event.to.tupleState })),
+    redraws, unexplained,
+    explained: axis.length * (suspensions + restores),
+    summary: `${suspensions} suspension(s), ${restores} restore(s), ${redraws.length} redraw(s) of ${axis.length} labels, `
+      + `${redraws.filter(redraw => !redraw.explained).length} unexplained`,
+  };
 }
 
 /** What the page-side drain needs from `window`; a fake satisfies it in unit tests. */

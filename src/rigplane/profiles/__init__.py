@@ -1120,7 +1120,12 @@ class RadioProfile:
         return bcd_encode_value(payload_value, byte_count=1)
 
     def declared_filter_width(
-        self, mode: str | None, filter_num: int | None, *, data_mode: int = 0
+        self,
+        mode: str | None,
+        filter_num: int | None,
+        *,
+        data_mode: int = 0,
+        allow_mode_default: bool = False,
     ) -> int | None:
         """Profile-declared width of one filter slot in a fixed-width mode.
 
@@ -1133,16 +1138,15 @@ class RadioProfile:
         Returns ``None`` — and the caller must publish nothing rather than
         invent a width — when the mode resolves to no rule, the rule is not
         fixed, ``defaults`` is empty (X6200 AM/FM), or the slot is outside
-        the declared table.
+        the declared table. Audio-scope callers can opt in to adjustable-mode
+        defaults and use the first default when the selected slot is unknown.
         """
-        if filter_num is None or filter_num < 1:
-            return None
         rule = self.resolve_filter_rule(mode, data_mode=data_mode)
-        if rule is None or not rule.fixed:
+        if rule is None or not rule.defaults or not (rule.fixed or allow_mode_default):
             return None
-        if filter_num > len(rule.defaults):
-            return None
-        return rule.defaults[filter_num - 1]
+        if filter_num is not None and 1 <= filter_num <= len(rule.defaults):
+            return rule.defaults[filter_num - 1]
+        return rule.defaults[0] if allow_mode_default else None
 
     def admitted_filter_width(
         self, mode: str | None, width_hz: int, *, narrow: bool = False

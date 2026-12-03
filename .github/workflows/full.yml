@@ -41,7 +41,7 @@ jobs:
     # Scheduled runs only: skip a tick when this exact commit already passed
     # this workflow (an earlier tick, a dispatch or the candidate tag run).
     # `test` and `capture-harness` are skipped with a false answer.
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     outputs:
       run: ${{ steps.check.outputs.run }}

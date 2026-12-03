@@ -11,7 +11,7 @@
  * @see docs/plans/2026-04-12-target-frontend-architecture.md §ScopeController
  */
 
-import { getChannel } from '$lib/transport/ws-client';
+import { emitLocalNotification, getChannel } from '$lib/transport/ws-client';
 import { markScopeFrame } from '$lib/stores/connection.svelte';
 import { ingressScopeFrame, SCOPE_FRAME_SILENCE_MS } from '$lib/runtime/adapters/scope-adapter';
 import { ScopeStream } from './scope-stream';
@@ -138,6 +138,7 @@ export class ScopeController {
   constructor(
     channelFactory: (name: string) => WsChannel = (name) => getChannel(name),
     timing: ScopeFrameTiming = DEFAULT_TIMING,
+    private readonly _notify: typeof emitLocalNotification | null = null,
   ) {
     this._getChannel = channelFactory;
     this._timing = timing;
@@ -347,6 +348,7 @@ export class ScopeController {
     if (this._detachChannel === null) {
       const generation = ++this._channelGeneration;
       const current = () => this._channelGeneration === generation && this._detachChannel !== null;
+      let attachFailureNotified = false;
       let unsubscribeState = () => {}, unsubscribeSession = () => {}, unsubscribeBinary = () => {}, unsubscribeMessage = () => {};
       this._detachChannel = () => {
         try { unsubscribeState(); } finally {
@@ -354,8 +356,18 @@ export class ScopeController {
         }
       };
       try {
-      unsubscribeState = channel.onStateChange(state => {
+      unsubscribeState = channel.onStateChange((state, outcome) => {
         if (!current()) return;
+        if (state === 'connected') {
+          attachFailureNotified = false;
+        } else if (outcome === 'pre-open-close' && !attachFailureNotified) {
+          attachFailureNotified = true;
+          this._notify?.(
+            'error',
+            "Couldn't connect to station scope. Try reconnecting; if it repeats, send a support report from the station.",
+            'scopeAttachFailed',
+          );
+        }
         this._setConnectionEpoch(state === 'connected' && Number.isSafeInteger(channel.sessionEpoch) ? channel.sessionEpoch : 0);
         for (const active of new Set(this._bindings.values())) {
           if (!active.active) continue;
@@ -532,4 +544,8 @@ export class ScopeController {
 }
 
 /** Singleton instance used by FrontendRuntime. */
-export const scopeController = new ScopeController();
+export const scopeController = new ScopeController(
+  undefined,
+  undefined,
+  (level, message, code) => emitLocalNotification(level, message, code),
+);

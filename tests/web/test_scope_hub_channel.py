@@ -1292,27 +1292,42 @@ async def test_cancelling_multiplex_socket_releases_every_subscription():
     assert all(writer.output == [True, False] for writer in writers)
 
 
-async def test_tagged_audio_fft_grant_is_settled_before_any_frame():
+@pytest.mark.parametrize(
+    "model,mode,frequency,observed,offsets",
+    [
+        ("IC-7610", "USB", 14_074_000, 2400, (0, 2400)),
+        ("IC-705", "WFM", 98_500_000, None, (-24_000, 24_000)),
+        ("FTX-1", "FM", 14_100_000, None, (-8000, 8000)),
+        ("FTX-1", "AM", 14_100_000, None, (-4500, 4500)),
+        ("IC-705", "CW", 14_100_000, 1200, (-1800, 1800)),
+        ("IC-705", "CW-R", 14_100_000, 1200, (-1800, 1800)),
+        ("IC-7300", "CW", 14_100_000, 1200, (-1800, 1800)),
+        ("IC-7300", "CW-R", 14_100_000, 1200, (-1800, 1800)),
+    ],
+)
+async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
+    model, mode, frequency, observed, offsets
+):
     """MOR-4532: a tagged audio_fft subscription through the real scope
     WebSocket, real AudioFftSource, faked audio: the first message is the
     grant, echoing requestSeq and already settled (the FFT crop writes
     nothing to a radio)."""
     import aiohttp
-    from rigplane.audio.scope_source import AudioFftSource
-    from rigplane.web.handlers.audio import AudioBroadcaster
-    from rigplane.web.scope_sources import WebScopePcmTap
+    import numpy as np
+    from rigplane.audio.bus import STAGE_RX_POST_DSP
+    from rigplane.scope.models import FollowView
+    from rigplane.web.protocol import decode_scope_frame_v2
     from rigplane.web.server import WebConfig
     from test_handlers_coverage import _RelayRadio
     from test_audio_scope_dispatch import _seed_audio_facts
     from test_web_server import _addr
 
-    server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
-    server._audio_broadcaster = AudioBroadcaster(_RelayRadio())
-    _seed_audio_facts(server)
-    tap = WebScopePcmTap(server)
-    server.scope_hub.register(
-        "audio_fft", AudioFftSource(tap, tap.facts, fft_size=2048)
-    )
+    radio = _RelayRadio()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, radio_model=model))
+    # The relay fixture provides PCM only. Keep its production audio tap
+    # and use the canonical store to supply the receiver observations.
+    server._radio = None
+    _seed_audio_facts(server, mode=mode, frequency=frequency, width=observed)
     await server.start()
     host, port = _addr(server)
     try:
@@ -1323,7 +1338,7 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame():
                         Subscription(
                             "audio_fft",
                             None,
-                            View(14_074_000, 14_076_400),
+                            FollowView("vfo", 1500),
                             1024,
                             20,
                             request_seq=7,
@@ -1334,5 +1349,28 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame():
                 assert message.type == aiohttp.WSMsgType.TEXT
                 grant = decode_scope_granted(message.data)
                 assert (grant.request_seq, grant.request_state) == (7, "settled")
+                assert grant.coverage == Coverage(
+                    frequency + offsets[0], frequency + offsets[1]
+                )
+                radio._start_rx.assert_awaited_once()
+                if observed is None:
+                    async with client.get(f"http://{host}:{port}/api/v1/state") as resp:
+                        assert resp.status == 200
+                        status = (await resp.json())["fieldStatus"]["main.filterWidth"]
+                        assert not status["observed"]
+                        assert "default" in status["quality"]
+                pcm = (
+                    16000 * np.sin(2 * np.pi * 700 * np.arange(8192) / 48000)
+                ).astype("<i2")
+                server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm.tobytes())
+                async with asyncio.timeout(5):
+                    while True:
+                        message = await ws.receive()
+                        if message.type == aiohttp.WSMsgType.BINARY:
+                            break
+                        assert message.type == aiohttp.WSMsgType.TEXT
+                frame = decode_scope_frame_v2(message.data)
+                assert frame.source_id == "audio_fft"
+                assert frame.pixels is not None and max(frame.pixels) >= 100
     finally:
         await server.stop()

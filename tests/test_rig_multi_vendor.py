@@ -392,9 +392,9 @@ class TestMultiVendorProfiles:
         rig = load_rig(RIGS_DIR / "tx500.toml")
         assert rig.protocol_type == "kenwood_cat"
 
-    def test_ftx1_17_modes(self):
+    def test_ftx1_18_modes(self):
         rig = load_rig(RIGS_DIR / "ftx1.toml")
-        assert len(rig.modes) == 17
+        assert len(rig.modes) == 18
 
     def test_ftx1_meter_calibration(self):
         rig = load_rig(RIGS_DIR / "ftx1.toml")

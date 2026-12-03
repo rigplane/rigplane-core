@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from collections import Counter
 from pathlib import Path
+
+import pytest
 
 # The production CI-V exchange under test: the same implementation the
 # CLI wires to the port, not a private copy.
@@ -79,6 +82,8 @@ def test_wrong_addresses_and_junk_are_refused() -> None:
     assert not guard(b"\xfe\xfe\xfd")
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.usefixtures("virtual_clock")
 async def test_probe_driver_through_the_guarded_bridge_is_never_blocked(
     tmp_path,
 ) -> None:
@@ -88,9 +93,13 @@ async def test_probe_driver_through_the_guarded_bridge_is_never_blocked(
     to the guarded recorder over ``socket://`` and every read the
     profile lists reaches the radio; a blocked frame here would mean
     the bench session silently loses requests.
+
+    The virtual clock keeps the probe's answer window open (MOR-5212).
+    Socket readiness still delivers replies to the probe. The test watchdog
+    bounds the wait if a reply never arrives.
     """
     from rigplane.profiles.rig_loader import discover_rigs
-    from rigplane_testkit.serial import CivSerialFake, SerialCivRecorder
+    from rigplane_testkit.serial import CivSerialFake, SerialCivRecorder, civ_frames
 
     rigs = discover_rigs(REPO_ROOT / "rigs")
     config = rigs["IC-7300"]
@@ -108,10 +117,19 @@ async def test_probe_driver_through_the_guarded_bridge_is_never_blocked(
             f"socket://127.0.0.1:{rec.listen_port}", baudrate=115200
         )
         try:
+            inner = await _civ_exchange(reader, writer, 0x94)
+            sent = 0
+
+            async def exchange(request: bytes | None, timeout: float):
+                nonlocal sent
+                if request:
+                    sent += 1
+                return await inner(request, timeout)
+
             report = await runner.run_probe(
                 config,
                 "0" * 64,
-                exchange=await _civ_exchange(reader, writer, 0x94),
+                exchange=exchange,
                 port_kind="usb",
                 baud=115200,
                 label="",
@@ -125,18 +143,19 @@ async def test_probe_driver_through_the_guarded_bridge_is_never_blocked(
     finally:
         await rec.stop()
     assert rec.blocked_lines == 0
+    assert report.aborted is None
     assert {row.outcome for row in report.file.commands} <= {
         "data",
         "refused",
         "ack_only",
     }
-    import json
-
-    through = set()
-    for line in out.read_text().splitlines():
-        row = json.loads(line)
-        if row["dir"] == "c2r":
-            raw = bytes.fromhex(row["hex"])
-            through.add(raw[4:-1].hex())
-    # The borrowed scope RBW read reaches the fake instead of being blocked.
+    capture = list(civ_frames(out))
+    counts = Counter(direction for _, direction, _ in capture)
+    assert counts == {"c2r": sent, "r2c": sent}
+    through = {
+        frame[4:-1].hex() for _, direction, frame in capture if direction == "c2r"
+    }
+    # Every read of the pass reached the fake, the borrowed scope RBW read
+    # included, instead of being blocked.
+    assert {row.request_hex for row in report.file.commands} <= through
     assert "271f" in through

@@ -22,12 +22,15 @@ import yaml
 
 WORKFLOW_DIR = Path(".github/workflows")
 
-# MOR-4789 dispatch inventory (2026-11-25): the reachable scheme pools are
-# Linux ARM64 light and heavy. Heavy jobs select the public-allowing group
+# Heavy jobs select the public-allowing group
 # explicitly; labels alone do not establish the public repository trust boundary.
 HEAVY_LABELS = frozenset({"self-hosted", "linux", "arm64", "heavy"})
 SCHEME_LABEL_SETS = frozenset(
-    {frozenset({"self-hosted", "linux", "arm64", "light"}), HEAVY_LABELS}
+    {
+        frozenset({"self-hosted", "linux", "light"}),
+        frozenset({"self-hosted", "linux", "arm64", "light"}),
+        HEAVY_LABELS,
+    }
 )
 
 # Transitional exceptions: required-check/queue reservations, build selectors

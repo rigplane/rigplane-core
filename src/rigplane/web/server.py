@@ -214,6 +214,7 @@ from .runtime_helpers import (  # noqa: TID251
     VFO_CAPABILITY_TAGS,
     build_public_state_payload_from_snapshot,
     classify_radio_health,
+    _conn_state_value,
     connection_liveness_payload,
     connection_reply_stamp,
     primary_receiver_snapshot_ids,
@@ -1456,9 +1457,11 @@ class WebServer:
         self._production_managed_tx_port: ManagedTxCompositionPort | None = None
         self._webrtc_sessions: WebRtcSessionManager | None = None
         self._audio_scope_source: AudioFftSource | None = None
+        self._audio_scope_tap: WebScopePcmTap | None = None
         pcm_tap_source = self._audio_broadcaster.rx_pcm_tap_source
         if pcm_tap_source is not None:
             tap = WebScopePcmTap(self, sample_rate=pcm_tap_source.sample_rate)
+            self._audio_scope_tap = tap
             # MOR-4604: 4096 points (11.7 Hz bins at 48 kHz) give a 2.4 kHz
             # SSB passband about 205 native bins, enough for the Audio Scope
             # trapezoid to read a distinct bin in at least every other column.
@@ -1629,8 +1632,20 @@ class WebServer:
         """Create a background task and prevent GC from collecting it."""
         task = asyncio.get_running_loop().create_task(coro)
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._background_task_done)
         return task
+
+    def _background_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.log(
+                logging.DEBUG if isinstance(error, ControllerError) else logging.ERROR,
+                "web: background task failed",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     # ------------------------------------------------------------------
     # Helpers for scope callback operations
@@ -2656,6 +2671,10 @@ class WebServer:
             monitor_mute=self.monitor_mute.public(receiver_count),
         )
         payload["publicStateSeq"] = public_state_seq
+        tap = self._audio_scope_tap
+        if tap is not None and tap.uses_default_width(snapshot):
+            width_status = payload["fieldStatus"]["main.filterWidth"]
+            width_status["quality"] = [*width_status.get("quality", ()), "default"]
         payload["connection"]["liveness"] = liveness
         payload["stateContractVersion"] = 1
         payload["providerGeneration"] = snapshot.provider_generation
@@ -4670,12 +4689,25 @@ class WebServer:
     def _runtime_connection_payload(self) -> dict[str, Any]:
         """Connection/reconnect status block for the runtime payload (MOR-594).
 
-        Mirrors the latest reconnect-status callback payload; before any
-        status arrives it is derived from the radio's ``connected`` flag.
+        MOR-4821: supported live ``conn_state`` values take precedence over
+        cached reconnect callbacks. In particular, serial CONNECTING and
+        RECONNECTING agree with the health verdict. Other phases and backends
+        can still have different connection and health projections. The cached
+        callback payload is used only when its state still matches live; its
+        ``attempt`` /
+        ``next_retry_seconds`` detail is dropped the moment it goes stale
+        rather than masking the live state.
         """
+        live = _conn_state_value(self._radio)
+        if live == "connecting":
+            # Same mapping health applies: a held or opening link reads
+            # as reconnecting on both surfaces.
+            live = "reconnecting"
         status = self._connection_status
-        if status is not None:
+        if status is not None and (live is None or status.get("state") == live):
             return dict(status)
+        if live in ("connected", "reconnecting", "disconnected"):
+            return {"state": live, "attempt": 0, "next_retry_seconds": None}
         radio = self._radio
         connected = (
             bool(getattr(radio, "connected", False)) if radio is not None else False
@@ -4723,6 +4755,7 @@ class WebServer:
             return broadcaster.playback_diagnostics()
         return {
             "schemaVersion": 1,
+            "rxSilentWhileFed": False,
             "state": "unavailable",
             "activeClients": None,
             "reportedClients": None,
