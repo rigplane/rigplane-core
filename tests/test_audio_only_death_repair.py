@@ -112,9 +112,40 @@ async def _await_rx_heartbeat(radio: Any) -> float | None:
     return radio.audio_bus.last_rx_frame_monotonic
 
 
-async def _drive_rx_silent(radio: Any) -> float:
+async def _await_rx_heartbeat_after(radio: Any, baseline: float | None) -> float:
+    """Wait while RX is live for the heartbeat to advance past ``baseline``.
+
+    After an episode spends its budget its heartbeat stays behind; the first
+    post-rebuild packet may be concealment filler (never stamped), so the
+    plain helper would accept the stale stamp at once. Waiting for a stamp
+    past the exhausted baseline covers that race (MOR-5258).
+    """
+    await await_until(
+        lambda: (
+            radio.audio_bus.last_rx_frame_monotonic is not None
+            and (baseline is None or radio.audio_bus.last_rx_frame_monotonic > baseline)
+        ),
+        timeout=_SANITY_FIRST_FRAME_S,
+        description="RX heartbeat advancing past the exhausted episode baseline",
+    )
+    heartbeat = radio.audio_bus.last_rx_frame_monotonic
+    assert heartbeat is not None
+    assert baseline is None or heartbeat > baseline
+    return heartbeat
+
+
+async def _drive_rx_silent(radio: Any, heartbeat: float | None = None) -> float:
+    """Drive one ``rx_silent`` DECISION from an established heartbeat.
+
+    The heartbeat must come from healthy RX — established BEFORE killing
+    UDP, stopping RX, or suppressing frames, and passed in here. After that
+    point no real frame can stamp a fresh one, so waiting here would time
+    out although production behaviour is correct (MOR-5258). When omitted
+    the current bus value is used as-is, never waited on.
+    """
     session = radio.audio_session
-    heartbeat = await _await_rx_heartbeat(radio)
+    if heartbeat is None:
+        heartbeat = radio.audio_bus.last_rx_frame_monotonic
     assert heartbeat is not None, "no RX heartbeat to drive silence from"
     started = max(heartbeat, session._rx_armed_at)
     decision = ManualClock(start=started)
@@ -173,8 +204,12 @@ async def test_audio_only_death_never_repaired() -> None:
 
         _drain(sub)
         sent_before = sim.audio_rx_frames_sent
+        # Healthy setup first (MOR-5258): after the kill no real frame can
+        # stamp the heartbeat any more.
+        heartbeat = await _await_rx_heartbeat(radio)
+        assert heartbeat is not None
         _kill_client_audio_only(radio)
-        t_death = await _drive_rx_silent(radio)
+        t_death = await _drive_rx_silent(radio, heartbeat)
 
         # CI-V stayed healthy throughout: isolate the death to audio-only.
         freq = await _civ_answers(radio)
@@ -216,9 +251,11 @@ async def test_manual_audio_rebuild_repairs_audio_only_death() -> None:
         assert await _next_frame_or_none(sub, _SANITY_FIRST_FRAME_S) is not None
 
         _drain(sub)
+        heartbeat = await _await_rx_heartbeat(radio)
+        assert heartbeat is not None
         old_audio_t = _kill_client_audio_only(radio)
 
-        await _drive_rx_silent(radio)
+        await _drive_rx_silent(radio, heartbeat)
         assert any(e.reason == "rx_silent" for e in events)
 
         # The repair a fix would trigger — the same path
@@ -273,9 +310,11 @@ async def test_rx_silent_repairs_but_soft_reconnect_and_error_watchdog_do_not() 
             sub = await session.subscribe_rx("web-audio")
             assert await _next_frame_or_none(sub, _SANITY_FIRST_FRAME_S) is not None
             _drain(sub)
+            heartbeat = await _await_rx_heartbeat(radio)
+            assert heartbeat is not None
             async with asyncio.timeout(RESUME_BOUND_S):
                 audio_t = _kill_client_audio_only(radio)
-                t_death = await _drive_rx_silent(radio)
+                t_death = await _drive_rx_silent(radio, heartbeat)
                 assert silent_seen.is_set()
                 assert repair_tasks, "rx_silent did not start a repair task"
                 await asyncio.shield(repair_tasks[0])
@@ -376,8 +415,10 @@ async def test_owner_stop_during_backoff_cancels_pending_repair() -> None:
 
         radio._ensure_audio_transport = _fail_ensure  # type: ignore[method-assign]
         try:
+            heartbeat = await _await_rx_heartbeat(radio)
+            assert heartbeat is not None
             _kill_client_audio_only(radio)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, heartbeat)
             # Wait for the first attempt to fail and the task to enter backoff.
             assert await await_until(lambda: len(ensure_calls) >= 1, timeout=8.0)
             await radio.disconnect()  # owner stops during the backoff sleep
@@ -415,8 +456,10 @@ async def test_silence_repair_caps_at_three_attempts_and_reports_failed_once() -
 
         radio._ensure_audio_transport = _fail_ensure  # type: ignore[method-assign]
         try:
+            heartbeat = await _await_rx_heartbeat(radio)
+            assert heartbeat is not None
             _kill_client_audio_only(radio)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, heartbeat)
 
             # 3 attempts with 1 s + 2 s backoff, then FAILED once.
             def _repair_done() -> bool:
@@ -490,8 +533,10 @@ async def test_rx_restore_failure_is_retained_at_third_attempt_and_clears_on_fra
 
             radio._ensure_audio_transport = fail_ensure
             try:
+                heartbeat = await _await_rx_heartbeat(radio)
+                assert heartbeat is not None
                 _kill_client_audio_only(radio)
-                await _drive_rx_silent(radio)
+                await _drive_rx_silent(radio, heartbeat)
                 assert await await_until(
                     lambda: (
                         len(attempts) == 3 and radio._audio_silence_repair_task is None
@@ -567,8 +612,10 @@ async def test_rx_resumed_during_backoff_does_not_grant_extra_attempt() -> None:
 
         radio._ensure_audio_transport = _fail_ensure  # type: ignore[method-assign]
         try:
+            heartbeat = await _await_rx_heartbeat(radio)
+            assert heartbeat is not None
             _kill_client_audio_only(radio)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, heartbeat)
             assert await await_until(lambda: len(ensure_calls) >= 1, timeout=8.0)
             # A buffered frame landing mid-episode must not fund another round.
             radio.audio_session._emit("rx_resumed")  # noqa: SLF001
@@ -607,9 +654,11 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
 
         radio._ensure_audio_transport = _fail_first_ensure  # type: ignore[method-assign]
         try:
+            heartbeat = await _await_rx_heartbeat(radio)
+            assert heartbeat is not None
             _kill_client_audio_only(radio)
             _drain(sub)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, heartbeat)
             assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
             assert await await_until(
                 lambda: radio._audio_silence_repair_task is None, timeout=15.0
@@ -619,10 +668,13 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
             assert radio._audio_silence_repair_attempts == 0
 
             # Frames flowed after the repair, so a later death opens a new
-            # episode with a fresh budget and is repaired again.
+            # episode with a fresh budget and is repaired again. Require a
+            # stamp past the first episode while RX is still live: the first
+            # post-repair packet may be concealment filler (never stamped).
+            heartbeat = await _await_rx_heartbeat_after(radio, heartbeat)
             _kill_client_audio_only(radio)
             _drain(sub)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, heartbeat)
             assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
             assert len(teardown_calls) > 2
         finally:
@@ -650,6 +702,10 @@ async def test_third_successful_round_waits_for_real_frames(
         session = radio.audio_session
         sub = await session.subscribe_rx("web-audio")
         assert await _next_frame_or_none(sub, _SANITY_FIRST_FRAME_S) is not None
+        # Healthy setup first (MOR-5258): the real-frame gate below stops
+        # every future stamp before the kill.
+        heartbeat = await _await_rx_heartbeat(radio)
+        assert heartbeat is not None
 
         teardown_calls, restore_teardown = _spy_method(
             radio, "_teardown_audio_transport"
@@ -703,7 +759,7 @@ async def test_third_successful_round_waits_for_real_frames(
         try:
             _kill_client_audio_only(radio)
             _drain(sub)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, heartbeat)
             assert await await_until(lambda: "return" in delivery_order, timeout=12.0)
             assert await _next_frame_or_none(sub, 2.0) is not None
             assert await await_until(
@@ -827,6 +883,10 @@ async def test_two_rx_silent_start_one_repair_task(
         session = radio.audio_session
         sub = await session.subscribe_rx("web-audio")
         assert await _next_frame_or_none(sub, _SANITY_FIRST_FRAME_S) is not None
+        # Healthy setup first (MOR-5258): the frame gate below (with
+        # later_watchdog_edge), the UDP kill and stop_rx stop every future
+        # stamp, so a wait after them could never succeed filler-first.
+        assert await _await_rx_heartbeat(radio) is not None
 
         # Inject the watchdog loop so wall time cannot add an unrequested edge.
         watchdog = session._watchdog_task
@@ -870,6 +930,7 @@ async def test_two_rx_silent_start_one_repair_task(
             await radio.stop_rx()
             _drain(sub)
             heartbeat_before_death = bus.last_rx_frame_monotonic
+            assert heartbeat_before_death is not None
             session._emit("rx_silent")  # noqa: SLF001
             first_task = radio._audio_silence_repair_task
             assert first_task is not None
@@ -885,11 +946,12 @@ async def test_two_rx_silent_start_one_repair_task(
             if later_watchdog_edge:
                 # A replacement without frames gets the real liveness decision,
                 # with only its clock advanced; no socket callback runs here.
-                # The pre-death heartbeat may not have landed yet if the first
-                # queued packet was concealment filler (MOR-5258).
-                heartbeat = await _await_rx_heartbeat(radio)
-                assert heartbeat is not None
-                clock = ManualClock(start=max(heartbeat, session._rx_armed_at))
+                # The heartbeat was established during healthy setup above:
+                # gate_frames suppresses every packet from here on, so no
+                # real frame could stamp a fresh one any more (MOR-5258).
+                clock = ManualClock(
+                    start=max(heartbeat_before_death, session._rx_armed_at)
+                )
                 clock.advance(RX_LIVENESS_TIMEOUT_S)
                 async with session._lock:
                     with monkeypatch.context() as clock_patch:
@@ -1011,8 +1073,12 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
         radio._ensure_audio_transport = _fail_ensure  # type: ignore[method-assign]
         try:
             # Spend the whole budget: 3 failed attempts, FAILED once.
+            # Establish the heartbeat while RX is healthy (MOR-5258): after
+            # the kill no real frame can stamp it any more.
+            baseline = await _await_rx_heartbeat(radio)
+            assert baseline is not None
             _kill_client_audio_only(radio)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, baseline)
             assert await await_until(
                 lambda: (
                     radio._audio_silence_repair_task is None and len(ensure_calls) == 3
@@ -1037,6 +1103,12 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
             # Kill first, then drain: only post-death frames may pass.
             session = radio.audio_session
 
+            # While RX is still live, require a heartbeat past the exhausted
+            # episode's baseline (MOR-5258): the first post-rebuild packet
+            # may be concealment filler (never stamped), and the old stamp
+            # would make the scheduler correctly decline another repair.
+            fresh_heartbeat = await _await_rx_heartbeat_after(radio, baseline)
+
             async def die_and_repair() -> None:
                 _kill_client_audio_only(radio)
                 _drain(sub)
@@ -1046,10 +1118,9 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
                 # threshold, not a real-time wait: the repair execution and
                 # the frames below stay real, and the real watchdog firing
                 # later sees RECOVERING with a stale heartbeat and schedules
-                # nothing new.
-                heartbeat = await _await_rx_heartbeat(radio)
-                assert heartbeat is not None, "no RX heartbeat before the second death"
-                decision = ManualClock(start=max(heartbeat, session._rx_armed_at))
+                # nothing new. The decision reuses the live-established
+                # stamp above without waiting on future ingress.
+                decision = ManualClock(start=max(fresh_heartbeat, session._rx_armed_at))
                 decision.advance(RX_LIVENESS_TIMEOUT_S)
                 with monkeypatch.context() as patch:
                     patch.setattr(session, "_monotonic", decision)
@@ -1223,8 +1294,13 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             """One liveness DECISION, driven deterministically (MOR-4214):
             the same ManualClock advance the spent-budget and two_rx_silent
             tests use. The repair execution and frame observation stay
-            real; only the decision threshold is driven."""
-            heartbeat = await _await_rx_heartbeat(radio)
+            real; only the decision threshold is driven. The heartbeat is
+            read, never waited on (MOR-5258): after the kill plus stop_rx
+            no real frame can stamp a fresh one, so a wait could never
+            succeed filler-first — and the value must be the frozen
+            post-stop stamp, not an older pre-setup one, or the decision
+            would fall short of the liveness threshold."""
+            heartbeat = bus.last_rx_frame_monotonic
             assert heartbeat is not None, "no RX heartbeat to drive silence from"
             decision = ManualClock(start=max(heartbeat, session._rx_armed_at))
             decision.advance(RX_LIVENESS_TIMEOUT_S)
@@ -1376,8 +1452,10 @@ async def test_frames_resumed_during_backoff_stop_repair_without_teardown() -> N
 
         radio._ensure_audio_transport = _fail_ensure  # type: ignore[method-assign]
         try:
+            heartbeat = await _await_rx_heartbeat(radio)
+            assert heartbeat is not None
             _kill_client_audio_only(radio)
-            await _drive_rx_silent(radio)
+            await _drive_rx_silent(radio, heartbeat)
             # Round 1 fails; the task now sleeps the 1 s backoff.
             assert await await_until(lambda: len(ensure_calls) >= 1, timeout=8.0)
             task = radio._audio_silence_repair_task
