@@ -303,7 +303,7 @@ async def test_uncertain_release_stays_owed_until_new_provider_confirms(
 
 
 @virtual_clock
-async def test_serial_owner_stop_can_unkey_unresponsive_open_io_before_invalidation(
+async def test_serial_owner_stop_can_release_tx_on_unresponsive_open_io_before_invalidation(
     clock, tmp_path
 ):
     radio, path, composition, actuator, events = await assemble(
