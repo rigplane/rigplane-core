@@ -230,14 +230,14 @@ const LAYOUTS: readonly Layout[] = [
       const key = page.getByTestId('rx-tx-key');
       await expect(key).toBeVisible();
       const pressedAtMs = Date.now();
-      await key.click();
+      await key.click({ timeout: 10_000 });
       return pressedAtMs;
     },
     async unkey(page) {
-      await page.getByTestId('rx-tx-unkey').click();
+      await page.getByTestId('rx-tx-unkey').click({ timeout: 10_000 });
     },
     async listen(page) {
-      await page.getByTestId('rx-audio-monitor-live').click();
+      await page.getByTestId('rx-audio-monitor-live').click({ timeout: 10_000 });
     },
   },
   {
@@ -255,7 +255,7 @@ const LAYOUTS: readonly Layout[] = [
       await page.mouse.up();
     },
     async listen(page) {
-      await page.getByRole('button', { name: 'LIVE', exact: true }).click();
+      await page.getByRole('button', { name: 'LIVE', exact: true }).click({ timeout: 10_000 });
     },
   },
 ];
