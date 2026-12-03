@@ -12,6 +12,20 @@ export interface ManagedTxState {
   fault: string | null;
   faultDetail: null;
   fresh: boolean;
+  /**
+   * MOR-4934 — controller memory, not server state. True once a fresh
+   * snapshot has been published since the last session/provider-generation
+   * boundary. The pure projection below carries no history and always
+   * reports false; the owning `ManagedTxController` latches the real value.
+   */
+  everFresh: boolean;
+  /**
+   * MOR-4934 — controller memory, not server state. True after a press
+   * refused for unavailable authority, until a fresh snapshot supersedes it
+   * (the refusal toast already recorded it) or the session boundary resets
+   * it. Keeps a refused press visible instead of silently vanishing.
+   */
+  refusedStalePress: boolean;
   releaseRequired: boolean;
   configuredSeconds: number | null;
   remainingMs: number | null;
@@ -21,14 +35,16 @@ export interface ManagedTxState {
 const UNKNOWN: ManagedTxState = Object.freeze({
   phase: 'idle', intent: null, radioTx: 'unknown', txRisk: 'none',
   fault: null, faultDetail: null,
-  fresh: false, releaseRequired: false, configuredSeconds: null,
+  fresh: false, everFresh: false, refusedStalePress: false,
+  releaseRequired: false, configuredSeconds: null,
   remainingMs: null, lastOperation: null,
 });
 
 // `satisfies` fails type-checking when this map misses or adds a `ManagedTxState` field.
 const MANAGED_TX_FIELDS = Object.keys({
   phase: true, intent: true, radioTx: true, txRisk: true, fault: true, faultDetail: true,
-  fresh: true, releaseRequired: true, configuredSeconds: true, remainingMs: true,
+  fresh: true, everFresh: true, refusedStalePress: true,
+  releaseRequired: true, configuredSeconds: true, remainingMs: true,
   lastOperation: true,
 } satisfies Record<keyof ManagedTxState, true>) as ReadonlyArray<keyof ManagedTxState>;
 
@@ -58,6 +74,10 @@ export function projectManagedTx(
   return Object.freeze({
     phase, intent, radioTx, txRisk,
     fault: managed.lastError, faultDetail: null, fresh: true,
+    // No history here by construction: a pure function of one document
+    // cannot know whether an earlier snapshot was fresh. The controller
+    // overlays its latch; hand-built snapshots read as never-fresh.
+    everFresh: false, refusedStalePress: false,
     releaseRequired: managed.releaseRequired,
     configuredSeconds: managed.tot.configuredSeconds,
     remainingMs,

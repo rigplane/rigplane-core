@@ -66,6 +66,13 @@
     ...blocked.map((code) => blockedLabel(code)),
     ...viewBlocked.map((item) => viewBlockedLabel(item)),
   ].join('; '));
+  // MOR-4934 (option B): the visible fault line is not startup state. It
+  // shows only once authority was fresh and went stale, or after a press
+  // refused for unavailable authority. The accessible description above
+  // keeps explaining the disabled state in every case.
+  let showAuthorityLine = $derived(
+    tx.fresh === false && (tx.everFresh === true || tx.refusedStalePress === true),
+  );
   // Canonical server state may refuse a new ON before the request reaches
   // admission. Keep that fail-closed affordance separate from view-model
   // permit/target hints, which remain advisory and server-owned.
@@ -222,7 +229,7 @@
   </div>
 
   {#if blockedDescription}<span id={blockedId} class="sr-only">{blockedDescription}</span>{/if}
-  {#if tx.fresh === false}
+  {#if showAuthorityLine}
     <p class="rx-tx-fault" data-reason="authority_unavailable" role="status">
       {messageFromReasonCode('txAuthorityUnavailable')}
     </p>

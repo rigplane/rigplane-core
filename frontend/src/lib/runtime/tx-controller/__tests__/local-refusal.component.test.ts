@@ -69,3 +69,86 @@ describe('PTT refusal presentation (MOR-4934)', () => {
     }
   });
 });
+
+describe('MOR-4934 option B — no fault line at startup', () => {
+  const freshSnapshot = () => ({
+    schemaVersion: 1 as const, sampledAt: '2026-11-28T00:00:01Z',
+    managedTransmit: {
+      status: 'available' as const, intent: { kind: 'rx' as const }, releaseRequired: false, lastError: null,
+      lastActuation: null, abortErrors: [],
+      tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null },
+    }, txObservation: { observedPtt: 'off' as const },
+  });
+  function setup() {
+    setLocale('en-US');
+    h.notify.mockClear(); h.start.mockClear();
+    invalidateManagedTransmit();
+    const browser = createManagedBrowserDependencies();
+    const controller = new ManagedTxController(browser.dependencies);
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(RefusalSurface, { target, props: { controller, standard: false } });
+    flushSync();
+    return { browser, controller, target, component };
+  }
+  async function teardown(s: ReturnType<typeof setup>): Promise<void> {
+    await unmount(s.component); s.controller.dispose(); s.browser.dispose(); s.target.remove();
+  }
+  const faultLine = (target: HTMLElement): HTMLElement | null =>
+    target.querySelector('[data-reason="authority_unavailable"]');
+
+  it('startup without a fresh snapshot shows no visible line (button still disabled and explained)', async () => {
+    const s = setup();
+    try {
+      const key = s.target.querySelector('[data-testid="rx-tx-key"]') as HTMLButtonElement;
+      expect(key.disabled).toBe(true);
+      expect(faultLine(s.target)).toBeNull();
+      const description = document.getElementById(key.getAttribute('aria-describedby')!);
+      expect(description?.textContent).toContain(messageFromReasonCode('txAuthorityUnavailable'));
+    } finally {
+      await teardown(s);
+    }
+  });
+
+  it('fresh then stale shows the line without any press', async () => {
+    const s = setup();
+    try {
+      vi.spyOn(s.browser.dependencies, 'refresh').mockResolvedValue(undefined);
+      receiveManagedTransmitSnapshot(freshSnapshot());
+      await s.controller.refresh();
+      flushSync();
+      expect(faultLine(s.target)).toBeNull();
+      invalidateManagedTransmit();
+      await s.controller.refresh();
+      flushSync();
+      const reason = faultLine(s.target) as HTMLElement;
+      expect(reason).not.toBeNull();
+      expect(reason.textContent).toBe(messageFromReasonCode('txAuthorityUnavailable'));
+      expect(reason.closest('.sr-only, [hidden]')).toBeNull();
+    } finally {
+      await teardown(s);
+    }
+  });
+
+  it('a refused press shows the line even before the first snapshot', async () => {
+    const s = setup();
+    try {
+      // The key button is disabled at startup, so this drives the same
+      // `transmitOn` the key button calls once enabled (the enabled-click
+      // race reaches it the same way).
+      expect(faultLine(s.target)).toBeNull();
+      vi.spyOn(s.browser.dependencies, 'refresh')
+        .mockImplementation(() => new Promise<void>(() => {}));
+      s.controller.transmitOn();
+      expect(h.notify).toHaveBeenCalledExactlyOnceWith(
+        'error', messageFromReasonCode('txAuthorityUnavailable'), 'txAuthorityUnavailable',
+      );
+      flushSync();
+      const reason = faultLine(s.target) as HTMLElement;
+      expect(reason).not.toBeNull();
+      expect(reason.textContent).toBe(messageFromReasonCode('txAuthorityUnavailable'));
+    } finally {
+      await teardown(s);
+    }
+  });
+});

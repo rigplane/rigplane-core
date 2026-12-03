@@ -37,7 +37,8 @@ import { getManagedAppTxController, provideManagedAppTxHost } from '../managed-a
 
 const idle = (): ManagedTxState => ({
   phase: 'idle', intent: null, radioTx: 'off', txRisk: 'none', fault: null, faultDetail: null,
-  fresh: true, releaseRequired: false, configuredSeconds: 180,
+  fresh: true, everFresh: true, refusedStalePress: false,
+  releaseRequired: false, configuredSeconds: 180,
   remainingMs: null, lastOperation: null,
 });
 const keyed = (intent: 'momentary' | 'latched'): ManagedTxState => ({

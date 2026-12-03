@@ -100,7 +100,8 @@ describe('managed TX controller publication (MOR-2551)', () => {
 
   const BASE: ManagedTxState = {
     phase: 'idle', intent: null, radioTx: 'off', txRisk: 'none', fault: null, faultDetail: null,
-    fresh: true, releaseRequired: false, configuredSeconds: 180, remainingMs: null,
+    fresh: true, everFresh: true, refusedStalePress: false,
+    releaseRequired: false, configuredSeconds: 180, remainingMs: null,
     lastOperation: null,
   };
   // Typed `ManagedTxState`, so tsc requires a row for every field.
@@ -108,11 +109,19 @@ describe('managed TX controller publication (MOR-2551)', () => {
     phase: 'failed', intent: 'momentary', radioTx: 'on', txRisk: 'uncertain', fault: 'rejected',
     // `faultDetail` is typed `null`; the cast lets this row check that the comparison reads it.
     faultDetail: 'detail' as unknown as null,
-    fresh: false, releaseRequired: true, configuredSeconds: 240, remainingMs: 900,
+    fresh: false, everFresh: false, refusedStalePress: true,
+    releaseRequired: true, configuredSeconds: 240, remainingMs: 900,
     lastOperation: 'ptt_on',
   };
 
-  it.each(Object.keys(CHANGED) as Array<keyof ManagedTxState>)(
+  // MOR-4934: `everFresh` is controller memory latched on fresh (and reset on
+  // the session boundary), not a projection of the fake snapshot — a fake
+  // that merely carries it cannot drive the latch, so it stays out of this
+  // loop. Its behavior is pinned by the MOR-4934 refusal-visibility tests.
+  const PROJECTION_FIELDS = (Object.keys(CHANGED) as Array<keyof ManagedTxState>)
+    .filter((field) => field !== 'everFresh');
+
+  it.each(PROJECTION_FIELDS)(
     'a change to %s alone notifies exactly once with the new value',
     async (field) => {
       expect(CHANGED[field]).not.toBe(BASE[field]);
@@ -156,7 +165,10 @@ describe('managed TX controller publication (MOR-2551)', () => {
 
     expect(r.seen).toHaveLength(1);
     expect(r.seen[0]).not.toEqual(before);
-    expect(r.seen[0]).toEqual(project(s));
+    // MOR-4934: the pure projection carries no history (always false there);
+    // the controller latches ever-freshness, and every row above has seen a
+    // fresh snapshot (or starts from one), so the delivered view reads true.
+    expect(r.seen[0]).toEqual({ ...project(s), everFresh: true });
   });
 
   it('provider or session invalidation notifies once; a repeated one notifies nobody', () => {
