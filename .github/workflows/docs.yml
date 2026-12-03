@@ -67,7 +67,7 @@ jobs:
     # inspection, and publishes nothing.
     if: github.ref == 'refs/heads/main'
     needs: build
-    runs-on: [self-hosted, Linux, light]
+    runs-on: [self-hosted, Linux, light, home]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

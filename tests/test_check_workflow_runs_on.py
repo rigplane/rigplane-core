@@ -77,7 +77,7 @@ def test_rejects_light_pool_without_linux(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "labels", ["Linux, light", "Linux, ARM64, light", "linux, light"]
+    "labels", ["Linux, light", "Linux, ARM64, light", "linux, light", "Linux, light, home"]
 )
 def test_accepts_approved_light_pool(tmp_path: Path, labels: str) -> None:
     write_workflow(
