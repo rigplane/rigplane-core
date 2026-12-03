@@ -14,7 +14,6 @@ the ingress capture gate.
 
 from __future__ import annotations
 
-import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -22,6 +21,7 @@ from test_controller_authority import Safety
 from test_rigctld_handler import make_mock_radio
 from test_rigctld_managed_context import _AuthorityTouchProbe, _DefaultExecutor
 
+import rigplane.rigctld.handler as rigctld_handler_module
 from rigplane.core.command_service import CommandService
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -32,18 +32,25 @@ from rigplane.core.state_store import StateStore
 from rigplane.rigctld.contract import HamlibError, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.protocol import parse_line
+from rigplane.testing.timing import VirtualClock
 from rigplane.runtime._poller_types import CommandQueue
 
 
-def _rx_store() -> StateStore:
-    """Fresh-known-RX store so only the controller gate decides these rows."""
+def _rx_store(now: float) -> StateStore:
+    """Fresh-known-RX store so only the controller gate decides these rows.
+
+    The observation stamp comes from the shared virtual clock, never the
+    wall: this file's only direct clock read used to be ``time.monotonic()``
+    here, and the handler's own ``time.monotonic()`` (the link-loss gate)
+    is scoped to the same clock by each test.
+    """
     store = StateStore()
     store.apply(
         Observation(
             path=FieldPath.global_("tx_state", "ptt"),
             value=False,
             source=SourceMetadata(source="test", provider="tests"),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=now,
             max_age=1e9,
         )
     )
@@ -70,20 +77,20 @@ async def held_controller():
         await authority.release(grant["controller_key"])
 
 
-def _unmanaged_handler(authority, **config_kwargs):
+def _unmanaged_handler(authority, now: float, **config_kwargs):
     radio = make_mock_radio()
     radio._controller_authority = authority
     radio._send_civ_raw = AsyncMock(return_value=None)
-    store = _rx_store()
+    store = _rx_store(now)
     handler = RigctldHandler(radio, RigctldConfig(**config_kwargs), state_store=store)
     return handler, radio
 
 
-def _managed_handler(authority):
+def _managed_handler(authority, now: float):
     radio = make_mock_radio()
     radio._controller_authority = authority
     radio._send_civ_raw = AsyncMock(return_value=None)
-    store = _rx_store()
+    store = _rx_store(now)
     handler = RigctldHandler(
         radio,
         RigctldConfig(),
@@ -115,9 +122,14 @@ _TRANSMISSION_END_WIRES = (
     ids=["ptt-off", "cmd29-ptt-off", "voice-stop", "cmd29-voice-stop"],
 )
 async def test_unmanaged_raw_transmission_end_skips_controller_capture(
-    held_controller, wire, frame
+    held_controller,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    wire,
+    frame,
 ):
-    handler, radio = _unmanaged_handler(held_controller)
+    virtual_clock.scope_to(monkeypatch, rigctld_handler_module)
+    handler, radio = _unmanaged_handler(held_controller, virtual_clock.now)
 
     response = await handler.execute(parse_line(wire))
 
@@ -146,9 +158,13 @@ async def test_unmanaged_raw_transmission_end_skips_controller_capture(
     ],
 )
 async def test_unmanaged_non_transmission_end_raw_still_requires_the_controller_seat(
-    held_controller, wire
+    held_controller,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    wire,
 ):
-    handler, radio = _unmanaged_handler(held_controller)
+    virtual_clock.scope_to(monkeypatch, rigctld_handler_module)
+    handler, radio = _unmanaged_handler(held_controller, virtual_clock.now)
 
     response = await handler.execute(parse_line(wire))
 
@@ -159,8 +175,16 @@ async def test_unmanaged_non_transmission_end_raw_still_requires_the_controller_
 @pytest.mark.parametrize(
     "wire", [b"T 0", b"w FE FE 98 E0 1C 00 00 FD"], ids=["typed-unkey", "raw-dekey"]
 )
-async def test_read_only_still_refuses_both_unkeys(held_controller, wire):
-    handler, radio = _unmanaged_handler(held_controller, read_only=True)
+async def test_read_only_still_refuses_both_unkeys(
+    held_controller,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    wire,
+):
+    virtual_clock.scope_to(monkeypatch, rigctld_handler_module)
+    handler, radio = _unmanaged_handler(
+        held_controller, virtual_clock.now, read_only=True
+    )
 
     response = await handler.execute(parse_line(wire))
 
@@ -171,8 +195,11 @@ async def test_read_only_still_refuses_both_unkeys(held_controller, wire):
 
 async def test_managed_non_controller_raw_dekey_is_refused_by_payload(
     held_controller,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    handler, radio = _managed_handler(held_controller)
+    virtual_clock.scope_to(monkeypatch, rigctld_handler_module)
+    handler, radio = _managed_handler(held_controller, virtual_clock.now)
 
     response = await handler.execute(parse_line(b"w FE FE 98 E0 1C 00 00 FD"))
 
@@ -182,8 +209,11 @@ async def test_managed_non_controller_raw_dekey_is_refused_by_payload(
 
 async def test_managed_non_controller_raw_tuner_off_is_refused_at_ingress(
     held_controller,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    handler, radio = _managed_handler(held_controller)
+    virtual_clock.scope_to(monkeypatch, rigctld_handler_module)
+    handler, radio = _managed_handler(held_controller, virtual_clock.now)
 
     response = await handler.execute(parse_line(b"w FE FE 98 E0 1C 01 00 FD"))
 

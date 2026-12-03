@@ -1,5 +1,9 @@
 // @ts-check
 /** @type {import('@stryker-mutator/api/core').PartialStrykerOptions} */
+import { cappedMaxWorkers } from './vitest.workers.ts';
+
+// One worker-pool budget for every vitest run (frontend/vitest.workers.ts, MOR-5212):
+// a runner allotted 2 CPUs runs 2 mutants at a time, each with its one vitest worker.
 export default {
   mutate: [
     'src/lib/transport/controller-client.ts',
@@ -23,7 +27,7 @@ export default {
   // vitest does not type-check, so that buys nothing here.
   disableTypeChecks: false,
   timeoutMS: 5000,
-  concurrency: 4,
+  concurrency: cappedMaxWorkers(),
   reporters: ['html', 'json', 'clear-text'],
   thresholds: { high: 80, low: 60, break: null },
 }

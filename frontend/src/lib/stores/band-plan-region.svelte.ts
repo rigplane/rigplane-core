@@ -6,12 +6,20 @@
 
 import { getAuthHeaders } from '$lib/auth';
 import { apiFetch } from '$lib/api/api-fetch';
+import { BROADCAST_SW_BANDS } from '$lib/data/arrl-band-plan';
+import {
+  localCopyServesRegion, parseSegmentsResponse, type RemoteSegment,
+} from '../../components/spectrum/band-plan-logic';
 
 const CONFIG_URL = '/api/v1/band-plan/config';
 
 /** `null` until the server has said which region is in effect. */
 let region = $state<string | null>(null);
 let availableRegions = $state<string[]>([]);
+let remoteReceiveSegments = $state.raw<readonly RemoteSegment[] | null>(null);
+const bundledBroadcastSegments = BROADCAST_SW_BANDS.flatMap(({ segments }) =>
+  segments.map(({ startHz, endHz, label }) => ({ start: startHz, end: endHz, label, layer: 'broadcast' })),
+);
 
 let inflight: { request: Promise<void>; epoch: number } | null = null;
 // Bumped by every accepted region change, so a config read that started
@@ -24,6 +32,24 @@ export function getBandPlanRegion(): string | null {
 
 export function getAvailableBandPlanRegions(): string[] {
   return availableRegions;
+}
+
+export function getReceiveBandPlanSegments() {
+  return remoteReceiveSegments ?? (localCopyServesRegion(region) ? bundledBroadcastSegments : []);
+}
+
+export async function loadReceiveBandPlanSegments(signal: AbortSignal): Promise<void> {
+  remoteReceiveSegments = null;
+  // The broadcast and utility layers are shared across regions.
+  const url = `/api/v1/band-plan/segments?start=0&end=${Number.MAX_SAFE_INTEGER}&layers=broadcast,utility`;
+  try {
+    const response = await apiFetch(url, { signal, redirect: 'error' });
+    if (!response.ok) return;
+    const data: unknown = await response.json();
+    if (!signal.aborted) remoteReceiveSegments = parseSegmentsResponse(data);
+  } catch {
+    // Use the bundled broadcast plan when it serves the effective region.
+  }
 }
 
 /** Read the server's band-plan config. Concurrent callers share one request. */
@@ -73,4 +99,5 @@ export function resetBandPlanRegionForTests(): void {
   availableRegions = [];
   inflight = null;
   epoch = 0;
+  remoteReceiveSegments = null;
 }

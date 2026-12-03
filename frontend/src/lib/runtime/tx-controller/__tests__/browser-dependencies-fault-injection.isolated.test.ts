@@ -112,6 +112,45 @@ describe('managed browser TX fault injection', () => {
     }
   });
 
+  it('managed PTT with a denied microphone sends no key and raises the mic banner (F4)', async () => {
+    // Bench provoke: deny mic permission, press PTT. The attempt must fail
+    // closed — no ptt_on reaches the radio (nothing keyed, nothing reported
+    // to the server) — while the operator still sees the mic-denied banner.
+    const { TxMic } = await import('$lib/audio/tx-mic');
+    const { audioManager } = await import('$lib/audio/audio-manager');
+    const startMic = vi.spyOn(TxMic.prototype, 'start').mockResolvedValue({
+      code: 'permission' as const, category: 'NotAllowedError',
+      reason: 'permission denied', at: Date.now(),
+    });
+    const notifyOperator = vi.fn();
+    audioManager.setOperatorNotifier(notifyOperator);
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    const tx = controller({
+      startAudio: () => audioManager.startTx(),
+      stopLocalAudio: () => audioManager.stopTx(),
+      onAudioDied: (handler) => audioManager.onTxAudioDied(handler),
+    });
+    try {
+      tx.pttOn();
+      await vi.waitFor(() => expect(notifyOperator).toHaveBeenCalledTimes(1));
+      expect(notifyOperator).toHaveBeenCalledWith(
+        'error',
+        'TX audio failed to start: permission denied',
+        'txAudioMicPermissionDenied',
+        { reason: 'permission denied' },
+      );
+      expect(h.sendPtt).not.toHaveBeenCalled();
+      expect(h.submit).not.toHaveBeenCalled();
+    } finally {
+      tx.dispose();
+      audioManager.stopTx();
+      audioManager.setOperatorNotifier(null);
+      startMic.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(['ptt', 'transmit'] as const)(
     'session release cancels deferred %s audio preparation without a late ON', async (intent) => {
     let ready!: (error: string | null) => void;

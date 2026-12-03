@@ -30,29 +30,43 @@ too so the fix does not regress it.
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers import ControlHandler
 from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import SetFilter, SetIfShift, SetNB
 
 pytestmark = pytest.mark.asyncio
 
+_PACING_WINDOW_S = 0.05
+"""``ControlHandler._CMD_MIN_INTERVAL``: one physical enqueue per 50 ms."""
+
 
 def _control_handler(
     ws: object | None = None,
     radio: object | None = None,
     server: object | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> ControlHandler:
     if ws is None:
         ws = SimpleNamespace(
             outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock()
         )
-    return ControlHandler(ws, radio, "9.9.9", "IC-7610", server=server)
+    return ControlHandler(
+        ws,
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=server,
+        clock=time.monotonic if clock is None else clock,
+    )
 
 
 class _QueueRecorder:
@@ -133,15 +147,30 @@ async def test_set_filter_distinct_targets_both_reach_radio() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_set_filter_same_target_still_coalesces() -> None:
+@pytest.mark.timeout(10)
+async def test_set_filter_same_target_still_coalesces(
+    virtual_clock: VirtualClock,
+) -> None:
+    """The whole burst lands inside ONE pacing window (MOR-5212).
+
+    The window is ``_CMD_MIN_INTERVAL`` of the handler's clock and the
+    deferred flush is a loop timer: on the real clock a loaded runner could
+    spend the 50 ms between two awaited ``_handle_command`` calls, and
+    click-1 dispatched at once instead of coalescing (2 writes, not 1).
+    The handler's ``clock=`` seam and ``loop.time`` both read the virtual
+    clock here, so the burst is inside the window by construction and the
+    flush fires on ``clock.elapse``.
+    """
     ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock())
     queue = _QueueRecorder()
     handler = _control_handler(
         ws=ws,
         radio=SimpleNamespace(connected=True),
         server=SimpleNamespace(command_queue=queue),
+        clock=virtual_clock,
     )
 
+    click0_at = virtual_clock()
     for i in range(3):
         await handler._handle_command(
             {
@@ -156,6 +185,9 @@ async def test_set_filter_same_target_still_coalesces() -> None:
     filter_writes = [item for item in queue.items if isinstance(item, SetFilter)]
     assert len(filter_writes) == 1
     key = "set_filter:0:'FIL1'"
+    assert virtual_clock() - click0_at < _PACING_WINDOW_S
+    # The pacing boundary: the deferred flush is a virtual loop timer.
+    await virtual_clock.elapse(_PACING_WINDOW_S)
     await _await_flush(handler, key)
     filter_writes = [item for item in queue.items if isinstance(item, SetFilter)]
     assert len(filter_writes) == 2

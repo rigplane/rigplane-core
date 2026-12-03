@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { TRANSMIT_CAPABILITIES, type TransmitCapability } from '$lib/transmit-capabilities';
   import { onMount, tick } from 'svelte';
   import { hasCapability } from '$lib/stores/capabilities.svelte';
   import { getConnectionStatus, getRadioPowerOn } from '$lib/stores/connection.svelte';
@@ -15,11 +16,13 @@
   import AntennaPanel from '../../components-v2/panels/AntennaPanel.svelte';
   import CwPanel from '../../components-v2/panels/CwPanel.svelte';
 
-  type PendingConfirm = { message: string; action: () => void | Promise<void>; formatError?: (err: unknown) => string };
+  type PendingConfirm = { message: string; action: () => void | Promise<void>; formatError?: (err: unknown) => string; capability?: TransmitCapability };
   let confirmOpen = $state(false), confirmMessage = $state(''), confirmError = $state<string | null>(null);
   let confirmBusy = $state(false), controlsOpen = $state(false);
   let pendingConfirm: PendingConfirm | null = null;
+  let confirmCapability = $state<TransmitCapability | undefined>();
   function requestConfirm(request: PendingConfirm) {
+    confirmCapability = request.capability;
     pendingConfirm = request; confirmMessage = request.message; confirmError = null; confirmOpen = true;
   }
   function handleConfirmCancel() { confirmOpen = false; confirmError = null; pendingConfirm = null; }
@@ -42,7 +45,8 @@
   }
   function requestPower(on: boolean, origin?: 'powered-off-overlay'): boolean {
     if (confirmOpen || !powerRequestAllowed(on, origin)) return false;
-    requestConfirm({ message: t(on ? 'core.statusbar.power.confirmTurnOn' : 'core.statusbar.power.confirmTurnOff'),
+    requestConfirm({ capability: on ? TRANSMIT_CAPABILITIES.powerOn.id : undefined,
+      message: t(on ? 'core.statusbar.power.confirmTurnOn' : 'core.statusbar.power.confirmTurnOff'),
       action: () => !powerRequestAllowed(on, origin) ? undefined : on ? runtime.system.powerOn() : runtime.system.powerOff(),
       formatError: err => t(on ? 'core.statusbar.power.failedTurnOn' : 'core.statusbar.power.failedTurnOff', { detail: String(err) }) });
     return true;
@@ -79,20 +83,34 @@
   } from './host-api';
   import {
     DEFAULT_LOCAL_EXTENSION_DOCK_MODE,
+    clampLocalExtensionPosition,
     getLocalExtensionDockMode,
+    getLocalExtensionPosition,
     loadLocalExtensionDockLayout,
     saveLocalExtensionDockLayout,
     setLocalExtensionDockMode,
+    setLocalExtensionPosition,
+    type LocalExtensionFloatingPosition,
     type LocalExtensionDockMode,
     type LocalExtensionDockLayoutState,
   } from './dock-layout';
 
   let extensions = $state<LocalExtensionDescriptor[]>([]);
   let renderedExtensions = $state<LocalExtensionDescriptor[]>([]);
-  let dockLayout = $state<LocalExtensionDockLayoutState>({
-    version: 1,
-    extensions: {},
-  });
+  let dockLayout = $state<LocalExtensionDockLayoutState>(loadLocalExtensionDockLayout(null));
+  let hostElement = $state<HTMLElement | undefined>();
+  let viewport = $state({ width: 0, height: 0 });
+  let dragPosition = $state<(LocalExtensionFloatingPosition & { id: string }) | null>(null);
+  let frontOrder = $state<string[]>([]);
+  let dragSession: {
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origin: LocalExtensionFloatingPosition;
+  } | null = null;
+  /** Below this width the host lays panels out as a full-width sheet; free placement is off. */
+  const FREE_PLACEMENT_MIN_WIDTH = 761;
   const disposers = new Map<string, () => void>();
   const registrations = new Map<string, LocalExtensionRegistration>();
   const dockModes: LocalExtensionDockMode[] = [
@@ -178,6 +196,136 @@
     return renderedExtensions.filter((extension) => modeFor(extension.id) === mode);
   }
 
+  function measureViewport(): void {
+    viewport = {
+      width: window.innerWidth,
+      height: hostElement?.clientHeight || window.innerHeight,
+    };
+  }
+
+  // The host element appears only once a panel is registered, so the first
+  // measurement in onMount sees the whole window. Measure again when the host
+  // binds and whenever its bounds change (app chrome, window, zoom).
+  $effect(() => {
+    if (!hostElement) {
+      return;
+    }
+    measureViewport();
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(measureViewport);
+    observer.observe(hostElement);
+    return () => observer.disconnect();
+  });
+
+  /** Where a floating panel sits when the user has moved it; undefined = default stack. */
+  function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
+    if (modeFor(id) !== 'floating' || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
+      return undefined;
+    }
+    if (dragPosition?.id === id) {
+      return clampLocalExtensionPosition(dragPosition, viewport);
+    }
+    const stored = getLocalExtensionPosition(dockLayout, id);
+    return stored ? clampLocalExtensionPosition(stored, viewport) : undefined;
+  }
+
+  function panelStyle(id: string): string | undefined {
+    const position = freePositionFor(id);
+    if (!position) {
+      return undefined;
+    }
+    return `--lx-x:${position.x}px;--lx-y:${position.y}px;z-index:${frontOrder.indexOf(id) + 2}`;
+  }
+
+  function bringToFront(id: string): void {
+    if (frontOrder[frontOrder.length - 1] !== id) {
+      frontOrder = [...frontOrder.filter((candidate) => candidate !== id), id];
+    }
+  }
+
+  function onHeaderPointerDown(event: PointerEvent, id: string): void {
+    // One pointer owns a drag; a second pointer cannot take it over.
+    if (dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
+      return;
+    }
+    if ((event.target as Element | null)?.closest('button')) {
+      return;
+    }
+    measureViewport();
+    if (viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
+      return;
+    }
+    const header = event.currentTarget as HTMLElement;
+    let origin = freePositionFor(id);
+    if (!origin) {
+      const rect = header.closest('section')?.getBoundingClientRect();
+      const hostTop = hostElement?.getBoundingClientRect().top ?? 0;
+      origin = { x: rect?.left ?? 0, y: (rect?.top ?? 0) - hostTop };
+    }
+    dragSession = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, origin };
+    header.setPointerCapture?.(event.pointerId);
+    event.preventDefault();
+  }
+
+  function onHeaderPointerMove(event: PointerEvent): void {
+    if (!dragSession || event.pointerId !== dragSession.pointerId) {
+      return;
+    }
+    const next = clampLocalExtensionPosition(
+      {
+        x: dragSession.origin.x + event.clientX - dragSession.startX,
+        y: dragSession.origin.y + event.clientY - dragSession.startY,
+      },
+      viewport,
+    );
+    dragPosition = { id: dragSession.id, ...next };
+  }
+
+  /** Drop an unfinished drag without saving (lost capture, cancel, header removed). */
+  function cancelHeaderDrag(event?: PointerEvent): void {
+    if (!dragSession || (event && event.pointerId !== dragSession.pointerId)) {
+      return;
+    }
+    dragSession = null;
+    dragPosition = null;
+  }
+
+  /** Save only on the owning pointer's own release. */
+  function endHeaderDrag(event: PointerEvent): void {
+    if (!dragSession || event.pointerId !== dragSession.pointerId) {
+      return;
+    }
+    const position = dragPosition && clampLocalExtensionPosition(dragPosition, viewport);
+    const id = dragSession.id;
+    dragSession = null;
+    dragPosition = null;
+    (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+    if (position) {
+      dockLayout = setLocalExtensionPosition(dockLayout, id, position);
+      saveLocalExtensionDockLayout(dockLayout);
+    }
+  }
+
+  /** Svelte action: a header removed mid-drag (dock, collapse, unmount) ends its drag. */
+  function trackDragHandle(_node: HTMLElement, id: string) {
+    return {
+      destroy() {
+        if (dragSession?.id === id) {
+          dragSession = null;
+          dragPosition = null;
+        }
+      },
+    };
+  }
+
+  /** The Float button returns a moved panel to its default place in the stack. */
+  function floatPanel(id: string): void {
+    dockLayout = setLocalExtensionPosition(dockLayout, id, null);
+    setDockMode(id, 'floating');
+  }
+
   function setDockMode(id: string, mode: LocalExtensionDockMode): void {
     dockLayout = setLocalExtensionDockMode(dockLayout, id, mode);
     saveLocalExtensionDockLayout(dockLayout);
@@ -224,6 +372,8 @@
     let disposed = false;
     const uninstallApi = installLocalExtensionHostApi(window, api);
     dockLayout = loadLocalExtensionDockLayout();
+    measureViewport();
+    window.addEventListener('resize', measureViewport);
 
     // Public host boundary: this component only mounts generic same-origin
     // extension URLs from the local manifest. Extension implementations stay
@@ -242,11 +392,13 @@
       renderedExtensions = [];
       registrations.clear();
       uninstallApi();
+      window.removeEventListener('resize', measureViewport);
     };
   });
 </script>
 
 <ConfirmDialog open={confirmOpen} message={confirmMessage} error={confirmError} busy={confirmBusy}
+  capability={confirmCapability}
   confirmLabel={t('common.action.ok')} cancelLabel={t('common.action.cancel')}
   onConfirm={handleConfirmOk} onCancel={handleConfirmCancel} />
 <BottomSheet bind:open={controlsOpen} title={t('core.settings.dialogLabel')}>
@@ -254,7 +406,7 @@
 </BottomSheet>
 
 {#if renderedExtensions.length > 0}
-  <aside class="local-extension-host" aria-label="Local extensions">
+  <aside class="local-extension-host" aria-label="Local extensions" bind:this={hostElement}>
     {#each dockModes as dockMode}
       {@const dockedExtensions = extensionsForMode(dockMode)}
       {#if dockedExtensions.length > 0}
@@ -265,8 +417,12 @@
             <section
               class="local-extension-panel"
               class:local-extension-panel--collapsed={currentMode === 'collapsed'}
+              class:local-extension-panel--free={freePositionFor(extension.id) !== undefined}
               data-local-extension-mount={extension.mount}
               data-local-extension-dock-mode={currentMode}
+              style={panelStyle(extension.id)}
+              onpointerdowncapture={() => bringToFront(extension.id)}
+              onfocusin={() => bringToFront(extension.id)}
             >
               {#if currentMode === 'collapsed'}
                 <button
@@ -280,7 +436,19 @@
                   <span>{title}</span>
                 </button>
               {:else}
-                <header class="local-extension-header">
+                <!-- Pointer drag is a mouse/touch enhancement; keyboard users move panels with the dock buttons. -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <header
+                  class="local-extension-header"
+                  class:local-extension-header--draggable={currentMode === 'floating'}
+                  data-local-extension-drag-handle
+                  onpointerdown={(event) => onHeaderPointerDown(event, extension.id)}
+                  onpointermove={onHeaderPointerMove}
+                  onpointerup={endHeaderDrag}
+                  onpointercancel={cancelHeaderDrag}
+                  onlostpointercapture={cancelHeaderDrag}
+                  use:trackDragHandle={extension.id}
+                >
                   <div class="local-extension-title">{title}</div>
                   <div class="local-extension-tools" aria-label={`${title} dock placement`}>
                     <button
@@ -288,7 +456,7 @@
                       aria-label={`Float ${title}`}
                       aria-pressed={currentMode === 'floating'}
                       title="Float"
-                      onclick={() => setDockMode(extension.id, 'floating')}
+                      onclick={() => floatPanel(extension.id)}
                     >
                       <Move size={14} aria-hidden="true" />
                     </button>
@@ -441,6 +609,16 @@
     border-bottom: 1px solid var(--v2-border-panel, var(--panel-border));
   }
 
+  .local-extension-header--draggable {
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .local-extension-header--draggable:active {
+    cursor: grabbing;
+  }
+
   .local-extension-title {
     min-width: 0;
     padding: 6px 8px;
@@ -513,6 +691,17 @@
 
   .local-extension-content--collapsed {
     display: none;
+  }
+
+  @media (min-width: 761px) {
+    /* Moved by the user (MOR-5015): placed inside the host area, below the app chrome. */
+    .local-extension-panel--free {
+      position: fixed;
+      top: calc(var(--rp-chrome-top, 0px) + var(--lx-y, 0px));
+      left: var(--lx-x, 0px);
+      width: min(420px, calc(100vw - 24px));
+      flex: none;
+    }
   }
 
   @media (max-width: 760px) {

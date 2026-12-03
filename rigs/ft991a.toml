@@ -52,6 +52,9 @@ serial_functions = [{ vid = "10C4", pid = "EA70" }]
 # and sample rate (see [audio] above).
 
 [power]
+# Power-on by command (MOR-5021): global.tx_state.power_on is unsupported; the PS1
+# power-on sequence is not implemented (see the notes at the end of this file).
+power_on_by_command = { serial = "unsupported" }
 max_watts = 100
 # PC POWER CONTROL (PDF p.15): P1 spans 005-100 W, so the radio refuses
 # anything below 5 W; the backend clamps a lower request up to this floor
@@ -446,6 +449,15 @@ codes = [
     "6", "7", "8", "9", "A",
     "B", "C", "D", "E",
 ]
+
+[modes.entries]
+"CW-U" = { hamlib = "CW" }
+"CW-L" = { hamlib = "CWR" }
+"RTTY-L" = { hamlib = "RTTY" }
+"RTTY-U" = { hamlib = "RTTYR" }
+"DATA-U" = { hamlib = "PKTUSB", data_partner = "USB" }
+"DATA-L" = { hamlib = "PKTLSB", data_partner = "LSB" }
+"DATA-FM" = { data_partner = "FM" }
 
 [filters]
 list = []

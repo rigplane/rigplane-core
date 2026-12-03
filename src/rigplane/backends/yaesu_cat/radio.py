@@ -21,13 +21,15 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
-from ...core.serial_open import serial_open_diagnostic
+from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
 from ...core.types import MemoryEntry, ToneSquelchType
 from ...exceptions import (
     AudioFormatError,
+    CatReplyValidationError,
     CommandError,
+    CommandNotSupportedError,
     CommandRejectedError,
     ModeReadbackError,
 )
@@ -40,6 +42,7 @@ from ...profiles.control_domain import (
     validate_control_raw_value,
 )
 from ...radio_state import RadioState
+from ...core.radio_owned_modes import ModeWriteEvidence
 from ...runtime.callable_support import supports_callable
 from ...runtime._connection_state import RadioConnectionState
 from ...runtime.local_tx_work import LocalTxWorkRunner
@@ -50,6 +53,8 @@ from ...runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
     EffectToken,
+    ManagedTxActuationRefused,
+    ManagedTxRefusalReason,
 )
 from ...types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
 from .memory import memory_entry_from_cat
@@ -197,6 +202,14 @@ class FilterWidthReading:
     radio_default: bool
 
 
+class CatReadParseError(CatParseError):
+    """A parse error with the actual CAT command that got the bad reply."""
+
+    def __init__(self, command: str, error: CatParseError) -> None:
+        self.command = command
+        super().__init__(error.template, error.response, error.reason)
+
+
 class YaesuCatRadio:
     """Radio backend for Yaesu FTX-1 (and compatible) transceivers.
 
@@ -302,6 +315,7 @@ class YaesuCatRadio:
             device=device, baudrate=baudrate, reply_heads=frozenset(reply_heads)
         )
         self._state = RadioState()
+        self._mode_write_evidence = ModeWriteEvidence(self.profile.radio_owned_modes)
         self._audio_bus: AudioBus | None = None
         self._audio_session: AudioSession | None = None
         self._audio_seq = 0
@@ -352,6 +366,14 @@ class YaesuCatRadio:
         for name, code in zip(self._config.modes, self._config.mode_codes, strict=True):
             self._code_to_mode[code] = name
             self._mode_to_code[name] = code
+        self._plain_by_data_mode = {
+            name: entry.data_partner
+            for name, entry in self._config.mode_entries.items()
+            if entry.data_partner is not None
+        }
+        self._data_by_plain_mode = {
+            plain: data for data, plain in self._plain_by_data_mode.items()
+        }
 
         # MOR-561: poll-lane fields whose field-level CAT failure has already
         # been warned about once. Persists across poll cycles (the observation
@@ -422,7 +444,7 @@ class YaesuCatRadio:
         """
         if (
             self._connection_identity is not None
-            and self._transport.connected
+            and self._transport.io_available
             and self._identity_permits_commands()
         ):
             return
@@ -434,6 +456,7 @@ class YaesuCatRadio:
         self._cancel_identity_reread()
         self._identity_generation += 1
         generation = self._identity_generation
+        self._mode_write_evidence.reset()
         # MOR-4207: the first open and the first byte at the head of the
         # connect order (the profile baud); the rest is asked on silence.
         connect_bauds = self._serial_connect_bauds()
@@ -445,16 +468,17 @@ class YaesuCatRadio:
                 await self._transport.connect()
             except (CatTransportError, OSError) as exc:
                 cause = exc if isinstance(exc, OSError) else exc.__cause__
-                if not isinstance(cause, OSError) or not serial_open_diagnostic(
-                    cause
-                ).startswith("serial_not_found"):
+                if not isinstance(cause, OSError):
                     raise
-                message = (
-                    f"Radio not connected, waiting for the port {self._device}: {exc}"
-                )
+                diagnostic, os_error = serial_open_details(cause)
+                if not diagnostic.startswith("serial_not_found"):
+                    raise
+                logger.debug("Waiting for CAT serial port %s: %s", self._device, exc)
                 if generation == self._identity_generation:
-                    self.last_error = message
-                raise RadioConnectionError(message) from cause
+                    self.last_error = diagnostic
+                failure = RadioConnectionError(diagnostic)
+                failure.serial_open_os_error = os_error
+                raise failure from cause
             if generation != self._identity_generation:
                 await self._transport.close()
                 return
@@ -483,7 +507,7 @@ class YaesuCatRadio:
         if generation != self._identity_generation:
             return
         if answered is None:
-            if not self._transport.connected:
+            if not self._identity_stream_available():
                 # No live port exists to hold — the open did not survive
                 # the probe. This connect must not report success.
                 self._connection_identity = None
@@ -522,11 +546,16 @@ class YaesuCatRadio:
         self._cancel_identity_reread()
         self._identity_generation += 1
         self._connection_identity = None
+        self._mode_write_evidence.reset()
         self._audio_reestablish_generation = None
         await self._audio_driver.stop_rx()
         await self._audio_driver.stop_tx()
         async with self._serial_open_lock:
             await self._transport.close()
+            self._transport.serial_open_os_error = None
+        health = getattr(self._transport, "_link_health", None)
+        if health is not None:
+            health.end_session()
 
     async def __aenter__(self) -> "YaesuCatRadio":
         await self.connect()
@@ -550,6 +579,14 @@ class YaesuCatRadio:
         return self._identity_permits_commands()
 
     @property
+    def control_connected(self) -> bool:
+        return self._transport.connected
+
+    @property
+    def serial_no_reply(self) -> bool:
+        return getattr(self._transport, "no_reply", False) is True
+
+    @property
     def radio_ready(self) -> bool:
         """Whether the backend is ready for commands."""
         return self.connected
@@ -564,6 +601,10 @@ class YaesuCatRadio:
     @property
     def serial_open_error(self) -> str | None:
         return self.last_error if self._waiting_for_serial_port else None
+
+    @property
+    def serial_open_os_error(self) -> SerialOpenOsError | None:
+        return self._transport.serial_open_os_error
 
     def start_reconnect_recovery(self) -> None:
         """Let the existing CAT poller retry a failed startup port open."""
@@ -627,11 +668,17 @@ class YaesuCatRadio:
         task = self._identity_reread_task
         return task is not None and not task.done()
 
+    def _identity_stream_available(self) -> bool:
+        health = getattr(self._transport, "_link_health", None)
+        return self._transport.io_available and not (
+            health is not None and health.io_failed
+        )
+
     def _identity_hold_owns_open_link(self) -> bool:
         """Whether the identity phase owns the live open port."""
         return (
             self._identity_hold_status_held()
-            and self._transport.connected
+            and self._identity_stream_available()
             and self._identity_hold_has_owner()
         )
 
@@ -675,7 +722,7 @@ class YaesuCatRadio:
                 start=start,
                 retune=transport.set_baudrate,
                 heard_at=heard_at,
-                usable=lambda: not retired() and transport.connected,
+                usable=lambda: not retired() and self._identity_stream_available(),
             )
             if found is not None and answered is not None:
                 logger.info(
@@ -882,6 +929,10 @@ class YaesuCatRadio:
     def last_valid_frame_monotonic(self) -> float | None:
         """Monotonic time of the last response accepted by the profile parser."""
         return self._transport.last_valid_frame_monotonic
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._transport.last_reply_monotonic
 
     @property
     def liveness_stale_after_ms(self) -> int:
@@ -1434,18 +1485,20 @@ class YaesuCatRadio:
     # -- Internal helpers ---------------------------------------------------
 
     def _get_spec(self, name: str) -> CatCommandSpec:
-        """Return the CatCommandSpec for *name*, raising CommandError if absent."""
+        """Return a CAT spec or raise CommandNotSupportedError before sending."""
         spec = self._config.commands.get(name)
         if spec is None:
-            raise CommandError(
+            raise CommandNotSupportedError(
                 f"Command {name!r} not found in profile {self._config.model!r}"
             )
         if not isinstance(spec, CatCommandSpec):
-            raise CommandError(f"Command {name!r} is not a CAT command spec")
+            raise CommandNotSupportedError(
+                f"Command {name!r} is not a CAT command spec"
+            )
         return spec
 
     def _require_connected(self) -> None:
-        if not self.connected:
+        if not self._transport.io_available or not self._identity_permits_commands():
             raise RadioConnectionError("Radio not connected — call connect() first")
 
     async def _query(
@@ -1502,7 +1555,10 @@ class YaesuCatRadio:
             raise CommandError(f"Command {cmd_name!r} has no parse template")
 
         # Transport strips trailing ';'; add it back for the parser.
-        result = parser.parse(raw + ";")
+        try:
+            result = parser.parse(raw + ";")
+        except CatParseError as exc:
+            raise CatReadParseError(read_cmd, exc) from exc
         if cmd_name == "get_memory_channel":
             self._mode_name(result["mode"])
         elif cmd_name in {"get_agc", "get_agc_sub"}:
@@ -1520,6 +1576,8 @@ class YaesuCatRadio:
                 RepeaterShiftDirection(int(result["shift"]))
             elif cmd_name == "get_tuner":
                 _decode_atu_response(result)
+            elif cmd_name == "get_ptt":
+                self._interpret_ptt_token(str(result["state"]), require_known=True)
         except (TypeError, ValueError):
             semantic_valid = False
         connection_current = (
@@ -1538,6 +1596,8 @@ class YaesuCatRadio:
             and semantic_valid
             and self._identity_generation == identity_generation
         ):
+            if isinstance(raw, CatQueryResponse):
+                raw.record_response()
             self._transport.last_valid_frame_monotonic = time.monotonic()
         return result
 
@@ -1572,7 +1632,9 @@ class YaesuCatRadio:
         self._require_connected()
         spec = self._get_spec(cmd_name)
         if spec.write is None:
-            raise CommandError(f"Command {cmd_name!r} has no write template")
+            raise CommandNotSupportedError(
+                f"Command {cmd_name!r} has no write template"
+            )
 
         cmd = format_command(spec.write, **kwargs)
         try:
@@ -1753,7 +1815,24 @@ class YaesuCatRadio:
         self, mode: str, receiver: int, *, is_current: Callable[[], bool] | None = None
     ) -> None:
         cmd = "set_mode" if receiver == 0 else "set_mode_sub"
-        await self._write(cmd, mode=self._mode_to_code[mode], is_current=is_current)
+        generation = self._identity_generation
+        write_attempt = self._mode_write_evidence.begin(receiver)
+        try:
+            await self._write(cmd, mode=self._mode_to_code[mode], is_current=is_current)
+        except CommandRejectedError:
+            try:
+                write_attempt.finish(
+                    refused=True, current=generation == self._identity_generation
+                )
+            except Exception:
+                logger.exception("Could not record mode-write refusal evidence")
+            raise
+        try:
+            write_attempt.finish(
+                refused=False, current=generation == self._identity_generation
+            )
+        except Exception:
+            logger.exception("Could not clear mode-write refusal evidence")
         for attempt in range(5):
             observed, _ = await self.get_mode(receiver, require_assigned=True)
             if observed == mode:
@@ -1806,21 +1885,17 @@ class YaesuCatRadio:
         except ValueError as exc:  # includes CatParseError
             raise CommandError(f"unreadable relative {label}: {exc}") from exc
 
-    @staticmethod
-    def _relative_mode_value(mode: str) -> tuple[str, int]:
+    def _relative_mode_value(self, mode: str) -> tuple[str, int]:
+        plain = self._plain_by_data_mode.get(mode, mode)
+        entry = self._config.mode_entries.get(plain)
+        name = (entry.hamlib if entry else None) or plain
         base = {
-            "DATA-U": "USB",
-            "DATA-L": "LSB",
-            "DATA-FM": "FM",
-            "DATA-FM-N": "FMN",
             "FM-N": "FMN",
             "AM-N": "AMN",
-            "CW-U": "CW",
-            "CW-L": "CW_R",
-            "RTTY-L": "RTTY",
-            "RTTY-U": "RTTY_R",
-        }.get(mode, mode)
-        return base, int(is_data_mode(mode))
+            "CWR": "CW_R",
+            "RTTYR": "RTTY_R",
+        }.get(name, name)
+        return base, int(self._is_data_mode(mode))
 
     async def _read_relative_receiver(self, receiver: int) -> RelativeVfoState:
         freq = await self._relative_readback(
@@ -1855,13 +1930,15 @@ class YaesuCatRadio:
             base = Mode(mode).name
         except ValueError as exc:
             raise CommandError(f"unsupported relative mode {mode!r}") from exc
-        native = {
-            "CW": "CW-U",
-            "CW_R": "CW-L",
-            "RTTY": "RTTY-L",
-            "RTTY_R": "RTTY-U",
-        }.get(base, base)
-        if native not in self._mode_to_code:
+        native = next(
+            (
+                name
+                for name in self._mode_to_code
+                if self._relative_mode_value(name) == (base, 0)
+            ),
+            None,
+        )
+        if native is None:
             raise CommandError(f"relative mode {base!r} is absent from this profile")
         if data is None:
             pass
@@ -1882,15 +1959,14 @@ class YaesuCatRadio:
                 current, _ = await self._relative_readback(
                     "mode", lambda: self.read_mode(receiver, require_assigned=True)
                 )
-                data = is_data_mode(current)
+                data = self._is_data_mode(current)
             if data:
-                native = {"USB": "DATA-U", "LSB": "DATA-L", "FM": "DATA-FM"}.get(
-                    base, ""
-                )
-                if native not in self._mode_to_code:
+                partner = self._data_by_plain_mode.get(native)
+                if partner is None:
                     raise CommandError(
                         f"relative DATA partner unavailable for {base!r}"
                     )
+                native = partner
 
             # MOR-3754: a before_set refusal at the transport's final
             # currency check is wrapped in CatTransportError; restore the
@@ -1984,6 +2060,9 @@ class YaesuCatRadio:
 
     # -- Data mode ---------------------------------------------------------
 
+    def _is_data_mode(self, mode: str) -> bool:
+        return mode in self._plain_by_data_mode or is_data_mode(mode)
+
     async def get_data_mode(self) -> bool:
         """Whether DATA mode is active.
 
@@ -1999,7 +2078,7 @@ class YaesuCatRadio:
         (MOR-434).
         """
         mode, _ = await self.read_mode(0)
-        return is_data_mode(mode)
+        return self._is_data_mode(mode)
 
     async def set_data_mode(self, on: int | bool, receiver: int = 0) -> None:
         """Select the profile's DATA partner of the live receiver mode."""
@@ -2012,19 +2091,13 @@ class YaesuCatRadio:
             mode, _ = await self.read_mode(receiver)
             if mode == UNKNOWN_STATUS:
                 raise CommandError("cannot select a DATA partner for an unknown mode")
-            pairs = {
-                "USB": "DATA-U",
-                "LSB": "DATA-L",
-                "FM": "DATA-FM",
-                "FM-N": "DATA-FM-N",
-            }
             if on:
-                if mode in pairs.values():
+                if mode in self._plain_by_data_mode:
                     return
-                target = pairs.get(mode)
+                target = self._data_by_plain_mode.get(mode)
             else:
-                target = {data: plain for plain, data in pairs.items()}.get(mode)
-                if target is None and not is_data_mode(mode):
+                target = self._plain_by_data_mode.get(mode)
+                if target is None and not self._is_data_mode(mode):
                     return
             if target is None or target not in self._mode_to_code:
                 raise CommandError(
@@ -2061,7 +2134,7 @@ class YaesuCatRadio:
         if (
             identity is not None
             and self._identity_hold_status_held()
-            and self._transport.connected
+            and self._identity_stream_available()
             and self._identity_hold_has_owner()
         ):
             if on and identity.status is RadioIdentityStatus.NO_RESPONSE:
@@ -2157,6 +2230,13 @@ class YaesuCatRadio:
                 on_committed=on_committed,
                 **params,
             )
+        except CommandNotSupportedError as exc:
+            if operation in (
+                ActuationOperation.PTT_ON,
+                ActuationOperation.TRANSMIT_ON,
+            ):
+                raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
+            return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
         if operation is not ActuationOperation.FORCE_RECEIVE:
@@ -2260,7 +2340,7 @@ class YaesuCatRadio:
             state = await self.read_ptt_token(is_current=is_current, tier=tier)
         return self._interpret_ptt_token(state)
 
-    def _interpret_ptt_token(self, state: str) -> bool:
+    def _interpret_ptt_token(self, state: str, *, require_known: bool = False) -> bool:
         """Map a raw ``TX;`` token to a transmitting boolean (positive-RX rule).
 
         The one place this predicate is written: shared by :meth:`read_ptt`
@@ -2273,12 +2353,17 @@ class YaesuCatRadio:
         concern, BLOCKED-2).
         """
         policy = self.profile.tx_policy
-        if not policy.tx_state_map:
-            if state not in ("0", "1", "2"):
-                self._warn_ptt_unrecognised(state)
-            return state != "0"
-        if state not in policy.tx_state_map:
+        known = (
+            state in policy.tx_state_map
+            if policy.tx_state_map
+            else state in ("0", "1", "2")
+        )
+        if not known:
             self._warn_ptt_unrecognised(state)
+            if require_known:
+                raise ValueError(f"Unrecognised CAT PTT state: {state!r}")
+        if not policy.tx_state_map:
+            return state != "0"
         return not policy.is_receiving(state)
 
     async def get_ptt(self) -> bool:
@@ -2519,6 +2604,11 @@ class YaesuCatRadio:
         cmd = "get_squelch" if receiver == 0 else "get_squelch_sub"
         result = await self._query(cmd)
         return int(result["level"])
+
+    async def read_dcd(self) -> bool | None:
+        """Read the profile's receive-busy status."""
+        state = (await self._query("get_dcd"))["state"]
+        return {"0": False, "1": True}.get(state)
 
     async def get_squelch(self, receiver: int = 0) -> int:
         """Get the squelch level (0–255)."""
@@ -3688,7 +3778,7 @@ class YaesuCatRadio:
         receiver = self._validate_receiver(receiver)
         result = await self._query("get_sql_type", receiver=receiver)
         if result["receiver"] != receiver:
-            raise CommandError(
+            raise CatReplyValidationError(
                 "sql type receiver mismatch: "
                 f"requested {receiver}, received {result['receiver']}"
             )
@@ -3715,7 +3805,7 @@ class YaesuCatRadio:
         receiver = self._validate_receiver(receiver)
         result = await self._query("get_ctcss_tone", receiver=receiver)
         if result["receiver"] != receiver:
-            raise CommandError(
+            raise CatReplyValidationError(
                 "ctcss tone receiver mismatch: "
                 f"requested {receiver}, received {result['receiver']}"
             )
@@ -3915,14 +4005,14 @@ class YaesuCatRadio:
         receiver = self._validate_receiver(receiver)
         result = await self._query("get_repeater_shift", receiver=receiver)
         if result["receiver"] != receiver:
-            raise CommandError(
+            raise CatReplyValidationError(
                 "repeater shift receiver mismatch: "
                 f"requested {receiver}, received {result['receiver']}"
             )
         try:
             return int(RepeaterShiftDirection(int(result["shift"])))
         except (TypeError, ValueError) as exc:
-            raise CommandError(
+            raise CatReplyValidationError(
                 f"invalid repeater shift direction in answer: {result['shift']!r}"
             ) from exc
 

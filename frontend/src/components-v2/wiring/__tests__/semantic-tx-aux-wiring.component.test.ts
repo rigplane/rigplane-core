@@ -17,7 +17,8 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 // @ts-expect-error -- Svelte does not publish types for its reactive test harness.
 import { proxy } from 'svelte/internal/client';
 import type { Capabilities } from '$lib/types/capabilities';
-import type { ServerState } from '$lib/types/state';
+import type { FieldStatusPublic, ServerState } from '$lib/types/state';
+import stateGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
@@ -458,6 +459,31 @@ afterEach(() => {
 });
 
 describe('L1 hosted desktop TX auxiliary composition', () => {
+  it('renders mic gain unavailable after a refused read even with a cached level', async () => {
+    const state = liveState(true);
+    h.state = {
+      ...state,
+      fieldStatus: {
+        ...state.fieldStatus,
+        micGain: stateGoldens['FTX-1'].refusedMicGainFieldStatus as FieldStatusPublic,
+      },
+    } satisfies ServerState;
+    renderHostedDesktop();
+    q<HTMLButtonElement>('[aria-label="MIC GAIN settings"]')!.click();
+    await tick();
+
+    const row = q<HTMLElement>('[data-testid="tx-aux-micGain"]')!;
+    const slider = row.querySelector('[role="slider"]')!;
+    expect(slider.getAttribute('aria-disabled')).toBe('true');
+    expect(slider.getAttribute('data-command-phase')).toBe('unavailable');
+    expect(row.querySelector('[data-canonical-value]')?.textContent).toBe('');
+    expect(row.title).toBe(stateGoldens['FTX-1'].refusedMicGainFieldStatus.message);
+    const description = slider.getAttribute('aria-describedby')!;
+    expect(description).toBeTruthy();
+    expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' '))
+      .toContain(stateGoldens['FTX-1'].refusedMicGainFieldStatus.message);
+  });
+
   it('places finite controls separately and groups scalar handles under their disclosures', async () => {
     txHarness.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on' });
     renderHostedDesktop();
@@ -1004,7 +1030,8 @@ describe('the txAux surface mounts only when the view model carries the group', 
     // MOR-1347: zone-less direct mount keeps rx-tx last, after rx-audio.
     // MOR-2438: the idle READY session span is absent; the hidden status row
     // retains only its RF mark/label contract and occupies no layout space.
-    + 'section div button button button label span div div div div div div output div button button button output div button button output section p span span p div button button ul';
+    // MOR-4829: AF's unavailable explanation adds one sr-only span after its slider.
+    + 'section div button button button label span div div div div div div span output div button button button output div button button output section p span span p div button button ul';
 
   it.each(['single', 'dual'] as const)('renders no txAux surface at all without the group (%s)', (strips) => {
     h.state = liveState(false);
@@ -1025,6 +1052,13 @@ describe('the txAux surface mounts only when the view model carries the group', 
     const receiverGroup = target.querySelector('[role="radiogroup"][aria-label="Active receiver"]');
     expect(receiverGroup).not.toBeNull();
     expect(receiverGroup?.querySelectorAll('[role="radio"]')).toHaveLength(2);
+    const afSlider = q('[data-testid="rx-audio-af"] [role="slider"]')!;
+    expect(afSlider).not.toBeNull();
+    const descriptionId = afSlider.getAttribute('aria-describedby');
+    expect(descriptionId).not.toBeNull();
+    const description = document.getElementById(descriptionId!);
+    expect(description?.classList.contains('sr-only')).toBe(true);
+    expect(description?.textContent).toBe('Not yet observed');
     expect(outline()).toBe(DEFAULT_PATH_OUTLINE);
   });
 

@@ -58,13 +58,6 @@ that class of defect is release-blocking by definition and is not on this list.
   change; it discovers the real value on its next read.
 - **For up to about a second after an unkey, the seat may still read the
   radio as transmitting and drop a mode/VFO/split write the same way.**
-- **Frequency and RIT/XIT are exempt from both limitations above.** These
-  writes are accepted while the radio is keyed, so the two families are
-  classified TX-SAFE and are always applied, in any RF state, including the
-  up-to-a-second post-unkey window. This also resolves the case previously recorded here of a
-  WSJT-X "Fake It" split-mode dial restore issued right after unkey being
-  swallowed: that restore is a frequency write and is no longer subject to
-  any drop or refusal.
 
 ## rigctld raw CI-V (`w`) timeouts
 

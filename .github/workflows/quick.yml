@@ -91,7 +91,7 @@ env:
 
 jobs:
   classify:
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     outputs:
       core: ${{ steps.paths.outputs.core }}
       frontend: ${{ steps.paths.outputs.frontend }}
@@ -249,9 +249,9 @@ jobs:
           npm run lint
           npm run i18n:check
           npm run check
-          # Several quick jobs share one CI host; uncapped workers
-          # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          npx vitest run --maxWorkers=4
+          # The worker pool lives in frontend/vite.config.ts (vitest.workers.ts,
+          # MOR-2830/MOR-5212): every workflow gets the same CI cap, so no flag here.
+          npx vitest run
           npm run build
           rm -f ../src/rigplane/web/static
           mkdir -p ../src/rigplane/web/static
@@ -601,6 +601,10 @@ jobs:
         if: needs.classify.outputs.ci == 'true'
         run: node --test .github/scripts/merge-queue-gates.test.js
 
+      - name: Main red policy tests
+        if: needs.classify.outputs.ci == 'true'
+        run: node --test .github/scripts/main-red-policy.test.js
+
       - name: Focused workflow contract tests
         if: needs.classify.outputs.ci == 'true'
         run: python3 .github/scripts/run-focused-checks.test.py
@@ -623,6 +627,20 @@ jobs:
         # job-wide.
         if: needs.classify.outputs.ci == 'true'
         run: uv run --no-project python3 .github/scripts/core-wheel.test.py
+
+      - name: Workflow artifact hidden-files contract tests
+        if: needs.classify.outputs.ci == 'true'
+        # MOR-4609: this regression used to run only under the core class
+        # (``uv run pytest tests/``), so a ci-only PR could drop
+        # ``include-hidden-files`` undetected. It needs only pytest + pyyaml,
+        # so it runs from an ephemeral environment like the label check
+        # above -- no project sync for a workflow-only change, and
+        # --noconftest because tests/conftest.py imports the project (and
+        # its plugins), which --no-project does not provide: loading it
+        # would fail collection on a clean runner before this contract runs.
+        run: >-
+          uv run --no-project --with pytest --with 'pyyaml>=6'
+          pytest --noconftest tests/test_workflow_hidden_artifacts.py
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
@@ -768,6 +786,9 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/.github/scripts
           RIGPLANE_WORKER_DIAG_DIR: ${{ runner.temp }}/pytest-worker-diagnostics
+          # MOR-4924: the durable failures file, next to the tee'd terminal
+          # summary and the junit XML below; the upload step ships all three.
+          RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt
           SHARD: ${{ matrix.shard }}
         run: |
           # Without pipefail the pipe's exit status is tee's (always 0), so
@@ -776,7 +797,12 @@ jobs:
           # pytest's code so failing tests fail the step.
           # Several quick jobs share one CI host; uncapped workers
           # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
+          # MOR-4924: -p pytest_junit_durable records every failed test id
+          # to RIGPLANE_FAILURES_FILE as it happens and, on SIGTERM, flushes
+          # a partial junit XML to the --junitxml path naming the failures so
+          # far -- so a killed or timed-out shard still leaves the names
+          # behind. The full XML lands at session end on a clean finish.
+          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -p pytest_junit_durable --junitxml="pytest-junit-$SHARD.xml" -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
             | tee pytest-output.txt
           rc=${PIPESTATUS[0]}
           exit "$rc"
@@ -785,6 +811,29 @@ jobs:
         if: always() && needs.classify.outputs.core == 'true'
         continue-on-error: true
         run: uv run --no-sync python .github/scripts/pytest_worker_diagnostics.py --finalize "${{ runner.temp }}/pytest-worker-diagnostics" || true
+
+      # MOR-4924: the web UI truncates a long step log, so a red shard (or a
+      # shard killed by the job timeout, when `failure()` is false and the
+      # diagnostics upload below is skipped) needs an artifact naming its
+      # failures. The Run tests step already tees the terminal summary into
+      # pytest-output.txt; pytest writes the full junit XML at session end
+      # (the durable plugin flushes a partial one on SIGTERM); the failures
+      # file lists every failed test id incrementally. Uploaded
+      # unconditionally: these are small text logs (unlike the diagnostics).
+      - name: Upload shard pytest output
+        if: always() && needs.classify.outputs.core == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-pytest-output-${{ matrix.shard }}
+          path: |
+            pytest-output.txt
+            pytest-junit-*.xml
+            pytest-failures-*.txt
+          if-no-files-found: ignore
+          # MOR-4718 (owner rule: do not store big artifacts in GitHub): a
+          # shard's failure record is kept for one day.
+          retention-days: 1
 
       - name: Upload worker diagnostics
         if: failure() && needs.classify.outputs.core == 'true'
@@ -821,7 +870,7 @@ jobs:
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false)
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     steps:
       - name: Summarize quick-check selection

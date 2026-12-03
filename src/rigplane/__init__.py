@@ -92,6 +92,10 @@ from .runtime.session_lifecycle import (  # noqa: F401, E402
     RadioPresence,
     RadioSessionLifecycle,
 )
+from .startup_abort import (  # noqa: F401, E402
+    StartupAbortReason,
+    parse_startup_abort_reason,
+)
 from .types import (  # noqa: F401, E402
     AudioCodec,
     BreakInMode,
@@ -118,17 +122,24 @@ if TYPE_CHECKING:
     )
     from .web.channel_attach import (  # noqa: F401, TID251
         ATTACH_ACK_VERSION,
+        CONTROL_WS_QUERY_KEYS,
         DATA_CHANNELS,
         RIGCTL_MAX_FRAME_BYTES,
         RIGCTL_VERSIONS,
         ChannelAttachedAck,
         ChannelKind,
         ClientChannelParams,
+        ControlWsQuery,
+        ControllerRole,
         DataChannelLabel,
         DataChannelSpec,
         RigctlAttachErrorCode,
         RigctlAttachErrorV1,
         decode_rigctl_attach_result,
+    )
+    from .web.memory_api import (  # noqa: F401, TID251
+        MEMORIES_QUERY_KEYS,
+        MemoriesQuery,
     )
     from .web.transport.ice_gathering import (  # noqa: F401, TID251
         GATHER_TIMEOUT_S,
@@ -144,7 +155,10 @@ if TYPE_CHECKING:
         WebRtcCloseResult,
         WebRtcIceCandidate,
         WebRtcOffer,
+        WebRtcPath,
         WebRtcRequestError,
+        WebRtcSessionEnded,
+        WebRtcSessionEndReason,
         WebRtcTransportStatus,
     )
     from .web.transport.turn_selection import (  # noqa: F401, TID251
@@ -184,6 +198,15 @@ _LAZY_MAP: dict[str, tuple[str, str]] = {
         "rigplane.web.channel_attach",
         "decode_rigctl_attach_result",
     ),
+    # --- HTTP/WS query contracts (MOR-4252) ---
+    "ControlWsQuery": ("rigplane.web.channel_attach", "ControlWsQuery"),
+    "ControllerRole": ("rigplane.web.channel_attach", "ControllerRole"),
+    "CONTROL_WS_QUERY_KEYS": (
+        "rigplane.web.channel_attach",
+        "CONTROL_WS_QUERY_KEYS",
+    ),
+    "MemoriesQuery": ("rigplane.web.memory_api", "MemoriesQuery"),
+    "MEMORIES_QUERY_KEYS": ("rigplane.web.memory_api", "MEMORIES_QUERY_KEYS"),
     "IceServer": ("rigplane.web.transport.ice_gathering", "IceServer"),
     "IceGatheringPolicy": (
         "rigplane.web.transport.ice_gathering",
@@ -199,6 +222,15 @@ _LAZY_MAP: dict[str, tuple[str, str]] = {
         "apply_ice_gathering_policy",
     ),
     "WebRtcOffer": ("rigplane.web.transport.webrtc_contract", "WebRtcOffer"),
+    "WebRtcPath": ("rigplane.web.transport.webrtc_contract", "WebRtcPath"),
+    "WebRtcSessionEnded": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcSessionEnded",
+    ),
+    "WebRtcSessionEndReason": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcSessionEndReason",
+    ),
     "WebRtcAnswer": ("rigplane.web.transport.webrtc_contract", "WebRtcAnswer"),
     "WebRtcClose": ("rigplane.web.transport.webrtc_contract", "WebRtcClose"),
     "WebRtcCloseResult": (
@@ -471,6 +503,9 @@ __all__ = [
     "LifecycleEvent",
     "LifecycleErrorReason",
     "RadioPresence",
+    # --- Tier 1: Start-up abort reason codes (MOR-4972) ---
+    "StartupAbortReason",
+    "parse_startup_abort_reason",
     # --- Tier 2 (lazy): backward-compat facade ---
     "IcomRadio",
     # --- Tier 2 (lazy): commander internals ---
@@ -506,6 +541,9 @@ __all__ = [
     "install_ice_gathering_policy",
     "apply_ice_gathering_policy",
     "WebRtcOffer",
+    "WebRtcPath",
+    "WebRtcSessionEnded",
+    "WebRtcSessionEndReason",
     "WebRtcAnswer",
     "WebRtcClose",
     "WebRtcCloseResult",
@@ -525,4 +563,10 @@ __all__ = [
     "api_request_messages",
     "parse_api_server_frame",
     "API_SEND_HIGH_WATER_BYTES",
+    # --- Tier 2 (lazy): HTTP/WS query contracts (MOR-4252) ---
+    "ControlWsQuery",
+    "ControllerRole",
+    "CONTROL_WS_QUERY_KEYS",
+    "MemoriesQuery",
+    "MEMORIES_QUERY_KEYS",
 ]

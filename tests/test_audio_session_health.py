@@ -416,6 +416,7 @@ async def test_runtime_playback_exports_only_bounded_anonymous_client_reports() 
     assert "audioBus" in data
     assert data["audioPlayback"] == {
         "schemaVersion": 1,
+        "rxSilentWhileFed": False,
         "state": "available",
         "activeClients": 11,
         "reportedClients": 10,
@@ -448,6 +449,7 @@ async def test_runtime_playback_distinguishes_missing_invalid_and_unavailable() 
     await srv._handle_http(writer, "GET", "/api/v1/runtime")  # noqa: SLF001
     assert _response_json(writer)[1]["audioPlayback"] == {
         "schemaVersion": 1,
+        "rxSilentWhileFed": False,
         "state": "no_clients",
         "activeClients": 0,
         "reportedClients": 0,
@@ -463,6 +465,7 @@ async def test_runtime_playback_distinguishes_missing_invalid_and_unavailable() 
         await srv._handle_http(writer, "GET", "/api/v1/runtime")  # noqa: SLF001
         assert _response_json(writer)[1]["audioPlayback"] == {
             "schemaVersion": 1,
+            "rxSilentWhileFed": False,
             "state": "no_playback_reports",
             "activeClients": 1,
             "reportedClients": 0,
@@ -479,6 +482,7 @@ async def test_runtime_playback_distinguishes_missing_invalid_and_unavailable() 
     }
     assert _response_json(writer)[1]["audioPlayback"] == {
         "schemaVersion": 1,
+        "rxSilentWhileFed": False,
         "state": "unavailable",
         "activeClients": None,
         "reportedClients": None,

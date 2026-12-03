@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from _caps import FULL_ICOM_CAPS
+from rigplane.audio import AudioPacket
 from rigplane.audio.bus import AudioBus
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.profiles import resolve_radio_profile
@@ -2615,7 +2616,7 @@ async def test_audio_broadcaster_codec_and_frame_metadata() -> None:
 
     # Deliver a packet through the bus
     bus._on_opus_packet(None)  # should be skipped
-    bus._on_opus_packet(SimpleNamespace(data=b"\xaa\xbb\xcc"))
+    bus._on_opus_packet(AudioPacket(ident=0, send_seq=1, data=b"\xaa\xbb\xcc"))
 
     await asyncio.sleep(0.1)
     frame = queue.get_nowait()

@@ -14,15 +14,21 @@
   import { ScopeRenderScheduler } from '../../lib/canvas/scope-render-scheduler';
   import { getStageScale } from '../../primitives/stage/stage-scale';
   import type { ScopeRenderTrace, TraceToken } from '../../lib/runtime/scope-render-trace';
+  import type { PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
 
   interface Props {
     options?: WaterfallOptions;
     onFreqClick?: (hz: number) => void;
     trace?: ScopeRenderTrace | null;
+    waiting?: boolean;
     onRegisterPush?: (fn: (data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) => void;
+    onRegisterClear?: (clear: (options?: { repaint?: boolean }) => void) => void;
+    /** Receives the panorama-snapshot reader of this pane (MOR-5011). */
+    onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
 
-  let { options = defaultWaterfallOptions, onFreqClick, onRegisterPush, trace = null }: Props = $props();
+  let { options = defaultWaterfallOptions, onFreqClick, onRegisterPush, onRegisterClear, onRegisterSnapshot,
+    trace = null, waiting = false }: Props = $props();
 
   let canvas: HTMLCanvasElement;
   let renderer: WaterfallRenderer | null = null;
@@ -43,7 +49,15 @@
   const surface = new CanvasSurface({
     stageScale: getStageScale(),
     applyBacking: (_target, backing) => {
-      try { renderer?.resize(backing.width, backing.height); } catch (error) { failed(error); }
+      if (!renderer) {
+        // MOR-4342: a size-limit failure destroyed the renderer; a later
+        // resize that fits the GPU limits must bring it back instead of
+        // waiting for a context restore that never comes. Before mount
+        // (failure unset) the mount path still owns initialization.
+        if (failure !== null) initializeRenderer();
+        return;
+      }
+      try { renderer.resize(backing.width, backing.height); } catch (error) { failed(error); }
     },
   });
   const scheduler = new ScopeRenderScheduler(paint, { active: () => surface.visible && surface.sized && renderer !== null });
@@ -55,6 +69,7 @@
 
   function paint(): void {
     if (!renderer) return;
+    if (waiting) pending = false;
     const measuring = trace?.status === 'recording';
     if (measuring) trace?.recordGeometry('waterfall', surface.cssW, surface.cssH, canvas.width, canvas.height, window.devicePixelRatio || 1);
     const optionsStart = measuring ? performance.now() : 0;
@@ -76,6 +91,17 @@
       pending = false;
       if (measuring) trace?.record('waterfall_push', frame.token, performance.now() - pushStart);
     } catch (error) { failed(error); }
+  }
+
+  $effect(() => { if (waiting) pending = false; });
+
+  function clearHistory(options?: { repaint?: boolean }): void {
+    frame.pixels = null;
+    frame.options = undefined;
+    frame.token = null;
+    frame.identity = null;
+    pending = false;
+    try { renderer?.clear(options); } catch (error) { failed(error); }
   }
 
   function directPush(pixels: Uint8Array, frameOptions?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity): void {
@@ -119,6 +145,19 @@
     },
   };
 
+  $effect(() => {
+    if (onFreqClick === undefined || waiting) return;
+    return gesture(canvas, waterfallGestures).destroy;
+  });
+
+  // A snapshot error goes to the capture, which reports it; it never ends the
+  // live pane through failed().
+  function snapshot(): PanoramaLayer | null {
+    if (!renderer || !surface.visible || !surface.sized) return null;
+    const frame = renderer.snapshot();
+    return frame ? { width: frame.width, height: frame.height, images: [frame] } : null;
+  }
+
   function contextLost(event: Event): void {
     event.preventDefault(); restorationView = renderer?.paintedView ?? null;
     failed(new WaterfallRenderError());
@@ -134,8 +173,18 @@
           initial.centerHz = frame.options.centerHz; initial.spanHz = frame.options.spanHz;
         }
       }
-      renderer = new WaterfallRenderer(canvas, initial);
+      // MOR-4342: the failed oversized resize left the canvas beyond the GPU
+      // limits (a real resize writes the canvas before checking them), and
+      // the constructor sizes itself from the CURRENT canvas -- so the
+      // recovered backing must reach the canvas before construction, or
+      // construction throws again and the waterfall stays failed instead of
+      // recovering.
       const facts = surface.facts;
+      if (facts.backingW > 0 && facts.backingH > 0) {
+        canvas.width = facts.backingW;
+        canvas.height = facts.backingH;
+      }
+      renderer = new WaterfallRenderer(canvas, initial);
       if (facts.backingW > 0 && facts.backingH > 0) renderer.resize(facts.backingW, facts.backingH);
       failure = null; restorationView = null;
       pending = frame.pixels !== null;
@@ -149,6 +198,8 @@
     initializeRenderer();
     rendererReady = true;
     onRegisterPush?.(directPush);
+    onRegisterClear?.(clearHistory);
+    onRegisterSnapshot?.(snapshot);
     return () => {
       canvas.removeEventListener('webglcontextlost', contextLost);
       canvas.removeEventListener('webglcontextrestored', initializeRenderer);
@@ -161,7 +212,7 @@
   });
 </script>
 
-<canvas bind:this={canvas} data-error={failure?.code} use:gesture={waterfallGestures}></canvas>
+<canvas bind:this={canvas} data-error={failure?.code}></canvas>
 {#if failure}<div class="waterfall-error" role="alert" data-error={failure.code}>{t('core.scope.webglRequired')}</div>{/if}
 
 <style>
@@ -172,6 +223,7 @@
     width: 100%;
     height: 100%;
     cursor: crosshair;
+    touch-action: none;
     background: #001020;
   }
 </style>

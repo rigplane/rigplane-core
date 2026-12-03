@@ -35,6 +35,7 @@ from rigplane.core.tx_target import KnownTxTarget, TxReceiver, UnknownTxTarget
 from rigplane.core.types import BreakInMode
 from rigplane.profiles import get_radio_profile, resolve_radio_profile
 from rigplane.radio_state import RadioState
+from rigplane.testing.timing import ManualClock, VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import ServerStatePublic, UnknownTxTargetPublic
 
@@ -135,6 +136,7 @@ def _make_radio() -> MagicMock:
     radio.read_s_meter = AsyncMock(
         side_effect=lambda receiver=0: 150 if receiver == 0 else 75
     )
+    radio.read_dcd = AsyncMock(return_value=False)
     radio.get_squelch = AsyncMock(
         side_effect=lambda receiver=0: 12 if receiver == 0 else 8
     )
@@ -1818,6 +1820,8 @@ async def test_rx_meters_emit_calibrated_db_domain() -> None:
     assert main.quality == ("confirmed", "calibrated")
     assert sub.value == -37
     assert sub.quality == ("confirmed", "calibrated")
+    assert by_path["receiver.main.operator_toggles.dcd"].value is False
+    radio.read_dcd.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -2102,8 +2106,8 @@ async def test_repeater_shift_receiver_failures_name_only_their_own_side(
 
     await adapter.poll_slow_controls()
 
-    assert scheduler.startup_defect is not None
-    assert [str(path) for path in scheduler.startup_defect.paths] == [defective_path]
+    assert scheduler.startup_defect is None
+    assert {str(path) for path in scheduler.refused_paths()} == {defective_path}
     assert radio.read_repeater_shift.await_args_list == awaited
 
 
@@ -2197,12 +2201,12 @@ async def test_sql_type_receiver_failure_names_only_its_own_side() -> None:
     observations = await adapter.poll_slow_controls()
     by_path = {str(item.path): item.value for item in observations}
 
-    assert scheduler.startup_defect is not None
-    assert [str(path) for path in scheduler.startup_defect.paths] == [
+    assert scheduler.startup_defect is None
+    assert {str(path) for path in scheduler.refused_paths()} == {
         "receiver.sub.operator_toggles.repeater_tone",
         "receiver.sub.operator_toggles.repeater_tsql",
         "receiver.sub.operator_controls.tone_squelch_type",
-    ]
+    }
     assert radio.read_sql_type.await_args_list == [call(0), call(1)]
     assert by_path["receiver.main.operator_toggles.repeater_tone"] is True
     assert by_path["receiver.main.operator_toggles.repeater_tsql"] is False
@@ -2259,11 +2263,11 @@ async def test_ctcss_freq_receiver_failure_names_only_its_own_side() -> None:
     observations = await adapter.poll_slow_controls()
     by_path = {str(item.path): item.value for item in observations}
 
-    assert scheduler.startup_defect is not None
-    assert [str(path) for path in scheduler.startup_defect.paths] == [
+    assert scheduler.startup_defect is None
+    assert {str(path) for path in scheduler.refused_paths()} == {
         "receiver.sub.operator_controls.tone_freq",
         "receiver.sub.operator_controls.tsql_freq",
-    ]
+    }
     assert radio.read_ctcss_tone_index.await_args_list == [call(0), call(1)]
     assert by_path["receiver.main.operator_controls.tone_freq"] == 8850
     assert by_path["receiver.main.operator_controls.tsql_freq"] == 8850
@@ -2669,15 +2673,8 @@ def _raise(exc: Exception) -> object:
 
 
 @pytest.mark.asyncio
-async def test_unparseable_sub_s_meter_is_a_startup_defect() -> None:
-    """A declared read answered in another shape records the defect, then skips.
-
-    The sub ``SM1;`` answer fails to parse, so no
-    ``receiver.sub.meters.s_meter`` observation can ever arrive. The defect
-    is recorded on the scheduler — what the startup gate reads — and only
-    that field is skipped: the MAIN meter still publishes and the path
-    stays outstanding, because nothing releases it (MOR-2578).
-    """
+async def test_unparseable_sub_s_meter_is_unavailable() -> None:
+    """A malformed SUB meter reply is visible and releases its startup path."""
     profile = _profile_state_acquisition()
     scheduler = AcquisitionScheduler(profile=profile)
     sub_path = FieldPath.receiver("sub", "meters", "s_meter")
@@ -2706,18 +2703,16 @@ async def test_unparseable_sub_s_meter_is_a_startup_defect() -> None:
         clock=_clock,
     ).poll_rx_meters()
 
-    defect = scheduler.startup_defect
-    assert defect is not None
-    assert defect.paths == (sub_path,)
-    assert defect.command == "SM{receiver}{raw:03d};"
-    assert defect.frame == "SM0048;"
-    message = str(defect)
-    assert str(sub_path) in message
-    assert "SM{receiver}{raw:03d};" in message
-    assert "SM0048;" in message
-    assert sub_path in scheduler.unobserved_startup_paths(())
-    # The failed read skipped only itself: MAIN's meter still emitted.
-    assert {str(item.path) for item in observations} == {"receiver.main.meters.s_meter"}
+    assert scheduler.startup_defect is None
+    refusal = scheduler.diagnostics()["readRefusals"][str(sub_path)]
+    assert refusal["command"] == "SM{receiver}{raw:03d};"
+    assert refusal["frame"] == "SM0048;"
+    assert "invalid reply" in refusal["message"]
+    assert sub_path not in scheduler.unobserved_startup_paths(())
+    assert {str(item.path) for item in observations} == {
+        "receiver.main.meters.s_meter",
+        "receiver.main.operator_toggles.dcd",
+    }
 
 
 def _split_containment_radio(
@@ -2999,11 +2994,16 @@ async def test_sub_s_meter_reads_through_the_profile_despite_the_echoed_side(
     radio._acquisition_scheduler = scheduler
 
     with caplog.at_level("DEBUG"):
-        signal_on_sub = await _poll(radio, {"SM0;": "SM0000", "SM1;": "SM0052"})
-    signal_on_main = await _poll(_radio(), {"SM0;": "SM0052", "SM1;": "SM0000"})
+        signal_on_sub = await _poll(
+            radio, {"RI0;": "RI00000000", "SM0;": "SM0000", "SM1;": "SM0052"}
+        )
+    signal_on_main = await _poll(
+        _radio(), {"RI0;": "RI00000001", "SM0;": "SM0052", "SM1;": "SM0000"}
+    )
 
     assert set(signal_on_sub) == {
         "receiver.main.meters.s_meter",
+        "receiver.main.operator_toggles.dcd",
         "receiver.sub.meters.s_meter",
     }
     assert (
@@ -3410,14 +3410,7 @@ async def test_defective_read_names_every_declared_path_it_feeds(
     expected: tuple[str, ...],
     failure: str,
 ) -> None:
-    """One refused or wrong-shape read records a defect naming the paths it feeds.
-
-    A path the backend can never observe must not be released from the
-    startup gate, and the defect must not name a path some other read still
-    supplies. The read skips only its own field (MOR-2578): the poll
-    returns instead of aborting, but the record — what the gate reads —
-    still names exactly the broken read's declared paths.
-    """
+    """Only the fields fed by the failed read enter the scheduler's verdict."""
     profile = _profile_state_acquisition()
     scheduler = AcquisitionScheduler(profile=profile)
     radio = _gate_radio()
@@ -3429,16 +3422,22 @@ async def test_defective_read_names_every_declared_path_it_feeds(
     observations = await getattr(adapter, poll)()
 
     assert isinstance(observations, tuple)
-    defect = scheduler.startup_defect
-    assert defect is not None
-    assert sorted(str(path) for path in defect.paths) == sorted(expected)
+    if method in ("read_freq", "read_mode"):
+        defect = scheduler.startup_defect
+        assert defect is not None
+        assert {str(path) for path in defect.paths} == set(expected)
+        assert scheduler.unobserved_startup_paths(()) == before
+    else:
+        assert scheduler.startup_defect is None
+        assert {str(path) for path in scheduler.refused_paths()} == set(expected)
+        assert {str(path) for path in scheduler.unobserved_startup_paths(())} == {
+            str(path) for path in before
+        } - set(expected)
     # The broken read is skipped, not synthesized: none of the paths it
     # feeds appears in the cycle's observations, so no invented value
     # (None, False, ...) leaks into the store (MOR-2578 review round 2).
     emitted = {str(item.path) for item in observations}
     assert emitted.isdisjoint(expected)
-    # Nothing is released: the gate's outstanding set is exactly what it was.
-    assert scheduler.unobserved_startup_paths(()) == before
 
 
 #: MOR-4456: PTT and split left the startup-critical set, so a refused or
@@ -3497,7 +3496,7 @@ async def test_refused_read_mid_cycle_still_emits_later_slow_fields() -> None:
     MAIN attenuator read) with ``?;`` roughly once a second; the raise
     aborted the whole slow cycle, so every later field — SUB repeater
     tone/TSQL, tone frequency, repeater shift — stayed stale forever. The
-    refusal now records the defect (what the startup gate reads) and skips
+    refusal now marks the field unavailable and skips
     only ``main.att``; the later slow fields keep publishing.
     """
     radio = _make_radio()
@@ -3514,10 +3513,10 @@ async def test_refused_read_mid_cycle_still_emits_later_slow_fields() -> None:
     observations = await adapter.poll_slow_controls()
     by_path = {str(item.path): item.value for item in observations}
 
-    assert scheduler.startup_defect is not None
-    assert [str(path) for path in scheduler.startup_defect.paths] == [
+    assert scheduler.startup_defect is None
+    assert {str(path) for path in scheduler.refused_paths()} == {
         "receiver.main.operator_controls.att"
-    ]
+    }
     # main.att itself is skipped ...
     assert "receiver.main.operator_controls.att" not in by_path
     # ... and every later slow field still publishes — including the
@@ -3648,7 +3647,7 @@ async def test_a_garbled_frame_on_the_wire_is_noise_not_a_defect() -> None:
     radio._transport._connected = True
     radio._transport._writer = MagicMock(drain=AsyncMock())
     radio._transport._reader = MagicMock(
-        readuntil=AsyncMock(return_value=b"SM\x00048;")
+        readuntil=AsyncMock(side_effect=[b"RI00000000;", b"SM\x00048;"])
     )
 
     with pytest.raises(CatGarbledFrameError):
@@ -3700,13 +3699,8 @@ async def test_single_refusal_then_answer_records_nothing_and_publishes() -> Non
 
 
 @pytest.mark.asyncio
-async def test_repeated_refusal_records_the_defect_and_skips_the_field() -> None:
-    """MOR-2584: a refusal the radio repeats is still a startup defect.
-
-    The same ``SUB_S_METER`` read refuses both attempts, so the defect is
-    recorded — what the startup gate reads, which refuses the bind — and
-    only that field is skipped.
-    """
+async def test_repeated_refusal_marks_the_field_unavailable() -> None:
+    """A second refusal backs off the SUB meter until its later lane read."""
     profile = _profile_state_acquisition()
     scheduler = AcquisitionScheduler(profile=profile)
     radio = _make_radio()
@@ -3724,30 +3718,33 @@ async def test_repeated_refusal_records_the_defect_and_skips_the_field() -> None
         )
     )
 
-    observations = await YaesuObservationAdapter(
-        radio, profile=profile, clock=_clock
-    ).poll_rx_meters()
+    now = _clock()
+    adapter = YaesuObservationAdapter(radio, profile=profile, clock=lambda: now)
+    observations = await adapter.poll_rx_meters()
 
-    defect = scheduler.startup_defect
-    assert defect is not None
-    assert [str(path) for path in defect.paths] == ["receiver.sub.meters.s_meter"]
-    assert defect.command == "SM1;"
-    assert defect.frame == "?;"
+    assert scheduler.startup_defect is None
+    refusal = scheduler.diagnostics()["readRefusals"]["receiver.sub.meters.s_meter"]
+    assert refusal["command"] == "SM1;"
+    assert refusal["frame"] == "?;"
     emitted = {str(item.path) for item in observations}
     assert "receiver.sub.meters.s_meter" not in emitted
     assert "receiver.main.meters.s_meter" in emitted
     assert radio.read_s_meter.await_args_list == [call(0), call(1), call(1)]
 
+    path = FieldPath.receiver("sub", "meters", "s_meter")
+    radio.read_s_meter = AsyncMock(return_value=120)
+    await adapter.poll_rx_meters()
+    assert radio.read_s_meter.await_args_list == [call(0)]
+
+    now += scheduler._refusal_retry_seconds(path)
+    recovered = await adapter.poll_rx_meters()
+    assert path in {item.path for item in recovered}
+    assert path not in scheduler.refused_paths()
+
 
 @pytest.mark.asyncio
-async def test_refusal_then_malformed_reread_records_the_field_defect() -> None:
-    """MOR-2584 review: a malformed answer on the re-read is a field defect.
-
-    The SUB meter refuses once, then answers in another shape. The defect
-    is recorded from the re-read's own exception — like a malformed first
-    read — and only that field is skipped; it never escapes to the
-    cycle-level handler.
-    """
+async def test_refusal_then_malformed_reread_records_the_bad_reply() -> None:
+    """A malformed retry supplies the diagnostic frame for the unavailable meter."""
     profile = _profile_state_acquisition()
     scheduler = AcquisitionScheduler(profile=profile)
     radio = _make_radio()
@@ -3773,11 +3770,10 @@ async def test_refusal_then_malformed_reread_records_the_field_defect() -> None:
         radio, profile=profile, clock=_clock
     ).poll_rx_meters()
 
-    defect = scheduler.startup_defect
-    assert defect is not None
-    assert [str(path) for path in defect.paths] == ["receiver.sub.meters.s_meter"]
-    assert defect.command == "SM{receiver}{raw:03d};"
-    assert defect.frame == "SM0048;"
+    assert scheduler.startup_defect is None
+    refusal = scheduler.diagnostics()["readRefusals"]["receiver.sub.meters.s_meter"]
+    assert refusal["command"] == "SM{receiver}{raw:03d};"
+    assert refusal["frame"] == "SM0048;"
     emitted = {str(item.path) for item in observations}
     assert "receiver.sub.meters.s_meter" not in emitted
     assert "receiver.main.meters.s_meter" in emitted
@@ -3833,11 +3829,10 @@ async def test_retry_is_generic_a_non_listed_label_rereads_too() -> None:
     ).poll_slow_controls()
     emitted = {str(item.path) for item in observations}
 
-    defect = scheduler2.startup_defect
-    assert defect is not None
-    assert [str(path) for path in defect.paths] == [
+    assert scheduler2.startup_defect is None
+    assert {str(path) for path in scheduler2.refused_paths()} == {
         "receiver.main.operator_controls.preamp"
-    ]
+    }
     assert "receiver.main.operator_controls.preamp" not in emitted
     assert radio.read_preamp.await_args_list == [call(0), call(0)]
 
@@ -4850,3 +4845,456 @@ async def test_sourceless_break_in_command_reaches_radio(
             while "BI1;" not in wire:
                 await asyncio.sleep(0.05)
         assert "BI1;" in wire
+
+
+def _mor4828_bad_wire(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, tuple[str | None, Any]],
+) -> tuple[YaesuCatRadio, YaesuCatSerialFake, list[str]]:
+    """Real FTX-1 backend on the CAT simulator with scripted bad replies.
+
+    Every wire line still reaches the radio except the overridden ones, so
+    the production parse path runs. Returns the radio, the fake and the
+    wire log. The caller owns connect/close.
+    """
+    radio = YaesuCatRadio("/dev/fixture", profile=load_rig(_FTX1_RIG))
+    fake = YaesuCatSerialFake.from_profile(_ROOT, _FTX1_SIM, rig_path=_FTX1_RIG)
+    wire: list[str] = []
+    handle = fake.model.handle_with_outcome
+
+    def logged(line: str) -> Any:
+        wire.append(line)
+        if line in overrides:
+            reply, outcome = overrides[line]
+            return reply, outcome
+        return handle(line)
+
+    monkeypatch.setattr(fake.model, "handle_with_outcome", logged)
+
+    async def open_port(*args: Any, **kwargs: Any) -> Any:
+        return await fake.open_serial_connection()
+
+    monkeypatch.setattr(
+        "rigplane.backends.yaesu_cat.transport.open_serial_port", open_port
+    )
+    return radio, fake, wire
+
+
+def _mor4828_scheduler(radio: YaesuCatRadio) -> AcquisitionScheduler:
+    scheduler = AcquisitionScheduler(profile=_profile_state_acquisition())
+    radio._acquisition_scheduler = scheduler
+    return scheduler
+
+
+@pytest.mark.asyncio
+async def test_mor4828_invalid_shift_skips_field_but_publishes_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4828: ``OS09;`` parses but is semantically invalid.
+
+    The MAIN shift read must go through the shared parse-failure contract
+    (field unavailable with a reason) instead of escaping ``_safe_read``
+    as ``CommandError`` and discarding the whole slow batch. The SUB side
+    still publishes, and the field recovers on a valid reply.
+    """
+    clock = ManualClock(start=100.0)
+    overrides: dict[str, tuple[str | None, Any]] = {"OS0;": ("OS09;", Ok())}
+    radio, fake, wire = _mor4828_bad_wire(monkeypatch, overrides)
+    await radio._transport.connect()
+    try:
+        scheduler = _mor4828_scheduler(radio)
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+
+    assert "OS0;" in wire
+    assert wire.count("OS0;") == 1
+    by_path = {str(item.path): item.value for item in observations}
+    assert by_path["receiver.sub.operator_controls.repeater_shift"] == 3
+    assert "receiver.main.operator_controls.repeater_shift" not in by_path
+    assert scheduler.startup_defect is None
+    assert "receiver.main.operator_controls.repeater_shift" in {
+        str(path) for path in scheduler.refused_paths()
+    }
+    shift_path = FieldPath.receiver("main", "operator_controls", "repeater_shift")
+    assert shift_path not in scheduler.unobserved_startup_paths(())
+
+    del overrides["OS0;"]
+    # The refusal retry window (the 1 s slow-control idle ceiling) is still
+    # running: a poll on the same virtual instant must not re-read the line,
+    # even though the reply is valid again.
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("OS0;") == 1
+    assert "receiver.main.operator_controls.repeater_shift" not in {
+        str(item.path) for item in observations
+    }
+    assert "receiver.main.operator_controls.repeater_shift" in {
+        str(path) for path in scheduler.refused_paths()
+    }
+
+    # At the retry boundary the re-read happens: a new wire read, the
+    # restored observation and a cleared refusal.
+    clock.advance(1.0)
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("OS0;") == 2
+    by_path = {str(item.path): item.value for item in observations}
+    assert by_path["receiver.main.operator_controls.repeater_shift"] == 3
+    assert "receiver.main.operator_controls.repeater_shift" not in {
+        str(path) for path in scheduler.refused_paths()
+    }
+
+
+@pytest.mark.asyncio
+async def test_mor4828_sql_receiver_mismatch_skips_side_but_publishes_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4828: ``CT0;`` answered ``CT11;`` (wrong receiver digit)."""
+    clock = ManualClock(start=100.0)
+    overrides: dict[str, tuple[str | None, Any]] = {"CT0;": ("CT11;", Ok())}
+    radio, fake, wire = _mor4828_bad_wire(monkeypatch, overrides)
+    await radio._transport.connect()
+    try:
+        scheduler = _mor4828_scheduler(radio)
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+
+    assert "CT0;" in wire
+    assert wire.count("CT0;") == 1
+    by_path = {str(item.path): item.value for item in observations}
+    assert "receiver.sub.operator_toggles.repeater_tone" in by_path
+    for path in (
+        "receiver.main.operator_toggles.repeater_tone",
+        "receiver.main.operator_toggles.repeater_tsql",
+        "receiver.main.operator_controls.tone_squelch_type",
+    ):
+        assert path not in by_path
+        assert path in {str(p) for p in scheduler.refused_paths()}
+    assert scheduler.startup_defect is None
+
+    del overrides["CT0;"]
+    # The refusal retry window (the 1 s slow-control idle ceiling) is still
+    # running: a poll on the same virtual instant must not re-read the line,
+    # even though the reply is valid again.
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("CT0;") == 1
+    refused = {str(p) for p in scheduler.refused_paths()}
+    for path in (
+        "receiver.main.operator_toggles.repeater_tone",
+        "receiver.main.operator_toggles.repeater_tsql",
+        "receiver.main.operator_controls.tone_squelch_type",
+    ):
+        assert path not in {str(item.path) for item in observations}
+        assert path in refused
+
+    # At the retry boundary the re-read happens: a new wire read, the
+    # restored observations and cleared refusals for every affected path.
+    clock.advance(1.0)
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("CT0;") == 2
+    by_path = {str(item.path): item.value for item in observations}
+    for path in (
+        "receiver.main.operator_toggles.repeater_tone",
+        "receiver.main.operator_toggles.repeater_tsql",
+        "receiver.main.operator_controls.tone_squelch_type",
+    ):
+        assert path in by_path
+    refused = {str(p) for p in scheduler.refused_paths()}
+    for path in (
+        "receiver.main.operator_toggles.repeater_tone",
+        "receiver.main.operator_toggles.repeater_tsql",
+        "receiver.main.operator_controls.tone_squelch_type",
+    ):
+        assert path not in refused
+
+
+@pytest.mark.asyncio
+async def test_mor4828_ctcss_receiver_mismatch_skips_side_but_publishes_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4828: ``CN00;`` answered ``CN10021;`` (wrong receiver digit)."""
+    clock = ManualClock(start=100.0)
+    overrides: dict[str, tuple[str | None, Any]] = {"CN00;": ("CN10021;", Ok())}
+    radio, fake, wire = _mor4828_bad_wire(monkeypatch, overrides)
+    await radio._transport.connect()
+    try:
+        scheduler = _mor4828_scheduler(radio)
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+
+    assert "CN00;" in wire
+    assert wire.count("CN00;") == 1
+    by_path = {str(item.path): item.value for item in observations}
+    assert "receiver.sub.operator_controls.tone_freq" in by_path
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path not in by_path
+        assert path in {str(p) for p in scheduler.refused_paths()}
+    assert scheduler.startup_defect is None
+
+    del overrides["CN00;"]
+    # The refusal retry window (the 1 s slow-control idle ceiling) is still
+    # running: a poll on the same virtual instant must not re-read the line,
+    # even though the reply is valid again.
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("CN00;") == 1
+    refused = {str(p) for p in scheduler.refused_paths()}
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path not in {str(item.path) for item in observations}
+        assert path in refused
+
+    # At the retry boundary the re-read happens: a new wire read, the
+    # restored observations and cleared refusals for every affected path.
+    clock.advance(1.0)
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("CN00;") == 2
+    by_path = {str(item.path): item.value for item in observations}
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path in by_path
+    refused = {str(p) for p in scheduler.refused_paths()}
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path not in refused
+
+
+@pytest.mark.asyncio
+async def test_mor4828_invalid_tone_index_skips_field_but_publishes_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4828: ``CN00;`` answered ``CN00099;`` (index outside the domain)."""
+    clock = ManualClock(start=100.0)
+    overrides: dict[str, tuple[str | None, Any]] = {"CN00;": ("CN00099;", Ok())}
+    radio, fake, wire = _mor4828_bad_wire(monkeypatch, overrides)
+    await radio._transport.connect()
+    try:
+        scheduler = _mor4828_scheduler(radio)
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+
+    assert "CN00;" in wire
+    assert wire.count("CN00;") == 1
+    by_path = {str(item.path): item.value for item in observations}
+    assert "receiver.sub.operator_controls.tone_freq" in by_path
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path not in by_path
+        assert path in {str(p) for p in scheduler.refused_paths()}
+    assert scheduler.startup_defect is None
+
+    del overrides["CN00;"]
+    # The refusal retry window (the 1 s slow-control idle ceiling) is still
+    # running: a poll on the same virtual instant must not re-read the line,
+    # even though the reply is valid again.
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("CN00;") == 1
+    refused = {str(p) for p in scheduler.refused_paths()}
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path not in {str(item.path) for item in observations}
+        assert path in refused
+
+    # At the retry boundary the re-read happens: a new wire read, the
+    # restored observations and cleared refusals for every affected path.
+    clock.advance(1.0)
+    await radio._transport.connect()
+    try:
+        observations = await YaesuObservationAdapter.from_radio(
+            radio, clock=clock
+        ).poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    assert wire.count("CN00;") == 2
+    by_path = {str(item.path): item.value for item in observations}
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path in by_path
+    refused = {str(p) for p in scheduler.refused_paths()}
+    for path in (
+        "receiver.main.operator_controls.tone_freq",
+        "receiver.main.operator_controls.tsql_freq",
+    ):
+        assert path not in refused
+
+
+@asynccontextmanager
+async def _serve_yaesu_with_bad_shift(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reply_latency_seconds: float = 0.009,
+) -> AsyncIterator[tuple[WebServer, YaesuCatRadio, list[str], VirtualClock]]:
+    """Serve the real FTX-1 backend with a persistently invalid shift reply.
+
+    ``OS0;`` always answers ``OS09;`` (parses, semantically invalid) while
+    every other line — including freq/mode — is answered normally.
+    During the production startup gate, the event loop's timers and the
+    gate's monotonic reads share one virtual clock. The simulator's delayed
+    replies and the poller therefore advance with the gate. Listener bind
+    and HTTP exchanges use the real loop clock again.
+    """
+    from rigplane.web import web_startup
+
+    overrides: dict[str, tuple[str | None, Any]] = {"OS0;": ("OS09;", Ok())}
+    radio, fake, wire = _mor4828_bad_wire(monkeypatch, overrides)
+    fake._reply_latency = reply_latency_seconds
+    gate_clock: VirtualClock | None = None
+    real_gate = web_startup._await_initial_state_acquisition
+
+    async def clocked_gate(server: WebServer, *, sweep: bool) -> None:
+        nonlocal gate_clock
+        async with VirtualClock.on_running_loop() as gate_clock:
+            with monkeypatch.context() as gate_patch:
+                # Keep asyncio.sleep timer-driven: scope_to() would jump only
+                # the gate's clock, outrunning the simulator's call_at replies.
+                gate_patch.setattr(
+                    web_startup, "time", SimpleNamespace(monotonic=gate_clock)
+                )
+                waiting = asyncio.create_task(real_gate(server, sweep=sweep))
+                try:
+                    deadline = gate_clock.now + 60.0
+                    while not waiting.done() and gate_clock.now < deadline:
+                        await gate_clock.elapse(0.005)
+                    assert waiting.done(), "startup gate exceeded 60 virtual seconds"
+                    await waiting
+                finally:
+                    if not waiting.done():
+                        waiting.cancel()
+                        await asyncio.gather(waiting, return_exceptions=True)
+
+    monkeypatch.setattr(web_startup, "_await_initial_state_acquisition", clocked_gate)
+    await radio._transport.connect()
+    server = WebServer(
+        radio, WebConfig(host="127.0.0.1", port=0, await_initial_state=True)
+    )
+    try:
+        # A generous stuck-run bound (not a wall-clock assertion): a broken
+        # simulator that never answers the critical paths must fail, not hang.
+        await asyncio.wait_for(server.start(), timeout=60)
+        assert gate_clock is not None, "the production startup gate did not run"
+        yield server, radio, wire, gate_clock
+    finally:
+        try:
+            await server.stop()
+        finally:
+            await radio._transport.close()
+
+
+@pytest.mark.realtime(reason="real HTTP socket and the production Yaesu acquisition")
+@pytest.mark.timeout(60)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply_latency_seconds", [0.009, 0.025])
+async def test_mor4828_bad_shift_still_binds_and_serves_critical_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    reply_latency_seconds: float,
+) -> None:
+    """MOR-4828 STEP 1: an invalid shift reply at startup must not block the bind.
+
+    Production path throughout: the real ``YaesuCatRadio`` on the committed
+    FTX-1 profile over the CAT simulator, real ``WebServer`` with
+    ``await_initial_state=True``, real ``/api/v1/state``. ``OS0;`` always
+    answers ``OS09;``; freq/mode answer normally. The server still binds
+    and serves, the startup-critical freq/mode pair is observed, and the
+    bind happens BEFORE the virtual 10 s non-critical deadline (the shift
+    field is refused on the first slow cycle instead of escaping
+    ``_safe_read`` and holding the initial-state gate). Fails before the
+    fix: ``start()`` returns only at the virtual 10 s deadline expiry.
+    """
+    async with _serve_yaesu_with_bad_shift(
+        monkeypatch, reply_latency_seconds=reply_latency_seconds
+    ) as (
+        web,
+        radio,
+        wire,
+        gate_clock,
+    ):
+        elapsed = gate_clock.now - gate_clock.start
+        assert elapsed < 10.0, (
+            f"startup held {elapsed:.1f}s virtual (>= 10s non-critical deadline)"
+        )
+        scheduler = radio._acquisition_scheduler
+        assert scheduler.startup_defect is None
+        shift_path = FieldPath.receiver("main", "operator_controls", "repeater_shift")
+        assert shift_path in scheduler.refused_paths()
+        assert shift_path not in scheduler.unobserved_startup_paths(())
+        host, port = _addr(web)
+
+        def freq_ready(state: ServerStatePublic) -> bool:
+            return state.main.freqHz == 147_225_000 and state.main.mode == "FM"
+
+        state = await _wait_served_state(
+            host, port, freq_ready, "freq/mode with bad shift"
+        )
+        assert "OS0;" in wire, "the invalid shift read never reached the wire"
+        status, _, raw = await _http_get(host, port, "/api/v1/state")
+        assert status == 200, f"GET /api/v1/state: HTTP {status}"
+        state = ServerStatePublic.model_validate_json(raw)
+        assert state.main.freqHz == 147_225_000
+        assert state.main.mode == "FM"
+        assert state.main.repeaterShift is None, "an invalid shift stays unknown"
