@@ -802,7 +802,9 @@ class StateStore:
             slot: by_path[FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")]
             for slot in ("A", "B")
         }
-        matches = [slot for slot, item in slots.items() if item.value == operating.value]
+        matches = [
+            slot for slot, item in slots.items() if item.value == operating.value
+        ]
         proof = retention.slot_proof
         selected = (
             matches[0]

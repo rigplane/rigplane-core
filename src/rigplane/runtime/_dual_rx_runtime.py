@@ -35,7 +35,11 @@ from rigplane.commands import (
 )
 from rigplane.commands._frame import decode_wire_tuple
 from rigplane.core.radio_protocol import RelativeVfoState
-from rigplane.core.state_pipeline_contracts import FieldPath, Observation, SourceMetadata
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.core.state_store import FreshnessState
 from rigplane.commands import (
     parse_selected_freq_response as _parse_selected_freq_response,
@@ -603,7 +607,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             or binding.value not in {"A", "B"}
             or binding.max_age is None
             or self._state_store.snapshot().generated_at_monotonic
-            - binding.last_observed_monotonic >= binding.max_age
+            - binding.last_observed_monotonic
+            >= binding.max_age
         ):
             raise CommandError("VFO selection is unknown or stale")
         return int((binding.value == "B") == selected)
@@ -654,7 +659,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 reply = await self.send_civ(opcode, data=data, wait_response=True)
                 if reply is None:
                     raise CommandError("VFO frequency readback unavailable")
-                if opcode == 0x25 and _parse_selected_freq_response(reply)[0] != data[0]:
+                if (
+                    opcode == 0x25
+                    and _parse_selected_freq_response(reply)[0] != data[0]
+                ):
                     raise CommandError("direct VFO readback selector mismatch")
             check_selection()
 
@@ -1270,5 +1278,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 await emit()
             except BaseException:
                 if absolute and generation == self._state_store.provider_generation:
-                    self._state_store.reset_relative_vfo_retention(generation=generation)
+                    self._state_store.reset_relative_vfo_retention(
+                        generation=generation
+                    )
                 raise

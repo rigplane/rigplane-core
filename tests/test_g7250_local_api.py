@@ -615,9 +615,7 @@ _ACTIVE = FieldPath.active("0", "freq_mode", "freq_hz")
 _MODE = FieldPath.active("0", "freq_mode", "mode")
 _BINDING = FieldPath.active_slot("0")
 _OTHER = FieldPath.unselected("0", "freq_mode", "freq_hz")
-_A, _B = (
-    FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz") for slot in ("A", "B")
-)
+_A, _B = (FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz") for slot in ("A", "B"))
 
 
 def _sample(store, path, value, at=100.0):
@@ -739,9 +737,7 @@ def test_retention_attachment_is_idempotent(normalized_store):
     assert store.field(_BINDING).value == "A"
 
 
-@pytest.mark.parametrize(
-    "model", ["G7250", "IC-705", "IC-7300", "IC-7610", "FT-991A"]
-)
+@pytest.mark.parametrize("model", ["G7250", "IC-705", "IC-7300", "IC-7610", "FT-991A"])
 def test_frequency_policy_and_queries_are_profile_data(model):
     profile = get_radio_profile(model)
     assert _absolute_vfo_frequency_readback(profile) is (model == "G7250")
@@ -839,6 +835,7 @@ async def test_failed_selection_withdraws_identity_without_losing_mode(
     monkeypatch, failure
 ):
     async with _station(monkeypatch) as (_, radio, _, _, _, poller):
+
         async def fail(*args, **kwargs):
             raise failure
 
