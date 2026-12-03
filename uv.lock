@@ -2361,7 +2361,7 @@ wheels = [
 
 [[package]]
 name = "rigplane"
-version = "3.6.0rc3"
+version = "3.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
