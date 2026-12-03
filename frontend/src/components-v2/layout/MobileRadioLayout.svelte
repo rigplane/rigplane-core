@@ -1282,9 +1282,8 @@
     align-items: center;
     gap: 12px;
     padding: 4px 8px;
-    background: rgba(0, 0, 0, 0.65);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
+    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone; stays dark in every theme — its text is hard-coded for a dark bar. */
+    background: rgb(0, 0, 0);
     z-index: 60;
     pointer-events: auto;
   }
