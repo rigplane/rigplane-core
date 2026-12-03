@@ -146,16 +146,13 @@ describe('state wire goldens → real client chain', () => {
 
   // ─── MOR-4562: no-readback A/B profiles show the selected VFO's readout ───
   //
-  // G7250 and X6200 declare `vfoScheme: 'ab'` with `vfoReadback: 'none'`, so
-  // their `allObserved` envelopes (built by the Python producers) observe the
-  // active freq/mode/filter and never an activeSlot or vfoA/vfoB leaf. The
-  // readout must still render: frequency, mode and filter of the selected VFO,
-  // current, with no A/B letter invented (MOR-988).
+  // These envelopes leave activeSlot unobserved (fixtures/state-wire-goldens.json).
+  // The selected readout must remain current without inventing its A/B identity.
   it.each(['G7250', 'X6200'])('%s allObserved: the selected VFO readout is current, no slot letter', async (model) => {
     const entry = goldens[model];
     const caps = validateCapabilities(structuredClone(entry.capabilities));
     expect(caps.vfoScheme).toBe('ab');
-    expect(caps.vfoReadback).toBe('none');
+    expect(caps.vfoReadback).toBe(model === 'G7250' ? 'selected_unselected' : 'none');
     fetchCapabilities.mockResolvedValue(caps);
     const { wsClient, store, capabilities } = await loadModules();
     expect(capabilities.setCapabilities(caps)).toBe(true);
