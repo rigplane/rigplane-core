@@ -124,6 +124,7 @@ def test_public_api_surface() -> None:
         "GATHER_TIMEOUT_S",
         "install_ice_gathering_policy",
         "apply_ice_gathering_policy",
+        "WebRtcAudioSender",
         "WebRtcOffer",
         "WebRtcPath",
         "WebRtcSessionEnded",
