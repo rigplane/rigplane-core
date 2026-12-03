@@ -2799,8 +2799,8 @@ class CivRuntime:
                 changed = False
             invalidated = None
             if changed:
+                self._absolute_frequency_pending.clear()
                 if observation.path != active:
-                    self._absolute_frequency_pending.pop(active, None)
                     self._notify_state_store_changed(store.discard((active,)))
                     self._host._state_cache.invalidate_freq()
                 invalidated = store.discard(
@@ -2833,7 +2833,6 @@ class CivRuntime:
                 or now - item.timestamp_monotonic <= item.max_age
             }
             return
-        pending.clear()
         operating, a, b = samples
         matches = [
             slot

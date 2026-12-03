@@ -13,6 +13,7 @@ import pytest
 from rigplane.commands import build_civ_frame, parse_civ_frame
 from rigplane.commands.commander import IcomCommander
 from rigplane.core.exceptions import CommandError, StaleBeforeWireError
+from rigplane.commands.commander import Priority
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
 )
@@ -59,7 +60,7 @@ class VfoPeer(SplitIcomTransport):
     async def send_tracked(self, packet: bytes, *, is_current=None) -> None:
         if is_current is not None and not is_current():
             raise CommandError("stale command")
-        request = parse_civ_frame(packet[packet.index(b"\xfe\xfe") :])
+        request = parse_civ_frame(packet[packet.rindex(b"\xfe\xfe") :])
         command, data = request.command, request.data
         self.bodies.append(bytes([command]) + data)
         absolute = self.radio.profile.vfo_readback == "absolute"
@@ -176,6 +177,140 @@ async def test_staggered_first_poll_after_b_select_keeps_write_route(
     assert wire.frequencies == {"A": 7_278_000, "B": 14_245_000}
 
 
+@pytest.mark.parametrize("slot", ["A", "B"])
+async def test_repeated_writes_between_staggered_poll_answers(
+    write_pair, monkeypatch, virtual_clock: VirtualClock, slot
+):
+    from rigplane.runtime import _civ_rx
+
+    radio, wire, poller = write_pair
+    virtual_clock.scope_to(monkeypatch, _civ_rx)
+    monkeypatch.setattr(
+        radio.state_store, "_freshness_clock", SimpleNamespace(now=virtual_clock)
+    )
+    await radio.set_vfo_slot(slot)
+    await refresh(radio)
+    other = "B" if slot == "A" else "A"
+    untouched = wire.frequencies[other]
+    queries = ((0x03, b""), (0x25, b"\x00"), (0x25, b"\x01"))
+    for index in range(60):
+        virtual_clock.advance(10)
+        command, data = queries[index % len(queries)]
+        await radio.send_civ(command, data=data, wait_response=True)
+        target = 7_278_000 + (index % 3) * 1_000
+        await poller._execute(SetFreq(target))
+        assert wire.frequencies == {slot: target, other: untouched}
+    assert sum(body[0] == 0x25 and len(body) == 7 for body in wire.bodies) == 60
+    assert not any(body[0] == 0x05 for body in wire.bodies)
+
+
+async def test_unchanged_poll_answers_refresh_binding_individually(
+    pair, monkeypatch, virtual_clock: VirtualClock
+):
+    from rigplane.runtime import _civ_rx
+
+    radio, _, _ = pair
+    virtual_clock.scope_to(monkeypatch, _civ_rx)
+    monkeypatch.setattr(
+        radio.state_store, "_freshness_clock", SimpleNamespace(now=virtual_clock)
+    )
+    await refresh(radio)
+    step = radio.state_store.field(BINDING).max_age * 0.4
+    for _ in range(30):
+        for command, data in ((0x03, b""), (0x25, b"\x00"), (0x25, b"\x01")):
+            virtual_clock.advance(step)
+            await radio.send_civ(command, data=data, wait_response=True)
+            assert await radio.get_vfo_slot() == "A"
+
+
+@pytest.mark.parametrize("missing", [b"\x03", b"\x25\x00", b"\x25\x01"])
+async def test_write_requires_every_fresh_selection_answer(
+    write_pair, monkeypatch, missing
+):
+    radio, wire, _ = write_pair
+    await refresh(radio)
+    execute = radio._civ_runtime._execute_civ_raw
+
+    async def incomplete(frame, **kwargs):
+        if frame[4:-1] == missing:
+            return None
+        return await execute(frame, **kwargs)
+
+    monkeypatch.setattr(radio._civ_runtime, "_execute_civ_raw", incomplete)
+    start = len(wire.bodies)
+    with pytest.raises(CommandError, match="readback unavailable"):
+        await radio.set_freq(7_279_000)
+    assert all(len(body) <= 2 for body in wire.bodies[start:])
+    assert wire.frequencies == {"A": 7_278_000, "B": 14_244_000}
+
+
+async def test_fresh_contradiction_refuses_despite_cached_binding(
+    write_pair, monkeypatch
+):
+    radio, wire, _ = write_pair
+    await refresh(radio)
+    execute = radio._civ_runtime._execute_civ_raw
+
+    async def contradictory(frame, **kwargs):
+        if frame[4:-1] == b"\x03":
+            return parse_civ_frame(
+                build_civ_frame(
+                    0xE0, radio._radio_addr, 0x03, data=bcd_encode(7_100_000)
+                )
+            )
+        return await execute(frame, **kwargs)
+
+    monkeypatch.setattr(radio._civ_runtime, "_execute_civ_raw", contradictory)
+    start = len(wire.bodies)
+    with pytest.raises(CommandError, match="selection is unknown"):
+        await radio.set_freq(7_279_000)
+    assert all(len(body) <= 2 for body in wire.bodies[start:])
+
+
+@pytest.mark.timeout(10)
+async def test_commander_keeps_selection_reads_set_and_readback_together(
+    pair, monkeypatch
+):
+    radio, wire, _ = pair
+    entered = asyncio.Event()
+    queued = asyncio.Event()
+    send = wire.send_tracked
+
+    async def hold_first_read(packet, **kwargs):
+        if packet[packet.rindex(b"\xfe\xfe") + 4 : -1] == b"\x03":
+            entered.set()
+            await queued.wait()
+        await send(packet, **kwargs)
+
+    monkeypatch.setattr(wire, "send_tracked", hold_first_read)
+    commander = IcomCommander(radio._civ_runtime.execute_civ_raw)
+    commander.start()
+    radio._commander = commander
+    writing = asyncio.create_task(radio.set_freq(7_279_000))
+    try:
+        await entered.wait()
+        await radio.send_civ(
+            0x0F, wait_response=False, wait_dispatch=False, priority=Priority.BACKGROUND
+        )
+        queued.set()
+        await writing
+        await commander._queue.join()
+        assert wire.bodies == [
+            b"\x03",
+            b"\x25\x00",
+            b"\x25\x01",
+            b"\x25\x00" + bcd_encode(7_279_000),
+            b"\x25\x00",
+            b"\x0f",
+        ]
+    finally:
+        queued.set()
+        writing.cancel()
+        await asyncio.gather(writing, return_exceptions=True)
+        await commander.stop()
+        radio._commander = None
+
+
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "slot,freq", [("A", 7_279_000), ("A", 7_278_000), ("B", 14_245_000)]
@@ -271,13 +406,16 @@ async def test_selection_change_at_final_wire_guard_refuses_without_set(
     send = wire.send_tracked
 
     async def selection_moves_before_send(packet, *, is_current=None):
+        body = packet[packet.rindex(b"\xfe\xfe") + 4 : -1]
+        if body[0] != 0x25 or len(body) != 7:
+            return await send(packet, is_current=is_current)
         with radio._vfo_selection_change():
             await send(packet, is_current=is_current)
 
     monkeypatch.setattr(wire, "send_tracked", selection_moves_before_send)
     with pytest.raises(StaleBeforeWireError):
         await radio.set_freq(7_279_000)
-    assert wire.bodies == sent
+    assert wire.bodies[len(sent) :] == [b"\x03", b"\x25\x00", b"\x25\x01"]
     assert wire.frequencies == {"A": 7_278_000, "B": 14_244_000}
 
 
@@ -291,7 +429,9 @@ async def test_retired_session_after_set_is_still_rejected(write_pair, monkeypat
 
     async def retire_after_send(packet, *, is_current=None):
         await send(packet, is_current=is_current)
-        radio._civ_epoch += 1
+        body = packet[packet.rindex(b"\xfe\xfe") + 4 : -1]
+        if body[0] == 0x25 and len(body) == 7:
+            radio._civ_epoch += 1
 
     monkeypatch.setattr(wire, "send_tracked", retire_after_send)
     with pytest.raises(ConnectionError, match="retired session"):
@@ -431,6 +571,21 @@ async def test_frequency_write_uses_resolved_slot_never_05(pair, selected):
     assert b"\x25" + selector + bcd_encode(14_245_000) in wire.bodies
 
 
+@pytest.mark.parametrize("slot", ["A", "B"])
+async def test_unselected_frequency_write_resolves_fresh_absolute_slot(
+    write_pair, slot
+):
+    radio, wire, _ = write_pair
+    wire.selected = slot
+    other = "B" if slot == "A" else "A"
+    untouched = wire.frequencies[slot]
+    assert (
+        await radio.write_relative_vfo_frequency(7_100_000, selected=False) == 7_100_000
+    )
+    assert wire.frequencies == {slot: untouched, other: 7_100_000}
+    assert wire.selected == slot
+
+
 async def test_queued_write_refuses_selection_aba(pair, monkeypatch):
     radio, wire, _ = pair
     await radio.set_vfo_slot("A")
@@ -438,10 +593,17 @@ async def test_queued_write_refuses_selection_aba(pair, monkeypatch):
     async def queued_send(*args, **kwargs):
         await radio.set_vfo_slot("B")
         await radio.set_vfo_slot("A")
-        kwargs["is_current"]()
+        await kwargs["dispatch"]()
         raise AssertionError("stale SET reached the wire")
 
-    monkeypatch.setattr(radio, "send_civ", queued_send)
+    monkeypatch.setattr(radio, "_commander", SimpleNamespace(send=queued_send))
+
+    # The synthetic queue runs the selection changes directly.
+    async def select(slot):
+        with radio._vfo_selection_change():
+            wire.selected = slot
+
+    monkeypatch.setattr(radio, "set_vfo_slot", select)
     with pytest.raises(CommandError, match="selection changed"):
         await radio.write_relative_vfo_frequency(14_245_000, selected=True)
     assert all(body[0] == 0x07 for body in wire.bodies)
@@ -533,7 +695,7 @@ async def test_shared_mechanism_uses_profile_fact_without_model_identity(pair):
     assert wire.frequencies["B"] == 14_245_000
 
 
-async def test_tuning_between_reads_reports_unknown_until_new_pair(pair):
+async def test_tuning_between_reads_is_resolved_again_for_write(pair):
     radio, wire, _ = pair
     await radio.send_civ(0x25, data=b"\x00", wait_response=True)
     await radio.send_civ(0x25, data=b"\x01", wait_response=True)
@@ -541,7 +703,8 @@ async def test_tuning_between_reads_reports_unknown_until_new_pair(pair):
     await radio.send_civ(0x03, wait_response=True)
     assert value(radio, ACTIVE) == 7_279_000
     with pytest.raises(CommandError, match="selection is unknown"):
-        await radio.set_freq(7_280_000)
+        await radio.get_vfo_slot()
+    await radio.set_freq(7_280_000)
     await refresh(radio)
     assert await radio.get_vfo_slot() == "A"
 
@@ -578,14 +741,13 @@ async def test_expired_partial_pair_cannot_resolve_selection(pair, monkeypatch):
     await radio.send_civ(0x03, wait_response=True)
     assert value(radio, ACTIVE) == 7_278_000
     with pytest.raises(CommandError, match="selection is unknown"):
-        await radio.set_freq(7_279_000)
-    await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+        await radio.get_vfo_slot()
+    await radio.set_freq(7_279_000)
+    await refresh(radio)
     assert await radio.get_vfo_slot() == "A"
 
 
-async def test_expired_resolved_binding_refuses_write_without_freshness_tick(
-    pair, monkeypatch
-):
+async def test_expired_resolved_binding_is_refreshed_inside_write(pair, monkeypatch):
     from rigplane.runtime import _civ_rx
     from rigplane.testing.timing import VirtualClock
 
@@ -598,10 +760,10 @@ async def test_expired_resolved_binding_refuses_write_without_freshness_tick(
     await refresh(radio)
     binding = radio.state_store.field(BINDING)
     clock.advance(binding.max_age + 1)
-    sent = list(wire.bodies)
-    with pytest.raises(CommandError, match="selection is unknown"):
-        await radio.set_freq(7_279_000)
-    assert wire.bodies == sent
+    start = len(wire.bodies)
+    await radio.set_freq(7_279_000)
+    assert wire.bodies[start : start + 3] == [b"\x03", b"\x25\x00", b"\x25\x01"]
+    assert wire.frequencies["A"] == 7_279_000
 
 
 async def test_03_before_old_selected_slot_cannot_change_legacy_current(pair):
