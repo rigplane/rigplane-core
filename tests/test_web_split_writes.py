@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
@@ -53,10 +52,10 @@ CASES = [
 
 
 @asynccontextmanager
-async def _web_peer(model, *, profile=None):
+async def _web_peer(model, clock: VirtualClock, *, profile=None):
     async with _peer(model, profile=profile) as (radio, peer, _server, reader, writer):
         radio._civ_stream_ready = True
-        radio._last_civ_data_received = time.monotonic()
+        radio._last_civ_data_received = clock.now
         web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
         poller = RadioPoller(
             radio, web.command_queue, state_store=web.command_state_store
@@ -129,7 +128,13 @@ async def _request(web, protocol, name, params):
 async def test_web_split_descriptor_writes_physical_tuple(
     virtual_clock: VirtualClock, model, protocol, name, params, expected, required
 ):
-    async with _web_peer(model) as (web, peer, entries, executed, _rigctld):
+    async with _web_peer(model, virtual_clock) as (
+        web,
+        peer,
+        entries,
+        executed,
+        _rigctld,
+    ):
         before = dict(peer.slots)
         status, result = await _request(web, protocol, name, params)
         assert status == (200 if protocol == "http" else None)
@@ -171,7 +176,13 @@ async def test_web_split_invalid_argument_never_queues_or_writes(
         else {"freq_hz": 14_080_100}
     )
     params[field] = value
-    async with _web_peer(model) as (web, peer, entries, _executed, _rigctld):
+    async with _web_peer(model, virtual_clock) as (
+        web,
+        peer,
+        entries,
+        _executed,
+        _rigctld,
+    ):
         before = dict(peer.slots)
         status, result = await _request(web, protocol, name, params)
         assert status == (400 if protocol == "http" else None)
@@ -194,7 +205,13 @@ async def test_web_split_invalid_argument_never_queues_or_writes(
 async def test_web_direct_frequency_currency_change_while_commander_queued_never_sets(
     virtual_clock: VirtualClock, monkeypatch, model, protocol, change
 ):
-    async with _web_peer(model) as (web, peer, entries, _executed, rigctld):
+    async with _web_peer(model, virtual_clock) as (
+        web,
+        peer,
+        entries,
+        _executed,
+        rigctld,
+    ):
         radio, _reader, _writer = rigctld
         store = web.command_state_store
         store.apply_current(
@@ -202,7 +219,7 @@ async def test_web_direct_frequency_currency_change_while_commander_queued_never
                 path=FieldPath.active_slot("0"),
                 value="A",
                 source=SourceMetadata(source="command_response", provider="test"),
-                timestamp_monotonic=time.monotonic(),
+                timestamp_monotonic=virtual_clock.now,
                 max_age=60,
                 provider_generation=store.provider_generation,
             )
@@ -271,7 +288,7 @@ async def test_web_split_missing_profile_command_refuses_before_io(
             {key: commands.get(key) for key in commands if key != missing}
         ),
     )
-    async with _web_peer(model, profile=profile) as (
+    async with _web_peer(model, virtual_clock, profile=profile) as (
         web,
         peer,
         entries,
@@ -296,7 +313,13 @@ async def test_web_split_missing_profile_command_refuses_before_io(
 async def test_web_select_after_rigctld_preservation_never_sets(
     virtual_clock: VirtualClock, monkeypatch, model, protocol
 ):
-    async with _web_peer(model) as (web, peer, entries, executed, rigctld):
+    async with _web_peer(model, virtual_clock) as (
+        web,
+        peer,
+        entries,
+        executed,
+        rigctld,
+    ):
         radio, reader, writer = rigctld
         before = dict(peer.slots)
         read_done, release = _pause_mode_preservation(monkeypatch, radio)

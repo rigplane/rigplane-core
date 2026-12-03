@@ -257,7 +257,7 @@ class TestDXClusterClient:
         assert len(spots) == 1
         assert spots[0].call == "JA1XYZ"
 
-    async def test_reconnects_after_disconnect(self):
+    async def test_reconnects_after_disconnect(self, virtual_clock: VirtualClock):
         """Client retries once after a connection failure then reads spots."""
         call_count = 0
         spots: list[DXSpot] = []
@@ -276,11 +276,17 @@ class TestDXClusterClient:
         client = DXClusterClient("dx.example.com", 7300, "K1ABC", on_spot=spots.append)
 
         with patch("rigplane.web.dx_cluster.asyncio.open_connection", new=fake_open):
-            with patch("rigplane.web.dx_cluster.asyncio.sleep", new=AsyncMock()):
-                task = asyncio.create_task(client.start())
-                # Wait for second connection (instant since sleep is mocked)
-                await asyncio.wait_for(connected.wait(), timeout=2.0)
-                await asyncio.sleep(0)  # let the spot be processed
+            task = asyncio.create_task(client.start())
+            try:
+                await virtual_clock.elapse(0)
+                assert call_count == 1
+                assert not connected.is_set()
+                await virtual_clock.elapse(0.99)
+                assert call_count == 1
+                assert not connected.is_set()
+                await virtual_clock.elapse(0.02)
+                assert connected.is_set()
+            finally:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task

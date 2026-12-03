@@ -65,7 +65,7 @@ async def managed(virtual_clock: VirtualClock):
     drained_entries = []
     async def drain():
         while True:
-            await queue.wait(.01)
+            await queue.wait()
             while (entry := queue.take_entry()) is not None:
                 drained_entries.append(entry)
                 async def execute(claimed):
@@ -975,7 +975,7 @@ async def test_managed_split_currency_change_while_commander_queued_never_sets(
         reply = asyncio.create_task(_exchange(rig.writer, rig.reader, command))
         drain = None
         try:
-            await rig.queue.wait(1)
+            await rig.queue.wait()
             entry = rig.queue.take_entry()
             assert entry is not None and entry.future is not None
             drain = asyncio.create_task(_drain_split_entry(rig, entry))
@@ -1042,7 +1042,7 @@ async def test_managed_split_selection_change_after_preservation_never_sets(
     reply = asyncio.create_task(_exchange(rig.writer, rig.reader, command))
     drain = None
     try:
-        await rig.queue.wait(1)
+        await rig.queue.wait()
         entry = rig.queue.take_entry()
         assert entry is not None
         rig.ordered.assert_called_once()
@@ -1093,7 +1093,7 @@ async def test_managed_split_writes_use_one_shared_ordered_entry(
     before = dict(rig.peer.slots)
     reply = asyncio.create_task(_exchange(rig.writer, rig.reader, command))
     try:
-        await rig.queue.wait(1)
+        await rig.queue.wait()
         entry = rig.queue.take_entry()
         assert entry is not None
         rig.ordered.assert_called_once()
@@ -1149,7 +1149,7 @@ async def test_managed_split_cancelled_or_timed_out_entry_never_mutates_late(
     before = dict(rig.peer.slots)
     reply = asyncio.create_task(_exchange(rig.writer, rig.reader, command))
     try:
-        await rig.queue.wait(1)
+        await rig.queue.wait()
         entry = rig.queue.take_entry()
         assert entry is not None and entry.future is not None
         rig.ordered.assert_called_once()
@@ -1192,7 +1192,7 @@ async def test_managed_split_mode_cancelled_during_preservation_read_never_sets(
     reply = asyncio.create_task(_exchange(rig.writer, rig.reader, b"X USB\n"))
     drain = None
     try:
-        await rig.queue.wait(1)
+        await rig.queue.wait()
         entry = rig.queue.take_entry()
         assert entry is not None and entry.future is not None
         drain = asyncio.create_task(_drain_split_entry(rig, entry))
@@ -1244,7 +1244,7 @@ async def test_managed_split_mode_authority_change_during_preservation_never_set
     reply = asyncio.create_task(_exchange(rig.writer, rig.reader, command))
     drain = None
     try:
-        await rig.queue.wait(1)
+        await rig.queue.wait()
         entry = rig.queue.take_entry()
         assert entry is not None and entry.controller_ticket is not None
         drain = asyncio.create_task(_drain_split_entry(rig, entry))

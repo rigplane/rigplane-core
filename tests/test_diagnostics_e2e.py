@@ -27,7 +27,6 @@ import asyncio
 import json
 import os
 import sys
-import time
 import uuid
 import zipfile
 from collections.abc import AsyncIterator, Coroutine
@@ -153,7 +152,7 @@ def _metadata_for(submission_id: str | None = None) -> dict[str, Any]:
     return {
         "schema_version": "rigplane-bundle-v2",
         "submission_id": submission_id or str(uuid.uuid4()),
-        "generated_at_unix": int(time.time()),
+        "generated_at_unix": 1_700_000_000,
     }
 
 
