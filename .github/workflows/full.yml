@@ -7,13 +7,10 @@ name: Tests (full matrix)
 # only repeated it (MOR-3878).
 on:
   schedule:
-    # Twice a day, every day, 06:00 and 18:00 UTC (adviser decision 2026-11-20):
-    # the 3-hourly weekday run's four ~25 min legs took ~1.7 build slots all day,
-    # FIFO ahead of merge-group jobs, while weekends had no full matrix at all.
-    # Main only advances through the merge queue, so this stays the broader safety
-    # net behind it, within half a day. A tick whose commit already passed this
-    # workflow is skipped by the `fresh` job.
-    - cron: "0 6,18 * * *"
+    # Daily at 06:00 UTC: CI audit MOR-5301 identified about 200 runner-min/day
+    # of savings from reducing this schedule and its redundant 3.11 leg.
+    # The `fresh` job skips a tick whose commit already passed this workflow.
+    - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
       rc:
@@ -41,10 +38,12 @@ jobs:
     # Scheduled runs only: skip a tick when this exact commit already passed
     # this workflow (an earlier tick, a dispatch or the candidate tag run).
     # `test` and `capture-harness` are skipped with a false answer.
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     outputs:
       run: ${{ steps.check.outputs.run }}
+      # RC tag pushes and every dispatch retain all three Python versions.
+      python-versions: ${{ github.event_name == 'schedule' && '["3.12", "3.13"]' || '["3.11", "3.12", "3.13"]' }}
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -78,7 +77,7 @@ jobs:
     # Node 24, Rust, and the Tauri/audio system libs are pre-baked in the
     # image, so the matrix avoids ubuntu-latest pickup + apt install passes.
     # Operator doc: rigplane-tower/docs/development/mac-mini-self-hosted-runners.md.
-    # Build pool, not the 2 GiB gate pool (MOR-4280): the full not-slow suite across three interpreters.
+    # Build pool, not the 2 GiB gate pool (MOR-4280).
     runs-on: [self-hosted, Linux, X64, build]
     # RC dispatch and candidate tags run slow-marked tests (`-m "not benchmark"`);
     # main@3cb86021 rc dispatches hit the 25-minute job cap at ~25:17. Scheduled
@@ -88,7 +87,7 @@ jobs:
     timeout-minutes: ${{ (inputs.rc || github.ref_type == 'tag') && 60 || 40 }}
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(needs.fresh.outputs.python-versions) }}
     env:
       # Pin uv to the matrix interpreter. Without this, `uv run` satisfies
       # requires-python=">=3.11" with the newest interpreter on the runner
@@ -218,14 +217,14 @@ jobs:
           retention-days: 3
 
       - name: Extract version
-        if: matrix.python-version == '3.11' && github.ref == 'refs/heads/main'
+        if: matrix.python-version == '3.12' && github.ref == 'refs/heads/main'
         id: version
         run: |
           VERSION=$(uv run python -c "from importlib.metadata import version; print(version('rigplane'))")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Update tests badge
-        if: matrix.python-version == '3.11' && github.ref == 'refs/heads/main' && always()
+        if: matrix.python-version == '3.12' && github.ref == 'refs/heads/main' && always()
         uses: schneegans/dynamic-badges-action@v1.8.0
         with:
           auth: ${{ secrets.GIST_TOKEN }}
@@ -236,7 +235,7 @@ jobs:
           color: ${{ steps.tests.outcome == 'success' && 'brightgreen' || 'red' }}
 
       - name: Update version badge
-        if: matrix.python-version == '3.11' && github.ref == 'refs/heads/main' && always()
+        if: matrix.python-version == '3.12' && github.ref == 'refs/heads/main' && always()
         uses: schneegans/dynamic-badges-action@v1.8.0
         with:
           auth: ${{ secrets.GIST_TOKEN }}
@@ -247,7 +246,7 @@ jobs:
           color: blue
 
       - name: Update mypy badge
-        if: matrix.python-version == '3.11' && github.ref == 'refs/heads/main' && always()
+        if: matrix.python-version == '3.12' && github.ref == 'refs/heads/main' && always()
         uses: schneegans/dynamic-badges-action@v1.8.0
         with:
           auth: ${{ secrets.GIST_TOKEN }}

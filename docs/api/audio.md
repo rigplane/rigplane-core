@@ -19,6 +19,8 @@ High-level PCM APIs are available for both RX and TX.
 ## AudioStream
 
 ::: rigplane.audio.lan_stream.AudioStream
+    options:
+      merge_init_into_class: true
 
 ## Runtime Audio Stats (`get_audio_stats`)
 
@@ -193,8 +195,8 @@ they explicitly simulate playback.
 
 ## Internal Transcoder Layer
 
-`rigplane` now includes an internal PCM<->Opus transcoder foundation used for
-future high-level PCM APIs.
+`rigplane` now includes an internal PCM<->Opus transcoder used by the
+high-level PCM audio paths.
 
 - Module: `rigplane._audio_transcoder` (internal, no stability guarantee yet)
 - Backend: `opuslib`, a core dependency (the `audio` extra is an empty alias kept for compatibility)

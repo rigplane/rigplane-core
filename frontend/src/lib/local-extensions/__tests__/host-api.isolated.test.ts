@@ -19,6 +19,7 @@ import {
   type LocalExtensionHostWindow,
   type RadioStateSubscriber,
 } from '../host-api';
+import { bindPanoramaSnapshotSource } from '$lib/canvas/panorama-snapshot';
 import {
   getLocalExtensionKeyboardScope,
   resetLocalExtensionKeyboardScope,
@@ -302,5 +303,35 @@ describe('createDefaultLocalExtensionHostApi (MOR-1409 A08)', () => {
 
     // Fail-closed dispatches never create a lifecycle record.
     expect(getCommandLifecycles()).toHaveLength(before);
+  });
+});
+
+describe('host API v3 panorama snapshot (MOR-5011)', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('is a feature-detectable v3 method that resolves to null without a panorama', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const api = createDefaultLocalExtensionHostApi();
+    expect(api.version).toBe(3);
+    expect(typeof api.getPanoramaSnapshot).toBe('function');
+    await expect(api.getPanoramaSnapshot()).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledWith('panorama_snapshot.no_panorama');
+  });
+
+  it('captures a mounted panorama through the host object', async () => {
+    const ctx = {
+      drawImage: vi.fn(), putImageData: vi.fn(),
+      createImageData: (width: number, height: number) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => ctx) as unknown as typeof HTMLCanvasElement.prototype.getContext);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => done(new Blob([], { type })));
+    const unbind = bindPanoramaSnapshotSource({ receiver: () => 0,
+      layers: () => [{ width: 2048, height: 512, images: [{ width: 2048, height: 512, data: new Uint8ClampedArray(2048 * 512 * 4) }] }] });
+    try {
+      const snapshot = await createDefaultLocalExtensionHostApi().getPanoramaSnapshot({ maxWidth: 512 });
+      expect(snapshot).toMatchObject({ width: 512, height: 128, receiver: 0 });
+      expect(snapshot!.blob.type).toBe('image/jpeg');
+      expect(Number.isNaN(Date.parse(snapshot!.capturedAt))).toBe(false);
+    } finally { unbind(); }
   });
 });

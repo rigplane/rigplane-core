@@ -12,7 +12,7 @@ from fractions import Fraction
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 if TYPE_CHECKING:
     from rigplane.profiles.probe_checks import ProbeCheck
@@ -88,9 +88,13 @@ from rigplane.profiles import (
     MemoryProfile,
     MeterCalibrationPoint,
     ModeEntry,
+    PowerOnByCommand,
+    PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
+    SELECTED_VFO_READ_FALLBACK_PAIRS,
+    SelectedVfoReadFallback,
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
@@ -173,6 +177,8 @@ VALID_TX_RECEIVER_RULES = {"main_unless_split", "none"}
 # SQL max/RF max); "separate" is the default two-independent-controls model
 # every other rig uses.
 VALID_RF_SQL_CONTROL_MODELS = {"separate", "combined"}
+VALID_POWER_ON_BY_COMMAND: frozenset[str] = frozenset(get_args(PowerOnByCommand))
+_POWER_ON_STATE_PATH = FieldPath.global_("tx_state", "power_on")
 DEFAULT_KEYBOARD_PROFILE_NAME = "_keyboard-default.toml"
 DEFAULT_CTCSS_TABLES_PROFILE_NAME = "_ctcss_tables_v1.toml"
 CTCSS_TONE_MIN_CENTIHZ = 6700
@@ -924,6 +930,13 @@ class RigConfig:
     # MOR-4352: ``[controls.rf_power].write_quantum_w`` lifted beside the
     # other power facts. ``None`` for every radio that declares none.
     power_write_quantum: PowerWriteQuantum | None = None
+    # MOR-5021: ``[power].power_on_by_command``; see ``PowerOnByCommand``.
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport
+    )
+    # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; see
+    # ``SelectedVfoReadFallback``.
+    selected_vfo_read_fallback: SelectedVfoReadFallback | None = None
     data_mode_count: int = 0
     data_mode_labels: dict[str, str] | None = None
     data_mode_inputs: tuple[tuple[int, str], ...] | None = None
@@ -1188,6 +1201,8 @@ class RigConfig:
             max_watts=self.max_watts,
             min_watts=self.min_watts,
             power_write_quantum=self.power_write_quantum,
+            power_on_by_command=self.power_on_by_command,
+            selected_vfo_read_fallback=self.selected_vfo_read_fallback,
             att_values=self.att_values,
             att_labels=self.att_labels,
             pre_values=self.pre_values,
@@ -1870,6 +1885,7 @@ def _parse_enumerated_domain(
     *,
     values_key: str = "values",
     labels_key: str = "labels",
+    require_complete_labels: bool = False,
 ) -> tuple[tuple[int, ...] | None, dict[str, str] | None]:
     """Parse a ``[section] <values_key>/<labels_key>`` enumerated-domain
     declaration, generalizing the ``[agc] modes/labels`` fail-loud pattern
@@ -1878,7 +1894,8 @@ def _parse_enumerated_domain(
     non-integer/empty value lists, orphan label keys, and — the MOR-1522 R1
     (B2) hole class — labels declared without a matching values list, which
     would otherwise load silently as a capability-present control with an
-    empty domain.
+    empty domain. With ``require_complete_labels``, a declared labels table
+    must name every value with a non-empty string.
     """
     if raw_section:
         _reject_unknown_keys(
@@ -1891,7 +1908,12 @@ def _parse_enumerated_domain(
         raise RigLoadError(
             f"{filename}: {section}.{values_key} must be a non-empty list of integers"
         )
-    labels = dict(raw_section[labels_key]) if labels_key in raw_section else None
+    labels = None
+    if labels_key in raw_section:
+        raw_labels = raw_section[labels_key]
+        if require_complete_labels and not isinstance(raw_labels, dict):
+            raise RigLoadError(f"{filename}: {section}.{labels_key} must be a table")
+        labels = dict(raw_labels)
     if labels is not None and values is None:
         raise RigLoadError(
             f"{filename}: {section}.{labels_key} declared without {section}.{values_key}"
@@ -1904,6 +1926,20 @@ def _parse_enumerated_domain(
                 f"{filename}: {section}.{labels_key} key {orphan_labels[0]!r} has no "
                 f"matching entry in {section}.{values_key} {sorted(values)}"
             )
+        if require_complete_labels:
+            missing_labels = sorted(declared - labels.keys())
+            if missing_labels:
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} missing entry for "
+                    f"{values_key} {missing_labels}"
+                )
+            if any(
+                not isinstance(label, str) or not label.strip()
+                for label in labels.values()
+            ):
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} values must be non-empty strings"
+                )
     return values, labels
 
 
@@ -1974,6 +2010,7 @@ _ACQUISITION_POLICY_KEYS = frozenset(
         "external_cat_pause",
         "meter_coalescing_window_seconds",
         "tx_only",
+        "rx_only",
         "available_when",
         "reason",
     }
@@ -2190,6 +2227,12 @@ def _parse_acquisition_policy(
                     "tx_only",
                     defaults.tx_only if defaults is not None else False,
                 ),
+            ),
+            rx_only=_strict_policy_bool(
+                filename,
+                prefix,
+                labels.get("rx_only", "rx_only"),
+                raw.get("rx_only", defaults.rx_only if defaults is not None else False),
             ),
             available_when=available_when,
         )
@@ -2754,6 +2797,130 @@ def _is_writable(spec: CommandSpec | None, protocol_type: str) -> bool:
     if protocol_type == "civ":
         return isinstance(spec, CivCommandSpec)
     return isinstance(spec, CatCommandSpec) and spec.write is not None
+
+
+_POWER_ON_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_power_on_by_command(
+    filename: str,
+    power_section: Any,
+    *,
+    protocol_type: str,
+    commands: dict[str, CommandSpec],
+    features: list[str],
+    state_acquisition: RadioAcquisitionProfile | None,
+    has_lan: bool,
+) -> PowerOnByCommandByTransport:
+    """Parse ``[power].power_on_by_command`` (MOR-5021).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out is ``unsupported``, and so is the whole table when
+    absent. A closed value set: an unknown key or value is a load error.
+    ``from_standby`` must agree with the profile's other power-on facts, so
+    they can never disagree: the ``power_control`` capability, a writable
+    power-on command (CI-V ``power_on``, CAT ``set_powerstat``) and
+    ``global.tx_state.power_on`` not marked unsupported in
+    ``[state_acquisition.capabilities]``; ``lan`` needs ``has_lan``. The other
+    direction stays open on purpose: a radio may bind the command and still
+    not come back on by it reliably (the IC-7300 over USB).
+    """
+    where = f"{filename}: [power].power_on_by_command"
+    raw: Any = {}
+    if isinstance(power_section, dict):
+        raw = power_section.get("power_on_by_command", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename, "[power].power_on_by_command", raw, frozenset(_POWER_ON_TRANSPORTS)
+    )
+    values: dict[str, PowerOnByCommand] = {}
+    for transport in _POWER_ON_TRANSPORTS:
+        value = raw.get(transport, "unsupported")
+        key = f"{where}.{transport}"
+        if not isinstance(value, str) or value not in VALID_POWER_ON_BY_COMMAND:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_POWER_ON_BY_COMMAND)}, got {value!r}"
+            )
+        values[transport] = cast(PowerOnByCommand, value)
+        if value == "unsupported":
+            continue
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        if "power_control" not in features:
+            raise RigLoadError(
+                f"{key} = {value!r} requires the power_control capability"
+            )
+        command = "power_on" if protocol_type == "civ" else "set_powerstat"
+        if not _is_writable(commands.get(command), protocol_type):
+            raise RigLoadError(
+                f"{key} = {value!r} requires a writable {command} command"
+            )
+        if (
+            state_acquisition is not None
+            and state_acquisition.capability_for(_POWER_ON_STATE_PATH).availability
+            is FieldAvailability.UNSUPPORTED
+        ):
+            raise RigLoadError(
+                f"{key} = {value!r} contradicts [state_acquisition.capabilities]"
+                f".unsupported {_POWER_ON_STATE_PATH}"
+            )
+    return PowerOnByCommandByTransport(serial=values["serial"], lan=values["lan"])
+
+
+_SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
+
+
+def _parse_selected_vfo_read_fallback(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    protocol_type: str,
+    commands: dict[str, CommandSpec],
+) -> SelectedVfoReadFallback | None:
+    """Parse ``[vfo.selected_vfo_read_fallback]`` (MOR-5004).
+
+    Absent: ``None``. Otherwise each key is a selected-VFO getter and its
+    value the plain getter that may stand in for it; only the pairs in
+    ``SELECTED_VFO_READ_FALLBACK_PAIRS`` are allowed, both getters must be
+    declared CI-V commands, and ``firmware_note`` is optional plain text.
+    """
+    where = f"{filename}: [vfo.selected_vfo_read_fallback]"
+    raw = vfo.get("selected_vfo_read_fallback")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table")
+    if protocol_type != "civ":
+        raise RigLoadError(f"{where} needs a CI-V profile")
+    _reject_unknown_keys(
+        filename,
+        "[vfo.selected_vfo_read_fallback]",
+        raw,
+        frozenset(SELECTED_VFO_READ_FALLBACK_PAIRS)
+        | {_SELECTED_VFO_READ_FALLBACK_NOTE},
+    )
+    note = raw.get(_SELECTED_VFO_READ_FALLBACK_NOTE, "")
+    if not isinstance(note, str):
+        raise RigLoadError(
+            f"{where}.{_SELECTED_VFO_READ_FALLBACK_NOTE} must be a string"
+        )
+    reads: list[tuple[str, str]] = []
+    for primary, allowed in SELECTED_VFO_READ_FALLBACK_PAIRS.items():
+        if primary not in raw:
+            continue
+        fallback = raw[primary]
+        if fallback != allowed:
+            raise RigLoadError(
+                f"{where}.{primary} must be {allowed!r}, got {fallback!r}"
+            )
+        for name in (primary, fallback):
+            if not isinstance(commands.get(name), CivCommandSpec):
+                raise RigLoadError(f"{where}.{primary} needs the CI-V command {name}")
+        reads.append((primary, fallback))
+    if not reads:
+        raise RigLoadError(f"{where} names no read")
+    return SelectedVfoReadFallback(reads=tuple(reads), firmware_note=note.strip())
 
 
 # KM P1 is one digit, keyer memory channel 1-5 (FTX-1 CAT 2508-C printed p.17).
@@ -3957,10 +4124,16 @@ def load_rig(path: Path) -> RigConfig:
     # generalizing the [agc]-style fail-loud pattern the way break_in/
     # notch/ssb_tx_bw/filter_shape above already did (MOR-1534).
     scan_type_values, scan_type_labels = _parse_enumerated_domain(
-        filename, "[scan_types]", data.get("scan_types", {})
+        filename,
+        "[scan_types]",
+        data.get("scan_types", {}),
+        require_complete_labels=True,
     )
     scan_resume_values, scan_resume_labels = _parse_enumerated_domain(
-        filename, "[scan_resume]", data.get("scan_resume", {})
+        filename,
+        "[scan_resume]",
+        data.get("scan_resume", {}),
+        require_complete_labels=True,
     )
 
     # Parse [data_mode] (optional)
@@ -4308,6 +4481,18 @@ def load_rig(path: Path) -> RigConfig:
         filename,
         data.get("state_acquisition"),
     )
+    power_on_by_command = _parse_power_on_by_command(
+        filename,
+        power_section,
+        protocol_type=protocol_type,
+        commands=commands,
+        features=features,
+        state_acquisition=state_acquisition,
+        has_lan=bool(radio["has_lan"]),
+    )
+    selected_vfo_read_fallback = _parse_selected_vfo_read_fallback(
+        filename, vfo, protocol_type=protocol_type, commands=commands
+    )
     tx_policy = _parse_tx_policy(filename, data.get("tx_policy"))
     iq_lan = _parse_iq_lan(filename, data.get("iq_lan"))
     expected_identity_ids = _parse_identity(filename, data.get("identity"))
@@ -4376,6 +4561,8 @@ def load_rig(path: Path) -> RigConfig:
         max_watts=max_watts,
         min_watts=min_watts,
         power_write_quantum=power_write_quantum,
+        power_on_by_command=power_on_by_command,
+        selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         tx_receiver_rule=tx_receiver_rule,

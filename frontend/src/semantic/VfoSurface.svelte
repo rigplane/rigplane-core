@@ -46,6 +46,7 @@
   import type { SignalMeterFrame } from '../components-v2/meters/signal-meter-motion.svelte';
   import VfoPanel, { type VfoPanelSections } from '../components-v2/vfo/VfoPanel.svelte';
   import { formatRitOffset } from '../components-v2/vfo/vfo-utils';
+  import type { RemoteSegment } from '../components/spectrum/band-plan-logic';
   import { HardwareButton } from '$lib/Button';
   import VfoIndicatorRow from './VfoIndicatorRow.svelte';
   import VfoOperationGroup from './VfoOperationGroup.svelte';
@@ -67,7 +68,25 @@
     RadioViewModel, ReceiverIndicatorViewModel, VfoViewModel,
   } from './radio-view-model';
 
+  type ReceiveBandSegment = Pick<RemoteSegment, 'start' | 'end' | 'label' | 'layer'>;
+
+  function receiveBandLabel(
+    hz: number, profileBand: string | null, segments: readonly ReceiveBandSegment[],
+  ): string {
+    // Profiles may name their general coverage, airband or wide FM entries.
+    const profileLabel = profileBand?.toUpperCase();
+    if (profileLabel && !['GEN', 'AIR', 'WFM'].includes(profileLabel)) return profileLabel;
+
+    const covers = (segment: ReceiveBandSegment) =>
+      Number.isFinite(segment.start) && Number.isFinite(segment.end)
+      && hz >= segment.start && hz <= segment.end && typeof segment.label === 'string' && segment.label !== '';
+    const match = segments.find((segment) => segment?.layer === 'broadcast' && covers(segment))
+      ?? segments.find((segment) => segment?.layer === 'utility' && covers(segment));
+    return match?.label.toUpperCase() ?? profileLabel ?? 'GEN';
+  }
+
   interface Props {
+    receiveBandSegments?: readonly ReceiveBandSegment[];
     viewModel: RadioViewModel;
     appearance?: 'semantic' | 'sdr' | 'standard';
     onSelectVfo?: (target: VfoSelection) => void;
@@ -227,7 +246,7 @@
   }
 
   let {
-    viewModel, appearance = 'semantic',
+    viewModel, appearance = 'semantic', receiveBandSegments,
     onSelectVfo,
     onOpenFrequencyEntry,
     onToggleSplit,
@@ -649,12 +668,16 @@
       ?? viewModel.band?.receiverBands[receiver === 'MAIN' ? 'main' : 'sub'];
     if (bandField?.availability.structural) {
       const reading = bandField.reading;
-      const known = bandField.availability.operational && reading.status === 'known';
+      const profileBand = reading.status === 'known' ? reading.value : null;
+      const hz = vfo?.frequencyHz;
+      const label = bandField.availability.operational && hz != null && hz > 0 && receiveBandSegments
+        ? receiveBandLabel(hz, profileBand, receiveBandSegments)
+        : profileBand?.toUpperCase();
       sections.tray.band = {
         key: 'band',
-        text: reading.status === 'known' ? reading.value.toUpperCase() : 'BAND',
-        lit: known,
-        state: reading.status,
+        text: label ?? 'BAND',
+        lit: bandField.availability.operational && label !== undefined,
+        state: label === undefined ? 'unknown' : 'known',
       };
     }
     // Owner ruling 2026-09-21: single-port radios draw no ANT tab at all —

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from rigplane.core.types import bcd_decode
 
@@ -40,6 +40,8 @@ class ScopeFrame:
     end_freq_hz: int
     pixels: bytes
     out_of_range: bool
+    db_per_pixel: float | None = field(default=None, compare=False, repr=False)
+    db_floor: float = field(default=0.0, compare=False, repr=False)
 
 
 def _bcd_byte_decode(b: int) -> int:

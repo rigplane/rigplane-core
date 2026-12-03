@@ -1,6 +1,8 @@
 """Stress tests for audio pipeline: high-frequency RX with slow consumer, clean teardown.
 
-- Feed many RX audio frames with a slow consumer (blocking delay in callback).
+- Feed many RX audio frames back-to-back on a virtual clock, each callback
+  consuming its processing time on the shared clock; assert jitter buffer /
+  queue does not grow without bound.
 - Run for a bounded duration; assert jitter buffer / queue does not grow without bound.
 - After stop_rx(), assert background task is cancelled and no lingering work.
 Uses mock transport and controlled frame source; no real hardware.
@@ -10,16 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import struct
-import time
 from unittest.mock import AsyncMock
-
-import pytest
 
 from rigplane.audio import (
     AUDIO_HEADER_SIZE,
     AudioStream,
     AudioState,
 )
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.types import PacketType
 
 # Match test_audio.py
@@ -81,9 +81,8 @@ class QueuedAudioTransport:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.slow
-@pytest.mark.asyncio
-async def test_audio_stress_slow_consumer_jitter_bounded() -> None:
+@virtual_clock
+async def test_audio_stress_slow_consumer_jitter_bounded(clock: VirtualClock) -> None:
     """High-frequency RX packets with slow consumer; jitter buffer pending must not grow unbounded."""
     num_packets = 400
     slow_delay_s = 0.02
@@ -98,30 +97,55 @@ async def test_audio_stress_slow_consumer_jitter_bounded() -> None:
 
     received: list = []
     max_pending_seen = 0
+    started_at = clock.now
 
     def slow_callback(pkt: object) -> None:
+        # Model the original 20 ms blocking consumer delay on the shared
+        # virtual clock: every delivered packet consumes slow_delay_s of
+        # virtual time. A bare advance moves the clock without firing timers,
+        # so the drain below stays loop-turn driven while virtual time prices
+        # each packet's processing cost. No elapse() may own the window while
+        # callbacks advance it (its fixed target would go backwards), so the
+        # bounded observation is the drain itself: a 400-deep backlog consumed
+        # packet by packet, with pending sampled on every callback under load.
         nonlocal max_pending_seen
+        clock.advance(slow_delay_s)
         received.append(pkt)
         stats = stream.get_audio_stats()
         pending = stats.get("jitter_buffer_pending_packets", 0)
         if pending > max_pending_seen:
             max_pending_seen = pending
-        time.sleep(slow_delay_s)
 
     await stream.start_rx(slow_callback)
     try:
-        await asyncio.sleep(run_duration_s)
+        # Unpaced polling: delivery needs only loop turns (the backlog is
+        # pre-queued, no timer gates it), and ~2 loop passes per packet would
+        # take ~8 s of default 10 ms poll sleeps against a 5 s bound.
+        # interval=0 pumps loop turns without real-time pacing; the 5 s
+        # deadline below stays the bound for a stuck run.
+        await await_until(
+            lambda: len(received) >= num_packets,
+            timeout=5.0,
+            interval=0,
+            description="all stress packets delivered",
+        )
     finally:
         await stream.stop_rx()
 
+    assert clock.now - started_at >= run_duration_s, (
+        f"Slow-consumer work under observation too short: "
+        f"consumed={clock.now - started_at:.3f}s, bound={run_duration_s:.3f}s"
+    )
     assert max_pending_seen <= max_pending_cap, (
         f"Jitter buffer pending grew beyond cap: max_seen={max_pending_seen}, cap={max_pending_cap}"
     )
     assert len(received) >= 1
 
 
-@pytest.mark.asyncio
-async def test_audio_stress_clean_teardown_no_lingering_tasks() -> None:
+@virtual_clock
+async def test_audio_stress_clean_teardown_no_lingering_tasks(
+    clock: VirtualClock,
+) -> None:
     """After stop_rx(), RX task is cancelled and no lingering background work."""
     packets = _make_audio_packet_queue(200)
     transport = QueuedAudioTransport(packets)
@@ -130,9 +154,15 @@ async def test_audio_stress_clean_teardown_no_lingering_tasks() -> None:
     received: list = []
     await stream.start_rx(lambda pkt: received.append(pkt))
 
-    await asyncio.sleep(0.5)
+    await await_until(
+        lambda: len(received) >= 1,
+        timeout=5.0,
+        description="first stress packets delivered",
+    )
     await stream.stop_rx()
-    await asyncio.sleep(0.2)
+    # Flush any lingering timers or callbacks on the virtual clock instead of
+    # waiting them out on the wall clock.
+    await clock.elapse(0.2)
 
     assert stream._rx_task is None
     assert stream.state == AudioState.IDLE

@@ -1,4 +1,5 @@
 import type { FieldAvailability, FieldStatus, ServerState } from '$lib/types/state';
+import { t } from '$lib/i18n';
 
 export function getFieldStatus(
   state: ServerState | null,
@@ -79,7 +80,11 @@ export function getFieldAvailabilityMessage(
   publicPath: string,
 ): FieldStatus['message'] {
   const { availability, status } = resolveFieldAvailability(state, publicPath);
-  return availability === 'available' ? undefined : status?.message;
+  if (availability === 'available') return undefined;
+  if (status?.unavailableMode) {
+    return t('core.disabledReason.unavailableMode', { mode: status.unavailableMode });
+  }
+  return status?.message;
 }
 
 export function isFieldAvailable(

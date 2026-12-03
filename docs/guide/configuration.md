@@ -44,7 +44,7 @@ the `--backend` option in the [CLI reference](cli.md).
 
 ```bash
 # Serial backend quick start
-export ICOM_SERIAL_DEVICE=/dev/tty.usbmodem-IC7610
+export ICOM_SERIAL_DEVICE=/dev/cu.usbserial-XXXX
 rigplane --backend serial --model IC-7610 status
 rigplane --backend serial --model IC-7610 freq 14.074m
 
@@ -152,11 +152,19 @@ set -Ux ICOM_PASS mypass
 
 ### `.env` File (for scripts)
 
+Core reads the process environment and ships no `.env` loader: source the
+file into the environment before launching RigPlane.
+
 ```bash
 # .env
 ICOM_HOST=192.168.1.100
 ICOM_USER=myuser
 ICOM_PASS=mypass
+```
+
+```bash
+set -a; source .env; set +a
+rigplane --model IC-7610 status
 ```
 
 !!! warning "Security"

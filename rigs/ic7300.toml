@@ -190,6 +190,7 @@ unsolicited_push = [
     "receiver.main.active.freq_mode.mode",
 ]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.unselected.freq_mode.freq_hz",
@@ -369,6 +370,13 @@ supported_controls = [
     "global.operator_controls.tuner_status",
     "global.tx_state.split",
 ]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
 
 # MOR-2593: a pollable path with no entry below takes its acquisition-class
 # policy (RadioAcquisitionProfile.policy_for). Each entry says why it exists
@@ -600,11 +608,10 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E family: source IC-7300 Advanced Manual (11a) p.19-3 + live
-# bench 2026-08-30 (0E 13 ACKed). 0x13 = fine dF scan, absent from the old
-# code-level VALID_SCAN_TYPES frozenset this domain replaces (MOR-2007
-# ruling 4).
+# CI-V 0x0E: IC-7300 Advanced Manual (11a), p.19-3.
+# MOR-2007 bench, 2026-08-30: 0E 13 ACKed.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan" }
 
 [scan_resume]
 # CI-V 0x0E family: source IC-7300 Advanced Manual (11a) p.19-3, per the
@@ -612,6 +619,7 @@ values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
 # these two states -- not the 0xD1/0xD2 5s/10s the old code-level
 # VALID_SCAN_RESUME frozenset accepted on every radio (MOR-2007 ruling 4).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 tx_count = 1
@@ -670,6 +678,13 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): unsupported, because it is not reliable over
+# USB. The MOR-4964 bench on an IC-7300 over USB passed two power cycles by
+# command at Core a47d3241, so the wake preamble works; but after a later
+# power-off by command (2026-11-28) Windows lost USB enumeration of the same
+# radio (code 43, "Device Descriptor Request Failed") until the cable was
+# replugged by hand. Unproven = unsupported.
+power_on_by_command = { serial = "unsupported" }
 max_watts = 100
 
 # ── Memory channels, write side only (MOR-3644) ───────────────────

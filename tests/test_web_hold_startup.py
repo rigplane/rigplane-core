@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
@@ -29,6 +31,7 @@ from rigplane.core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from rigplane.radio_state import RadioState
 from rigplane.rigctld.contract import RigctldConfig, RigctldResponse
 from rigplane.rigctld.server import RigctldServer
+from rigplane.runtime import session_lifecycle as session_lifecycle_module
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.session_lifecycle import (
     AttemptOutcome,
@@ -42,6 +45,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.startup_checks import assert_radio_startup_ready
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
@@ -650,7 +654,10 @@ async def test_runtime_reports_busy_session_during_startup_busy_hold() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runtime_returns_to_ready_after_busy_grant() -> None:
+@pytest.mark.timeout(30)
+async def test_runtime_returns_to_ready_after_busy_grant(
+    virtual_clock: VirtualClock,
+) -> None:
     """MOR-3450: the runtime returns to the normal ready values after the grant."""
 
     from rigplane.cli import _ManagedTxRadioSession
@@ -662,14 +669,18 @@ async def test_runtime_returns_to_ready_after_busy_grant() -> None:
     session = _ManagedTxRadioSession(radio, composition)
     enter_task = asyncio.ensure_future(session.__aenter__())
     try:
-        for _ in range(100):
-            if radio.enter_calls:
-                break
-            await asyncio.sleep(0.01)
+        await await_until(
+            lambda: radio.enter_calls > 0,
+            description="managed session to enter the busy-held radio",
+        )
         assert radio.enter_calls == 1
 
         radio.grant()
-        entered = await asyncio.wait_for(enter_task, timeout=5.0)
+        await await_until(
+            lambda: enter_task.done(),
+            description="managed session enter to complete after the grant",
+        )
+        entered = await enter_task
         assert entered is radio
         await server.finish_startup_busy_hold()
 
@@ -1058,25 +1069,60 @@ class _DiscoveryPassRadio(_BusyRadio):
         raise AssertionError("the test drives lifecycle.connect() directly")
 
 
+async def _elapse_until(
+    clock: VirtualClock,
+    condition: Callable[[], object],
+    *,
+    budget: float,
+    step: float,
+    description: str,
+) -> None:
+    """Advance ``clock`` until ``condition`` holds (MOR-4075 virtual wait).
+
+    The virtual-clock analogue of :func:`await_until` for code parked on
+    loop timers (the lifecycle cooldowns between connect attempts): check
+    first, then advance timer by timer so every woken task runs to
+    quiescence before the next timer fires. ``budget`` is a bound for a
+    stuck run, never the expected wait — elapse is deterministic, so a
+    condition the code will ever meet is met long before the budget.
+    """
+    elapsed = 0.0
+    while not condition():
+        if elapsed >= budget:
+            pytest.fail(
+                f"{description} not met after {budget}s of virtual time; "
+                "something awaits an event only a further elapse or a "
+                "real event could deliver"
+            )
+        await clock.elapse(step)
+        elapsed += step
+
+
 async def _wait_for_lifecycle(
+    clock: VirtualClock,
     lifecycle: CoreRadioSessionLifecycle,
     mech: _DiscoveryPassMechanism,
     *,
     connect_calls: int,
     state: LifecycleState,
-    timeout: float = 10.0,
 ) -> None:
-    """Poll until the loop reaches an attempt count in a cooldown."""
+    """Advance virtual time until the loop reaches an attempt count in a cooldown."""
 
-    async def _poll() -> None:
-        while not (mech.connect_calls >= connect_calls and lifecycle.state is state):
-            await asyncio.sleep(0.02)
-
-    await asyncio.wait_for(_poll(), timeout=timeout)
+    await _elapse_until(
+        clock,
+        lambda: mech.connect_calls >= connect_calls and lifecycle.state is state,
+        budget=30.0,
+        step=0.05,
+        description=(f"lifecycle to reach {connect_calls} attempts in {state.name}"),
+    )
 
 
 @pytest.mark.asyncio
-async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass() -> None:
+@pytest.mark.timeout(30)
+async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-3391 part 2 round 3: a discovery pass serves the busy hold.
 
     The loop's second attempt is a discovery timeout: while it waits out
@@ -1084,6 +1130,19 @@ async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass() -> N
     connection.session is busy with a retry number — exactly like a
     busy-reject pass — and the grant afterwards clears the hold.
     """
+
+    # Round-2 review: the virtual_clock fixture replaces only loop.time,
+    # so the lifecycle's own time.monotonic() reads (cooldown deadline at
+    # session_lifecycle:1158, remainder at :799) would decay in real time
+    # while socket I/O runs — a >=1 s real delay during the frozen
+    # discovery cooldown reads retryInSeconds == 0.0. Scope the module's
+    # `time` view to this clock (probe pattern shared with
+    # test_radio_poller_coverage._scope_virtual_time). Only `time` is
+    # installed: `asyncio.sleep` stays the real one on the virtual loop,
+    # so the cooldowns remain explicitly driven by clock.elapse() below.
+    probe = SimpleNamespace(time=None, asyncio=None)
+    virtual_clock.scope_to(monkeypatch, probe)
+    monkeypatch.setattr(session_lifecycle_module, "time", probe.time)
 
     busy_cooldown = 1.0
     mech = _DiscoveryPassMechanism()
@@ -1103,7 +1162,11 @@ async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass() -> N
     try:
         # First pass (busy reject): the exact busy bodies.
         await _wait_for_lifecycle(
-            lifecycle, mech, connect_calls=1, state=LifecycleState.COOLDOWN
+            virtual_clock,
+            lifecycle,
+            mech,
+            connect_calls=1,
+            state=LifecycleState.COOLDOWN,
         )
         status, payload = await _get_json(server, "/readyz")
         assert status == 503
@@ -1117,14 +1180,22 @@ async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass() -> N
         # Second attempt (discovery) in flight: the hold keeps serving
         # the cooldown total between the passes.
         await _wait_for_lifecycle(
-            lifecycle, mech, connect_calls=2, state=LifecycleState.CONNECTING
+            virtual_clock,
+            lifecycle,
+            mech,
+            connect_calls=2,
+            state=LifecycleState.CONNECTING,
         )
         assert radio.startup_busy_hold_retry_in_seconds == busy_cooldown
 
         # Inside the discovery-timeout pass: the same busy hold as above.
         mech.allow_discovery.set()
         await _wait_for_lifecycle(
-            lifecycle, mech, connect_calls=2, state=LifecycleState.COOLDOWN
+            virtual_clock,
+            lifecycle,
+            mech,
+            connect_calls=2,
+            state=LifecycleState.COOLDOWN,
         )
         status, payload = await _get_json(server, "/readyz")
         assert status == 503
@@ -1138,7 +1209,14 @@ async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass() -> N
         assert session["retryInSeconds"] > 0
 
         radio.grant()
-        await asyncio.wait_for(connect_task, timeout=10.0)
+        await _elapse_until(
+            virtual_clock,
+            lambda: connect_task.done(),
+            budget=30.0,
+            step=0.05,
+            description="the loop to connect after the grant",
+        )
+        await connect_task
         assert lifecycle.state is LifecycleState.CONNECTED
         assert radio.startup_busy_hold_event.is_set() is False
         assert radio.startup_busy_hold_retry_in_seconds is None
@@ -1154,7 +1232,10 @@ async def test_wire_reports_the_busy_hold_during_a_discovery_timeout_pass() -> N
 
 
 @pytest.mark.asyncio
-async def test_granted_busy_hold_becomes_ready_and_marks_transport_once() -> None:
+@pytest.mark.timeout(30)
+async def test_granted_busy_hold_becomes_ready_and_marks_transport_once(
+    virtual_clock: VirtualClock,
+) -> None:
     """After the grant the hold clears and the late completion runs.
 
     The background managed-session enter runs ``transport_ready`` exactly
@@ -1173,14 +1254,18 @@ async def test_granted_busy_hold_becomes_ready_and_marks_transport_once() -> Non
     session = _ManagedTxRadioSession(radio, composition)
     enter_task = asyncio.ensure_future(session.__aenter__())
     try:
-        for _ in range(100):
-            if radio.enter_calls:
-                break
-            await asyncio.sleep(0.01)
+        await await_until(
+            lambda: radio.enter_calls > 0,
+            description="managed session to enter the busy-held radio",
+        )
         assert radio.enter_calls == 1
 
         radio.grant()
-        entered = await asyncio.wait_for(enter_task, timeout=5.0)
+        await await_until(
+            lambda: enter_task.done(),
+            description="managed session enter to complete after the grant",
+        )
+        entered = await enter_task
         assert entered is radio
         composition.transport_ready.assert_awaited_once_with(radio)
         assert radio.startup_busy_hold_event.is_set() is False
@@ -1217,7 +1302,10 @@ async def test_granted_busy_hold_becomes_ready_and_marks_transport_once() -> Non
 
 
 @pytest.mark.asyncio
-async def test_busy_grant_identity_hold_and_answer_walk() -> None:
+@pytest.mark.timeout(30)
+async def test_busy_grant_identity_hold_and_answer_walk(
+    virtual_clock: VirtualClock,
+) -> None:
     """Busy and identity holds stay distinguishable across both documents.
 
     One walk asserting ``/readyz`` and ``/api/v1/info`` at every step:
@@ -1236,10 +1324,10 @@ async def test_busy_grant_identity_hold_and_answer_walk() -> None:
     session = _ManagedTxRadioSession(radio, composition)
     enter_task = asyncio.ensure_future(session.__aenter__())
     try:
-        for _ in range(100):
-            if radio.enter_calls:
-                break
-            await asyncio.sleep(0.01)
+        await await_until(
+            lambda: radio.enter_calls > 0,
+            description="managed session to enter the busy-held radio",
+        )
         assert radio.enter_calls == 1
 
         status, payload = await _get_json(server, "/readyz")
@@ -1259,7 +1347,11 @@ async def test_busy_grant_identity_hold_and_answer_walk() -> None:
         assert payload["connection"]["identity"]["status"] == "checking"
 
         radio.grant()
-        entered = await asyncio.wait_for(enter_task, timeout=5.0)
+        await await_until(
+            lambda: enter_task.done(),
+            description="managed session enter to complete after the grant",
+        )
+        entered = await enter_task
         assert entered is radio
         composition.transport_ready.assert_awaited_once_with(radio)
         await server.finish_startup_busy_hold()
@@ -1355,7 +1447,10 @@ async def test_busy_hold_with_managed_tx_composition_starts_without_provider(
 
 
 @pytest.mark.asyncio
-async def test_late_busy_completion_runs_the_one_time_fetches_after_grant() -> None:
+@pytest.mark.timeout(30)
+async def test_late_busy_completion_runs_the_one_time_fetches_after_grant(
+    virtual_clock: VirtualClock,
+) -> None:
     """The granted hold reaches the same ready state as a normal start.
 
     The poller's one-time start-up fetches ran against the disconnected
@@ -1372,14 +1467,18 @@ async def test_late_busy_completion_runs_the_one_time_fetches_after_grant() -> N
     session = _ManagedTxRadioSession(radio, composition)
     enter_task = asyncio.ensure_future(session.__aenter__())
     try:
-        for _ in range(100):
-            if radio.enter_calls:
-                break
-            await asyncio.sleep(0.01)
+        await await_until(
+            lambda: radio.enter_calls > 0,
+            description="managed session to enter the busy-held radio",
+        )
         assert radio.enter_calls == 1
 
         radio.grant()
-        entered = await asyncio.wait_for(enter_task, timeout=5.0)
+        await await_until(
+            lambda: enter_task.done(),
+            description="managed session enter to complete after the grant",
+        )
+        entered = await enter_task
         assert entered is radio
         assert radio.connected is True
         await server.finish_startup_busy_hold()

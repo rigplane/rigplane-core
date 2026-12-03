@@ -17,19 +17,19 @@ is regenerated and the diff reviewed:
 from __future__ import annotations
 
 import importlib.util
-import itertools
 import json
 import subprocess
 import sys
-import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest import mock
 
 import pytest
 
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import discover_rigs
+from rigplane.testing.timing import VirtualClock
+from rigplane.web import runtime_helpers
 from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.runtime_helpers import declared_field_paths
 from rigplane.web.state_schema import StateUpdateEnvelope
@@ -38,9 +38,9 @@ _ROOT = Path(__file__).resolve().parents[2]
 _GENERATOR_PATH = _ROOT / "scripts" / "gen_state_wire_goldens.py"
 _REGEN_COMMAND = "uv run python scripts/gen_state_wire_goldens.py"
 _LIFECYCLE_PREFIXES = ("connection.connection.", "health.health.")
-# Each ``time.monotonic`` call the web server makes advances the fake clock
-# by this much, so any value derived from elapsed monotonic time (the radio
-# health age) grows by whole seconds instead of staying below 1 ms.
+# Each read of the ticking test clock below advances it by this much, so any
+# value derived from elapsed monotonic time (a helper health age) grows by
+# whole seconds instead of staying below 1 ms.
 _MONOTONIC_JUMP_S = 5.0
 
 
@@ -160,25 +160,36 @@ def test_generator_check_reports_no_drift() -> None:
     )
 
 
-def test_monotonic_progress_does_not_drift_the_render() -> None:
+def test_monotonic_progress_does_not_drift_the_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The render still equals the committed file under a running clock.
 
-    ``WebServer`` derives ``radioHealth.sinceMs`` from the monotonic clock,
-    twice per envelope build (``server.py: _snapshot_for_delivery`` and
-    ``_build_public_state_from_snapshot`` both call ``_build_radio_health``,
-    and the second call sees the same health signature). Advancing the clock
-    several seconds per call therefore turns an unpinned health age into a
-    large ``sinceMs`` while the committed golden says 0.
+    The generator pins the server module itself to its own fixed virtual
+    clock, so this test runs every clock the generator leaves alone — the
+    web helper ages (``connection_liveness_payload`` reads
+    ``runtime_helpers.time.monotonic`` for ``lastFrameAgeMs``, and
+    ``classify_radio_health`` reads it for ``idle_s``) — on one shared
+    ticking :class:`VirtualClock` scoped to that module. Each read advances
+    the clock several seconds, so an unpinned age is huge while the
+    committed golden says 0 (or a fixed verdict). Same assertion as before;
+    the clock is virtual and module-scoped instead of process-global.
     """
     committed = _GENERATOR.GOLDEN_PATH.read_text(encoding="utf-8")
-    clock = itertools.count(time.monotonic(), _MONOTONIC_JUMP_S)
+    clock = VirtualClock(start=_GENERATOR._PINNED_MONOTONIC)
 
-    with mock.patch("rigplane.web.server.time.monotonic", side_effect=clock.__next__):
-        rendered = _GENERATOR.render_goldens()
+    def _ticking_monotonic() -> float:
+        clock.advance(_MONOTONIC_JUMP_S)
+        return clock()
+
+    monkeypatch.setattr(
+        runtime_helpers, "time", SimpleNamespace(monotonic=_ticking_monotonic)
+    )
+    rendered = _GENERATOR.render_goldens()
 
     assert rendered == committed, (
-        "the render varies with the monotonic clock; pin the health age "
-        f"(radioHealth.sinceMs) in the generator: {_REGEN_COMMAND}"
+        "the render varies with the monotonic clock; pin the clock-derived "
+        f"fields in the generator: {_REGEN_COMMAND}"
     )
 
 

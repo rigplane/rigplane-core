@@ -22,6 +22,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { mount, unmount, flushSync, tick } from 'svelte';
+import { getLocale, setLocale } from '$lib/i18n';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import type { ManagedTxState } from '$lib/runtime/tx-controller/managed-state';
 import { presentationResources } from '$lib/runtime';
@@ -541,6 +542,35 @@ describe('MOR-2816 — the phone deck mounts only its declared zone', () => {
     // Fault cleared: the line goes with it.
     tx.project(RX);
     expect(t.querySelectorAll('[data-testid="tx-fault-recovery"]')).toHaveLength(0);
+  });
+
+  // MOR-4978 round 4: the narrow layout has no RX/TX fault line, so a
+  // settled TOT cut would read as the bare badge alone. The recovery
+  // line instead shows the same localized sentence as the TX panel —
+  // through `faultMessage` — never the raw code, in every locale.
+  // Kill-mutation: keep the recovery-pending note for every failed phase.
+  it.each([
+    ['en-US', 'Transmit stopped: the time-out timer was reached.'],
+    ['ru-RU', 'Передача остановлена: сработал таймер ограничения времени.'],
+    ['ja-JP', '送信が停止しました: タイムアウトタイマーが作動しました。'],
+  ] as const)('shows the TOT cut sentence on the narrow recovery line in %s', (locale, message) => {
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      const t = mountMobile();
+      tx.project({ ...RX, phase: 'failed', fault: 'tot_expired' });
+      const fault = t.querySelector('[data-testid="tx-fault-recovery"]');
+      expect(fault).not.toBeNull();
+      expect(fault!.textContent).toContain(message);
+      expect(fault!.textContent).not.toContain('tot_expired');
+      expect(fault!.querySelector('[data-testid="tx-fault-reset-blocked"]')).toBeNull();
+      // The line stays directly above the chip row.
+      expect(t.querySelector('.m-chip-bar')!.previousElementSibling).toBe(fault);
+      tx.project(RX);
+      expect(t.querySelectorAll('[data-testid="tx-fault-recovery"]')).toHaveLength(0);
+    } finally {
+      setLocale(previous);
+    }
   });
 });
 

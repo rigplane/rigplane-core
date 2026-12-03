@@ -400,7 +400,7 @@ gap_owner = "MOR-1409"
 [[families]]
 id = "audio_payload_and_routing"
 capabilities = ["audio", "mod_input"]
-intents = ["set_acc1_mod_level", "set_usb_mod_level", "set_lan_mod_level", "get_acc1_mod_level", "get_usb_mod_level", "get_lan_mod_level", "get_data_off_mod_input", "set_data_off_mod_input", "get_data1_mod_input", "set_data1_mod_input", "get_data2_mod_input", "set_data2_mod_input", "get_data3_mod_input", "set_data3_mod_input"]
+intents = ["audio_retry", "set_acc1_mod_level", "set_usb_mod_level", "set_lan_mod_level", "get_acc1_mod_level", "get_usb_mod_level", "get_lan_mod_level", "get_data_off_mod_input", "set_data_off_mod_input", "get_data1_mod_input", "set_data1_mod_input", "get_data2_mod_input", "set_data2_mod_input", "get_data3_mod_input", "set_data3_mod_input"]
 command_route = "existing modulation/routing command path; frozen audio transport"
 observation_route = "existing provider routing readback; PCM/Opus/FFT remains data-plane"
 field_paths = ["global.slow_state.data_off_mod_input", "global.slow_state.data1_mod_input", "global.slow_state.data2_mod_input", "global.slow_state.data3_mod_input"]
@@ -422,7 +422,7 @@ command_route = "runtime lifecycle, not a radio command"
 observation_route = "existing runtime connection/profile facts"
 field_paths = ["connection.connection.connected", "connection.connection.radio_ready", "connection.connection.control_connected", "connection.connection.status", "health.health.server_reachable", "health.health.radio_link", "health.health.readiness", "health.health.likely_cause", "health.health.since_ms", "health.health.last_error", "health.health.scope_hidden"]
 field_path_gaps = ["radio.connection_identity (server-side attribute, not a StateStore path)", "radio startup busy hold (server-side attribute, not a StateStore path)"]
-public_fields = ["connection.rigConnected", "connection.radioReady", "connection.controlConnected", "connection.liveness", "connection.identity", "connection.session", "radioDetail.status", "radioHealth.serverReachable", "radioHealth.radioLink", "radioHealth.readiness", "radioHealth.likelyCause", "radioHealth.sinceMs", "radioHealth.lastError", "radioHealth.scopeHidden"]
+public_fields = ["connection.rigConnected", "connection.radioReady", "connection.controlConnected", "connection.liveness", "connection.identity", "connection.session", "radioDetail.status", "radioHealth.serverReachable", "radioHealth.radioLink", "radioHealth.readiness", "radioHealth.likelyCause", "radioHealth.sinceMs", "radioHealth.lastError", "radioHealth.osError", "radioHealth.scopeHidden"]
 ws_property = "same versioned state epoch as radio truth"
 selector = "shared connection/readiness selector"
 pending = "WS/audio/scope transport session lifecycle may remain local and distinctly named"

@@ -124,6 +124,25 @@ differ from its `result_keys`. `result_keys` are the keys of the server's
 response (`CommandDescriptor.result`), not the parameters the server accepts,
 so a change to the accepted parameter names is not caught.
 
+The file's `metadata` map is machine-readable command metadata for clients,
+one entry per command, kept in `web/handlers/command_metadata.py` (its module
+docstring defines the fields):
+
+- `params`: ordered `{name, kind, required}` objects using the frontend intent
+  kinds; a parameter that keys the transmitter for some values also carries
+  `forbidden_values` (these values key it) or `safe_values` (only these do
+  not); `null` for an unclassified command;
+- `state_field`: the `/api/v1/state` path the command changes, `{receiver}`
+  standing for `main` or `sub`, or `null`;
+- `effect_class`: `read`, `switch`, `power`, `radio_write` or `forbidden`.
+  A command missing from the table is published as `forbidden`.
+
+When you add or change a command, update its entry there and regenerate. The
+Python test pins `forbidden` to `ControlHandler._TX_COMMANDS` and
+`starts_transmission`, the state paths to the public state schema and the
+command service's write targets; the vitest file also fails when an intent's
+parameter kinds differ from the published `params`.
+
 ## Code Style
 
 - **Type annotations** on all public functions

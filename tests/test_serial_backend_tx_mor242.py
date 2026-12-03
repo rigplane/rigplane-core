@@ -11,8 +11,6 @@ one-off mocks (CLAUDE.md: "MagicMock hides signature bugs").
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
 from rigplane.audio.backend import (
@@ -24,6 +22,7 @@ from rigplane.audio_bridge import AudioBridge, SAMPLES_PER_FRAME
 from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.ic9700 import Ic9700SerialRadio
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 from test_icom7610_serial_radio import _FakeSerialCivLink, _FakeUsbAudioDriver
 
@@ -145,8 +144,10 @@ def _bridge_backend() -> FakeAudioBackend:
     )
 
 
-@pytest.mark.asyncio
-async def test_bridge_tx_reaches_serial_driver_without_runtime_error() -> None:
+@virtual_clock
+async def test_bridge_tx_reaches_serial_driver_without_runtime_error(
+    clock: VirtualClock,
+) -> None:
     """MOR-242 end-to-end: bridge TX loopback frame reaches the serial driver."""
     usb_audio = _FakeUsbAudioDriver()
     radio = Ic705SerialRadio(
@@ -164,7 +165,14 @@ async def test_bridge_tx_reaches_serial_driver_without_runtime_error() -> None:
 
     loud = (2000).to_bytes(2, "little", signed=True) * SAMPLES_PER_FRAME
     backend.rx_streams[0].inject_frame(loud)
-    await asyncio.sleep(0.1)
+    # Real event (loopback frame delivered through the loop to the fake USB
+    # driver), not a wall-clock nap: the TX loop parks on queue delivery, so
+    # no virtual timer needs to fire for the frame to arrive.
+    await await_until(
+        lambda: usb_audio.tx_frames,
+        timeout=5.0,
+        description="loopback frame to reach the serial USB driver",
+    )
 
     assert bridge._tx_enabled is True
     assert bridge._tx_frames > 0

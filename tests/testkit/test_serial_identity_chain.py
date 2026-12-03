@@ -19,22 +19,52 @@ read ownership across a reconnect), MOR-2861's silent-link half lives in
 from __future__ import annotations
 
 import asyncio
-import time
+import contextlib
+from collections.abc import Iterator
 
 import pytest
 
 from rigplane import RadioConnectionState
+from rigplane.backends import _icom_serial_base
 from rigplane.backends.ic7300 import Ic7300SerialRadio
+from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+from rigplane.core import civ as civ_module
 from rigplane.core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from rigplane.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.profiles import resolve_radio_profile
+from rigplane.runtime import _civ_rx
 
-from rigplane_testkit.serial import CivSerialFake
-from rigplane.testing.timing import await_until
+from rigplane_testkit.serial import CivSerialFake, civ_serial
+from rigplane.testing.timing import VirtualClock, await_until
 
 _DEVICE = "civ-serial-fake"  # synthetic node name; no real path is opened
 _PROFILE = resolve_radio_profile(model="IC-7300")
+
+
+@contextlib.contextmanager
+def _virtual_backend_time(
+    monkeypatch: pytest.MonkeyPatch, clock: VirtualClock
+) -> Iterator[None]:
+    """Run the serial connect path on ``clock`` instead of the wall clock.
+
+    The test's own loop already runs on ``clock`` (the ``virtual_clock``
+    fixture), which covers ``asyncio.sleep``/``wait_for``. The modules below
+    also read the monotonic clock directly, so the clock is scoped into them;
+    their real ``asyncio`` API is kept so their sleeps stay timers that
+    ``clock.elapse()`` fires in order instead of jumps that skip the queue.
+    """
+    with monkeypatch.context() as scoped:
+        for module in (
+            _icom_serial_base,
+            serial_civ_link,
+            _civ_rx,
+            civ_module,
+            civ_serial,
+        ):
+            clock.scope_to(scoped, module)
+            scoped.setattr(module, "asyncio", asyncio)
+        yield
 
 
 def _radio_for(fake: CivSerialFake) -> Ic7300SerialRadio:
@@ -62,56 +92,63 @@ def _identity(radio: Ic7300SerialRadio) -> RadioIdentity:
     return identity
 
 
-async def test_delayed_identity_gates_connected_until_the_answer_arrives() -> None:
+@pytest.mark.timeout(60)
+async def test_delayed_identity_gates_connected_until_the_answer_arrives(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """MOR-3071/MOR-3078: a late ``19 00`` answer holds CONNECTED off.
 
     With the fake answering the identity read 1.5 s late (inside the 2.0 s
     answer window ``_civ_get_timeout`` gets from the default 5 s timeout),
     ``connect()`` must not report connected before the answer arrives, and
     the identity it publishes must verify against the IC-7300 profile.
+    Every elapse step below is virtual time on the shared clock, so the run
+    takes no wall-clock time.
     """
-    fake = CivSerialFake()
-    fake.delay_identity_answer(1.5)
-    radio = _radio_for(fake)
+    with _virtual_backend_time(monkeypatch, virtual_clock):
+        fake = CivSerialFake()
+        fake.delay_identity_answer(1.5)
+        radio = _radio_for(fake)
 
-    started = time.monotonic()
-    # The scripted answer cannot reach the gate before started + 1.5 s
-    # (call_later arms when the fake sees the read), so every observation
-    # taken before started + 1.4 s is provably pre-answer.
-    answer_due = started + 1.4
-    connect_task = asyncio.create_task(radio.connect())
-    pre_answer_connected: list[bool] = []
-    pre_answer_statuses: set[RadioIdentityStatus] = set()
-    while not connect_task.done():
-        if time.monotonic() < answer_due:
-            pre_answer_connected.append(radio.connected)
-            identity = radio.connection_identity
-            if identity is not None:
-                pre_answer_statuses.add(identity.status)
-        await asyncio.sleep(0.025)
-    await connect_task
-    elapsed = time.monotonic() - started
-    try:
-        # The gate actually held the connect: pre-answer samples exist, none
-        # reported connected, and the identity never left ``checking`` before
-        # the answer could arrive. (After the answer, ``connect()`` still
-        # runs the latch and the managed-TX arm round trips, so late samples
-        # may legitimately show CONNECTED/verified — only pre-answer state
-        # is the gate's claim.)
-        assert pre_answer_connected, "connect() returned before the gate could hold it"
-        assert not any(pre_answer_connected)
-        assert pre_answer_statuses == {RadioIdentityStatus.CHECKING}
-        assert elapsed >= 1.4
+        started = virtual_clock()
+        # The scripted answer cannot reach the gate before started + 1.5 s
+        # (call_at arms when the fake sees the read), so every observation
+        # taken before started + 1.4 s is provably pre-answer.
+        connect_task = asyncio.create_task(radio.connect())
+        pre_answer_connected: list[bool] = []
+        pre_answer_statuses: set[RadioIdentityStatus] = set()
+        while not connect_task.done():
+            await virtual_clock.elapse(0.1)
+            if virtual_clock() - started < 1.4:
+                pre_answer_connected.append(radio.connected)
+                identity = radio.connection_identity
+                if identity is not None:
+                    pre_answer_statuses.add(identity.status)
+        await connect_task
+        elapsed = virtual_clock() - started
+        try:
+            # The gate actually held the connect: pre-answer samples exist, none
+            # reported connected, and the identity never left ``checking`` before
+            # the answer could arrive. (After the answer, ``connect()`` still
+            # runs the latch and the managed-TX arm round trips, so late samples
+            # may legitimately show CONNECTED/verified — only pre-answer state
+            # is the gate's claim.)
+            assert pre_answer_connected, (
+                "connect() returned before the gate could hold it"
+            )
+            assert not any(pre_answer_connected)
+            assert pre_answer_statuses == {RadioIdentityStatus.CHECKING}
+            assert elapsed >= 1.4
 
-        assert radio.connected
-        assert radio.conn_state is RadioConnectionState.CONNECTED
-        identity = _identity(radio)
-        assert identity.status is RadioIdentityStatus.VERIFIED
-        assert identity.answered_id in _PROFILE.expected_identity_ids
-        assert identity.answered_model == _PROFILE.model
-        assert radio.last_error is None
-    finally:
-        await radio.disconnect()
+            assert radio.connected
+            assert radio.conn_state is RadioConnectionState.CONNECTED
+            identity = _identity(radio)
+            assert identity.status is RadioIdentityStatus.VERIFIED
+            assert identity.answered_id in _PROFILE.expected_identity_ids
+            assert identity.answered_model == _PROFILE.model
+            assert radio.last_error is None
+        finally:
+            await radio.disconnect()
 
 
 async def test_identity_answered_only_after_reconnect_completes_on_reopen() -> None:
@@ -154,41 +191,55 @@ async def test_identity_answered_only_after_reconnect_completes_on_reopen() -> N
         await radio.disconnect()
 
 
-async def test_wrong_model_id_is_never_reported_as_the_requested_radio() -> None:
+@pytest.mark.timeout(60)
+async def test_wrong_model_id_is_never_reported_as_the_requested_radio(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """MOR-3064: connected only when the requested model answers.
 
     The fake answers ``19 00`` with another radio's native id (profile-derived
     from ``rigs/ic7610.toml``). The backend must refuse to latch CONNECTED,
     publish ``identity_mismatch`` with the id it actually heard, surface the
     mismatch in ``last_error``, and keep refusing operator commands while the
-    background re-read keeps getting the same wrong answer.
+    background re-read keeps getting the same wrong answer. The re-read
+    cadence below runs on the shared virtual clock, so the run takes no
+    wall-clock time.
     """
-    fake = CivSerialFake()
-    fake.wrong_model_id()
-    radio = _radio_for(fake)
-    radio._SERIAL_IDENTITY_REREAD_BACKOFF_S = (0.05, 0.05, 0.1)
-    radio._SERIAL_IDENTITY_REREAD_STEADY_S = 0.1
+    with _virtual_backend_time(monkeypatch, virtual_clock):
+        fake = CivSerialFake()
+        fake.wrong_model_id()
+        radio = _radio_for(fake)
+        radio._SERIAL_IDENTITY_REREAD_BACKOFF_S = (0.05, 0.05, 0.1)
+        radio._SERIAL_IDENTITY_REREAD_STEADY_S = 0.1
 
-    await radio.connect()  # the mismatch answer is immediate; no latch
-    try:
-        assert not radio.connected
-        assert radio.conn_state is RadioConnectionState.CONNECTING
-        identity = _identity(radio)
-        assert identity.status is RadioIdentityStatus.IDENTITY_MISMATCH
-        assert identity.answered_id == fake.model_id.hex().upper()
-        assert identity.answered_id not in _PROFILE.expected_identity_ids
-        assert identity.answered_model is None
-        assert radio.last_error is not None and "does not match" in radio.last_error
+        # The mismatch answer is immediate; no latch. A single generous
+        # virtual elapse (far beyond the millisecond reply latency) drives
+        # the whole exchange deterministically.
+        connect_task = asyncio.create_task(radio.connect())
+        await virtual_clock.elapse(1.0)
+        assert connect_task.done(), (
+            "connect() never returned on the immediate mismatch answer"
+        )
+        await connect_task
+        try:
+            assert not radio.connected
+            assert radio.conn_state is RadioConnectionState.CONNECTING
+            identity = _identity(radio)
+            assert identity.status is RadioIdentityStatus.IDENTITY_MISMATCH
+            assert identity.answered_id == fake.model_id.hex().upper()
+            assert identity.answered_id not in _PROFILE.expected_identity_ids
+            assert identity.answered_model is None
+            assert radio.last_error is not None and "does not match" in radio.last_error
 
-        with pytest.raises(RigplaneConnectionError):
-            await radio.get_freq()
+            with pytest.raises(RigplaneConnectionError):
+                await radio.get_freq()
 
-        # Several re-read cycles later the verdict stands.
-        await asyncio.sleep(0.35)
-        assert not radio.connected
-        assert _identity(radio).status is RadioIdentityStatus.IDENTITY_MISMATCH
-    finally:
-        await radio.disconnect()
+            # Several re-read cycles later the verdict stands.
+            await virtual_clock.elapse(0.35)
+            assert not radio.connected
+            assert _identity(radio).status is RadioIdentityStatus.IDENTITY_MISMATCH
+        finally:
+            await radio.disconnect()
 
 
 async def test_usb_vanish_reappear_maps_the_error_and_repeats_the_gate() -> None:

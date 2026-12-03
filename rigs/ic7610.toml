@@ -186,6 +186,7 @@ unsolicited_push = [
     "global.tx_state.ptt",
 ]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     "global.slow_state.active",
     # MOR-496: the IC-7610 does NOT emit unsolicited 0x1C/00 transceive frames,
     # so ptt must be regularly polled or the v2 UI never sees front-panel TX.
@@ -360,6 +361,13 @@ supported_controls = [
     "global.tx_state.ptt",
 ]
 
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
+
 # MOR-2590: a pollable path with no entry below takes its acquisition-class
 # policy (RadioAcquisitionProfile.policy_for). An entry overrides its class
 # and says why in `reason`.
@@ -486,13 +494,9 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E family: source IC-7610 CI-V Reference Guide (A7380-7EX-2,
-# May.2021) p.3 -- the guide's own valid-type list for this radio
-# (01,02,03,12,22,23,13) includes 0x13 ("Start a Fine dF scan"), absent
-# from the old code-level VALID_SCAN_TYPES frozenset this domain replaces
-# (MOR-2007 ruling 4). Only 0x24 ("Mode Select scan") is IC-705-specific
-# and not in this guide.
+# CI-V 0x0E: IC-7610 CI-V Reference Guide (A7380-7EX-2, May.2021), p.3.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan" }
 
 [scan_resume]
 # CI-V 0x0E family: source IC-7610 CI-V Reference Guide (A7380-7EX-2,
@@ -500,6 +504,7 @@ values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
 # states) the old code-level VALID_SCAN_RESUME frozenset accepted on every
 # radio (MOR-2007 ruling 4).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 # CI-V 0x12: 0x00=ANT1, 0x01=ANT2 (each with RX ANT sub-data)
@@ -565,6 +570,11 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): CI-V 18 01 turns the radio back on only
+# from standby, over USB and LAN, and only with "Power OFF Setting (for
+# Remote Control)" = Standby, so the radio stays reachable after power-off.
+# From Icom documentation, not bench-proven.
+power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 max_watts = 100
 
 [modes]
