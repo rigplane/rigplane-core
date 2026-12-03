@@ -228,24 +228,13 @@ class _CtrlPort:
 
 
 class _Session:
-    """The session lifecycle reduced to what connect/disconnect observe.
-
-    A real ``CoreRadioSessionLifecycle`` wants a rig on the other end of a
-    socket. All ``_arm_managed_tx`` needs from it is the state a completed
-    control phase leaves behind: a negotiated CI-V data port and a fresh CI-V
-    epoch (the same ``_advance_civ_generation`` the real path calls).
-
-    ``disconnect()`` is the mirror, and the reason it logs into the provider's
-    log rather than one of its own: PR4's claim is an *ordering* one — the
-    durable OFF against the closing of the session that carries it — and one
-    list is the only way to state it. It keys off its own connected flag, not
-    the transport, because by the time it runs the managed shutdown has
-    already retired that port; the session close is what is left, and it is a
-    no-op on a radio that never connected (as the real lifecycle's is).
-    """
+    """Session double using the production release funnel."""
 
     def __init__(self, radio: CoreRadio) -> None:
         self._radio, self.connects, self.closes = radio, 0, 0
+        self._mechanism = ControlPhaseSessionMechanism(
+            _SessionControlPhase(self)  # type: ignore[arg-type]
+        )
 
     async def connect(self) -> None:
         self.connects += 1
@@ -258,12 +247,29 @@ class _Session:
     async def disconnect(self) -> None:
         if not self._radio._connected:
             return
-        self.closes += 1
-        self._radio.provider.log.append("session_close")  # type: ignore[attr-defined]
-        await self._radio._civ_runtime.stop_data_watchdog()
-        self._radio._civ_transport = None
-        self._radio._ctrl_transport = None
-        self._radio._connected = False
+        await self._mechanism.release()
+
+
+class _SessionControlPhase:
+    """Session close stand-in driven by the production release funnel."""
+
+    def __init__(self, session: _Session) -> None:
+        self._session = session
+        self._host = session._radio
+
+    async def disconnect(self) -> None:
+        radio = self._host
+        if not radio._connected:
+            return
+        self._session.closes += 1
+        radio.provider.log.append("session_close")  # type: ignore[attr-defined]
+        await radio._civ_runtime.stop_data_watchdog()
+        radio._civ_transport = None
+        radio._ctrl_transport = None
+        radio._connected = False
+
+    async def release(self) -> None:
+        await self.disconnect()
 
 
 class _AssembledRadio(CoreRadio):
