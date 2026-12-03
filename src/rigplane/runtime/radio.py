@@ -1354,13 +1354,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def _shutdown_managed_tx(self) -> None:
         """Stop supervised TX while the CI-V path can still carry the OFF.
 
-        Ordered after the lifecycle teardown has joined recovery, and ahead
-        of the control-phase transport retirement in :meth:`disconnect`,
-        for the one reason that matters: ``shutdown`` emergency-releases a
-        held lease, and a WRITE_OFF issued after the transport is gone is a
-        rig left keyed with nobody watching it. Bounded for the mirror-image
-        reason — a supervisor wedged on a rig that stopped answering must
-        not hold ``disconnect()``
+        Ordered ahead of the session teardown in :meth:`disconnect` for the one
+        reason that matters: ``shutdown`` emergency-releases a held lease, and
+        a WRITE_OFF issued after the transport is gone is a rig left keyed with
+        nobody watching it. Bounded for the mirror-image reason — a supervisor
+        wedged on a rig that stopped answering must not hold ``disconnect()``
         open, since closing the socket is itself the de-key of last resort.
         The runtime shields its own shutdown task, so the bound abandons the
         wait rather than the release: the OFF keeps trying behind us.
@@ -1418,39 +1416,26 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._civ_runtime.reset_managed_tx_generations()
 
     async def _park_managed_tx(self) -> None:
-        """Refuse keys for the length of a CI-V gap, without unpublishing.
-
-        ``soft_disconnect`` takes the data path down and expects it back, so
-        the runtime outlives it — but in between, a lease granted on the
-        strength of a provider still marked ready would have its WRITE_ON land
-        on a socket that is already closing, which is a key the supervisor
-        believes in and the rig never saw. Marking the provider not-ready first
-        makes ``request_on`` answer ``NOT_READY`` for the length of the gap,
-        and turns a lease held across it into the release that
-        :meth:`rearm_managed_tx` services against the repaired port.
-
-        Bounded and fail-soft: a gate that will not shut is not a reason to
-        refuse to tear down the path it guards.
-        """
-        composition = self._managed_tx_composition
-        if composition is not None:
-            async with self._managed_tx_arm_lock:
-                transport = self._civ_transport
-                if transport is not None:
-                    await composition.transport_unavailable(transport)
-            return
-        runtime = self._managed_tx_runtime
-        if runtime is None:
-            return
+        """Attempt the owed OFF before a CI-V gap, keeping TX ingress parked."""
         try:
-            await asyncio.wait_for(
-                runtime.set_provider_ready(ready=False),
-                timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
-            )
+            async with asyncio.timeout(_MANAGED_TX_TEARDOWN_TIMEOUT_S):
+                async with self._managed_tx_arm_lock:
+                    composition = self._managed_tx_composition
+                    if composition is not None:
+                        transport = self._civ_transport
+                        if transport is not None:
+                            await composition.transport_unavailable(transport)
+                    elif (runtime := self._managed_tx_runtime) is not None:
+                        await runtime.park_provider()
+                        if runtime.tx_snapshot.lease_id is not None:
+                            logger.warning(
+                                "managed TX OFF is unconfirmed before CI-V retirement; "
+                                "the rig may still be keyed"
+                            )
         except Exception:
             logger.warning(
-                "managed TX did not park for %s ahead of soft_disconnect",
-                runtime.target_id,
+                "managed TX did not park before CI-V retirement; "
+                "continuing teardown — the rig may still be keyed",
                 exc_info=True,
             )
 
@@ -2063,11 +2048,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         fall back to the control-phase graceful teardown so a genuinely live
         session is always released (graceful-close invariant).
 
-        The lifecycle stops recovery before shutting down managed TX
-        (MOR-1016) and retiring the transport that can carry the owed OFF:
-        the OFF a held lease owes the rig has to go out over a transport
-        that is still open — see :meth:`_shutdown_managed_tx`, which is
-        also where the radio stops being managed until the next ``connect()``.
+        Managed TX is shut down first (MOR-1016), bounded, because the OFF a
+        held lease owes the rig has to go out over a transport that is still
+        open — see :meth:`_shutdown_managed_tx`, which is also where the radio
+        stops being managed until the next ``connect()``.
         """
         self._cancel_identity_read()
         self._cancel_connect_tail()
@@ -2080,6 +2064,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             repair_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await repair_task
+        await self._shutdown_managed_tx()
         # Owner teardown stops the resident loops explicitly: during
         # RECONNECTING after a failed attempt the lifecycle is already
         # released and unclaimed, so the lifecycle disconnect below is a
@@ -2088,12 +2073,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._owner_stop_epoch += 1
         self._control_phase._stop_watchdog()
         self._control_phase._stop_reconnect()
-        await self._session_lifecycle.disconnect()
-        # A transport assembled outside the lifecycle can still have managed TX.
-        await self._shutdown_managed_tx()
         if self._conn_state is RadioConnectionState.RECONNECTING:
-            # Reflect an owner stop even if the lifecycle had nothing to release.
+            # Make conn_state read DISCONNECTED when the lifecycle
+            # teardown below has nothing to release.
             self._conn_state = RadioConnectionState.DISCONNECTED
+        await self._session_lifecycle.disconnect()
         if self._conn_state == RadioConnectionState.CONNECTED:
             await self._control_phase.disconnect()
         self._connection_identity = None
@@ -2174,6 +2158,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         fails or state is inconsistent (e.g. after struct overflow crash).
         """
         logger.info("force_cleanup_civ: tearing down CI-V unconditionally")
+        await self._park_managed_tx()
         await self._civ_runtime.stop_data_watchdog()
         await self._civ_runtime.stop_worker()
         await self._civ_runtime.stop_pump()

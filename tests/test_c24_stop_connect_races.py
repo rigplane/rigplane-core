@@ -12,6 +12,7 @@ import asyncio
 import struct
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -38,6 +39,8 @@ from rigplane.runtime import (
     session_lifecycle,
 )
 from rigplane.runtime.radio import CoreRadio
+from rigplane.runtime.managed_tx_composition import ManagedTxComposition
+from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
 
 pytestmark = pytest.mark.timeout(10)
@@ -130,6 +133,7 @@ class Link:
     clock: VirtualClock
     ports: list[Civ] = field(default_factory=list)
     ptt_writes: list[tuple[float, bool]] = field(default_factory=list)
+    wire: list[tuple[str, Civ]] = field(default_factory=list)
     ptt: bool = False
 
     async def complete(self, operation, *, budget: float = 2.0):
@@ -158,6 +162,9 @@ class Civ(ConnectMockTransport):
         self.link = link
         self.rx_packet_count = 0
         self._udp_transport: object | None = None
+        self.dead = False
+        self.block_off: asyncio.Event | None = None
+        self.off_attempts = 0
 
     async def connect(
         self,
@@ -175,8 +182,11 @@ class Civ(ConnectMockTransport):
         await super().connect(host, port, local_host=local_host, local_port=local_port)
 
     async def disconnect(self) -> None:
+        self.link.wire.append(("close", self))
         await super().disconnect()
         self._udp_transport = None
+        # Production disconnect joins transport tasks and endpoint retirement.
+        await asyncio.sleep(0)
 
     def payload(self) -> None:
         frame = build_civ_frame(CONTROLLER_ADDR, self.link.radio._radio_addr, 0xFB)
@@ -185,6 +195,12 @@ class Civ(ConnectMockTransport):
     async def send_tracked(
         self, data: bytes, *, is_current: Callable[[], bool] | None = None
     ) -> None:
+        if data.endswith(b"\x1c\x00\x00\xfd"):
+            self.off_attempts += 1
+            if self.block_off is not None:
+                await self.block_off.wait()
+        if self._udp_transport is None:
+            raise ConnectionError("CI-V transport is closed")
         await super().send_tracked(data, is_current=is_current)
         payload = data[_civ_rx.CIV_HEADER_SIZE :]
         if not payload.startswith(b"\xfe\xfe"):
@@ -193,20 +209,27 @@ class Civ(ConnectMockTransport):
         if (frame.command, frame.sub) != (0x1C, 0x00):
             return
         if frame.data:
-            self.link.ptt = bool(frame.data[0])
-            self.link.ptt_writes.append((self.link.clock.now, self.link.ptt))
+            on = bool(frame.data[0])
+            self.link.ptt_writes.append((self.link.clock.now, on))
+            self.link.wire.append(("on" if on else "off", self))
+            if self.dead:
+                return
+            self.link.ptt = on
             reply = build_civ_frame(CONTROLLER_ADDR, frame.to_addr, 0xFB)
         else:
+            if self.dead:
+                return
             reply = build_civ_frame(
                 CONTROLLER_ADDR, frame.to_addr, 0x1C, 0x00, bytes([self.link.ptt])
             )
         self.queue_response(wrap_civ_in_udp(reply))
 
 
-@pytest.fixture
+@pytest.fixture(params=["IC-705", "IC-7610"])
 async def link(
     monkeypatch: pytest.MonkeyPatch,
     virtual_clock: VirtualClock,
+    request: pytest.FixtureRequest,
 ) -> AsyncIterator[Link]:
     clock = virtual_clock
     for module in (
@@ -228,7 +251,7 @@ async def link(
         ),
     )
     monkeypatch.setenv("RIGPLANE_MANAGED_TX", "1")
-    radio = CoreRadio("192.0.2.1", model="IC-7610", auto_reconnect=False)
+    radio = CoreRadio("192.0.2.1", model=request.param, auto_reconnect=False)
     result = Link(radio, Control(), clock)
 
     def new_port() -> Civ:
@@ -266,12 +289,25 @@ async def hold_tx(link: Link, owner: str) -> None:
     assert tx.tx_snapshot.lease_id is not None
 
 
+@pytest.mark.parametrize(
+    ("stalled", "owed"),
+    [(False, False), (True, False), (True, True)],
+    ids=["existing-row", "live-stalled-held", "live-stalled-owed"],
+)
 async def test_disconnect_at_recovery_pump_join_writes_off(
-    link: Link, monkeypatch: pytest.MonkeyPatch
+    link: Link, monkeypatch: pytest.MonkeyPatch, stalled: bool, owed: bool
 ) -> None:
     radio = link.radio
     await hold_tx(link, "disconnect-at-join")
-    await link.clock.elapse(5.1)
+    keyed_port = radio._civ_transport
+    assert link.wire == [("on", keyed_port)]
+    if owed:
+        await link.complete(radio._managed_tx_runtime.set_provider_ready(ready=False))
+        assert radio.tx_snapshot.release_reason is not None
+    if stalled:
+        radio._civ_ready_idle_timeout = -1.0
+    else:
+        await link.clock.elapse(5.1)
     stop = radio._civ_runtime.stop_pump
     disconnect: asyncio.Task[None] | None = None
 
@@ -287,6 +323,8 @@ async def test_disconnect_at_recovery_pump_join_writes_off(
         await link.clock.elapse(4)
         assert disconnect is not None and disconnect.done()
         disconnect.result()
+        keyed_wire = [kind for kind, port in link.wire if port is keyed_port]
+        assert keyed_wire[:3] == ["on", "off", "close"]
         assert link.ptt_writes[-1][1] is False
         assert all(port._udp_transport is None for port in link.ports)
         assert all(endpoint.closed for endpoint in link.control.endpoints)
@@ -294,3 +332,64 @@ async def test_disconnect_at_recovery_pump_join_writes_off(
     finally:
         repair.cancel()
         await asyncio.gather(repair, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "blocked", [False, True], ids=["silent-radio", "blocked-write"]
+)
+async def test_dead_link_does_not_hold_cleanup_or_disconnect(
+    link: Link, caplog: pytest.LogCaptureFixture, blocked: bool
+) -> None:
+    await hold_tx(link, "dead-link")
+    port = link.ports[0]
+    port.dead = True
+    if blocked:
+        port.block_off = asyncio.Event()
+    await link.complete(link.radio._force_cleanup_civ(), budget=6)
+    assert port._udp_transport is None
+    assert port.off_attempts > 0
+    assert link.ptt is True
+    assert link.radio.tx_snapshot.release_reason is not None
+    assert "the rig may still be keyed" in caplog.text
+    await link.complete(link.radio.disconnect(), budget=6)
+    link.assert_recovery_stopped()
+
+
+@pytest.mark.parametrize("blocked", [False, True], ids=["answering", "dead-link"])
+async def test_production_composition_releases_before_force_cleanup(
+    link: Link, tmp_path: Path, blocked: bool
+) -> None:
+    radio = link.radio
+    await link.complete(radio._shutdown_managed_tx())
+    # Install before the next connect, as the mounted production session does.
+    await link.complete(radio.disconnect())
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    radio.install_managed_tx_composition(composition)
+    await composition.bind_state_store(radio._state_store)
+    try:
+        await link.complete(radio.connect())
+        await link.complete(composition.transport_ready(radio._civ_transport))
+        assert (
+            await link.complete(composition.authority.transmit_on())
+            is ManagedTxOutcome.ACCEPTED
+        )
+        port = radio._civ_transport
+        link.wire.clear()
+        assert isinstance(port, Civ)
+        if blocked:
+            port.block_off = asyncio.Event()
+        await link.complete(radio._force_cleanup_civ(), budget=6)
+        events = [kind for kind, transport in link.wire if transport is port]
+        assert port.off_attempts > 0
+        assert port._udp_transport is None
+        if not blocked:
+            assert events[0] == "off"
+            assert events.index("off") < events.index("close")
+        else:
+            assert link.ptt is True
+    finally:
+        await link.complete(radio.disconnect(), budget=6)
+        termination = asyncio.Event()
+        if blocked:
+            termination.set()
+        await link.complete(composition.shutdown(termination), budget=6)

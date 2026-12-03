@@ -708,3 +708,52 @@ async def test_shutdown_is_terminal_and_cleans_up_exactly_once() -> None:
     assert (await rt.request_fresh_ptt()).outcome is TxOutcome.NOT_READY
     assert (await rt.set_provider_ready(ready=True)).outcome is TxOutcome.NOT_READY
     assert (await rt.request_on(owner)).outcome is TxOutcome.NOT_READY
+
+
+@pytest.mark.asyncio
+async def test_parking_refuses_a_new_key_after_off_readback_until_rearm() -> None:
+    provider = ProviderLifecycle()
+    observed_off, finish_read = asyncio.Event(), asyncio.Event()
+    sequence = 1
+
+    async def service(supervisor: TxSafetySupervisor, transition: TxTransition) -> None:
+        nonlocal sequence
+        write = transition.effects[0]
+        assert isinstance(write, ProviderAttempt)
+        read = supervisor.settle_attempt(
+            write.id, write.provider_generation, succeeded=True
+        ).effects[0]
+        assert isinstance(read, ProviderAttempt)
+        on = write.kind is ProviderAttemptKind.WRITE_ON
+        sequence += 1
+        assert provider.current is not None
+        provider.current[1](
+            ProviderPttObservation(
+                RadioTx.ON if on else RadioTx.OFF,
+                write.provider_generation,
+                sequence,
+                10.0,
+            )
+        )
+        if not on:
+            observed_off.set()
+            await finish_read.wait()
+        supervisor.settle_attempt(read.id, read.provider_generation, succeeded=True)
+
+    rt = runtime(service=service, lifecycle=provider)
+    owner, _ = await acquire(rt)
+    parking = asyncio.create_task(rt.park_provider())
+    try:
+        await observed_off.wait()
+        assert rt.tx_snapshot.lease_id is None
+        assert (await rt.request_on(owner)).outcome is TxOutcome.NOT_READY
+    finally:
+        finish_read.set()
+        await parking
+    assert not rt.tx_snapshot.provider_ready
+    assert (await rt.request_on(owner)).outcome is TxOutcome.NOT_READY
+    await rt.replace_provider(ready=True)
+    generation, observer = provider.current
+    observer(ProviderPttObservation(RadioTx.OFF, generation, sequence + 1, 10.0))
+    assert (await rt.request_on(owner)).outcome is TxOutcome.ACCEPTED
+    await rt.park_provider()

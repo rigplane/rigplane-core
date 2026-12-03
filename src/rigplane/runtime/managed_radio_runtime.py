@@ -86,6 +86,7 @@ class ManagedRadioRuntime:
         self._observation_version = 0
         self._shutdown_task: _ShutdownTask | None = None
         self._shutdown_pending, self._shutdown_timeout = False, shutdown_timeout_seconds
+        self._provider_parked = False
         self._tick_interval = tick_interval_seconds
         self._tick_task: asyncio.Task[None] | None = None
         self._effect_host = _ManagedTxEffectHost(
@@ -293,6 +294,7 @@ class ManagedRadioRuntime:
                 if captured:
                     self._bound_generation = self._provider_generation
                     self._provider_state = "bound"
+                    self._provider_parked = False
                     if ready:
                         transition = self._tx_safety.set_provider_ready(
                             self._provider_generation, ready=True
@@ -360,10 +362,23 @@ class ManagedRadioRuntime:
         async with self._lifecycle_lock:
             return self._not_ready() if self._shutdown_pending else transition
 
+    async def park_provider(self) -> None:
+        async with self._lifecycle_lock:
+            self._provider_parked = True
+        try:
+            # Queue/cancel the lease first, then service its OFF on the port
+            # that is still bound. request_on stays fenced through readback.
+            await self.set_provider_ready(ready=False)
+            await self.set_provider_ready(ready=True)
+        finally:
+            await self.set_provider_ready(ready=False)
+
     async def request_on(self, owner: TxOwner) -> TxTransition:
         async with self._lifecycle_lock:
-            if self._shutdown_pending or not self._host_is_current(
-                self._provider_generation
+            if (
+                self._shutdown_pending
+                or self._provider_parked
+                or not self._host_is_current(self._provider_generation)
             ):
                 return self._not_ready()
             transition = self._tx_safety.request_on(owner)

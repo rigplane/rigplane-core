@@ -773,9 +773,13 @@ class _FakeManagedTxRuntime:
     def __init__(self) -> None:
         self.target_id = "fake-managed-tx"
         self.ready_calls: list[bool] = []
+        self.tx_snapshot = SimpleNamespace(lease_id=None)
 
     async def set_provider_ready(self, *, ready: bool) -> None:
         self.ready_calls.append(ready)
+
+    async def park_provider(self) -> None:
+        await self.set_provider_ready(ready=False)
 
 
 @pytest.mark.asyncio
