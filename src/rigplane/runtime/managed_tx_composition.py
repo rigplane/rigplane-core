@@ -276,6 +276,11 @@ class ManagedTxComposition:
         self, identity: object, timeout: float, *, eligible: bool
     ) -> None:
         if identity is None or self._live_transport_identity is not identity:
+            if (
+                self._live_transport_identity is None
+                and self._authority.snapshot_nowait().state.release_required
+            ):
+                self._authority.note_unconfirmed_retirement()
             return
         self._authority.fence_provider_retirement()
         loop = asyncio.get_running_loop()

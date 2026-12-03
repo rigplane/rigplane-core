@@ -751,6 +751,8 @@ def _is_external_rigctld_readback(source: SourceMetadata) -> bool:
 class RigctldClientRadio:
     """Minimal Radio implementation backed by external Hamlib ``rigctld``."""
 
+    managed_tx_transport_lifecycle_owned = True
+
     # Provider-owned state contract (MOR-2901): this backend reports its
     # capabilities and every observed value itself, so the web layer may
     # serve it with no RigPlane profile. Backends without this marker keep
@@ -840,6 +842,10 @@ class RigctldClientRadio:
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
         await self._probe_vfo_support()
+        composition = getattr(self, "_managed_tx_composition", None)
+        writer = getattr(self._transport, "_writer", None)
+        if composition is not None and writer is not None and self.connected:
+            await composition.transport_ready(writer)
 
     async def disconnect(self) -> None:
         async with release_managed_tx_before_retirement(

@@ -444,6 +444,8 @@ async def test_concurrent_shutdown_keeps_its_provider_until_release_drains(
 
 class RigctldWire(Path):
     async def connect(self):
+        if not self.connected or not hasattr(self, "_writer"):
+            self._writer = object()
         self.connected = self.io_available = True
 
     async def command(self, command, *, is_current=None, **kwargs):
@@ -567,11 +569,11 @@ async def http(server, method, path, payload=None):
     return writer
 
 
-async def production_web(tmp_path):
+async def production_web(tmp_path, kind="rigctld"):
     from rigplane.web.server import WebConfig, WebServer
     from rigplane.web.web_startup import attach_managed_tx_composition
 
-    radio, path, composition, events = await production_backend(tmp_path, "rigctld")
+    radio, path, composition, events = await production_backend(tmp_path, kind)
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     server.command_queue.bind_connection_generation(lambda: path)
     await composition.bind_state_store(server.command_state_store)
@@ -598,6 +600,122 @@ async def drain_positive_command(server):
         require_connection_generation=True,
     )
     await execute_command_queue_entry(entry, execute_positive_tx_queue_entry)
+
+
+@pytest.mark.parametrize("kind", ["rigctld", "yaesu"])
+@pytest.mark.parametrize("entry", ["backend", "session"])
+@virtual_clock
+async def test_production_backend_reconnect_republishes_provider(
+    clock, tmp_path, kind, entry
+):
+    from rigplane.cli import _ManagedTxRadioSession
+    from rigplane.runtime.managed_tx_state import ManagedTxOutcome
+
+    radio, path, composition, events = await production_backend(tmp_path, kind)
+    await composition.bind_state_store(StateStore())
+    try:
+        old_identity = composition.command_path_identity
+        await composition.authority.ptt_down("before")
+        assert events[-1] == "on"
+        await radio.disconnect()
+        assert not composition.authority.snapshot_nowait().state.release_required
+        if entry == "backend":
+            await radio.connect()
+        else:
+            await _ManagedTxRadioSession(radio, composition).__aenter__()
+        assert radio.connected
+        assert (
+            await composition.authority.ptt_down("after") is ManagedTxOutcome.ACCEPTED
+        )
+        assert events[-1] == "on"
+        assert events.count("on") == 2
+        assert composition.command_path_identity is not old_identity
+        assert not composition.authority.provider_retiring
+    finally:
+        await radio.disconnect()
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
+
+
+@pytest.mark.parametrize("kind", ["rigctld", "yaesu"])
+@virtual_clock
+async def test_operator_api_reconnect_republishes_provider(
+    clock, tmp_path, kind, monkeypatch
+):
+    import rigplane.runtime.managed_tx_authority as authority_module
+    import rigplane.runtime.managed_tx_effect_lane as lane_module
+
+    clock.scope_to(monkeypatch, authority_module)
+    clock.scope_to(monkeypatch, lane_module)
+    server, radio, path, composition, events = await production_web(tmp_path, kind)
+    drain = None
+    try:
+        for attempt in range(2):
+            if attempt:
+                response = await http(server, "POST", "/api/v1/radio/disconnect")
+                assert response.status == 200, response.payload
+                response = await http(server, "POST", "/api/v1/radio/connect")
+                assert response.status == 200, response.payload
+                assert radio.connected
+            drain = asyncio.create_task(drain_positive_command(server))
+            response = await http(
+                server,
+                "POST",
+                "/api/v1/managed-transmit/command",
+                {"operation": "transmit_on"},
+            )
+            assert response.status == 202, (
+                attempt,
+                response.payload,
+                events,
+                composition.authority.snapshot_nowait(),
+            )
+            await drain
+            await clock.elapse(0)
+            assert events[-1] == "on"
+        assert events.count("on") == 2
+    finally:
+        if drain is not None:
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
+        await radio.disconnect()
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
+
+
+@pytest.mark.parametrize("kind", ["rigctld", "yaesu"])
+@virtual_clock
+async def test_operator_disconnect_after_provider_loss_publishes_warning(
+    clock, tmp_path, kind
+):
+    server, radio, path, composition, events = await production_web(tmp_path, kind)
+    try:
+        await composition.authority.ptt_down("operator")
+        assert events[-1] == "on"
+        server.command_state_store.begin_provider_generation()
+        await path.close()
+        assert composition.command_path_identity is None
+        events.clear()
+        response = await http(server, "POST", "/api/v1/radio/disconnect")
+        assert response.status == 200, response.payload
+        assert events == ["close"]
+        warning = "unkey unconfirmed; the radio may still be transmitting"
+        response = await http(server, "GET", "/api/v1/managed-transmit")
+        assert response.payload["managedTransmit"]["releaseRequired"] is True
+        assert response.payload["managedTransmit"]["lastError"] == warning
+        RadioContributor().contribute(SimpleNamespace(radio=radio), tmp_path)
+        report = json.loads((tmp_path / "radio.json").read_text())
+        managed = radio_reports.parse_managed_transmit_report(
+            report["managed_transmit"]
+        )
+        assert managed["release_required"] is True
+        assert managed["last_error"] == warning
+    finally:
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
 
 
 @virtual_clock

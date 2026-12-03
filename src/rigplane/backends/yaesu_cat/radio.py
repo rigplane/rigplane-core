@@ -228,6 +228,8 @@ class YaesuCatRadio:
             s = await radio.get_s_meter()
     """
 
+    managed_tx_transport_lifecycle_owned = True
+
     # Yaesu CAT ``PC`` command takes a watt value (0-999, three-digit
     # padded), not a raw 0-255 scale. Inspected by upper layers to
     # avoid translating user-facing watt values into the Icom raw
@@ -808,7 +810,18 @@ class YaesuCatRadio:
             )
             self._start_identity_reread()
             return False
+        generation = self._identity_generation
+        writer = self._transport._writer
         await self._seed_state_from_if()
+        composition = getattr(self, "_managed_tx_composition", None)
+        if (
+            composition is not None
+            and writer is not None
+            and writer is self._transport._writer
+            and generation == self._identity_generation
+            and self.connected
+        ):
+            await composition.transport_ready(writer)
         return True
 
     async def _seed_state_from_if(self) -> None:
