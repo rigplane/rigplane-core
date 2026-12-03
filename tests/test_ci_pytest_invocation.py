@@ -449,7 +449,9 @@ def test_full_event_matrix_and_main_badges() -> None:
         ("workflow_dispatch", ["3.11", "3.12", "3.13"]),
     ):
         assert (scheduled if event == "schedule" else other) == expected
-    assert "python-version: ${{ fromJSON(needs.fresh.outputs.python-versions) }}" in body
+    assert (
+        "python-version: ${{ fromJSON(needs.fresh.outputs.python-versions) }}" in body
+    )
     for name in (
         "Extract version",
         "Update tests badge",
@@ -457,12 +459,16 @@ def test_full_event_matrix_and_main_badges() -> None:
         "Update mypy badge",
     ):
         step = re.search(
-            rf"^      - name: {re.escape(name)}\n(.*?)(?=^      - |\Z)", body, re.M | re.S
+            rf"^      - name: {re.escape(name)}\n(.*?)(?=^      - |\Z)",
+            body,
+            re.M | re.S,
         )
         assert step, name
         condition = "matrix.python-version == '3.12' && github.ref == 'refs/heads/main'"
         assert f"        if: {condition}" in step.group(1), name
-    assert "matrix.python-version == '3.11' && github.ref == 'refs/heads/main'" not in body
+    assert (
+        "matrix.python-version == '3.11' && github.ref == 'refs/heads/main'" not in body
+    )
 
 
 def test_full_test_job_has_run_tests_step_with_pytest() -> None:
