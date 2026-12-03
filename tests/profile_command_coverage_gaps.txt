@@ -9,7 +9,7 @@
 # Regenerate, do not hand-edit.
 census	civ_profiles	9
 census	distinct_gap_keys	157
-census	profile_key_gaps	511
+census	profile_key_gaps	512
 census	public_builders	248
 gap	get_acc1_mod_level	G7250,X6100,X6200
 gap	get_af_mute	G7250,IC-7300,IC-7300MK2,X6100,X6200
@@ -76,7 +76,7 @@ gap	get_scope_span	X6100,X6200
 gap	get_scope_speed	X6100,X6200
 gap	get_scope_vbw	X6100,X6200
 gap	get_speech	G7250,X6100,X6200
-gap	get_split	X6100,X6200
+gap	get_split	G7250,X6100,X6200
 gap	get_ssb_tx_bandwidth	G7250,X6100,X6200
 gap	get_system_date	G7250,X6100,X6200
 gap	get_system_time	G7250,X6100,X6200

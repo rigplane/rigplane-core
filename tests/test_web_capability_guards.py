@@ -317,9 +317,6 @@ class TestInfoEndpoint:
             ("IC-705", {"vfo_swap", "vfo_equalize", "vfo_freq_direct"}),
             ("IC-7300", {"vfo_swap", "vfo_equalize", "vfo_freq_direct"}),
             ("IC-7300MK2", {"vfo_swap", "vfo_equalize", "vfo_freq_direct"}),
-            # MOR-5171: readback = "selected_unselected" + the 25/26 SETs; no
-            # swap_ab / equal_ab declared, so no swap / equalize controls.
-            ("G7250", {"vfo_freq_direct"}),
             ("IC-7610", {"vfo_swap", "vfo_equalize"}),
             ("IC-9700", {"vfo_swap", "vfo_equalize"}),
             ("FTX-1", {"vfo_swap", "vfo_equalize"}),

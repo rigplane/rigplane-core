@@ -556,6 +556,20 @@ test('workflow preserves triggers, workflow revision checkout, pagination, and e
   assert.match(workflow, /core\.setOutput\('head_sha', pull\.head\.sha\)/);
   assert.match(workflow, /ref: \$\{\{ github\.workflow_sha \}\}/);
   assert.match(workflow, /persist-credentials: false/);
+  // The checkout fetches only the gate scripts (sparse, non-cone mode): the
+  // job loads exactly these two modules from the workspace.
+  assert.match(
+    workflow,
+    /sparse-checkout: \|\n {12}\.github\/scripts\/agent-review-gate\.js\n {12}\.github\/scripts\/codex-review-gate\.js\n/,
+  );
+  assert.match(workflow, /sparse-checkout-cone-mode: false/);
+  const loadedScripts = new Set(
+    [...workflow.matchAll(/GITHUB_WORKSPACE\}\/(\.github\/scripts\/[^\s"'`]+)/g)].map((m) => m[1]),
+  );
+  assert.deepEqual([...loadedScripts].sort(), [
+    '.github/scripts/agent-review-gate.js',
+    '.github/scripts/codex-review-gate.js',
+  ]);
   assert.match(workflow, /github\.paginate\(github\.rest\.issues\.listComments/);
   assert.doesNotMatch(workflow, /head_sha\s*=\s*['"]\$\{\{\s*github\.sha/);
 });
