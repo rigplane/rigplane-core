@@ -26,6 +26,7 @@ import pytest
 
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import webrtc_available
+from rigplane.web.transport.webrtc_contract import WebRtcTransportStatus
 
 
 # ---------------------------------------------------------------------------
@@ -178,17 +179,19 @@ async def test_first_capabilities_uses_startup_webrtc_probe(
     )
     loop_thread = threading.get_ident()
     real_import = builtins.__import__
+    real_start_server = asyncio.start_server
+    expected_imports = ["aiortc", "av"] if aiortc_available else ["aiortc"]
     imports: list[str] = []
-    listener = Mock(spec=asyncio.Server)
-    listener.sockets = [Mock()]
-    listener.sockets[0].getsockname.return_value = ("127.0.0.1", 8080)
-    start_listener = AsyncMock(return_value=listener)
+
+    async def start_listener(*args, **kwargs) -> asyncio.Server:
+        assert imports == expected_imports
+        assert webrtc_available.cache_info().currsize == 1
+        return await real_start_server(*args, **kwargs)
 
     def track_import(name: str, *args, **kwargs):
         if name in {"aiortc", "av"}:
-            assert not start_listener.await_count
-            assert threading.get_ident() != loop_thread
             imports.append(name)
+            assert threading.get_ident() != loop_thread
             if not aiortc_available:
                 raise ModuleNotFoundError(name=name)
             if name == "aiortc":
@@ -200,17 +203,30 @@ async def test_first_capabilities_uses_startup_webrtc_probe(
     monkeypatch.setattr(builtins, "__import__", track_import)
     monkeypatch.setattr(asyncio, "start_server", start_listener)
     try:
-        async with server:
-            expected_imports = ["aiortc", "av"] if aiortc_available else ["aiortc"]
-            assert imports == expected_imports
-            writer = _FakeWriter()
-            await server._handle_http(writer, "GET", "/api/v1/capabilities")
-            status, body = _parse_response(writer)
-            assert status == 200
-            assert body["webrtc"]["available"] is aiortc_available
-            assert imports == expected_imports
+        await server.start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        try:
+            writer.write(
+                b"GET /api/v1/capabilities HTTP/1.1\r\n"
+                + f"Host: 127.0.0.1:{server.port}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=3)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        headers, _, payload = response.partition(b"\r\n\r\n")
+        assert headers.split(b"\r\n", 1)[0].split()[1] == b"200"
+        status = WebRtcTransportStatus.from_json(json.loads(payload)["webrtc"])
+        assert status.available is aiortc_available
+        assert imports == expected_imports
     finally:
-        webrtc_available.cache_clear()
+        try:
+            await server.stop()
+        finally:
+            webrtc_available.cache_clear()
 
 
 @pytest.mark.asyncio
