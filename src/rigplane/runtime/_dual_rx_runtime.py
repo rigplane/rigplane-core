@@ -638,15 +638,73 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         SET currency reuses the synchronous before_set validator at dispatch.
         Other hooks run after a positive ACK and after readback I/O.
         """
-        absolute = self._profile.operating_frequency_from_03
-        selection_epoch = self._vfo_selection_epoch if absolute else None
+        if self._profile.operating_frequency_from_03:
+            return await self._write_absolute_vfo_frequency(
+                freq_hz,
+                selected=selected,
+                before_set=before_set,
+                after_ack=after_ack,
+                after_readback=after_readback,
+            )
+        role = "selected" if selected else "unselected"
+        cmd_map = self._profile.command_map
+        if cmd_map is None or not _relative_vfo_routing_available(
+            self._profile, cmd_map, (f"set_{role}_freq", f"get_{role}_freq")
+        ):
+            raise CommandError("direct VFO frequency is unavailable")
+
+        def is_current() -> bool:
+            if before_set is not None:
+                before_set()
+            return True
+
+        opcode, sub, prefix = decode_wire_tuple(cmd_map.get(f"set_{role}_freq"))
+        if before_set is not None:
+            before_set()
+        try:
+            response = await self.send_civ(
+                opcode,
+                sub,
+                data=prefix + bcd_encode(freq_hz),
+                wait_response=True,
+                is_current=is_current if before_set is not None else None,
+            )
+        except ConnectionError:
+            if before_set is not None:
+                before_set()
+            raise
+        ack = None if response is None else parse_ack_nak(response)
+        if ack is False:
+            raise CommandRejectedError("Radio rejected direct VFO frequency")
+        if ack is not True:
+            raise CommandError("direct VFO frequency was not acknowledged")
+        if after_ack is not None:
+            after_ack()
+        opcode, sub, data = decode_wire_tuple(cmd_map.get(f"get_{role}_freq"))
+        readback = await self.send_civ(opcode, sub, data=data, wait_response=True)
+        if after_readback is not None:
+            after_readback()
+        if readback is None:
+            raise CommandError("direct VFO frequency readback unavailable")
+        selector, observed_freq = _parse_selected_freq_response(readback)
+        if selector != (0 if selected else 1):
+            raise CommandError("direct VFO readback selector mismatch")
+        return observed_freq
+
+    async def _write_absolute_vfo_frequency(
+        self,
+        freq_hz: int,
+        *,
+        selected: bool,
+        before_set: Callable[[], None] | None = None,
+        after_ack: Callable[[], None] | None = None,
+        after_readback: Callable[[], None] | None = None,
+    ) -> int:
+        """Resolve the selected slot with 03 and absolute 25 reads before SET."""
+        selection_epoch = self._vfo_selection_epoch
         generation = self._state_store.provider_generation
         cmd_map = self._profile.command_map
-        roles = (
-            ("selected", "unselected")
-            if absolute
-            else ("selected" if selected else "unselected",)
-        )
+        roles = ("selected", "unselected")
         required = tuple(
             f"{action}_{role}_freq" for role in roles for action in ("get", "set")
         )
@@ -655,7 +713,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         assert cmd_map is not None
 
         def check_selection() -> None:
-            if absolute and (
+            if (
                 generation != self._state_store.provider_generation
                 or self._vfo_selection_epoch_moved(selection_epoch)
             ):
@@ -671,65 +729,50 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             name: str, data: bytes = b"", *, validate: bool = False
         ) -> CivFrame | None:
             opcode, sub, prefix = decode_wire_tuple(cmd_map.get(name))
-            guard = (
-                is_current
-                if validate and (before_set is not None or absolute)
-                else None
-            )
-            if absolute:
-                check_selection()
-                return await self._civ_runtime._execute_civ_raw(
-                    build_civ_frame(
-                        self._radio_addr,
-                        CONTROLLER_ADDR,
-                        opcode,
-                        sub=sub,
-                        data=prefix + data,
-                    ),
-                    is_current=guard,
-                    pre_wire_only=True,
-                )
-            return await self.send_civ(
-                opcode, sub, data=prefix + data, wait_response=True, is_current=guard
+            check_selection()
+            return await self._civ_runtime._execute_civ_raw(
+                build_civ_frame(
+                    self._radio_addr,
+                    CONTROLLER_ADDR,
+                    opcode,
+                    sub=sub,
+                    data=prefix + data,
+                ),
+                is_current=is_current if validate else None,
+                pre_wire_only=True,
             )
 
-        first = self._commands.get_freq(to_addr=self._radio_addr) if absolute else b""
+        first = self._commands.get_freq(to_addr=self._radio_addr)
 
         async def transaction() -> CivFrame:
-            selector = 0 if selected else 1
-            if absolute:
-                check_selection()
-                response = await self._civ_runtime._execute_civ_raw(first)
+            check_selection()
+            response = await self._civ_runtime._execute_civ_raw(first)
+            if response is None:
+                raise CommandError("VFO frequency readback unavailable")
+            operating = parse_frequency_response(response)
+            frequencies = []
+            for index, role in enumerate(roles):
+                response = await send(f"get_{role}_freq")
                 if response is None:
                     raise CommandError("VFO frequency readback unavailable")
-                operating = parse_frequency_response(response)
-                frequencies = []
-                for index, role in enumerate(roles):
-                    response = await send(f"get_{role}_freq")
-                    if response is None:
-                        raise CommandError("VFO frequency readback unavailable")
-                    response_selector, frequency = _parse_selected_freq_response(
-                        response
-                    )
-                    if response_selector != index:
-                        raise CommandError("direct VFO readback selector mismatch")
-                    frequencies.append(frequency)
-                check_selection()
-                matches = [
-                    index
-                    for index, frequency in enumerate(frequencies)
-                    if frequency == operating
-                ]
-                last_slot = self._civ_runtime._absolute_last_slot
-                if len(matches) == 1:
-                    active_selector = matches[0]
-                elif len(matches) == 2 and last_slot in {"A", "B"}:
-                    active_selector = int(last_slot == "B")
-                else:
-                    raise CommandError(
-                        "VFO selection is unknown; frequency write refused"
-                    )
-                selector = active_selector if selected else 1 - active_selector
+                response_selector, frequency = _parse_selected_freq_response(response)
+                if response_selector != index:
+                    raise CommandError("direct VFO readback selector mismatch")
+                frequencies.append(frequency)
+            check_selection()
+            matches = [
+                index
+                for index, frequency in enumerate(frequencies)
+                if frequency == operating
+            ]
+            last_slot = self._civ_runtime._absolute_last_slot
+            if len(matches) == 1:
+                active_selector = matches[0]
+            elif len(matches) == 2 and last_slot in {"A", "B"}:
+                active_selector = int(last_slot == "B")
+            else:
+                raise CommandError("VFO selection is unknown; frequency write refused")
+            selector = active_selector if selected else 1 - active_selector
             role = "selected" if selector == 0 else "unselected"
             is_current()
             try:
@@ -758,7 +801,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise CommandError("direct VFO readback selector mismatch")
             return readback
 
-        if absolute and self._commander is not None:
+        if self._commander is not None:
             readback = await self._commander.send(first, dispatch=transaction)
         else:
             readback = await transaction()
@@ -1268,8 +1311,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         norm_slot = self._normalize_vfo_slot(slot)
         slot_code = 0x00 if norm_slot == "A" else 0x01
         absolute = self._profile.operating_frequency_from_03
-        provider_generation = self._state_store.provider_generation
         if absolute:
+            provider_generation = self._state_store.provider_generation
             confirmed = True
             self._civ_runtime.reset_absolute_vfo_selection()
             self._state_cache.invalidate_freq()

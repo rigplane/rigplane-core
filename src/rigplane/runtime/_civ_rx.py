@@ -1470,7 +1470,7 @@ class CivRuntime:
             reply_timeout=reply_timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
-            pre_wire_only=pre_wire_only,
+            **({"pre_wire_only": True} if pre_wire_only else {}),
         )
 
     async def _send_civ_frame_now(
@@ -5017,7 +5017,7 @@ class CivRuntime:
                 civ_frame,
                 wait_response=wait_response,
                 is_current=is_current,
-                pre_wire_only=pre_wire_only,
+                **({"pre_wire_only": True} if pre_wire_only else {}),
                 reply_timeout=reply_timeout,
             )
 
@@ -5218,7 +5218,7 @@ class CivRuntime:
                 raise error
 
         def write_is_current() -> bool:
-            return current_error(pre_wire=True) is None
+            return current_error(pre_wire=pre_wire_only) is None
 
         guard = {"is_current": write_is_current} if is_current is not None else {}
 
