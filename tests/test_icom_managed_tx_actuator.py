@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,7 +17,7 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.commander import IcomCommander, Priority
 from rigplane.core.exceptions import ConnectionError, StaleBeforeWireError, TimeoutError
-from rigplane.core.tx_observation import TxStateReading
+from rigplane.core.tx_observation import TX_READ_DEADLINE_SECONDS, TxStateReading
 from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_effect_lane import (
     ManagedTxActuator,
@@ -32,7 +33,7 @@ from rigplane.runtime.managed_tx_state import (
     EffectToken,
 )
 from rigplane.runtime.radio import CoreRadio, IcomRadio
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from test_serial_civ_link import _FakeWriter, _cleanup_writes, _make_link
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -191,6 +192,9 @@ async def test_release_and_abort_operations_use_profile_bytes_at_strict_priority
             to_addr=CONTROLLER_ADDR, from_addr=radio._radio_addr, command=0xFB
         )
     )
+    radio.read_transmit_state = AsyncMock(
+        return_value=TxStateReading(value=False, verified_readback=True)
+    )
 
     def current() -> bool:
         return True
@@ -211,22 +215,30 @@ async def test_release_and_abort_operations_use_profile_bytes_at_strict_priority
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("answer", "expected"),
+    ("answer", "rx_readback", "expected"),
     [
-        (0xFB, ActuationResult.ACCEPTED),
-        (0xFA, ActuationResult.REJECTED),
-        (None, ActuationResult.UNCERTAIN),
+        (0xFB, False, ActuationResult.UNCERTAIN),
+        (0xFB, True, ActuationResult.ACCEPTED),
+        (0xFA, False, ActuationResult.REJECTED),
+        (None, False, ActuationResult.UNCERTAIN),
     ],
-    ids=["fb", "fa", "no-answer"],
+    ids=["fb-alone", "fb-with-rx", "fa", "no-answer"],
 )
-async def test_force_receive_settles_on_the_radio_answer(
-    answer: int | None, expected: ActuationResult
+async def test_force_receive_requires_rx_readback(
+    answer: int | None, rx_readback: bool, expected: ActuationResult
 ) -> None:
     link = _FakeSerialCivLink(ptt_off_answer=answer)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
     await radio.connect()
     try:
+        if rx_readback:
+            link.queue_response_on_send(
+                len(link.sent_frames) + 2,
+                build_civ_frame(
+                    CONTROLLER_ADDR, radio._radio_addr, 0x1C, sub=0, data=b"\x00"
+                ),
+            )
         result = await radio.actuate(
             _token(), ActuationOperation.FORCE_RECEIVE, is_current=lambda: True
         )
@@ -240,7 +252,7 @@ async def test_force_receive_settles_on_the_radio_answer(
         bytes(radio._commands.ptt_off(to_addr=radio._radio_addr)),
     ] + (
         [build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0)]
-        if answer is None
+        if answer != 0xFA
         else []
     )
 
@@ -249,6 +261,40 @@ async def _force_receive(radio: IcomRadio) -> ActuationResult:
     return await radio.actuate(
         _token(), ActuationOperation.FORCE_RECEIVE, is_current=lambda: True
     )
+
+
+@pytest.mark.parametrize(
+    ("answer", "ambiguous", "expected"),
+    [
+        (0xFB, False, ActuationResult.ACCEPTED),
+        (0xFB, True, ActuationResult.UNCERTAIN),
+        (0xFA, False, ActuationResult.REJECTED),
+        (0xFA, True, ActuationResult.UNCERTAIN),
+        (None, False, ActuationResult.UNCERTAIN),
+    ],
+    ids=["fb", "ambiguous-fb", "fa", "ambiguous-fa", "no-answer"],
+)
+async def test_force_receive_without_tx_state_read_keeps_ack_rule(
+    answer: int | None, ambiguous: bool, expected: ActuationResult
+) -> None:
+    radio = _profile_bound_radio()
+    radio._profile = replace(
+        radio._profile,
+        command_names=radio._profile.command_names - {"get_transceiver_status"},
+    )
+    radio._send_civ_raw = AsyncMock(
+        return_value=None
+        if answer is None
+        else CivFrame(
+            to_addr=CONTROLLER_ADDR, from_addr=radio._radio_addr, command=answer
+        )
+    )
+    radio.read_transmit_state = AsyncMock()
+    if ambiguous:
+        radio._civ_request_tracker.note_ack_unclaimed()
+
+    assert await _force_receive(radio) is expected
+    radio.read_transmit_state.assert_not_awaited()
 
 
 @pytest.mark.parametrize("error", [TimeoutError, StaleBeforeWireError])
@@ -278,49 +324,111 @@ async def test_pre_wire_release_failure_still_requires_verified_rx_readback(
 
 
 @pytest.mark.asyncio
-async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "scenario",
+    ["within-window", "past-window", "expired-sink", "raw-none", "two-timeouts"],
+)
+@pytest.mark.parametrize("verified_rx", [False, True], ids=["still-tx", "verified-rx"])
+async def test_late_write_fb_requires_verified_rx(
     monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+    scenario: str,
+    verified_rx: bool,
 ) -> None:
-    """MOR-2860: FB names no command, so an FB in the second unkey's window
-    may be the first one's late answer; one answer window later an FB counts
-    again.
-
-    MOR-5267: the timestamps that decide this (the timed-out unkey's
-    unclaimed-answer stamp and the next actuation's start) read one
-    ``VirtualClock`` scoped to the modules that stamp them, so a slow loop
-    cannot stretch the real time between the two unkeys past the answer
-    window before the second starts; the window's expiry before the third
-    unkey is a clock step, not a sleep.
-    """
+    from rigplane.backends import _icom_serial_base
     from rigplane.core import civ as civ_module
     from rigplane.runtime import _civ_rx, radio as radio_module
-    from rigplane.testing.timing import VirtualClock
 
-    clock = VirtualClock()
-    for module in (radio_module, civ_module, _civ_rx):
-        clock.scope_to(monkeypatch, module)
+    for module in (radio_module, civ_module, _civ_rx, _icom_serial_base):
+        virtual_clock.scope_to(monkeypatch, module)
+        # Keep sleeps on the same loop clock as wait()/wait_for().
+        monkeypatch.setattr(module, "asyncio", asyncio)
     link = _FakeSerialCivLink(ptt_off_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
+    runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
     radio._civ_get_timeout = 0.5
-    await radio.connect()
-    try:
-        results = [await _force_receive(radio)]
-        link.queue_response_on_send(
-            len(link.sent_frames) + 1,
-            build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFB),
+    window = radio._civ_get_timeout
+    runtime._ptt_ledger = civ_module.PttReplyLedger(
+        clock=virtual_clock, answer_window=window
+    )
+    addr = radio._radio_addr
+    unkey = radio._commands.ptt_off(to_addr=addr)
+    query = build_civ_frame(addr, CONTROLLER_ADDR, 0x1C, sub=0)
+    fb = build_civ_frame(CONTROLLER_ADDR, addr, 0xFB)
+    tx = build_civ_frame(CONTROLLER_ADDR, addr, 0x1C, sub=0, data=b"\x01")
+    rx = build_civ_frame(CONTROLLER_ADDR, addr, 0x1C, sub=0, data=b"\x00")
+    write = build_civ_frame(addr, CONTROLLER_ADDR, 0x0F, data=b"\x01")
+
+    async def release() -> ActuationResult:
+        task = asyncio.create_task(_force_receive(radio))
+        await virtual_clock.elapse(
+            2 * radio._civ_min_interval + window + TX_READ_DEADLINE_SECONDS
         )
-        results.append(await _force_receive(radio))
-        clock.advance(radio._civ_get_timeout + 0.1)
-        link.ptt_off_answer = 0xFB
-        results.append(await _force_receive(radio))
+        assert task.done()
+        return task.result()
+
+    try:
+        connecting = asyncio.create_task(radio.connect())
+        await virtual_clock.elapse(radio._civ_min_interval)
+        assert connecting.done()
+        connecting.result()
+        assert radio.connected
+
+        if scenario in ("within-window", "past-window"):
+            link.queue_response_on_send(len(link.sent_frames) + 2, tx)
+            assert await release() is ActuationResult.UNCERTAIN
+            assert link.sent_frames[-2:] == [unkey, query]
+        elif scenario == "expired-sink":
+            sent = asyncio.create_task(
+                runtime.execute_civ_raw(write, wait_response=False)
+            )
+            await virtual_clock.elapse(radio._civ_min_interval)
+            assert sent.done() and sent.result() is None
+            assert link.sent_frames[-1] == write
+            assert tracker.ack_sink_count == 1
+            virtual_clock.advance(2 * window)
+            assert tracker.expire_ack_sinks(answer_window=window) == 1
+        elif scenario == "raw-none":
+            sent_raw = asyncio.create_task(
+                runtime.execute_civ_transaction(write, expect="none")
+            )
+            await virtual_clock.elapse(radio._civ_min_interval)
+            assert sent_raw.done() and sent_raw.result().status == "sent"
+            assert link.sent_frames[-1] == write
+        else:
+            for payload in (b"\x01", b"\x00"):
+                command = build_civ_frame(addr, CONTROLLER_ADDR, 0x0F, data=payload)
+                pending = asyncio.create_task(
+                    runtime.execute_civ_transaction(command, expect="ack")
+                )
+                await virtual_clock.elapse(radio._civ_min_interval + window)
+                assert pending.done()
+                with pytest.raises(asyncio.TimeoutError):
+                    pending.result()
+                assert link.sent_frames[-1] == command
+            # A's late FB arrives with nobody waiting. B's FB is still in flight.
+            await runtime._route_civ_frame(
+                parse_civ_frame(fb), generation=radio._civ_epoch
+            )
+            assert tracker.snapshot_stats()["ack_orphans"] == 1
+
+        unclaimed = tracker.ack_unclaimed_at
+        assert unclaimed is not None
+        if scenario != "within-window":
+            virtual_clock.advance(2 * window)
+        age = virtual_clock() - unclaimed
+        assert (age > window) == (scenario != "within-window")
+        assert tracker.ack_sink_count == 0
+        before = len(link.sent_frames)
+        link.queue_response_on_send(before + 1, fb)
+        link.queue_response_on_send(before + 2, rx if verified_rx else tx)
+        assert await release() is (
+            ActuationResult.ACCEPTED if verified_rx else ActuationResult.UNCERTAIN
+        )
+        assert link.sent_frames[before:] == [unkey, query]
     finally:
         await radio.disconnect()
-
-    assert results == [
-        ActuationResult.UNCERTAIN,
-        ActuationResult.UNCERTAIN,
-        ActuationResult.ACCEPTED,
-    ]
 
 
 @pytest.mark.asyncio
@@ -346,20 +454,16 @@ async def test_an_unkey_after_a_dropped_write_sink_stays_uncertain() -> None:
 
 @pytest.mark.asyncio
 async def test_an_unkey_after_an_expired_read_sink_is_confirmed_by_its_fb() -> None:
-    """MOR-4384: an expired READ sink leaves the unkey's FB unambiguous.
-
-    A read is never answered with FB, so a background read whose answer
-    window closed unanswered (a poll lost while the link dropped) cannot
-    own the FB in the unkey's window: the release is confirmed, not left
-    uncertain. Only an unanswered WRITE makes that FB ambiguous (the case
-    above). Under the TX fault matrix's silent drop, dozens of poll reads
-    expire at once; flagging each one kept every release uncertain.
-    """
+    """MOR-4384: an expired read sink leaves FB unambiguous on the ACK path."""
     link = _FakeSerialCivLink()
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
     await radio.connect()
     try:
+        radio._profile = replace(
+            radio._profile,
+            command_names=radio._profile.command_names - {"get_transceiver_status"},
+        )
         tracker = radio._civ_request_tracker
         key = CivRequestKey(command=0x15, sub=0x02)
         sink = tracker.register_ack(wait=False, response_key=key, refused_read=key)
@@ -776,7 +880,6 @@ async def release_radio(request, monkeypatch):
 async def test_two_read_release_matrix(
     release_radio, monkeypatch, case, prior, answer, expected
 ):
-    from dataclasses import replace
     from _helpers import wrap_civ_in_udp
     from tx_observation_fakes import civ_transmit_state_reply
     from rigplane.core.civ import PttReplyLedger
@@ -911,7 +1014,7 @@ async def test_two_read_release_matrix(
         if answer == "settle":
             assert ledger.orphan_count == 1
             assert (await radio.read_transmit_state()).failure == "not-quiescent"
-        no_read = blocked or case in ("clean-fb", "clean-fa", "unsupported-read")
+        no_read = blocked or case in ("clean-fa", "unsupported-read")
         assert script["reads"] - before == (
             0 if no_read else 1 + (answer == "concurrent")
         )

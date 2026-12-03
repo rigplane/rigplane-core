@@ -4671,24 +4671,30 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             reply = None
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
-        if acknowledged is None or (
+        ambiguous = (
             unclaimed is not None and unclaimed >= started - self._civ_get_timeout
-        ):
-            if self._profile.supports_command("get_transceiver_status"):
-                try:
-                    reading = await self.read_transmit_state(
-                        priority=Priority.FORCE_RELEASE, is_current=is_current
-                    )
-                    if (
-                        reading.verified_readback
-                        and reading.value is False
-                        and reading.failure is None
-                    ):
-                        return ActuationResult.ACCEPTED
-                except Exception as exc:
-                    logger.debug("PTT release readback failed: %s", type(exc).__name__)
-            return ActuationResult.UNCERTAIN
-        return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
+        )
+        if acknowledged is False and not ambiguous:
+            return ActuationResult.REJECTED
+        if not self._profile.supports_command("get_transceiver_status"):
+            return (
+                ActuationResult.ACCEPTED
+                if acknowledged is True and not ambiguous
+                else ActuationResult.UNCERTAIN
+            )
+        try:
+            reading = await self.read_transmit_state(
+                priority=Priority.FORCE_RELEASE, is_current=is_current
+            )
+            if (
+                reading.verified_readback
+                and reading.value is False
+                and reading.failure is None
+            ):
+                return ActuationResult.ACCEPTED
+        except Exception as exc:
+            logger.debug("PTT release readback failed: %s", type(exc).__name__)
+        return ActuationResult.UNCERTAIN
 
     async def read_transmit_state(
         self,

@@ -18,7 +18,9 @@ from integration.test_tx_under_fault_matrix import (
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.runtime import radio as radio_module
 from rigplane.runtime._civ_rx import _PttReadContext
+from rigplane.runtime.managed_tx_state import ActuationOperation, ActuationResult
 from rigplane.runtime.radio import CoreRadio
+from rigplane.testing.timing import await_until
 
 pytestmark = pytest.mark.mock_integration
 
@@ -72,6 +74,21 @@ async def api(tmp_path, monkeypatch):
         def scripted(cmd, payload, sender):
             response = dispatch(cmd, payload, sender)
             owner = pending.popleft() if cmd == 0x1C and payload == b"\x00" else None
+            if script["case"] == "delayed-write-fb":
+                if cmd == 0x0F and payload == b"\x01":
+                    script["late_fb"] = response
+                    script["write_answer_held"].set()
+                    return None
+                if cmd == 0x1C and payload == b"\x00\x00":
+                    off_sent.set()
+                    return script.pop("late_fb", None)
+                if cmd == 0x1C and payload == b"\x00" and script["b"] is not None:
+                    if isinstance(owner, _PttReadContext):
+                        script["readback"] = response
+                        read_sent.set()
+                    else:
+                        script["held"].append(response)
+                    return None
             if script["armed"] and cmd == 0x1C:
                 if payload == b"\x00\x00":
                     off_sent.set()
@@ -208,3 +225,73 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
         1 if case == "earlier-silent-read" else 2
     )
     assert any(not on for _, on in stack.sim.ptt_set_writes)
+
+
+async def test_delayed_write_fb_cannot_clear_release_before_rx_readback(
+    api, monkeypatch
+):
+    stack, client, script, read_sent, off_sent = api
+    radio, authority = stack.radio, stack.composition.authority
+    runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
+    assert await client.key("first")
+    await _wait_ptt(stack.sim, True, 1)
+    script["case"] = "delayed-write-fb"
+    write_answer_held = script["write_answer_held"] = asyncio.Event()
+    await runtime.execute_civ_transaction(
+        build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x0F, data=b"\x01"),
+        expect="none",
+    )
+    await await_until(
+        write_answer_held.is_set,
+        timeout=1,
+        description="the held late FB of the no-wait write",
+    )
+    assert parse_civ_frame(script["late_fb"]).command == 0xFB
+    stamp = tracker.ack_unclaimed_at
+    assert stamp is not None
+    # Model delivery after the ambiguity window without delaying the real API.
+    aged_stamp = stamp - 2 * radio._civ_get_timeout
+    monkeypatch.setattr(tracker, "_ack_unclaimed_at", aged_stamp)
+
+    def wake_on_release_settlement():
+        last = authority.snapshot_nowait().state.last_actuation
+        if last is not None and last.operation is ActuationOperation.FORCE_RECEIVE:
+            read_sent.set()
+
+    unsubscribe = authority.subscribe_changes(wake_on_release_settlement)
+    try:
+        assert (await client.command("unkey", "ptt_off")).get("ok") is True
+        await await_until(
+            off_sent.is_set, timeout=1, description="the unkey frame on the wire"
+        )
+        # Wake on a held readback or an early settlement on the bare FB.
+        await await_until(
+            read_sent.is_set,
+            timeout=1,
+            description="the release readback or its settlement",
+        )
+        state = authority.snapshot_nowait().state
+        assert state.release_required and state.pending_effect is not None
+        assert tracker.ack_unclaimed_at == aged_stamp
+        assert stack.sim.ptt_on is False
+
+        readback = parse_civ_frame(script["readback"])
+        assert readback.data == b"\x00"
+        read_sent.clear()
+        script["case"] = None
+        await runtime._route_civ_frame(readback, generation=radio._civ_epoch)
+        for reply in script["held"]:
+            await runtime._route_civ_frame(
+                parse_civ_frame(reply), generation=radio._civ_epoch
+            )
+        assert script["b"].answered_by is readback
+        await await_until(
+            read_sent.is_set,
+            timeout=1,
+            description="the release readback or its settlement",
+        )
+        state = authority.snapshot_nowait().state
+        assert not state.release_required
+        assert state.last_actuation.result is ActuationResult.ACCEPTED
+    finally:
+        unsubscribe()
