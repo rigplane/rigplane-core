@@ -1,0 +1,45 @@
+"""Shared wait for a real RX heartbeat in audio repair tests (MOR-5258).
+
+The first queued RX packet can be PLC concealment filler
+(``concealed=True`` from ``_RxPlayoutBuffer._conceal``): subscribers
+receive it, but ``AudioBus._on_opus_packet`` never stamps
+``last_rx_frame_monotonic`` for it. Tests that read the heartbeat right
+after the first ``sub.get`` therefore race filler against ingress.
+This helper waits for the delivery event itself. Call it while RX is
+healthy — before killing UDP, stopping RX, or suppressing frames —
+because after that point no real frame can stamp a fresh heartbeat.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rigplane.testing.timing import await_until
+
+_RX_HEARTBEAT_TIMEOUT_S = 10.0
+
+
+async def await_rx_heartbeat(
+    bus: Any,
+    *,
+    baseline: float | None = None,
+    timeout: float = _RX_HEARTBEAT_TIMEOUT_S,
+) -> float:
+    """Wait for a real (non-concealment) frame to stamp ``bus``.
+
+    With ``baseline``, waits until the stamp advances past it, so a
+    stale heartbeat from a spent episode is not accepted when the
+    first post-rebuild packet is concealment filler.
+    """
+    await await_until(
+        lambda: (
+            bus.last_rx_frame_monotonic is not None
+            and (baseline is None or bus.last_rx_frame_monotonic > baseline)
+        ),
+        timeout=timeout,
+        description="a real RX frame stamping the bus heartbeat",
+    )
+    heartbeat = bus.last_rx_frame_monotonic
+    assert heartbeat is not None
+    assert baseline is None or heartbeat > baseline
+    return heartbeat
