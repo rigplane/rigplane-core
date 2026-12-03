@@ -79,7 +79,7 @@ env:
   # down are literal; the pins in .github/scripts/quick-path-filters.test.py
   # tie each list to its constant, and the quick-v2 observer pins the leg
   # names they produce.
-  QUICK_PYTHON_SHARDS: "4"
+  QUICK_PYTHON_SHARDS: "7"
   QUICK_FRONTEND_E2E_LEGS: "visual guards journey-1 journey-2 journey-3"
   # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
   # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
@@ -698,7 +698,7 @@ jobs:
   # the same PYTHONPATH the worker diagnostics ride). Only the core route
   # selects it: a ci-only change still runs quick-python's control tests but
   # not the suite, and the web subset stays in quick-python. Deliberately no
-  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(4)`,
+  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(7)`,
   # and a job-level skip collapses the matrix to ONE entry named
   # `quick-python-tests`; the quick-v2 observer accepts both shapes.
   quick-python-tests:
@@ -728,7 +728,7 @@ jobs:
       matrix:
         # Pinned equal to env.QUICK_PYTHON_SHARDS by
         # quick-path-filters.test.py.
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
