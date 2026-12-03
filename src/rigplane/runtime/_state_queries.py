@@ -6,6 +6,8 @@ optional cmd29 receiver route distinct.
 
 from __future__ import annotations
 
+from .callable_support import _absolute_vfo_frequency_readback
+
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 
@@ -282,7 +284,7 @@ def acquisition_query_resolver_for_profile(
 
     def resolve_freq_mode(path: FieldPath, receiver: int) -> AcquisitionQuery | None:
         slot = None if path.slot is None else path.slot.value
-        if profile.operating_frequency_from_03 and path.name == "freq_hz":
+        if _absolute_vfo_frequency_readback(profile) and path.name == "freq_hz":
             if slot in {"active", None}:
                 return from_getter("get_freq")
             if slot in {"A", "B"}:
@@ -290,7 +292,7 @@ def acquisition_query_resolver_for_profile(
                     "get_selected_freq" if slot == "A" else "get_unselected_freq"
                 )
             return None
-        if profile.operating_frequency_from_03 and slot == "unselected":
+        if _absolute_vfo_frequency_readback(profile) and slot == "unselected":
             return None
         if slot in {"A", "B"} or (slot == "unselected" and receiver != 0):
             return None

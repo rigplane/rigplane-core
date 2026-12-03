@@ -119,6 +119,7 @@ from ..core.tx_target import (
 )
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
+from ..runtime.callable_support import _absolute_vfo_frequency_readback
 from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
@@ -614,15 +615,21 @@ class RadioPoller:
         self._fast_interval: float = (
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
-        if (
-            self._profile.vfo_readback == "selected_unselected"
-            and not self._profile.operating_frequency_from_03
-        ):
+        if self._profile.vfo_readback == "selected_unselected":
             retention_age, coherence_window = self._relative_vfo_retention_policy()
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
                 max_age=retention_age,
-                coherence_window=coherence_window,
+                coherence_window=(
+                    retention_age
+                    if _absolute_vfo_frequency_readback(self._profile)
+                    else coherence_window
+                ),
+                resolve=(
+                    self._radio._civ_runtime.resolve_absolute_vfo_observations
+                    if _absolute_vfo_frequency_readback(self._profile)
+                    else None
+                ),
             )
         if self._acquisition_executor is None:
             raw_executor = getattr(radio, "__dict__", {}).get("_acquisition_executor")
@@ -1475,7 +1482,7 @@ class RadioPoller:
                 *(
                     path
                     for path in (FieldPath.active(receiver_id, "freq_mode", "mode"),)
-                    if self._profile.operating_frequency_from_03
+                    if _absolute_vfo_frequency_readback(self._profile)
                     and self._requestable(scheduler, path)
                 ),
             )
@@ -3830,10 +3837,6 @@ class RadioPoller:
                 self._state_store.snapshot().generated_at_monotonic
             )
         self._vfo_binding_generation += 1
-        if self._profile.operating_frequency_from_03:
-            self._radio._civ_runtime.reset_absolute_vfo_selection(
-                invalidate_frequency=False
-            )
         relative_reset = self._state_store.reset_relative_vfo_retention(
             generation=self._provider_generation()
         )
@@ -3851,7 +3854,7 @@ class RadioPoller:
             )
             if (
                 self._profile.vfo_readback == "selected_unselected"
-                and not self._profile.operating_frequency_from_03
+                and not _absolute_vfo_frequency_readback(self._profile)
             ):
                 paths.extend(
                     FieldPath.active(receiver_id, "freq_mode", name)
@@ -3916,7 +3919,7 @@ class RadioPoller:
         """
         if (
             self._profile.vfo_readback != "selected_unselected"
-            or self._profile.operating_frequency_from_03
+            or _absolute_vfo_frequency_readback(self._profile)
         ):
             return UnknownTxTarget(reason="unsupported")
 
@@ -4111,7 +4114,7 @@ class RadioPoller:
             if self._radio_state is not None:
                 self._radio_state.receiver(active_name).active_slot = slot
 
-            if self._profile.operating_frequency_from_03:
+            if _absolute_vfo_frequency_readback(self._profile):
                 await self._radio.get_freq(receiver=receiver)
                 if (
                     generation != self._vfo_binding_generation

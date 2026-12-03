@@ -105,6 +105,7 @@ from rigplane.core.types import (
 from rigplane.runtime.scope_session import ScopeSession, ScopeSetting
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
+from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
@@ -744,9 +745,14 @@ class CivRuntime:
 
     def __init__(self, host: "CivRuntimeHost") -> None:
         self._host = host
-        self._absolute_frequency_pending: dict[FieldPath, Observation] = {}
-        self._absolute_frequency_generation: int | None = None
-        self._absolute_last_slot: str | None = None
+        if _absolute_vfo_frequency_readback(host._profile):
+            policy = host._profile.state_acquisition.default_policy
+            host._state_store.configure_relative_vfo_retention(
+                generation=host._state_store.provider_generation,
+                max_age=policy.freshness_ttl_seconds,
+                coherence_window=policy.freshness_ttl_seconds,
+                resolve=self.resolve_absolute_vfo_observations,
+            )
         self.reply_health = SerialLinkHealth()
         self._ptt_ledger: PttReplyLedger | None = None
         self._ptt_reply_packets: dict[bytes, float] = {}
@@ -1457,10 +1463,8 @@ class CivRuntime:
         reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
-        pre_wire_only: bool = False,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response (public API)."""
-        wire_options: dict[str, Any] = {"pre_wire_only": True} if pre_wire_only else {}
         return await self._send_civ_raw(
             civ_frame,
             priority=priority,
@@ -1471,7 +1475,6 @@ class CivRuntime:
             reply_timeout=reply_timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
-            **wire_options,
         )
 
     async def _send_civ_frame_now(
@@ -2670,29 +2673,6 @@ class CivRuntime:
             )
             for observation in observations
         )
-        if self._host._profile.operating_frequency_from_03 and frame.command in (
-            0x00,
-            0x03,
-            0x25,
-        ):
-            self._apply_absolute_frequency_observations(
-                observations, generation=store_provider_generation
-            )
-            return
-
-        if self._host._profile.operating_frequency_from_03:
-            expanded = []
-            for observation in observations:
-                if observation.path.name in {"mode", "filter_num", "data_mode"}:
-                    expanded.extend(
-                        self._host._state_store._with_bound_relative_vfo_aliases(
-                            (observation,)
-                        )
-                    )
-                else:
-                    expanded.append(observation)
-            observations = tuple(expanded)
-
         fallback = self._selected_read_fallback()
         if fallback is not None and observations:
             # MOR-5004: label which plain read answered, replies only.
@@ -2703,6 +2683,10 @@ class CivRuntime:
             and getattr(self._host._profile, "vfo_readback", "none")
             == "selected_unselected"
         ):
+            if _absolute_vfo_frequency_readback(self._host._profile):
+                for item in observations:
+                    if item.path == FieldPath.active("0", "freq_mode", "freq_hz"):
+                        self._host._radio_state.main.freq = item.value
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,
                 generation=store_provider_generation,
@@ -2776,30 +2760,15 @@ class CivRuntime:
                     exc_info=True,
                 )
 
-    def reset_absolute_vfo_selection(
-        self, *, slot: str | None = None, invalidate_frequency: bool = True
-    ) -> None:
-        self._absolute_frequency_pending.clear()
-        self._absolute_frequency_generation = (
-            self._host._state_store.provider_generation
+    def reset_absolute_vfo_selection(self) -> None:
+        store = self._host._state_store
+        changeset = store.reset_relative_vfo_retention(
+            generation=store.provider_generation
         )
-        self._absolute_last_slot = slot
-        paths = [
-            FieldPath.active_slot("0"),
-            FieldPath.unselected("0", "freq_mode", "freq_hz"),
-        ]
-        if invalidate_frequency:
-            paths.extend(
-                FieldPath.active("0", "freq_mode", name)
-                for name in (
-                    "freq_hz",
-                    "mode",
-                    "filter_num",
-                    "filter_width",
-                    "data_mode",
-                )
-            )
-        changeset = self._host._state_store.discard(paths)
+        store.discard(
+            FieldPath.active("0", "freq_mode", name)
+            for name in ("freq_hz", "mode", "filter_num", "filter_width", "data_mode")
+        )
         self._notify_state_store_changed(changeset)
 
     def resolve_absolute_vfo_slot(self, operating: int, a: int, b: int) -> str | None:
@@ -2808,111 +2777,33 @@ class CivRuntime:
         ]
         if len(matches) == 1:
             return matches[0]
-        return self._absolute_last_slot if len(matches) == 2 else None
+        return self._host._state_store.retained_vfo_slot if len(matches) == 2 else None
 
-    def _apply_absolute_frequency_observations(
-        self, observations: tuple[Observation, ...], *, generation: int
-    ) -> None:
-        store = self._host._state_store
-        if generation != store.provider_generation:
-            return
-        if self._absolute_frequency_generation != generation:
-            self.reset_absolute_vfo_selection(invalidate_frequency=False)
-        active = FieldPath.active("0", "freq_mode", "freq_hz")
-        slots = tuple(
-            FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz") for slot in ("A", "B")
+    def resolve_absolute_vfo_observations(
+        self, samples: tuple[Observation, ...]
+    ) -> tuple[Observation, ...]:
+        by_path = {item.path: item for item in samples}
+        operating = by_path[FieldPath.active("0", "freq_mode", "freq_hz")]
+        a, b = (
+            by_path[FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")]
+            for slot in ("A", "B")
         )
-        for observation in observations:
-            if observation.path not in (active, *slots):
-                continue
-            try:
-                previous = store.field(observation.path)
-                changed = previous.value != observation.value
-            except KeyError:
-                changed = False
-            invalidated = None
-            if changed:
-                if observation.path in self._absolute_frequency_pending:
-                    self._absolute_frequency_pending.clear()
-                invalidated = store.discard(
-                    (
-                        FieldPath.active_slot("0"),
-                        FieldPath.unselected("0", "freq_mode", "freq_hz"),
-                    )
-                )
-            self._absolute_frequency_pending[observation.path] = observation
-            if observation.path == active:
-                self._host._radio_state.main.freq = observation.value
-            changeset = store.apply_relative_vfo_observations(
-                store._with_bound_relative_vfo_aliases((observation,)),
-                generation=generation,
-            )
-            if invalidated is not None:
-                self._notify_state_store_changed(invalidated)
-            self._record_scheduler_result_for_observation(observation, changeset)
-            self._notify_state_store_changed(changeset)
-        pending = self._absolute_frequency_pending
-        if not all(path in pending for path in (active, *slots)):
-            return
-        samples = tuple(pending[path] for path in (active, *slots))
-        now = max(item.timestamp_monotonic for item in samples)
-        if any(
-            item.max_age is not None and now - item.timestamp_monotonic > item.max_age
-            for item in samples
-        ):
-            self._absolute_frequency_pending = {
-                item.path: item
-                for item in samples
-                if item.max_age is None
-                or now - item.timestamp_monotonic <= item.max_age
-            }
-            return
-        operating, a, b = samples
         selected = self.resolve_absolute_vfo_slot(operating.value, a.value, b.value)
         if selected is None:
-            changeset = store.discard(
-                (
-                    FieldPath.active_slot("0"),
-                    FieldPath.unselected("0", "freq_mode", "freq_hz"),
-                )
-            )
-            self._notify_state_store_changed(changeset)
-            return
-        self._absolute_last_slot = selected
+            return ()
         main = self._host._radio_state.main
         main.vfo_a = _replace_dataclass(main.vfo_a, freq_hz=a.value)
         main.vfo_b = _replace_dataclass(main.vfo_b, freq_hz=b.value)
         main.active_slot = selected
-        other = b if selected == "A" else a
-        expiry = min(
-            (
-                item.timestamp_monotonic + item.max_age
-                for item in samples
-                if item.max_age is not None
+        return (
+            _replace_dataclass(
+                operating, path=FieldPath.active_slot("0"), value=selected
             ),
-            default=now + 5.0,
+            _replace_dataclass(
+                b if selected == "A" else a,
+                path=FieldPath.unselected("0", "freq_mode", "freq_hz"),
+            ),
         )
-        binding = _replace_dataclass(
-            operating,
-            path=FieldPath.active_slot("0"),
-            value=selected,
-            max_age=expiry - operating.timestamp_monotonic,
-        )
-        self._notify_state_store_changed(store.apply(binding))
-        relative = tuple(
-            _replace_dataclass(item, max_age=expiry - item.timestamp_monotonic)
-            for item in (
-                operating,
-                _replace_dataclass(
-                    other, path=FieldPath.unselected("0", "freq_mode", "freq_hz")
-                ),
-            )
-        )
-        changeset = store.apply_relative_vfo_observations(
-            store._with_bound_relative_vfo_aliases(relative), generation=generation
-        )
-        self._record_scheduler_results_for_changeset(changeset)
-        self._notify_state_store_changed(changeset)
 
     def _inferred_power_on_due(self, *, generation: int) -> bool:
         """Whether this answer must re-stamp the liveness-inferred ``power_on``.
@@ -3241,6 +3132,7 @@ class CivRuntime:
             frame.command in (0x25, 0x26)
             and getattr(self._host._profile, "vfo_readback", "none")
             == "selected_unselected"
+            and not _absolute_vfo_frequency_readback(self._host._profile)
             and getattr(self._host, "_relative_vfo_observations_suspended", False)
             is True
         ):
@@ -3308,7 +3200,7 @@ class CivRuntime:
                         )
                     )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
-            if self._host._profile.operating_frequency_from_03:
+            if _absolute_vfo_frequency_readback(self._host._profile):
                 slot = "B" if frame.data[0] else "A"
                 return (
                     self._observation(
@@ -3339,7 +3231,10 @@ class CivRuntime:
                 )
             )
         elif frame.command == 0x26 and len(frame.data) >= 2 and frame.data[0] in (0, 1):
-            if self._host._profile.operating_frequency_from_03 and frame.data[0] == 1:
+            if (
+                _absolute_vfo_frequency_readback(self._host._profile)
+                and frame.data[0] == 1
+            ):
                 return ()
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
@@ -3972,7 +3867,7 @@ class CivRuntime:
         if frame.receiver is not None or store is None:
             return active
         profile = self._host._profile
-        if profile.operating_frequency_from_03:
+        if _absolute_vfo_frequency_readback(profile):
             return active
         if not _relative_vfo_routing_available(
             profile, profile.command_map, ("get_selected_freq", "get_unselected_freq")
@@ -4494,7 +4389,7 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
-            if self._host._profile.operating_frequency_from_03:
+            if _absolute_vfo_frequency_readback(self._host._profile):
                 return
             rcvr_byte = frame.data[0]
             if (
@@ -5016,7 +4911,6 @@ class CivRuntime:
         reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
-        pre_wire_only: bool = False,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
         if self._host._civ_transport is None or not self._host._connected:
@@ -5049,14 +4943,10 @@ class CivRuntime:
         self._ensure_civ_runtime()
 
         async def dispatch() -> CivFrame | None:
-            wire_options: dict[str, Any] = (
-                {"pre_wire_only": True} if pre_wire_only else {}
-            )
             return await self._execute_civ_raw(
                 civ_frame,
                 wait_response=wait_response,
                 is_current=is_current,
-                **wire_options,
                 reply_timeout=reply_timeout,
             )
 
@@ -5075,11 +4965,7 @@ class CivRuntime:
             timeout=timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
-            **(
-                {"dispatch": dispatch}
-                if reply_timeout is not None or pre_wire_only
-                else {}
-            ),
+            **({"dispatch": dispatch} if reply_timeout is not None else {}),
         )
 
     @staticmethod

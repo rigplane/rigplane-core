@@ -7,6 +7,7 @@ derived from those two sources rather than declared directly by a profile.
 
 from __future__ import annotations
 
+
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -37,6 +38,24 @@ from rigplane.commands import (
     stop_cw,
 )
 from rigplane.profiles import RadioProfile, selector_one_is_sub
+
+from rigplane.core.state_pipeline_contracts import FieldPath
+
+
+def _absolute_vfo_frequency_readback(profile: RadioProfile) -> bool:
+    acquisition = profile.state_acquisition
+    return (
+        profile.protocol_type == "civ"
+        and profile.vfo_scheme == "ab"
+        and acquisition is not None
+        and all(
+            acquisition.capability_for(
+                FieldPath.vfo_slot("main", slot, "freq_mode", "freq_hz")
+            ).can_poll
+            for slot in ("A", "B")
+        )
+    )
+
 
 CommandBuilder: TypeAlias = Callable[..., object]
 
@@ -259,7 +278,7 @@ def _relation_supported(
         return bool(profile.supports_capability(relation.capability))
     if isinstance(relation, RelativeVfoCommands):
         if (
-            profile.operating_frequency_from_03
+            _absolute_vfo_frequency_readback(profile)
             and relation.operation != "write_relative_vfo_frequency"
         ):
             return False

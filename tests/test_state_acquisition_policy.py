@@ -2466,9 +2466,11 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
 def _declared_tx_target_source(profile: Any) -> str | None:
     """Name the mechanism that produces ``global.tx_state.tx_target``, if any."""
 
+    from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
+
     if (
         profile.vfo_readback == "selected_unselected"
-        and not profile.operating_frequency_from_03
+        and not _absolute_vfo_frequency_readback(profile)
     ):
         return "RadioPoller selected/unselected derivation (MOR-1496)"
     acquisition = profile.state_acquisition

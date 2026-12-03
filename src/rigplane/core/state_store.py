@@ -246,6 +246,8 @@ class _RelativeVfoRetention:
     coherence_window: float
     pending: dict[FieldPath, Observation]
     expires_at: float | None = None
+    resolve: Callable[[tuple[Observation, ...]], tuple[Observation, ...]] | None = None
+    last_slot: str | None = None
 
 
 class FreshnessClock:
@@ -353,6 +355,9 @@ class StateStore:
         retention = self._relative_vfo_retention
         if retention is not None:
             retention.pending.clear()
+            if retention.resolve is not None:
+                retention.generation = self._provider_generation
+            retention.last_slot = None
             retention.expires_at = None
         removed = tuple(
             FieldChange(path=path, previous=_copy_value(entry.value), current=None)
@@ -456,6 +461,11 @@ class StateStore:
         ):
             return self._empty_changeset(timestamp=observation.timestamp_monotonic)
 
+        retention = self._relative_vfo_retention
+        if retention is not None and observation.path == FieldPath.active_slot("0"):
+            retention.last_slot = (
+                observation.value if observation.value in {"A", "B"} else None
+            )
         self._observation_seq += 1
         previous_freshness = (
             FreshnessState.UNKNOWN
@@ -533,13 +543,13 @@ class StateStore:
         generation: int,
         max_age: float,
         coherence_window: float,
+        resolve: Callable[[tuple[Observation, ...]], tuple[Observation, ...]]
+        | None = None,
     ) -> None:
-        """Enable generation-scoped retention for Selected/Unselected tuples.
+        """Retain coherent VFO tuples, optionally resolved from absolute samples.
 
-        A complete frequency+mode base is required before relative fields enter
-        the canonical store. After that bootstrap, each same-generation leaf is
-        authoritative immediately; a complete coherent mandatory refresh is
-        required only to advance the common finite expiry deadline.
+        A resolver receives operating/A/B frequency samples. These samples publish
+        immediately; identity and aliases require the complete coherent sample set.
         """
 
         if generation < 0 or max_age <= 0 or coherence_window <= 0:
@@ -549,6 +559,20 @@ class StateStore:
             for builder in (FieldPath.active, FieldPath.unselected)
             for name in ("freq_hz", "mode", "filter_num", "data_mode")
         )
+        required_paths = frozenset(
+            path for path in paths if path.name in {"freq_hz", "mode"}
+        )
+        if resolve is not None:
+            required_paths = frozenset(
+                (
+                    FieldPath.active("0", "freq_mode", "freq_hz"),
+                    *(
+                        FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")
+                        for slot in ("A", "B")
+                    ),
+                )
+            )
+            paths |= required_paths | {FieldPath.active_slot("0")}
         now = self._freshness_clock.now()
         existing = tuple(
             Observation(
@@ -572,15 +596,19 @@ class StateStore:
         self.discard(paths)
         self._relative_vfo_retention = _RelativeVfoRetention(
             generation=generation,
-            required_paths=frozenset(
-                path for path in paths if path.name in {"freq_hz", "mode"}
-            ),
+            required_paths=required_paths,
             paths=paths,
             max_age=float(max_age),
             coherence_window=float(coherence_window),
             pending={},
+            resolve=resolve,
         )
         self.apply_relative_vfo_observations(existing, generation=generation)
+
+    @property
+    def retained_vfo_slot(self) -> str | None:
+        retention = self._relative_vfo_retention
+        return None if retention is None else retention.last_slot
 
     def reset_relative_vfo_retention(self, *, generation: int) -> ChangeSet:
         """Clear all relative VFO proof and start one empty provider generation."""
@@ -589,6 +617,7 @@ class StateStore:
         if retention is None:
             return self._empty_changeset()
         retention.generation = generation
+        retention.last_slot = None
         retention.pending.clear()
         retention.expires_at = None
         return self.discard(self._relative_vfo_session_paths(retention))
@@ -647,6 +676,31 @@ class StateStore:
             changesets.append(self.reset_relative_vfo_retention(generation=generation))
             return self._merge_changesets(changesets)
 
+        if retention.resolve is not None:
+            for item in relative:
+                entry = self._entries.get(item.path)
+                if (
+                    item.path in retention.required_paths
+                    and entry is not None
+                    and entry.value != item.value
+                ):
+                    if item.path in retention.pending:
+                        retention.pending.clear()
+                    retention.expires_at = None
+                    changesets.append(
+                        self.discard(
+                            (
+                                FieldPath.active_slot("0"),
+                                FieldPath.unselected("0", "freq_mode", "freq_hz"),
+                            )
+                        )
+                    )
+            changesets.append(
+                self._apply_observation_batch(
+                    self._with_bound_relative_vfo_aliases(relative)
+                )
+            )
+
         for observation in relative:
             previous = retention.pending.get(observation.path)
             if previous is None or not self._strictly_older_than_observation(
@@ -664,6 +718,23 @@ class StateStore:
             len(required_times) == len(retention.required_paths)
             and max(required_times) - min(required_times) <= retention.coherence_window
         )
+        if retention.resolve is not None:
+            if not complete:
+                return self._merge_changesets(changesets)
+            resolved = retention.resolve(tuple(retention.pending.values()))
+            if not resolved:
+                changesets.append(
+                    self.discard(
+                        (
+                            FieldPath.active_slot("0"),
+                            FieldPath.unselected("0", "freq_mode", "freq_hz"),
+                        )
+                    )
+                )
+                return self._merge_changesets(changesets)
+            retention.pending.update((item.path, item) for item in resolved)
+            relative = (*relative, *resolved)
+
         if retention.expires_at is None:
             if not complete:
                 return self._merge_changesets(changesets)
@@ -678,7 +749,8 @@ class StateStore:
                 if abs(complete_at - item.timestamp_monotonic)
                 <= retention.coherence_window
             )
-            changesets.append(self.discard(retention.paths))
+            if retention.resolve is None:
+                changesets.append(self.discard(retention.paths))
             changesets.append(
                 self._apply_observation_batch(
                     self._with_bound_relative_vfo_aliases(committed)
@@ -715,7 +787,8 @@ class StateStore:
                     )
                     self._entry_changed(alias_entry)
 
-        retention.pending.clear()
+        if retention.resolve is None:
+            retention.pending.clear()
         return self._merge_changesets(changesets)
 
     def _relative_vfo_session_paths(
@@ -739,7 +812,10 @@ class StateStore:
                 ),
             )
         }
-        return retention.paths | frozenset(identity)
+        paths = retention.paths | frozenset(identity)
+        if retention.resolve is not None:
+            paths -= {FieldPath.active("0", "freq_mode", "freq_hz")}
+        return paths
 
     def _bound_relative_vfo_alias_path(
         self,

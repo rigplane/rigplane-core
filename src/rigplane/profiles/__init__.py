@@ -560,7 +560,6 @@ class RadioProfile:
     # How provider readbacks identify VFO state. ``selected_unselected``
     # exposes relative radio facts without claiming absolute A/B identity.
     vfo_readback: str = "none"
-    operating_frequency_from_03: bool = field(default=False, kw_only=True)
     # How the transmitting receiver is named from a reply that is
     # transceiver-wide (carries no receiver of its own, e.g. the 1C 03
     # transmit-frequency read). ``main_unless_split``: the TX band is MAIN,
