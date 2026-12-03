@@ -17,7 +17,7 @@ from rigplane.commands.commander import Priority
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
 )
-from rigplane.core.tx_target import KnownTxTarget, UnknownTxTarget
+from rigplane.core.tx_target import UnknownTxTarget
 from rigplane.core.types import bcd_decode, bcd_encode
 from rigplane.core.types import Mode
 from rigplane.profiles import get_radio_profile
@@ -25,6 +25,7 @@ from rigplane.profiles.rig_loader import load_rig, RigLoadError
 from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
 from rigplane.runtime.radio import IcomRadio
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo, SetFreq
+from rigplane.web.server import WebServer
 from rigplane.testing.timing import VirtualClock
 
 from serial_stub import SplitIcomTransport
@@ -134,6 +135,82 @@ def value(radio, path):
 async def refresh(radio):
     for command, data in ((0x25, b"\x00"), (0x25, b"\x01"), (0x03, b"")):
         await radio.send_civ(command, data=data, wait_response=True)
+
+
+@pytest.mark.parametrize("selection", ["unobserved", "equal", "contradictory"])
+async def test_unknown_selection_still_publishes_operating_frequency(pair, selection):
+    radio, wire, _ = pair
+    server = WebServer(radio)
+    if selection == "equal":
+        wire.frequencies["B"] = wire.frequencies["A"]
+        await refresh(radio)
+    elif selection == "contradictory":
+        await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+        await radio.send_civ(0x25, data=b"\x01", wait_response=True)
+        wire.frequencies["A"] = 7_279_000
+    await radio.send_civ(0x03, wait_response=True)
+
+    state = server.build_public_state()
+    assert state["main"]["freqHz"] == wire.frequencies["A"]
+    assert state["fieldStatus"]["main.freqHz"]["observed"] is True
+    assert state["fieldStatus"]["main.freqHz"]["freshness"] == "fresh"
+    assert state["fieldStatus"]["main.activeSlot"]["observed"] is False
+    assert not any(body[0] == 0x07 for body in wire.bodies)
+
+
+async def test_slot_frequency_change_keeps_last_operating_frequency_published(pair):
+    radio, wire, _ = pair
+    server = WebServer(radio)
+    await refresh(radio)
+    wire.frequencies["A"] = 7_279_000
+    await radio.send_civ(0x03, wait_response=True)
+    await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+
+    state = server.build_public_state()
+    assert state["main"]["freqHz"] == 7_279_000
+    assert state["fieldStatus"]["main.freqHz"]["observed"] is True
+    assert state["fieldStatus"]["main.activeSlot"]["observed"] is False
+
+
+async def test_connect_selection_publishes_03_before_returning(pair):
+    radio, wire, poller = pair
+    server = WebServer(radio)
+    wire.selected = "B"
+    await refresh(radio)
+    await poller.select_vfo_a_on_connect(read_only=False)
+
+    state = server.build_public_state()
+    assert state["main"]["freqHz"] == wire.frequencies["A"]
+    assert state["fieldStatus"]["main.freqHz"]["observed"] is True
+    assert wire.bodies[-1] == b"\x03"
+
+
+async def test_resetting_slot_identity_keeps_observed_operating_frequency(pair):
+    radio, _, poller = pair
+    server = WebServer(radio)
+    await refresh(radio)
+    before = radio.state_store.field(ACTIVE)
+    poller.reset_vfo_session()
+
+    state = server.build_public_state()
+    assert state["main"]["freqHz"] == 7_278_000
+    assert state["fieldStatus"]["main.freqHz"]["observed"] is True
+    assert state["fieldStatus"]["main.activeSlot"]["observed"] is False
+    assert radio.state_store.field(ACTIVE).last_observed_monotonic == (
+        before.last_observed_monotonic
+    )
+
+
+async def test_absolute_frequency_readback_does_not_enable_tx_target_derivation(pair):
+    radio, _, poller = pair
+    server = WebServer(radio)
+    await refresh(radio)
+    await radio.send_civ(0x0F, wait_response=True)
+    poller._publish_tx_target()
+
+    state = server.build_public_state()
+    assert state["main"]["freqHz"] == 7_278_000
+    assert state["txTarget"] == {"status": "unknown", "reason": "unsupported"}
 
 
 @pytest.fixture(params=[False, True], ids=["direct", "commander"])
@@ -480,9 +557,7 @@ async def test_capture_b_selected_never_publishes_a_as_current(pair):
             == wire.frequencies[slot]
         )
     await radio.send_civ(0x0F, wait_response=True)
-    assert poller._compute_tx_target() == KnownTxTarget(
-        receiver="MAIN", slot="B", frequency_hz=14_244_000
-    )
+    assert poller._compute_tx_target() == UnknownTxTarget(reason="unsupported")
 
 
 async def test_front_panel_switch_is_followed_without_core_select(pair):
@@ -614,9 +689,7 @@ async def test_partial_refresh_does_not_reuse_previous_slot_pair(pair):
     await refresh(radio)
     wire.frequencies["A"] = 7_279_000
     await radio.send_civ(0x25, data=b"\x00", wait_response=True)
-    # A changed slot cannot republish the preceding operating-frequency read.
-    with pytest.raises(KeyError):
-        value(radio, ACTIVE)
+    assert value(radio, ACTIVE) == 7_278_000
     with pytest.raises(KeyError):
         value(radio, BINDING)
     await radio.send_civ(0x03, wait_response=True)

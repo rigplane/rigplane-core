@@ -2753,6 +2753,8 @@ class RadioPoller:
                                 )
                                 return None
                             await legacy_set_vfo(slot)
+                        if self._profile.operating_frequency_from_03:
+                            await radio.get_freq(receiver=receiver)
                         if self._radio_state is not None:
                             self._radio_state.receiver(active_name).active_slot = slot
                         if self._on_state_event:
@@ -3825,7 +3827,9 @@ class RadioPoller:
             )
         self._vfo_binding_generation += 1
         if self._profile.operating_frequency_from_03:
-            self._radio._civ_runtime.reset_absolute_vfo_selection()
+            self._radio._civ_runtime.reset_absolute_vfo_selection(
+                invalidate_frequency=False
+            )
         relative_reset = self._state_store.reset_relative_vfo_retention(
             generation=self._provider_generation()
         )
@@ -3903,10 +3907,7 @@ class RadioPoller:
         reply through the CI-V observation path instead, so this derivation
         never runs — and must never write — for them.
         """
-        if not (
-            self._profile.vfo_readback == "selected_unselected"
-            or self._profile.operating_frequency_from_03
-        ):
+        if self._profile.vfo_readback != "selected_unselected":
             return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
@@ -4007,7 +4008,6 @@ class RadioPoller:
         # from "not yet read" (MOR-4433).
         if (
             self._profile.vfo_readback != "selected_unselected"
-            and not self._profile.operating_frequency_from_03
             and self._profile.supports_command("get_tx_target")
         ):
             return

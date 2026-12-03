@@ -2762,19 +2762,21 @@ class CivRuntime:
                     exc_info=True,
                 )
 
-    def reset_absolute_vfo_selection(self, *, slot: str | None = None) -> None:
+    def reset_absolute_vfo_selection(
+        self, *, slot: str | None = None, invalidate_frequency: bool = True
+    ) -> None:
         self._absolute_frequency_pending.clear()
         self._absolute_frequency_generation = (
             self._host._state_store.provider_generation
         )
         self._absolute_last_slot = slot
-        changeset = self._host._state_store.discard(
-            (
-                FieldPath.active_slot("0"),
-                FieldPath.active("0", "freq_mode", "freq_hz"),
-                FieldPath.unselected("0", "freq_mode", "freq_hz"),
-            )
-        )
+        paths = [
+            FieldPath.active_slot("0"),
+            FieldPath.unselected("0", "freq_mode", "freq_hz"),
+        ]
+        if invalidate_frequency:
+            paths.append(FieldPath.active("0", "freq_mode", "freq_hz"))
+        changeset = self._host._state_store.discard(paths)
         self._notify_state_store_changed(changeset)
 
     def _apply_absolute_frequency_observations(
@@ -2799,10 +2801,8 @@ class CivRuntime:
                 changed = False
             invalidated = None
             if changed:
-                self._absolute_frequency_pending.clear()
-                if observation.path != active:
-                    self._notify_state_store_changed(store.discard((active,)))
-                    self._host._state_cache.invalidate_freq()
+                if observation.path in self._absolute_frequency_pending:
+                    self._absolute_frequency_pending.clear()
                 invalidated = store.discard(
                     (
                         FieldPath.active_slot("0"),
