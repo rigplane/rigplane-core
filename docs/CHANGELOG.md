@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.0rc3] — 2026-12-03
+
+Third release candidate of 3.6.0: the code of `v3.6.0rc2` plus one startup fix.
+
+### Fixed
+
+- The first capabilities request after start no longer freezes the server for several seconds: the WebRTC libraries are imported at startup, before any listener opens. A transmit request sent during that freeze could be executed after its client had given up. (MOR-5294)
+
 ## [3.6.0rc2] — 2026-12-03
 
 Second release candidate of 3.6.0: the code of `v3.6.0rc1` plus two LAN RX playout fixes cherry-picked from main (#5076 at 2f6ea6bbfb, #5089 at 5518c1de75).
