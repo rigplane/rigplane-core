@@ -20,7 +20,10 @@ from rigplane.core.transport import ConnectionState
 from rigplane.core.types import PacketType
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.transport import CONTROL_SIZE, IcomTransport
+
+pytestmark = pytest.mark.timeout(10)
 
 _RADIO_ID = 0xDEADBEEF
 
@@ -159,7 +162,9 @@ async def test_disconnect_closes_endpoint_before_first_yield() -> None:
         await task
 
 
-async def test_cancel_during_close_wait_still_ends_disconnected() -> None:
+async def test_cancel_during_close_wait_still_ends_disconnected(
+    virtual_clock: VirtualClock,
+) -> None:
     """Cancel after the close-confirmation wait actually starts."""
     t = IcomTransport()
     endpoint = _UnconfirmedClose()
@@ -169,7 +174,11 @@ async def test_cancel_during_close_wait_still_ends_disconnected() -> None:
     t._udp_close_event = close_event
     task = asyncio.create_task(t.disconnect())
     try:
-        await asyncio.wait_for(close_event.entered.wait(), 1)
+        await await_until(
+            close_event.entered.is_set,
+            timeout=5.0,
+            description="disconnect reaches the close-confirmation wait",
+        )
         assert endpoint.closed
         assert not task.done()
         task.cancel()

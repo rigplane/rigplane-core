@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import time
 
 import pytest
 
@@ -13,6 +12,8 @@ from rigplane.civ import (
     CivRequestTracker,
     request_key_from_frame,
 )
+from rigplane.core import civ as civ_module
+from rigplane.testing.timing import VirtualClock
 from rigplane.types import CivFrame
 
 
@@ -134,16 +135,19 @@ async def test_tracker_empty_data_prefix_preserves_legacy_matching() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tracker_cleanup_stale_waiters() -> None:
+async def test_tracker_cleanup_stale_waiters(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    virtual_clock.scope_to(monkeypatch, civ_module)
     tracker = CivRequestTracker(stale_ttl=10.0)
 
     ack_future = tracker.register_ack(wait=True)
     token_or_future = tracker.register_ack(wait=False)
     assert isinstance(token_or_future, int)
     resp_future = tracker.register_response(CivRequestKey(command=0x03, sub=None))
-    created = time.monotonic()
 
-    cleaned = tracker.cleanup_stale(now_monotonic=created + 11.0)
+    await virtual_clock.elapse(11.0)
+    cleaned = tracker.cleanup_stale(now_monotonic=virtual_clock())
     assert cleaned == 3
     assert tracker.pending_count == 0
     assert tracker.stale_cleaned_total == 3

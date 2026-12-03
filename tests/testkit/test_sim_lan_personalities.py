@@ -184,8 +184,23 @@ async def test_identity_is_verified_only_from_a_recorded_token(
             assert sim.identity_source == "unverified"
             assert sim.model_id == UNVERIFIED_IDENTITY_TOKEN
             assert sim.model_id != bytes([profile.civ_addr])
-        await asyncio.sleep(1.0)
-        identity = radio.connection_identity
+        # The identity read runs in the background on this link (the first
+        # attempt leaves with delay 0.0; retries only run when it failed),
+        # so this waits for the real publication event instead of a wall
+        # sleep (MOR-4075): the bound below is for a stuck run, not the
+        # expected wait.
+        identity = await await_until(
+            lambda: (
+                radio.connection_identity
+                if (
+                    radio.connection_identity is not None
+                    and radio.connection_identity.status is status
+                )
+                else None
+            ),
+            timeout=15.0,
+            description=f"connection identity with status {status.name}",
+        )
         assert identity is not None and identity.status is status
 
 
@@ -413,6 +428,7 @@ async def test_rx_audio_window_rejects_packets_lost_without_queue_overflow():
 # --- Seam: real IcomRadio over real UDP -----------------------------------------
 
 
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize(("cli_id", "model", "fidelity"), CASES)
 async def test_real_radio_connects_tunes_and_holds_one_session(
     cli_id: str, model: str, fidelity: str
@@ -427,7 +443,20 @@ async def test_real_radio_connects_tunes_and_holds_one_session(
 
         # C19: ~10 s on the wire with keepalives, no flapping reconnect —
         # the simulator saw exactly one accepted login and still holds it.
-        await asyncio.sleep(10.0)
+        # The hold is anchored on real keepalive traffic, not a wall sleep
+        # (MOR-4075): the CI-V transport's idle loop sends one tracked
+        # keepalive per 100 ms of wall time (pings bypass the sequence
+        # count), so 100 further sequence numbers are ~10 s of live wire
+        # time with the wall-clock keepalive/stall gates running for real.
+        # The bound below is for a stuck run, not the expected wait.
+        transport = radio._civ_transport  # noqa: SLF001
+        assert transport is not None
+        first_seq = transport.send_seq
+        await await_until(
+            lambda: transport.send_seq - first_seq >= 100,
+            timeout=30.0,
+            description="~10 s of idle keepalives on the CI-V transport",
+        )
         assert radio.connected
         assert sim.login_count == 1
         assert sim.session_held

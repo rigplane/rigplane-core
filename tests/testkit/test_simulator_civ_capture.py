@@ -13,9 +13,11 @@ production command builders.
 from __future__ import annotations
 
 import asyncio
-import time
+
+import pytest
 
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import await_until
 from rigplane_testkit.icom import MockIcomRadio
 
 from _helpers import observe_selected_receiver
@@ -30,15 +32,17 @@ _FREQ_14074_FRAME = bytes.fromhex("FEFE98E0050040071400FD")
 async def _wait_for_frames(
     sim: MockIcomRadio, count: int, *, timeout: float = 5.0
 ) -> list[bytes]:
-    """Poll until the capture holds ``count`` frames, else raise."""
-    deadline = time.monotonic() + timeout
-    while len(sim.civ_frames_received) < count:
-        if time.monotonic() >= deadline:
-            raise AssertionError(
-                f"capture still holds {len(sim.civ_frames_received)} frames "
-                f"after {timeout}s, wanted {count}"
-            )
-        await asyncio.sleep(0.01)
+    """Wait until the capture holds ``count`` frames, else raise.
+
+    The capture grows on real UDP delivery from the production client, so
+    this waits with :func:`await_until` on its default real deadline: no
+    wall-clock ``asyncio.sleep`` poll, no virtual clock to advance.
+    """
+    await await_until(
+        lambda: len(sim.civ_frames_received) >= count,
+        timeout=timeout,
+        description=f"the simulator to capture {count} CI-V frames",
+    )
     return list(sim.civ_frames_received)
 
 
@@ -75,6 +79,7 @@ async def test_capture_off_by_default_records_nothing() -> None:
         await sim.stop()
 
 
+@pytest.mark.timeout(30)
 async def test_capture_records_set_and_naked_set_frames() -> None:
     """Capture holds the exact implemented SET frame and the NAKed PTT SET."""
     sim = MockIcomRadio(capture_civ_frames=True)

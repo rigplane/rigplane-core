@@ -38,7 +38,7 @@ from rigplane.discovery import (
     probe_serial_yaesu_cat,
     probe_xiegu_model_id,
 )
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.usb_audio_resolve import AudioDeviceMapping
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -2032,7 +2032,10 @@ class TestDiscoverSerialRadiosConcurrent:
     """MOR-3682: candidate ports are probed concurrently, not one after another."""
 
     @pytest.mark.asyncio
-    async def test_silent_ports_are_probed_concurrently(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_silent_ports_are_probed_concurrently(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         ports = [
             _make_port(f"/dev/ttyUSB{i}", "USB Serial", "USB VID:PID=0403:6001")
             for i in range(4)
@@ -2051,17 +2054,21 @@ class TestDiscoverSerialRadiosConcurrent:
             finally:
                 active -= 1
 
-        loop = asyncio.get_running_loop()
-        start = loop.time()
         with (
             _fast_probes(),
             patch("serial.tools.list_ports.comports", return_value=ports),
         ):
-            results = await discover_serial_radios(
-                _open_serial=_open,
-                _yaesu_transport_factory=_make_yaesu_factory(None),
+            start = virtual_clock()
+            task = asyncio.ensure_future(
+                discover_serial_radios(
+                    _open_serial=_open,
+                    _yaesu_transport_factory=_make_yaesu_factory(None),
+                )
             )
-        elapsed = loop.time() - start
+            while not task.done():
+                await virtual_clock.elapse(per_open)
+            results = await task
+        elapsed = virtual_clock() - start
 
         assert results == []
         assert peak > 1
@@ -2128,7 +2135,10 @@ class TestDiscoverSerialRadiosConcurrent:
         assert cat.profile_id == "yaesu_ftx1"
 
     @pytest.mark.asyncio
-    async def test_failed_probe_cancels_and_awaits_sibling_probes(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_failed_probe_cancels_and_awaits_sibling_probes(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         """One port raising must not leave the other probes running on their ports."""
         ports = [
             _make_port(f"/dev/ttyUSB{i}", "USB Serial", "USB VID:PID=0403:6001")
@@ -2860,24 +2870,27 @@ class TestProbeLanRadioFakeSocket:
     async def test_cancellation_mid_probe_closes_socket(self) -> None:
         # The 300 s window is far beyond the test's lifetime, so only the
         # cancellation stop signal can end the probe loop and close the
-        # socket. The real clock is used on purpose: freezing time.monotonic
-        # also freezes the event loop's clock, and the awaits below would
-        # never fire — the hang this test showed on the CI Mac mini.
+        # socket. The probe runs its blocking-socket loop in a worker
+        # thread, so completion and close are real events: wait for them
+        # with await_until instead of wall-clock sleeps.
         fake = _FakeUdpSocket({})
         with _patched_lan_socket(fake, step=None):
             probe = asyncio.create_task(probe_lan_radio("192.168.1.50", timeout=300.0))
-            await asyncio.sleep(0.15)
+            await await_until(
+                lambda: fake.send_count >= 1,
+                timeout=5.0,
+                description="cancelled probe sent its first datagram",
+            )
             assert not fake.closed
             probe.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await probe
 
-            deadline = time.perf_counter() + 5.0
-            while not fake.closed:
-                assert time.perf_counter() < deadline, (
-                    "probe socket still open after cancellation"
-                )
-                await asyncio.sleep(0.01)
+            await await_until(
+                lambda: fake.closed,
+                timeout=5.0,
+                description="probe socket closed after cancellation",
+            )
 
 
 class TestProbeLanRadioRealSocket:
@@ -2907,16 +2920,23 @@ class TestProbeLanRadioRealSocket:
         # Inject the ICMP error while retaining the target socket reservation.
         monkeypatch.setattr(socket.socket, "recvfrom", unreachable)
 
-        t0 = time.monotonic()
-        result = await probe_lan_radio("127.0.0.1", port, timeout=1.0)
-        elapsed = time.monotonic() - t0
+        task = asyncio.ensure_future(probe_lan_radio("127.0.0.1", port, timeout=1.0))
+        await await_until(
+            lambda: task.done(),
+            timeout=1.0 + 2.0,
+            description="closed-port probe ends within its window",
+        )
 
-        assert result is False
-        assert elapsed <= 1.0 + 2.0
+        assert await task is False
 
     async def test_bound_silent_socket_returns_false_at_window_end(self) -> None:
         # A socket that is bound but never answers is a blackhole: only the
-        # window can end it.
+        # window can end it. The probe reads time via a function-local
+        # `import time` inside a worker-thread blocking loop, unreachable
+        # from the shared virtual clock without production changes (out of
+        # scope), so this test keeps the real clock and its baseline entry:
+        # the 0.9 s lower bound pins the minimum observation window (no
+        # early bail on silence).
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.bind(("127.0.0.1", 0))
