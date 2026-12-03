@@ -117,7 +117,7 @@ class _G7250OperatorFake(CivSerialFake):
     echo model.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, selected_slot: str = "A") -> None:
         super().__init__(
             model="G7250",
             civ_addr=_CIV_ADDR,
@@ -137,6 +137,9 @@ class _G7250OperatorFake(CivSerialFake):
             400  # write 400+10*round(N*80/255), read round(255*(x-400)/800)
         )
         self._mic_native = 0  # write floor(N*30/255), read floor(x*255/30)
+        self.vfo_frequencies = {"A": 7_138_000, "B": 7_050_000}
+        self.selected_slot = selected_slot
+        self.frequency_hz = self.vfo_frequencies[selected_slot]
 
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
@@ -183,36 +186,42 @@ class _G7250OperatorFake(CivSerialFake):
                     sub=parsed.sub,
                     data=data,
                 )
-            # Frequency SET the profile now uses: `25 00` + 5 BCD bytes
-            # stores the frequency (the radio applies it and answers FB,
-            # like the real radio on serial — reference Table 1-1 — and
-            # over LAN, where bare `05` is only echoed, never applied).
-            # 0x25 carries no sub-command byte, so the 00 selector rides in
-            # the payload: the SET has 6 payload bytes, the bare `25 00`
-            # GET has 1 and falls through to the shared fake, which answers
-            # it from frequency_hz — as does `03`. `05` is deliberately
-            # unhandled here: whatever the shared fake does with it stands.
+            if parsed.command == 0x07 and parsed.data in (b"\x00", b"\x01"):
+                self.selected_slot = "B" if parsed.data == b"\x01" else "A"
+                self.frequency_hz = self.vfo_frequencies[self.selected_slot]
+                return self._ack()
             if (
                 parsed.command == 0x25
                 and parsed.sub is None
-                and len(parsed.data) == 6
-                and parsed.data[:1] == b"\x00"
+                and len(parsed.data) in (1, 6)
+                and parsed.data[0] in (0, 1)
             ):
-                self.frequency_hz = bcd_decode(parsed.data[1:])
-                return self._ack()
+                slot = "B" if parsed.data[0] else "A"
+                if len(parsed.data) == 6:
+                    self.vfo_frequencies[slot] = bcd_decode(parsed.data[1:])
+                    self.frequency_hz = self.vfo_frequencies[self.selected_slot]
+                    return self._ack()
+                return build_civ_frame(
+                    CONTROLLER_ADDR,
+                    self._civ_addr,
+                    0x25,
+                    data=bytes(parsed.data) + bcd_encode(self.vfo_frequencies[slot]),
+                )
         return super()._answer(parsed, connection, frame)
 
 
 @contextlib.asynccontextmanager
 async def _station(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    selected_slot: str = "A",
 ) -> AsyncIterator[
     tuple[WebServer, Any, _G7250OperatorFake, list[Any], asyncio.Event, RadioPoller]
 ]:
     """The band-4m harness over a G7250: real server socket, real radio on
     the register fake, real poller consumer. Yields the poller as well so
     tests can dispatch the production post-write readback drain."""
-    fake = _G7250OperatorFake()
+    fake = _G7250OperatorFake(selected_slot=selected_slot)
 
     async def opener(*, url: str, baudrate: int, **kw: Any) -> Any:
         return await fake.opener(url=url, baudrate=baudrate, **kw)
@@ -307,7 +316,10 @@ def _single_set(fake: CivSerialFake, command: int, sub: int | None) -> Any:
     writes = [
         frame
         for frame in fake.commands
-        if frame.command == command and frame.sub == sub and frame.data
+        if frame.command == command
+        and frame.sub == sub
+        and frame.data
+        and not (command == 0x25 and len(frame.data) == 1)
     ]
     assert len(writes) == 1, (
         f"expected exactly one SET for {command:#04x}/{sub}, "
@@ -573,19 +585,16 @@ async def test_key_speed_50_wpm_encodes_raw_255_and_serves_50(
 
 
 @pytest.mark.asyncio
-async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
+@pytest.mark.parametrize("selected_slot,selector", [("A", 0), ("B", 1)])
+async def test_set_freq_writes_selected_slot_to_a0_and_serves_readback(
     monkeypatch: pytest.MonkeyPatch,
+    selected_slot: str,
+    selector: int,
 ) -> None:
-    """Frequency is written as ``25 00`` + BCD, never bare ``05``.
-
-    Previous profile (``set_freq = [0x05]``): the write goes out as
-    ``05 <bcd>`` — which the live G7250 over LAN echoes without applying
-    (LIVE G7250 LAN 2026-11-13), and which the reference (Table 1-1)
-    does not class as the serial write either — so the ``25 00`` frame
-    assertion and the no-``05`` assertion below both fail there, while
-    the served readback alone would stay green.
-    """
-    async with _station(monkeypatch) as (web, _radio, fake, entries, executed, poller):
+    """Write absolute A/B via 25 00/01 and serve the selected frequency."""
+    async with _station(monkeypatch, selected_slot=selected_slot) as station:
+        web, _radio, fake, entries, executed, poller = station
+        initial_frequencies = dict(fake.vfo_frequencies)
         host, port = _addr(web)
         status, result = await _request(
             web, "http", "set_freq", {"freq": 7_280_000, "receiver": 0}
@@ -595,15 +604,17 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         await asyncio.wait_for(executed.wait(), 5)
         assert len(entries) == 1
 
-        # FE FE A0 E0 25 00 00 00 28 07 00 FD on the wire. 0x25 carries no
-        # sub-command byte, so the frame parses with sub None and the 00
-        # selector rides in the payload ahead of the 5 BCD bytes.
         written = _single_set(fake, 0x25, None)
         assert written.to_addr == _CIV_ADDR
         assert written.sub is None
-        assert bytes(written.data) == b"\x00" + bcd_encode(7_280_000)
+        assert bytes(written.data) == bytes([selector]) + bcd_encode(7_280_000)
         assert bcd_encode(7_280_000) == bytes.fromhex("00 00 28 07 00")
         assert not any(frame.command == 0x05 for frame in fake.commands)
+        assert fake.vfo_frequencies == {
+            **initial_frequencies,
+            selected_slot: 7_280_000,
+        }
+        assert not any(frame.command == 0x07 for frame in fake.commands)
 
         await poller._send_query()
         state = await _wait_served(host, port, ("main", "freqHz"), 7_280_000)
