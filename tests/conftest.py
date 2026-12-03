@@ -23,6 +23,7 @@ from pathlib import Path  # noqa: E402
 import pytest  # noqa: E402
 
 from rigplane.radio import IcomRadio  # noqa: TID251, E402
+from rigplane.core.transport import PING_PERIOD  # noqa: E402
 from rigplane.types import HEADER_SIZE, PacketType  # noqa: E402
 
 from _helpers import observe_selected_receiver  # noqa: E402
@@ -169,10 +170,20 @@ async def mock_radio() -> AsyncGenerator[MockIcomRadio]:
 
 
 # Accelerated keepalive hold for the fast suite (D7). Real radios hold the
-# session for ~40-60 s after a non-graceful drop; the fast tests use ~0.5 s so a
-# silently-dropped session frees quickly without a wall-clock wait. The one
+# session for ~40-60 s after a non-graceful drop; the fast tests shorten that so a
+# silently-dropped session frees quickly without a long wall-clock wait. The one
 # near-real timing test passes ~45-60 s explicitly.
-FAST_KEEPALIVE_HOLD_S = 0.5
+#
+# The hold is counted in the production client's own ping cadence (MOR-4946):
+# the simulator renews the hold only on the owner's control pings, sent every
+# ``PING_PERIOD`` (0.5 s). A hold equal to one ping period (the old 0.5 s) has
+# no margin at all: any event-loop stall on a loaded CI worker lets the hold
+# timer fire before the next ping lands, and a live, pinging client loses its
+# session mid-test (T3 on Core 3.5.0rc1, 3.11 run 46230243197). The real radio
+# keeps a pinging client for ~170 ping periods; here a client keeps its session
+# until it has missed this many pings in a row.
+FAST_KEEPALIVE_MISSED_PINGS = 4
+FAST_KEEPALIVE_HOLD_S = FAST_KEEPALIVE_MISSED_PINGS * PING_PERIOD
 
 
 @pytest.fixture
@@ -284,6 +295,14 @@ def _isolate_resident_lock_dir(
     _guard._HELD.clear()
 
 
+@pytest.fixture
+def isolated_eibi_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep web startup from using the user's EiBi cache."""
+    from rigplane.web.eibi import EiBiProvider
+
+    monkeypatch.setattr(EiBiProvider, "_get_cache_dir", lambda self: tmp_path)
+
+
 @pytest.fixture(autouse=True)
 def _reset_shared_portaudio_pool() -> Iterator[None]:
     """Restore the shared bounded PortAudio pool to a pristine state in place.
@@ -328,3 +347,39 @@ async def virtual_clock() -> AsyncGenerator[VirtualClock, None]:
     """
     async with VirtualClock.on_running_loop() as clock:
         yield clock
+
+
+def _assert_no_gui_opener_calls(calls: list[Path]) -> None:
+    assert not calls, (
+        "a test reached the real radio-probe folder opener "
+        f"({len(calls)} call(s), first: {calls[0]}): "
+        "the probe must open the result folder only for an interactive run "
+        "(stdin and stdout both terminals). A test that needs the folder "
+        "path must stub the opener itself (e.g. open_folder=recorder); "
+        "protection stubs are not needed anymore."
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gui_opener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[list[Path]]:
+    """Fail any test that reaches the real radio-probe folder opener (MOR-4214).
+
+    The probe's save step used to call ``open`` on macOS for every run
+    whose stdin looked like a terminal, so suite runs opened dozens of
+    "pytest-of-moroz" Finder windows on the test hosts. The probe now
+    opens the folder only when stdin and stdout are both terminals, and
+    this guard is the backstop: it replaces the per-test protection
+    stubs by recording any call to the real
+    ``rigplane.cli._probe.open_result_folder`` and failing the test at
+    teardown. It cannot raise at call time because the probe swallows
+    opener errors by design, so the failure is reported here instead.
+    A test that asserts on the opener overrides this with its own stub.
+    """
+    from rigplane.cli import _probe
+
+    calls: list[Path] = []
+    monkeypatch.setattr(_probe, "open_result_folder", calls.append)
+    yield calls
+    _assert_no_gui_opener_calls(calls)

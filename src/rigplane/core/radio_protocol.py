@@ -75,8 +75,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Radio",
+    "ReplyObservable",
     "VfoSlotState",
     "AudioCapable",
+    "AudioRetryCapable",
     "AudioTransport",
     "CivCommandCapable",
     "CivTransactionCapable",
@@ -289,6 +291,9 @@ class Radio(Protocol):
     generation. Declared with a ``None`` default so implementers only ever
     assign the stamp; consumers read it duck-typed (``getattr``) and treat
     ``None`` as "never answered".
+
+    Providers that also observe protocol replies can implement
+    :class:`ReplyObservable`.
     """
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
@@ -314,6 +319,16 @@ class Radio(Protocol):
 # ---------------------------------------------------------------------------
 
 # --- Capabilities split from Radio (P1 slim) -------------------------------
+
+
+@runtime_checkable
+class ReplyObservable(Protocol):
+    """Optional protocol reply evidence for the public connection age."""
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        """Latest reply time, or ``None`` until one arrives in this generation."""
+        ...
 
 
 @runtime_checkable
@@ -1193,6 +1208,21 @@ class AudioCapable(Protocol):
     async def get_audio_stats(self) -> dict[str, Any]: ...
     async def start_audio_tx_opus(self) -> None: ...
     async def stop_audio_tx_opus(self) -> None: ...
+
+
+@runtime_checkable
+class AudioRetryCapable(Protocol):
+    """Optional explicit retry command for session-managed audio."""
+
+    async def retry_audio(self, *, wait: bool = True) -> bool:
+        """Request or join a bounded repair episode without replacing demand.
+
+        True means a repair task was accepted or joined, not that RX frames
+        have arrived. False means the backend cannot retry in its current
+        state. Observe audio recovery events and RX frames for the outcome.
+        With ``wait=False``, return acceptance without awaiting repair.
+        """
+        ...
 
 
 @runtime_checkable
@@ -2154,6 +2184,29 @@ class RepeaterShiftCapable(Protocol):
         self, direction: RepeaterShiftDirection | int, receiver: int = 0
     ) -> None:
         """Set repeater shift direction."""
+        ...
+
+
+@runtime_checkable
+class RepeaterOffsetCapable(Protocol):
+    """Repeater offset MAGNITUDE control (the duplex offset in Hz).
+
+    Sibling to :class:`RepeaterShiftCapable` (which covers the direction
+    only): this protocol covers the magnitude a shift applies, in exact
+    Hz with a 100 Hz wire resolution on Icom (``0C`` read / ``0D`` send,
+    MOR-3624). An implementer validates the value against the profile's
+    declared maximum (``profiles/__init__.py:
+    RadioProfile.repeater_offset_max_hz``); the tuned band and the
+    resulting TX frequency are the radio's own refusal (owner guard rule
+    2026-10-30).
+    """
+
+    async def get_repeater_offset(self, receiver: int = 0) -> int:
+        """Get the duplex offset magnitude in Hz."""
+        ...
+
+    async def set_repeater_offset(self, offset_hz: int, receiver: int = 0) -> None:
+        """Set the duplex offset magnitude in Hz (multiple of 100)."""
         ...
 
 

@@ -31,6 +31,7 @@
 
 <script lang="ts">
   import { onDestroy, untrack, type Snippet } from 'svelte';
+  import { getReceiveBandPlanSegments } from '$lib/stores/band-plan-region.svelte';
   import type {
     InstrumentComposition,
     InstrumentVfoAppearance,
@@ -45,6 +46,7 @@
   import { presentationResources, runtime } from '$lib/runtime';
   import * as componentKitActivation from '../../component-kits/activation';
   import type { ScopeStream } from '$lib/runtime/scope-stream';
+  import type { ScopeRefOffset } from '../../components/spectrum/spectrum-toolbar-logic';
   import type { ScopeGeometry } from '$lib/runtime/scope-frame';
   import { EMPTY_SCOPE_PASSBAND_DISPLAY, projectScopePassbandDisplay } from '$lib/runtime/adapters/scope-passband-display';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
@@ -64,7 +66,7 @@
     getPendingFrequencyHz, getTuningBurstFrequencyHz,
     getPendingFilterSelection, getPendingManualNotchWidth, getPendingNarrow, getPendingNbOn, getPendingNotchMode,
     getPendingNrOn, getPendingPreampLevel,
-    getPendingRepeaterShift, getPendingRepeaterTone, getPendingToneFreq,
+    getPendingRepeaterShift, getPendingRepeaterTone, getPendingToneFreq, getPendingRepeaterOffset,
     getRepeaterHandlers,
     getSystemHandlers, getDataModeArmed, getModInputArmed, getFilterShapeArmed,
     getModeArmed, getAgcArmed, getAttenuatorArmed,
@@ -110,7 +112,7 @@
   } from '../../primitives/control-instruments/control-instrument-renderer.svelte';
   import type { ReceiverId, RadioViewModel, VfoSlot } from '../../semantic/radio-view-model';
   import {
-    shiftFromDirection, stepToneFreq, type RepeaterPending, type RepeaterShift,
+    shiftFromDirection, stepOffsetHz, stepToneFreq, type RepeaterPending, type RepeaterShift,
   } from '$lib/radio/repeater-transitions';
   import RfFrontEndSurface, {
     type RfFrontEndLevelField,
@@ -144,7 +146,7 @@
   import type {
     VfoOperationCallbacks, VfoOperationProjectionInput,
   } from '../../semantic/vfo-operation-projection';
-  import { keyBlockedReasons } from '../../semantic/rx-tx-surface';
+  import { faultMessage, isCompletedCutFault, keyBlockedReasons } from '../../semantic/rx-tx-surface';
   import VfoSurface, { type VfoSelection } from '../../semantic/VfoSurface.svelte';
   import SemanticControlPanel from '../layout/SemanticControlPanel.svelte';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
@@ -1572,6 +1574,7 @@
   // only comparable inside one provider generation and receiver stream.
   let pbtObservationFloors = $state(new Map<string, number>());
   let view = $state<RadioViewModel | null>(null);
+  const receiveBandSegments = $derived(getReceiveBandPlanSegments());
   const readControlSession = 'controlSession' in runtime ? () => runtime.controlSession : undefined;
   const subscribeControlSession = 'subscribeControlSession' in runtime ? runtime.subscribeControlSession : undefined;
   let controlSession = $state(readControlSession?.() ?? { state: 'disconnected' as const, epoch: -1 });
@@ -1783,7 +1786,7 @@
   let pendingNotchWidth = $derived(activeReceiverIndex === null ? null : getPendingManualNotchWidth(activeReceiverIndex));
 
   function requestKey(): void {
-    if (runtime.remoteController) return;
+    if (runtime.pttStyle === 'momentary') return;
     tx.transmitOn();
   }
   /** Unconditional HTTP ForceOFF remains reachable in stale/faulted states. */
@@ -1959,12 +1962,27 @@
     repeaterHandlers.onToneFreqChange(next, mode.value === 'tsql', repeaterWireReceiver(receiver));
   }
 
+  function stepOffsetFor(receiver: ReceiverId, direction: 1 | -1): void {
+    const group = view?.repeater?.[receiver === 'SUB' ? 'sub' : 'main'];
+    const offset = group?.offsetHz.reading;
+    if (offset?.status !== 'known') return;
+    // MOR-3624 gate round 1: accumulate presses from the pending target
+    // while its readback is still in flight, so two presses before the
+    // radio answers step twice instead of dispatching the same value twice.
+    const wire = repeaterWireReceiver(receiver);
+    const base = getPendingRepeaterOffset(wire) ?? offset.value;
+    const next = stepOffsetHz(base, direction);
+    if (next === base) return;
+    repeaterHandlers.onOffsetChange(next, wire);
+  }
+
   function repeaterPendingFor(wire: 0 | 1): RepeaterPending {
     const shift = getPendingRepeaterShift(wire);
     return {
       toneMode: getPendingRepeaterTone(wire),
       shift: shift === null ? null : shiftFromDirection(shift),
       toneFreq: getPendingToneFreq(wire) !== null,
+      offsetHz: getPendingRepeaterOffset(wire) !== null,
     };
   }
   let repeaterPending: Partial<Record<ReceiverId, RepeaterPending>> = $derived({
@@ -2014,6 +2032,7 @@
     {#if view}
       <VfoSurface
         viewModel={view}
+        {receiveBandSegments}
         {appearance}
         showVfoList={false}
         operationInput={vfoOperationInput ?? undefined}
@@ -2197,6 +2216,7 @@
             -->
             <VfoSurface
               viewModel={sliced}
+              {receiveBandSegments}
               selectionPoolSize={view.vfos.length}
               showRadioWideFacts={false}
               {groupLabel}
@@ -2252,6 +2272,7 @@
       {@const mountedView = view}
       <VfoSurface
         viewModel={mountedView}
+        {receiveBandSegments}
         {appearance}
         {vfoTiles}
         operationInput={vfoOperationInput ?? undefined}
@@ -2293,7 +2314,7 @@
   {#snippet rxTxSurface(standard = false)}
     {#if view}
       <RxTxSurface {view} tx={txState} {standard}
-        momentary={runtime.remoteController} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
+        momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
         onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
     {/if}
   {/snippet}
@@ -2301,10 +2322,20 @@
   <!-- Server failure stays visible beside every RX/TX presentation. -->
   {#snippet txFaultRecovery()}
     {#if txState.phase === 'failed'}
+      <!-- MOR-4978 round 4: a drained TOT cut is a completed, clean release,
+           not pending recovery — the recovery note must not claim otherwise
+           once the state is settled back in RX. The narrow layout (which has
+           no RX/TX fault line since MOR-2816) then shows the same operator
+           sentence as the TX panel, through `faultMessage`. -->
+      {@const settledCut = isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none'}
       <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
-        <p class="tx-fault-note" data-testid="tx-fault-reset-blocked" role="status">
-          TX recovery is pending on the server. Force Off remains available.
-        </p>
+        {#if settledCut}
+          <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>
+        {:else}
+          <p class="tx-fault-note" data-testid="tx-fault-reset-blocked" role="status">
+            {t('core.rxTx.fault.recoveryPending')}
+          </p>
+        {/if}
       </div>
     {/if}
   {/snippet}
@@ -2768,6 +2799,7 @@
       onToneModeChange={selectToneMode}
       onShiftChange={selectShift}
       onToneFreqStep={stepToneFreqFor}
+      onOffsetStep={stepOffsetFor}
     />
   {/snippet}
 
@@ -2814,7 +2846,7 @@
     which declared this zone in MOR-1370 (S6b-2). `sdr-test` also declares this zone; the remaining
     single-composition layouts (`mobile`/`lcd-*`) keep their existing bare path.
   -->
-  {#snippet scopeControlsSurface(screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet = false)}
+  {#snippet scopeControlsSurface(screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet = false, refOffset?: ScopeRefOffset)}
     {#if view?.scopeControls}
       <ScopeControlsSurface
         {...scopeFiniteRendererSelection}
@@ -2828,6 +2860,7 @@
         onSpanChange={scopeIntents.onSpanChange}
         onSpeedChange={scopeIntents.onSpeedChange}
         onRefChange={scopeIntents.onRefChange}
+        {refOffset}
       />
     {/if}
   {/snippet}
@@ -2994,7 +3027,7 @@
   {#snippet hostedScopeDisplay(allowBare = allowBareSurfaces)}
     {@render zoned('scopeDisplay', view?.scopeDisplay !== undefined, scopeDisplaySurface, allowBare)}
   {/snippet}
-  {#snippet hostedScopeControls(allowBare = allowBareSurfaces, screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet = false)}
+  {#snippet hostedScopeControls(allowBare = allowBareSurfaces, screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet = false, refOffset?: ScopeRefOffset)}
     <!-- MOR-2545 PR2: the toolbar-hosted row hands its screen-only group in
          through the SECOND parameter, so `zoned()` (which renders its body
          argument-less) gets a closing snippet. MOR-2545 PR3: the row TAIL
@@ -3003,7 +3036,7 @@
          [MORE ▾] key. MOR-2987: the FOURTH parameter opts the ⋯ menu into
          a BottomSheet (the phone layout); desktop callers omit it. -->
     {#snippet zonedBody()}
-      {@render scopeControlsSurface(screenGroup, rowTail, moreAsSheet)}
+      {@render scopeControlsSurface(screenGroup, rowTail, moreAsSheet, refOffset)}
     {/snippet}
     {@render zoned('scopeControls', view?.scopeControls !== undefined, zonedBody, allowBare)}
   {/snippet}

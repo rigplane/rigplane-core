@@ -312,16 +312,21 @@ class TestAcquisitionDrainExpiry:
         request = _request(deadline=1.0, max_age=1.0, timeout=None)
         rigctld_expired = RigctldServer._acquisition_request_expired  # noqa: SLF001
         web_expired = RadioPoller._acquisition_request_expired  # noqa: SLF001
+        # Outside the start-up gate the poller carries the normal window:
+        # a bare instance with the flag as __init__ sets it, so the real
+        # _answer_window_seconds logic runs without a radio.
+        web_poller = object.__new__(RadioPoller)
+        web_poller._startup_gate_open = False  # noqa: SLF001
 
         inside = 5.0 + _ACQUISITION_ANSWER_WINDOW_SECONDS / 2.0
         assert rigctld_expired(request, sent_at=5.0, now=inside) is True
-        assert web_expired(cast(Any, None), request, sent_at=5.0, now=inside) is False
+        assert web_expired(web_poller, request, sent_at=5.0, now=inside) is False
 
         # Control: once the send-relative window itself elapses the two rules
         # agree, so the split above is the rule and not the fixture.
         outside = 5.0 + _ACQUISITION_ANSWER_WINDOW_SECONDS + 0.1
         assert rigctld_expired(request, sent_at=5.0, now=outside) is True
-        assert web_expired(cast(Any, None), request, sent_at=5.0, now=outside) is True
+        assert web_expired(web_poller, request, sent_at=5.0, now=outside) is True
 
 
 class _SendingExecutor:

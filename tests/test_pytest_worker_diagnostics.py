@@ -47,13 +47,37 @@ def test_full_worker_diagnostics_wiring() -> None:
     upload = text.split("- name: Upload worker diagnostics", 1)[1].split("- name:", 1)[
         0
     ]
-    assert "if: always()" in upload and "retention-days: 3" in upload
+    # MOR-4718: the artifact is stored for a failed leg only and for one
+    # day. The whole `if` line is pinned, so `always()` cannot return through
+    # an `||`; the finalize step above still runs on every run.
+    assert "if: failure()\n" in upload and "retention-days: 1\n" in upload
+    assert "always()" not in upload
     assert "${{ matrix.python-version }}" in upload
+    finalize = text.split("- name: Bound worker diagnostics", 1)[1].split("- name:", 1)[
+        0
+    ]
+    assert "if: always()" in finalize
     assert (
         "uv run --no-sync python .github/scripts/pytest_worker_diagnostics.py --finalize"
         in text
     )
     assert "rc=${PIPESTATUS[0]}" in text and 'exit "$rc"' in text
+
+
+def test_full_pytest_output_upload_wiring() -> None:
+    """The full-matrix test job always uploads its pytest output (MOR-4214).
+
+    GitHub truncates a long step log in the web UI, so without the artifact a
+    red matrix leg could hide the failed test ids from anyone without a
+    runner-host login.
+    """
+    text = (ROOT / ".github/workflows/full.yml").read_text()
+    upload = text.split("- name: Upload pytest output", 1)[1].split("- name:", 1)[0]
+    assert "if: always()" in upload and "retention-days: 3" in upload
+    assert "actions/upload-artifact" in upload
+    assert "pytest-output-${{ matrix.python-version }}" in upload
+    assert "pytest-output.txt" in upload
+    assert "if-no-files-found: ignore" in upload
 
 
 def test_quick_worker_diagnostics_wiring() -> None:
@@ -74,10 +98,23 @@ def test_quick_worker_diagnostics_wiring() -> None:
         "pytest_worker_diagnostics.py --finalize" in finalize
         and "${{ runner.temp }}/pytest-worker-diagnostics" in finalize
     )
+    # MOR-4718: the finalize step still runs on every core run so the files
+    # exist when a failed shard uploads them.
+    assert "if: always() && needs.classify.outputs.core == 'true'" in finalize
     upload = text.split("- name: Upload worker diagnostics", 1)[1].split("- name:", 1)[
         0
     ]
-    assert "actions/upload-artifact" in upload and "always()" in upload
+    # The upload is the job's last step, so that slice runs on into the
+    # `quick` job and its own `if: always()`; cut it at that job.
+    upload = upload.split("\n\n  quick:", 1)[0]
+    # MOR-4718: the artifact is stored for a failed shard only and for one
+    # day. The whole `if` line is pinned, so `always()` cannot return through
+    # an `||`.
+    lines = upload.splitlines()
+    assert "actions/upload-artifact" in upload
+    assert "        if: failure() && needs.classify.outputs.core == 'true'" in lines
+    assert "          retention-days: 1" in lines
+    assert "always()" not in upload
     for leaf in (
         "events-*.jsonl",
         "phases-*.jsonl",
@@ -478,6 +515,101 @@ def test_diagnostic_artifact_bounds(tmp_path: Path) -> None:
     assert log.stat().st_size <= module.MAX_FILE_BYTES
     assert b"TRUNCATED" in log.read_bytes()
     assert (tmp_path / "bounds.json").is_file()
+
+
+def _load_worker_diag_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, HELPER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_append_bounded_keeps_the_final_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-4924: an overflowing event journal keeps its tail, not its head.
+
+    The old ``_append_bounded`` froze the file at the first MiB and dropped
+    every later event, so a red shard's journal ended long before the
+    failure. Compaction must keep the final events under the same cap.
+    """
+    module = _load_worker_diag_module("worker_diag_tail")
+    monkeypatch.setattr(module, "MAX_APPEND_BYTES", 4096)
+    path = tmp_path / "events-4242.jsonl"
+    total = 400
+    for index in range(total):
+        module._append_bounded(path, f'{{"event": "CASE", "index": {index}}}\n')
+    data = path.read_bytes()
+    assert len(data) <= module.MAX_APPEND_BYTES
+    records = [json.loads(line) for line in data.decode().splitlines()]
+    assert records, "compacted journal must not be empty"
+    kept = sorted(r["index"] for r in records if r.get("event") == "CASE")
+    assert kept, "compacted journal must keep whole event lines"
+    assert kept[-1] == total - 1
+    assert kept[0] > 0
+    assert any(str(r.get("event", "")).startswith("TRUNCATED") for r in records)
+
+
+def test_append_bounded_never_exceeds_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated overflows keep compacting: the newest write always lands."""
+    module = _load_worker_diag_module("worker_diag_tail_repeat")
+    monkeypatch.setattr(module, "MAX_APPEND_BYTES", 4096)
+    path = tmp_path / "events-4243.jsonl"
+    for index in range(1200):
+        module._append_bounded(path, f'{{"event": "CASE", "index": {index}}}\n')
+        assert path.stat().st_size <= module.MAX_APPEND_BYTES
+    text = path.read_text()
+    assert f'"index": {1199}' in text
+
+
+def test_truncate_keeps_the_tail(tmp_path: Path) -> None:
+    """MOR-4924: bounding a raw dump keeps its final bytes (the traceback)."""
+    module = _load_worker_diag_module("worker_diag_truncate")
+    path = tmp_path / "dump-4242-120.txt"
+    path.write_text("".join(f"line-{index:04d}\n" for index in range(200)))
+    assert module._truncate(path, 200) is True
+    data = path.read_bytes()
+    assert len(data) <= 200
+    assert b"TRUNCATED" in data
+    assert b"line-0199\n" in data
+    assert b"line-0000\n" not in data
+
+
+def test_truncate_leaves_a_small_file_alone(tmp_path: Path) -> None:
+    module = _load_worker_diag_module("worker_diag_truncate_small")
+    path = tmp_path / "dump-4242-240.txt"
+    path.write_bytes(b"short\n")
+    assert module._truncate(path, 200) is False
+    assert path.read_bytes() == b"short\n"
+
+
+def test_quick_shard_failure_artifacts_wiring() -> None:
+    """MOR-4924: a red/killed shard uploads files that name its failures.
+
+    The Run tests step records failures incrementally and writes a junit
+    report (flushed on SIGTERM when the shard is killed), and a dedicated
+    upload step ships the pytest output, the junit XML and the failures
+    file with ``if: always()`` so cancellation/timeout cannot silence them.
+    """
+    text = (ROOT / ".github/workflows/quick.yml").read_text()
+    job = text.split("\n  quick-python-tests:", 1)[1].split("\n  quick:", 1)[0]
+    run = job.split("- name: Run tests", 1)[1].split("- name:", 1)[0]
+    assert "-p pytest_junit_durable" in run
+    assert "--junitxml=" in run
+    assert "RIGPLANE_FAILURES_FILE" in run
+    upload = job.split("- name: Upload shard pytest output", 1)[1].split("- name:", 1)[
+        0
+    ]
+    assert "actions/upload-artifact" in upload
+    assert "if: always()" in upload
+    assert "${{ matrix.shard }}" in upload
+    for leaf in ("pytest-output.txt", "pytest-junit-", "pytest-failures-"):
+        assert leaf in upload
+    assert "if-no-files-found: ignore" in upload
 
 
 async def test_snapshot_omits_values_and_task_names(tmp_path: Path) -> None:

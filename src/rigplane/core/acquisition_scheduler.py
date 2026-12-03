@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol
+from typing import Any, Final, Literal, Protocol, TypedDict
 
 from rigplane.core.exceptions import BackgroundSendDropped
 from rigplane.core.state_acquisition_policy import (
@@ -33,9 +33,11 @@ from rigplane.core.state_pipeline_contracts import (
     AcquisitionClass,
     ChangeSet,
     FieldChange,
+    FieldFamily,
     FieldPath,
     Observation,
     SourceMetadata,
+    VfoSlot,
     acquisition_class_for_path,
     demoted_acquisition_class,
     startup_critical_path,
@@ -49,6 +51,7 @@ from rigplane.core.state_store import (
     StateSnapshot,
     StateStore,
 )
+from rigplane.startup_abort import StartupAbortReason
 
 __all__ = [
     "AcquisitionMethod",
@@ -94,6 +97,9 @@ class DeclaredCommandDefect(RuntimeError):
     and ``Refusing to start a half-working server.``; it names the declared
     paths and, for a refusal or a parse failure, the command or parse template
     and the frame received verbatim.
+
+    ``reason_code`` is the typed start-up abort cause (MOR-4972); the gate
+    renders it as the ``[reason=<code>]`` token its abort message carries.
     """
 
     def __init__(
@@ -104,18 +110,38 @@ class DeclaredCommandDefect(RuntimeError):
         command: str,
         frame: str,
         detail: str,
+        reason_code: StartupAbortReason | None = None,
+        fallback_command: str = "",
     ) -> None:
         self.label = label
         self.paths = paths
         self.command = command
+        #: MOR-5004: the plain read also tried for this path (``"03"``), or
+        #: empty when only ``command`` was sent.
+        self.fallback_command = fallback_command
         self.frame = frame
         self.detail = detail
+        #: Typed start-up abort cause (MOR-4972), set by the producer
+        #: that builds the defect — never sniffed out of the text.
+        self.reason_code = reason_code
         parts = [f"declared read {label!r} ({', '.join(str(p) for p in paths)})"]
         if command:
-            parts.append(f"command {command!r}")
+            fallback = f" (fallback {fallback_command!r})" if fallback_command else ""
+            parts.append(f"command {command!r}{fallback}")
         if frame:
             parts.append(f"frame {frame!r}")
         super().__init__(f"{'; '.join(parts)}: {detail}")
+
+
+DeclaredReadFailure = Literal["refused", "malformed", "timeout"]
+
+#: Closed map from a declared-read failure to its start-up abort code
+#: (MOR-4972) — the only place this mapping lives.
+_DECLARED_FAILURE_REASON_CODES: dict[DeclaredReadFailure, StartupAbortReason] = {
+    "refused": StartupAbortReason.DECLARED_READ_REFUSED,
+    "malformed": StartupAbortReason.DECLARED_READ_MALFORMED,
+    "timeout": StartupAbortReason.DECLARED_READ_TIMEOUT,
+}
 
 
 AcquisitionMethod = Literal["poll", "command_response", "wait_for_unsolicited"]
@@ -469,6 +495,12 @@ _CLASS_RANK: dict[AcquisitionClass, int] = {
 _MIN_RECONCILIATION_MAX_AGE = 1e-9
 #: MOR-4058: the failure reason of a read the radio refused (CI-V ``FA``).
 _REFUSED: Final[str] = "acquisition_request_refused"
+#: MOR-3856: the failure reason of a read that got no answer within its
+#: declared window — recorded when an unanswered path completes a
+#: still-pending request itself (the Yaesu lane shape; a drain seat's
+#: terminal timeout is counted under ``acquisition_request_timeout``
+#: before the marking runs and finds the request already dropped).
+_UNANSWERED: Final[str] = "acquisition_request_unanswered"
 #: MOR-1898: liveness budget for a request whose ``max_age`` is the
 #: freshness epsilon (``_MIN_RECONCILIATION_MAX_AGE`` or below) and that
 #: carries no explicit ``timeout``. Such a
@@ -545,10 +577,49 @@ def civ_transport_budget_hz(radio: object) -> float | None:
 
 @dataclass(slots=True)
 class _ReadRefusal:
-    """A path whose read the radio refused, and when to ask again (MOR-4058)."""
+    """A path whose read cannot answer now, and when to ask again.
+
+    MOR-4058: the radio refused it (a NAK — a terminal answer). MOR-3856:
+    it got no answer within its declared window. Both marks keep the same
+    ledger shape — how many times in a row, and the monotonic time before
+    which an automatic ask is withheld.
+    """
 
     count: int
     retry_at: float
+    failure: DeclaredCommandDefect | None = None
+    malformed: bool = False
+
+    def message(self, path: FieldPath) -> str:
+        name = path.name.replace("_", " ")
+        if self.malformed:
+            cause = f"The radio returned an invalid reply for {name}."
+        else:
+            cause = f"The radio refused to report {name}."
+        return (
+            f"{cause} The control is unavailable until the radio answers. "
+            "The app is still connected."
+        )
+
+    def diagnostic(self, path: FieldPath) -> ReadRefusalDiagnostic:
+        failure = self.failure
+        return {
+            "status": "unavailable",
+            "message": self.message(path),
+            "command": "" if failure is None else failure.command,
+            "frame": "" if failure is None else failure.frame,
+            "detail": "" if failure is None else failure.detail,
+        }
+
+
+class ReadRefusalDiagnostic(TypedDict):
+    """Wire evidence for an unavailable field in the runtime diagnostics."""
+
+    status: Literal["unavailable"]
+    message: str
+    command: str
+    frame: str
+    detail: str
 
 
 class AcquisitionScheduler:
@@ -579,6 +650,8 @@ class AcquisitionScheduler:
         "_prime_cursor",
         "_profile",
         "_refused_paths",
+        "_reported_read_failures",
+        "_unanswered_paths",
         "_requests_by_key",
         "_startup_defect",
         "_tx_active",
@@ -606,6 +679,10 @@ class AcquisitionScheduler:
         # MOR-4058: paths whose read the radio refused (NAK); any answer for
         # the path drops it.
         self._refused_paths: dict[FieldPath, _ReadRefusal] = {}
+        self._reported_read_failures: set[FieldPath] = set()
+        # MOR-3856: paths whose read got no answer within its declared
+        # window; any answer for the path drops it the same way.
+        self._unanswered_paths: dict[FieldPath, _ReadRefusal] = {}
         self._claims_by_request_id: dict[str, _AcquisitionClaim] = {}
         # request id -> per-path timestamp of the drain pass that sent it,
         # dropped where the request is removed from ``_requests_by_key``.
@@ -678,7 +755,7 @@ class AcquisitionScheduler:
         A poll group is class-derived when none of its paths has a
         ``field_policies`` entry. Every other group keeps its declared
         cadence and is passed to :func:`fit_to_budget` as reserved demand:
-        in transmit all of it, in receive its non-``tx_only`` part. Each
+        excluding policies reserved for the other window. Each
         polled path counts as one query per cadence. Receive and transmit
         are fitted separately; the windows that do not fit are logged here,
         in one warning, with their numbers.
@@ -697,7 +774,8 @@ class AcquisitionScheduler:
             if any(path in self._profile.field_policies for path in paths):
                 assert key.policy.cadence_seconds is not None
                 rate = len(paths) / key.policy.cadence_seconds
-                reserved[True] += rate
+                if not key.policy.rx_only:
+                    reserved[True] += rate
                 if not key.policy.tx_only:
                     reserved[False] += rate
                 continue
@@ -775,14 +853,20 @@ class AcquisitionScheduler:
         """Atomically bind one pending request flight to its dispatch seat."""
 
         # Another seat may complete this envelope while a drain awaits an
-        # earlier entry from the same per-pass snapshot.
-        key = _request_key(
-            request.paths[0],
-            acquisition_method=request.acquisition_method,
-            policy=request.policy,
+        # earlier entry from the same per-pass snapshot. The lookup is by
+        # request id, not by the key recomputed from ``paths[0]``: the
+        # dispatch view may narrow a mixed automatic request to its askable
+        # paths (MOR-4063), so the view's first path need not be the one
+        # the queued entry is stored under.
+        pending = next(
+            (
+                queued
+                for queued in self._requests_by_key.values()
+                if queued.id == request.id
+            ),
+            None,
         )
-        pending = self._requests_by_key.get(key)
-        if pending is None or pending.id != request.id:
+        if pending is None:
             return False
 
         existing = self._claims_by_request_id.get(request.id)
@@ -993,20 +1077,22 @@ class AcquisitionScheduler:
             return availability
 
         if normalized_priority in _AUTOMATIC_PRIORITIES:
-            # MOR-4058: automatic work (priming, cadence, reconciliation)
-            # waits out a refusal's retry delay; a read asked for by name
-            # goes out regardless.
+            # MOR-4058/MOR-3856: automatic work (priming, cadence,
+            # reconciliation) waits out a refusal's or an unanswered
+            # window's retry delay; a read asked for by name goes out
+            # regardless.
             askable = tuple(
                 path
                 for path in normalized_paths
-                if not self._refusal_withheld(path, now)
+                if not self._unavailable_withheld(path, now)
             )
             if not askable:
                 return EnsureFreshResult(
                     status=AcquisitionStatus.UNAVAILABLE,
                     message=(
                         f"{', '.join(str(path) for path in normalized_paths)}: "
-                        "refused by the radio; asked again after its retry delay"
+                        "unavailable (refused, or no answer within its "
+                        "window); asked again after its retry delay"
                     ),
                 )
             normalized_paths = askable
@@ -1150,10 +1236,18 @@ class AcquisitionScheduler:
         Requests a caller asked for by name (``NORMAL``/``COMMAND``/
         ``USER``) are never gated here. Requests re-queued by
         :meth:`resume_external_cat` pass through the same gate.
+
+        MOR-4063: a MIXED automatic request -- one refused or contradicted
+        path queued beside an eligible sibling -- is returned narrowed to
+        the paths that may be asked now, so the refused path is not sent
+        inside its retry delay while the sibling still goes out. The queued
+        request itself keeps every path (withheld, not deleted): once the
+        refusal's retry delay expires the path joins the dispatch again.
         """
 
+        now = self._clock.now()
         eligible = (
-            request
+            self._askable_view(request, now=now)
             for request in self._requests_by_key.values()
             if self.is_dispatchable(request)
         )
@@ -1177,12 +1271,18 @@ class AcquisitionScheduler:
         """Return whether ``request`` passes the dispatch gates right now.
 
         The per-request form of :meth:`dispatchable_requests`' filter (the
-        ``tx_only`` and conditional-availability gates), for a drain that
+        phase and conditional-availability gates), for a drain that
         awaits between sends: the tuple it took at the start of the pass can
         go stale while an earlier read is in flight, so it asks again, after
         :meth:`note_availability`, before each send (MOR-3630).
         """
 
+        if (
+            self._tx_active
+            and request.policy.rx_only
+            and request.priority in _AUTOMATIC_PRIORITIES
+        ):
+            return False
         return (
             self._tx_active
             or request.priority is not AcquisitionPriority.RECONCILIATION
@@ -1237,9 +1337,34 @@ class AcquisitionScheduler:
         now = self._clock.now()
         return request.priority in _AUTOMATIC_PRIORITIES and all(
             self._availability.get(path, True) is False
-            or self._refusal_withheld(path, now)
+            or self._unavailable_withheld(path, now)
             for path in request.paths
         )
+
+    def _askable_view(
+        self, request: AcquisitionRequest, *, now: float
+    ) -> AcquisitionRequest:
+        """The dispatch view of ``request``: its askable paths only (MOR-4063).
+
+        An automatic request queued with a sibling mix -- one path refused
+        or contradicted, one eligible -- is narrowed to the eligible paths
+        so the drain does not send the refused path inside its retry delay.
+        Requests a caller asked for by name keep every path they asked for;
+        the narrowing never applies to them. The id is kept, so the drain's
+        in-flight ledger, claims and dispatch records stay coherent.
+        """
+
+        if request.priority not in _AUTOMATIC_PRIORITIES:
+            return request
+        askable = tuple(
+            path
+            for path in request.paths
+            if self._availability.get(path, True) is not False
+            and not self._unavailable_withheld(path, now)
+        )
+        if not askable or askable == request.paths:
+            return request
+        return self._replace_request_paths(request, paths=askable)
 
     def due_requests(
         self,
@@ -1259,6 +1384,7 @@ class AcquisitionScheduler:
         fresh cadence interval from the TX-start moment. Callers derive
         ``tx_active`` from their own observed PTT state; this method has no
         opinion on where that comes from.
+        A group with ``rx_only`` follows the same rule for the receive window.
 
         ``availability`` carries what :func:`resolve_available_when` made of
         each conditional field's declared ``available_when`` clauses
@@ -1581,6 +1707,39 @@ class AcquisitionScheduler:
             return True
         return False
 
+    def record_declared_read_failure(
+        self, defect: DeclaredCommandDefect, *, reason: DeclaredReadFailure, now: float
+    ) -> None:
+        """Retain critical failures for startup and back off optional reads."""
+
+        # MOR-4972: the typed abort code comes from the producer's typed
+        # ``reason``, never from the message text. Backfill it when the
+        # producer did not stamp the defect itself.
+        if defect.reason_code is None:
+            defect.reason_code = _DECLARED_FAILURE_REASON_CODES[reason]
+        critical = tuple(path for path in defect.paths if startup_critical_path(path))
+        optional = tuple(path for path in defect.paths if path not in critical)
+        if critical:
+            if optional:
+                self.record_startup_defect(
+                    DeclaredCommandDefect(
+                        label=defect.label,
+                        paths=critical,
+                        command=defect.command,
+                        frame=defect.frame,
+                        detail=defect.detail,
+                        reason_code=defect.reason_code,
+                    )
+                )
+            else:
+                self.record_startup_defect(defect)
+        if reason == "timeout":
+            self.record_read_timeout(optional, now=now)
+        else:
+            self.record_read_refusal(
+                optional, now=now, failure=defect, malformed=reason == "malformed"
+            )
+
     def record_startup_defect(self, defect: DeclaredCommandDefect) -> None:
         """Keep the first declared-command defect a backend reports.
 
@@ -1643,7 +1802,12 @@ class AcquisitionScheduler:
         answered — unavailable on this radio as it is set up now — and leaves
         the set, unless it is safety-critical (``startup_critical_path``);
         the gate counts a critical path's refusals as failed reads instead
-        (:meth:`consecutive_refusals`).
+        (:meth:`consecutive_refusals`). MOR-3856: a path whose read got no
+        answer within its declared window (:meth:`record_read_timeout`)
+        leaves the set the same way — an optional read must not hold the
+        initial-state gate forever — while a critical one keeps blocking
+        and counts its failed attempts through
+        :meth:`consecutive_request_timeouts`.
 
         ``availability`` carries what :func:`resolve_available_when` made of
         each conditional field's declared clauses. A path it omits is
@@ -1670,7 +1834,11 @@ class AcquisitionScheduler:
                     and profile.capability_for(path).startup_required
                     and not profile.policy_for(path).tx_only
                     and availability.get(path, True) is not False
-                    and (path not in self._refused_paths or startup_critical_path(path))
+                    and (
+                        path not in self._refused_paths
+                        and path not in self._unanswered_paths
+                        or startup_critical_path(path)
+                    )
                 ),
                 key=str,
             )
@@ -1794,22 +1962,44 @@ class AcquisitionScheduler:
 
         return frozenset(self._refused_paths)
 
-    def end_refusals(self, paths: Iterable[FieldPath]) -> None:
-        """The radio answered *paths*: their refusal and its delay are over.
+    def declared_read_refusals(self) -> dict[FieldPath, str]:
+        """Return the active declared-read failures for the public field status."""
+        return {
+            path: refusal.message(path)
+            for path, refusal in self._refused_paths.items()
+            if refusal.failure is not None
+        }
 
-        Called for every accepted observation, whether or not a request was
-        waiting for it (a direct getter's answer counts too).
+    def unanswered_paths(self) -> frozenset[FieldPath]:
+        """Return the paths whose last read got no answer (MOR-3856)."""
+
+        return frozenset(self._unanswered_paths)
+
+    def end_refusals(self, paths: Iterable[FieldPath]) -> None:
+        """The radio answered *paths*: their unavailability is over.
+
+        Called for every accepted observation, whether or not a request
+        was waiting for it (a direct getter's answer counts too). Clears
+        both marks — the refusal (MOR-4058) and the unanswered window
+        (MOR-3856).
         """
 
-        answered = sorted(
-            (path for path in paths if path in self._refused_paths), key=str
+        marked = sorted(
+            (
+                path
+                for path in paths
+                if path in self._refused_paths or path in self._unanswered_paths
+            ),
+            key=str,
         )
-        for path in answered:
-            del self._refused_paths[path]
-        if answered:
+        for path in marked:
+            self._refused_paths.pop(path, None)
+            self._unanswered_paths.pop(path, None)
+        if marked:
             logger.info(
-                "acquisition: %s answered again after a refusal",
-                ", ".join(str(path) for path in answered),
+                "acquisition: %s answered again after a refusal or an "
+                "unanswered window",
+                ", ".join(str(path) for path in marked),
             )
 
     def consecutive_refusals(self, path: FieldPath) -> int:
@@ -1823,6 +2013,8 @@ class AcquisitionScheduler:
         paths: Iterable[FieldPath],
         *,
         now: float,
+        failure: DeclaredCommandDefect | None = None,
+        malformed: bool = False,
     ) -> None:
         """The radio answered a read of *paths* with a refusal (MOR-4058).
 
@@ -1847,8 +2039,19 @@ class AcquisitionScheduler:
             self._refused_paths[path] = _ReadRefusal(
                 count=self.consecutive_refusals(path) + 1,
                 retry_at=now + self._refusal_retry_seconds(path),
+                failure=failure,
+                malformed=malformed,
             )
-        if newly:
+            if failure is not None and path not in self._reported_read_failures:
+                self._reported_read_failures.add(path)
+                logger.warning(
+                    "acquisition: %s (%s, command %r, frame %r)",
+                    self._refused_paths[path].message(path),
+                    path,
+                    failure.command,
+                    failure.frame,
+                )
+        if newly and failure is None:
             logger.info(
                 "acquisition: the radio refused the read of %s; "
                 "treating it as answered (unavailable) until it answers",
@@ -1868,6 +2071,68 @@ class AcquisitionScheduler:
                     link_healthy=False,
                 )
 
+    def record_read_timeout(
+        self,
+        paths: Iterable[FieldPath],
+        *,
+        now: float,
+    ) -> None:
+        """A read of *paths* got no answer within its window (MOR-3856).
+
+        The unanswered twin of :meth:`record_read_refusal`. Whether a
+        radio answers a declared read at all can depend on its mode or
+        setup (FTX-1 ``NA;`` in C4FM), exactly like a refusal, so the
+        lapse is recorded at runtime, not declared. The paths stop
+        holding the startup gate (:meth:`unobserved_startup_paths`)
+        unless they are safety-critical (``startup_critical_path`` —
+        those keep blocking and count their failed attempts elsewhere),
+        and an automatic ask waits out the same idle-ceiling retry a
+        refusal gets; the cadence machinery keeps its MOR-2614 retry.
+        An answer ends the mark (:meth:`end_refusals`).
+
+        A drain seat whose request terminally timed out reaches this
+        through :meth:`record_acquisition_failure` (which drops the
+        request first); a lane-based backend without scheduler requests
+        — the Yaesu CAT observation adapter — calls this directly.
+        """
+
+        unanswered = frozenset(paths)
+        if not unanswered:
+            return
+        newly = sorted(
+            (path for path in unanswered if path not in self._unanswered_paths),
+            key=str,
+        )
+        for path in unanswered:
+            self._unanswered_paths[path] = _ReadRefusal(
+                count=self._consecutive_unanswered(path) + 1,
+                retry_at=now + self._refusal_retry_seconds(path),
+            )
+        if newly:
+            logger.info(
+                "acquisition: the radio did not answer the read of %s "
+                "within its window; treating it as unavailable until it "
+                "answers",
+                ", ".join(str(path) for path in newly),
+            )
+        for request in self.pending_requests():
+            matched = tuple(path for path in request.paths if path in unanswered)
+            if not matched:
+                continue
+            subset = replace(request, paths=matched)
+            if self.may_credit(subset, observation_timestamp=now):
+                self.record_acquisition_failure(
+                    subset,
+                    reason=_UNANSWERED,
+                    failed_paths=matched,
+                    now=now,
+                    link_healthy=False,
+                )
+
+    def _consecutive_unanswered(self, path: FieldPath) -> int:
+        unanswered = self._unanswered_paths.get(path)
+        return 0 if unanswered is None else unanswered.count
+
     def _refusal_retry_seconds(self, path: FieldPath) -> float:
         """How long a refused path waits before its next read (MOR-4058).
 
@@ -1886,6 +2151,28 @@ class AcquisitionScheduler:
     def _refusal_withheld(self, path: FieldPath, now: float) -> bool:
         refusal = self._refused_paths.get(path)
         return refusal is not None and refusal.retry_at > now
+
+    def declared_read_deferred(
+        self, paths: tuple[FieldPath, ...], *, now: float
+    ) -> bool:
+        """Defer a lane read if all its outputs are inside their retry window."""
+
+        return bool(paths) and all(self._refusal_withheld(path, now) for path in paths)
+
+    def _unavailable_withheld(self, path: FieldPath, now: float) -> bool:
+        """Whether an automatic ask of *path* waits (MOR-4058/MOR-3856).
+
+        True while either unavailability mark — a refusal (NAK) or a read
+        that got no answer within its declared window — has its retry
+        delay still running. Cadence polling is NOT gated here: a
+        terminal timeout keeps its MOR-2614 cadence retry.
+        """
+
+        return self._refusal_withheld(path, now) or self._unanswered_withheld(path, now)
+
+    def _unanswered_withheld(self, path: FieldPath, now: float) -> bool:
+        unanswered = self._unanswered_paths.get(path)
+        return unanswered is not None and unanswered.retry_at > now
 
     def record_acquisition_failure(
         self,
@@ -1954,6 +2241,13 @@ class AcquisitionScheduler:
                 self._forget_dispatch(request.id)
                 self._pending_cadence_by_key.pop(key, None)
 
+        # MOR-3856 is deliberately NOT wired here: a drain seat's terminal
+        # timeout keeps its seat-specific gate behaviour (the web gate's
+        # MOR-2749/MOR-4456 non-critical deadline serves the path unknown
+        # after 10 s and leaves it in the startup set). The unanswered
+        # window is recorded by the backend that owns the window — the
+        # Yaesu CAT observation adapter, where no such deadline existed.
+
         if request.policy.cadence_seconds is None:
             return
         timestamp = self._clock.now() if now is None else now
@@ -2014,6 +2308,10 @@ class AcquisitionScheduler:
             "deferredRequestCount": len(self._deferred),
             "failedRequestCount": self._failed_request_count,
             "failureCountByReason": dict(self._failure_count_by_reason),
+            "readRefusals": {
+                str(path): mark.diagnostic(path)
+                for path, mark in self._refused_paths.items()
+            },
             "cadenceByPath": cadence_by_path,
             "cadenceByGroup": cadence_by_group,
             "requestPressureByPriorityFamily": self._request_pressure(),
@@ -2196,6 +2494,8 @@ class AcquisitionScheduler:
                 continue
             policy = key.policy
             if policy.cadence_seconds is None:
+                continue
+            if policy.rx_only and tx_active:
                 continue
             if policy.tx_only and not tx_active:
                 # MOR-1485: skip entirely rather than dedupe/defer — no query
@@ -2781,6 +3081,8 @@ def _clause_source(snapshot: StateSnapshot, path: FieldPath) -> FieldSnapshot | 
 def resolve_available_when(
     profile: RadioAcquisitionProfile,
     snapshot: StateSnapshot,
+    *,
+    mode_blocked_fields: dict[FieldPath, str | None] | None = None,
 ) -> dict[FieldPath, bool | None]:
     """Resolve each conditional field's declared availability in ``snapshot``.
 
@@ -2789,6 +3091,10 @@ def resolve_available_when(
     absent. ``True`` when every clause holds, ``False`` when one is
     contradicted, ``None`` while a clause's source field has not been
     observed and none of the others is contradicted.
+
+    When supplied, ``mode_blocked_fields`` records the mode that excludes a field,
+    or ``None`` for a reading older than the last mode change. This leaves
+    acquisition free to refresh the latter as soon as the mode allows it.
     """
 
     resolved: dict[FieldPath, bool | None] = {}
@@ -2796,14 +3102,37 @@ def resolve_available_when(
         if not policy.available_when:
             continue
         state: bool | None = True
+        mode_change: float | None = None
         for clause in policy.available_when:
             source = _clause_source(snapshot, clause.field)
             if source is None:
                 state = None
                 continue
-            if not availability_clause_holds(clause, source.value):
+            allowed = availability_clause_holds(clause, source.value)
+            if (
+                mode_blocked_fields is not None
+                and clause.field.family is FieldFamily.FREQ_MODE
+                and clause.field.slot is VfoSlot.ACTIVE
+                and clause.field.name == "mode"
+                and isinstance(source.value, str)
+            ):
+                if not allowed:
+                    mode_blocked_fields[path] = source.value
+                elif source.last_changed_monotonic is not None and (
+                    mode_change is None or source.last_changed_monotonic > mode_change
+                ):
+                    mode_change = source.last_changed_monotonic
+            if not allowed:
                 state = False
                 break
+        if (
+            mode_blocked_fields is not None
+            and mode_change is not None
+            and state is True
+        ):
+            field = _clause_source(snapshot, path)
+            if field is not None and field.last_observed_monotonic < mode_change:
+                mode_blocked_fields[path] = None
         resolved[path] = state
     return resolved
 

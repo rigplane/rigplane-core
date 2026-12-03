@@ -45,7 +45,7 @@ from ..core.radio_protocol import (
     RelativeVfoReadbackCapable,
 )
 from ..audio.route import apply_wsjtx_data_mod_input, profile_data_mode_count
-from ..core.state_diagnostics import StateDiagnosticsRecorder
+from ..core.state_diagnostics import StateDiagnosticsRecorder, UNKNOWN_STATUS
 from ..core.state_pipeline_contracts import (
     CommandIntent,
     FieldPath,
@@ -63,6 +63,7 @@ from ..core.tx_safety import (
     TxReleaseReason,
 )
 from ..exceptions import ConnectionError, TimeoutError as RigplaneTimeoutError
+from ..profiles import RadioProfile
 from ..radio_protocol import StateModelCapable, StateModelService, StateStoreCapable
 from ..radio_state import RadioState, ReceiverState
 from ..runtime import _poller_types as tx_commands  # noqa: TID251
@@ -80,11 +81,14 @@ from ..runtime.managed_tx_submission import (
 from ..types import Mode
 from .contract import (  # noqa: TID251
     CIV_TO_HAMLIB_MODE,
+    COMMAND_TABLE,
     HAMLIB_MODE_MAP,
+    HAMLIB_PACKET_MODES,
     HamlibError,
     RigctldCommand,
     RigctldConfig,
     RigctldResponse,
+    profile_mode_table,
 )
 from .utils import get_mode_reader  # noqa: TID251
 
@@ -290,27 +294,6 @@ def _passband_to_filter(passband_hz: int) -> int | None:
     return 3
 
 
-def _split_mode_values(
-    mode: object, filter_num: object, data_mode: object
-) -> tuple[str, str]:
-    """Format an unselected-VFO mode tuple as ``(mode, passband)`` lines.
-
-    Same display mapping as ``get_mode``: the DATA sub-mode (an int on
-    the way in, never narrowed to bool) selects the packet-mode label.
-    """
-    mode_str = _mode_to_hamlib_str(mode)
-    filt = None if filter_num is None else int(filter_num)
-    data = 0 if data_mode is None else int(data_mode)
-    if data:
-        if mode_str == "USB":
-            mode_str = "PKTUSB"
-        elif mode_str == "LSB":
-            mode_str = "PKTLSB"
-        elif mode_str == "RTTY":
-            mode_str = "PKTRTTY"
-    return mode_str, str(_filter_to_passband(filt))
-
-
 # The supervisor took the request: a lease is ours (key), or a durable OFF is
 # owed and will be retried until the rig confirms it (unkey). Anything else and
 # nothing reached the wire.
@@ -436,6 +419,12 @@ _UNAPPLIED_LIFECYCLE_ERRORS: dict[str, HamlibError] = {
     "timed_out": HamlibError.ETIMEOUT,
 }
 
+# MOR-4157: fallback liveness stale window (milliseconds) for a radio object
+# that does not declare ``liveness_stale_after_ms`` (test doubles; every
+# shipping backend declares its own). Same value and role as the web seat's
+# ``connection.liveness`` payload default (MOR-3845).
+_LINK_LOSS_DEFAULT_STALE_AFTER_MS: float = 2000.0
+
 
 def _mode_to_hamlib_str(mode: object) -> str:
     """Normalize backend mode values to a hamlib-compatible string."""
@@ -443,10 +432,9 @@ def _mode_to_hamlib_str(mode: object) -> str:
         return str(CIV_TO_HAMLIB_MODE.get(mode.value, mode.name))
     if isinstance(mode, str):
         name = mode.upper()
-        native_packet_modes = {"DATA-U": "PKTUSB", "DATA-L": "PKTLSB"}
-        if name in native_packet_modes:
-            return native_packet_modes[name]
-        core_mode = Mode.__members__.get(name)
+        if name == UNKNOWN_STATUS:
+            raise _RigctldCommandFailure(HamlibError.ENAVAIL)
+        core_mode = Mode.__members__.get(name.replace("-", "_"))
         return (
             name if core_mode is None else CIV_TO_HAMLIB_MODE.get(core_mode.value, name)
         )
@@ -699,7 +687,7 @@ class _RigctldCommandExecutor:
                 await self.handler._apply_packet_data_mode(
                     receiver=receiver, filter_width=filter_width
                 )
-            elif str(params.get("mode", "")).upper() in ("USB", "LSB"):
+            elif self.handler._profile_mode_name(mode) in ("USB", "LSB"):
                 await self.handler._apply_plain_ssb_data_off(receiver=receiver)
         elif intent.name == "set_ptt":
             # The owner identity rides on the intent, not on the handler's
@@ -945,6 +933,25 @@ class RigctldHandler:
         self._key_down_backstop_token: int = 0
         self._key_down_backstop_session: str | None = None
         self._routing = create_routing(radio, getattr(config, "max_power_w", 100.0))
+        profile = getattr(radio, "profile", None)
+        mode_profile = profile if isinstance(profile, RadioProfile) else None
+        self._mode_profiled = mode_profile is not None
+        self._mode_table = profile_mode_table(mode_profile)
+        self._native_mode_names = {
+            native: entry.hamlib
+            for native, entry in (
+                mode_profile.mode_entries.items() if mode_profile else ()
+            )
+            if entry.hamlib is not None
+        }
+        self._packet_mode_names = {
+            self._profile_mode_name(mode.native): name
+            for name, mode in self._mode_table.items()
+            if mode.packet
+        }
+        # MOR-4157: the link-loss reason currently latched for the one-episode
+        # transition log (None = link considered up; see _link_loss_refusal).
+        self._link_loss_reason_logged: str | None = None
         if state_store is None and isinstance(radio, StateStoreCapable):
             state_store = radio.state_store
         self._has_canonical_state_store = isinstance(state_store, StateStore)
@@ -1195,6 +1202,97 @@ class RigctldHandler:
             raise RigplaneTimeoutError("Radio is not ready for mirror reads")
         state = getattr(self._radio, "radio_state", None)
         return state if isinstance(state, RadioState) else None
+
+    def _link_loss_reason(self) -> str | None:
+        """Why the link-loss gate may refuse commands, or ``None`` when reachable.
+
+        The reason names the fact, not the refusal scope: which commands a
+        reason refuses is :meth:`_link_loss_refusal`'s decision. MOR-4157:
+        reads existing health sources only, adds no tracker. The
+        ``Radio.connected`` member is the link fact; the decode-point
+        liveness stamp ``last_valid_frame_monotonic`` with its
+        backend-declared ``liveness_stale_after_ms`` window (the same pair
+        the web seat publishes as ``connection.liveness``, MOR-3845) is the
+        state-freshness fact. A stamp of ``None`` means the radio has not
+        answered on this connection generation; it refutes nothing on its
+        own, so only ``connected is False`` refuses then.
+        """
+        radio = self._radio
+        if getattr(radio, "connected", None) is False:
+            return "link_down"
+        stamp = getattr(radio, "last_valid_frame_monotonic", None)
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            stale_after_ms = getattr(radio, "liveness_stale_after_ms", None)
+            if (
+                not isinstance(stale_after_ms, (int, float))
+                or isinstance(stale_after_ms, bool)
+                or stale_after_ms <= 0
+            ):
+                stale_after_ms = _LINK_LOSS_DEFAULT_STALE_AFTER_MS
+            if (time.monotonic() - float(stamp)) * 1000.0 > float(stale_after_ms):
+                return "state_stale"
+        return None
+
+    def _link_loss_refusal(self, cmd: RigctldCommand) -> RigctldResponse | None:
+        """MOR-4157 gate: a lost radio link must not answer ``RPRT 0``.
+
+        One mechanism for every radio, with the two reasons refusing
+        different scopes:
+
+        * ``link_down`` (``Radio.connected is False``): reads and writes
+          are both refused. Nothing can be delivered, and no cached
+          mirror may answer for the radio.
+        * ``state_stale``: commands that may answer from cache are refused
+          unless their declared live-read method is available. A cached
+          read must not return values the radio may no longer hold.
+          Inferred power status also requires freshness. Writes are NOT
+          refused: a quiet link is not a down link (an IC-705 over Wi-Fi
+          lags mid-transmission exactly
+          when a client sends PTT off), so every write, an unkey first
+          of all, takes the normal path (:meth:`_route_ptt`, the MOR-1904
+          backstop, managed TX) and this seat reports its real terminal
+          result — success, NAK or timeout.
+
+        The transition into each refusing reason is logged once per
+        episode; the first healthy answer clears the latch.
+        """
+        definition = COMMAND_TABLE.get(cmd.long_cmd)
+        if definition is not None and definition.radio_access == "local":
+            return None
+        reason = self._link_loss_reason()
+        if reason is None:
+            if self._link_loss_reason_logged is not None:
+                logger.info("rigctld link_lost cleared: radio answers again")
+                self._link_loss_reason_logged = None
+            return None
+        if reason == "state_stale" and cmd.is_set:
+            return None
+        if reason == "state_stale" and definition is not None:
+            if definition.radio_access in ("live", "write"):
+                return None
+            if (
+                definition.radio_access == "live_or_cache"
+                and definition.live_read_method is not None
+                and callable(getattr(self._radio, definition.live_read_method, None))
+            ):
+                return None
+        if self._link_loss_reason_logged != reason:
+            if reason == "link_down":
+                logger.warning(
+                    "rigctld link_lost: refusing '%s' and further radio "
+                    "commands (reason=link_down); cached state will not be "
+                    "answered as RPRT 0 until the radio answers again",
+                    cmd.long_cmd,
+                )
+            else:
+                logger.warning(
+                    "rigctld state_stale: refusing cached read '%s' "
+                    "(reason=state_stale); writes still go to the radio and "
+                    "report their real result",
+                    cmd.long_cmd,
+                )
+            self._link_loss_reason_logged = reason
+        return _err(HamlibError.ETIMEOUT)
 
     def _main_receiver_state(self) -> ReceiverState | None:
         state = self._radio_state(require_ready=False)
@@ -1550,6 +1648,12 @@ class RigctldHandler:
         ready_token = _RIGCTLD_PTT_READY.set(ptt_ready)
         # Read-only gate
         try:
+            # MOR-4157: link_down refuses reads and writes; state_stale
+            # refuses only cache-answered reads (writes must reach the
+            # radio). Both before any controller seat is taken.
+            link_loss = self._link_loss_refusal(cmd)
+            if link_loss is not None:
+                return link_loss
             controller = getattr(self._radio, "_controller_authority", None)
             if isinstance(controller, ControllerAuthority) and (
                 cmd.is_set or cmd.long_cmd == "send_raw"
@@ -1750,6 +1854,19 @@ class RigctldHandler:
     # Mode commands
     # ------------------------------------------------------------------
 
+    def _profile_mode_name(self, mode: object) -> str:
+        native = mode.name if isinstance(mode, Mode) else mode
+        if isinstance(native, str):
+            alias = self._native_mode_names.get(native) or self._native_mode_names.get(
+                native.replace("_", "-")
+            )
+            if alias is not None:
+                return alias
+        return _mode_to_hamlib_str(mode)
+
+    def _mode_response_name(self, mode: str, data_mode: int) -> str:
+        return self._packet_mode_names.get(mode, mode) if data_mode else mode
+
     async def _cmd_get_mode(self, cmd: RigctldCommand) -> RigctldResponse:
         try:
             target = self._resolve_target_vfo(cmd.vfo_arg)
@@ -1771,12 +1888,20 @@ class RigctldHandler:
         projected_mode = projection.value(mode_path)
         projected_filter_num = projection.value(filter_num_path)
         projected_data_mode = projection.value(data_mode_path)
+        mode_str = (
+            self._profile_mode_name(projected_mode.value)
+            if projected_mode is not None
+            else None
+        )
         if (
-            projected_mode is not None
+            mode_str is not None
             and projected_filter_num is not None
-            and projected_data_mode is not None
+            # DATA is required only when it can change the Hamlib mode name.
+            and (
+                projected_data_mode is not None
+                or mode_str not in self._packet_mode_names
+            )
         ):
-            mode_str = _mode_to_hamlib_str(projected_mode.value)
             filter_num_value = projected_filter_num.value
             passband = _filter_to_passband(
                 None if filter_num_value is None else int(filter_num_value)
@@ -1785,17 +1910,13 @@ class RigctldHandler:
             # truthiness drives the packet-mode label below.
             data_mode: int = (
                 int(projected_data_mode.value)
-                if projected_data_mode.value is not None
+                if projected_data_mode is not None
+                and projected_data_mode.value is not None
                 else 0
             )
-            if data_mode:
-                if mode_str == "USB":
-                    mode_str = "PKTUSB"
-                elif mode_str == "LSB":
-                    mode_str = "PKTLSB"
-                elif mode_str == "RTTY":
-                    mode_str = "PKTRTTY"
-            return RigctldResponse(values=[mode_str, str(passband)])
+            return RigctldResponse(
+                values=[self._mode_response_name(mode_str, data_mode), str(passband)]
+            )
 
         # Per-VFO routing for VFOB on dual-RX: read SUB receiver state directly.
         if receiver == 1:
@@ -1804,7 +1925,7 @@ class RigctldHandler:
                 sub = state.sub
                 if sub.freq <= 0:
                     return _err(HamlibError.ETIMEOUT)
-                mode_str = _mode_to_hamlib_str(sub.mode)
+                mode_str = self._profile_mode_name(sub.mode)
                 passband = _filter_to_passband(sub.filter)
                 data_mode = sub.data_mode
                 # get_mode is a READ: it must NOT mutate the canonical
@@ -1812,14 +1933,12 @@ class RigctldHandler:
                 # the CI-V-owned ``filter_width`` (Hz) with a filter NUMBER
                 # and ``data_mode`` (int 0-3) with a bool, corrupting
                 # /api/v1/state on every WSJT-X poll. (MOR-895, pro#1200.)
-                if data_mode:
-                    if mode_str == "USB":
-                        mode_str = "PKTUSB"
-                    elif mode_str == "LSB":
-                        mode_str = "PKTLSB"
-                    elif mode_str == "RTTY":
-                        mode_str = "PKTRTTY"
-                return RigctldResponse(values=[mode_str, str(passband)])
+                return RigctldResponse(
+                    values=[
+                        self._mode_response_name(mode_str, data_mode),
+                        str(passband),
+                    ]
+                )
             # State unavailable. For an EXPLICIT VFOB request under chk_vfo=1
             # surface ENIMPL rather than silently returning MAIN data labelled
             # as VFOB (issue #1355). For implicit/legacy requests (vfo_arg
@@ -1838,11 +1957,11 @@ class RigctldHandler:
         # the IF width to ~1. (MOR-895, pro#1200.)
         main_state = self._main_receiver_state()
         if main_state is not None:
-            mode_str = _mode_to_hamlib_str(main_state.mode)
+            mode_str = self._profile_mode_name(main_state.mode)
             passband = _filter_to_passband(main_state.filter)
             data_mode = main_state.data_mode
         else:
-            get_mode = get_mode_reader(self._radio, _mode_to_hamlib_str)
+            get_mode = get_mode_reader(self._radio, self._profile_mode_name)
             if get_mode is None:
                 return _err(HamlibError.ENIMPL)
             mode_str, filt = await get_mode()
@@ -1857,29 +1976,19 @@ class RigctldHandler:
                 )
                 data_mode = False
 
-        # Map DATA overlays to packet modes where hamlib expects them.
-        if data_mode:
-            if mode_str == "USB":
-                mode_str = "PKTUSB"
-            elif mode_str == "LSB":
-                mode_str = "PKTLSB"
-            elif mode_str == "RTTY":
-                mode_str = "PKTRTTY"
-
-        return RigctldResponse(values=[mode_str, str(passband)])
+        return RigctldResponse(
+            values=[self._mode_response_name(mode_str, data_mode), str(passband)]
+        )
 
     async def _cmd_set_mode(self, cmd: RigctldCommand) -> RigctldResponse:
         if not cmd.args:
             return _err(HamlibError.EINVAL)
         requested_mode = cmd.args[0].upper()
-        if requested_mode not in HAMLIB_MODE_MAP:
+        mode = self._mode_table.get(requested_mode)
+        if mode is None:
             return _err(HamlibError.EINVAL)
-        civ_val = HAMLIB_MODE_MAP[requested_mode]
-        try:
-            mode = Mode(civ_val)
-        except ValueError:
-            return _err(HamlibError.EINVAL)
-        base_mode_str = CIV_TO_HAMLIB_MODE.get(mode.value, "USB")
+        base_mode_str = mode.native
+        packet = mode.packet
         passband_hz = 0
         if len(cmd.args) >= 2:
             try:
@@ -1887,7 +1996,6 @@ class RigctldHandler:
             except ValueError:
                 return _err(HamlibError.EINVAL)
         filter_width = _passband_to_filter(passband_hz)
-        packet_modes = {"PKTUSB", "PKTLSB", "PKTRTTY"}
 
         try:
             target = self._resolve_target_vfo(cmd.vfo_arg)
@@ -1905,7 +2013,7 @@ class RigctldHandler:
                     "mode": base_mode_str,
                     "filter_width": filter_width,
                     "receiver": 1,
-                    "packet_mode": requested_mode in packet_modes,
+                    "packet_mode": packet,
                 },
                 source="rigctld",
                 command_id=f"rigctld-set-mode-{time.monotonic_ns()}",
@@ -1925,7 +2033,7 @@ class RigctldHandler:
                     filter_width,
                     command_id=intent.id,
                 )
-            if requested_mode in packet_modes:
+            if packet:
                 self._record_pending_overlay(
                     self._data_mode_path(1),
                     True,
@@ -1945,7 +2053,7 @@ class RigctldHandler:
                 "mode": base_mode_str,
                 "filter_width": filter_width,
                 "receiver": 0,
-                "packet_mode": requested_mode in packet_modes,
+                "packet_mode": packet,
             },
             source="rigctld",
             command_id=f"rigctld-set-mode-{time.monotonic_ns()}",
@@ -1965,7 +2073,7 @@ class RigctldHandler:
                 filter_width,
                 command_id=intent.id,
             )
-        if requested_mode in packet_modes:
+        if packet:
             self._record_pending_overlay(
                 self._data_mode_path(0),
                 True,
@@ -1981,19 +2089,23 @@ class RigctldHandler:
         # DATA is set explicitly for packet modes (True) and cleared for
         # plain SSB (False); all other non-packet modes keep prior behavior
         # with no DATA operation (MOR-3750).
-        if requested_mode in packet_modes:
+        if packet:
             # Read-back sync: keep next get_mode deterministic for CAT clients.
             # Some radios acknowledge set-data quickly but reflect packet mode
             # with a short delay. We wait briefly to reduce client-side stalls.
             synced = False
             data_mode = self._packet_data_mode_value()
-            get_mode = get_mode_reader(self._radio, _mode_to_hamlib_str)
+            get_mode = get_mode_reader(self._radio, self._profile_mode_name)
             if get_mode is not None:
                 for _ in range(5):
                     try:
                         read_mode, _ = await get_mode()
                         read_data = await self._radio.get_data_mode()
-                        if read_mode in (base_mode_str, requested_mode) and read_data:
+                        if (
+                            read_mode
+                            in (self._profile_mode_name(base_mode_str), requested_mode)
+                            and read_data
+                        ):
                             # Read-back confirmed on the radio. Do NOT promote
                             # the rigctld filter NUMBER / data-mode bool into the
                             # canonical StateStore: ``filter_width`` there is Hz
@@ -3083,6 +3195,7 @@ class RigctldHandler:
                 return RigctldResponse(
                     values=[str(int(observed)), self._split_tx_vfo()]
                 )
+            return _err(HamlibError.ENAVAIL)
         split_path = FieldPath.global_("tx_state", "split")
         projection = self._project_with_freshness(
             (split_path,),
@@ -3265,10 +3378,12 @@ class RigctldHandler:
             unselected = await read_relative_vfo(selected=False)
         except CommandError:
             return _err(HamlibError.ENAVAIL)
-        mode_str, passband = _split_mode_values(
-            unselected.mode, unselected.filter_num, unselected.data_mode
+        mode_str = self._profile_mode_name(unselected.mode)
+        if unselected.data_mode:
+            mode_str = HAMLIB_PACKET_MODES.get(mode_str, mode_str)
+        return RigctldResponse(
+            values=[mode_str, str(_filter_to_passband(unselected.filter_num))]
         )
-        return RigctldResponse(values=[mode_str, passband])
 
     async def _cmd_set_split_mode(self, cmd: RigctldCommand) -> RigctldResponse:
         if not cmd.args:
@@ -3463,6 +3578,23 @@ class RigctldHandler:
             if self._routing is not None
             else _IC7610_DUMP_STATE
         )
+        if self._mode_profiled:
+            mask = 0
+            for mode in self._mode_table.values():
+                mask |= mode.mask
+            # After the three header lines, the RX ranges, TX ranges, tuning
+            # steps and filters are each terminated by an all-zero row.
+            row = 3
+            for width, mode_column in ((7, 2), (7, 2), (2, 0), (2, 0)):
+                for index in range(row, len(values)):
+                    fields = values[index].split()
+                    if len(fields) != width:
+                        break
+                    if fields == ["0"] * width:
+                        row = index + 1
+                        break
+                    fields[mode_column] = f"{mask:#x}"
+                    values[index] = " ".join(fields)
         # Hamlib's protocol-0 default omits targetable_vfo, causing its split
         # API to fall back to ordinary F/M instead of our native I/X handlers.
         # Advertise only the server's frequency/mode routing bits. The native

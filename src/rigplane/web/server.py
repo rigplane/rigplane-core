@@ -49,7 +49,7 @@ from collections.abc import (
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from inspect import getattr_static
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TextIO, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TextIO, cast
 
 from .. import __version__
 from .._bounded_queue import BoundedQueue
@@ -89,19 +89,27 @@ from ..core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from ..core.radio_transport import control_transport_of
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
     ObservedPtt,
+    TxMeterLog,
     project_observed_ptt,
 )
+from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
 )
 from ..runtime.managed_tx_authority import ManagedTxAuthority
-from ..runtime.managed_tx_state import ManagedTxIntentKind
+from ..runtime.managed_tx_state import (
+    ManagedTxActuationRefused,
+    ManagedTxIntentKind,
+    ManagedTxRefusalReason,
+    submission_refusal_reason,
+)
 from ..runtime.tx_gate import tx_gate_open
 from ..runtime.tx_interlock import (
     RfState,
@@ -123,7 +131,7 @@ from ..sdr import (
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
 from ..scope.hub import ScopeHub
-from ..scope.models import SourceKind
+from ..scope.models import ScopeTarget, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource
 from .scope_sources import WebScopePcmTap  # noqa: TID251
 from ..runtime.scope_session import ScopeSession, ScopeSessionProvider
@@ -145,19 +153,26 @@ from ._delta_encoder import (  # noqa: TID251
     top_level_delta,
 )
 from .api_contract import (  # noqa: TID251
+    SCOPE_SUMMARY_PATH,
     WEB_API_CONTRACT_VERSION,
     CivIngressPayload,
     ConnectionIdentityRecord,
     ConnectionSessionRecord,
+    ManagedTransmitCommandReply,
     ManagedTransmitDocument,
+)
+from .handlers.scope_summary import (  # noqa: TID251
+    ScopeSummaryQuery,
+    collect_scope_summary,
+    scope_summary_or_disconnect,
 )
 from .api_channel import ApiChannelHandler  # noqa: TID251
 from .channel_attach import (  # noqa: TID251
     ATTACH_ACK_KINDS,
+    RIGCTL_VERSIONS,
     ChannelAttachedAck,
     ChannelKind,
     ClientChannelParams,
-    ReAckingConnection,
     TransportKind,
 )
 from .discovery import DiscoveryResponder  # noqa: TID251
@@ -181,6 +196,14 @@ from ..core.host_guard import (  # noqa: TID251
 )
 from .managed_tx_view import build_managed_tx_view  # noqa: TID251
 from .transport.webrtc import webrtc_available  # noqa: TID251
+from .transport.webrtc_contract import (  # noqa: TID251
+    WebRtcClose,
+    WebRtcCloseResult,
+    WebRtcIceCandidate,
+    WebRtcOffer,
+    WebRtcRequestError,
+    WebRtcTransportStatus,
+)
 from .radio_poller import (  # noqa: TID251
     CommandQueue,
     CommandQueueEntry,
@@ -191,7 +214,9 @@ from .runtime_helpers import (  # noqa: TID251
     VFO_CAPABILITY_TAGS,
     build_public_state_payload_from_snapshot,
     classify_radio_health,
+    _conn_state_value,
     connection_liveness_payload,
+    connection_reply_stamp,
     primary_receiver_snapshot_ids,
     projected_af_level_sub_tag,
     projected_receiver_control_tags,
@@ -262,6 +287,8 @@ class _PublicStatePayloadFromSnapshotFn(Protocol):
         receiver_count: int,
         availability: Mapping[FieldPath, bool | None] | None = None,
         declared: Collection[FieldPath] | None = None,
+        read_refusals: Mapping[FieldPath, str] | None = None,
+        mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
         updated_at: str | None = None,
         scope_clients: int = 0,
         control_clients: int = 0,
@@ -302,6 +329,13 @@ _MAX_POST_BODY = 256 * 1024  # 256 KiB — hard ceiling for all POST body reads
 _MAX_COMMAND_BATCH_STEPS = 128
 _COMMAND_BATCH_STEP_TIMEOUT = 10.0
 _DELIVERY_EPOCH_ATTEMPTS = 2
+# MOR-4244 (docs/architecture/state-delivery-liveness.md): a state change whose
+# delivery key differs only in ``PublicStateDeliveryKey.liveness`` goes out at
+# most once per this interval; a content change goes out at once.
+LIVENESS_DELIVERY_INTERVAL_S = 1.0
+# After any command lifecycle event, liveness-only changes go out unthrottled
+# for this long so a same-value post-write read-back confirms the command at once.
+COMMAND_FOLLOWUP_WINDOW_S = 3.0
 # SDR scope tick cadence (MOR-3157): within the issue's 50-100 ms
 # window, faster than the 150 ms retune debounce.
 _SDR_TICK_INTERVAL_S = 0.075
@@ -923,6 +957,31 @@ def _startup_busy_session_payload(
     return {"busy": busy, "retryInSeconds": retry_in_seconds}
 
 
+class PublicStateDeliveryKey(NamedTuple):
+    """What decides whether the public state is re-delivered (MOR-4244).
+
+    ``liveness`` holds the evidence that only proves the radio still answers:
+    ``StateSnapshot.observation_seq`` and the radio's
+    latest reply stamp. The ``FieldSnapshot`` attributes that
+    describe only the latest read (``last_observed_monotonic``, ``max_age``,
+    the ``SourceMetadata`` fields other than ``source`` and ``provider``) are
+    in no part of the key: they move together with ``observation_seq``.
+    ``content`` and ``field_metadata`` (each field's observation kind,
+    provider, quality and clock domain) hold everything else; a change there
+    is delivered at once.
+    """
+
+    content: tuple[object, ...]
+    field_metadata: tuple[object, ...]
+    liveness: tuple[object, ...]
+
+    def same_content(self, other: PublicStateDeliveryKey) -> bool:
+        return (
+            self.content == other.content
+            and self.field_metadata == other.field_metadata
+        )
+
+
 def _stable_record_key(record: Mapping[str, object] | None) -> str:
     """A hashable, order-stable key component for one fact record (MOR-4279).
 
@@ -1285,6 +1344,16 @@ def _macos_rss_bytes(pidinfo: _PidInfoFn | None) -> int | None:
     return int(info.pti_resident_size)
 
 
+class _ClientTasks(dict[asyncio.Task[None], str | None]):
+    """Map accepted client tasks to their managed WebSocket TX owner, if any."""
+
+    def add(self, task: asyncio.Task[None]) -> None:
+        self.setdefault(task, None)
+
+    def __sub__(self, other: set[asyncio.Task[None]]) -> set[asyncio.Task[None]]:
+        return self.keys() - other
+
+
 class WebServer:
     """Asyncio HTTP + WebSocket server for the rigplane Web UI.
 
@@ -1300,9 +1369,12 @@ class WebServer:
     ) -> None:
         self._radio = radio
         self._config = config or WebConfig()
-        self._state_diagnostics = StateDiagnosticsRecorder(
-            enabled=self._config.state_diagnostics
+        raw_radio_state = getattr(radio, "radio_state", None)
+        self._radio_state: RadioState = (
+            raw_radio_state if isinstance(raw_radio_state, RadioState) else RadioState()
         )
+        self._state_diagnostics = self._radio_state.diagnostics
+        self._state_diagnostics.enabled = self._config.state_diagnostics
         raw_state_store = (
             radio.state_store
             if radio is not None and isinstance(radio, StateStoreCapable)
@@ -1323,6 +1395,9 @@ class WebServer:
         self.command_service = CommandService(
             executor=_SharedControlCommandExecutor(self),
             state_store=self.command_state_store,
+        )
+        self._unsubscribe_tx_meter_log = (
+            self.command_state_store.subscribe_observations(TxMeterLog().on_observation)
         )
         self._unsubscribe_provider_generation = (
             self.command_state_store.subscribe_provider_generation(
@@ -1356,18 +1431,12 @@ class WebServer:
         # MOR-3536: RigctldServer.open_channel, attached by the composition root.
         self._rigctl_channel: OpenRigctlChannel | None = None
         self._runtime_last_error: str | None = None
-        self._client_tasks: set[asyncio.Task[None]] = set()
+        self._client_tasks = _ClientTasks()
         self._scope_handlers: set["ScopeHandler"] = set()
         self._scope_hub: ScopeHub | None = None
         self._radio_scope_source: RadioScopeSource | None = None
         # Confirmed hardware-session state only.  A queued command is not proof.
         self._radio_scope_session: ScopeSession | None = None
-        raw_radio_state = (
-            getattr(radio, "radio_state", None) if radio is not None else None
-        )
-        self._radio_state: RadioState = (
-            raw_radio_state if isinstance(raw_radio_state, RadioState) else RadioState()
-        )
         if radio is not None:
             try:
                 setattr(radio, "_state_diagnostics", self._state_diagnostics)
@@ -1377,6 +1446,7 @@ class WebServer:
                 )
         self._audio_broadcaster = AudioBroadcaster(
             radio,
+            state_store=self.command_state_store,
             on_client_count_change=self._broadcast_ws_client_state_update,
             on_rx_start_status_change=self._on_rx_start_status_change,
             adaptive_egress=self._config.audio_adaptive_egress,
@@ -1387,11 +1457,16 @@ class WebServer:
         self._production_managed_tx_port: ManagedTxCompositionPort | None = None
         self._webrtc_sessions: WebRtcSessionManager | None = None
         self._audio_scope_source: AudioFftSource | None = None
+        self._audio_scope_tap: WebScopePcmTap | None = None
         pcm_tap_source = self._audio_broadcaster.rx_pcm_tap_source
         if pcm_tap_source is not None:
             tap = WebScopePcmTap(self, sample_rate=pcm_tap_source.sample_rate)
+            self._audio_scope_tap = tap
+            # MOR-4604: 4096 points (11.7 Hz bins at 48 kHz) give a 2.4 kHz
+            # SSB passband about 205 native bins, enough for the Audio Scope
+            # trapezoid to read a distinct bin in at least every other column.
             self._audio_scope_source = AudioFftSource(
-                tap, tap.facts, fft_size=2048, sample_rate=pcm_tap_source.sample_rate
+                tap, tap.facts, fft_size=4096, sample_rate=pcm_tap_source.sample_rate
             )
         self._iq_scope_source: IqFftSource | None = None
         self._iq_scope_construction_error: str | None = None
@@ -1442,7 +1517,11 @@ class WebServer:
         # This is an encoder baseline only, derived from Store snapshots.  Web
         # never owns or advances the provider generation itself.
         self._last_delta_encoder_generation: int | None = None
-        self._last_broadcast_state_key: tuple[object, ...] | None = None
+        self._last_broadcast_state_key: PublicStateDeliveryKey | None = None
+        # MOR-4244: liveness-only deliveries are spaced from the last delivery.
+        self._last_state_delivery: float = 0.0
+        self._pending_liveness_delivery_task: asyncio.Task[None] | None = None
+        self._liveness_unthrottled_until: float = 0.0
         # Last observed-PTT value announced to managed-transmit clients. The
         # managed-transmit document carries `txObservation.observedPtt`, which
         # is projected from the separate `global.tx_state.observed_ptt` store
@@ -1553,8 +1632,20 @@ class WebServer:
         """Create a background task and prevent GC from collecting it."""
         task = asyncio.get_running_loop().create_task(coro)
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._background_task_done)
         return task
+
+    def _background_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.log(
+                logging.DEBUG if isinstance(error, ControllerError) else logging.ERROR,
+                "web: background task failed",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     # ------------------------------------------------------------------
     # Helpers for scope callback operations
@@ -2198,9 +2289,11 @@ class WebServer:
         Uses delta encoding to reduce payload size for subsequent updates.
         Sends full state on initial connection, then only changed fields.
         """
+        # Final scope restoration can still receive CI-V callbacks after
+        # shutdown has cancelled and joined the background tasks.
+        if self._stopping:
+            return
         self._update_iq_radio_state()
-        import time
-
         now = time.monotonic()
         if not force and now - self._last_state_broadcast < 0.05:
             try:
@@ -2250,11 +2343,23 @@ class WebServer:
             snapshot,
             health_revision=int(body.get("healthRevision", 0)),
         )
-        if not force and state_key == self._last_broadcast_state_key:
+        last_key = self._last_broadcast_state_key
+        if not force and state_key == last_key:
+            return
+        if (
+            not force
+            and last_key is not None
+            and state_key.same_content(last_key)
+            and now >= self._liveness_unthrottled_until
+            and now - self._last_state_delivery < LIVENESS_DELIVERY_INTERVAL_S
+        ):
+            self._defer_liveness_delivery(
+                LIVENESS_DELIVERY_INTERVAL_S - (now - self._last_state_delivery)
+            )
             return
 
         delta = self._encode_state_update(snapshot, body)
-        self._last_broadcast_state_key = state_key
+        self._mark_state_delivered(state_key, now)
         self._state_diagnostics.record(
             "web_delivery_trigger",
             "web.ws_state",
@@ -2288,8 +2393,11 @@ class WebServer:
         if self.command_state_store.provider_generation != snapshot.provider_generation:
             raise RuntimeError("provider generation changed before state encoding")
         encoded = self._encode_state_update(snapshot, body)
-        self._last_broadcast_state_key = self._public_state_delivery_key(
-            snapshot, health_revision=int(body.get("healthRevision", 0))
+        self._mark_state_delivered(
+            self._public_state_delivery_key(
+                snapshot, health_revision=int(body.get("healthRevision", 0))
+            ),
+            time.monotonic(),
         )
         self._fanout_state_update(peers, encoded, body)
         baseline = self._derive_full_state_update(encoded, body)
@@ -2347,6 +2455,36 @@ class WebServer:
         full["data"] = body
         return full
 
+    def _mark_state_delivered(self, key: PublicStateDeliveryKey, now: float) -> None:
+        """Record one delivered state; it carries any deferred liveness too."""
+        self._last_broadcast_state_key = key
+        self._last_state_delivery = now
+        pending = self._pending_liveness_delivery_task
+        self._pending_liveness_delivery_task = None
+        if pending is None:
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if pending is not current:
+            pending.cancel()
+
+    def _defer_liveness_delivery(self, delay: float) -> None:
+        """Flush a held-back liveness-only change once its interval ends."""
+        if (
+            self._pending_liveness_delivery_task is not None
+            and not self._pending_liveness_delivery_task.done()
+        ):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._pending_liveness_delivery_task = self._spawn(
+            self._delayed_state_broadcast(delay)
+        )
+
     async def _delayed_state_broadcast(self, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
@@ -2376,18 +2514,23 @@ class WebServer:
         snapshot: StateSnapshot,
         *,
         health_revision: int,
-    ) -> tuple[object, ...]:
+    ) -> PublicStateDeliveryKey:
         liveness = connection_liveness_payload(self._radio)
-        evidence = (
-            (
-                getattr(self._radio, "last_valid_frame_monotonic", None)
-                if liveness["lastFrameAgeMs"] is not None
-                else None,
-                liveness["staleAfterMs"],
-                liveness["source"],
-            )
+        frame_stamp = connection_reply_stamp(self._radio)
+        liveness_declaration = (
+            (frame_stamp is not None, liveness["staleAfterMs"], liveness["source"])
             if liveness is not None
             else None
+        )
+        field_metadata = tuple(
+            (
+                field.path,
+                field.source.source,
+                field.source.provider,
+                field.quality,
+                field.clock_domain,
+            )
+            for field in snapshot.fields
         )
         # MOR-4279: the server-injected fact records ride in the delivery
         # key so a change in any of them alone re-delivers the state payload
@@ -2395,22 +2538,31 @@ class WebServer:
         identity = self._connection_identity_payload()
         session = self._connection_session_payload()
         audio_receive = self._audio_broadcaster.rx_start_status()
-        return (
-            self.monitor_mute.on,
-            tuple(sorted(self.monitor_mute.saved_af.items())),
-            _stable_record_key(identity),
-            _stable_record_key(session),
-            _stable_record_key(audio_receive),
-            snapshot.state_revision,
-            snapshot.freshness_revision,
-            snapshot.observation_seq,
-            snapshot.provider_generation,
-            health_revision,
-            evidence,
-            len(self._scope_handlers),
-            len(self._control_event_queues),
-            len(self._audio_broadcaster._clients),
-            self._sdr_status_key(),
+        return PublicStateDeliveryKey(
+            content=(
+                self.monitor_mute.on,
+                tuple(sorted(self.monitor_mute.saved_af.items())),
+                _stable_record_key(identity),
+                _stable_record_key(session),
+                _stable_record_key(audio_receive),
+                snapshot.state_revision,
+                snapshot.freshness_revision,
+                snapshot.provider_generation,
+                health_revision,
+                tuple(
+                    sorted(
+                        (str(path), message)
+                        for path, message in self._declared_read_refusals().items()
+                    )
+                ),
+                liveness_declaration,
+                len(self._scope_handlers),
+                len(self._control_event_queues),
+                len(self._audio_broadcaster._clients),
+                self._sdr_status_key(),
+            ),
+            field_metadata=field_metadata,
+            liveness=(snapshot.observation_seq, frame_stamp),
         )
 
     def _public_state_etag(
@@ -2424,14 +2576,21 @@ class WebServer:
         # The validator is a strong hash of every delivery-key component:
         # opaque, stable, and well-formed regardless of what a component's
         # repr carries (quotes, spaces, non-ASCII error text).
-        components = self._public_state_delivery_key(
+        key = self._public_state_delivery_key(
             snapshot,
             health_revision=health_revision,
-        ) + (
-            public_state_seq,
-            liveness.get("lastFrameAgeMs") if liveness else None,
-            liveness.get("staleAfterMs") if liveness else None,
-            liveness.get("source") if liveness else None,
+        )
+        # A field-metadata change also advances ``observation_seq`` (in
+        # ``key.liveness``), so ``key.field_metadata`` need not be hashed.
+        components = (
+            key.content
+            + key.liveness
+            + (
+                public_state_seq,
+                liveness.get("lastFrameAgeMs") if liveness else None,
+                liveness.get("staleAfterMs") if liveness else None,
+                liveness.get("source") if liveness else None,
+            )
         )
         digest_source = "\x1f".join(repr(value) for value in components)
         digest = hashlib.sha256(digest_source.encode()).hexdigest()[:32]
@@ -2490,14 +2649,19 @@ class WebServer:
         )
         availability: Mapping[FieldPath, bool | None] | None = None
         declared: Collection[FieldPath] | None = None
+        mode_blocked_fields: dict[FieldPath, str | None] = {}
         if acquisition is not None:
-            availability, declared = snapshot_field_status_inputs(acquisition, snapshot)
+            availability, declared = snapshot_field_status_inputs(
+                acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
+            )
         payload = _build_public_state_payload_from_snapshot_impl(
             snapshot,
             radio=self._radio,
             receiver_count=receiver_count,
             availability=availability,
             declared=declared,
+            read_refusals=self._declared_read_refusals(),
+            mode_blocked_fields=mode_blocked_fields,
             updated_at=updated_at,
             scope_clients=len(self._scope_handlers),
             control_clients=len(self._control_event_queues),
@@ -2507,6 +2671,10 @@ class WebServer:
             monitor_mute=self.monitor_mute.public(receiver_count),
         )
         payload["publicStateSeq"] = public_state_seq
+        tap = self._audio_scope_tap
+        if tap is not None and tap.uses_default_width(snapshot):
+            width_status = payload["fieldStatus"]["main.filterWidth"]
+            width_status["quality"] = [*width_status.get("quality", ()), "default"]
         payload["connection"]["liveness"] = liveness
         payload["stateContractVersion"] = 1
         payload["providerGeneration"] = snapshot.provider_generation
@@ -2882,6 +3050,7 @@ class WebServer:
             health.get("readiness"),
             health.get("likelyCause"),
             health.get("lastError"),
+            health.get("osError"),
         )
         if self._health_signature != signature:
             self._health_signature = signature
@@ -3004,6 +3173,7 @@ class WebServer:
         would leak a hand-maintained "currently acknowledged" set forever.
         Recomputing from history has no such failure mode: nothing to leak.
         """
+        self._liveness_unthrottled_until = time.monotonic() + COMMAND_FOLLOWUP_WINDOW_S
         if not self._send_lifecycle(event, check=True):
             return
         if event.state not in ("failed", "timed_out"):
@@ -3450,9 +3620,7 @@ class WebServer:
 
         Reads the Radio contract's public decode-point liveness stamp
         (:attr:`rigplane.core.radio_protocol.Radio.last_valid_frame_monotonic`)
-        — the same evidence ``connection.liveness`` serves
-        (``runtime_helpers.connection_liveness_payload``), so this stays
-        radio-agnostic with no per-model branch. A missing or non-numeric
+        so this stays radio-agnostic with no per-model branch. A missing or non-numeric
         stamp (a producer that never answered on this connection
         generation) means "cannot tell" and counts as not flowing.
         """
@@ -3618,6 +3786,7 @@ class WebServer:
         self.broadcast_event(
             "audio_session", _audio_session_event_json(event, rx_silent=rx_silent)
         )
+        self._on_rx_start_status_change()
 
     def _attach_reconnect_status_listener(self) -> None:
         """Forward radio reconnect-status updates to control WS clients and
@@ -3865,6 +4034,7 @@ class WebServer:
         if unsubscribe is not None:
             unsubscribe()
         self._unsubscribe_provider_generation()
+        self._unsubscribe_tx_meter_log()
         self._detach_audio_session_listener()
         self._detach_reconnect_status_listener()
         await stop_web_server(self)
@@ -3979,7 +4149,7 @@ class WebServer:
         loop = asyncio.get_running_loop()
         task = loop.create_task(self._handle_connection(reader, writer))
         self._client_tasks.add(task)
-        task.add_done_callback(self._client_tasks.discard)
+        task.add_done_callback(self._client_tasks.pop)
 
     # ------------------------------------------------------------------
     # HTTP request parsing
@@ -4008,7 +4178,9 @@ class WebServer:
         # Decode path (preserve query string separately)
         parsed = urllib.parse.urlparse(raw_path)
         path = urllib.parse.unquote(parsed.path)
-        query = urllib.parse.parse_qs(parsed.query)
+        query = urllib.parse.parse_qs(
+            parsed.query, keep_blank_values=path == SCOPE_SUMMARY_PATH
+        )
 
         headers: dict[str, str] = {}
         while True:
@@ -4517,12 +4689,25 @@ class WebServer:
     def _runtime_connection_payload(self) -> dict[str, Any]:
         """Connection/reconnect status block for the runtime payload (MOR-594).
 
-        Mirrors the latest reconnect-status callback payload; before any
-        status arrives it is derived from the radio's ``connected`` flag.
+        MOR-4821: supported live ``conn_state`` values take precedence over
+        cached reconnect callbacks. In particular, serial CONNECTING and
+        RECONNECTING agree with the health verdict. Other phases and backends
+        can still have different connection and health projections. The cached
+        callback payload is used only when its state still matches live; its
+        ``attempt`` /
+        ``next_retry_seconds`` detail is dropped the moment it goes stale
+        rather than masking the live state.
         """
+        live = _conn_state_value(self._radio)
+        if live == "connecting":
+            # Same mapping health applies: a held or opening link reads
+            # as reconnecting on both surfaces.
+            live = "reconnecting"
         status = self._connection_status
-        if status is not None:
+        if status is not None and (live is None or status.get("state") == live):
             return dict(status)
+        if live in ("connected", "reconnecting", "disconnected"):
+            return {"state": live, "attempt": 0, "next_retry_seconds": None}
         radio = self._radio
         connected = (
             bool(getattr(radio, "connected", False)) if radio is not None else False
@@ -4532,6 +4717,14 @@ class WebServer:
             "attempt": 0,
             "next_retry_seconds": None,
         }
+
+    def _declared_read_refusals(self) -> dict[FieldPath, str]:
+        scheduler = getattr(self._radio, "_acquisition_scheduler", None)
+        return (
+            scheduler.declared_read_refusals()
+            if isinstance(scheduler, AcquisitionScheduler)
+            else {}
+        )
 
     def _state_acquisition_diagnostics_payload(self) -> dict[str, Any]:
         radio = self._radio
@@ -4562,6 +4755,7 @@ class WebServer:
             return broadcaster.playback_diagnostics()
         return {
             "schemaVersion": 1,
+            "rxSilentWhileFed": False,
             "state": "unavailable",
             "activeClients": None,
             "reportedClients": None,
@@ -4739,6 +4933,54 @@ class WebServer:
             ),
         )
 
+    async def _serve_scope_summary(
+        self,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+        query: dict[str, list[str]],
+    ) -> None:
+        try:
+            params = ScopeSummaryQuery.parse(query)
+        except ValueError as exc:
+            await _send_diag_error(writer, 400, "invalid_parameters", str(exc))
+            return
+
+        hub = self.scope_hub
+        available: tuple[str, ...] = hub.source_ids()
+        source_id = self._default_scope_source(available)
+        if source_id is None or source_id not in available or self._stopping:
+            await _send_diag_error(writer, 404, "scope_unavailable", "No scope source")
+            return
+
+        receivers: tuple[int | None, ...] = hub.capabilities(source_id).receivers
+        receiver = receivers[0] if params.receiver is None else params.receiver
+        if receiver not in receivers:
+            await _send_diag_error(
+                writer,
+                400,
+                "invalid_parameters",
+                "Receiver is not supported by this source",
+            )
+            return
+
+        target = ScopeTarget(source_id, receiver)
+        try:
+            # The api data channel supplies a synthetic reader already at EOF.
+            if reader is not None and isinstance(writer, asyncio.StreamWriter):
+                payload = await scope_summary_or_disconnect(hub, target, params, reader)
+            else:
+                payload = await collect_scope_summary(hub, target, params)
+        except TimeoutError:
+            await _send_diag_error(
+                writer, 504, "scope_timeout", "No fresh scope frame received"
+            )
+            return
+        if payload is not None:
+            await _send_json(
+                writer, json.dumps(payload, separators=(",", ":")).encode(), headers
+            )
+
     async def _serve_audio_analysis(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
@@ -4755,6 +4997,44 @@ class WebServer:
         body = json.dumps(
             self._audio_analyzer.to_dict(), separators=(",", ":")
         ).encode()
+        await _send_json(writer, body, headers)
+
+    async def _serve_audio_candidates(
+        self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
+    ) -> None:
+        """GET /api/v1/audio/candidates -- on-demand radio audio candidates."""
+        try:
+            record = await self._audio_broadcaster.audio_candidates()
+        except Exception:
+            logger.warning("audio-candidates: listing failed", exc_info=True)
+            body = json.dumps(
+                {
+                    "error": "unavailable",
+                    "message": "Audio device enumeration failed",
+                },
+                separators=(",", ":"),
+            ).encode()
+            await _send_response(
+                writer,
+                503,
+                "Service Unavailable",
+                body,
+                {"Content-Type": "application/json"},
+            )
+            return
+        if record is None:
+            body = json.dumps(
+                {
+                    "error": "unavailable",
+                    "message": "No USB audio driver for the active radio",
+                },
+                separators=(",", ":"),
+            ).encode()
+            await _send_response(
+                writer, 404, "Not Found", body, {"Content-Type": "application/json"}
+            )
+            return
+        body = json.dumps(record, separators=(",", ":")).encode()
         await _send_json(writer, body, headers)
 
     def _get_meter_cal_payload(self) -> dict[str, Any]:
@@ -4805,19 +5085,20 @@ class WebServer:
             available.append("audio_fft")
         if self._config.sdr_config is not None:
             available.append("iq_fft")
-        if self._config.scope_source == "hardware":
-            facts["scopeDefaultSourceId"] = "radio"
-        elif self._config.scope_source == "audio_fft":
-            facts["scopeDefaultSourceId"] = "audio_fft"
-        elif self._config.scope_source == "sdr":
-            facts["scopeDefaultSourceId"] = "iq_fft"
-        else:
-            priority: tuple[SourceKind, ...] = ("iq_fft", "radio", "audio_fft")
-            for source_id in priority:
-                if source_id in available:
-                    facts["scopeDefaultSourceId"] = source_id
-                    break
+        facts["scopeDefaultSourceId"] = self._default_scope_source(available)
         return facts
+
+    def _default_scope_source(self, available: Collection[str]) -> SourceKind | None:
+        if self._config.scope_source == "hardware":
+            return "radio"
+        if self._config.scope_source == "audio_fft":
+            return "audio_fft"
+        if self._config.scope_source == "sdr":
+            return "iq_fft"
+        priority: tuple[SourceKind, ...] = ("iq_fft", "radio", "audio_fft")
+        return next(
+            (source_id for source_id in priority if source_id in available), None
+        )
 
     async def _serve_capabilities(
         self,
@@ -4918,6 +5199,18 @@ class WebServer:
                     # leaving ``power_on`` undeclared (a level-only profile, see
                     # ``RadioProfile.infers_power_on_from_liveness``).
                     "powerOnCommand": profile.supports_command("power_on"),
+                    # MOR-5021: ``[power].power_on_by_command``: whether the
+                    # power-on command turns the radio back on, for the active
+                    # connection's transport and per transport. Unlike
+                    # ``powerOnCommand`` (the command exists) this says it
+                    # works. Receivers treat unknown values as unsupported.
+                    "powerOnByCommand": profile.power_on_by_command.for_transport(
+                        control_transport_of(self._radio)
+                    ),
+                    "powerOnByCommandByTransport": {
+                        "serial": profile.power_on_by_command.serial,
+                        "lan": profile.power_on_by_command.lan,
+                    },
                     "cwText": _serialize_cw_text(profile, self._radio),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": profile.vfo_readback,
@@ -4982,10 +5275,14 @@ class WebServer:
                 payload["controls"] = profile.controls
             payload["txBands"] = _serialize_tx_bands(profile)
             payload.update(_serialize_max_power(profile, self._radio))
-        payload["webrtc"] = {
-            "available": webrtc_available(),
-            "enabled": self._config.webrtc_enabled,
-        }
+        available = webrtc_available()
+        payload["webrtc"] = WebRtcTransportStatus(
+            available=available,
+            enabled=self._config.webrtc_enabled,
+            rigctl_versions=RIGCTL_VERSIONS
+            if available and self._rigctl_webrtc_ready()
+            else (),
+        ).to_json()
         payload.update(self._get_meter_cal_payload())
         if self.command_state_store.provider_generation != snapshot.provider_generation:
             if _delivery_attempt + 1 < _DELIVERY_EPOCH_ATTEMPTS:
@@ -5306,10 +5603,10 @@ class WebServer:
                 body,
                 {"Content-Type": "application/json"},
             )
-        except Exception as exc:
+        except Exception:
             logger.exception("eibi fetch failed")
             err = json.dumps(
-                {"error": str(exc)},
+                {"error": "eibi_fetch_failed"},
                 separators=(",", ":"),
             ).encode()
             await _send_response(
@@ -5634,18 +5931,23 @@ class WebServer:
                 writer, 405, "Method Not Allowed", {"error": "method_not_allowed"}
             )
             return
+        # The synthetic WebRTC writer supplies server-owned ingress metadata.
+        momentary_only = writer.get_extra_info("rigplane_api_channel") is True
+        result: Mapping[str, object]
         try:
             if path.endswith("/mode"):
                 peer = writer.get_extra_info("peername")
                 if not peer or not ipaddress.ip_address(peer[0]).is_loopback:
                     raise ControllerError("controller_local_required")
             if method == "GET":
-                result, status = self._controller.status(), 200
+                result = self._controller.status(momentary_only=momentary_only)
+                status = 200
             elif method == "DELETE":
                 await self._controller.release(
                     (headers or {}).get("x-rigplane-controller")
                 )
-                result, status = self._controller.status(), 200
+                result = self._controller.status(momentary_only=momentary_only)
+                status = 200
             else:
                 payload = await self._read_json_object(writer, headers, reader)
                 if payload is None:
@@ -5657,7 +5959,8 @@ class WebServer:
                     if self._audio_bridge is not None:
                         self._audio_bridge._drop_queued_tx()
                     await self._controller.set_mode(payload[field])
-                    result, status = self._controller.status(), 200
+                    result = self._controller.status(momentary_only=momentary_only)
+                    status = 200
                 else:
                     peer = writer.get_extra_info("peername")
                     result = self._controller.acquire(
@@ -5716,6 +6019,7 @@ class WebServer:
             {
                 "error": "managed_tx_unavailable",
                 "message": "Managed transmit authority unavailable",
+                "code": ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
             },
         )
 
@@ -5757,7 +6061,13 @@ class WebServer:
                 return
             if operation == "transmit_on" and self._controller.mode == "remote":
                 await self._send_json(
-                    writer, 403, "Forbidden", {"error": "controller_tx_unsupported"}
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "error": "controller_tx_unsupported",
+                        "code": ManagedTxRefusalReason.CONTROLLER_REFUSED,
+                    },
                 )
                 return
             if operation == "transmit_on" and self._config.read_only:
@@ -5768,9 +6078,12 @@ class WebServer:
                     {
                         "error": "read_only",
                         "message": "Server is in read-only mode",
+                        "code": ManagedTxRefusalReason.READ_ONLY,
                     },
                 )
                 return
+            pending_submission: asyncio.Task[Any] | None = None
+            refusal_reason = ManagedTxRefusalReason.OTHER
             try:
                 if operation == "transmit_on":
                     loop = asyncio.get_running_loop()
@@ -5779,13 +6092,13 @@ class WebServer:
                     connection_generation = (
                         self._command_queue.capture_connection_generation()
                     )
-                    pending = authority.start_transmit_on_submission(
+                    pending_submission = authority.start_transmit_on_submission(
                         ready=ready,
                         expires_at_monotonic=expires_at,
                     )
                     submission = await self.enqueue_managed_positive_tx(
                         ready=ready,
-                        submission=pending,
+                        submission=pending_submission,
                         source="http",
                         session_id=None,
                         expires_at_monotonic=expires_at,
@@ -5799,33 +6112,61 @@ class WebServer:
             except ControllerError as exc:
                 # Controller currency failed after routing (MOR-3534): e.g. ended.
                 await self._send_json(
-                    writer, exc.status, "Forbidden", {"error": exc.code}
+                    writer,
+                    exc.status,
+                    "Forbidden",
+                    {
+                        "error": exc.code,
+                        "code": ManagedTxRefusalReason.CONTROLLER_REFUSED
+                        if exc.code.startswith("controller_")
+                        else ManagedTxRefusalReason.OTHER,
+                    },
                 )
                 return
-            except CommandError:
+            except CommandError as exc:
                 # The queue reports a refused or no-longer-current transmit_on
                 # (another owner holds TX, MOR-3534) as a command error.
                 submission = None
+                if isinstance(exc, ManagedTxActuationRefused):
+                    refusal_reason = exc.reason
+                if (
+                    type(exc) is CommandError
+                    and str(exc) == POSITIVE_TX_ADMISSION_REJECTED
+                    and pending_submission is not None
+                    and pending_submission.done()
+                    and not pending_submission.cancelled()
+                    and pending_submission.exception() is None
+                ):
+                    refusal_reason = submission_refusal_reason(
+                        pending_submission.result()
+                    )
             accepted = submission is not None and submission.outcome.value == "accepted"
+            if not accepted and submission is not None:
+                refusal_reason = submission_refusal_reason(submission)
             # An offline release is retained for provider rearm, not settled.
             pending = (
                 accepted
                 and operation == "force_off"
                 and getattr(submission, "pending_release", False)
             )
+            reply: ManagedTransmitCommandReply = {
+                "ok": accepted,
+                "operation": "transmit_on"
+                if operation == "transmit_on"
+                else "force_off",
+                "result": "pending"
+                if pending
+                else "accepted"
+                if accepted
+                else "rejected",
+            }
+            if not accepted:
+                reply["code"] = refusal_reason
             await self._send_json(
                 writer,
                 202 if accepted else 409,
                 "Accepted" if accepted else "Conflict",
-                {
-                    "ok": accepted,
-                    "operation": operation,
-                    "result": "pending"
-                    if pending
-                    else "accepted"
-                    if accepted
-                    else "rejected",
-                },
+                reply,
             )
             return
 
@@ -7298,20 +7639,28 @@ class WebServer:
             )
         return self._webrtc_sessions
 
+    async def _webrtc_error(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        reason: str,
+        error: WebRtcRequestError,
+    ) -> None:
+        """Send one answerer error envelope (the K6 contract)."""
+        body = json.dumps(error.to_json(), separators=(",", ":")).encode()
+        await _send_response(
+            writer, status, reason, body, {"Content-Type": "application/json"}
+        )
+
     async def _webrtc_unavailable(
         self, writer: asyncio.StreamWriter, reason: str
     ) -> None:
         """Send a clean 'unavailable' response without crashing."""
-        body = json.dumps(
-            {"status": "error", "code": "webrtc_unavailable", "message": reason},
-            separators=(",", ":"),
-        ).encode()
-        await _send_response(
+        await self._webrtc_error(
             writer,
             503,
             "Service Unavailable",
-            body,
-            {"Content-Type": "application/json"},
+            WebRtcRequestError("webrtc_unavailable", reason),
         )
 
     async def _handle_webrtc_offer(
@@ -7325,6 +7674,7 @@ class WebServer:
         Gated behind ``WebConfig.webrtc_enabled`` AND the ``[webrtc]`` extra.
         Negotiates a full session: wraps the offerer's control/scope/audio
         DataChannels into the unchanged handlers and returns the answer SDP.
+        The body is parsed by :class:`WebRtcOffer` (the public contract).
         """
         if not self._config.webrtc_enabled:
             await self._webrtc_unavailable(
@@ -7340,59 +7690,28 @@ class WebServer:
         payload = await self._read_json_body(writer, headers, reader)
         if payload is None:
             return
-        sdp = payload.get("sdp")
-        offer_type = payload.get("type", "offer")
-        if not isinstance(sdp, str) or not sdp.strip():
-            err = json.dumps(
-                {
-                    "status": "error",
-                    "code": "missing_sdp",
-                    "message": "Field 'sdp' required.",
-                },
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
-                writer, 400, "Bad Request", err, {"Content-Type": "application/json"}
-            )
+        try:
+            offer = WebRtcOffer.from_json(payload)
+        except WebRtcRequestError as exc:
+            await self._webrtc_error(writer, 400, "Bad Request", exc)
             return
 
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
-        from .transport.ice_gathering import parse_ice_servers  # noqa: TID251
-
-        ice_servers_raw = payload.get("ice_servers", None)
-        try:
-            ice_servers = parse_ice_servers(ice_servers_raw)
-        except ValueError as exc:
-            err = json.dumps(
-                {
-                    "status": "error",
-                    "code": "invalid_ice_servers",
-                    "message": str(exc),
-                },
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
-                writer, 400, "Bad Request", err, {"Content-Type": "application/json"}
-            )
-            return
 
         try:
             result = await self._webrtc_session_manager().negotiate(
-                sdp, offer_type, ice_servers
+                offer.sdp,
+                offer.type,
+                offer.ice_servers,
+                correlation_id=offer.correlation_id,
             )
         except WebRtcSessionError as exc:
-            err = json.dumps(
-                {"status": "error", "code": "sdp_error", "message": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
-                writer, 400, "Bad Request", err, {"Content-Type": "application/json"}
+            await self._webrtc_error(
+                writer, 400, "Bad Request", WebRtcRequestError("sdp_error", str(exc))
             )
             return
 
-        resp_body = json.dumps(
-            {"status": "ok", **result}, separators=(",", ":")
-        ).encode()
+        resp_body = json.dumps(result, separators=(",", ":")).encode()
         await _send_response(
             writer, 200, "OK", resp_body, {"Content-Type": "application/json"}
         )
@@ -7405,9 +7724,10 @@ class WebServer:
     ) -> None:
         """Handle POST /api/v1/transport/webrtc/ice-candidate — ICE trickle.
 
-        Body: ``{"sessionId": <id>, "candidate": {...}}``. The candidate dict
-        mirrors the browser ``RTCIceCandidateInit`` (``candidate`` string plus
-        ``sdpMid`` / ``sdpMLineIndex``). An empty candidate ends gathering.
+        Body: ``{"sessionId": <id>, "candidate": {...}}``, parsed by
+        :class:`WebRtcIceCandidate`. The candidate dict mirrors the browser
+        ``RTCIceCandidateInit`` (``candidate`` string plus ``sdpMid`` /
+        ``sdpMLineIndex``). An empty candidate ends gathering.
         """
         if not self._config.webrtc_enabled:
             await self._webrtc_unavailable(
@@ -7423,53 +7743,86 @@ class WebServer:
         payload = await self._read_json_body(writer, headers, reader)
         if payload is None:
             return
-        session_id = payload.get("sessionId")
-        if not isinstance(session_id, str) or not session_id:
-            err = json.dumps(
-                {
-                    "status": "error",
-                    "code": "missing_session",
-                    "message": "Field 'sessionId' required.",
-                },
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
-                writer, 400, "Bad Request", err, {"Content-Type": "application/json"}
-            )
-            return
-
-        candidate = payload.get("candidate")
-        if candidate is not None and not isinstance(candidate, dict):
-            err = json.dumps(
-                {
-                    "status": "error",
-                    "code": "invalid_candidate",
-                    "message": "'candidate' must be an object or null.",
-                },
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
-                writer, 400, "Bad Request", err, {"Content-Type": "application/json"}
-            )
+        try:
+            trickle = WebRtcIceCandidate.from_json(payload)
+        except WebRtcRequestError as exc:
+            await self._webrtc_error(writer, 400, "Bad Request", exc)
             return
 
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
             await self._webrtc_session_manager().add_ice_candidate(
-                session_id, candidate
+                trickle.session_id, trickle.candidate
             )
         except WebRtcSessionError as exc:
-            err = json.dumps(
-                {"status": "error", "code": "ice_error", "message": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
-                writer, 404, "Not Found", err, {"Content-Type": "application/json"}
+            await self._webrtc_error(
+                writer, 404, "Not Found", WebRtcRequestError("ice_error", str(exc))
             )
             return
 
         resp_body = json.dumps({"status": "ok"}, separators=(",", ":")).encode()
+        await _send_response(
+            writer, 200, "OK", resp_body, {"Content-Type": "application/json"}
+        )
+
+    async def _handle_webrtc_close(
+        self,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+    ) -> None:
+        """Handle POST /api/v1/transport/webrtc/close — end live sessions.
+
+        The stop button for already-connected peers (Pro's remote-access
+        switch-off): ``{"sessionId": id}`` ends that peer, an absent or
+        ``null`` ``sessionId`` ends every live session — both through the
+        manager's existing teardown path. Closing when nothing is live is
+        a success that closed nothing, and the manager stays usable, so a
+        later offer is still answered.
+        """
+        if not self._config.webrtc_enabled:
+            await self._webrtc_unavailable(
+                writer, "WebRTC transport disabled (set webrtc_enabled)."
+            )
+            return
+        if not webrtc_available():
+            await self._webrtc_unavailable(
+                writer, "WebRTC backend unavailable; install rigplane[webrtc]."
+            )
+            return
+
+        payload = await self._read_json_body(writer, headers, reader)
+        if payload is None:
+            return
+        try:
+            close = WebRtcClose.from_json(payload)
+        except WebRtcRequestError as exc:
+            await self._webrtc_error(writer, 400, "Bad Request", exc)
+            return
+
+        from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
+
+        manager = self._webrtc_session_manager()
+        if close.session_id is None:
+            closed = await manager.close_all()
+        else:
+            try:
+                await manager.close_session(close.session_id)
+            except WebRtcSessionError as exc:
+                await self._webrtc_error(
+                    writer,
+                    404,
+                    "Not Found",
+                    WebRtcRequestError("close_error", str(exc)),
+                )
+                return
+            closed = [close.session_id]
+
+        resp_body = json.dumps(
+            WebRtcCloseResult(closed=tuple(closed)).to_json(),
+            separators=(",", ":"),
+        ).encode()
         await _send_response(
             writer, 200, "OK", resp_body, {"Content-Type": "application/json"}
         )
@@ -7943,6 +8296,14 @@ class WebServer:
             raise ControllerError("controller_session_required")
         return ticket
 
+    def _rigctl_webrtc_ready(self) -> bool:
+        return (
+            self._config.webrtc_enabled
+            and not self._config.read_only
+            and self._rigctl_channel is not None
+            and isinstance(self._managed_tx_authority(), ManagedTxAuthority)
+        )
+
     async def attach_client_channel(
         self,
         conn: Connection,
@@ -7962,15 +8323,23 @@ class WebServer:
         the WebSocket upgrade calls :meth:`_resolve_client_ticket` and
         :meth:`serve_client_channel` with ``transport="ws"`` around the
         101 handshake, which must stay between the refusal decision and
-        the first handler byte. A lossy data-channel attach (scope/audio,
-        the only channels that can lose the attach frame) is acknowledged
-        there with one ``ChannelAttachedAck`` text frame; control/api and
-        the WebSocket lane never send one. When ``track_owners`` is given,
-        the attached session owner is recorded in it for the channel's        lifetime, so a transport-loss signal can fence that session
+        the first handler byte. A scope/audio data-channel attach is
+        acknowledged there with one ``ChannelAttachedAck`` text frame (it
+        rides the reliable ``*-text`` companion, so it is never lost);
+        control/api and the WebSocket lane never send one. When
+        ``track_owners`` is given, the attached session owner is recorded
+        in it for the channel's lifetime, so a transport-loss signal can
+        fence that session
         through the existing session-loss path. A keyless ``api`` attach
         resolves to no ticket (``None``): nothing is tracked and the
         channel holds no session.
         """
+        if (
+            kind == "rigctl"
+            and transport == "datachannel"
+            and not self._rigctl_webrtc_ready()
+        ):
+            raise ControllerError("rigctl_unavailable")
         ticket = self._resolve_client_ticket(params, kind)
         if (
             track_owners is not None
@@ -7978,12 +8347,9 @@ class WebServer:
             and ticket.tx_owner is not None
         ):
             track_owners.add(ticket.tx_owner)
-        if transport == "datachannel" and kind in ATTACH_ACK_KINDS:
+        if transport == "datachannel" and kind in ATTACH_ACK_KINDS and kind != "rigctl":
             # The ack, before the first handler byte (a dead send must
-            # not kill the attach). The wrapper re-acknowledges a REPEAT
-            # attach: the retry never reaches the handler and builds no
-            # new ticket or handler.
-            conn = ReAckingConnection(conn, kind)
+            # not kill the attach).
             try:
                 await conn.send_text(ChannelAttachedAck(kind).encode())
             except Exception:
@@ -8014,9 +8380,8 @@ class WebServer:
         """Serve one attached channel: handlers, caps, keepalive, cleanup.
 
         The one mechanism every transport shares. ``kind`` is
-        ``control`` / ``scope`` / ``audio`` / ``api`` (``rigctl`` and
-        anything else arrive only from the WebSocket lane and keep their
-        historical early close). ``ticket`` is ``None`` only for a
+        ``control`` / ``scope`` / ``audio`` / ``api`` / ``rigctl``.
+        ``ticket`` is ``None`` only for a
         keyless ``api`` attach: that channel holds no session, so it
         skips ticket validation, session abort registration, and the
         ambient bind (every request carries and validates its own key
@@ -8071,6 +8436,7 @@ class WebServer:
                 controller_audio_loss=self._controller_audio_loss,
                 controller_track_stop=self._controller_track_audio_stop,
                 managed_tx_authority=self._managed_tx_authority(),
+                server=self,
             )
         elif kind == "rigctl":
             owner = ticket.tx_owner
@@ -8084,6 +8450,7 @@ class WebServer:
                 self._rigctl_channel,
                 owner,
                 peer,
+                datachannel=transport == "datachannel",
             )
         else:
             self._controller.detach(ticket)
@@ -8275,6 +8642,11 @@ class WebServer:
             )
             return
 
+        if ticket is not None and ticket.tx_owner is not None:
+            task = asyncio.current_task()
+            assert task is not None
+            if task in self._client_tasks:
+                self._client_tasks[task] = ticket.tx_owner
         try:
             writer.write(upgrade.response)
             await writer.drain()
@@ -8338,6 +8710,7 @@ async def _send_diag_error(
         429: "Too Many Requests",
         500: "Internal Server Error",
         502: "Bad Gateway",
+        504: "Gateway Timeout",
     }
     reason = reason_map.get(status, "Error")
     await _send_response(

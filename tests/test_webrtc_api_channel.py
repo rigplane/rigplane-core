@@ -33,6 +33,11 @@ import pytest
 from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import webrtc_available
+from rigplane.web.transport.webrtc_contract import (
+    WebRtcClose,
+    WebRtcIceCandidate,
+    WebRtcOffer,
+)
 
 _webrtc = pytest.mark.skipif(
     not webrtc_available(), reason="aiortc extra not installed"
@@ -481,6 +486,72 @@ async def test_api_unknown_path_is_404() -> None:
 
 
 @_webrtc
+async def test_api_webrtc_signalling_routes_unreachable() -> None:
+    """A session cannot open another peer connection over its api channel.
+
+    The signalling routes are in the router table (HTTP serves them on a
+    WebRTC-enabled server), but the api channel answers 404 and no second
+    session is negotiated.
+    """
+    from rigplane.web import api_channel as api_mod
+    from rigplane.web import web_routing
+
+    signalling = [
+        route
+        for route in web_routing.API_ROUTE_TABLE
+        if route.path.startswith(api_mod.API_CHANNEL_SIGNALLING_PREFIX)
+    ]
+    assert {route.path for route in signalling} == {
+        "/api/v1/transport/webrtc/offer",
+        "/api/v1/transport/webrtc/ice-candidate",
+        "/api/v1/transport/webrtc/close",
+    }
+    for route in signalling:
+        for method in route.methods or ("POST",):
+            assert not api_mod.api_path_allowed(method, route.path), route.path
+
+    server = await _stand_up_light()
+    client = _ApiClient()
+    try:
+        await client.connect(server.port)
+        await client.attach(None)
+        sessions_before = len(server._webrtc_session_manager()._sessions)  # noqa: SLF001
+        # Signalling bodies come from the producer contracts so the
+        # fixtures cannot drift from the wire the HTTP routes accept.
+        offer = json.dumps(WebRtcOffer(sdp="v=0\r\n").to_json()).encode()
+        resp = await client.request(
+            1,
+            "POST",
+            "/api/v1/transport/webrtc/offer",
+            headers={"content-type": "application/json"},
+            body=offer,
+        )
+        assert resp.status == 404, (resp.status, resp.body[:200])
+        ice_dto = WebRtcIceCandidate(session_id="x", candidate=None)
+        ice = json.dumps(ice_dto.to_json()).encode()
+        resp = await client.request(
+            2,
+            "POST",
+            "/api/v1/transport/webrtc/ice-candidate",
+            headers={"content-type": "application/json"},
+            body=ice,
+        )
+        assert resp.status == 404, (resp.status, resp.body[:200])
+        close = json.dumps(WebRtcClose().to_json()).encode()
+        resp = await client.request(
+            3,
+            "POST",
+            "/api/v1/transport/webrtc/close",
+            headers={"content-type": "application/json"},
+            body=close,
+        )
+        assert resp.status == 404, (resp.status, resp.body[:200])
+        assert len(server._webrtc_session_manager()._sessions) == sessions_before  # noqa: SLF001
+    finally:
+        await _tear_down(server, client)
+
+
+@_webrtc
 async def test_api_tx_bodies_refused_before_dispatch() -> None:
     """TX-capable bodies are refused 403 before dispatch, on the light stack.
 
@@ -623,10 +694,12 @@ def test_api_wire_definition_is_typed_and_json_stable() -> None:
     assert limits.max_request_body_bytes == 1024 * 1024
     assert limits.max_in_flight_requests == 32
     assert limits.request_deadline_s == 15.0
-    assert limits.send_high_water_bytes == 256 * 1024
-    assert limits.send_low_water_bytes == 64 * 1024
+    assert limits.send_high_water_bytes == 32 * 1024
+    assert limits.send_low_water_bytes == 16 * 1024
     wire = dataclasses.asdict(definition)
     wire.pop("payloads")  # pinned in tests/test_api_channel_wire_json.py
+    # The K5 channel set, pinned row by row in tests/test_webrtc_split_channel.py.
+    assert len(wire.pop("data_channels")) == 6
     assert json.loads(json.dumps(wire)) == {
         "version": _API_VERSION,
         "header": {
@@ -654,8 +727,8 @@ def test_api_wire_definition_is_typed_and_json_stable() -> None:
             "max_request_body_bytes": 1024 * 1024,
             "max_in_flight_requests": 32,
             "request_deadline_s": 15.0,
-            "send_high_water_bytes": 256 * 1024,
-            "send_low_water_bytes": 64 * 1024,
+            "send_high_water_bytes": 32 * 1024,
+            "send_low_water_bytes": 16 * 1024,
         },
     }
 
@@ -720,8 +793,8 @@ async def test_api_malformed_frames_error_without_closing() -> None:
 async def test_api_deeply_nested_head_is_malformed_not_fatal() -> None:
     """A deeply nested head answers ERROR malformed, not a dead channel.
 
-    ``json.loads`` raises ``RecursionError`` (not ``ValueError``) past ~10k
-    nesting levels; the head parser must normalise it into the existing
+    ``json.loads`` raises ``RecursionError`` (not ``ValueError``) past the
+    interpreter's recursion limit; the head parser must normalise it into the existing
     ``malformed`` ERROR instead of letting it escape and kill the receive
     loop. A valid request on the same channel still works afterwards.
     """
@@ -730,7 +803,8 @@ async def test_api_deeply_nested_head_is_malformed_not_fatal() -> None:
     try:
         await client.connect(server.port)
         await client.attach(None)
-        nested = ("[" * 20_000 + "]" * 20_000).encode()
+        # 8000 levels: past the recursion limit, inside the 16 KB frame rule.
+        nested = ("[" * 8_000 + "]" * 8_000).encode()
         client.send_raw(_frame(_REQ_HEAD, 1, nested))
         await client.expect_error(1, "malformed")
         # The receive loop survived: a fresh id is served on this channel.
@@ -1643,14 +1717,14 @@ async def test_api_repeated_oversize_leaks_no_tasks() -> None:
     "real time before the drain resumes it"
 )
 async def test_api_send_waits_while_buffer_full() -> None:
-    """Sends stall past 256 KB buffered and resume intact on drain."""
+    """Sends stall past 32 KB buffered and resume intact on drain."""
     from rigplane.web import api_channel as api_mod
 
     conn = _StubConn()
     conn.buffered = 300 * 1024
     server = WebServer(None, WebConfig())
     handler = api_mod.ApiChannelHandler(conn, server, ("stub", 0))
-    assert conn.watermark == 64 * 1024
+    assert conn.watermark == 16 * 1024
     task: asyncio.Task[None] = asyncio.ensure_future(
         handler._send_response(
             7, 200, {"Content-Type": "application/json"}, b'{"ok":true}'
@@ -1944,6 +2018,31 @@ async def test_api_tx_start_batch_steps_refused(tmp_path: Path) -> None:
 
 
 @_webrtc
+async def test_controller_route_ptt_style() -> None:
+    """The same Core controller serves different TX capabilities by ingress."""
+    wire = json.loads(
+        (Path(__file__).parent / "fixtures/host-api-v3-wire.json").read_text()
+    )
+    server = await _stand_up_light()
+    client = _ApiClient()
+    path = "/api/v1/controller"
+    try:
+        status, body = await _http_request(
+            server.port, "GET", path, headers={"x-rigplane-api-channel": "true"}
+        )
+        await client.connect(server.port)
+        await client.attach(None)
+        api = await client.request(1, "GET", path)
+        assert api.status == status == 200
+        assert (json.loads(body), json.loads(api.body)) == (
+            wire["controllerStatus"],
+            wire["controllerStatusApiChannel"],
+        )
+    finally:
+        await _tear_down(server, client)
+
+
+@_webrtc
 async def test_api_tx_start_managed_transmit_refused(tmp_path: Path) -> None:
     """managed transmit_on over api: 403, while force_off stays served."""
     from test_webrtc_attach_path import (  # noqa: E402
@@ -1963,7 +2062,10 @@ async def test_api_tx_start_managed_transmit_refused(tmp_path: Path) -> None:
             headers={"content-type": "application/json"},
             body=json.dumps({"operation": "transmit_on"}).encode(),
         )
-        _tx_refusal_body(resp)
+        wire = json.loads(
+            (Path(__file__).parent / "fixtures/host-api-v3-wire.json").read_text()
+        )
+        assert _tx_refusal_body(resp) == wire["controllerTxRefusal"]
         assert stack.sim.ptt_on is False
         resp = await client.request(
             2,
@@ -2096,6 +2198,8 @@ def test_api_tx_classification_sweeps_route_table() -> None:
     from rigplane.web.web_routing import api_channel_tx_refusal
 
     for route in web_routing.API_ROUTE_TABLE:
+        if route.path.startswith(api_mod.API_CHANNEL_SIGNALLING_PREFIX):
+            continue  # pinned unreachable by the signalling-route test below
         methods = (
             route.methods
             if route.methods is not None

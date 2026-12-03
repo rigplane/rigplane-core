@@ -47,8 +47,16 @@ platform offers no source for it — the address is kept (treated like
 working host path. Addresses on the default route are always kept regardless
 of kind, so the answer never loses the interface that reaches the peer.
 
+ChannelBind recovery (MOR-4677) is the third hook in
+:func:`install_ice_gathering_policy`: when aioice's own single retry of a
+TURN ChannelBind still gets 401/438, the nonce (and the realm on 401) is
+refreshed from the LATEST error response and the normal bind cycle runs
+ONE more time inside the same attempt — never a loop. Unlike the gathering
+hooks it is not policy-gated: ChannelBind runs during connectivity checks,
+outside any single negotiation's context.
+
 The policy reaches aioice through :func:`install_ice_gathering_policy`,
-which installs the two hooks ONCE per process (idempotent; a module-level
+which installs the hooks ONCE per process (idempotent; a module-level
 flag guards double install; they are never uninstalled): a patched
 ``aioice.ice.get_host_addresses`` (address allow-list) and a cap on
 ``Connection.get_component_candidates``' STUN/TURN wait at
@@ -88,6 +96,7 @@ import ctypes
 import enum
 import importlib
 import ipaddress
+import logging
 import os
 import socket
 import struct
@@ -109,6 +118,7 @@ __all__ = [
     "IceServer",
     "IfKind",
     "WindowsAdapterFacts",
+    "apply_ice_gather_scope",
     "apply_ice_gathering_policy",
     "classify_linux_interface",
     "classify_macos_interface",
@@ -893,9 +903,51 @@ _active_policy: contextvars.ContextVar[IceGatheringPolicy | None] = (
     contextvars.ContextVar("rigplane_ice_gathering_policy", default=None)
 )
 
+#: The live inner gather calls of the current negotiation, or ``None``
+#: outside one. Each ``negotiate()`` publishes its session's set for the
+#: duration of its gathering; the hook registers every shielded component
+#: call it starts (removed on completion) so the session close can await
+#: them before ``pc.close()``. ``None`` means "some other aioice user":
+#: the hook awaits bare, exactly like the original (MOR-4671).
+_active_gather_scope: contextvars.ContextVar[set[asyncio.Task[Any]] | None] = (
+    contextvars.ContextVar("rigplane_ice_gather_scope", default=None)
+)
+
 #: Whether the aioice hooks are installed. Set once, never cleared: the
 #: hooks are process-wide and stay installed for the process lifetime.
 _installed: bool = False
+
+logger = logging.getLogger(__name__)
+
+
+def _refresh_turn_auth(client: Any, turn: Any, response: Any) -> bool:
+    """Refresh a TURN client's auth state from a 401/438 error response.
+
+    Returns True when the client now carries the response's (possibly
+    newer) nonce and a rebuilt integrity key, so ONE more ChannelBind may
+    be attempted; False when there is nothing fresh to retry with (another
+    error code, no NONCE, missing credentials, no realm on 438) and the
+    error must propagate. Only 401/438 are recoverable, mirroring aioice's
+    own retry rule in ``request_with_retry`` (401 also refreshes the realm,
+    438 keeps the client's).
+    """
+    if response is None:
+        return False
+    error = response.attributes.get("ERROR-CODE", (0, ""))[0]
+    if error not in (401, 438):
+        return False
+    nonce = response.attributes.get("NONCE")
+    username = client.username
+    password = client.password
+    realm = client.realm
+    if error == 401:
+        realm = response.attributes.get("REALM", realm)
+    if nonce is None or username is None or password is None or realm is None:
+        return False
+    client.nonce = nonce
+    client.realm = realm
+    client.integrity_key = turn.make_integrity_key(username, realm, password)
+    return True
 
 
 _GATHER_LOCK_ATTR: Final = "_rigplane_gather_lock"
@@ -911,7 +963,7 @@ def _gather_lock(connection: Any) -> asyncio.Lock:
 
 
 def install_ice_gathering_policy() -> None:
-    """Install the two aioice hooks ONCE per process (idempotent).
+    """Install Core's aioice hooks ONCE per process (idempotent).
 
     Patches ``aioice.ice.get_host_addresses`` to drop addresses excluded by
     the current context's policy and caps
@@ -921,7 +973,15 @@ def install_ice_gathering_policy() -> None:
     server-reflexive/relayed candidates from the default-route
     address(es) only (host candidates still from every kept address),
     falling back to all kept addresses when there is no default-route
-    address. A second call changes nothing (it never wraps
+    address. The ``TurnClientMixin.channel_bind`` hook (MOR-4677) refreshes
+    the nonce (and the realm on 401) from the LATEST error response when
+    aioice's own single retry of a ChannelBind still gets 401/438, and runs
+    the normal bind cycle ONE more time inside the same attempt — never a
+    loop. Unlike the
+    gathering hooks it is not policy-gated: ChannelBind runs during
+    connectivity checks, outside any single negotiation's context; anything
+    else (other errors, no fresh nonce, a failed re-bind) behaves exactly
+    like the original. A second call changes nothing (it never wraps
     twice). The hooks are never uninstalled during normal operation:
     uninstalling around an ``await`` is what let two concurrent
     negotiations interleave patch/restore and leak one negotiation's
@@ -933,10 +993,13 @@ def install_ice_gathering_policy() -> None:
         return
     try:
         aioice_ice: Any = importlib.import_module("aioice.ice")
+        aioice_stun: Any = importlib.import_module("aioice.stun")
+        aioice_turn: Any = importlib.import_module("aioice.turn")
     except ImportError:
         return
     original_addresses = aioice_ice.get_host_addresses
     original_component = aioice_ice.Connection.get_component_candidates
+    original_channel_bind = aioice_turn.TurnClientMixin.channel_bind
 
     def _filtered_host_addresses(
         use_ipv4: bool = True, use_ipv6: bool = True
@@ -962,6 +1025,35 @@ def install_ice_gathering_policy() -> None:
             return addresses
         return selected
 
+    async def _await_component(call: Any) -> Any:
+        """Await one bounded component call, tracked under the live scope.
+
+        Inside a Core ``negotiate()`` the call runs shielded and stays
+        registered in the scope until DONE: an outer cancellation (a close
+        racing the gather) then lets the inner wait settle its STUN/TURN
+        grandchildren instead of detaching them, and the session close
+        awaits the registered calls before ``pc.close()`` so no retry
+        timer fires on a closed transport (MOR-4671). Registration is
+        removed by a done-callback, so a cancelled hook never loses a
+        still-running call. Outside a scope the call is awaited bare,
+        exactly like the original.
+        """
+        scope = _active_gather_scope.get()
+        if scope is None:
+            return await call
+
+        def release_component(done: asyncio.Task[Any]) -> None:
+            # The shield waiter may already be cancelled and close may still be
+            # draining handler tasks. Retrieve the result before releasing ownership.
+            if not done.cancelled():
+                done.exception()
+            scope.discard(done)
+
+        inner: asyncio.Task[Any] = asyncio.ensure_future(call)
+        scope.add(inner)
+        inner.add_done_callback(release_component)
+        return await asyncio.shield(inner)
+
     async def _bounded_component_candidates(
         self: Any, component: int, addresses: list[str], timeout: int = 5
     ) -> Any:
@@ -972,7 +1064,11 @@ def install_ice_gathering_policy() -> None:
         try:
             infos = _enumerate_local_addresses()
         except Exception:
-            return await original_component(self, component, addresses, timeout=bound)
+            # Same tracking as the normal path: a close racing this
+            # fallback gather must settle it before pc.close() (MOR-4671).
+            return await _await_component(
+                original_component(self, component, addresses, timeout=bound)
+            )
         default_ips = {info.ip for info in infos if info.is_default_route}
         first = [addr for addr in addresses if addr in default_ips]
         rest = [addr for addr in addresses if addr not in default_ips]
@@ -980,7 +1076,9 @@ def install_ice_gathering_policy() -> None:
             # No default-route address among the candidates (or nothing
             # beyond it): today's behaviour — every kept address may query
             # STUN/TURN, bounded by the cap.
-            return await original_component(self, component, addresses, timeout=bound)
+            return await _await_component(
+                original_component(self, component, addresses, timeout=bound)
+            )
         # Server-reflexive and relayed candidates come from the
         # default-route address(es) only: aioice queries STUN from EVERY
         # IPv4 host address it binds, so one interface that cannot reach
@@ -998,22 +1096,48 @@ def install_ice_gathering_policy() -> None:
         # per-Connection lock serialises them while a policy is active.
         lock = _gather_lock(self)
         async with lock:
-            first_candidates = await original_component(
-                self, component, first, timeout=bound
+            first_candidates = await _await_component(
+                original_component(self, component, first, timeout=bound)
             )
             saved = (self.stun_server, self.turn_server)
             self.stun_server = None
             self.turn_server = None
             try:
-                rest_candidates = await original_component(
-                    self, component, rest, timeout=bound
+                rest_candidates = await _await_component(
+                    original_component(self, component, rest, timeout=bound)
                 )
             finally:
                 self.stun_server, self.turn_server = saved
         return list(first_candidates) + list(rest_candidates)
 
+    async def _channel_bind_with_nonce_refresh(
+        self: Any, channel_number: int, addr: tuple[str, int]
+    ) -> None:
+        try:
+            await original_channel_bind(self, channel_number, addr)
+        except aioice_stun.TransactionFailed as exc:
+            # MOR-4677: aioice already retried this bind once with the nonce
+            # from the first 401/438; when the retry is rejected too, the
+            # latest response may carry a newer nonce (rotation between the
+            # two attempts). Refresh from THAT response and run the normal
+            # bind cycle ONE more time — never a loop: the re-bind calls
+            # the original (which retries at most once, like any bind), and
+            # its failure propagates to the caller. Reported once here, not
+            # once per transaction: Core has no Sentry hook (see MOR-4677
+            # note), so this warning is the single record of the recovery.
+            if not _refresh_turn_auth(self, aioice_turn, exc.response):
+                raise
+            logger.warning(
+                "TURN channel bind to %s rejected (%s) after aioice's retry; "
+                "refreshed the nonce and rebinding once",
+                addr,
+                exc,
+            )
+            await original_channel_bind(self, channel_number, addr)
+
     aioice_ice.get_host_addresses = _filtered_host_addresses
     aioice_ice.Connection.get_component_candidates = _bounded_component_candidates
+    aioice_turn.TurnClientMixin.channel_bind = _channel_bind_with_nonce_refresh
     _installed = True
 
 
@@ -1031,3 +1155,22 @@ def apply_ice_gathering_policy(
         yield
     finally:
         _active_policy.reset(token)
+
+
+@contextlib.contextmanager
+def apply_ice_gather_scope(
+    inflight: set[asyncio.Task[Any]],
+) -> Iterator[None]:
+    """Publish the live-gather set for the current negotiation (MOR-4671).
+
+    Each ``negotiate()`` publishes its session's set for the duration of
+    its gathering; the hook registers every shielded component call there
+    (removed on completion) so the session close can await them before
+    ``pc.close()``. Only the matching ``negotiate()`` task sees the value;
+    concurrent negotiations keep their own.
+    """
+    token = _active_gather_scope.set(inflight)
+    try:
+        yield
+    finally:
+        _active_gather_scope.reset(token)

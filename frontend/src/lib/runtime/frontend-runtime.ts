@@ -36,7 +36,7 @@ import {
 } from '$lib/stores/audio.svelte';
 import * as transport from '$lib/transport/ws-client';
 import { fetchInfo, fetchMemoryPage } from '$lib/transport/http-client';
-import { controllerClient } from '$lib/transport/controller-client';
+import { controllerClient, CONTROLLER_TOAST_CODES, type PttStyle } from '$lib/transport/controller-client';
 import { audioManager } from '$lib/audio/audio-manager';
 import { makeAudioRoutingHandlers } from './commands/panel-commands';
 import { clearLegacyPendingModInputRestore } from './adapters/mod-input-auto.svelte';
@@ -53,6 +53,7 @@ import type { WsIncoming } from '$lib/types/protocol';
 import type { ConnectionState } from '$lib/transport/ws-client';
 import type { ControlSessionTransition } from '$lib/transport/ws-client';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
+import { isFieldAvailable } from '$lib/state/field-status';
 export const presentationResources = new PresentationResourceHost<unknown>('app');
 // ── Types ──
 
@@ -226,6 +227,10 @@ class FrontendRuntime {
   get remoteController(): boolean {
     this._controllerSubscribe();
     return controllerClient.remote;
+  }
+  get pttStyle(): PttStyle {
+    this._controllerSubscribe();
+    return controllerClient.pttStyle;
   }
   get connectionAudio(): boolean { return isAudioConnected(); }
   /** MOR-2792: server RX capture is digital silence. */
@@ -404,12 +409,14 @@ class FrontendRuntime {
     signal?.throwIfAborted();
 
     let stopController = () => {};
+    let stopScopePower: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
     const cleanup = () => {
       if (cleanupInFlight) return cleanupInFlight;
       cleanupInFlight = (async () => {
         stopController();
+        stopScopePower?.();
         signal?.removeEventListener('abort', abort);
         // MOR-3753: bootstrap cleanup is automatic — the remote disconnect
         // must preserve a latched audio failure for the operator, not
@@ -453,7 +460,7 @@ class FrontendRuntime {
         if (controllerClient.remote) {
           // MOR-3753: automatic teardown — preserve a latched audio failure.
           void systemController.disconnect({ automatic: true }).catch(() => {
-            transport.emitLocalNotification('error', 'Удалённое управление потеряно. Подключитесь заново.', 'controller_lost');
+            transport.emitLocalNotification('error', 'Remote control was lost. Reconnect.', CONTROLLER_TOAST_CODES.controller_lost);
           });
           return;
         }
@@ -469,6 +476,9 @@ class FrontendRuntime {
       clearLegacyPendingModInputRestore();
       this._capabilitiesUnsubscribe = subscribeCapabilities((caps) => {
         this._configurePresentationResources(caps);
+      });
+      stopScopePower = subscribeRadioState(state => {
+        scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
       });
       transport.connect('/api/v1/ws');
       systemController.connect();

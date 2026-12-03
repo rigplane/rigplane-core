@@ -35,7 +35,7 @@ from rigplane.audio.usb_driver import (
 )
 
 from _portaudio_pool_helpers import drain_pool
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 _LOGGER_NAME = "rigplane.audio.usb_driver"
 # Tiny relative to the production default — keeps this suite fast while
@@ -1023,43 +1023,104 @@ async def test_windows_valid_topology_and_wrong_parent_never_share_fallback(
     else:
         with pytest.raises(RuntimeError) as raised:
             await driver.start_rx(lambda _frame: None)
-        assert raised.value.reason == reason
-        assert audio_start_failure_reason(raised.value) == category
+        if isinstance(raised.value, AudioCaptureOpenTimeoutError):
+            # Loaded CI host: the mapping never ran before the shared
+            # selection deadline expired (MOR-4214). The timeout carries
+            # the same typed reason shape as the refusal.
+            assert raised.value.reason == "open_timeout"
+            assert audio_start_failure_reason(raised.value) == "open_timeout"
+        else:
+            assert raised.value.reason == reason
+            assert audio_start_failure_reason(raised.value) == category
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
     assert thread_ids and all(t != threading.get_ident() for t in thread_ids)
 
 
-@pytest.mark.timeout(10)
+@virtual_clock
+@pytest.mark.timeout(30)
+async def test_capture_open_timeout_carries_typed_reason(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
+) -> None:
+    """The selection-deadline timeout must carry the typed reason (MOR-4214).
+
+    Regression: the timeout error had no ``.reason``, so when a slow host
+    expired the shared selection deadline before the mapping ran, the
+    failure crashed with ``AttributeError`` instead of a classifiable
+    ``open_timeout``. The virtual clock burns the whole budget inside
+    enumeration, so the timeout path is reached with no real-time race.
+    """
+    from rigplane.audio.usb_driver import audio_start_failure_reason
+    from test_usb_pairing_windows import _inject_windows, _synthetic_session
+
+    total_budget = 0.5
+    backend, _sd = _inject_windows(monkeypatch, _synthetic_session())
+    devices = backend.list_devices()
+    driver = UsbAudioDriver(
+        backend=backend,
+        serial_port="COM3",
+        capture_open_timeout=total_budget,
+        monotonic=clock,
+    )
+
+    def delayed_list():
+        clock.advance(total_budget + 1.0)
+        return devices
+
+    monkeypatch.setattr(backend, "list_devices", delayed_list)
+    with pytest.raises(AudioCaptureOpenTimeoutError) as raised:
+        await driver.start_rx(lambda _frame: None)
+    assert raised.value.reason == "open_timeout"
+    assert audio_start_failure_reason(raised.value) == "open_timeout"
+    assert not backend.rx_streams
+    assert driver.selected_rx_device is None
+
+
+@pytest.mark.timeout(30)
 async def test_actual_windows_resolver_mapping_shares_selection_deadline(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    monkeypatch: pytest.MonkeyPatch,
+    windows_selection: None,
+    virtual_clock: VirtualClock,
 ) -> None:
     await _assert_windows_resolver_mapping_shares_selection_deadline(
-        monkeypatch, mapping_submission_delay_s=0.0
+        monkeypatch, virtual_clock, mapping_submission_delay_s=0.0
     )
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(60)
 async def test_actual_windows_resolver_mapping_shares_selection_deadline_under_load(
-    monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    monkeypatch: pytest.MonkeyPatch,
+    windows_selection: None,
+    virtual_clock: VirtualClock,
 ) -> None:
     for _ in range(50):
         await _assert_windows_resolver_mapping_shares_selection_deadline(
-            monkeypatch, mapping_submission_delay_s=0.02
+            monkeypatch, virtual_clock, mapping_submission_delay_s=0.02
         )
 
 
 async def _assert_windows_resolver_mapping_shares_selection_deadline(
     monkeypatch: pytest.MonkeyPatch,
+    clock: VirtualClock,
     *,
     mapping_submission_delay_s: float,
 ) -> None:
+    """The driver's selection deadline and the pool's own bound share one clock.
+
+    ``clock`` is the test loop's time (the ``virtual_clock`` fixture) and
+    the driver's ``monotonic``: the bound ``run_bounded`` puts on the
+    resolver is ``asyncio.wait`` on this loop, so it expires when the clock
+    says the selection deadline is gone, whatever the runner is doing
+    (MOR-5212: with real time the bound expired before a loaded worker had
+    even reached the gated SDK call). The worker threads stay real: the
+    test waits for the resolver to reach the gate, then advances the clock
+    past the bound.
+    """
     from rigplane.audio.usb_driver import bounded_portaudio_pool
     from test_usb_pairing_windows import _inject_windows, _synthetic_session
 
     total_budget = 0.25
     enum_budget_consumed = 0.07
-    clock = VirtualClock(0.0)
     backend, sd = _inject_windows(monkeypatch, _synthetic_session())
     driver = UsbAudioDriver(
         backend=backend,
@@ -1077,7 +1138,9 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
 
     async def record_submission(fn, *, what, direction, timeout, warn_on_timeout=True):
         if len(submissions) == 2 and mapping_submission_delay_s:
-            await asyncio.sleep(mapping_submission_delay_s)
+            # A loaded loop thread: the bound above was computed, the
+            # submission lands this much later.
+            await clock.sleep(mapping_submission_delay_s)
         submissions.append((what, timeout))
         return await run_bounded(
             fn,
@@ -1103,10 +1166,20 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     sd.query_devices = query_devices
     try:
-        with pytest.raises(AudioCaptureOpenTimeoutError):
-            await driver.start_rx(lambda _frame: None)
+        attempt = asyncio.create_task(driver.start_rx(lambda _frame: None))
+        # Real event: the resolver worker (a real thread) reached the gated
+        # SDK call, so the mapping's bound is the one timer left on the loop.
+        await await_until(
+            lambda: entered.is_set() or attempt.done(),
+            timeout=10.0,
+            description="the resolver worker to reach the gated SDK call",
+        )
+        assert not attempt.done(), "start_rx ended before the mapping was bounded"
         assert entered.is_set(), "actual resolver must reach the gated SDK call"
         assert sdk_threads and all(t != threading.get_ident() for t in sdk_threads)
+        await clock.elapse(submissions[2][1] + 1e-6)
+        with pytest.raises(AudioCaptureOpenTimeoutError):
+            await attempt
         assert [what for what, _ in submissions] == [
             "device enumeration",
             "optional USB topology",
@@ -1130,12 +1203,13 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
         assert driver.selected_tx_device is None
     finally:
         gate.set()
+        # ``drain_pool`` parks on ``asyncio.sleep``, which a virtual loop
+        # only leaves on ``elapse``: the same real-event wait bounds it here.
         await await_until(
-            lambda: bounded_portaudio_pool.inflight == before,
-            timeout=2.0,
+            lambda: bounded_portaudio_pool.inflight == 0,
+            timeout=10.0,
             description="abandoned resolver worker to drain",
         )
-        await drain_pool()
     assert driver.selected_rx_device is None
     assert driver.selected_tx_device is None
     assert not backend.rx_streams

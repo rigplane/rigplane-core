@@ -21,12 +21,9 @@ import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/suppor
 import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import stateFixture from '$lib/runtime/adapters/__tests__/fixtures/ic7300-state.json';
 import capsFixture from '$lib/runtime/adapters/__tests__/fixtures/ic7300-capabilities.json';
+import { stubResizeObserver } from './support/stub-resize-observer';
 
-vi.stubGlobal('ResizeObserver', class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-});
+stubResizeObserver();
 
 vi.mock('$lib/transport/ws-client', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/transport/ws-client')>(),
@@ -139,7 +136,7 @@ const CI_HOOK_BUDGET_MS = 90_000;
 
 describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
   let target: HTMLElement | null = null;
-  let instance: object | null = null;
+  const faces = new Map<string, { target: HTMLElement; instance: object }>();
   let conn: typeof import('$lib/stores/connection.svelte');
   let mount: typeof import('svelte')['mount'];
   let unmount: typeof import('svelte')['unmount'];
@@ -151,20 +148,28 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
     conn = await import('$lib/stores/connection.svelte');
     ({ mount, unmount, flushSync } = await import('svelte'));
     ({ default: Fixture } = await import('./fixtures/HostedRadioLayoutFixture.svelte'));
+    mountFace();
   }, CI_HOOK_BUDGET_MS);
 
-  afterAll(() => {
-    vi.useRealTimers();
+  afterAll(async () => {
+    try {
+      for (const face of faces.values()) {
+        await unmount(face.instance);
+        face.target.remove();
+      }
+      faces.clear();
+      expect(txHarness.listenerCount()).toBe(0);
+      txHarness.reset({ stale: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   afterEach(() => {
-    if (instance) unmount(instance);
-    instance = null;
     target?.remove();
     target = null;
     conn.setWsConnected(false);
     conn.markStateUpdated();
-    if (txHarness.listenerCount() === 0) txHarness.reset({ stale: true });
   });
 
   /**
@@ -179,11 +184,17 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
   }
 
   function mountFace(skinId: 'desktop-v2' | 'sdr-test' = 'desktop-v2'): void {
-    rt.state = structuredClone(stateFixture);
-    rt.caps = structuredClone(capsFixture);
-    target = document.createElement('div');
+    let face = faces.get(skinId);
+    if (!face) {
+      rt.state = structuredClone(stateFixture);
+      rt.caps = structuredClone(capsFixture);
+      const root = document.createElement('div');
+      document.body.appendChild(root);
+      face = { target: root, instance: mount(Fixture, { target: root, props: { skinId } }) as object };
+      faces.set(skinId, face);
+    }
+    target = face.target;
     document.body.appendChild(target);
-    instance = mount(Fixture, { target, props: { skinId } }) as object;
     flushSync();
   }
 
@@ -209,9 +220,17 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
     );
   }
 
+  async function veilCssSource(): Promise<string> {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    // MOR-2241 moved the rule from RadioLayout.svelte to the shared app.css
+    // so every layout shell carries the same veil; pin it where it lives.
+    return readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf-8');
+  }
+
   /** The selectors of the one rule carrying the veil `filter`, unwrapped. */
   async function veilSelectors(): Promise<string[]> {
-    const source = await layoutSource();
+    const source = await veilCssSource();
     const decl = source.indexOf('filter: saturate(');
     expect(decl, 'the veil declaration must be present').toBeGreaterThan(-1);
     const brace = source.lastIndexOf('{', decl);
@@ -262,6 +281,9 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
     mountFace();
 
     expect(faceRoot().hasAttribute('data-link-fault')).toBe(false);
+    const initialRoot = faceRoot();
+    mountFace();
+    expect(faceRoot()).toBe(initialRoot);
   });
 
   it('veils nothing while the WS is up and state updates are current', () => {
@@ -382,14 +404,14 @@ describe('RadioLayout link-fault veil (MOR-2425 C-R3)', () => {
 
   it('declares one veil rule, keyed on the face root attribute', async () => {
     // jsdom computes no filter, so this pins the rule's presence by reading
-    // the component source — a guard against the CSS being dropped, not a
+    // the shared stylesheet — a guard against the CSS being dropped, not a
     // check of how strong the veil looks. The AD judges the rendering.
     const selectors = await veilSelectors();
     expect(selectors.length).toBe(2);
     for (const selector of selectors) {
-      expect(selector).toContain('.radio-layout[data-link-fault]');
+      expect(selector).toContain('[data-link-fault]');
     }
-    expect(await layoutSource())
+    expect(await veilCssSource())
       .toMatch(/filter:\s*saturate\([^)]*\)\s*contrast\([^)]*\)\s*brightness\(/);
   });
 

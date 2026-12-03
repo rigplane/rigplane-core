@@ -204,6 +204,14 @@ function clear() {
   if (history) expect(history.style.visibility).toBe('hidden');
 }
 
+function expectWaiting(canvas: HTMLCanvasElement) {
+  expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+  expect(target.querySelector('.spectrum-area canvas')).toBe(canvas);
+  expect(target.querySelector<HTMLElement>('.waterfall-history')!.style.visibility).toBe('visible');
+  expect(overlay()).toBeNull();
+  expect(target.querySelector('.passband-resize-zone')).toBeNull();
+}
+
 // MOR-4206: the waterfall paints through the latest-frame pump on rAF, and
 // the stubbed rAF never fires on its own — flush the paint queue at the
 // points where a test expects a paint (same helper as the spectrum tests).
@@ -401,7 +409,10 @@ describe('one managed scope owner through the real region and panel', () => {
     toggle(); clear(); wire.frame(); expect(push).toHaveBeenCalledTimes(2);
     toggle(); flushPaint(); expect(push).toHaveBeenCalledTimes(3);
     renew(11); expect(push).toHaveBeenCalledTimes(3);
-    vi.advanceTimersByTime(500); flushSync(); clear();
+    const canvas = target.querySelector<HTMLCanvasElement>('.spectrum-area canvas')!;
+    expect(canvas).not.toBeNull();
+    vi.advanceTimersByTime(500); flushSync(); flushPaint(); expectWaiting(canvas);
+    expect(push).toHaveBeenCalledTimes(3);
     wire.frame(); flushPaint(); expect(push).toHaveBeenCalledTimes(4);
     h.resources.release(shared);
   });
@@ -435,12 +446,17 @@ describe('one managed scope owner through the real region and panel', () => {
     renew(11); expect(overlay()).not.toBeNull();
     h.resources.release(shared);
   });
-  it('propagates the real host frame expiry at exactly 500ms and requires renewed evidence', async () => {
+  it('hides the passband at 500ms and restores it on the next same-session frame', async () => {
     await render(); expect(overlay()).not.toBeNull();
+    const edges = overlay()!.getAttribute('style');
+    const canvas = target.querySelector<HTMLCanvasElement>('.spectrum-area canvas')!;
+    expect(canvas).not.toBeNull();
     vi.advanceTimersByTime(499); flushSync(); expect(overlay()).not.toBeNull();
-    vi.advanceTimersByTime(1); flushSync(); clear(); expect(h.scope.hardwareScopeConnected).toBe(true);
-    wire.frame(); expect(overlay()).toBeNull(); renew(11); wire.frame(); expect(overlay()).not.toBeNull();
-    const canvas = target.querySelector('.spectrum-area canvas');
+    vi.advanceTimersByTime(1); flushSync(); expectWaiting(canvas);
+    expect(h.scope.hardwareScopeConnected).toBe(true);
+    wire.frame(); expect(overlay()?.getAttribute('style')).toBe(edges);
+    expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+    expect(target.querySelector('.spectrum-area canvas')).toBe(canvas);
     wire.frame(1); expect(target.querySelector('.spectrum-area canvas')).toBe(canvas);
   });
   it('retains whole stale geometry and sends frequency-only pan while resize remains denied', async () => {

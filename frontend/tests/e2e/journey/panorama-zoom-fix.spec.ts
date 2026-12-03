@@ -1,11 +1,12 @@
 import { writeFile } from 'node:fs/promises';
-import { installSampler, settlePassband, passbandGaps, watchScopeFrames } from './panorama-passband-probe';
+import { installSampler, settlePassband, passbandGaps, expectPassbandProbeReady, watchScopeFrames } from './panorama-passband-probe';
 import { createReadStream } from 'node:fs';
 import { expect, test } from '@playwright/test';
 import type { WsCommand } from '../../../src/lib/types/protocol';
 import type { ScopeSubscription } from '../../../src/lib/runtime/scope-view';
-import { startJourneyServer } from './server-process';
+import { journeyPort, startJourneyServer } from './server-process';
 import { parseScopeWriteReceipt } from './panorama-receipt';
+import { awaitRenderPipeline, clickPanorama, expectPanoramaFrequency, observePanorama, openPanorama, reloadPanorama } from './panorama-ready';
 import { expectPanoramaClean, expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
 
 // ── MOR-4392 ──
@@ -25,32 +26,34 @@ async function scopeWriteReceipts(evidence: string) {
 
 for (const [index, [model, withFix]] of ([['IC-705', false], ['IC-7610', true]] as const).entries()) {
   test(`${model}: ZOOM/FIX churn keeps the MORE button alive with zero page errors (MOR-4392)`, async ({ page }, info) => {
-    const port = 18910 + index * 2;
+    const port = journeyPort(18910 + index * 2);
     const evidence = info.outputPath('radio.jsonl');
     const server = await startJourneyServer(port, 14_250_000,
       ['--model', model, '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
     const watch = watchPanoramaErrors(page);
     const frames = watchScopeFrames(page);
     try {
-      await page.goto(`http://127.0.0.1:${port}/?ui=v2`);
+      await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
       await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
       const more = page.getByRole('button', { name: 'More scope controls' }).first();
-      await more.click();
-      for (let i = 0; i < 3; i++) await page.getByTestId('scope-zoom-in').first().click();
-      for (let i = 0; i < 2; i++) await page.getByTestId('scope-zoom-out').first().click();
+      await clickPanorama(page, more);
+      await expect(page.getByTestId('scope-more-panel')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('scope-more-backdrop')).toBeHidden();
+      for (let i = 0; i < 3; i++) await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
+      for (let i = 0; i < 2; i++) await clickPanorama(page, page.getByTestId('scope-zoom-out').first());
       await page.keyboard.press('Escape');
       if (withFix) {
         // The FIX gesture writes scope mode 1 (owner rule); returning to CTR
         // writes mode 0. Neither may be followed by a flip the user did not
         // ask for.
-        await page.getByRole('radio', { name: 'FIX' }).first().click();
+        await clickPanorama(page, page.getByRole('radio', { name: 'FIX' }).first());
         await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
           (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(1);
-        await page.getByRole('radio', { name: 'CTR' }).first().click();
+        await clickPanorama(page, page.getByRole('radio', { name: 'CTR' }).first());
         await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
           (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(0);
-        await more.click();
-        await page.getByTestId('scope-zoom-in').first().click();
+        await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
         await page.keyboard.press('Escape');
       }
       // The owner's dead button: nothing may cover it and the click must open.
@@ -60,7 +63,7 @@ for (const [index, [model, withFix]] of ([['IC-705', false], ['IC-7610', true]] 
         return hit === button || button.contains(hit);
       });
       expect(unobstructed).toBe(true);
-      await more.click();
+      await clickPanorama(page, more);
       await expect(page.locator('[data-testid="scope-more-panel"]')).toBeVisible();
       expectPanoramaClean(watch);
     } finally {
@@ -70,14 +73,14 @@ for (const [index, [model, withFix]] of ([['IC-705', false], ['IC-7610', true]] 
 }
 
 test('IC-7610: FIX marker, axis and passband use the displayed window after a CENTER zoom (MOR-4392)', async ({ page }, info) => {
-  const port = 18914;
+  const port = journeyPort(18914);
   const evidence = info.outputPath('radio.jsonl');
   const server = await startJourneyServer(port, 14_250_000,
     ['--model', 'IC-7610', '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
   const watch = watchPanoramaErrors(page);
   const frames = watchScopeFrames(page);
   try {
-    await page.goto(`http://127.0.0.1:${port}/?ui=v2`);
+    await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
     await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
     // A CENTER zoom leaves a requested width behind; it must not leak into
     // the FIX marker/viewport math. The displayed window is whatever the
@@ -85,13 +88,31 @@ test('IC-7610: FIX marker, axis and passband use the displayed window after a CE
     // mode change — the server-side grant semantics are MOR-4385's); the
     // frontend rule under test is that marker, axis and passband are all
     // computed against the DISPLAYED window.
-    await page.getByRole('button', { name: 'More scope controls' }).first().click();
-    await page.getByTestId('scope-zoom-in').first().click();
+    await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
     await page.keyboard.press('Escape');
+    // The CENTER zoom's one radio write is the span preset (0x15), and it
+    // is issued only after the subscription update reaches the server —
+    // under load that trails the click by more than the gap between the
+    // click and a bare count. Merge-queue run 44739144536 read the
+    // baseline one receipt early, the zoom's own 0x15 landed after it, and
+    // the write-count assertion below reported that legitimate write as a
+    // phantom third one (MOR-4214). The baseline is taken only once that
+    // write has landed; what the FIX window may write is pinned exactly
+    // further down instead of being inferred from a count.
+    await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
+      (receipt) => receipt.sub === 0x15).length).toBeGreaterThan(0);
     const writesBeforeFix = (await scopeWriteReceipts(evidence)).length;
-    await page.getByRole('radio', { name: 'FIX' }).first().click();
+    await clickPanorama(page, page.getByRole('radio', { name: 'FIX' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(1);
+    // Only frames the server pumped AFTER this write was observed are known
+    // to carry the FIX window: the mode readback repaints the axis with
+    // absolute labels one or more frames BEFORE the first post-write frame
+    // arrives, so matching the axis against "the last received frame" in
+    // that moment pins the OLD CENTER window (run 44770631929 read
+    // [14.225, 14.275] that way and every later assertion ran against the
+    // wrong window).
+    const framesAtFixWrite = frames.length;
     const ticks = page.locator('.freq-axis .tick');
     await expect(ticks).toHaveCount(5);
     // Both edge labels in ONE read: two separate reads can straddle a
@@ -99,15 +120,16 @@ test('IC-7610: FIX marker, axis and passband use the displayed window after a CE
     const windowOf = () => ticks.evaluateAll((elements) =>
       [Number(elements[0]?.textContent), Number(elements.at(-1)?.textContent)]);
     // FIX presentation (absolute tick labels) switches on with the scope-mode
-    // reading, one or more repaints BEFORE the view drops the CENTER zoom's
-    // leftover crop: for that moment the axis reads the old ±25k crop with
-    // absolute labels. So "absolute labels" alone is not "the fixed window is
-    // displayed". With no crop requested in FIX the displayed window is the
-    // granted frame window itself — wait for exactly that.
+    // reading, BEFORE the first post-write frame lands: for that moment the
+    // axis reads the old ±25k window with absolute labels. So "absolute
+    // labels" alone is not "the fixed window is displayed". With no crop
+    // requested in FIX the displayed window is the granted frame window
+    // itself — wait for exactly that, on a post-write frame.
     await expect.poll(async () => (await ticks.first().textContent()) ?? '').toMatch(/^\d{2}\.\d{3}$/);
     await expect.poll(async () => {
-      const granted = frames.at(-1)!.view.map((hz) => Number((hz / 1e6).toFixed(3)));
-      return (await windowOf()).join('..') === granted.join('..');
+      const granted = frames.slice(framesAtFixWrite).at(-1)?.view
+        .map((hz) => Number((hz / 1e6).toFixed(3)));
+      return granted !== undefined && (await windowOf()).join('..') === granted.join('..');
     }).toBe(true);
     const [start, end] = await windowOf();
     expect(end).toBeGreaterThan(start);
@@ -118,21 +140,37 @@ test('IC-7610: FIX marker, axis and passband use the displayed window after a CE
     // on the mode change is the item-4 defect, covered by the passband spec.
     // A ZOOM inside FIX is a client crop: the window narrows and NOTHING is
     // written to the radio — no mode flip, no span, no fixed-edge rewrite
-    // (owner rules).
-    await page.getByRole('button', { name: 'More scope controls' }).first().click();
-    await page.getByTestId('scope-zoom-in').first().click();
+    // (owner rules). MOR-4214: the crop also has to SURVIVE a stream-mode
+    // dropout — a reconnect clears the frame context's mode while the
+    // readback (and the radio) stay FIX, and with `fixed` keyed on the
+    // frame mode the panel read that moment as "back in CENTER", wiped the
+    // crop and repainted the follow window from this CENTER zoom's leftover
+    // requested width ([14.225, 14.275] — run 44770631929 timed out here).
+    // The panel now keys the radio-owned window on the observed readback;
+    // this poll asserts the crop actually narrows the displayed window.
+    await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
     await page.keyboard.press('Escape');
     await expect.poll(windowOf).not.toEqual([start, end]);
     const [cropStart, cropEnd] = await windowOf();
     expect(cropEnd - cropStart).toBeCloseTo((end - start) / 2, 2);
     expect(cropStart).toBeGreaterThanOrEqual(start - 0.001);
     expect(cropEnd).toBeLessThanOrEqual(end + 0.001);
-    expect((await scopeWriteReceipts(evidence)).length).toBe(writesBeforeFix + 1);
+    // Entering FIX writes EXACTLY the scope mode — 0x14 with mode 1, the
+    // user's gesture — and nothing else: no second span write, no
+    // fixed-edge rewrite, no output re-assert, and the ZOOM inside FIX
+    // writes nothing at all (owner rules). The exact ordered set, not a
+    // count: a count cannot name an intruding write, and it was a count
+    // reading an in-flight write as an extra one that failed run
+    // 44739144536.
+    const inFixWrites = (await scopeWriteReceipts(evidence)).slice(writesBeforeFix);
+    expect(inFixWrites.map(({ sub, data }) => ({ sub, data }))).toEqual([
+      { sub: 0x14, data: [0, 1] },
+    ]);
     // Back to CTR (a user gesture: the mode-0 write is correct). The FIX
     // crop pin survives while the VFO is inside it (MOR-4387 pin
     // semantics), so the marker returns with the passband tuple's recapture
     // rather than instantly.
-    await page.getByRole('radio', { name: 'CTR' }).first().click();
+    await clickPanorama(page, page.getByRole('radio', { name: 'CTR' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(0);
     await expect(page.locator('.waterfall-content .tune-line')).toBeVisible({ timeout: 15_000 });
@@ -143,21 +181,21 @@ test('IC-7610: FIX marker, axis and passband use the displayed window after a CE
 });
 
 test('IC-7610: FIX names the disabled SPAN reason and returns to CTR in one tap (MOR-4387 owner b4)', async ({ page }, info) => {
-  const port = 18918;
+  const port = journeyPort(18918);
   const evidence = info.outputPath('radio.jsonl');
   const server = await startJourneyServer(port, 14_250_000,
     ['--model', 'IC-7610', '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
   const watch = watchPanoramaErrors(page);
   const frames = watchScopeFrames(page);
   try {
-    await page.goto(`http://127.0.0.1:${port}/?ui=v2`);
+    await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
     await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
     const spanStepper = page.getByTestId('scope-span').first();
     const spanUp = page.getByRole('button', { name: 'Increase scope span', exact: true }).first();
     await expect(spanUp).toBeEnabled();
     await expect(spanStepper).not.toHaveAttribute('title', /./);
     // Enter FIX: SPAN disables by design (MOR-4392) and now SAYS why.
-    await page.getByRole('radio', { name: 'FIX' }).first().click();
+    await clickPanorama(page, page.getByRole('radio', { name: 'FIX' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(1);
     await expect(spanUp).toBeDisabled();
@@ -166,7 +204,7 @@ test('IC-7610: FIX names the disabled SPAN reason and returns to CTR in one tap 
     await expect(ctr).toBeVisible();
     // The one-tap return writes scope mode 0 through the ordinary mode
     // command path — and SPAN works again.
-    await ctr.click();
+    await clickPanorama(page, ctr);
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(0);
     await expect(spanUp).toBeEnabled();
@@ -178,18 +216,18 @@ test('IC-7610: FIX names the disabled SPAN reason and returns to CTR in one tap 
 });
 
 test('IC-7610: the real SPAN key in SCROLL-C writes the span only, no mode write (MOR-4451)', async ({ page }, info) => {
-  const port = 18950;
+  const port = journeyPort(18950);
   const evidence = info.outputPath('radio.jsonl');
   const server = await startJourneyServer(port, 14_250_000,
     ['--model', 'IC-7610', '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
   const watch = watchPanoramaErrors(page);
   const frames = watchScopeFrames(page);
   try {
-    await page.goto(`http://127.0.0.1:${port}/?ui=v2`);
+    await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
     await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
     // S-C lives in the More panel's mode choice.
-    await page.getByRole('button', { name: 'More scope controls' }).first().click();
-    await page.getByRole('radio', { name: 'S-C' }).first().click();
+    await clickPanorama(page, page.getByRole('button', { name: 'More scope controls' }).first());
+    await clickPanorama(page, page.getByRole('radio', { name: 'S-C' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(2);
     // The press must meet the OBSERVED mode: wait for the radio read-back.
@@ -198,7 +236,7 @@ test('IC-7610: the real SPAN key in SCROLL-C writes the span only, no mode write
     const spanDown = page.getByRole('button', { name: 'Decrease scope span', exact: true }).first();
     await expect(spanDown).toBeEnabled();
     const before = await scopeWriteReceipts(evidence);
-    await spanDown.click();
+    await clickPanorama(page, spanDown);
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).length - before.length,
       { timeout: 15_000 }).toBeGreaterThan(0);
     const fresh = (await scopeWriteReceipts(evidence)).slice(before.length);
@@ -211,7 +249,7 @@ test('IC-7610: the real SPAN key in SCROLL-C writes the span only, no mode write
 });
 
 test('IC-7610: passband overlay survives CTR↔FIX at ±250k, LSB 3 kHz, after a reload (MOR-4392)', async ({ page }, info) => {
-  const port = 18916;
+  const port = journeyPort(18916);
   const evidence = info.outputPath('radio.jsonl');
   const server = await startJourneyServer(port, 14_250_000,
     ['--model', 'IC-7610', '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
@@ -221,8 +259,8 @@ test('IC-7610: passband overlay survives CTR↔FIX at ±250k, LSB 3 kHz, after a
     main?: { freqHz?: number; mode?: string; filterWidth?: number };
   };
   const stepTo250k = async () => {
-    await page.getByRole('button', { name: 'Increase scope span', exact: true }).first().click();
-    await page.getByRole('button', { name: 'Increase scope span', exact: true }).first().click();
+    await clickPanorama(page, page.getByRole('button', { name: 'Increase scope span', exact: true }).first());
+    await clickPanorama(page, page.getByRole('button', { name: 'Increase scope span', exact: true }).first());
     await expect(page.getByTestId('scope-span-value').first()).toHaveText('±250k');
     await expect.poll(() => frames.at(-1)?.view).toEqual([14_000_000, 14_500_000]);
   };
@@ -243,33 +281,38 @@ test('IC-7610: passband overlay survives CTR↔FIX at ±250k, LSB 3 kHz, after a
     expect(Math.abs(band!.x + band!.width - (line!.x + line!.width / 2))).toBeLessThanOrEqual(2);
   };
   try {
-    await page.goto(`http://127.0.0.1:${port}/?ui=v2`);
+    await installSampler(page);
+    await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
     await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
     // The harness models CI-V 1A 03 (DSP filter width) locally, so the
     // width is observed and the control is enabled.
     await expect.poll(async () => (await radioState()).main?.filterWidth).toBe(2400);
-    await page.locator('[data-testid="standard-mode-LSB"]').getByRole('radio').click();
+    await clickPanorama(page, page.locator('[data-testid="standard-mode-LSB"]').getByRole('radio'));
     await page.locator('[data-testid="filter-width"] input[type=range]').fill('3000');
     await expect.poll(radioState).toMatchObject({ main: { mode: 'LSB', filterWidth: 3000 } });
     await stepTo250k();
+    await expectPassbandProbeReady(page, 0);
     await expectPassband(3000);
     // CTR → FIX → CTR: the passband keeps the same geometry afterwards.
     // (The FIX/CTR clicks are user gestures; their 0x14 writes are correct.)
-    await page.getByRole('radio', { name: 'FIX' }).first().click();
+    await clickPanorama(page, page.getByRole('radio', { name: 'FIX' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(1);
-    await page.getByRole('radio', { name: 'CTR' }).first().click();
+    await clickPanorama(page, page.getByRole('radio', { name: 'CTR' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(0);
     await expect.poll(() => frames.at(-1)?.view).toEqual([14_000_000, 14_500_000]);
+    await expectPassbandProbeReady(page, 0);
     await expectPassband(3000);
     // A reload keeps the radio-side state; stepping back to ±250k must draw
     // the same overlay (the owner's loss survived a reload on build 1).
     const mark = frames.length;
-    await page.reload();
+    await reloadPanorama(page);
+    await expectPassbandProbeReady(page, 0);
     await expect.poll(() => frames.length - mark, { timeout: 30_000 }).toBeGreaterThan(10);
     await expect.poll(radioState).toMatchObject({ main: { mode: 'LSB', filterWidth: 3000 } });
     await stepTo250k();
+    await expectPassbandProbeReady(page, 0);
     await expectPassband(3000);
     expectPanoramaClean(watch);
   } finally {
@@ -279,12 +322,13 @@ test('IC-7610: passband overlay survives CTR↔FIX at ±250k, LSB 3 kHz, after a
 
 for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
   test(`${model}: FIX crop follows arrows, wheel, click-tune and drag-to-tune (MOR-4387)`, async ({ page }, info) => {
-    const port = 18940 + index;
+    const port = journeyPort(18940 + index);
     const evidence = info.outputPath('radio.jsonl');
     const server = await startJourneyServer(port, 14_250_000,
       ['--model', model, '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
     const watch = watchPanoramaErrors(page);
     const frames = watchScopeFrames(page);
+    const radioState = async () => (await (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json()) as { main: { freqHz: number } };
     const commands: string[] = [];
     const subscriptions: ScopeSubscription[] = [];
     page.on('websocket', socket => socket.on('framesent', ({ payload }) => {
@@ -295,20 +339,18 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
     }));
     try {
       await installSampler(page);
-      await page.goto(`http://127.0.0.1:${port}/?ui=v2`);
+      await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
       await settlePassband(page, port);
-      await page.getByRole('radio', { name: 'FIX', exact: true }).first().click();
+      await clickPanorama(page, page.getByRole('radio', { name: 'FIX', exact: true }).first());
       await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(r => r.sub === 0x14).at(-1)?.data[1]).toBe(1);
       await expect(page.locator('.waterfall-content .passband-overlay')).toBeVisible();
       await expect.poll(() => frames.at(-1)?.view).toEqual([14_200_000, 14_300_000]);
-      await expect.poll(() => page.evaluate(() => window.passbandSamples.at(-1)), { timeout: 30_000 })
-        .toMatchObject({ overlay: true, gates: { proportional: true, tupleState: 'current' } });
+      await expectPassbandProbeReady(page, 1);
       const writesBefore = (await scopeWriteReceipts(evidence)).length;
       const commandsBefore = commands.length;
       const subscriptionsBefore = subscriptions.length;
       const fromT = await page.evaluate(() => performance.now());
-      await page.getByTestId('scope-more').first().click();
-      for (let i = 0; i < 3; i++) await page.getByTestId('scope-zoom-in').first().click();
+      for (let i = 0; i < 3; i++) await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
       await page.keyboard.press('Escape');
       const surface = page.locator('.waterfall-content');
       const check = async () => {
@@ -322,25 +364,36 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
         expect(end - start).toBeLessThan(20_000);
       };
       await check();
+      const beforeArrowsHz = (await radioState()).main.freqHz;
       for (let i = 0; i < 12; i++) {
-        await page.keyboard.press('ArrowRight'); await page.waitForTimeout(100);
+        await page.keyboard.press('ArrowRight', { delay: 150 });
       }
+      await expect.poll(async () => (await radioState()).main.freqHz).toBe(beforeArrowsHz + 12_000);
+      await expectPanoramaFrequency(page, beforeArrowsHz + 12_000);
+      await expectPassbandProbeReady(page, 1);
       await check();
-      const box = (await surface.boundingBox())!;
+      let box = await awaitRenderPipeline(page);
       await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.7);
       await page.mouse.wheel(0, -120);
       await expect.poll(async () => (await (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json()).main.freqHz).toBeGreaterThan(14_262_000);
       await check();
+      box = await awaitRenderPipeline(page);
       await page.mouse.click(box.x + box.width * 0.7, box.y + box.height * 0.7);
+      await expectPassbandProbeReady(page, 1);
       await check();
+      box = await awaitRenderPipeline(page);
       const beforeDrag = commands.filter(name => name === 'set_freq').length;
       await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.7);
       await page.mouse.down();
-      await page.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.7, { steps: 6 });
-      await page.mouse.up();
+      try {
+        await page.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.7, { steps: 6 });
+      } finally {
+        await page.mouse.up();
+      }
       await expect.poll(() => commands.filter(name => name === 'set_freq').length).toBeGreaterThan(beforeDrag);
       await check();
-      await page.waitForTimeout(1000);
+      await expectPassbandProbeReady(page, 1);
+      await observePanorama(page, 1000);
       const toT = await page.evaluate(() => performance.now());
       const samples = await page.evaluate(() => window.passbandSamples);
       const gaps = passbandGaps(samples, fromT, toT);
@@ -360,7 +413,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
 }
 
 test('IC-7610: preset FIX zoom keeps the negotiated subscription and radio window', async ({ page }, info) => {
-  const port = 18944;
+  const port = journeyPort(18944);
   const evidence = info.outputPath('radio.jsonl');
   const server = await startJourneyServer(port, 14_250_000,
     ['--model', 'IC-7610', '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
@@ -377,26 +430,26 @@ test('IC-7610: preset FIX zoom keeps the negotiated subscription and radio windo
   });
   try {
     await installSampler(page);
-    await page.goto(`http://127.0.0.1:${port}/?ui=v2`);
+    await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
     await settlePassband(page, port);
-    await page.getByTestId('scope-more').first().click();
-    await page.getByTestId('scope-zoom-in').first().click();
+    await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
     await expect.poll(() => frames.at(-1)?.view[1]! - frames.at(-1)?.view[0]!).toBe(50_000);
-    await page.getByTestId('scope-preset-select').first().selectOption('0');
+    await clickPanorama(page, page.getByTestId('scope-zoom-band').first());
     const preset = subscriptions.at(-1)!.view;
     expect('startHz' in preset).toBe(true);
     if (!('startHz' in preset)) throw new Error('Preset did not request absolute bounds');
     await expect.poll(() => frames.at(-1)?.view).toEqual([preset.startHz, preset.endHz]);
     await expect(page.getByRole('radio', { name: 'FIX', exact: true }).first()).toBeChecked();
-    await expect(page.locator('.waterfall-content .passband-overlay')).toBeVisible({ timeout: 30_000 });
+    await expectPassbandProbeReady(page, 1);
     const writesBefore = (await scopeWriteReceipts(evidence)).length;
     const requestsBefore = subscriptions.length;
     const fromT = await page.evaluate(() => performance.now());
-    await page.getByTestId('scope-zoom-in').first().click();
+    await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
     await expect.poll(() => page.evaluate(() => window.passbandSamples.at(-1)?.gates)).toMatchObject({
       viewStartHz: 14_162_500, viewEndHz: 14_337_500,
     });
-    await page.waitForTimeout(1500);
+    await expectPassbandProbeReady(page, 1);
+    await observePanorama(page, 1500);
     expect(subscriptions.length).toBe(requestsBefore);
     expect((await scopeWriteReceipts(evidence)).length).toBe(writesBefore);
     await expect(page.getByRole('radio', { name: 'FIX', exact: true }).first()).toBeChecked();

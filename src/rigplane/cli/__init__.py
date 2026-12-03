@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import errno
 import ipaddress
+from inspect import isawaitable
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -225,7 +226,7 @@ async def _auto_discover_lan(timeout: float = _DISCOVER_TIMEOUT) -> str:
     sys.exit(1)
 
 
-async def _auto_discover_serial() -> tuple[str, int | None]:
+async def _auto_discover_serial(*, model: str | None) -> tuple[str, int | None]:
     """Run serial discovery and return (device_path, baudrate | None).
 
     Exits with an error message if zero or multiple radios are found.
@@ -236,7 +237,8 @@ async def _auto_discover_serial() -> tuple[str, int | None]:
     radios = await discover_serial_radios()
     if len(radios) == 1:
         r = radios[0]
-        print(f"  Found {r.model} on {r.port} ({r.baudrate} baud)")
+        name = r.model if model is None else "radio"
+        print(f"  Found {name} on {r.port} ({r.baudrate} baud)")
         return r.port, r.baudrate
     if len(radios) == 0:
         print(
@@ -249,7 +251,8 @@ async def _auto_discover_serial() -> tuple[str, int | None]:
     # Multiple
     print(f"  Found {len(radios)} radios — please specify one with --serial-port:")
     for i, r in enumerate(radios, 1):
-        print(f"    {i}. {r.model} on {r.port} ({r.baudrate} baud)")
+        name = f"{r.model} on " if model is None else ""
+        print(f"    {i}. {name}{r.port} ({r.baudrate} baud)")
     sys.exit(1)
 
 
@@ -910,6 +913,23 @@ def _build_parser() -> argparse.ArgumentParser:
             "--stats",
             action="store_true",
             help="Probe runtime audio stream stats (1 second RX sample)",
+        )
+
+    def _add_webrtc_flags(sp: argparse.ArgumentParser) -> None:
+        """The WebRTC answerer flags, one definition for `web` and `station`."""
+        sp.add_argument(
+            "--webrtc",
+            dest="webrtc_enabled",
+            action="store_true",
+            default=False,
+            help="Enable the gated WebRTC transport entrypoint (requires the [webrtc] extra)",
+        )
+        sp.add_argument(
+            "--webrtc-include-vpn",
+            dest="webrtc_include_vpn",
+            action="store_true",
+            default=False,
+            help="Admit VPN/tunnel interfaces as WebRTC ICE host candidates (default host-only excludes them)",
         )
 
     # status
@@ -1719,20 +1739,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Disable UDP discovery responder (enabled by default on port 8470)",
     )
-    web_p.add_argument(
-        "--webrtc",
-        dest="webrtc_enabled",
-        action="store_true",
-        default=False,
-        help="Enable the gated WebRTC transport entrypoint (requires the [webrtc] extra)",
-    )
-    web_p.add_argument(
-        "--webrtc-include-vpn",
-        dest="webrtc_include_vpn",
-        action="store_true",
-        default=False,
-        help="Admit VPN/tunnel interfaces as WebRTC ICE host candidates (default host-only excludes them)",
-    )
+    _add_webrtc_flags(web_p)
     web_p.add_argument(
         "--allowed-host",
         dest="allowed_hosts",
@@ -1804,13 +1811,14 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=argparse.SUPPRESS,
         metavar="HZ",
-        help="SDR IF-tap centre offset in Hz (default 0 = antenna tap)",
+        help="Shift the SDR tuning to VFO + HZ (default 0 = antenna tap; "
+        "not a working IF-tap setting yet)",
     )
     sdr_group.add_argument(
         "--sdr-invert",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="Flip the SDR frequency axis (inverted IF tap)",
+        help="Flip the SDR frequency axis (IF taps are not supported yet)",
     )
     sdr_group.add_argument(
         "--sdr-setting",
@@ -1919,6 +1927,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Disable UDP discovery responder (enabled by default on port 8470)",
     )
+    _add_webrtc_flags(station_p)
     station_p.set_defaults(
         managed_runtime=True,
         web_bridge=None,
@@ -2208,7 +2217,7 @@ async def _build_backend_config(
             )
         device = serial_port
         if not device:
-            device, discovered_baud = await _auto_discover_serial()
+            device, discovered_baud = await _auto_discover_serial(model=model_name)
             if discovered_baud and not getattr(args, "serial_baud", None):
                 args.serial_baud = discovered_baud
         return YaesuCatBackendConfig(
@@ -2246,7 +2255,7 @@ async def _build_backend_config(
             )
         device = serial_port
         if not device:
-            device, discovered_baud = await _auto_discover_serial()
+            device, discovered_baud = await _auto_discover_serial(model=model_name)
             if discovered_baud and not getattr(args, "serial_baud", None):
                 args.serial_baud = discovered_baud
         return SerialBackendConfig(
@@ -2953,13 +2962,14 @@ async def _run(args: argparse.Namespace) -> int:
                     AudioStats.inactive().to_dict()
                 )
 
-                async def _noop_pkt(_pkt: Any) -> None:
+                def _noop_pkt(_pkt: Any) -> None:
                     pass
 
                 await radio.start_audio_rx_opus(_noop_pkt)
                 try:
                     await asyncio.sleep(1.0)
-                    runtime_stats = await radio.get_audio_stats()
+                    stats = radio.get_audio_stats()
+                    runtime_stats = await stats if isawaitable(stats) else stats
                 finally:
                     await radio.stop_audio_rx_opus()
                 return await _cmd_audio_caps(args, runtime_stats=runtime_stats)
@@ -3089,7 +3099,10 @@ async def _run(args: argparse.Namespace) -> int:
             else:
                 return await _cmd_status(radio, args)
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        from rigplane.startup_abort import startup_os_error_token
+
+        token = startup_os_error_token(getattr(exc, "serial_open_os_error", None))
+        print(f"Error: {exc}{token}", file=sys.stderr)
         logger.debug("Traceback:", exc_info=True)
         # A live owner holds the radio session: a deliberate stop, not a
         # crash — exit 3 so a supervisor does not relaunch into it.
@@ -3163,6 +3176,9 @@ def _print_audio_stats(stats: dict[str, bool | int | float | str]) -> None:
     print(f"  underrun_count: {stats['underrun_count']}")
     print(f"  overrun_count: {stats['overrun_count']}")
     print(f"  estimated_latency_ms: {float(stats['estimated_latency_ms']):.3f}")
+    for key in ("playout_delay_ms", "playout_target_ms"):
+        if key in stats:
+            print(f"  {key}: {float(stats[key]):.3f}")
     print(f"  jitter_buffer_depth_packets: {stats['jitter_buffer_depth_packets']}")
     print(f"  jitter_buffer_pending_packets: {stats['jitter_buffer_pending_packets']}")
     print(f"  duplicates_dropped: {stats['duplicates_dropped']}")

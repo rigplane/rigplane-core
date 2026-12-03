@@ -1,5 +1,5 @@
 ---
-description: Drive the RigPlane spectrum display from an SDR (RTL-SDR first) — remote SoapySDR quick start, HF direct sampling, ppm correction, IF-tap offsets, span limits, environment variables, and the licensing boundary.
+description: Drive the RigPlane spectrum display from an SDR (RTL-SDR first) — remote SoapySDR quick start, HF direct sampling, ppm correction, antenna-tap versus IF-tap support, span limits, environment variables, and the licensing boundary.
 ---
 
 # SDR Panadapter Scope
@@ -8,9 +8,9 @@ RigPlane can drive the spectrum display (`/api/v1/scope`) from a
 software-defined radio instead of the radio's built-in scope: a panadapter
 that follows the VFO as you tune, freezes while you transmit, and falls back
 to the hardware scope (or the audio FFT) if the SDR stops producing frames.
-The SDR path is built on SoapySDR's `remote` driver — RigPlane never loads
-local SDR device drivers itself. An RTL-SDR works today; any
-SoapySDR-supported receiver reachable through a SoapySDR server should work.
+The documented setup uses SoapySDR's `driver=remote` to talk to a SoapySDR
+server. An RTL-SDR works today. Process-level plugin isolation depends on
+the effective SoapySDR search path described below.
 
 ## Quick start
 
@@ -21,9 +21,12 @@ that server over the `remote` driver — on a Station with the SDR attached, or
 on a desktop with the SDR plugged in locally, the server is on loopback:
 
 ```bash
-rigplane web --host 192.168.1.50 \
+rigplane --model IC-7610 --host radio.example web \
   --sdr-device driver=remote,remote=127.0.0.1
 ```
+
+(Radio connection flags — `--model`, `--host` — go before `web`.
+`--listen` after `web` sets only the web server's own bind address.)
 
 With `--sdr-device` given, the spectrum display prefers the SDR while its
 frames flow. `--scope-source` (`auto`/`hardware`/`sdr`/`audio_fft`) picks the
@@ -44,18 +47,25 @@ Every RTL-SDR stick has a small frequency error, in parts per million. Once you
 know yours (comparing a known signal against where it appears), correct it with
 `--sdr-ppm 23`.
 
-### IF tap vs antenna tap
+### Antenna tap and IF tap
 
-Tapping a transceiver's IF requires telling RigPlane where the SDR is tuned
-relative to the radio VFO, and sometimes flipping the displayed axis:
+Supported: an antenna tap, where the SDR sees the same RF the radio hears (an
+RF splitter or a second antenna on the same band). Leave `--sdr-offset-hz` at
+its default of 0 and do not pass `--sdr-invert`. The SDR follows the radio VFO
+and the display is labelled in RF.
 
-```bash
---sdr-offset-hz 8830000   # SDR center = VFO + 8.83 MHz (IF frequency)
---sdr-invert              # mirrored IF output
-```
+Not supported yet: an IF tap, where the SDR is connected to the radio's
+intermediate-frequency output (for example the 69.450 MHz tap on an FT-991A or
+a 9 MHz tap). `--sdr-offset-hz` and `--sdr-invert` do not implement it. The
+offset only shifts the frequency the SDR is tuned to (VFO + offset), so the SDR
+leaves the IF and is retuned on every VFO change, and the spectrum frames are
+labelled with the SDR's own centre frequency, not with the RF frequency. With
+an IF tap the display therefore shows the wrong frequencies and does not follow
+the radio. Do not use these two flags for an IF tap.
 
-With the plain antenna tap the offset stays 0 (the default) and no inversion
-is needed.
+Proper IF-tap support, where the SDR stays on the IF and the display is mapped
+back to RF, is planned and tracked as open work. This section will be updated
+when it lands.
 
 ### Span limit
 
@@ -97,10 +107,12 @@ naming the variable.
 
 ## Licensing boundary (GPL)
 
-SoapySDR's driver modules — `librtlsdr` among them — are GPL-licensed. RigPlane
-core keeps them out of its own process: the RTL-SDR stack runs only inside the
-SoapySDR server you start next to the hardware, and RigPlane speaks the
-BSD-licensed `remote` protocol to it. Before SoapySDR is first imported, RigPlane
-restricts the module search path so only the `remote` module can load
-(`runtime.py: apply_remote_only_env`); when the remote module cannot be found, a
-warning is logged and no restriction is applied.
+SoapySDR plugins can load GPL-licensed libraries such as `librtlsdr`. In the
+remote setup, the SoapySDR server next to the hardware drives the device.
+Before importing SoapySDR, RigPlane's `apply_remote_only_env()` attempts to
+restrict local plugin discovery by replacing the default search root and
+pointing `SOAPY_SDR_PLUGIN_PATH` at the remote module's directory. An existing
+`SOAPY_SDR_PLUGIN_PATH` takes precedence. If RigPlane cannot find the remote
+module, it logs a warning and continues without restricting the search path.
+In either case, local plugins can load if the effective search path includes
+them.

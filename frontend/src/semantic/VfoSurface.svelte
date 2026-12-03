@@ -46,6 +46,7 @@
   import type { SignalMeterFrame } from '../components-v2/meters/signal-meter-motion.svelte';
   import VfoPanel, { type VfoPanelSections } from '../components-v2/vfo/VfoPanel.svelte';
   import { formatRitOffset } from '../components-v2/vfo/vfo-utils';
+  import type { RemoteSegment } from '../components/spectrum/band-plan-logic';
   import { HardwareButton } from '$lib/Button';
   import VfoIndicatorRow from './VfoIndicatorRow.svelte';
   import VfoOperationGroup from './VfoOperationGroup.svelte';
@@ -67,7 +68,25 @@
     RadioViewModel, ReceiverIndicatorViewModel, VfoViewModel,
   } from './radio-view-model';
 
+  type ReceiveBandSegment = Pick<RemoteSegment, 'start' | 'end' | 'label' | 'layer'>;
+
+  function receiveBandLabel(
+    hz: number, profileBand: string | null, segments: readonly ReceiveBandSegment[],
+  ): string {
+    // Profiles may name their general coverage, airband or wide FM entries.
+    const profileLabel = profileBand?.toUpperCase();
+    if (profileLabel && !['GEN', 'AIR', 'WFM'].includes(profileLabel)) return profileLabel;
+
+    const covers = (segment: ReceiveBandSegment) =>
+      Number.isFinite(segment.start) && Number.isFinite(segment.end)
+      && hz >= segment.start && hz <= segment.end && typeof segment.label === 'string' && segment.label !== '';
+    const match = segments.find((segment) => segment?.layer === 'broadcast' && covers(segment))
+      ?? segments.find((segment) => segment?.layer === 'utility' && covers(segment));
+    return match?.label.toUpperCase() ?? profileLabel ?? 'GEN';
+  }
+
   interface Props {
+    receiveBandSegments?: readonly ReceiveBandSegment[];
     viewModel: RadioViewModel;
     appearance?: 'semantic' | 'sdr' | 'standard';
     onSelectVfo?: (target: VfoSelection) => void;
@@ -227,7 +246,7 @@
   }
 
   let {
-    viewModel, appearance = 'semantic',
+    viewModel, appearance = 'semantic', receiveBandSegments,
     onSelectVfo,
     onOpenFrequencyEntry,
     onToggleSplit,
@@ -639,17 +658,26 @@
     // MOR-2526 (owner ruling 2026-09-22): the tray band is THIS panel's
     // receiver's own reading — `receiverBands` derives each entry from its
     // own receiver's frequency, so the inactive panel shows its band too.
+    // MOR-4711: on a slotted A/B pair both panels are ONE receiver, and the
+    // receiver entry describes its ACTIVE slot — so the panel prefers its
+    // own VFO's band reading (`VfoViewModel.band`, same derivation) and
+    // falls back to the receiver entry only without a dominant VFO.
     // An unread frequency keeps the unlit BAND label in place; the inactive
     // panel's dim treatment is the one `.panel:not(.active)` already applies.
-    const bandField = viewModel.band?.receiverBands[receiver === 'MAIN' ? 'main' : 'sub'];
+    const bandField = vfo?.band
+      ?? viewModel.band?.receiverBands[receiver === 'MAIN' ? 'main' : 'sub'];
     if (bandField?.availability.structural) {
       const reading = bandField.reading;
-      const known = bandField.availability.operational && reading.status === 'known';
+      const profileBand = reading.status === 'known' ? reading.value : null;
+      const hz = vfo?.frequencyHz;
+      const label = bandField.availability.operational && hz != null && hz > 0 && receiveBandSegments
+        ? receiveBandLabel(hz, profileBand, receiveBandSegments)
+        : profileBand?.toUpperCase();
       sections.tray.band = {
         key: 'band',
-        text: reading.status === 'known' ? reading.value.toUpperCase() : 'BAND',
-        lit: known,
-        state: reading.status,
+        text: label ?? 'BAND',
+        lit: bandField.availability.operational && label !== undefined,
+        state: label === undefined ? 'unknown' : 'known',
       };
     }
     // Owner ruling 2026-09-21: single-port radios draw no ANT tab at all —
@@ -667,13 +695,20 @@
       };
     }
     if (indicator?.bandwidthHz.availability.structural) {
+      // MOR-4711: the receiver's `filterWidth` leaf describes its ACTIVE
+      // slot. A panel drawing another slot of the same receiver must not
+      // repeat that width as its own; no per-slot width is observable, so
+      // the tab keeps its reserved slot unlit (MOR-988: unknown, never a
+      // borrowed value). Unslotted receivers and the active slot itself
+      // read the leaf as before.
+      const ownWidth = vfo === undefined || vfo.isActiveSlot;
       const reading = indicator.bandwidthHz.reading;
-      const known = reading.status === 'known' && Number.isFinite(reading.value);
+      const known = ownWidth && reading.status === 'known' && Number.isFinite(reading.value);
       sections.tray.bw = {
         key: 'bw',
         text: known && reading.status === 'known' ? `BW ${reading.value}` : 'BW',
         lit: known,
-        state: reading.status,
+        state: ownWidth ? reading.status : 'unknown',
       };
     }
 

@@ -17,6 +17,7 @@ from rigplane.scope.models import (
     FollowView,
     GrantedView,
     NativeFrame,
+    NativeViewMode,
     SourceCapabilities,
     View,
     ViewRequest,
@@ -92,6 +93,12 @@ window). Shared fact with the frontend: see
 contracts/scope-mode-families.json and its contract tests.
 """
 
+_VIEW_MODES: dict[int, NativeViewMode] = {
+    0: "center",
+    1: "fixed",
+    2: "scroll-c",
+    3: "scroll-f",
+}
 SPAN_APPLICABLE_SCOPE_MODES = (0, 2)
 """CI-V scope modes where SPAN (0x27 0x15) selects the window width.
 
@@ -194,13 +201,22 @@ class RadioScopeSource:
             self._presets[-1],
         )
         half = self._coverage_half_width(preset)
-        return Coverage(center - half, center + half), preset
+        # MOR-4566: the spectrum ends at 0 Hz. A valid low-frequency window
+        # (a VFO near the bottom, e.g. 65 kHz with a 30–100 kHz pinned
+        # view) selects a preset whose ±coverage reaches underground; the
+        # grant is clamped at the physical floor — the window, whose edges
+        # are all real frequencies, stays covered instead of the grant
+        # raising.
+        return Coverage(max(0, center - half), center + half), preset
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
         selected = self._receiver(receiver)
         if isinstance(view, FollowView):
             center = self._writer.tuned_frequency(selected)
-            return View(center - view.span_hz / 2, center + view.span_hz / 2)
+            # MOR-4566: the spectrum ends at 0 Hz — a follow gesture whose
+            # half span exceeds a low VFO resolves to a view clamped at the
+            # floor instead of raising in View.
+            return View(max(0.0, center - view.span_hz / 2), center + view.span_hz / 2)
         return view
 
     def resolve_follow(
@@ -378,6 +394,42 @@ class RadioScopeSource:
 
         return unsubscribe
 
+    #: MOR-4452: how far below a span preset's view width a reported
+    #: span-mode window may sit and still be that preset's sweep extent.
+    #: The extent loses only the trimmed outer bins of the sweep (a few
+    #: bins of 475 ≈ up to ~2%); shipped preset ladders space presets at
+    #: least 2× apart, so 5% names exactly one preset and can never reach
+    #: a neighbouring one.
+    _SWEEP_EXTENT_TOLERANCE = 0.05
+
+    def _preset_window(self, start: float, end: float) -> tuple[float, float]:
+        """The display window a span-mode wave's reported extent names.
+
+        MOR-4452: in the span modes the radio's waveform header reports
+        the extent of the sweep points, which sits a few trimmed bins
+        inside the display width the span preset selects (at the ±50 kHz
+        IC-705 preset the wave reports ±49.25 kHz). CENTER mode never
+        shows it: the assembler synthesises centre ± preset, so its bins
+        already span the preset width. A SCROLL-C wave reports raw
+        edges, so adopting them verbatim narrowed the view (and the
+        SPAN readout) by the trimmed fraction. Expand a reported window
+        that sits just below a preset's view width to that width around
+        its own centre — the same "bins span the preset width" rule
+        CENTER already gets. A window at or above the nearest preset, or
+        far from every preset, is reported verbatim: it is not a sweep
+        extent of any preset this profile declares.
+        """
+        width = end - start
+        if width <= 0 or not self._caps.span_choices_hz:
+            return start, end
+        preset = min(self._caps.span_choices_hz, key=lambda choice: abs(choice - width))
+        if width < preset and (preset - width) / preset <= self._SWEEP_EXTENT_TOLERANCE:
+            center = (start + end) / 2
+            # MOR-4566: clamp the expansion at the spectrum floor — a window
+            # sitting on 0 Hz would otherwise expand to a negative start.
+            return max(0.0, center - preset / 2), center + preset / 2
+        return start, end
+
     def feed_frame(self, frame: ScopeFrame) -> None:
         if not self._active:
             return
@@ -389,14 +441,32 @@ class RadioScopeSource:
         start, end = frame.start_freq_hz, frame.end_freq_hz
         if frame.out_of_range and frame.mode == 0:
             start, end = start - end, start + end
+        if not frame.out_of_range and frame.mode in SPAN_APPLICABLE_SCOPE_MODES:
+            start, end = self._preset_window(start, end)
+        out_of_range = frame.out_of_range
+        pixels = frame.pixels or None
+        if start < 0:
+            # MOR-4566: the spectrum ends at 0 Hz. A sweep whose edges reach
+            # below the floor (a low VFO with a wide CENTER preset, or a
+            # floor-level sweep extent expanded to its preset) must not
+            # raise in Coverage: a window fully below 0 Hz has no physical
+            # content and is dropped; one crossing the floor is published
+            # clamped at 0 and marked out of range — the bins below 0 Hz do
+            # not exist, so no pixels are published.
+            if end <= 0:
+                return
+            start = 0.0
+            out_of_range = True
+            pixels = None
         previous = self._native_coverages.get(receiver)
         self._native_coverages[receiver] = (frame.mode, Coverage(start, end))
         native = NativeFrame(
             frame.receiver,
             Coverage(start, end),
-            frame.pixels or None,
-            frame.out_of_range,
+            pixels,
+            out_of_range,
             native_width=native_width,
+            mode=_VIEW_MODES.get(frame.mode),
         )
         for callback in tuple(self._callbacks):
             callback(native)

@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 from rigplane.core.acquisition_scheduler import (
     AcquisitionScheduler,
     DeclaredCommandDefect,
+    DeclaredReadFailure,
     resolve_available_when,
 )
-from rigplane.core.exceptions import CommandError
+from rigplane.core.exceptions import CatReplyValidationError, CommandError
 from rigplane.core.observation_adapter import ProviderObservationAdapter
+from rigplane.core.serial_health import serial_poll_timeout_evidence
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -39,7 +41,7 @@ from rigplane.core.types import ctcss_booleans_for_tone_squelch_type
 from rigplane.runtime.meter_cal import interpolate_meter
 
 from .parser import CatFormatError, CatParseError
-from .radio import FilterWidthReading, _ctcss_index_to_centihz
+from .radio import CatReadParseError, FilterWidthReading, _ctcss_index_to_centihz
 from .transport import CatCommandRejected, CatTimeoutError, CatTransportError
 
 if TYPE_CHECKING:
@@ -71,6 +73,7 @@ _TX_TARGET = FieldPath.global_("tx_state", "tx_target")
 _MAIN_AF = FieldPath.receiver("main", "operator_controls", "af_level")
 _MAIN_RF = FieldPath.receiver("main", "operator_controls", "rf_gain")
 _MAIN_SQL = FieldPath.receiver("main", "operator_controls", "squelch")
+_MAIN_DCD = FieldPath.receiver("main", "operator_toggles", "dcd")
 _SUB_AF = FieldPath.receiver("sub", "operator_controls", "af_level")
 _SUB_RF = FieldPath.receiver("sub", "operator_controls", "rf_gain")
 _SUB_SQL = FieldPath.receiver("sub", "operator_controls", "squelch")
@@ -295,6 +298,8 @@ class YaesuObservationRadio(Protocol):
 
     async def read_squelch(self, receiver: int = 0) -> int: ...
 
+    async def read_dcd(self) -> bool | None: ...
+
     async def read_attenuator(self, receiver: int = 0) -> bool: ...
 
     async def read_preamp(self, band: int = 0) -> int: ...
@@ -406,7 +411,6 @@ class YaesuObservationAdapter:
         if self._can_poll(_MAIN_FREQ):
             ok, value = await self._safe_read(
                 "main.freq",
-                self.radio.read_freq(0),
                 lambda: self.radio.read_freq(0),
                 paths=(_MAIN_FREQ,),
             )
@@ -421,7 +425,6 @@ class YaesuObservationAdapter:
         if self._can_poll(_MAIN_MODE):
             ok, result = await self._safe_read(
                 "main.mode",
-                self.radio.read_mode(0),
                 lambda: self.radio.read_mode(0),
                 paths=(_MAIN_MODE,),
             )
@@ -437,7 +440,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.freq",
-                self.radio.read_freq(1),
                 lambda: self.radio.read_freq(1),
                 paths=(_SUB_FREQ,),
             )
@@ -453,7 +455,6 @@ class YaesuObservationAdapter:
         ):
             ok, result = await self._safe_read(
                 "sub.mode",
-                self.radio.read_mode(1),
                 lambda: self.radio.read_mode(1),
                 paths=(_SUB_MODE,),
             )
@@ -498,7 +499,8 @@ class YaesuObservationAdapter:
                         logger.warning("Yaesu PTT error callback failed", exc_info=True)
 
             try:
-                reading = await self.radio.read_transmit_state()
+                with serial_poll_timeout_evidence(counts_for_link=False):
+                    reading = await self.radio.read_transmit_state()
             except asyncio.CancelledError:
                 raise
             except (
@@ -524,20 +526,14 @@ class YaesuObservationAdapter:
             else:
                 if reading.failure is not None:
                     publish_ptt_error()
-                    if reading.failure == "timeout":
-                        # MOR-4456: a PTT-only timeout is contained in the
-                        # lane — unknown is already published above and the
-                        # cycle continues. The counting call stays (the
-                        # accounting lives here because the raised
-                        # ``CatTimeoutError`` used to be built here; the
-                        # tag carries no wire command, so the defect names
-                        # the field only), but PTT left the critical set,
-                        # so the count filters to nothing and the gate
-                        # serves PTT unknown after the deadline instead of
-                        # ending startup. Only transport failures still
-                        # raise below.
-                        exc = CatTimeoutError("PTT read failed: timeout")
-                        self._count_critical_read_timeouts("ptt", exc, (_PTT,))
+                    # MOR-4456: a PTT-only timeout is contained in the lane —
+                    # unknown is already published above and the cycle
+                    # continues. It feeds no tally: PTT left the critical
+                    # set, so it would never record a defect, and it must
+                    # not take the optional unavailability route either —
+                    # PTT stays in the startup set while the gate serves it
+                    # unknown after the deadline. Only transport failures
+                    # still raise below.
                     if reading.failure == "transport":
                         raise CatTransportError("PTT read failed: transport")
                 else:
@@ -595,14 +591,19 @@ class YaesuObservationAdapter:
                 # gate and timestamp — the flag always emits, including
                 # False, so a stale True cannot persist.
                 if self._can_poll(_MAIN_FILTER_WIDTH_RADIO_DEFAULT):
+                    # MOR-3856: the width read resolves the narrow table
+                    # through an inner narrow read — a silent narrow
+                    # answer must contain here, not abort the cycle that
+                    # already holds frequency/mode. No value is invented:
+                    # a timeout serves the width absent for the cycle.
                     ok, reading = await self._safe_read(
                         "main.filter_width",
-                        self.radio.read_filter_width_reading(0, mode=main_mode),
                         lambda: self.radio.read_filter_width_reading(0, mode=main_mode),
                         paths=(
                             _MAIN_FILTER_WIDTH,
                             _MAIN_FILTER_WIDTH_RADIO_DEFAULT,
                         ),
+                        contain_timeout=True,
                     )
                     if ok and reading is not None:
                         timestamp = self.clock()
@@ -623,11 +624,14 @@ class YaesuObservationAdapter:
                             )
                         )
                 else:
+                    # MOR-3856: same containment as the twin-leaf read
+                    # above — the legacy projection shares the inner
+                    # narrow lookup.
                     ok, value = await self._safe_read(
                         "main.filter_width",
-                        self.radio.read_filter_width(0, mode=main_mode),
                         lambda: self.radio.read_filter_width(0, mode=main_mode),
                         paths=(_MAIN_FILTER_WIDTH,),
+                        contain_timeout=True,
                     )
                     if ok:
                         observations.append(
@@ -655,14 +659,15 @@ class YaesuObservationAdapter:
                 # twin-leaf read when the profile declares the flag, the
                 # legacy single-value read otherwise.
                 if self._can_poll(_SUB_FILTER_WIDTH_RADIO_DEFAULT):
+                    # MOR-3856: the SUB twin of the MAIN containment above.
                     ok, reading = await self._safe_read(
                         "sub.filter_width",
-                        self.radio.read_filter_width_reading(1, mode=sub_mode),
                         lambda: self.radio.read_filter_width_reading(1, mode=sub_mode),
                         paths=(
                             _SUB_FILTER_WIDTH,
                             _SUB_FILTER_WIDTH_RADIO_DEFAULT,
                         ),
+                        contain_timeout=True,
                     )
                     if ok and reading is not None:
                         timestamp = self.clock()
@@ -683,11 +688,14 @@ class YaesuObservationAdapter:
                             )
                         )
                 else:
+                    # MOR-3856: same containment as the twin-leaf read
+                    # above — the legacy projection shares the inner
+                    # narrow lookup.
                     ok, value = await self._safe_read(
                         "sub.filter_width",
-                        self.radio.read_filter_width(1, mode=sub_mode),
                         lambda: self.radio.read_filter_width(1, mode=sub_mode),
                         paths=(_SUB_FILTER_WIDTH,),
+                        contain_timeout=True,
                     )
                     if ok:
                         observations.append(
@@ -769,15 +777,15 @@ class YaesuObservationAdapter:
             reconnects if type(reconnects) is int else 0,
         )
         try:
-            before = await self._read_tx_func()
-            if isinstance(before, UnknownTxTarget):
-                return before
-            ok, raw_frequency = await self._safe_read(
-                "tx_target.freq",
-                self.radio.read_freq(before),
-                lambda: self.radio.read_freq(before),
-            )
-            after = await self._read_tx_func()
+            with serial_poll_timeout_evidence(counts_for_link=False):
+                before = await self._read_tx_func()
+                if isinstance(before, UnknownTxTarget):
+                    return before
+                ok, raw_frequency = await self._safe_read(
+                    "tx_target.freq",
+                    lambda: self.radio.read_freq(before),
+                )
+                after = await self._read_tx_func()
         except CatTimeoutError:
             return UnknownTxTarget(reason="not-observed")
         current_reconnects = getattr(stats, "reconnects", 0)
@@ -818,10 +826,19 @@ class YaesuObservationAdapter:
     ) -> tuple[Observation, ...]:
         adapter = self._adapter()
         observations: list[Observation] = []
+        if self._can_poll(_MAIN_DCD) and self._available(_MAIN_DCD):
+            read_dcd = getattr(self.radio, "read_dcd", None)
+            if read_dcd is not None:
+                ok, opened = await self._safe_read(
+                    "main.dcd", read_dcd, paths=(_MAIN_DCD,), contain_timeout=True
+                )
+                if ok and isinstance(opened, bool):
+                    observations.append(
+                        adapter.observation(_MAIN_DCD, opened, native_id="get_dcd")
+                    )
         if self._has_runtime_capability("meters") and self._can_poll(_MAIN_S_METER):
             ok, raw = await self._safe_read(
                 "main.s_meter",
-                self.radio.read_s_meter(0),
                 lambda: self.radio.read_s_meter(0),
                 paths=(_MAIN_S_METER,),
             )
@@ -844,7 +861,6 @@ class YaesuObservationAdapter:
         ):
             ok, raw = await self._safe_read(
                 "sub.s_meter",
-                self.radio.read_s_meter(1),
                 lambda: self.radio.read_s_meter(1),
                 paths=(_SUB_S_METER,),
             )
@@ -927,7 +943,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("meters") and self._can_poll(_ALC_METER):
             ok, raw = await self._safe_read(
                 "alc",
-                self.radio.read_alc_meter(),
                 lambda: self.radio.read_alc_meter(),
                 paths=(_ALC_METER,),
             )
@@ -944,7 +959,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("meters") and self._can_poll(_POWER_METER):
             ok, raw = await self._safe_read(
                 "power",
-                self.radio.read_power_meter(),
                 lambda: self.radio.read_power_meter(),
                 paths=(_POWER_METER,),
             )
@@ -961,7 +975,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("meters") and self._can_poll(_SWR_METER):
             ok, raw = await self._safe_read(
                 "swr",
-                self.radio.read_swr_meter(),
                 lambda: self.radio.read_swr_meter(),
                 paths=(_SWR_METER,),
             )
@@ -980,7 +993,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("meters") and self._can_poll(_COMP_METER):
             ok, raw = await self._safe_read(
                 "comp",
-                self.radio.read_comp_meter(),
                 lambda: self.radio.read_comp_meter(),
                 paths=(_COMP_METER,),
             )
@@ -1002,7 +1014,6 @@ class YaesuObservationAdapter:
         if self._can_poll(_DUAL_WATCH):
             ok, mode = await self._safe_read(
                 "main.rx_func",
-                self.radio.get_rx_func(),
                 lambda: self.radio.get_rx_func(),
                 paths=(_DUAL_WATCH,),
             )
@@ -1013,7 +1024,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("af_level") and self._can_poll(_MAIN_AF):
             ok, value = await self._safe_read(
                 "main.af_level",
-                self.radio.read_af_level(0),
                 lambda: self.radio.read_af_level(0),
                 paths=(_MAIN_AF,),
             )
@@ -1025,10 +1035,13 @@ class YaesuObservationAdapter:
                         native_id="read_af_level",
                     )
                 )
-        if self._has_runtime_capability("rf_gain") and self._can_poll(_MAIN_RF):
+        if (
+            self._has_runtime_capability("rf_gain")
+            and self._can_poll(_MAIN_RF)
+            and self._available(_MAIN_RF)
+        ):
             ok, value = await self._safe_read(
                 "main.rf_gain",
-                self.radio.read_rf_gain(0),
                 lambda: self.radio.read_rf_gain(0),
                 paths=(_MAIN_RF,),
             )
@@ -1043,7 +1056,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("squelch") and self._can_poll(_MAIN_SQL):
             ok, value = await self._safe_read(
                 "main.squelch",
-                self.radio.read_squelch(0),
                 lambda: self.radio.read_squelch(0),
                 paths=(_MAIN_SQL,),
             )
@@ -1063,7 +1075,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.af_level",
-                self.radio.read_af_level(1),
                 lambda: self.radio.read_af_level(1),
                 paths=(_SUB_AF,),
             )
@@ -1083,7 +1094,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.rf_gain",
-                self.radio.read_rf_gain(1),
                 lambda: self.radio.read_rf_gain(1),
                 paths=(_SUB_RF,),
             )
@@ -1103,7 +1113,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.squelch",
-                self.radio.read_squelch(1),
                 lambda: self.radio.read_squelch(1),
                 paths=(_SUB_SQL,),
             )
@@ -1133,7 +1142,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "main.att",
-                self.radio.read_attenuator(0),
                 lambda: self.radio.read_attenuator(0),
                 paths=(_MAIN_ATT,),
             )
@@ -1146,7 +1154,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("preamp") and self._can_poll(_MAIN_PREAMP):
             ok, value = await self._safe_read(
                 "main.preamp",
-                self.radio.read_preamp(0),
                 lambda: self.radio.read_preamp(0),
                 paths=(_MAIN_PREAMP,),
             )
@@ -1157,7 +1164,6 @@ class YaesuObservationAdapter:
         if self._can_poll(_MAIN_AGC):
             ok, value = await self._safe_read(
                 "main.agc",
-                self.radio.read_agc(0),
                 lambda: self.radio.read_agc(0),
                 paths=(_MAIN_AGC,),
             )
@@ -1172,7 +1178,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.agc",
-                self.radio.read_agc(1),
                 lambda: self.radio.read_agc(1),
                 paths=(_SUB_AGC,),
             )
@@ -1192,7 +1197,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("if_shift") and self._can_poll(_MAIN_IF_SHIFT):
             ok, value = await self._safe_read(
                 "main.if_shift",
-                self.radio.read_if_shift(0),
                 lambda: self.radio.read_if_shift(0),
                 paths=(_MAIN_IF_SHIFT,),
             )
@@ -1210,7 +1214,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.if_shift",
-                self.radio.read_if_shift(1),
                 lambda: self.radio.read_if_shift(1),
                 paths=(_SUB_IF_SHIFT,),
             )
@@ -1218,12 +1221,16 @@ class YaesuObservationAdapter:
                 observations.append(
                     adapter.observation(_SUB_IF_SHIFT, value, native_id="read_if_shift")
                 )
+        # MOR-3856: the narrow reads are contained — one optional read the
+        # radio never answers (FTX-1 ``NA;`` in C4FM) must not abort the
+        # lane cycle and starve the reads after it; the timeout still
+        # marks the path unanswered on the acquisition scheduler.
         if self._can_poll(_MAIN_NARROW):
             ok, value = await self._safe_read(
                 "main.narrow",
-                self.radio.read_narrow(0),
                 lambda: self.radio.read_narrow(0),
                 paths=(_MAIN_NARROW,),
+                contain_timeout=True,
             )
             if ok:
                 observations.append(
@@ -1236,9 +1243,9 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.narrow",
-                self.radio.read_narrow(1),
                 lambda: self.radio.read_narrow(1),
                 paths=(_SUB_NARROW,),
+                contain_timeout=True,
             )
             if ok:
                 observations.append(
@@ -1255,7 +1262,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("nb"):
             ok, nb_level = await self._safe_read(
                 "main.nb_level",
-                self.radio.read_nb_level(0),
                 lambda: self.radio.read_nb_level(0),
                 paths=(_MAIN_NB_LEVEL, _MAIN_NB),
             )
@@ -1284,7 +1290,6 @@ class YaesuObservationAdapter:
         ):
             ok, nb_level = await self._safe_read(
                 "sub.nb_level",
-                self.radio.read_nb_level(1),
                 lambda: self.radio.read_nb_level(1),
                 paths=(_SUB_NB_LEVEL, _SUB_NB),
             )
@@ -1308,7 +1313,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("nr"):
             ok, nr_level = await self._safe_read(
                 "main.nr_level",
-                self.radio.read_nr_level(0),
                 lambda: self.radio.read_nr_level(0),
                 paths=(_MAIN_NR_LEVEL, _MAIN_NR),
             )
@@ -1337,7 +1341,6 @@ class YaesuObservationAdapter:
         ):
             ok, nr_level = await self._safe_read(
                 "sub.nr_level",
-                self.radio.read_nr_level(1),
                 lambda: self.radio.read_nr_level(1),
                 paths=(_SUB_NR_LEVEL, _SUB_NR),
             )
@@ -1358,10 +1361,13 @@ class YaesuObservationAdapter:
                             native_id="read_nr_level",
                         )
                     )
-        if self._has_runtime_capability("notch") and self._can_poll(_MAIN_AUTO_NOTCH):
+        if (
+            self._has_runtime_capability("notch")
+            and self._can_poll(_MAIN_AUTO_NOTCH)
+            and self._available(_MAIN_AUTO_NOTCH)
+        ):
             ok, value = await self._safe_read(
                 "main.auto_notch",
-                self.radio.read_auto_notch(0),
                 lambda: self.radio.read_auto_notch(0),
                 paths=(_MAIN_AUTO_NOTCH,),
             )
@@ -1379,7 +1385,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.auto_notch",
-                self.radio.read_auto_notch(1),
                 lambda: self.radio.read_auto_notch(1),
                 paths=(_SUB_AUTO_NOTCH,),
             )
@@ -1389,10 +1394,13 @@ class YaesuObservationAdapter:
                         _SUB_AUTO_NOTCH, value, native_id="read_auto_notch"
                     )
                 )
-        if self._has_runtime_capability("notch") and self._can_poll(_MAIN_MANUAL_NOTCH):
+        if (
+            self._has_runtime_capability("notch")
+            and self._can_poll(_MAIN_MANUAL_NOTCH)
+            and self._available(_MAIN_MANUAL_NOTCH)
+        ):
             ok, value = await self._safe_read(
                 "main.manual_notch",
-                self.radio.read_manual_notch(0),
                 lambda: self.radio.read_manual_notch(0),
                 paths=(_MAIN_MANUAL_NOTCH,),
             )
@@ -1410,7 +1418,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.manual_notch",
-                self.radio.read_manual_notch(1),
                 lambda: self.radio.read_manual_notch(1),
                 paths=(_SUB_MANUAL_NOTCH,),
             )
@@ -1427,7 +1434,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "main.manual_notch_freq",
-                self.radio.read_manual_notch_freq(0),
                 lambda: self.radio.read_manual_notch_freq(0),
                 paths=(_MAIN_MANUAL_NOTCH_FREQ,),
             )
@@ -1447,7 +1453,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "sub.manual_notch_freq",
-                self.radio.read_manual_notch_freq(1),
                 lambda: self.radio.read_manual_notch_freq(1),
                 paths=(_SUB_MANUAL_NOTCH_FREQ,),
             )
@@ -1508,7 +1513,6 @@ class YaesuObservationAdapter:
 
                 ok, sql_type = await self._safe_read(
                     f"{label}.sql_type",
-                    self.radio.read_sql_type(receiver),
                     _remake_sql_type,
                     paths=(tone_path, tsql_path, type_path),
                 )
@@ -1567,44 +1571,39 @@ class YaesuObservationAdapter:
                 cn_routes += ((_SUB_TONE_FREQ, _SUB_TSQL_FREQ, 1, "sub"),)
             for tone_path, tsql_path, receiver, label in cn_routes:
 
-                async def _remake_tone_index() -> int:
-                    return await self.radio.read_ctcss_tone_index(receiver)
+                async def _remake_tone_centihz() -> int:
+                    # MOR-4828: the domain mapping runs INSIDE the shared
+                    # parse-failure contract, so an out-of-range index the
+                    # radio reports marks the field unavailable with a
+                    # reason (and recovers on the next valid reply) exactly
+                    # like a malformed frame — no second mechanism.
+                    return _ctcss_index_to_centihz(
+                        await self.radio.read_ctcss_tone_index(receiver),
+                        domain=self.radio.profile.ctcss_tones_centihz,
+                    )
 
-                ok, tone_index = await self._safe_read(
+                ok, tone_centihz = await self._safe_read(
                     f"{label}.ctcss_tone_index",
-                    self.radio.read_ctcss_tone_index(receiver),
-                    _remake_tone_index,
+                    _remake_tone_centihz,
                     paths=(tone_path, tsql_path),
                 )
-                if ok and tone_index is not None:
-                    try:
-                        tone_centihz = _ctcss_index_to_centihz(
-                            tone_index,
-                            domain=self.radio.profile.ctcss_tones_centihz,
-                        )
-                    except ValueError as exc:
-                        logger.warning(
-                            "Skipping CTCSS observations for invalid profile domain: %s",
-                            exc,
-                        )
-                        tone_centihz = None
-                    if tone_centihz is not None:
-                        if self._can_poll(tone_path):
-                            observations.append(
-                                adapter.observation(
-                                    tone_path,
-                                    tone_centihz,
-                                    native_id="read_ctcss_tone_index",
-                                )
+                if ok and tone_centihz is not None:
+                    if self._can_poll(tone_path):
+                        observations.append(
+                            adapter.observation(
+                                tone_path,
+                                tone_centihz,
+                                native_id="read_ctcss_tone_index",
                             )
-                        if self._can_poll(tsql_path):
-                            observations.append(
-                                adapter.observation(
-                                    tsql_path,
-                                    tone_centihz,
-                                    native_id="read_ctcss_tone_index",
-                                )
+                        )
+                    if self._can_poll(tsql_path):
+                        observations.append(
+                            adapter.observation(
+                                tsql_path,
+                                tone_centihz,
+                                native_id="read_ctcss_tone_index",
                             )
+                        )
         # Repeater shift direction (MOR-2111/MOR-2160). OS0 and OS1 are read
         # independently so one side's malformed/rejected answer never hides
         # or relabels the other side. P2 is already the neutral 0-3 value.
@@ -1620,7 +1619,6 @@ class YaesuObservationAdapter:
 
                     ok, shift_code = await self._safe_read(
                         f"{label}.repeater_shift",
-                        self.radio.read_repeater_shift(receiver),
                         _remake_shift,
                         paths=(path,),
                     )
@@ -1640,7 +1638,6 @@ class YaesuObservationAdapter:
         if self._can_poll(_ACTIVE):
             ok, index = await self._safe_read(
                 "active",
-                self.radio.read_vfo_select(),
                 lambda: self.radio.read_vfo_select(),
                 paths=(_ACTIVE,),
             )
@@ -1659,7 +1656,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("cw") and self._can_poll(_CW_SPOT):
             ok, value = await self._safe_read(
                 "cw_spot",
-                self.radio.read_cw_spot(),
                 lambda: self.radio.read_cw_spot(),
                 paths=(_CW_SPOT,),
             )
@@ -1681,7 +1677,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("meters") and self._can_poll(_VD_METER):
             ok, raw = await self._safe_read(
                 "vd",
-                self.radio.get_vd_meter(),
                 lambda: self.radio.get_vd_meter(),
                 paths=(_VD_METER,),
             )
@@ -1698,7 +1693,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("meters") and self._can_poll(_ID_METER):
             ok, raw = await self._safe_read(
                 "id",
-                self.radio.get_id_meter(),
                 lambda: self.radio.get_id_meter(),
                 paths=(_ID_METER,),
             )
@@ -1732,7 +1726,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("tx") and self._can_poll(_POWER_LEVEL):
             ok, result = await self._safe_read(
                 "power_level",
-                self.radio.read_power(),
                 lambda: self.radio.read_power(),
                 paths=(_POWER_LEVEL,),
             )
@@ -1749,7 +1742,6 @@ class YaesuObservationAdapter:
         if self._can_poll(_MIC_GAIN):
             ok, value = await self._safe_read(
                 "mic_gain",
-                self.radio.read_mic_gain(),
                 lambda: self.radio.read_mic_gain(),
                 paths=(_MIC_GAIN,),
             )
@@ -1762,7 +1754,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "compressor_on",
-                self.radio.read_processor(),
                 lambda: self.radio.read_processor(),
                 paths=(_COMPRESSOR_ON,),
             )
@@ -1777,7 +1768,6 @@ class YaesuObservationAdapter:
         ):
             ok, value = await self._safe_read(
                 "compressor_level",
-                self.radio.read_processor_level(),
                 lambda: self.radio.read_processor_level(),
                 paths=(_COMPRESSOR_LEVEL,),
             )
@@ -1790,7 +1780,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("vox") and self._can_poll(_VOX_ON):
             ok, value = await self._safe_read(
                 "vox",
-                self.radio.read_vox(),
                 lambda: self.radio.read_vox(),
                 paths=(_VOX_ON,),
             )
@@ -1804,16 +1793,17 @@ class YaesuObservationAdapter:
         # contained as an absent observation within its field (the
         # MOR-4433 ``_read_tx_target`` containment shape) — the completed
         # fields and the reads after split still reach the store. Split
-        # left the critical set, so the contained timeout counts nothing
-        # and a refused/malformed read records no defect: the gate serves
-        # split unknown after the deadline instead of ending startup.
+        # left the critical set, so the contained timeout opts out of the
+        # tally (``count_timeout=False``) and a refused/malformed read
+        # records no defect: the gate serves split unknown after the
+        # deadline instead of ending startup.
         if self._has_runtime_capability("split") and self._can_poll(_SPLIT):
             ok, value = await self._safe_read(
                 "split",
-                self.radio.read_split(),
                 lambda: self.radio.read_split(),
                 paths=(_SPLIT,),
                 contain_timeout=True,
+                count_timeout=False,
             )
             if ok:
                 observations.append(
@@ -1828,7 +1818,6 @@ class YaesuObservationAdapter:
         if has_rit or has_xit:
             ok, clar = await self._safe_read(
                 "clarifier",
-                self.radio.read_clarifier(0),
                 lambda: self.radio.read_clarifier(0),
                 paths=(_RIT_ON, _RIT_TX),
             )
@@ -1853,7 +1842,6 @@ class YaesuObservationAdapter:
             if self._can_poll(_RIT_FREQ):
                 ok, freq = await self._safe_read(
                     "clarifier_freq",
-                    self.radio.read_clarifier_freq(0),
                     lambda: self.radio.read_clarifier_freq(0),
                     paths=(_RIT_FREQ,),
                 )
@@ -1871,7 +1859,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("tuner") and self._can_poll(_TUNER):
             ok, value = await self._safe_read(
                 "tuner",
-                self.radio.get_tuner_status(),
                 lambda: self.radio.get_tuner_status(),
                 paths=(_TUNER,),
             )
@@ -1889,7 +1876,6 @@ class YaesuObservationAdapter:
         if self._has_runtime_capability("dial_lock") and self._can_poll(_DIAL_LOCK):
             ok, value = await self._safe_read(
                 "dial_lock",
-                self.radio.read_lock(),
                 lambda: self.radio.read_lock(),
                 paths=(_DIAL_LOCK,),
             )
@@ -1916,7 +1902,6 @@ class YaesuObservationAdapter:
             if self._can_poll(_KEY_SPEED):
                 ok, value = await self._safe_read(
                     "key_speed",
-                    self.radio.read_keyer_speed(),
                     lambda: self.radio.read_keyer_speed(),
                     paths=(_KEY_SPEED,),
                 )
@@ -1931,7 +1916,6 @@ class YaesuObservationAdapter:
             if self._can_poll(_CW_PITCH):
                 ok, value = await self._safe_read(
                     "cw_pitch",
-                    self.radio.read_cw_pitch(),
                     lambda: self.radio.read_cw_pitch(),
                     paths=(_CW_PITCH,),
                 )
@@ -1946,7 +1930,6 @@ class YaesuObservationAdapter:
             if self._can_poll(_BREAK_IN):
                 ok, value = await self._safe_read(
                     "break_in",
-                    self.radio.read_break_in(),
                     lambda: self.radio.read_break_in(),
                     paths=(_BREAK_IN,),
                 )
@@ -1961,7 +1944,6 @@ class YaesuObservationAdapter:
             if self._can_poll(_BREAK_IN_DELAY):
                 ok, value = await self._safe_read(
                     "break_in_delay",
-                    self.radio.read_break_in_delay(),
                     lambda: self.radio.read_break_in_delay(),
                     paths=(_BREAK_IN_DELAY,),
                 )
@@ -1978,36 +1960,19 @@ class YaesuObservationAdapter:
     async def _safe_read(
         self,
         label: str,
-        read: Awaitable[_T],
-        remake: Callable[[], Awaitable[_T]],
+        read: Callable[[], Awaitable[_T]],
         *,
         paths: tuple[FieldPath, ...] = (),
         contain_timeout: bool = False,
+        count_timeout: bool = True,
     ) -> tuple[bool, _T | None]:
         """Await one field read, classifying a FIELD-level CAT failure.
 
-        Returns ``(ok, value)``. A read naming declared ``paths`` that the
-        radio answers in another shape RECORDS the defect on the acquisition
-        scheduler — the recording is what the startup gate reads — and then
-        skips that one field exactly like an undeclared read. A read the
-        radio refuses (``?;``) is re-issued ONCE through ``remake`` before
-        it is recorded: a refusal the radio repeats still records the
-        defect, while a refusal followed by a normal answer publishes the
-        answer and records nothing, so a one-off radio state (MOR-2584)
-        does not refuse the bind. A twice-refused field is still skipped on
-        that cycle, so a refused read cannot abort the whole poll cycle and
-        starve every later field (MOR-2578).
-
-        ``read`` is the first attempt (already created — coroutine arguments
-        evaluate before the call — because a site whose read needs the
-        freshest locals must build it inline); ``remake`` rebuilds the same
-        read for the single retry, so the retry costs one extra command
-        only after a refusal. Every declared-read site passes its own call —
-        there is no label table, so a new declared read retries without a
-        mapping change (MOR-2584's ``NA1;`` display-mode case included). A
-        malformed answer on the re-read records the field defect exactly
-        like a malformed first read; it never escapes to the cycle-level
-        handler.
+        A ``?;`` gets one immediate retry (MOR-2584). A repeated refusal or
+        a malformed reply skips the field for this cycle and goes to the
+        scheduler. Critical failures keep their startup verdict, while an
+        optional field is unavailable until a later lane cycle gets an answer.
+        The read factory creates a coroutine only when a wire read is due.
 
         TRANSPORT errors are NOT caught — they RE-RAISE so the poller's
         ``_run_poll_cycle`` reconnect/backoff still fires. ``CatTimeoutError``
@@ -2023,58 +1988,87 @@ class YaesuObservationAdapter:
 
         MOR-4456: ``contain_timeout`` serves a contained lane's unanswered
         read as absent for the cycle — completed fields still reach the
-        store and the reads after this one still run. The critical-path
-        accounting above still runs but filters through
-        ``startup_critical_path``: PTT and split left that set, so their
-        contained timeouts count nothing and the gate serves them unknown
-        after the deadline. Only timeouts are contained — a timeout on
-        the refusal re-read contains exactly like a first-read timeout; a
-        refused or malformed read still skips the field below (PTT/split
-        record no defect), and transport failures still raise untouched.
+        store and the reads after this one still run. The unanswered
+        accounting above still runs but the PTT/split lanes opt out with
+        ``count_timeout=False``: those reads left the startup-critical
+        set, so their contained timeouts count nothing and the gate
+        serves them unknown after the deadline. Only timeouts are
+        contained — a timeout on the refusal re-read contains exactly
+        like a first-read timeout; a refused or malformed read still
+        skips the field below (PTT/split record no defect), and transport
+        failures still raise untouched.
+
+        MOR-3856: every counted timeout of a declared path — contained or
+        raised — counts once toward that path's consecutive-unanswered
+        tally; the third in a row is recorded, so the read stops holding
+        the initial-state gate while its own lane cadence keeps asking. A
+        read naming a critical path (freq/mode) still raises for the
+        reconnect path and keeps the MOR-2757 rule above.
         """
+        scheduler = getattr(self.radio, "_acquisition_scheduler", None)
+        if isinstance(
+            scheduler, AcquisitionScheduler
+        ) and scheduler.declared_read_deferred(paths, now=self.clock()):
+            return False, None
         try:
-            value = await read
+            with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                value = await read()
         except CatTimeoutError as exc:
-            self._count_critical_read_timeouts(label, exc, paths)
+            if count_timeout:
+                self._count_critical_read_timeouts(label, exc, paths)
             if contain_timeout:
                 return False, None
             raise
-        except (CatParseError, CatFormatError, ValueError, KeyError) as exc:
+        except (
+            CatParseError,
+            CatFormatError,
+            CatReplyValidationError,
+            ValueError,
+            KeyError,
+        ) as exc:
             # ValueError covers _read_meter / int() malformed-frame failures;
             # CatParse/FormatError subclass ValueError but are listed for clarity.
-            if paths:
-                self._record_declared_defect(label, exc, paths)
-            self._log_field_skip(
-                label,
-                "Skipping field %s — malformed CAT response: %s",
-                exc,
-            )
+            # CatReplyValidationError (MOR-4828) is a CommandError subclass for
+            # replies that parsed but are semantically invalid (bad enum code,
+            # receiver mismatch): the same field-level contract as a malformed
+            # frame. Transport/connection failures are never CommandError here
+            # (RadioConnectionError/CatTransportError), so they still propagate.
+            if not self._record_declared_failure(label, exc, paths):
+                self._log_field_skip(
+                    label, "Skipping field %s — malformed CAT response: %s", exc
+                )
             return False, None
         except CatCommandRejected:
             try:
-                value = await remake()
+                with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
+                    value = await read()
             except CatTimeoutError as retry_exc:
-                self._count_critical_read_timeouts(label, retry_exc, paths)
+                if count_timeout:
+                    self._count_critical_read_timeouts(label, retry_exc, paths)
                 if contain_timeout:
                     return False, None
                 raise
             except CatCommandRejected as retry_exc:
-                if paths:
-                    self._record_declared_defect(label, retry_exc, paths)
-                self._log_field_skip(
-                    label,
-                    "Skipping field %s — command refused twice (?;): %s",
-                    retry_exc,
-                )
+                if not self._record_declared_failure(label, retry_exc, paths):
+                    self._log_field_skip(
+                        label,
+                        "Skipping field %s — command refused twice (?;): %s",
+                        retry_exc,
+                    )
                 return False, None
-            except (CatParseError, CatFormatError, ValueError, KeyError) as retry_exc:
-                if paths:
-                    self._record_declared_defect(label, retry_exc, paths)
-                self._log_field_skip(
-                    label,
-                    "Skipping field %s — malformed CAT response on re-read: %s",
-                    retry_exc,
-                )
+            except (
+                CatParseError,
+                CatFormatError,
+                CatReplyValidationError,
+                ValueError,
+                KeyError,
+            ) as retry_exc:
+                if not self._record_declared_failure(label, retry_exc, paths):
+                    self._log_field_skip(
+                        label,
+                        "Skipping field %s — malformed CAT response on re-read: %s",
+                        retry_exc,
+                    )
                 return False, None
         self._note_critical_read_answers(paths)
         return True, value
@@ -2094,14 +2088,41 @@ class YaesuObservationAdapter:
             return counts
         return None
 
+    def _record_unanswered_reads(self, paths: tuple[FieldPath, ...]) -> None:
+        """Tell the acquisition scheduler a declared read stays silent.
+
+        MOR-3856: called once a path's consecutive-unanswered tally
+        reaches the shared attempt threshold — the read waited its
+        declared window (the transport's read timeout) that many times in
+        a row, so this is not link noise. The scheduler marks the paths
+        unavailable, so an optional read stops holding the initial-state
+        gate; no scheduler attached (tests, non-web embeds) records
+        nothing — the containment the read site asked for is the part
+        that keeps the cycle.
+        """
+
+        if not paths:
+            return
+        scheduler = getattr(self.radio, "_acquisition_scheduler", None)
+        if isinstance(scheduler, AcquisitionScheduler):
+            scheduler.record_read_timeout(paths, now=self.clock())
+
     def _note_critical_read_answers(self, paths: tuple[FieldPath, ...]) -> None:
-        """Reset the unanswered tally of every *path* that just answered."""
+        """Reset the unanswered tally of every *path* that just answered.
+
+        MOR-3856: the same answer also ends the scheduler-side
+        unavailability marks (refusal or unanswered window), so the read
+        is asked on its ordinary schedule again the moment it answers.
+        """
 
         counts = self._critical_read_timeout_counts()
-        if counts is None:
-            return
-        for path in paths:
-            counts.pop(path, None)
+        if counts is not None:
+            for path in paths:
+                counts.pop(path, None)
+        if paths:
+            scheduler = getattr(self.radio, "_acquisition_scheduler", None)
+            if isinstance(scheduler, AcquisitionScheduler):
+                scheduler.end_refusals(paths)
 
     def _count_critical_read_timeouts(
         self,
@@ -2109,70 +2130,68 @@ class YaesuObservationAdapter:
         exc: CatTimeoutError,
         paths: tuple[FieldPath, ...],
     ) -> None:
-        """Count one unanswered read per safety-critical path (MOR-2757).
+        """Count one unanswered window per declared path (MOR-2757/MOR-3856).
 
-        The medium poll cycle re-issues every read each interval, so one
-        timeout per cycle is one unanswered attempt. Non-critical paths are
-        not counted — the web gate's own 10 s deadline already stops them
-        from blocking. On the attempt that reaches
-        ``_CRITICAL_READ_TIMEOUT_ATTEMPTS`` the same
-        :class:`DeclaredCommandDefect` a refused read records
-        (:meth:`_record_declared_defect`) is recorded for that one path,
-        naming the field and the command the radio never answered; the
-        startup gate aborts on it. Later records keep only the first
-        (``AcquisitionScheduler.record_startup_defect``).
+        The poll cycle re-issues every read each interval, so one timeout
+        per cycle is one unanswered attempt; any answer resets the count
+        (:meth:`_note_critical_read_answers`). The tally lives in the one
+        radio dictionary (:meth:`_critical_read_timeout_counts`) — one
+        increment per timeout event, never two. On the attempt that
+        reaches ``_CRITICAL_READ_TIMEOUT_ATTEMPTS`` the path's criticality
+        chooses the recording: a safety-critical path (freq/mode) records
+        the same :class:`DeclaredCommandDefect` a refused read records
+        (:meth:`_record_declared_failure`), naming the field and the
+        command the radio never answered — the startup gate aborts on it,
+        and later records keep only the first
+        (``AcquisitionScheduler.record_startup_defect``). Any other path
+        is marked unavailable on the acquisition scheduler
+        (:meth:`_record_unanswered_reads`), so an optional read stops
+        holding the initial-state gate while its own lane cadence keeps
+        asking. The PTT/split lanes never reach this tally
+        (``count_timeout=False`` — MOR-4456 serves them unknown after the
+        deadline instead). A radio object that carries no tally (test
+        doubles) simply does not count.
         """
 
         counts = self._critical_read_timeout_counts()
         if counts is None:
             return
         for path in paths:
-            if not startup_critical_path(path):
-                continue
             count = counts.get(path, 0) + 1
             counts[path] = count
             if count >= _CRITICAL_READ_TIMEOUT_ATTEMPTS:
-                self._record_declared_defect(label, exc, (path,))
+                if startup_critical_path(path):
+                    self._record_declared_failure(label, exc, (path,))
+                else:
+                    self._record_unanswered_reads((path,))
 
-    def _record_declared_defect(
+    def _record_declared_failure(
         self,
         label: str,
         exc: Exception,
         paths: tuple[FieldPath, ...],
-    ) -> None:
-        """Record the defect for a declared read that cannot answer.
-
-        The recording is what the startup gate reads: it checks the
-        scheduler's record before and during its wait, so a declared read
-        that fails twice before the gate completes refuses the bind — a
-        refusal the re-read answers (MOR-2584) records nothing. A refusal
-        that begins only after the gate has completed is recorded but
-        cannot undo a bind that already happened. The
-        read itself is skipped — only that field is dropped and the poll
-        cycle continues, so the field's own refusal cannot stall every
-        later field (MOR-2578).
-
-        MOR-4456: PTT and split record nothing — they left the
-        startup-critical set and are served unknown after the non-critical
-        deadline, so they must never occupy the startup-defect slot (the
-        first record wins). Name-scoped, not a criticality filter: every
-        other path keeps its existing record, and the timeout tally in
-        :meth:`_count_critical_read_timeouts` already filters through
-        :func:`startup_critical_path` and switched off by itself.
-        """
+    ) -> bool:
+        """Hand wire evidence to the scheduler for declared-read failures."""
+        # MOR-4456: these lanes keep serving unknown after the startup deadline.
         paths = tuple(path for path in paths if path.name not in ("ptt", "split"))
-        if not paths:
-            return
+        scheduler = getattr(self.radio, "_acquisition_scheduler", None)
+        if not paths or not isinstance(scheduler, AcquisitionScheduler):
+            return False
         command = ""
         frame = ""
-        if isinstance(exc, CatParseError):
+        reason: DeclaredReadFailure = "malformed"
+        if isinstance(exc, CatReadParseError):
+            command, frame = exc.command, exc.response
+        elif isinstance(exc, CatParseError):
             command, frame = exc.template, exc.response
         elif isinstance(exc, CatFormatError):
             command = exc.template
         elif isinstance(exc, CatCommandRejected):
             command, frame = exc.command, "?;"
+            reason = "refused"
         elif isinstance(exc, CatTimeoutError):
             command = exc.command
+            reason = "timeout"
         defect = DeclaredCommandDefect(
             label=label,
             paths=paths,
@@ -2180,9 +2199,8 @@ class YaesuObservationAdapter:
             frame=frame,
             detail=str(exc),
         )
-        scheduler = getattr(self.radio, "_acquisition_scheduler", None)
-        if isinstance(scheduler, AcquisitionScheduler):
-            scheduler.record_startup_defect(defect)
+        scheduler.record_declared_read_failure(defect, reason=reason, now=self.clock())
+        return True
 
     def _log_field_skip(
         self,
@@ -2264,9 +2282,9 @@ class YaesuObservationAdapter:
             return
         ok, value = await self._safe_read(
             label,
-            self.radio.read_narrow(receiver),
             lambda: self.radio.read_narrow(receiver),
             paths=(narrow,),
+            contain_timeout=True,
         )
         if not ok:
             return

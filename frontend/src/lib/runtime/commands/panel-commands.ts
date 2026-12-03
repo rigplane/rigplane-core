@@ -25,6 +25,7 @@ import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
 import { relativeVfoIdentityUnknown, resolveFilterModeConfig } from '../props/panel-props';
 import type { Capabilities, FilterModeConfig, FilterSegmentConfig } from '$lib/types/capabilities';
+import type { ServerState } from '$lib/types/state';
 import { modInputCommand, modInputStateKey } from '$lib/radio/mod-input';
 import {
   mapIfShiftToPbt, measuredPbtHzToRaw, measuredPbtRawToHz, pbtRangeFromCaps,
@@ -626,7 +627,7 @@ export function makeCwPanelHandlers() {
       const current = getRadioState()?.dashRatio;
       if (!hasCapability('cw') || !knownTopLevelField('dashRatio')
         || !Number.isSafeInteger(current)) return;
-      dispatchRadioIntent({ name: 'set_dash_ratio', params: { ratio: (current as number) < 0 ? 0 : -1 } });
+      dispatchRadioIntent({ name: 'set_dash_ratio', params: { value: (current as number) < 0 ? 0 : -1 } });
     },
   };
 }
@@ -872,6 +873,11 @@ function activeFilterRule(receiver: Receiver): FilterModeConfig | null {
   return resolveFilterModeConfig(caps, rx?.mode ?? undefined, rx?.dataMode ?? undefined, narrow);
 }
 
+function isFilterWidthUnavailableInMode(state: ServerState | null, receiver: Receiver): boolean {
+  const prefix = receiver === 1 ? 'sub' : 'main';
+  return Boolean(getFieldStatus(state, `${prefix}.filterWidth`)?.unavailableMode);
+}
+
 export function makeFilterHandlers() {
   return {
     onFilterChange: (filter: number) => {
@@ -902,7 +908,7 @@ export function makeFilterHandlers() {
         timer = setTimeout(() => {
           timer = null;
           const receiver = knownActiveReceiver();
-          if (receiver === null) return;
+          if (receiver === null || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;
           const quantized = quantizeFilterWidthToRule(width, activeFilterRule(receiver));
           dispatchRadioIntent({ name: 'set_filter_width', params: { width: quantized, receiver } });
         }, 200);
@@ -938,6 +944,7 @@ export function makeFilterHandlers() {
         || (active !== 'MAIN' && active !== 'SUB')
         || (active === 'MAIN' ? 0 : 1) !== receiver
         || knownA03cReceiver(context, active, 'mode') !== receiver
+        || isFilterWidthUnavailableInMode(context.state, receiver)
         || !context.caps.capabilities.includes('filter_width')) return;
       const key = receiver === 1 ? 'sub' : 'main';
       const observed = context.state[key];
@@ -976,7 +983,7 @@ export function makeFilterHandlers() {
       const caps = getCapabilities();
       if (!caps || !caps.capabilities.includes('filter_width_radio_default')) return;
       const receiver = knownActiveReceiver();
-      if (receiver === null) return;
+      if (receiver === null || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;
       dispatchRadioIntent({ name: 'reset_filter_width', params: { receiver } });
     },
     onFilterShapeChange: (shape: number) => {
@@ -1016,7 +1023,8 @@ export function makeFilterHandlers() {
           timer = null;
           const currentReceiver = knownActiveReceiver('filter');
           const currentActive = currentReceiver === null ? null : getActiveReceiver()?.filter;
-          if (currentReceiver === null || !Number.isSafeInteger(currentActive)) return;
+          if (currentReceiver === null || !Number.isSafeInteger(currentActive)
+            || isFilterWidthUnavailableInMode(getRadioState(), currentReceiver)) return;
           const quantized = quantizeFilterWidthToRule(width, activeFilterRule(currentReceiver));
           if (filter !== currentActive) {
             dispatchRadioIntent({ name: 'set_filter', params: { filter, receiver: currentReceiver } });
@@ -1048,7 +1056,8 @@ export function makeFilterHandlers() {
     onFilterDefaults: (defaults: number[]) => {
       const receiver = knownActiveReceiver('filter');
       const activeFilter = receiver === null ? null : getActiveReceiver()?.filter;
-      if (receiver === null || !Number.isSafeInteger(activeFilter)) return;
+      if (receiver === null || !Number.isSafeInteger(activeFilter)
+        || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;
       const rule = activeFilterRule(receiver);
       const quantizedWidths = defaults.map((width) => quantizeFilterWidthToRule(width, rule));
       if (!quantizedWidths.every((width) => positiveSafeInteger(width))) return;
@@ -2167,6 +2176,12 @@ export function makeRepeaterHandlers() {
       } else {
         dispatchRadioIntent({ name: 'set_tone_freq', params: { freq: freqHz, receiver } });
       }
+    },
+    onOffsetChange(offsetHz: number, receiver: Receiver): void {
+      dispatchRadioIntent({
+        name: 'set_repeater_offset',
+        params: { offset_hz: offsetHz, receiver },
+      });
     },
   });
 }

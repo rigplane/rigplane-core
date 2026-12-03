@@ -258,6 +258,39 @@ class TestLoadRig:
         rig = load_rig(p)
         assert rig.mode_codes is None
 
+    def test_mode_entries_reach_the_runtime_profile(self, tmp_path):
+        path = _write_toml(
+            tmp_path,
+            _MINIMAL_TOML.replace(
+                'list = ["USB", "LSB", "CW"]',
+                'list = ["USB", "LSB", "CW", "DATA-U"]\n'
+                'entries = { "DATA-U" = { hamlib = "PKTUSB", data_partner = "USB", '
+                "future_attribute = true } }",
+            ),
+        )
+        rig = load_rig(path)
+        entry = rig.to_profile().mode_entries["DATA-U"]
+        assert (entry.hamlib, entry.data_partner) == ("PKTUSB", "USB")
+
+    @pytest.mark.parametrize(
+        ("entry", "error"),
+        [
+            ('hamlib = "CW"', "CW.*claimed by both.*USB.*CW"),
+            ('hamlib = "PKTRTTY"', "PKTRTTY.*mask bit"),
+            ('data_partner = "missing"', "data_partner.*missing.*modes"),
+        ],
+    )
+    def test_invalid_mode_entries_fail_profile_load(self, tmp_path, entry, error):
+        path = _write_toml(
+            tmp_path,
+            _MINIMAL_TOML.replace(
+                'list = ["USB", "LSB", "CW"]',
+                f'list = ["USB", "LSB", "CW"]\nentries = {{ USB = {{ {entry} }} }}',
+            ),
+        )
+        with pytest.raises(RigLoadError, match=error):
+            load_rig(path)
+
     def test_modes_codes_length_mismatch_rejected(self, tmp_path):
         p = _write_toml(
             tmp_path,
@@ -3183,7 +3216,9 @@ class TestScopeSpanPresetSemantics:
     def test_every_shipped_profile_with_presets_declares_half_width(self):
         """Every shipped profile that declares span presets states the
         semantics explicitly, and all of them are Icom CI-V half-widths
-        (see each profile's CI-V citation)."""
+        (see each profile's CI-V citation) except the Xiegu G7250, whose
+        27 15 span is the full width (LIVE G7250 LAN 2026-11-13, MOR-4436)."""
+        full_width = {"g7250.toml"}
         shipped = sorted(
             path.name
             for path in RIGS_DIR.glob("*.toml")
@@ -3193,7 +3228,8 @@ class TestScopeSpanPresetSemantics:
         for name in shipped:
             profile = load_rig(RIGS_DIR / name).to_profile()
             assert profile.scope_span_presets_hz
-            assert profile.scope_span_preset_semantics == "half_width", name
+            expected = "full_width" if name in full_width else "half_width"
+            assert profile.scope_span_preset_semantics == expected, name
 
 
 class TestScopeFixedEdgeRanges:
@@ -4730,6 +4766,7 @@ class TestFtx1ManualOnlyCommands:
     ``vfo_equalize`` (AB; — MAIN-side to SUB-side), the FTX-1's M⇄S / M=S.
     MOR-3678 added ``write_keyer_memory`` (KM; — KEYING MEMORY, printed
     p.17), which send_cw_text writes before KY plays the channel.
+    MOR-4795 added ``get_dcd`` (RI0; — RADIO INFORMATION) for its SQL bit.
     """
 
     _REMOVED_NAMES = frozenset(
@@ -4757,8 +4794,8 @@ class TestFtx1ManualOnlyCommands:
     def test_exact_retained_membership(self):
         _assert_manual_only_membership(
             "ftx1.toml",
-            131,
-            "a295a3445022f0cf018cf53b515fd4e6fa03503d98fec7d3da995ff40ef976e7",
+            132,
+            "bcb7e4d2665ae6dbbc9fb3679ab14e039011490f10ca8c49a79f57cbb4999589",
             self._REMOVED_NAMES,
         )
 

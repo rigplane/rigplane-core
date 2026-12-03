@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
   import { getHostUi } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
@@ -16,10 +17,12 @@
   import type { SignalMeterFrame } from '../meters/signal-meter-motion.svelte';
   import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
   import BottomSheet from '../controls/BottomSheet.svelte';
+  import RxAudioRestoreStatus from '../controls/RxAudioRestoreStatus.svelte';
   import BandSelector from '../controls/BandSelector.svelte';
   import FilterPanel from '../panels/FilterPanel.svelte';
   import RxAudioPanel from '../panels/RxAudioPanel.svelte';
   import TxPanel from '../panels/TxPanel.svelte';
+  import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
   import AgcPanel from '../panels/AgcPanel.svelte';
   import RfFrontEnd from '../panels/RfFrontEnd.svelte';
@@ -70,7 +73,9 @@
   import { getKeyboardConfig } from '$lib/stores/capabilities.svelte';
   import {
     getRadioHealth, getRadioLinkState, getRadioPowerOn, getRadioReady, getRigConnected,
+    getWsConnected, hasEverConnected,
   } from '$lib/stores/connection.svelte';
+  import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
   import { deriveRadioHealthLabel } from '$lib/runtime/adapters/radio-health-label';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
   import { projectHeaderFrequency } from '$lib/runtime/adapters/tx-capabilities';
@@ -98,6 +103,16 @@
     radioReady: getRadioReady(),
     radioState: getRadioPowerOn() === false ? 'disconnected' : getRadioLinkState(),
   }) : '');
+
+  // MOR-2241 — the same link-fault veil RadioLayout carries (app.css keys the
+  // shared rule on `[data-link-fault]`); this layout has no status bar, its
+  // `.m-radio-link-line` states the fault and is exempt from the filter there.
+  let linkFault = $derived(deriveLinkFault({
+    everConnected: hasEverConnected(),
+    wsConnected: getWsConnected(),
+    connectionStale: runtime.connectionStale,
+  }));
+  let linkFaultAttribute = $derived(linkFault === 'none' ? undefined : linkFault);
 
   // MOR-2442 — the PORTRAIT mount's managed scope region: the bare
   // `scopeManaged` SRS instance below binds it out here, and the portrait
@@ -465,7 +480,7 @@
     {
       latched: () => txCtl.snapshot().intent === 'latched',
       transmitAvailable: () => txCtl.snapshot().fresh,
-      latchAllowed: () => !runtime.remoteController,
+      latchAllowed: () => runtime.pttStyle !== 'momentary',
     },
     {
       pttOn: txCtl.pttOn, pttOff: txCtl.pttOff,
@@ -554,13 +569,14 @@
 
 {#if isLandscape}
 <!-- ═══ LANDSCAPE: fullscreen spectrum + VFO overlay ═══ -->
-<div class="m-landscape">
+<div class="m-landscape" data-link-fault={linkFaultAttribute}>
   <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
   <!-- Radio-link reason line: in the layout flow, so .m-ls-body (spectrum and
        overlay bar) starts below it. -->
   {#if radioLinkLine}
     <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
   {/if}
+  <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
   <div class="m-ls-body">
   <!-- MOR-2511 — a radio without a spectrum renders no stage at all; the
        overlay below is absolutely positioned inside .m-ls-body and does not
@@ -617,6 +633,7 @@
       </button>
       <span class="m-ls-filter">{activeVfo.filter}</span>
       {#if txCapable}
+        <!-- Unkey is never gated (NEVER_GUARDED.unkey). -->
         <button
           type="button"
           class="m-ls-unkey"
@@ -627,6 +644,7 @@
         {#if !latched}
           <button
             class="m-ls-ptt"
+            {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
             class:m-ptt-held={owned}
             class:m-ls-ptt-dim={txPermit === 'denied' && pttMode === 'idle'}
             use:pttButton
@@ -661,7 +679,7 @@
 </div>
 {:else}
 <!-- ═══ PORTRAIT: normal mobile layout ═══ -->
-<div class="m-layout">
+<div class="m-layout" data-link-fault={linkFaultAttribute}>
   <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
 
   <!-- ═══ STICKY VFO HEADER ═══ -->
@@ -768,6 +786,7 @@
       {#if radioLinkLine}
         <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
       {/if}
+      <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
 
       <!-- ═══ SCROLLABLE CONTENT ═══ -->
       <main class="m-content">
@@ -964,6 +983,7 @@
             <!-- ATU -->
             <button
               class="m-atu-btn"
+              {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.tune.id }}
               class:m-atu-on={atuStatus === 'on'}
               class:m-atu-tuning={atuStatus === 'tuning'}
               ontouchstart={atuTouchStart}
@@ -1001,6 +1021,17 @@
       </section>
     {/if}
   </main>
+  <!-- ═══ TX SETTINGS MODAL ═══ -->
+  <BottomSheet bind:open={txSettingsOpen} title={t('core.mobile.sheet.txSettings')}>
+          <!-- MOR-1245 — while this sheet is open, the fixed overlay below
+               stays the one banner: TxPanel's inline copy is suppressed. -->
+          <TxPanel showManagedTotControl={true} suppressModInputTxWarning
+            scalarHandles={instruments.txAuxScalars} finiteHandles={instruments.txAuxInstruments} />
+          <!-- MOR-4596: TxPanel's own copy sits in its nested levels dialog, which
+               is positioned from the panel's viewport box and opens below this
+               bottom-anchored sheet; the phone gets the switch here instead. -->
+          <TxMicProcessingControl />
+  </BottomSheet>
     {/snippet}
   </SemanticRadioSurfaces>
 
@@ -1072,7 +1103,7 @@
        Remaining here: RIT/XIT (until #842 chip lands), ANTENNA, CW. -->
   <BottomSheet bind:open={setupOpen} title={t('core.mobile.sheet.setup')}>
           {#if hasCapability('power_control') && !runtime.remoteController}
-            <button type="button" class="power-toggle-btn m-radio-power" disabled={radioPowerOn === null}
+            <button type="button" class="power-toggle-btn m-radio-power" {...{ [CAPABILITY_ATTRIBUTE]: radioPowerOn === false ? TRANSMIT_CAPABILITIES.powerOn.id : undefined }} disabled={radioPowerOn === null}
               onclick={() => { if (radioPowerOn !== null) getHostUi()?.setRadioPower(!radioPowerOn); }}>
               {powerLabel}
             </button>
@@ -1125,6 +1156,7 @@
                   indicator="edge-left"
                   color="cyan"
                   onclick={() => { modeHandlers.onDataModeChange(d); }}
+                  data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.txSettings.id }}
                 >
                   {d === 0 ? 'OFF' : `D${d}`}
                 </HardwareButton>
@@ -1140,6 +1172,7 @@
 
   <!-- ═══ POWER MODAL ═══ -->
   <BottomSheet bind:open={powerModalOpen} title={t('core.mobile.sheet.rfPower')} compact contentStyle="padding: 12px;">
+        <div style="display: contents" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.rfPower.id }}>
           <ValueControl
             label="RF Power"
             value={tx.rfPower}
@@ -1153,14 +1186,9 @@
             variant="hardware-illuminated"
             disabled={!tx.rfPowerAvailable}
           />
+        </div>
   </BottomSheet>
 
-  <!-- ═══ TX SETTINGS MODAL ═══ -->
-  <BottomSheet bind:open={txSettingsOpen} title={t('core.mobile.sheet.txSettings')}>
-          <!-- MOR-1245 — while this sheet is open, the fixed overlay below
-               stays the one banner: TxPanel's inline copy is suppressed. -->
-          <TxPanel showManagedTotControl={true} suppressModInputTxWarning />
-  </BottomSheet>
 </div>
 {/if}
 

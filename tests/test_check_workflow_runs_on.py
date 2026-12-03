@@ -57,7 +57,7 @@ def test_rejects_ubuntu_latest(tmp_path: Path) -> None:
     assert "ubuntu-latest" in result.stdout or "GitHub-hosted" in result.stdout
 
 
-def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
+def test_rejects_light_pool_without_linux(tmp_path: Path) -> None:
     write_workflow(
         tmp_path,
         "legacy.yml",
@@ -66,7 +66,7 @@ def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
         on: push
         jobs:
           gate:
-            runs-on: [self-hosted, linux, light]
+            runs-on: [self-hosted, light]
             steps:
               - run: echo no
         """,
@@ -76,22 +76,81 @@ def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
     assert "not an approved pool" in result.stdout
 
 
-def test_accepts_approved_light_pool(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "labels", ["Linux, light", "Linux, ARM64, light", "linux, light"]
+)
+def test_accepts_approved_light_pool(tmp_path: Path, labels: str) -> None:
     write_workflow(
         tmp_path,
         "ok.yml",
-        """
+        f"""
         name: ok
         on: push
         jobs:
           gate:
-            runs-on: [self-hosted, Linux, ARM64, light]
+            runs-on: [self-hosted, {labels}]
             steps:
               - run: echo yes
         """,
     )
     result = run_checker(tmp_path)
     assert result.returncode == 0, result.stdout
+
+
+@pytest.mark.parametrize(
+    "runs_on",
+    [
+        "runs-on: [self-hosted, linux, arm64, light]",
+        "runs-on: [SELF-HOSTED, LiNuX, ArM64, light]",
+        "runs-on: [SELF-HOSTED, LiNuX, light]",
+        "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, arm64, heavy]",
+        "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, Linux, ARM64, heavy]",
+    ],
+)
+def test_accepts_scheme_pools(tmp_path: Path, runs_on: str) -> None:
+    write_workflow(
+        tmp_path,
+        "scheme.yml",
+        f"""
+        jobs:
+          job:
+            {_indent(runs_on)}
+            steps:
+              - run: echo ok
+        """,
+    )
+    result = run_checker(tmp_path)
+    assert result.returncode == 0, result.stdout
+
+
+@pytest.mark.parametrize(
+    "runs_on",
+    [
+        "runs-on: [self-hosted, linux, arm64, heavy]",
+        "runs-on:\n  group: private-persistent\n"
+        "  labels: [self-hosted, linux, arm64, heavy]",
+        "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, x64, heavy]",
+        "runs-on:\n  group: rigplane-ci\n"
+        "  labels: [self-hosted, linux, arm64, heavy, docker]",
+        "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, arm64, light]",
+        "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, light]",
+    ],
+)
+def test_rejects_unverified_scheme_destinations(tmp_path: Path, runs_on: str) -> None:
+    write_workflow(
+        tmp_path,
+        "unverified.yml",
+        f"""
+        jobs:
+          job:
+            # runs-on-allowlist: a comment cannot waive a static pool mismatch.
+            {_indent(runs_on)}
+            steps:
+              - run: echo no
+        """,
+    )
+    result = run_checker(tmp_path)
+    assert result.returncode == 1
 
 
 def test_dynamic_runs_on_requires_allowlist_comment(tmp_path: Path) -> None:
@@ -138,7 +197,13 @@ def test_allowlisted_dynamic_runs_on_passes(tmp_path: Path) -> None:
         "[self-hosted, Linux, ARM64, gate]",
         "[self-hosted, Linux, ARM64, build]",
         "[self-hosted, Linux, X64, build]",
+        "[self-hosted, Linux, build]",
+        "[self-hosted, Linux, ARM64, queue-arm64]",
+        "[self-hosted, Linux, queue]",
         "[self-hosted, macOS, ARM64, bench]",
+        "[self-hosted, linux, queue]",
+        "[self-hosted, linux, arm64, queue-arm64]",
+        "[self-hosted, macos, arm64, platform]",
     ],
 )
 def test_accepts_each_verified_pool(tmp_path: Path, labels: str) -> None:

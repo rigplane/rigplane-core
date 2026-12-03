@@ -24,7 +24,7 @@ _configure_diagnostic_logging()
 del _configure_diagnostic_logging
 
 from importlib.metadata import version as _pkg_version  # noqa: E402
-from typing import Any  # noqa: E402
+from typing import TYPE_CHECKING, Any  # noqa: E402
 
 __version__ = _pkg_version("rigplane")
 
@@ -92,12 +92,79 @@ from .runtime.session_lifecycle import (  # noqa: F401, E402
     RadioPresence,
     RadioSessionLifecycle,
 )
+from .startup_abort import (  # noqa: F401, E402
+    StartupAbortReason,
+    parse_startup_abort_reason,
+)
 from .types import (  # noqa: F401, E402
     AudioCodec,
     BreakInMode,
     Mode,
     RepeaterShiftDirection,
 )
+
+# Static types for the lazy WebRTC wire contracts (MOR-272): type checkers
+# see the real classes; at runtime they stay lazy (``_LAZY_MAP`` below).
+if TYPE_CHECKING:
+    from .web.api_channel import (  # noqa: F401, TID251
+        SEND_HIGH_WATER_BYTES as API_SEND_HIGH_WATER_BYTES,
+    )
+    from .web.api_channel import (  # noqa: F401, TID251
+        ApiErrorFrame,
+        ApiFrame,
+        ApiFrameError,
+        ApiMessageType,
+        ApiPayloadError,
+        ApiRequestHead,
+        ApiResponseHead,
+        api_request_messages,
+        parse_api_server_frame,
+    )
+    from .web.channel_attach import (  # noqa: F401, TID251
+        ATTACH_ACK_VERSION,
+        CONTROL_WS_QUERY_KEYS,
+        DATA_CHANNELS,
+        RIGCTL_MAX_FRAME_BYTES,
+        RIGCTL_VERSIONS,
+        ChannelAttachedAck,
+        ChannelKind,
+        ClientChannelParams,
+        ControlWsQuery,
+        ControllerRole,
+        DataChannelLabel,
+        DataChannelSpec,
+        RigctlAttachErrorCode,
+        RigctlAttachErrorV1,
+        decode_rigctl_attach_result,
+    )
+    from .web.memory_api import (  # noqa: F401, TID251
+        MEMORIES_QUERY_KEYS,
+        MemoriesQuery,
+    )
+    from .web.transport.ice_gathering import (  # noqa: F401, TID251
+        GATHER_TIMEOUT_S,
+        IceGatheringPolicy,
+        IceServer,
+        apply_ice_gathering_policy,
+        install_ice_gathering_policy,
+    )
+    from .web.transport.webrtc_contract import (  # noqa: F401, TID251
+        IceCandidateInit,
+        WebRtcAnswer,
+        WebRtcClose,
+        WebRtcCloseResult,
+        WebRtcIceCandidate,
+        WebRtcOffer,
+        WebRtcPath,
+        WebRtcRequestError,
+        WebRtcSessionEnded,
+        WebRtcSessionEndReason,
+        WebRtcTransportStatus,
+    )
+    from .web.transport.turn_selection import (  # noqa: F401, TID251
+        UdpReachabilityCache,
+        select_turn_url,
+    )
 
 # === Tier 2 — lazy via PEP 562 ===
 #
@@ -115,6 +182,89 @@ _LAZY_MAP: dict[str, tuple[str, str]] = {
     ),
     # --- LAN radio liveness probe (MOR-3669) ---
     "probe_lan_radio": ("rigplane.backends.discovery", "probe_lan_radio"),
+    # --- WebRTC wire contracts for out-of-process offerers (MOR-272) ---
+    "ClientChannelParams": ("rigplane.web.channel_attach", "ClientChannelParams"),
+    "ChannelAttachedAck": ("rigplane.web.channel_attach", "ChannelAttachedAck"),
+    "ChannelKind": ("rigplane.web.channel_attach", "ChannelKind"),
+    "DataChannelSpec": ("rigplane.web.channel_attach", "DataChannelSpec"),
+    "DataChannelLabel": ("rigplane.web.channel_attach", "DataChannelLabel"),
+    "DATA_CHANNELS": ("rigplane.web.channel_attach", "DATA_CHANNELS"),
+    "ATTACH_ACK_VERSION": ("rigplane.web.channel_attach", "ATTACH_ACK_VERSION"),
+    "RIGCTL_MAX_FRAME_BYTES": ("rigplane.web.channel_attach", "RIGCTL_MAX_FRAME_BYTES"),
+    "RIGCTL_VERSIONS": ("rigplane.web.channel_attach", "RIGCTL_VERSIONS"),
+    "RigctlAttachErrorCode": ("rigplane.web.channel_attach", "RigctlAttachErrorCode"),
+    "RigctlAttachErrorV1": ("rigplane.web.channel_attach", "RigctlAttachErrorV1"),
+    "decode_rigctl_attach_result": (
+        "rigplane.web.channel_attach",
+        "decode_rigctl_attach_result",
+    ),
+    # --- HTTP/WS query contracts (MOR-4252) ---
+    "ControlWsQuery": ("rigplane.web.channel_attach", "ControlWsQuery"),
+    "ControllerRole": ("rigplane.web.channel_attach", "ControllerRole"),
+    "CONTROL_WS_QUERY_KEYS": (
+        "rigplane.web.channel_attach",
+        "CONTROL_WS_QUERY_KEYS",
+    ),
+    "MemoriesQuery": ("rigplane.web.memory_api", "MemoriesQuery"),
+    "MEMORIES_QUERY_KEYS": ("rigplane.web.memory_api", "MEMORIES_QUERY_KEYS"),
+    "IceServer": ("rigplane.web.transport.ice_gathering", "IceServer"),
+    "IceGatheringPolicy": (
+        "rigplane.web.transport.ice_gathering",
+        "IceGatheringPolicy",
+    ),
+    "GATHER_TIMEOUT_S": ("rigplane.web.transport.ice_gathering", "GATHER_TIMEOUT_S"),
+    "install_ice_gathering_policy": (
+        "rigplane.web.transport.ice_gathering",
+        "install_ice_gathering_policy",
+    ),
+    "apply_ice_gathering_policy": (
+        "rigplane.web.transport.ice_gathering",
+        "apply_ice_gathering_policy",
+    ),
+    "WebRtcOffer": ("rigplane.web.transport.webrtc_contract", "WebRtcOffer"),
+    "WebRtcPath": ("rigplane.web.transport.webrtc_contract", "WebRtcPath"),
+    "WebRtcSessionEnded": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcSessionEnded",
+    ),
+    "WebRtcSessionEndReason": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcSessionEndReason",
+    ),
+    "WebRtcAnswer": ("rigplane.web.transport.webrtc_contract", "WebRtcAnswer"),
+    "WebRtcClose": ("rigplane.web.transport.webrtc_contract", "WebRtcClose"),
+    "WebRtcCloseResult": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcCloseResult",
+    ),
+    "WebRtcIceCandidate": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcIceCandidate",
+    ),
+    "WebRtcRequestError": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcRequestError",
+    ),
+    "WebRtcTransportStatus": (
+        "rigplane.web.transport.webrtc_contract",
+        "WebRtcTransportStatus",
+    ),
+    "IceCandidateInit": ("rigplane.web.transport.webrtc_contract", "IceCandidateInit"),
+    "UdpReachabilityCache": (
+        "rigplane.web.transport.turn_selection",
+        "UdpReachabilityCache",
+    ),
+    "select_turn_url": ("rigplane.web.transport.turn_selection", "select_turn_url"),
+    "ApiErrorFrame": ("rigplane.web.api_channel", "ApiErrorFrame"),
+    "ApiFrame": ("rigplane.web.api_channel", "ApiFrame"),
+    "ApiFrameError": ("rigplane.web.api_channel", "ApiFrameError"),
+    "ApiMessageType": ("rigplane.web.api_channel", "ApiMessageType"),
+    "ApiPayloadError": ("rigplane.web.api_channel", "ApiPayloadError"),
+    "ApiRequestHead": ("rigplane.web.api_channel", "ApiRequestHead"),
+    "ApiResponseHead": ("rigplane.web.api_channel", "ApiResponseHead"),
+    "parse_api_server_frame": ("rigplane.web.api_channel", "parse_api_server_frame"),
+    "api_request_messages": ("rigplane.web.api_channel", "api_request_messages"),
+    "API_SEND_HIGH_WATER_BYTES": ("rigplane.web.api_channel", "SEND_HIGH_WATER_BYTES"),
     # --- Backward-compat radio facades ---
     "IcomRadio": ("rigplane.runtime.radio", "IcomRadio"),
     "AudioRecoveryState": ("rigplane.runtime.radio", "AudioRecoveryState"),
@@ -353,6 +503,9 @@ __all__ = [
     "LifecycleEvent",
     "LifecycleErrorReason",
     "RadioPresence",
+    # --- Tier 1: Start-up abort reason codes (MOR-4972) ---
+    "StartupAbortReason",
+    "parse_startup_abort_reason",
     # --- Tier 2 (lazy): backward-compat facade ---
     "IcomRadio",
     # --- Tier 2 (lazy): commander internals ---
@@ -369,4 +522,51 @@ __all__ = [
     "Limiter",
     "DspPipeline",
     "UsbAudioDriver",
+    # --- Tier 2 (lazy): WebRTC wire contracts (MOR-272) ---
+    "ClientChannelParams",
+    "ChannelAttachedAck",
+    "ChannelKind",
+    "DataChannelSpec",
+    "DataChannelLabel",
+    "DATA_CHANNELS",
+    "ATTACH_ACK_VERSION",
+    "RIGCTL_MAX_FRAME_BYTES",
+    "RIGCTL_VERSIONS",
+    "RigctlAttachErrorCode",
+    "RigctlAttachErrorV1",
+    "decode_rigctl_attach_result",
+    "IceServer",
+    "IceGatheringPolicy",
+    "GATHER_TIMEOUT_S",
+    "install_ice_gathering_policy",
+    "apply_ice_gathering_policy",
+    "WebRtcOffer",
+    "WebRtcPath",
+    "WebRtcSessionEnded",
+    "WebRtcSessionEndReason",
+    "WebRtcAnswer",
+    "WebRtcClose",
+    "WebRtcCloseResult",
+    "WebRtcIceCandidate",
+    "WebRtcRequestError",
+    "WebRtcTransportStatus",
+    "IceCandidateInit",
+    "UdpReachabilityCache",
+    "select_turn_url",
+    "ApiFrame",
+    "ApiFrameError",
+    "ApiMessageType",
+    "ApiRequestHead",
+    "ApiResponseHead",
+    "ApiErrorFrame",
+    "ApiPayloadError",
+    "api_request_messages",
+    "parse_api_server_frame",
+    "API_SEND_HIGH_WATER_BYTES",
+    # --- Tier 2 (lazy): HTTP/WS query contracts (MOR-4252) ---
+    "ControlWsQuery",
+    "ControllerRole",
+    "CONTROL_WS_QUERY_KEYS",
+    "MemoriesQuery",
+    "MEMORIES_QUERY_KEYS",
 ]

@@ -11,6 +11,7 @@
   colors. Idle receiving and unknown states do not reserve an indicator row.
 -->
 <script lang="ts">
+  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import '../components-v2/controls/control-button.css';
   import { t } from '$lib/i18n';
@@ -186,16 +187,21 @@
          button; they add no gate and change no handler. `data-active` restates
          `pressed`, the same value `aria-pressed` already carries. -->
     {#if momentary}
+    {@const holdLabel = t('core.rxTx.holdToTalk')}
+    <!-- The momentary hold button is marked unconditionally. The separate
+         rx-tx-unkey button below keeps emergency release reachable. -->
     <button
+      {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
       type="button" class="rx-tx-key v2-control-button v2-control-button--pill" data-testid="rx-tx-key"
       data-surface="hardware" data-indicator-style="dot" data-indicator-color="red" data-active={pressed}
       disabled={keyUnavailable && !held} aria-pressed={pressed}
       aria-describedby={blockedDescription ? blockedId : undefined}
-      aria-label="PTT"
+      aria-label={holdLabel} title={holdLabel}
       use:pttButton
-    >PTT</button>
+    ><span class="rx-tx-hold-label">{holdLabel}</span></button>
     {:else}
     <button
+      {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txKey.id }}
       type="button" class="rx-tx-key v2-control-button v2-control-button--pill" data-testid="rx-tx-key"
       data-surface="hardware" data-indicator-style="dot" data-indicator-color="red" data-active={pressed}
       disabled={keyUnavailable} aria-pressed={pressed}
@@ -204,7 +210,8 @@
       aria-label="Key transmitter"
     >{standard ? 'PTT' : 'Key transmitter'}</button>
     {/if}
-    <!-- Never gated: no `disabled`, no `{#if}`, no guard in the handler. -->
+    <!-- Unkey is never gated (NEVER_GUARDED.unkey): no capability attribute,
+         no `disabled`, no conditional rendering, no guard in the handler. -->
     <button
       type="button" class="rx-tx-unkey v2-control-button v2-control-button--pill" data-testid="rx-tx-unkey"
       data-surface="hardware"
@@ -231,6 +238,13 @@
   .rx-tx-label { min-inline-size: 3ch; font-weight: 700; letter-spacing: 0.08em; }
   .rx-tx-fault { margin: 0; font-weight: 700; }
   .rx-tx-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+  .rx-tx-hold-label {
+    font-size: 0.875rem;
+    line-height: 1.2;
+    letter-spacing: normal;
+    text-transform: none;
+    white-space: normal;
+  }
   .rx-tx-surface.standard { gap: 8px; }
   .rx-tx-surface.standard .rx-tx-state {
     justify-content: center; padding: 6px; border: 1px solid var(--v2-border);

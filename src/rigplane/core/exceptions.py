@@ -1,5 +1,12 @@
 """Custom exception hierarchy for rigplane."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .serial_open import SerialOpenOsError
+
 __all__ = [
     "RigplaneError",
     "ConnectionError",
@@ -7,8 +14,10 @@ __all__ = [
     "StaleBeforeWireError",
     "AuthenticationError",
     "CommandError",
+    "CatReplyValidationError",
     "BackgroundSendDropped",
     "CommandRejectedError",
+    "CommandNotSupportedError",
     "ModeReadbackError",
     "ReceiverNotSelectedError",
     "TimeoutError",
@@ -28,6 +37,8 @@ class RigplaneError(Exception):
 class ConnectionError(RigplaneError):
     """Raised when a connection to the radio fails or is lost."""
 
+    serial_open_os_error: SerialOpenOsError | None = None
+
 
 class RadioSessionHeldError(ConnectionError):
     """Raised only by the start-up live-holder stop in
@@ -40,24 +51,21 @@ class RadioSessionHeldError(ConnectionError):
 
 
 class StaleBeforeWireError(ConnectionError):
-    """Raised only by the pre-wire scope-currency refusals in
-    ``runtime/_civ_rx.py`` — the ``is_current`` checks that run before
-    the frame is handed to the transport (``_execute_civ_raw``'s
-    pre-send ``check_current`` sites and ``_send_civ_frame_now``'s
-    before-dispatch currency checks), plus the one refusal that may
-    land inside ``send_tracked`` itself: the transport's own
-    ``is_current`` guard raising ``CommandError`` before it writes.
+    """A CI-V command was refused before its frame was written to the wire.
 
-    A subclass of :class:`ConnectionError`, so every existing ``except
-    ConnectionError`` handler — the managed TX attempts — still catches
-    it unchanged. Only the split-mode read-modify-write
-    (``DualRxRuntimeMixin.write_relative_vfo_mode``, MOR-3743)
-    distinguishes it: that write retries solely on this subclass, which
-    proves the refused frame never reached the wire. The checks after
-    the send (ACK completion, timeouts) and every other failure behind
-    the submission — a serial write whose ``drain`` fails, for example
-    — keep the plain error: the frame may already be applied, so
-    repeating it could overwrite a concurrent client's write.
+    Raised by ``IcomCommander.send`` when not started and ``stop`` for
+    queued commands; by ``CivRuntime._send_civ_raw`` on failed transport
+    recovery; and by ``_execute_civ_raw`` / ``_send_civ_frame_now`` for
+    missing transport or pre-send session, port, observer and currency
+    refusals. This includes the transport's ``is_current`` guard raising
+    ``CommandError`` before writing inside ``send_tracked``.
+
+    It remains a :class:`ConnectionError`. Split-mode read-modify-write
+    (``DualRxRuntimeMixin.write_relative_vfo_mode``, MOR-3743) retries it
+    only when its scope also reports interference, at most three total
+    attempts with no retry delay. Commander or recovery failure alone
+    propagates on the first attempt. Post-send currency failures and
+    transport failures that may have written keep their plain types.
     """
 
 
@@ -67,6 +75,27 @@ class AuthenticationError(RigplaneError):
 
 class CommandError(RigplaneError):
     """Raised when a CI-V command fails or returns an error."""
+
+
+class CatReplyValidationError(CommandError):
+    """A CAT reply that parsed but is semantically invalid.
+
+    The radio answered with a well-formed frame whose content cannot be
+    true: an enum code outside the manual's domain, a receiver digit that
+    does not match the addressed receiver, a tone index outside the
+    profile's resolved catalog. The wire works and the radio works — this
+    one answer is unusable, so the field is marked unavailable with a
+    reason while its siblings keep publishing.
+
+    A subclass of :class:`CommandError`, so every existing ``except
+    CommandError`` handler still catches it unchanged; only readers of the
+    field-level observation contract distinguish it. It is deliberately
+    NOT raised for transport or connection failures (those are
+    ``ConnectionError``/``CatTransportError`` and must still propagate to
+    the poller's reconnect path) nor for programming/config errors
+    (missing profile spec, out-of-range write argument), which stay
+    ``CommandError`` and stay loud.
+    """
 
 
 class BackgroundSendDropped(CommandError):
@@ -79,6 +108,10 @@ class BackgroundSendDropped(CommandError):
 
 class CommandRejectedError(CommandError):
     """The radio positively refused a command (e.g. a Yaesu ``?;`` response)."""
+
+
+class CommandNotSupportedError(CommandError):
+    """Raised before any byte is sent when the profile cannot build a command."""
 
 
 class ModeReadbackError(CommandError):
@@ -99,11 +132,12 @@ class ReceiverNotSelectedError(CommandError):
     On a dual-receiver radio a command without a per-receiver address
     (no cmd29 route, no profile-declared direct selector) reaches only the
     receiver the operator has selected. Core never switches the selection
-    behind the operator's back, so a command for the other receiver --
-    or for either receiver while the selection is not yet known -- is
-    refused (MOR-3591). ``reason_code`` is the stable machine-readable
-    refusal reason carried by the WebSocket ``error`` field and the HTTP
-    error envelope.
+    behind the operator's back, so a command for a receiver that is known
+    not to be the selected one is refused (MOR-3591). While the selection
+    is merely not known yet (never established in this CI-V generation),
+    the answer is the retriable :class:`RadioNotReadyError` instead.
+    ``reason_code`` is the stable machine-readable refusal reason carried
+    by the WebSocket ``error`` field and the HTTP error envelope.
     """
 
     reason_code = "receiver_not_selected"
@@ -115,17 +149,23 @@ class TimeoutError(RigplaneError):
 
 class RadioNotReadyError(TimeoutError):
     """A command cannot be answered yet: the radio has not answered CI-V
-    since the link was established (MOR-4382 follow-up).
+    since the link was established, or it answered while its receiver
+    selection is still unknown (MOR-4382 follow-up).
 
     A ``connect()`` whose radio answers nothing keeps the link up; the
     receiver selection stays unknown and ``radio_ready`` stays False until
     the first answer. A receiver-scoped command in that window raises this
-    instead of claiming a receiver is not selected. A subclass of
-    :class:`TimeoutError`, so every existing handler keeps treating it as
-    retriable: rigctld's ``RPRT -5`` (ETIMEOUT), the web
-    ``command_timeout`` envelope, the poller's timeout backoff. Once the
-    radio has answered, a genuinely unselected receiver still raises
-    :class:`ReceiverNotSelectedError` (MOR-3591).
+    instead of claiming a receiver is not selected. The same holds once
+    the radio HAS answered but its 0x07 0xD2 selection read is still
+    unanswered (the connect tail catching up, or the bounded on-demand
+    read timing out behind a busy link): ``radio_ready`` can already be
+    True while no receiver can be addressed, and the answer stays this
+    retriable error. A subclass of :class:`TimeoutError`, so every
+    existing handler keeps treating it as retriable: rigctld's
+    ``RPRT -5`` (ETIMEOUT), the web ``command_timeout`` envelope, the
+    poller's timeout backoff. Once the selection is known and the
+    receiver is not it, the genuine :class:`ReceiverNotSelectedError`
+    (MOR-3591) is raised.
     """
 
 

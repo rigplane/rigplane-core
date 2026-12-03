@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
+from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.runtime.tx_interlock import (
     is_exact_raw_transmission_end_frame,
     send_civ_frame,
@@ -34,6 +35,8 @@ from rigplane.core.host_guard import (  # noqa: TID251
     host_header_allowed,
     same_origin_allowed,
 )
+
+from .api_contract import SCOPE_SUMMARY_PATH  # noqa: TID251
 
 if TYPE_CHECKING:
     from .server import WebServer  # noqa: TID251
@@ -688,6 +691,19 @@ async def _handle_route_webrtc_ice(
     await server._handle_webrtc_ice(writer, headers, reader)
 
 
+async def _handle_route_webrtc_close(
+    server: WebServer,
+    writer: asyncio.StreamWriter,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None,
+    reader: asyncio.StreamReader | None,
+    query: dict[str, list[str]] | None,
+) -> None:
+    """Run the gated WebRTC session close."""
+    await server._handle_webrtc_close(writer, headers, reader)
+
+
 async def _handle_route_diagnose_preview(
     server: WebServer,
     writer: asyncio.StreamWriter,
@@ -773,6 +789,10 @@ async def _handle_route_tail_get(
         await server._serve_memories(writer, query or {})
     elif path == "/api/v1/audio/analysis":
         await server._serve_audio_analysis(writer, headers)
+    elif path == "/api/v1/audio/candidates":
+        await server._serve_audio_candidates(writer, headers)
+    elif path == SCOPE_SUMMARY_PATH:
+        await server._serve_scope_summary(writer, headers, reader, query or {})
     else:  # Unreachable through the table; totality if table and code drift.
         await _server_mod._send_response(writer, 404, "Not Found", b"404 Not Found", {})
 
@@ -813,6 +833,7 @@ API_ROUTE_TABLE: Final[tuple[ApiRoute, ...]] = (
     ApiRoute(
         ("POST",), "/api/v1/transport/webrtc/ice-candidate", _handle_route_webrtc_ice
     ),
+    ApiRoute(("POST",), "/api/v1/transport/webrtc/close", _handle_route_webrtc_close),
     ApiRoute(("POST",), "/api/v1/diagnose/preview", _handle_route_diagnose_preview),
     ApiRoute(("POST",), "/api/v1/diagnose/send", _handle_route_diagnose_send),
     ApiRoute(("POST",), "/api/v1/diagnose/save", _handle_route_diagnose_save),
@@ -832,6 +853,8 @@ API_ROUTE_TABLE: Final[tuple[ApiRoute, ...]] = (
     ApiRoute(("GET", "HEAD"), "/api/v1/band-plan/layers", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/memories", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/audio/analysis", _handle_route_tail_get),
+    ApiRoute(("GET", "HEAD"), "/api/v1/audio/candidates", _handle_route_tail_get),
+    ApiRoute(("GET",), SCOPE_SUMMARY_PATH, _handle_route_tail_get),
 )
 
 
@@ -999,7 +1022,15 @@ async def dispatch_http_with_controller_gate(
         )
         return
     if controller.mode == "remote" and method in ("POST", "PUT", "PATCH", "DELETE"):
-        if path == "/api/v1/managed-transmit/command":
+        # The WebRTC close is the stop button for already-connected peers
+        # (Pro's remote-access switch-off), used while a remote peer holds
+        # control, so remote mode admits it like the managed-TX command.
+        # The api data channel never reaches it: its signalling-prefix
+        # refusal runs before this gate.
+        if path in (
+            "/api/v1/managed-transmit/command",
+            "/api/v1/transport/webrtc/close",
+        ):
             await _dispatch_http_routes(
                 server, writer, method, path, headers, reader, query
             )
@@ -1052,7 +1083,7 @@ async def dispatch_http_with_controller_gate(
                     return
                 if buffered is not None:
                     reader = buffered
-            else:
+            elif path != "/api/v1/eibi/fetch" or method != "POST":
                 raise ControllerError("controller_local_required")
             ticket = controller.credential((headers or {}).get("x-rigplane-controller"))
             with controller.bind(ticket):
@@ -1075,7 +1106,19 @@ async def dispatch_http_with_controller_gate(
     try:
         ticket = controller.capture() if key is None else controller.credential(key)
     except ControllerError as exc:
-        await server._send_json(writer, exc.status, "Forbidden", {"error": exc.code})
+        await server._send_json(
+            writer,
+            exc.status,
+            "Forbidden",
+            {
+                "error": exc.code,
+                **(
+                    {"code": ManagedTxRefusalReason.CONTROLLER_REFUSED}
+                    if path == "/api/v1/managed-transmit/command"
+                    else {}
+                ),
+            },
+        )
         return
     with controller.bind(ticket):
         await _dispatch_http_routes(
@@ -1159,6 +1202,8 @@ async def _dispatch_http_routes(
         await server._serve_memories(writer, query or {})
     elif path == "/api/v1/audio/analysis":
         await server._serve_audio_analysis(writer, headers)
+    elif path == "/api/v1/audio/candidates":
+        await server._serve_audio_candidates(writer, headers)
     elif path == "/" or path == "/index.html":
         await server._serve_static(writer, "index.html")
     elif path.startswith("/"):

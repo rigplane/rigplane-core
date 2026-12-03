@@ -159,6 +159,7 @@ Use `set_freq` directly for bands that have no `bsrCode` in capabilities.
 | Command | Params | Capability | Batch | Notes |
 |---------|--------|------------|-------|-------|
 | `set_af_level` | `level: int \| float`, `level_unit?: "normalized"`, `receiver?: int=0` | `af_level` | Yes | Untagged integers use the native 0–255 scale. Tagged levels are normalized 0.0–1.0. |
+| `audio_retry` | — (`receiver` tolerated, ignored) | `AudioRetryCapable` | No | Explicit session-wide LAN RX repair. Returns `accepted: bool`, with closed `reason` on refusal; see [Audio retry](web.md#audio-retry). Allowed in read-only mode. |
 | `set_rf_gain` | `level: int`, `receiver?: int=0` | `rf_gain` | Yes | |
 | `set_sql` | `level: int`, `receiver?: int=0` | `squelch` | Yes | Canonical. |
 | `set_squelch` | `level: int`, `receiver?: int=0` | `squelch` | Yes | Alias for `set_sql`. |
@@ -196,7 +197,7 @@ All scope commands require the `scope` capability.
 | `set_scope_rbw` | `rbw?: int=0` | `scope` | Yes | Resolution bandwidth preset. |
 | `set_scope_dual` | `dual: bool` | `scope` | Yes | `dual` is required. |
 | `set_scope_mode` | `mode: int` | `scope` | Yes | |
-| `set_scope_span` | `span: int` | `scope` | No | Refused with `unsupported_command`; use the scope subscription view (`follow: "vfo", spanHz`: full width in Hz). Direct SDK `Radio.set_scope_span` is unchanged. |
+| `set_scope_span` | `span: int` | `scope` | No | Refused with `unsupported_command` by design (span is a per-client subscription view): set it with a radio scope follow subscription (`follow: "vfo", spanHz`: full width in Hz), not with a command. `scopeControls.span` in `GET /api/v1/state` is the radio-wide last acknowledged preset index and follows within one update (MOR-4713). Direct SDK `Radio.set_scope_span` is unchanged. |
 | `set_scope_speed` | `speed: int` | `scope` | Yes | |
 | `set_scope_ref` | `ref: int` | `scope` | Yes | Reference level. |
 | `set_scope_hold` | `on: bool` | `scope` | Yes | `on` is required. |
@@ -247,6 +248,7 @@ All scope commands require the `scope` capability.
 | `set_repeater_tsql` | `on?: bool=false`, `receiver?: int=0` | `tsql` | Yes | |
 | `set_tsql_freq` | `freq: int`, `receiver?: int=0` | `tsql` | Yes | CTCSS squelch frequency. |
 | `set_repeater_shift` | `direction: int`, `receiver?: int=0` | `repeater_shift` | Yes | Repeater shift direction; see `RepeaterShiftDirection` (0=Simplex, 1=Plus, 2=Minus, 3=ARS). |
+| `set_repeater_offset` | `offset_hz: int`, `receiver?: int=0` | `repeater_offset` | Yes | Duplex offset magnitude in Hz; must be a non-negative multiple of 100 (MOR-3624). |
 | `set_ref_adjust` | `value: int` | — | Yes | Reference frequency adjustment. |
 | `set_civ_transceive` | `on: bool` | — | Yes | CI-V transceive mode. `on` is required. |
 | `set_tuning_step` | `step: int` | — | Yes | Tuning step in Hz. |
@@ -265,7 +267,7 @@ the memory protocol reject these commands.
 | `memory_write` | — | MemoryCapable | Yes | Write current VFO state to the active memory channel. |
 | `memory_to_vfo` | `channel: int` (1–101) | MemoryCapable | Yes | Recall channel to VFO. |
 | `memory_clear` | `channel: int`, `group: int` (required on the group/band-addressed radios IC-705/IC-9700; 0 on the channel-only radios) | MemoryCapable | Yes | Clear a memory channel in the profile's declared form (`1A 00` + address + `FF` on IC-705/IC-9700/IC-7300/IC-7300MK2; the legacy `0x0B` + channel on IC-7610). Refused with the stable error `memory_write_unverified` (HTTP 409 / WebSocket `error` field) unless the profile's `[memory]` section declares a verified `write_layout` (MOR-3644; IC-705, IC-9700, IC-7300, IC-7300MK2 and IC-7610 today). |
-| `set_memory_contents` | `MemoryChannel` fields (incl. `group` -- required on the group/band-addressed radios -- `duplex`, `tone_centihz`, `tsql_centihz`) | MemoryCapable | Yes | Write memory fields; params must match the `MemoryChannel` dataclass, and the record is built from the profile's `[memory].write_layout` field table -- the address form, offsets, tone encoding and name width are the profile's own. Refused with the stable error `memory_write_unverified` (HTTP 409 / WebSocket `error` field) unless a verified layout is declared (MOR-3644; IC-705, IC-9700, IC-7300, IC-7300MK2 and IC-7610 today). |
+| `set_memory_contents` | `MemoryChannel` fields (incl. `group` -- required on the group/band-addressed radios -- `duplex`, `tone_centihz`, `tsql_centihz`, and on the IC-705/IC-9700 layouts `duplex_offset_hz`, `dtcs_code`, `dtcs_polarity` (MOR-3648)) | MemoryCapable | Yes | Write memory fields; params must match the `MemoryChannel` dataclass, and the record is built from the profile's `[memory].write_layout` field table -- the address form, offsets, tone encoding and name width are the profile's own. `duplex_offset_hz` is a non-negative multiple of 100 (the 10 MHz digit only where the profile declares it), `dtcs_code` three octal digits (unset writes the radio's default 023), `dtcs_polarity` the polarity byte (0 = the radio's default "NN"); a value the layout has no field for is refused, not silently dropped. Refused with the stable error `memory_write_unverified` (HTTP 409 / WebSocket `error` field) unless a verified layout is declared (MOR-3644; IC-705, IC-9700, IC-7300, IC-7300MK2 and IC-7610 today). |
 | `set_bsr` | `BandStackRegister` fields | MemoryCapable | Yes | Write Band Stack Register; params must match the `BandStackRegister` dataclass. |
 
 ---

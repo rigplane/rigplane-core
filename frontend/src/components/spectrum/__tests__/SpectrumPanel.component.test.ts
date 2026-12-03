@@ -10,6 +10,10 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * MOR-4534: every grant fed here is a document the real handler produced —
  * tests/fixtures/scope-control/replies.json, replayed by
  * tests/web/test_scope_reply_fixture.py::test_reply_fixture_is_what_the_real_handler_sends.
+ * MOR-4452: the SCROLL-C span-preset frames are the exact /api/v1/scope wire
+ * documents the real journey produced from the trimmed hardware wave —
+ * tests/fixtures/scope-scroll-c/*.bin, replayed by
+ * tests/test_scroll_c_span_preset_wire_mor4452.py::test_trimmed_scroll_c_wave_streams_the_span_preset_window.
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
@@ -18,7 +22,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import * as svelteClient from 'svelte/internal/client';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { scopeWire, audioScopeGoldenNames, loadAudioScopeGolden, loadScopeReply } from '../../../lib/runtime/__tests__/scope-wire-fixture';
+import { scopeWire, audioScopeGoldenNames, loadAudioScopeGolden, loadScopeReply, loadScrollCScopeGolden } from '../../../lib/runtime/__tests__/scope-wire-fixture';
 import { EMPTY_SCOPE_PASSBAND_DISPLAY, projectScopePassbandDisplay,
   type ScopePassbandDisplay, type ScopePassbandDisplayInput, type ScopePassbandDiagnostics } from '$lib/runtime/adapters/scope-passband-display';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
@@ -1072,6 +1076,31 @@ describe('SpectrumPanel component', () => {
     expect(target.querySelector<HTMLButtonElement>('[title="Increase span"]')!.disabled).toBe(false);
   });
 
+  // MOR-4452: at the ±50 kHz preset the server grants the preset's 100 kHz
+  // window in SCROLL-C too — the radio's raw sweep extent (±49.25 kHz) never
+  // reaches the wire. The frames replayed here are the exact wire documents
+  // the real /api/v1/scope journey produced from that trimmed hardware wave
+  // (tests/test_scroll_c_span_preset_wire_mor4452.py::
+  // test_trimmed_scroll_c_wave_streams_the_span_preset_window, per-profile
+  // goldens in tests/fixtures/scope-scroll-c/), so the SPAN readout and the
+  // edge legends name the preset, not the trimmed extent.
+  it.each(['IC-705', 'IC-7300'])('reads ±50k at the span preset in SCROLL-C on %s (MOR-4452)', async (model) => {
+    runtimeHarness.state.currentCaps = validateCapabilities({ ...IC7300_CAPABILITIES, ...spanCapabilities, model });
+    authorityHarness.state.current = authority({ frequencyHz: 14_050_000, scopeControls: testScopeControls(2, 4) });
+    const target = mountPanel();
+    const { buffer, expected } = loadScrollCScopeGolden(model === 'IC-705' ? 'ic705' : 'ic7300');
+    expect([expected.view_start_hz, expected.view_end_hz]).toEqual([14_000_000, 14_100_000]);
+    scopeControllerHarness.stream('hardware').setMode(2);
+    harnessChannels.scope ??= makeFakeScopeChannel();
+    harnessChannels.scope.fire(new Uint8Array(buffer));
+    flushSync();
+    await flushWaterfallPaint();
+    expect(mockRuntime.scope.spanControl!.spanHz).toBe(100_000);
+    expect(target.querySelector('[title="Scope span"] .toolbar-value')?.textContent).toBe('±50k');
+    expect(target.querySelector('.span-left')!.textContent).toContain('14.000');
+    expect(target.querySelector('.span-right')!.textContent).toContain('14.100');
+  });
+
   it('keeps trace controls absent in an ordinary build', () => {
     const target = mountPanel();
     expect(target.querySelector('[aria-label="Scope render trace"]')).toBeNull();
@@ -1307,8 +1336,7 @@ describe('SpectrumPanel component', () => {
   it('places the carrier proportionally when a band preset is centered away from the VFO', async () => {
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
     const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
-    const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true }));
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click();
     flushSync(); await flushWaterfallPaint();
     const request = JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
     expect(request.view.endHz - request.view.startHz).toBeGreaterThan(100_000);
@@ -1349,8 +1377,7 @@ describe('SpectrumPanel component', () => {
     authorityHarness.state.current = authority({ frequencyHz: 14_050_250 });
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
     const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
-    const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true }));
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click();
     flushSync(); await flushWaterfallPaint();
     const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
     expect(read().view).toEqual({ startHz: 14_000_000, endHz: 14_350_000 });
@@ -1362,8 +1389,34 @@ describe('SpectrumPanel component', () => {
     expect(read().view).toEqual({ follow: 'vfo', spanHz: 100_000 });
   });
 
+  it('switches the radio back to CTR when the lit band key returns a pinned preset to follow in a radio-owned window (MOR-4386 review P1)', async () => {
+    radio.current = structuredClone(IC7300_STATE);
+    expect(setCapabilities(structuredClone(IC7300_CAPABILITIES))).toBe(true);
+    runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
+    // The radio owns the window (FIX on the IC-7610): the observed readback
+    // says so, as the frame does.
+    authorityHarness.state.current = authority({ frequencyHz: 14_050_250, scopeControls: testScopeControls(1) });
+    const target = mountPanel(); emitFrame({ mode: 1 }); await flushWaterfallPaint();
+    const bandKey = () => target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!;
+    bandKey().click(); flushSync(); await flushWaterfallPaint();
+    expect(bandKey().getAttribute('aria-pressed')).toBe('true');
+    // Pressing the lit key again returns the preset to follow: the panel
+    // must hand the window back through the existing scope-controls CTR
+    // path (the same intent as the out-of-range overlay's CTR button).
+    scopeCommandHarness.dispatch.mockClear();
+    bandKey().click(); flushSync(); await flushWaterfallPaint();
+    expect(scopeCommandHarness.dispatch).toHaveBeenCalledExactlyOnceWith({
+      name: 'set_scope_mode', params: { mode: 0 },
+    });
+    expect(bandKey().getAttribute('aria-pressed')).toBe('false');
+    expect(JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!).view)
+      .toEqual({ follow: 'vfo', spanHz: 100_000 });
+  });
+
   it('crops a FIX zoom client-side while the subscription stays a follow view', async () => {
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
+    // The radio is in FIX: the observed readback says so, as the frame does.
+    authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
     const target = mountPanel(); emitFrame({ mode: 1 });
     await flushWaterfallPaint();
     const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
@@ -1376,6 +1429,37 @@ describe('SpectrumPanel component', () => {
     expect(spectrumRendererHarness.lastOptions).toMatchObject({ centerHz: 14_050_250, spanHz: 50_000, sampleSpanHz: 100_000 });
   });
 
+  it('keeps the FIX crop through a stream-mode dropout while the readback still says FIX (MOR-4214)', async () => {
+    runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
+    authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
+    refreshSpectrumAuthority();
+    const target = mountPanel(); emitFrame({ mode: 1 });
+    await flushWaterfallPaint();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click();
+    flushSync(); await flushWaterfallPaint();
+    // The FIX crop is displayed: half the 100 kHz fixed window.
+    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 50_000, sampleSpanHz: 100_000 });
+    // A reconnect drops the stream's context mode (ScopeStream.clearMode)
+    // while the OBSERVED radio mode stays FIX. Frames keep flowing with the
+    // fixed window, so the dropout is visible only in the mode: with
+    // `fixed` keyed on the frame mode the panel read this moment as "back
+    // in CENTER", wiped the crop (the MOR-4392 clearing branch) and
+    // repainted the follow window from the CENTER zoom's leftover requested
+    // width — merge-group run 44770631929 failed exactly there. The new
+    // frame below is delivered WITHOUT setMode, as after a reconnect.
+    scopeControllerHarness.stream('hardware').clearMode();
+    harnessChannels.scope!.fire(encodeScopeWire({ startFreq: 14_000_000, endFreq: 14_100_000 }));
+    flushSync(); await flushWaterfallPaint();
+    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 50_000, sampleSpanHz: 100_000 });
+    // The readback is the evidence: a genuine CTR return (readback 0)
+    // still clears the leftover crop at once (MOR-4392 semantics).
+    authorityHarness.state.current = authority({ scopeControls: testScopeControls(0) });
+    scopeControllerHarness.stream('hardware').setMode(0);
+    refreshSpectrumAuthority();
+    flushSync(); await flushWaterfallPaint();
+    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 100_000 });
+  });
+
   it('hatches the uncovered requested margin of a band preset with a typed reason', async () => {
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
     authorityHarness.state.current = authority({ frequencyHz: 14_050_250 });
@@ -1383,8 +1467,7 @@ describe('SpectrumPanel component', () => {
     // CENTER: a pinned band preset wider than the delivered coverage keeps
     // the hatch for the margin the frames do not cover.
     emitFrame();
-    const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true }));
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click();
     flushSync(); await flushWaterfallPaint();
     const hatches = target.querySelectorAll<HTMLElement>('.scope-hatch');
     expect(hatches).toHaveLength(1);
@@ -1535,7 +1618,7 @@ describe('SpectrumPanel component', () => {
     const fields: { [K in keyof ScopePassbandDiagnostics]: true } = {
       tuneVisible: true, confirmed: true, freqHz: true, viewStartHz: true, viewEndHz: true,
       inView: true, proportional: true, mode: true, widthHz: true, shiftHz: true,
-      tuple: true, tupleState: true, tupleReason: true, tupleStale: true, passbandHz: true,
+      tuple: true, tupleState: true, tupleFrameMode: true, tupleReason: true, tupleStale: true, passbandHz: true,
       spanPositive: true, overlay: true,
     };
     expect(Object.keys(doc).sort()).toEqual(Object.keys(fields).sort());
@@ -1568,8 +1651,7 @@ describe('SpectrumPanel component', () => {
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
     const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
     target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click(); flushSync();
-    const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true })); flushSync();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click(); flushSync();
     const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
     const preset = read().view;
     target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click(); flushSync();
@@ -1579,10 +1661,12 @@ describe('SpectrumPanel component', () => {
   it('preserves an absolute preset subscription through a FIX crop and tuning', async () => {
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
     const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
-    const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true })); flushSync();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click(); flushSync();
     const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
     const preset = read().view;
+    // The radio switches to FIX: readback and frame agree.
+    authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
+    refreshSpectrumAuthority(); flushSync();
     emitFrame({ mode: 1, startFreq: preset.startHz, endFreq: preset.endHz });
     await flushWaterfallPaint();
     target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click(); flushSync();
@@ -1750,7 +1834,9 @@ describe('SpectrumPanel component', () => {
     // radio delivers a 50 kHz window. The follow width zooms out to 100 kHz
     // while the grant below still carries the old 100 kHz coverage, so only
     // the observed span can hatch the undelivered margins.
-    authorityHarness.state.current = authority({ frequencyHz: 14_050_000, scopeControls: testScopeControls(2, 3) });
+    // The frames below are CENTER frames (mode 0), so the readback says
+    // CENTER too (mode 0, span index 3).
+    authorityHarness.state.current = authority({ frequencyHz: 14_050_000, scopeControls: testScopeControls(0, 3) });
     const target = mountPanel();
     emitFrame({ startFreq: 14_025_000, endFreq: 14_075_000 }); await flushWaterfallPaint();
     target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-out"]')!.click(); flushSync();
@@ -2059,6 +2145,10 @@ describe('SpectrumPanel component', () => {
     target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click(); flushSync();
     // The 50 kHz requested width left over from the CENTER zoom must not
     // leak into FIX: marker, passband and viewport use the fixed window.
+    // The radio then moves to FIX: the readback follows, then the frame.
+    authorityHarness.state.current = authority({ frequencyHz: 14_025_000, mode: 'LSB', filterWidthHz: 3_000,
+      filterWidthDisplay: { state: 'known', hz: 3_000, stale: false }, scopeControls: testScopeControls(1) });
+    refreshSpectrumAuthority(); flushSync();
     emitFrame({ mode: 1 }); flushSync(); await flushWaterfallPaint();
     expect(target.querySelector<HTMLElement>('.waterfall-content .tune-line')!.style.left).toBe('25%');
     expect(spectrumRendererHarness.lastOptions).toMatchObject({
@@ -2110,7 +2200,7 @@ describe('SpectrumPanel component', () => {
     radio.current = structuredClone(IC7300_STATE);
     expect(setCapabilities(structuredClone(IC7300_CAPABILITIES))).toBe(true);
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
-    authorityHarness.state.current = authority({ frequencyHz: 14_050_000 });
+    authorityHarness.state.current = authority({ frequencyHz: 14_050_000, scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1 }); await flushWaterfallPaint();
     expect(target.querySelector('[data-testid="zoom-fixed-hint"]')).toBeNull();
@@ -2194,7 +2284,7 @@ describe('SpectrumPanel component', () => {
 
   it('clips a FIX zoom-out to the fixed window instead of hatching beyond it (MOR-4392)', async () => {
     runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
-    authorityHarness.state.current = authority({ frequencyHz: 14_050_000 });
+    authorityHarness.state.current = authority({ frequencyHz: 14_050_000, scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1 }); await flushWaterfallPaint();
     const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
@@ -2451,6 +2541,40 @@ describe('SpectrumPanel component', () => {
     expect(spectrumPanelSource).not.toContain('resolveFilterModeConfig');
     expect(spectrumPanelSource).not.toContain('tuneBy');
     expect(spectrumPanelSource).not.toContain('getDragInterval');
+  });
+});
+
+describe('SpectrumPanel no-source overlay precedence (MOR-4798)', () => {
+  beforeEach(() => {
+    runtimeHarness.state.currentCaps = Object.freeze({ scope: false });
+  });
+
+  it('clears the no-source note when live frames arrive without a capability update', () => {
+    const target = mountPanel();
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).not.toBeNull();
+
+    emitFrame();
+
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).toBeNull();
+    expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+  });
+
+  it.each(['transmitting', 'hidden'] as const)('prioritizes %s over no source until live frames return', (state) => {
+    if (state === 'transmitting') txHarness.emitServerSnapshot({ observedPtt: 'on' });
+    else runtimeHarness.state.currentRadioHealth = {
+      serverReachable: true, radioLink: 'connected', readiness: 'ready', likelyCause: 'unknown',
+      sinceMs: 0, lastError: null, scopeHidden: true,
+    };
+    const target = mountPanel();
+    const selector = state === 'transmitting' ? '[data-testid="scope-tx-overlay"]' : '[data-testid="scope-hidden-overlay"]';
+    expect(target.querySelector(selector)).not.toBeNull();
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).toBeNull();
+
+    emitFrame();
+
+    expect(target.querySelector(selector)).toBeNull();
+    expect(target.querySelector('[data-testid="scope-no-source-overlay"]')).toBeNull();
+    expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
   });
 });
 
@@ -2712,7 +2836,7 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
     expect(spectrumPanelSource.match(/getVfoHandlers\(\)/g)).toHaveLength(1);
     expect(spectrumPanelSource.match(/getFilterHandlers\(\)/g)).toHaveLength(1);
     expect(spectrumPanelSource).toContain('toSpectrumAuthority(runtime.state, runtime.caps)');
-    expect(spectrumPanelSource).toContain('let scopeMode = $derived(frameScopeMode)');
+    expect(spectrumPanelSource).toContain('let scopeMode = $derived(scopeControlsMode ?? frameScopeMode)');
     expect(spectrumPanelSource).not.toContain('function toSpectrumAuthority');
     expect(spectrumPanelSource).not.toContain('function snapSpectrumFilterWidth');
   });
@@ -2938,7 +3062,7 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
   });
 
   it('normalizes fixed-frame resize X around the captured carrier rather than sample center', () => {
-    authorityHarness.state.current = authority({ frequencyHz: 14_025_000 });
+    authorityHarness.state.current = authority({ frequencyHz: 14_025_000, scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1 });
     const { waterfall } = prepareGeometry(target);
@@ -3138,7 +3262,7 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
   });
 
   it('hides confirmed carrier/passband when Observation is outside fixed sample edges', async () => {
-    authorityHarness.state.current = authority({ frequencyHz: 14_200_000 });
+    authorityHarness.state.current = authority({ frequencyHz: 14_200_000, scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1 });
     expect(target.querySelector('.tune-line')).toBeNull();
@@ -3147,17 +3271,40 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
     expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 100_000, sampleSpanHz: 100_000, showTuneIndicator: false, tuneHz: 0, passbandHz: 0 });
   });
 
-  it('keeps frame mode and pixel geometry authoritative over canonical scope-control metadata', async () => {
+  // MOR-4214: the radio-owned window follows the OBSERVED scope-control
+  // readback; the frame's context mode is only the fallback while the
+  // readback is unobserved (it reads 0 through a reconnect while the radio is
+  // still in FIX). Pixel geometry stays the frame's own.
+  it('keeps the observed scope-control mode authoritative over the frame mode, pixels from the frame', async () => {
     authorityHarness.state.current = authority({
       frequencyHz: 14_025_000,
       scopeControls: testScopeControls(3),
     });
     const target = mountPanel();
     emitFrame({ mode: 0 });
-    expect(target.querySelector<HTMLElement>('.tune-line')?.style.left).toBe('50%');
+    // Readback S-F (3) is a radio-owned window: the marker is proportional
+    // in the 14.000-14.100 frame window, not centred.
+    expect(target.querySelector<HTMLElement>('.tune-line')?.style.left).toBe('25%');
     await vi.waitFor(() => expect(spectrumRendererHarness.render).toHaveBeenCalled());
-    expect(spectrumRendererHarness.lastOptions.scopeMode).toBe(0);
+    // A radio-owned window is drawn proportionally: the renderer is told mode 1.
+    expect(spectrumRendererHarness.lastOptions.scopeMode).toBe(1);
     expect(spectrumRendererHarness.render.mock.calls.at(-1)?.[1]).toHaveLength(475);
+  });
+
+  it('falls back to the frame mode while the scope-control readback is unobserved', async () => {
+    const unobserved: ScopeControlsViewModel = {
+      ...testScopeControls(0),
+      mode: Object.freeze({
+        reading: Object.freeze({ status: 'unknown' as const }),
+        availability: Object.freeze({ structural: true, operational: true }),
+      }) as ScopeControlsViewModel['mode'],
+    };
+    authorityHarness.state.current = authority({ frequencyHz: 14_025_000, scopeControls: unobserved });
+    const target = mountPanel();
+    emitFrame({ mode: 1 });
+    expect(target.querySelector<HTMLElement>('.tune-line')?.style.left).toBe('25%');
+    await vi.waitFor(() => expect(spectrumRendererHarness.render).toHaveBeenCalled());
+    expect(spectrumRendererHarness.lastOptions.scopeMode).toBe(1);
   });
 
   it.each([
@@ -3181,7 +3328,7 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
   });
 
   it('rejects fixed resize capture when confirmed frequency is outside the sample plane', () => {
-    authorityHarness.state.current = authority({ frequencyHz: 14_200_000 });
+    authorityHarness.state.current = authority({ frequencyHz: 14_200_000, scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1 });
     expect(target.querySelector('.passband-resize-zone')).toBeNull();
@@ -3721,6 +3868,32 @@ describe('SDR scope source routing (MOR-3158)', () => {
   });
 });
 
+it('hides the unmanaged passband during frame silence even with current radio controls', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+  try {
+    authorityHarness.state.current = authority();
+    const target = mountPanel();
+    const overlay = () => target.querySelector('.passband-overlay');
+    emitFrame();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(overlay()).not.toBeNull();
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    flushSync();
+    expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+    expect(overlay()).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
+
+    emitFrame({ sequence: 2 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+    expect(overlay()).not.toBeNull();
+    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+  } finally { vi.useRealTimers(); }
+});
+
 describe('managed scope projection (MOR-2367)', () => {
   // MOR-4270: the managed region carries the passband display; frames and
   // geometry come from the shared stream (emitFrame drives the fake
@@ -3775,7 +3948,7 @@ describe('managed scope projection (MOR-2367)', () => {
     window.matchMedia = vi.fn().mockReturnValue({ matches: true, addEventListener: noop, removeEventListener: noop });
     const presets = await import('$lib/runtime/scope-presets');
     const spy = vi.spyOn(presets, 'scopePresets').mockReturnValue([
-      { kind: 'cw', label: 'CW segment', view: { startHz: 14_000_000, endHz: 14_040_000 } },
+      { kind: 'band', label: 'CW segment', view: { startHz: 14_000_000, endHz: 14_040_000 } },
     ]);
     try {
       const current = passband();
@@ -3784,9 +3957,10 @@ describe('managed scope projection (MOR-2367)', () => {
       // MOR-4387: in CENTER scope a pin retires as soon as the confirmed VFO
       // leaves it, so a preset excluding the carrier is a FIX-scope scenario
       // (the radio owns the fixed window there).
+      authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
+      refreshSpectrumAuthority(); flushSync();
       emitFrame({ mode: 1 });
-      const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-      select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true }));
+      target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click();
       flushSync(); await flushWaterfallPaint();
       const { renderSpectrum } = await vi.importActual<typeof import('$lib/renderers/spectrum-renderer')>('$lib/renderers/spectrum-renderer');
       const fills: string[] = [];
@@ -3818,6 +3992,101 @@ describe('managed scope projection (MOR-2367)', () => {
     flushSync();
     emitFrame({ pixels });
   }
+
+  it.each((['scope only', 'all CI-V'] as const).flatMap(leg =>
+    [500, 2_200, 2_800].map(gap => [leg, gap] as const)))(
+    'holds the panorama during a %s gap of %i ms', async (leg, gap) => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+      const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
+      try {
+        const receiver = leg === 'all CI-V' ? 1 : 0;
+        authorityHarness.state.current = authority({ receiver });
+        const { target, props } = managed(projection());
+        emitFrame({ receiver, sequence: 2, pixels: new Uint8Array([80, 81]) });
+        await vi.advanceTimersByTimeAsync(1);
+        const trace = target.querySelector('.spectrum-area canvas');
+        const history = target.querySelector<HTMLElement>('.waterfall-history')!;
+        expect(trace).not.toBeNull();
+        expect(target.querySelector('.passband-overlay')).not.toBeNull();
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(80);
+
+        if (leg === 'all CI-V') {
+          props.set('projection', projection('stale'));
+          authorityHarness.state.current = null;
+          refreshSpectrumAuthority();
+        }
+        await vi.advanceTimersByTimeAsync(gap - 1);
+        flushSync();
+        expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+        expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+        expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
+        expect(history.style.visibility).toBe('visible');
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(target.querySelector('.passband-overlay')).toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
+
+        const { spectrum, waterfall } = prepareGeometry(target);
+        pointer(spectrum, 'pointerdown', 80, 100);
+        pointer(spectrum, 'pointerup', 80, 100);
+        pointer(spectrum, 'pointerdown', 81, 100);
+        pointer(spectrum, 'pointermove', 81, 140);
+        pointer(spectrum, 'pointerup', 81, 140);
+        const canvas = waterfall.querySelector('canvas')!;
+        pointer(canvas, 'pointerdown', 82, 150);
+        pointer(canvas, 'pointerup', 82, 150);
+        pointer(canvas, 'pointerdown', 84, 150);
+        expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+
+        props.set('projection', projection());
+        authorityHarness.state.current = authority({ receiver });
+        refreshSpectrumAuthority();
+        emitFrame({ receiver, sequence: 3, pixels: new Uint8Array([88, 89]) });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+        expect(target.querySelector('.spectrum-area canvas')).toBe(trace);
+        expect(history.style.visibility).toBe('visible');
+        expect(push).toHaveBeenCalledTimes(2);
+        expect(target.querySelector('.passband-overlay')).not.toBeNull();
+        expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
+        expect(push.mock.lastCall?.[0][0]).toBe(88);
+        expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(88);
+        pointer(canvas, 'pointerup', 84, 150);
+        expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+        pointer(spectrum, 'pointerdown', 83, 160);
+        pointer(spectrum, 'pointerup', 83, 160);
+        expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledOnce();
+      } finally { push.mockRestore(); vi.useRealTimers(); }
+    },
+  );
+
+  it.each(['3.5 s of silence', 'a new scope session'] as const)('clears held pixels after %s', async boundary => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    const clear = vi.spyOn(WaterfallRenderer.prototype, 'clear');
+    const draw = vi.spyOn(WaterfallRenderer.prototype, 'draw');
+    try {
+      const { target } = managed(projection());
+      await vi.advanceTimersByTimeAsync(500);
+      flushSync();
+      expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      const waitingDraws = draw.mock.calls.length;
+      if (boundary === 'a new scope session') {
+        const channel = harnessChannels.scope!;
+        channel.sessionEpoch += 1;
+        channel.setState('connected');
+      } else await vi.advanceTimersByTimeAsync(3_000);
+      flushSync();
+      expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+      expect(target.querySelector('.spectrum-area canvas')).toBeNull();
+      expect(target.querySelector<HTMLElement>('.waterfall-history')?.style.visibility).toBe('hidden');
+      expect(target.querySelector('.scope-disconnected-overlay')).not.toBeNull();
+      expect(clear).toHaveBeenCalledOnce();
+      if (boundary === '3.5 s of silence') expect(draw).toHaveBeenCalledTimes(waitingDraws);
+    } finally { draw.mockRestore(); clear.mockRestore(); vi.useRealTimers(); }
+  });
+
   function cleared(target: HTMLElement) {
     // The static CENTER tune-line is deliberately NOT in this list: it is
     // reference-only and survives projection/demand gaps per call-site
@@ -3826,6 +4095,17 @@ describe('managed scope projection (MOR-2367)', () => {
       expect(target.querySelector(selector), selector).toBeNull();
     }
   }
+
+  it('reports the displayed tuple frame mode and clears it when the tuple retires', () => {
+    const { target, props } = managed(projection('current', 1));
+    flushSync();
+    const read = () => JSON.parse(target.querySelector('.spectrum-panel')!
+      .getAttribute('data-passband-gates')!) as ScopePassbandDiagnostics;
+    expect(read().tupleFrameMode).toBe(1);
+    props.set('projection', projection('unknown'));
+    flushSync();
+    expect(read().tupleFrameMode).toBeNull();
+  });
 
   it.each(['managed', 'raw'] as const)('shows captured OOR edges and CTR action on the %s path, then recovers', (path) => {
     radio.current = structuredClone(IC7300_STATE);
@@ -5089,7 +5369,7 @@ describe('drag-to-tune live preview (MOR-4256)', () => {
     try {
       // Confirmed frequency sits OUTSIDE the fixed 14.000-14.100 window:
       // no marker at rest.
-      authorityHarness.state.current = authority({ frequencyHz: 14_200_000 });
+      authorityHarness.state.current = authority({ frequencyHz: 14_200_000, scopeControls: testScopeControls(1) });
       const target = mountPanel();
       emitFrame({ mode: 1 });
       const { spectrum } = prepareGeometry(target);
@@ -5118,7 +5398,7 @@ describe('drag-to-tune live preview (MOR-4256)', () => {
   it('moves the FIX-mode tune marker and passband with the preview and leaves the panorama parked', async () => {
     const restore = stubReducedMotion();
     try {
-      authorityHarness.state.current = authority({ frequencyHz: 14_050_000 });
+      authorityHarness.state.current = authority({ frequencyHz: 14_050_000, scopeControls: testScopeControls(1) });
       const target = mountPanel();
       emitFrame({ mode: 1 });
       const { spectrum } = prepareGeometry(target);
@@ -5457,7 +5737,7 @@ describe('center panorama motion (MOR-2464)', () => {
   });
 
   it('keeps the FIX marker proportional with no panorama shift', async () => {
-    authorityHarness.state.current = authority({ frequencyHz: 14_025_000 });
+    authorityHarness.state.current = authority({ frequencyHz: 14_025_000, scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1 });
     expect(target.querySelector<HTMLElement>('.tune-line')!.style.left).toBe('25%');
@@ -5656,6 +5936,7 @@ describe('center panorama motion (MOR-2464)', () => {
     });
 
     it('drops the displayed burst reactively when a paced flush emits an already-failed lifecycle', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
       const emitted: { status: string }[] = [];
       const acc = createTuningAccumulator({
         emit: () => {
@@ -5665,22 +5946,23 @@ describe('center panorama motion (MOR-2464)', () => {
         },
         paceMs: 500, quietWindowMs: 4_000, visualHoldMs: 5_000,
       });
-      mountPanorama(panoramaProjection());
-      acc.step(0, 14_050_000, 14_051_000, 1);
-      acc.step(0, 14_050_000, 14_051_000, 1);
-      // Two rapid steps: the component chases the paced-unsent +2_000
-      // target through the real publication map (glide completes well
-      // inside the 500ms pace window).
-      await vi.waitFor(() => expect(recordedShifts().at(-1)).toBe(2_000), { timeout: 2_000 });
-      // The paced flush emits a lifecycle that is ALREADY terminal. The
-      // map must change so the panel's $derived re-reads it and falls back
-      // to the confirmed frequency — a shallow in-place mutation of the
-      // old record would leave the stale target painted.
-      await vi.waitFor(() => {
+      try {
+        const { target } = mountPanorama(panoramaProjection());
+        acc.step(0, 14_050_000, 14_051_000, 1);
+        acc.step(0, 14_050_000, 14_051_000, 1);
+        await vi.advanceTimersByTimeAsync(250);
+        expect(emitted).toHaveLength(1);
+        expect(recordedShifts().at(-1)).toBe(2_000);
+        // Keep the scope live while the paced command fails and the glide settles.
+        emitFrame();
+        await vi.advanceTimersByTimeAsync(400);
         expect(emitted).toHaveLength(2);
+        expect(target.querySelector('.scope-waiting-dot')).toBeNull();
         expect(recordedShifts().at(-1)).toBe(0);
-      });
-      acc.cancel();
+      } finally {
+        acc.cancel();
+        vi.useRealTimers();
+      }
     });
 
     it('ignores a burst target scoped to the other receiver', async () => {
@@ -5847,6 +6129,8 @@ describe('SpectrumPanel band-plan region wiring (MOR-3631)', () => {
       return { ok: false, status: 404 } as Response;
     }));
 
+    // FIX frames: the observed readback says FIX too.
+    authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1, ...VIEW });
 
@@ -5890,6 +6174,8 @@ describe('SpectrumPanel band-plan region wiring (MOR-3631)', () => {
       return ok({ segments: [], plansLoaded: false });
     }));
 
+    // FIX frames: the observed readback says FIX too.
+    authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
     const target = mountPanel();
     emitFrame({ mode: 1, ...VIEW });
     await vi.waitFor(() => {
@@ -5920,6 +6206,7 @@ describe('SpectrumPanel band-plan region wiring (MOR-3631)', () => {
         }
         return { ok: false, status: 404 } as Response;
       }));
+      authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
       const target = mountPanel({ hideToolbar: true });
       emitFrame({ mode: 1, ...SIXTY_M });
       expect(target.querySelector('.layer-toggle-btn')).toBeNull();
@@ -6082,7 +6369,13 @@ describe('golden wire through actual WebSocket transport (MOR-4270)', () => {
       expect([...audioState.pixels]).toEqual([1, 127, 254]);
       expect(audioState.bandwidth).toBe(3_000);
       expect(audioState.filterWidth).toBe(2_400);
-      expect(noopCanvas.fillText).toHaveBeenCalledWith('0', 400, 197);
+      // MOR-4604: the audio axis labels the drawn passband mapping — '0' sits
+      // at the trapezoid's left edge (width 800, height 200, 2400/3600 filter
+      // ratio: bl = 400 − (360 − 58.1)·0.5 − 58.1 ≈ 190.95), no longer at the
+      // canvas centre of the old 48 kHz scale.
+      const zeroLabel = (noopCanvas.fillText as Mock).mock.calls.find((call: unknown[]) => call[0] === '0');
+      expect(zeroLabel?.[1]).toBeCloseTo(190.95, 6);
+      expect(zeroLabel?.[2]).toBe(197);
       runtimeHarness.state.currentCaps = { ...runtimeHarness.state.currentCaps as typeof IC7300_CAPABILITIES, scopeSource: 'audio_fft' };
       const centralAudio = mountPanel();
       expect(centralAudio.querySelector('.audio-source-label')).not.toBeNull();
@@ -6116,11 +6409,10 @@ describe('review corrections for requested View and sample retirement', () => {
 
   async function selectView(view: { startHz: number; endHz: number }, frequencyHz = 14_050_000, frameMode = 0) {
     const presets = await import('$lib/runtime/scope-presets');
-    const spy = vi.spyOn(presets, 'scopePresets').mockReturnValue([{ kind: 'cw', label: 'Requested segment', view }]);
-    authorityHarness.state.current = authority({ frequencyHz });
+    const spy = vi.spyOn(presets, 'scopePresets').mockReturnValue([{ kind: 'band', label: 'Requested segment', view }]);
+    authorityHarness.state.current = authority({ frequencyHz, scopeControls: testScopeControls(frameMode) });
     const target = mountPanel(); emitFrame({ pixels: new Uint8Array(100).fill(80), mode: frameMode }); await flushWaterfallPaint();
-    const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-    select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true }));
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click();
     flushSync(); await flushWaterfallPaint();
     return { target, restore: () => spy.mockRestore() };
   }
@@ -6153,10 +6445,18 @@ describe('review corrections for requested View and sample retirement', () => {
     } finally { restore(); }
   });
 
+  it('labels the CENTER axis strip with real frequencies, same format as FIX (MOR-4482)', async () => {
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    const centre = [...target.querySelectorAll('.freq-axis .tick')].map(node => node.textContent);
+    expect(centre).toEqual(['14.000', '14.025', '14.050', '14.075', '14.100']);
+    expect(target.querySelector('.freq-axis')!.textContent).not.toMatch(/[+-]\d+k/);
+  });
+
   it('pairs both zoom legends with the displayed span and click coordinates', async () => {
     const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
     target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click(); flushSync(); await flushWaterfallPaint();
-    expect([...target.querySelectorAll('.freq-axis .tick')].map(node => node.textContent)).toEqual(['-25k', '-13k', '0', '+13k', '+25k']);
+    // CENTER shows real frequencies like FIX (MOR-4482); the in-plot legends keep offsets.
+    expect([...target.querySelectorAll('.freq-axis .tick')].map(node => node.textContent)).toEqual(['14.025', '14.037', '14.050', '14.063', '14.075']);
     expect(target.querySelector('.span-left')!.textContent).toBe('-25 kHz');
     expect(target.querySelector('.span-right')!.textContent).toBe('+25 kHz');
     const { spectrum } = prepareGeometry(target); pointer(spectrum, 'pointerdown', 201, 150); pointer(spectrum, 'pointerup', 201, 150);
@@ -6256,14 +6556,13 @@ describe('review corrections for requested View and sample retirement', () => {
 
   it('retires resize capture if a same-edge preset changes the displayed carrier position', async () => {
     const presets = await import('$lib/runtime/scope-presets');
-    const spy = vi.spyOn(presets, 'scopePresets').mockReturnValue([{ kind: 'cw', label: 'Same edges', view: { startHz: 14_010_000, endHz: 14_110_000 } }]);
+    const spy = vi.spyOn(presets, 'scopePresets').mockReturnValue([{ kind: 'band', label: 'Same edges', view: { startHz: 14_010_000, endHz: 14_110_000 } }]);
     try {
       const target = mountPanel(); emitFrame(); setPendingFrequency(0, 14_060_000); flushSync(); await flushWaterfallPaint();
       const before = spectrumRendererHarness.lastOptions.centerHz; const { waterfall } = prepareGeometry(target);
       pointer(waterfall.querySelector('.passband-resize-zone')!, 'pointerdown', 207, 110);
       pointer(waterfall, 'pointermove', 207, 120);
-      const select = target.querySelector<HTMLSelectElement>('[data-testid="scope-preset-select"]')!;
-      select.value = '0'; select.dispatchEvent(new Event('change', { bubbles: true })); flushSync();
+      target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click(); flushSync();
       expect(spectrumRendererHarness.lastOptions.centerHz).toBe(before);
       expect(requested(target)).toEqual({ startHz: 14_010_000, endHz: 14_110_000 });
       pointer(waterfall, 'pointerup', 207, 120);
@@ -6271,11 +6570,69 @@ describe('review corrections for requested View and sample retirement', () => {
     } finally { spy.mockRestore(); }
   });
 
-  it('uses the existing ordinary toolbar control classes for View controls', () => {
+  it('mounts the zoom cluster in the spectrum corner and nowhere in the MORE toolbar (MOR-4386)', () => {
     const target = mountPanel(); emitFrame();
-    expect(target.querySelector('[data-testid="scope-preset-select"]')!.classList.contains('toolbar-select')).toBe(true);
-    expect(target.querySelector('[data-testid="scope-zoom-in"]')!.classList.contains('toolbar-btn')).toBe(true);
+    const overlay = target.querySelector('.spectrum-area [data-testid="scope-zoom-overlay"]')!;
+    expect(overlay).not.toBeNull();
+    expect([...overlay.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['\u2212', '+', 'S', 'B']);
+    expect(target.querySelectorAll('[data-testid="scope-zoom-in"]')).toHaveLength(1);
+    expect(target.querySelector('[data-testid="scope-preset-select"]')).toBeNull();
   });
+
+  it('S opens the band-plan segment under the VFO and B the whole band; pressing the lit key follows the VFO again (MOR-4386)', async () => {
+    const presets = await import('$lib/runtime/scope-presets');
+    const spy = vi.spyOn(presets, 'scopePresets').mockReturnValue([
+      { kind: 'band', label: '20m', view: { startHz: 14_000_000, endHz: 14_350_000 } },
+      { kind: 'cw', label: 'CW', view: { startHz: 14_000_000, endHz: 14_070_000 } },
+      { kind: 'phone', label: 'PHONE', view: { startHz: 14_150_000, endHz: 14_350_000 } },
+      { kind: 'follow', label: 'Follow VFO', view: { follow: 'vfo', spanHz: 100_000 } },
+    ]);
+    authorityHarness.state.current = authority({ frequencyHz: 14_200_000 });
+    runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!).view;
+    const segment = target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-segment"]')!;
+    const band = target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!;
+    expect(segment.dataset.segmentKind).toBe('phone');
+    segment.click(); flushSync(); await flushWaterfallPaint();
+    expect(read()).toEqual({ startHz: 14_150_000, endHz: 14_350_000 });
+    expect(segment.getAttribute('aria-pressed')).toBe('true');
+    band.click(); flushSync(); await flushWaterfallPaint();
+    expect(read()).toEqual({ startHz: 14_000_000, endHz: 14_350_000 });
+    expect(band.getAttribute('aria-pressed')).toBe('true');
+    expect(segment.getAttribute('aria-pressed')).toBe('false');
+    band.click(); flushSync(); await flushWaterfallPaint();
+    expect(read().follow).toBe('vfo');
+    expect(band.getAttribute('aria-pressed')).toBe('false');
+    band.click(); flushSync(); await flushWaterfallPaint();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click(); flushSync(); await flushWaterfallPaint();
+    expect(read()).toEqual({ follow: 'vfo', spanHz: 175_000 });
+    spy.mockRestore();
+  });
+
+  it('returns a pinned S/B view to following the VFO when the radio leaves its fixed window (CTR) (MOR-4386)', async () => {
+    authorityHarness.state.current = authority({ frequencyHz: 14_200_000, scopeControls: testScopeControls(1) });
+    runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
+    const target = mountPanel(); emitFrame({ mode: 1 }); await flushWaterfallPaint();
+    const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!).view;
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.click(); flushSync(); await flushWaterfallPaint();
+    expect(read()).toEqual({ startHz: 14_000_000, endHz: 14_350_000 });
+    // The radio leaves FIX: the OBSERVED readback now says CTR (the frame
+    // mode alone is only the fallback — see the MOR-4214 doctrine above).
+    authorityHarness.state.current = authority({ frequencyHz: 14_200_000, scopeControls: testScopeControls(0) });
+    refreshSpectrumAuthority(); flushSync(); await flushWaterfallPaint();
+    expect(read().follow).toBe('vfo');
+  });
+
+  it('disables S outside every segment and both keys without freqRanges (MOR-4386)', async () => {
+    authorityHarness.state.current = authority({ frequencyHz: 14_200_000 });
+    runtimeHarness.state.currentCaps = { ...structuredClone(IC7300_CAPABILITIES), freqRanges: [] };
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    expect(target.querySelector('[data-testid="scope-zoom-overlay"]')).not.toBeNull();
+    expect(target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-segment"]')!.disabled).toBe(true);
+    expect(target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-band"]')!.disabled).toBe(true);
+  });
+
 });
 
 // MOR-4383: the MAIN→SUB waterfall freeze. Hub sequences are per receiver
@@ -6373,6 +6730,82 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         // smoothed 13, 27, 40 above.
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: false });
         expect(capture.lastGroupBytes()).toEqual([solid(53), solid(67), solid(80)]);
+      } finally {
+        update.mockRestore();
+      }
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it('AUTO beside REF reaches the renderer through the autoFloor binding (MOR-4605)', async () => {
+    const capture = captureWaterfallFixtures();
+    try {
+      const target = mountPanel();
+      const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+      try {
+        emitFrame({ sequence: 1 });
+        await flushWaterfallPaint();
+        // Default OFF: the toolbar key beside REF renders unlit and the
+        // renderer gets autoFloor false.
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false });
+        const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]');
+        expect(auto).not.toBeNull();
+        expect(auto!.getAttribute('aria-pressed')).toBe('false');
+        auto!.click();
+        flushSync();
+        emitFrame({ sequence: 2 });
+        await flushWaterfallPaint();
+        expect(auto!.getAttribute('aria-pressed')).toBe('true');
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true });
+      } finally {
+        update.mockRestore();
+      }
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it('AUTO on: the real REF keys step the waterfall offset, never the radio REF (MOR-4605)', async () => {
+    const capture = captureWaterfallFixtures();
+    try {
+      const target = mountPanel();
+      const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+      try {
+        emitFrame({ sequence: 1 });
+        await flushWaterfallPaint();
+        const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
+        auto.click();
+        flushSync();
+        // The desktop REF cluster of the panel's own toolbar: [−, value, +].
+        const refGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
+          .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
+        const refButtons = Array.from(refGroup.querySelectorAll<HTMLButtonElement>('button'));
+        // No radio REF intent was dispatched while stepping the offset
+        // (SpectrumToolbar.component.test.ts pins the dispatch side).
+        refButtons[1]!.click();
+        flushSync();
+        expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('+5');
+        emitFrame({ sequence: 2 });
+        await flushWaterfallPaint();
+        // The REF adjustment feeds the waterfall offset (BRT 0 + offset 5);
+        // with AUTO off this same click would have written the radio REF.
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 5 });
+        // BRT keeps shifting the waterfall on top of the REF offset.
+        const brtGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
+          .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'BRT')!;
+        Array.from(brtGroup.querySelectorAll<HTMLButtonElement>('button'))[0]!.click();
+        flushSync();
+        emitFrame({ sequence: 3 });
+        await flushWaterfallPaint();
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
+        // AUTO off: the waterfall returns to the pure BRT scale and the
+        // offset stops applying.
+        auto.click();
+        flushSync();
+        emitFrame({ sequence: 4 });
+        await flushWaterfallPaint();
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: -5 });
       } finally {
         update.mockRestore();
       }

@@ -8,8 +8,14 @@ on:
   # its scheduled run. merge_group has no path filter; classify decides.
   merge_group:
     types: [checks_requested]
+  # MOR-4214: cheap PR checks also run for pull requests into
+  # release/<major>.<minor>.x, which merge without a queue. A pull_request
+  # workflow runs from the merge of the PR head into its base branch, so a
+  # release branch only picks this trigger up once it carries this file
+  # (forward-merge from main). Classification and base comparisons use the
+  # event's own base (github.event.pull_request.base.sha), never main.
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
     types: [opened, reopened, synchronize, ready_for_review]
     paths-ignore:
       - "docs/**"
@@ -74,11 +80,18 @@ env:
   # tie each list to its constant, and the quick-v2 observer pins the leg
   # names they produce.
   QUICK_PYTHON_SHARDS: "4"
-  QUICK_FRONTEND_E2E_LEGS: "visual guards journey"
+  QUICK_FRONTEND_E2E_LEGS: "visual guards journey-1 journey-2 journey-3"
+  # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
+  # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
+  # tests after 22m32s). Every journey-N leg shifts all journey server ports
+  # by (N - 1) * 4000 via JOURNEY_PORT_OFFSET so shard legs sharing one CI
+  # host (MOR-2830) cannot collide; the stride exceeds the whole journey
+  # port range (18766..22346).
+  QUICK_JOURNEY_SHARDS: "3"
 
 jobs:
   classify:
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     outputs:
       core: ${{ steps.paths.outputs.core }}
       frontend: ${{ steps.paths.outputs.frontend }}
@@ -163,8 +176,17 @@ jobs:
     # job avoids the ubuntu-latest pickup + apt install passes. Operator
     # doc: rigplane-tower/docs/development/mac-mini-self-hosted-runners.md.
     # Build pool, not the 2 GiB gate pool (sized for 5-35 s guard jobs): svelte-check
-    # needs 1.5-2 GiB of Node heap (MOR-4214).
-    runs-on: [self-hosted, Linux, ARM64, build]
+    # needs 1.5-2 GiB of Node heap (MOR-4214). Arch-neutral labels (owner
+    # direction 2026-11-20): every build runner, ARM64 or X64, carries
+    # self-hosted,Linux,build, so either pool may pick this job up.
+    # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
+    # runners carry self-hosted,Linux,X64,queue and no build label (the one
+    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # a merge group no longer waits FIFO behind pull-request runs on
+    # the shared build pool. Pull-request runs keep the build pool.
+    # runs-on-allowlist: event-conditional pool — merge_group requests
+    # [self-hosted, Linux, queue], every other event [self-hosted, Linux, build].
+    runs-on: ${{ github.event_name == 'merge_group' && fromJSON('["self-hosted", "Linux", "queue"]') || fromJSON('["self-hosted", "Linux", "build"]') }}
     timeout-minutes: 25
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
@@ -227,9 +249,9 @@ jobs:
           npm run lint
           npm run i18n:check
           npm run check
-          # Several quick jobs share one CI host; uncapped workers
-          # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          npx vitest run --maxWorkers=4
+          # The worker pool lives in frontend/vite.config.ts (vitest.workers.ts,
+          # MOR-2830/MOR-5212): every workflow gets the same CI cap, so no flag here.
+          npx vitest run
           npm run build
           rm -f ../src/rigplane/web/static
           mkdir -p ../src/rigplane/web/static
@@ -267,7 +289,9 @@ jobs:
   # to ONE entry named `quick-frontend-e2e` (verified for Pro's skipped
   # pytest matrix); the quick-v2 observer accepts both shapes. The leg ports
   # are pairwise distinct so parallel legs on one CI host (MOR-2830) cannot
-  # collide: visual 4173/5199, guards 5599/5601/18765, journey 18766/18767.
+  # collide: visual 4173/5199, guards 5599/5601/18765, journey (MOR-4685)
+  # every port shifted by (shard - 1) * 4000 from the 18766..22346 base
+  # range (webServers 18766/18767 and the per-spec fakes alike).
   quick-frontend-e2e:
     needs: classify
     # Draft pushes are development checkpoints, not immutable review heads.
@@ -282,14 +306,36 @@ jobs:
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false) &&
       needs.classify.outputs.frontend == 'true'
-    runs-on: [self-hosted, Linux, ARM64, build]
-    timeout-minutes: 25
+    # The guards and journey legs request the arch-neutral build set (owner
+    # direction 2026-11-20: any runner takes any test; both build pools carry
+    # self-hosted,Linux,build). The visual leg alone keeps an architecture
+    # pin: its pixel comparisons (i18n visual smoke, fixture-harness capture)
+    # run against arm64 Linux Chromium renders, the same baseline
+    # architecture as the visual.yml pixel-diff job, so it must run on ARM64
+    # and must not regenerate baselines from an X64 render.
+    # The visual leg requests the ARM64 queue-arm64 lane for every event
+    # (MOR-4097 lane, 4 slots: mm-queue-core-1, mini-server-queue-core-1..3).
+    # On the build pool it starved: arch-neutral build jobs take the five
+    # ARM64 build slots first-come, so with four pull-request runs in flight
+    # the visual leg waited 19 minutes while the queue-arm64 slots sat idle
+    # (CiJobQueuedTooLong, 2026-11-25). No arch-neutral job carries
+    # queue-arm64, so the leg always finds an ARM64 slot there.
+    # Guards and journey legs: merge groups request the reserved queue lane
+    # [self-hosted, Linux, queue]; pull-request runs keep the build pool.
+    # runs-on-allowlist: matrix- and event-conditional pool — visual
+    # [self-hosted, Linux, ARM64, queue-arm64] (arm64 pixel baselines);
+    # guards/journey: merge_group [self-hosted, Linux, queue], other events
+    # [self-hosted, Linux, build].
+    runs-on: ${{ matrix.group == 'visual' && fromJSON('["self-hosted", "Linux", "ARM64", "queue-arm64"]') || (github.event_name == 'merge_group' && fromJSON('["self-hosted", "Linux", "queue"]') || fromJSON('["self-hosted", "Linux", "build"]')) }}
+    # stopgap (MOR-4685): lower back to 25 when the journey shards (#4768, #4773) are merged
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         # Pinned equal to env.QUICK_FRONTEND_E2E_LEGS by
-        # quick-path-filters.test.py.
-        group: [visual, guards, journey]
+        # quick-path-filters.test.py; the journey-N suffixes are pinned to
+        # env.QUICK_JOURNEY_SHARDS by the same test.
+        group: [visual, guards, journey-1, journey-2, journey-3]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
@@ -307,7 +353,7 @@ jobs:
           fetch-depth: 2
 
       - name: Install uv
-        if: matrix.group == 'guards' || matrix.group == 'journey'
+        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         uses: astral-sh/setup-uv@v8.1.0
         with:
           enable-cache: true
@@ -316,11 +362,11 @@ jobs:
             uv.lock
 
       - name: Set up Python 3.11
-        if: matrix.group == 'guards' || matrix.group == 'journey'
+        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         run: uv python install 3.11
 
       - name: Install dependencies
-        if: matrix.group == 'guards' || matrix.group == 'journey'
+        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         # --all-extras, same rationale as quick-python-tests: the fake web
         # servers import the full rigplane package set.
         run: uv sync --all-extras
@@ -422,30 +468,51 @@ jobs:
         with:
           name: ftx1-rit-e2e-report-${{ matrix.group }}
           path: .playwright-output
+          # upload-artifact >= v4.4 skips hidden paths unless asked; without this the
+          # dot-directory was never uploaded ("No files were found", run 44754002530).
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 3
 
       # Operator journey against tests/e2e/journey_web_server.py, which the
       # Playwright config starts through `uv run`. Serves the frontend/dist
-      # built above. Blocking. One leg, not --shard: the journey config is
-      # deliberately serial (workers: 1, fullyParallel: false) over two
-      # stateful servers on hardcoded ports (18766/18767), so two shard legs
-      # on one CI host would fight over the ports and the shared state.
+      # built above. Blocking. MOR-4685: sharded `--shard=i/n` over the
+      # QUICK_JOURNEY_SHARDS journey legs (the single leg outgrew the
+      # 25-minute job timeout: Core #4765 run 45210645465 cut it at 53 of 77
+      # tests after 22m32s). The config itself stays serial (workers: 1,
+      # fullyParallel: false) because the scenarios are stateful; only the
+      # test list is partitioned. Shard legs can share one CI host
+      # (MOR-2830), so every leg shifts ALL journey server ports (the two
+      # config webServers and the per-spec fakes) by (shard - 1) * 4000 via
+      # JOURNEY_PORT_OFFSET — the stride exceeds the whole journey port
+      # range 18766..22346, so shard ranges stay disjoint and the serial
+      # config's port discipline survives parallel legs.
       - name: Frontend operator-journey fake-server E2E
-        if: matrix.group == 'journey'
+        if: startsWith(matrix.group, 'journey')
         working-directory: frontend
         continue-on-error: false
-        run: npx playwright test -c ./playwright.journey.config.ts
+        run: |
+          shard="${{ matrix.group }}"
+          shard="${shard#journey-}"
+          export JOURNEY_PORT_OFFSET=$(( (shard - 1) * 4000 ))
+          npx playwright test -c ./playwright.journey.config.ts --shard "$shard/$QUICK_JOURNEY_SHARDS"
 
       - name: Upload operator-journey E2E report on failure
-        if: failure() && matrix.group == 'journey'
+        if: failure() && startsWith(matrix.group, 'journey')
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: journey-e2e-report-${{ matrix.group }}
           path: .playwright-output
+          # upload-artifact >= v4.4 skips hidden paths unless asked; without this the
+          # dot-directory was never uploaded ("No files were found", run 44754002530).
+          include-hidden-files: true
           if-no-files-found: ignore
-          retention-days: 3
+          # MOR-4718 (owner rule: do not store big artifacts in GitHub): 24
+          # live copies of this report summed to 204 MB on 2026-11-24, so a
+          # failed leg keeps it for one day. The upload was already
+          # failure-only.
+          retention-days: 1
 
   quick-python:
     needs: classify
@@ -459,7 +526,17 @@ jobs:
       needs.classify.outputs.ci == 'true' ||
       needs.classify.outputs.web == 'true')
     # Build pool, not the 2 GiB gate pool: four pytest workers peak near 2 GiB (MOR-4214).
-    runs-on: [self-hosted, Linux, X64, build]
+    # Arch-neutral labels (owner direction 2026-11-20): the suite has no
+    # architecture requirement — before MOR-4214 it ran on ARM64 — so any
+    # build runner may pick this job up.
+    # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
+    # runners carry self-hosted,Linux,X64,queue and no build label (the one
+    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # a merge group no longer waits FIFO behind pull-request runs on
+    # the shared build pool. Pull-request runs keep the build pool.
+    # runs-on-allowlist: event-conditional pool — merge_group requests
+    # [self-hosted, Linux, queue], every other event [self-hosted, Linux, build].
+    runs-on: ${{ github.event_name == 'merge_group' && fromJSON('["self-hosted", "Linux", "queue"]') || fromJSON('["self-hosted", "Linux", "build"]') }}
     timeout-minutes: 25
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
@@ -524,6 +601,10 @@ jobs:
         if: needs.classify.outputs.ci == 'true'
         run: node --test .github/scripts/merge-queue-gates.test.js
 
+      - name: Main red policy tests
+        if: needs.classify.outputs.ci == 'true'
+        run: node --test .github/scripts/main-red-policy.test.js
+
       - name: Focused workflow contract tests
         if: needs.classify.outputs.ci == 'true'
         run: python3 .github/scripts/run-focused-checks.test.py
@@ -539,6 +620,20 @@ jobs:
       - name: Playwright browser environment contract test
         if: needs.classify.outputs.ci == 'true'
         run: python3 .github/scripts/playwright-browser-env.test.py
+
+      - name: Workflow artifact hidden-files contract tests
+        if: needs.classify.outputs.ci == 'true'
+        # MOR-4609: this regression used to run only under the core class
+        # (``uv run pytest tests/``), so a ci-only PR could drop
+        # ``include-hidden-files`` undetected. It needs only pytest + pyyaml,
+        # so it runs from an ephemeral environment like the label check
+        # above -- no project sync for a workflow-only change, and
+        # --noconftest because tests/conftest.py imports the project (and
+        # its plugins), which --no-project does not provide: loading it
+        # would fail collection on a clean runner before this contract runs.
+        run: >-
+          uv run --no-project --with pytest --with 'pyyaml>=6'
+          pytest --noconftest tests/test_workflow_hidden_artifacts.py
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
@@ -616,7 +711,17 @@ jobs:
       github.event.pull_request.draft == false) &&
       needs.classify.outputs.core == 'true'
     # Build pool, not the 2 GiB gate pool: four pytest workers peak near 2 GiB (MOR-4214).
-    runs-on: [self-hosted, Linux, X64, build]
+    # Arch-neutral labels (owner direction 2026-11-20): the suite has no
+    # architecture requirement — before MOR-4214 it ran on ARM64 — so any
+    # build runner may pick this job up.
+    # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
+    # runners carry self-hosted,Linux,X64,queue and no build label (the one
+    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # a merge group no longer waits FIFO behind pull-request runs on
+    # the shared build pool. Pull-request runs keep the build pool.
+    # runs-on-allowlist: event-conditional pool — merge_group requests
+    # [self-hosted, Linux, queue], every other event [self-hosted, Linux, build].
+    runs-on: ${{ github.event_name == 'merge_group' && fromJSON('["self-hosted", "Linux", "queue"]') || fromJSON('["self-hosted", "Linux", "build"]') }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -674,6 +779,9 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/.github/scripts
           RIGPLANE_WORKER_DIAG_DIR: ${{ runner.temp }}/pytest-worker-diagnostics
+          # MOR-4924: the durable failures file, next to the tee'd terminal
+          # summary and the junit XML below; the upload step ships all three.
+          RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt
           SHARD: ${{ matrix.shard }}
         run: |
           # Without pipefail the pipe's exit status is tee's (always 0), so
@@ -682,7 +790,12 @@ jobs:
           # pytest's code so failing tests fail the step.
           # Several quick jobs share one CI host; uncapped workers
           # oversubscribe it and turn timing budgets into flaky timeouts (MOR-2830).
-          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
+          # MOR-4924: -p pytest_junit_durable records every failed test id
+          # to RIGPLANE_FAILURES_FILE as it happens and, on SIGTERM, flushes
+          # a partial junit XML to the --junitxml path naming the failures so
+          # far -- so a killed or timed-out shard still leaves the names
+          # behind. The full XML lands at session end on a clean finish.
+          uv run pytest tests/ -p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS" -p pytest_worker_diagnostics -p pytest_junit_durable --junitxml="pytest-junit-$SHARD.xml" -n auto --maxprocesses 4 --tb=short --timeout=300 --timeout-method=thread \
             | tee pytest-output.txt
           rc=${PIPESTATUS[0]}
           exit "$rc"
@@ -692,8 +805,31 @@ jobs:
         continue-on-error: true
         run: uv run --no-sync python .github/scripts/pytest_worker_diagnostics.py --finalize "${{ runner.temp }}/pytest-worker-diagnostics" || true
 
-      - name: Upload worker diagnostics
+      # MOR-4924: the web UI truncates a long step log, so a red shard (or a
+      # shard killed by the job timeout, when `failure()` is false and the
+      # diagnostics upload below is skipped) needs an artifact naming its
+      # failures. The Run tests step already tees the terminal summary into
+      # pytest-output.txt; pytest writes the full junit XML at session end
+      # (the durable plugin flushes a partial one on SIGTERM); the failures
+      # file lists every failed test id incrementally. Uploaded
+      # unconditionally: these are small text logs (unlike the diagnostics).
+      - name: Upload shard pytest output
         if: always() && needs.classify.outputs.core == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-pytest-output-${{ matrix.shard }}
+          path: |
+            pytest-output.txt
+            pytest-junit-*.xml
+            pytest-failures-*.txt
+          if-no-files-found: ignore
+          # MOR-4718 (owner rule: do not store big artifacts in GitHub): a
+          # shard's failure record is kept for one day.
+          retention-days: 1
+
+      - name: Upload worker diagnostics
+        if: failure() && needs.classify.outputs.core == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
@@ -707,7 +843,12 @@ jobs:
             ${{ runner.temp }}/pytest-worker-diagnostics/timeout-*.log
             ${{ runner.temp }}/pytest-worker-diagnostics/bounds.json
           if-no-files-found: ignore
-          retention-days: 7
+          # MOR-4718 (owner rule: do not store big artifacts in GitHub): 1492
+          # live copies of this artifact summed to 499 MB on 2026-11-24, so
+          # a shard's diagnostics are stored only when the job fails, for
+          # one day. The finalize step above still bounds the files on every
+          # core run; only the upload is conditional.
+          retention-days: 1
 
   quick:
     # The required `quick` context. It runs no checks itself: it fails unless
@@ -722,7 +863,7 @@ jobs:
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false)
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     steps:
       - name: Summarize quick-check selection
@@ -747,6 +888,7 @@ jobs:
           echo "Frontend checks selected: ${{ needs.classify.outputs.frontend }}"
           echo "Frontend e2e legs: $QUICK_FRONTEND_E2E_LEGS"
           echo "Python shards: $QUICK_PYTHON_SHARDS"
+          echo "Journey shards: $QUICK_JOURNEY_SHARDS"
           echo "CI contract checks selected: ${{ needs.classify.outputs.ci }}"
           echo "Web Python subset selected: ${{ needs.classify.outputs.web }}"
           echo "Docs-only quick skipped: ${{ needs.classify.outputs.docs }}"

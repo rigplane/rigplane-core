@@ -45,11 +45,16 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from rigplane.audio.usb_driver import AudioAlreadyStartedError
+from rigplane.audio.backend import AudioLibraryMissingError
+from rigplane.audio.usb_driver import (
+    AudioAlreadyStartedError,
+    audio_start_failure_reason,
+)
 from rigplane.dsp.tap_registry import TapRegistry
 
 if TYPE_CHECKING:
     from rigplane.audio import AudioPacket
+    from rigplane.audio.lan_stream import AudioStatsValue
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +132,11 @@ class AudioSubscription:
     @property
     def active(self) -> bool:
         return self._active
+
+    @property
+    def dropped(self) -> int:
+        """Packets evicted (oldest first) because this subscriber's queue was full."""
+        return self._dropped
 
     @property
     def stats(self) -> dict[str, Any]:
@@ -298,6 +308,7 @@ class AudioBus:
         jitter_depth: Jitter buffer depth passed to radio RX start.
         monotonic: Clock stamping the RX liveness heartbeat; defaults to
             ``time.monotonic``.
+        rx_stats: Optional runtime snapshot for the LAN playout diagnostics.
     """
 
     def __init__(
@@ -306,13 +317,16 @@ class AudioBus:
         *,
         jitter_depth: int = 5,
         monotonic: Callable[[], float] = time.monotonic,
+        rx_stats: Callable[[], dict[str, AudioStatsValue]] | None = None,
     ) -> None:
         self._radio = radio
         self._jitter_depth = jitter_depth
         self._monotonic = monotonic
+        self._rx_stats = rx_stats
         self._subscribers: list[AudioSubscription] = []
         self._rx_active = False
         self._lock = asyncio.Lock()
+        self._rx_library_missing = False
         self._last_rx_frame_monotonic: float | None = None
         # Named RX tap stages (MOR-565): the bus hosts ``rx.pcm`` — a passive
         # observer of radio-native frames, fed alongside (never instead of)
@@ -330,22 +344,22 @@ class AudioBus:
 
     @property
     def last_rx_frame_monotonic(self) -> float | None:
-        """Monotonic timestamp of the most recent RX fan-out, or None.
-
-        RX liveness heartbeat (MOR-564): observability only, no watchdog.
-        Stamped from this bus's ``monotonic`` clock, which defaults to
-        ``time.monotonic``.
-        """
+        """Arrival time of the newest real RX packet seen by the bus."""
         return self._last_rx_frame_monotonic
 
     @property
     def stats(self) -> dict[str, Any]:
-        return {
+        stats: dict[str, Any] = {
             "rx_active": self._rx_active,
             "subscriber_count": len(self._subscribers),
             "last_rx_frame_monotonic": self._last_rx_frame_monotonic,
             "subscribers": [s.stats for s in self._subscribers],
         }
+        if self._rx_stats is not None:
+            rx_stats = self._rx_stats()
+            for key in ("playout_delay_ms", "playout_target_ms"):
+                stats[key] = rx_stats.get(key, 0.0)
+        return stats
 
     def subscribe(
         self,
@@ -366,7 +380,15 @@ class AudioBus:
 
     def _on_opus_packet(self, packet: "AudioPacket | None") -> None:
         """Internal callback — distributes packet to all active subscribers."""
-        self._last_rx_frame_monotonic = self._monotonic()
+        if packet is not None and not packet.concealed:
+            arrived = packet.received_at
+            if arrived is None:
+                arrived = self._monotonic()
+            if (
+                self._last_rx_frame_monotonic is None
+                or arrived > self._last_rx_frame_monotonic
+            ):
+                self._last_rx_frame_monotonic = arrived
         for sub in self._subscribers:
             sub.deliver(packet)
         # ``rx.pcm`` stage tap (MOR-565): passive observer of radio-native
@@ -451,13 +473,26 @@ class AudioBus:
         """
         if self._rx_active:
             return
+        if self._rx_library_missing:
+            raise RuntimeError(
+                f"radio RX failed to start: {AudioLibraryMissingError.MESSAGE}"
+            ) from AudioLibraryMissingError()
         try:
             await self._begin_rx()
         except Exception as exc:
+            if audio_start_failure_reason(exc) == "audio_library_missing":
+                self._rx_library_missing = True
+                logger.warning("audio-bus: %s", AudioLibraryMissingError.MESSAGE)
+                raise RuntimeError(f"radio RX failed to start: {exc}") from exc
             logger.exception("audio-bus: failed to start RX")
             raise RuntimeError(f"radio RX failed to start: {exc}") from exc
         self._rx_active = True
         logger.info("audio-bus: RX started")
+
+    async def reset_rx_start_failure(self) -> None:
+        """Allow an explicit RX retry after a missing native audio library."""
+        async with self._lock:
+            self._rx_library_missing = False
 
     async def restart_rx(self) -> None:
         """Re-establish RX on the radio using the bus's own callback.

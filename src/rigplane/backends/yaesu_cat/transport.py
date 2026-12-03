@@ -42,7 +42,12 @@ from typing import Any
 
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
-from ...core.serial_open import open_serial_port
+from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
+from ...core.serial_open import (
+    SerialOpenOsError,
+    open_serial_port,
+    serial_open_os_error,
+)
 
 __all__ = [
     "YaesuCatTransport",
@@ -73,6 +78,8 @@ _RECONNECT_COOLDOWN = 2.0  # Min seconds between reconnect attempts
 
 class CatTransportError(Exception):
     """Base error for CAT transport failures."""
+
+    serial_open_os_error: SerialOpenOsError | None = None
 
 
 class CatTimeoutError(CatTransportError):
@@ -166,10 +173,17 @@ class CatQueryResponse(str):
     """A normal CAT reply retaining the currency of its wire exchange."""
 
     is_current: Callable[[], bool]
+    record_response: Callable[[], None]
 
-    def __new__(cls, response: str, is_current: Callable[[], bool]) -> CatQueryResponse:
+    def __new__(
+        cls,
+        response: str,
+        is_current: Callable[[], bool],
+        record_response: Callable[[], None],
+    ) -> CatQueryResponse:
         reply = super().__new__(cls, response)
         reply.is_current = is_current
+        reply.record_response = record_response
         return reply
 
 
@@ -212,12 +226,15 @@ class YaesuCatTransport:
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self.serial_open_os_error: SerialOpenOsError | None = None
         self._connected = False
+        self._link_health = SerialLinkHealth()
         self._exchange_gate = PriorityExchangeGate()
         self._stats = TransportStats()
         self._last_reconnect: float = 0.0
+        self._silent_reopen_generation: int | None = None
         self._capture_provider_generation: Callable[[], int] | None = None
-        self.last_valid_frame_monotonic: float | None = None
+        self._last_valid_frame_monotonic: float | None = None
 
     def bind_provider_generation(self, capture: Callable[[], int]) -> None:
         self._capture_provider_generation = capture
@@ -226,12 +243,35 @@ class YaesuCatTransport:
 
     @property
     def connected(self) -> bool:
+        return self.io_available and self._link_health.responding
+
+    @property
+    def no_reply(self) -> bool:
+        return self._link_health.no_reply
+
+    @property
+    def io_available(self) -> bool:
+        """An open stream can carry recovery reads and safety releases."""
         return self._connected
 
     @property
     def baudrate(self) -> int:
         """The baud the port runs at (or opens at next, while closed)."""
         return self._baudrate
+
+    @property
+    def last_valid_frame_monotonic(self) -> float | None:
+        return self._last_valid_frame_monotonic
+
+    @last_valid_frame_monotonic.setter
+    def last_valid_frame_monotonic(self, stamp: float | None) -> None:
+        self._last_valid_frame_monotonic = stamp
+        if stamp is None:
+            self._link_health.last_reply_monotonic = None
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._link_health.last_reply_monotonic
 
     @property
     def timeout(self) -> float:
@@ -248,12 +288,15 @@ class YaesuCatTransport:
     async def connect(self) -> None:
         """Open serial connection."""
         if self._connected:
-            return
+            if not self._link_health.io_failed:
+                return
+            await self.close()
         self.last_valid_frame_monotonic = None
 
         try:
             _require_pyserial_asyncio()
         except ImportError as exc:
+            self.serial_open_os_error = None
             raise CatTransportError(_DEPENDENCY_HINT) from exc
 
         logger.info(
@@ -268,13 +311,19 @@ class YaesuCatTransport:
                 parity="N",
                 stopbits=1,
             )
+            self.serial_open_os_error = None
             self._connected = True
+            self._link_health.record_open()
             self._stats.record_port_open()
             logger.info("CAT serial port opened: %s", self._device)
         except Exception as exc:
-            raise CatTransportError(
+            failure = CatTransportError(
                 f"Failed to open serial port {self._device}: {exc}"
-            ) from exc
+            )
+            self.serial_open_os_error = failure.serial_open_os_error = (
+                serial_open_os_error(exc)
+            )
+            raise failure from exc
 
     def set_baudrate(self, baudrate: int) -> bool:
         """Retune the open port to *baudrate* without reopening it (MOR-4207).
@@ -284,8 +333,10 @@ class YaesuCatTransport:
         way ``SerialCivLink.set_baudrate`` does for CI-V. A closed transport
         just remembers the rate for its next open. Returns ``False`` and
         keeps the old rate when the writer exposes no pyserial object or the
-        port refuses the rate. ``query`` flushes stale bytes before each
-        command, so nothing read at the old rate is taken for an answer.
+        port refuses the rate. On a successful retune the OS/driver input
+        buffer is discarded as well: ``flush_rx`` clears only the asyncio
+        reader buffer, and a late reply sent at the old rate must not be
+        read at the new one (MOR-4216).
         """
         if baudrate <= 0:
             raise ValueError("baudrate must be > 0")
@@ -309,6 +360,8 @@ class YaesuCatTransport:
                 port.baudrate = self._baudrate  # roll the refused rate back
             return False
         self._baudrate = baudrate
+        with contextlib.suppress(Exception):
+            port.reset_input_buffer()
         return True
 
     async def close(self) -> None:
@@ -334,7 +387,7 @@ class YaesuCatTransport:
     async def reconnect(self) -> None:
         """Close and re-open the serial port (with cooldown)."""
         now = time.monotonic()
-        if now - self._last_reconnect < _RECONNECT_COOLDOWN:
+        if self._reconnect_on_cooldown(now):
             logger.debug("CAT: reconnect cooldown, skipping")
             return
 
@@ -348,6 +401,12 @@ class YaesuCatTransport:
         await self.close()
         await asyncio.sleep(0.5)  # Let OS release the port
         await self.connect()
+        if self._link_health.no_reply:
+            # Keep polling this open stream until a reply or a new I/O fault.
+            self._silent_reopen_generation = self._link_health.generation
+
+    def _reconnect_on_cooldown(self, now: float) -> bool:
+        return now - self._last_reconnect < _RECONNECT_COOLDOWN
 
     # ── Low-level I/O (caller MUST hold the exchange gate) ───────────
 
@@ -380,12 +439,15 @@ class YaesuCatTransport:
 
         encoded = command.encode("ascii")
         self._require_write_currency(is_current)
+        writer = self._writer
         try:
-            self._writer.write(encoded)
+            writer.write(encoded)
             if on_committed is not None:
                 on_committed()
-            await self._writer.drain()
+            await writer.drain()
         except Exception as exc:
+            if self._writer is writer:
+                self._link_health.record_failure()
             self._stats.record_error(f"write failed: {exc}")
             raise CatTransportError(f"Write failed: {exc}") from exc
 
@@ -409,9 +471,10 @@ class YaesuCatTransport:
         if timeout is None:
             timeout = self._timeout
 
+        reader = self._reader
         try:
             line_bytes = await asyncio.wait_for(
-                self._reader.readuntil(b";"),
+                reader.readuntil(b";"),
                 timeout=timeout,
             )
             # Classify before decoding: a byte >= 0x80 would otherwise raise
@@ -428,6 +491,8 @@ class YaesuCatTransport:
         except CatGarbledFrameError:
             raise
         except Exception as exc:
+            if self._reader is reader:
+                self._link_health.record_failure()
             self._stats.record_error(f"read failed: {exc}")
             raise CatTransportError(f"Read failed: {exc}") from exc
 
@@ -499,10 +564,32 @@ class YaesuCatTransport:
         return drained
 
     def _maybe_reconnect_needed(self) -> bool:
-        """Check if consecutive errors warrant a reconnect."""
-        return self._stats.consecutive_errors >= _RECONNECT_AFTER_ERRORS
+        """Retry failed I/O, unanswered polls, or repeated exchange errors."""
+        health = self._link_health
+        return (
+            health.io_failed
+            or (health.no_reply and self._silent_reopen_generation != health.generation)
+            or self._stats.consecutive_errors >= _RECONNECT_AFTER_ERRORS
+        )
 
     # ── Public API (all acquire exchange gate) ────────────────────────
+
+    def _capture_response_currency(self) -> Callable[[], bool]:
+        writer = self._writer
+        reconnects = self._stats.reconnects
+        capture = self._capture_provider_generation
+        generation = None if capture is None else capture()
+
+        def response_is_current() -> bool:
+            return (
+                self.io_available
+                and self._writer is writer
+                and self._stats.reconnects == reconnects
+                and self._capture_provider_generation is capture
+                and (capture is None or capture() == generation)
+            )
+
+        return response_is_current
 
     async def write(
         self,
@@ -529,6 +616,7 @@ class YaesuCatTransport:
         """
         async with self._exchange_gate.exchange(tier=tier):
             await self.flush_rx()
+            response_is_current = self._capture_response_currency()
             self._require_write_currency(is_current)
             if on_committed is None:
                 await self._raw_write(command, is_current=is_current)
@@ -537,7 +625,12 @@ class YaesuCatTransport:
                     command, is_current=is_current, on_committed=on_committed
                 )
             self._stats.writes += 1
-            drained = await self._drain_responses(command)
+            try:
+                drained = await self._drain_responses(command)
+            except CatCommandRejected:
+                if response_is_current():
+                    self._link_health.record_reply(time.monotonic())
+                raise
             self._stats.record_success()
             if drained and self._debug_logging:
                 logger.debug("CAT: drained %d line(s) after write %r", drained, command)
@@ -582,19 +675,15 @@ class YaesuCatTransport:
         """
         async with self._exchange_gate.exchange(tier=tier):
             await self.flush_rx()
-            writer = self._writer
-            reconnects = self._stats.reconnects
-            capture = self._capture_provider_generation
-            generation = None if capture is None else capture()
+            health_generation = self._link_health.generation
+            response_is_current = self._capture_response_currency()
 
-            def response_is_current() -> bool:
-                return (
-                    self.connected
-                    and self._writer is writer
-                    and self._stats.reconnects == reconnects
-                    and self._capture_provider_generation is capture
-                    and (capture is None or capture() == generation)
-                )
+            def record_response() -> None:
+                if (
+                    response_is_current()
+                    and self._link_health.generation == health_generation
+                ):
+                    self._link_health.record_response()
 
             await self._raw_write(command, is_current=is_current)
             self._stats.queries += 1
@@ -620,12 +709,22 @@ class YaesuCatTransport:
                 try:
                     response = await self.readline(timeout=timeout)
                 except CatTimeoutError as exc:
+                    if serial_poll_timeouts_count.get() and response_is_current():
+                        self._link_health.observe_poll(
+                            now=time.monotonic(),
+                            pending=False,
+                            timeout_delta=1,
+                            answer_window=timeout,
+                            watchdog_interval=0.0,
+                        )
                     # Silence after *command* — name it, so a caller counting
                     # unanswered reads (MOR-2757) can name it back.
                     raise CatTimeoutError(str(exc), command=command) from exc
 
                 # ── ?; = command rejected ──
                 if response == "?":
+                    if response_is_current():
+                        self._link_health.record_reply(time.monotonic())
                     if not expect_rejection:
                         self._stats.record_error(f"rejected: {command}")
                     raise CatCommandRejected(
@@ -650,8 +749,10 @@ class YaesuCatTransport:
                     continue
 
                 # ── Match! ──
+                if response_is_current():
+                    self._link_health.record_reply(time.monotonic())
                 self._stats.record_success()
-                return CatQueryResponse(response, response_is_current)
+                return CatQueryResponse(response, response_is_current, record_response)
 
             # Exhausted all attempts
             self._stats.record_error(f"no match for {command}")

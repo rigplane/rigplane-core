@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _perf_helpers import fast_connect
+from _helpers import wrap_civ_in_udp
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from mock_server import MockIcomRadio
 from rigplane import IC_7610_ADDR
@@ -28,6 +29,7 @@ from rigplane.backends.yaesu_cat import (
     CatTimeoutError,
     YaesuCatRadio,
     YaesuCatTransport,
+    radio as yaesu_cat_radio,
 )
 from rigplane.backends.yaesu_cat.transport import CatCommandRejected
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
@@ -35,7 +37,9 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.state_store import StateStore
 from rigplane.radio import IcomRadio
 from rigplane.exceptions import CommandError
+from rigplane.runtime import _civ_rx
 from rigplane.runtime._civ_rx import CIV_HEADER_SIZE
+from rigplane.testing.timing import VirtualClock
 from rigplane.types import bcd_encode
 from rigplane.web.runtime_helpers import (
     build_public_state_payload_from_snapshot,
@@ -43,7 +47,11 @@ from rigplane.web.runtime_helpers import (
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import ServerStatePublic
 from test_radio import MockTransport
-from test_yaesu_cat_transport import FakeStreamReader, FakeStreamWriter
+from test_yaesu_cat_transport import (
+    BlockingFirstDrainWriter,
+    FakeStreamReader,
+    FakeStreamWriter,
+)
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from rigplane_testkit.leaked_radio_guard import fake_connected
 
@@ -99,6 +107,18 @@ def test_liveness_payload_computes_the_age_at_response_time() -> None:
     assert payload["lastFrameAgeMs"] == 750
     assert payload["staleAfterMs"] == 2_000
     assert payload["source"] == "radio"
+
+
+def test_reply_evidence_is_optional_for_radio_providers() -> None:
+    from rigplane.core.radio_protocol import ReplyObservable
+
+    radio = _StampRadio(stamp=100.0)
+    assert not isinstance(radio, ReplyObservable)
+    assert _liveness(radio, now=100.5) == {
+        "lastFrameAgeMs": 500,
+        "staleAfterMs": 2_000,
+        "source": "radio",
+    }
 
 
 def test_liveness_payload_accepts_the_simulator_source() -> None:
@@ -202,7 +222,7 @@ async def test_civ_receiver_startup_does_not_stamp(civ_radio: IcomRadio) -> None
     assert civ_radio.last_valid_frame_monotonic is None  # noqa: SLF001
 
 
-@pytest.mark.parametrize("command,data", [(0x04, b"\xff"), (0x03, b"\xff" * 5)])
+@pytest.mark.parametrize("command,data", [(0x03, b"\xff" * 5), (0x04, b"")])
 async def test_civ_invalid_payload_preserves_stamp(
     civ_radio: IcomRadio, command: int, data: bytes
 ) -> None:
@@ -215,6 +235,23 @@ async def test_civ_invalid_payload_preserves_stamp(
         generation=civ_radio._civ_epoch,  # noqa: SLF001
     )
     assert civ_radio.last_valid_frame_monotonic == 1.0
+
+
+async def test_civ_unassigned_mode_is_liveness_evidence(
+    civ_radio: IcomRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A complete mode reply proves the radio answered even if the value is unassigned.
+    civ_radio.last_valid_frame_monotonic = 1.0
+    frame = parse_civ_frame(
+        build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x04, data=b"\xff")
+    )
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, _civ_rx)
+    await civ_radio._civ_runtime._route_civ_frame(  # noqa: SLF001
+        frame,
+        generation=civ_radio._civ_epoch,  # noqa: SLF001
+    )
+    assert civ_radio.last_valid_frame_monotonic == clock.now
 
 
 @pytest.mark.parametrize(
@@ -326,7 +363,7 @@ async def test_cat_invalid_agc_preserves_stamp(
 
 
 @pytest.mark.parametrize(
-    "response,method", [(b"FAgarbage;", "get_freq"), (b"MD0Z;", "get_mode")]
+    "response,method", [(b"FAgarbage;", "get_freq"), (b"MD0ZZ;", "get_mode")]
 )
 async def test_cat_invalid_payload_preserves_stamp(
     cat_transport: YaesuCatTransport, response: bytes, method: str
@@ -339,6 +376,21 @@ async def test_cat_invalid_payload_preserves_stamp(
     with pytest.raises(ValueError):
         await getattr(radio, method)()
     assert cat_transport.last_valid_frame_monotonic == 1.0
+
+
+async def test_cat_unassigned_mode_is_liveness_evidence(
+    cat_transport: YaesuCatTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A complete mode reply proves the radio answered even if the value is unassigned.
+    cat_transport._reader = FakeStreamReader([b"MD0Z;"])  # type: ignore[assignment]  # noqa: SLF001
+    cat_transport._writer = FakeStreamWriter()  # type: ignore[assignment]  # noqa: SLF001
+    cat_transport.last_valid_frame_monotonic = 1.0
+    radio = YaesuCatRadio("/dev/test")
+    radio._transport = cat_transport  # noqa: SLF001
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, yaesu_cat_radio)
+    assert await radio.get_mode() == ("UNKNOWN", None)
+    assert cat_transport.last_valid_frame_monotonic == clock.now
 
 
 async def test_cat_raw_prefix_match_does_not_stamp(
@@ -446,15 +498,48 @@ async def test_cat_reconnect_callback_sees_cleared_stamp(
     assert observed == [None]
 
 
-async def test_cat_rejected_answer_does_not_stamp(
-    cat_transport: YaesuCatTransport,
+@pytest.mark.parametrize("exchange", ["query", "write"])
+async def test_cat_rejected_answer_stamps_reply_age_only(
+    cat_transport: YaesuCatTransport, exchange: str
 ) -> None:
     cat_transport._reader = FakeStreamReader([b"?;"])  # type: ignore[assignment]  # noqa: SLF001
     cat_transport._writer = FakeStreamWriter()  # type: ignore[assignment]  # noqa: SLF001
 
     with pytest.raises(CatCommandRejected):
-        await cat_transport.query("FA;")
+        await getattr(cat_transport, exchange)("FA;")
     assert cat_transport.last_valid_frame_monotonic is None
+    radio = YaesuCatRadio("/dev/test")
+    radio._transport = cat_transport  # noqa: SLF001
+    payload = (await _serve_info(radio))["connection"]["liveness"]
+    assert payload["lastFrameAgeMs"] is not None
+    cat_transport.last_valid_frame_monotonic = None
+    payload = _liveness(radio)
+    assert payload is not None
+    assert payload["lastFrameAgeMs"] is None
+
+
+@pytest.mark.parametrize("exchange", ["query", "write"])
+async def test_cat_rejection_from_retired_exchange_cannot_refresh_reply_age(
+    cat_transport: YaesuCatTransport, exchange: str
+) -> None:
+    writer = BlockingFirstDrainWriter()
+    cat_transport._reader = FakeStreamReader([b"?;"])  # type: ignore[assignment]
+    cat_transport._writer = writer  # type: ignore[assignment]
+    generation = 0
+    cat_transport._capture_provider_generation = lambda: generation
+
+    task = asyncio.create_task(getattr(cat_transport, exchange)("FA;"))
+    try:
+        await asyncio.wait_for(writer.first_drain_entered.wait(), 2)
+        generation += 1
+        cat_transport.last_valid_frame_monotonic = None
+        writer.release_first_drain.set()
+        with pytest.raises(CatCommandRejected):
+            await task
+        assert cat_transport.last_reply_monotonic is None
+    finally:
+        writer.release_first_drain.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_cat_silence_does_not_stamp(cat_transport: YaesuCatTransport) -> None:
@@ -686,6 +771,60 @@ async def test_simulator_frames_stamp_liveness(mock_radio: MockIcomRadio) -> Non
         await radio.disconnect()
 
 
+@pytest.mark.parametrize("command", [0xFB, 0xFA])
+async def test_lan_ack_and_nak_publish_reply_age(
+    civ_radio: IcomRadio, command: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from rigplane.web import runtime_helpers
+    from rigplane.web._delta_encoder import apply_delta
+    from test_web_server import _close_ws, _ws_connect, _ws_recv_frame
+
+    clock = VirtualClock(start=12.0)
+    clock.scope_to(monkeypatch, _civ_rx)
+    monkeypatch.setattr(
+        runtime_helpers, "time", SimpleNamespace(monotonic=lambda: 12.25)
+    )
+    radio = civ_radio
+    assert radio.connected
+    transport = radio._civ_transport
+    assert isinstance(transport, MockTransport)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    radio.set_state_change_callback(server._on_radio_state_change)
+    listener = await asyncio.start_server(server._handle_connection, "127.0.0.1", 0)
+    async with listener:
+        port = listener.sockets[0].getsockname()[1]
+        reader, writer, _ = await _ws_connect("127.0.0.1", port, "/api/v1/ws")
+
+        async def receive_state() -> dict[str, Any]:
+            async with asyncio.timeout(5):
+                while True:
+                    _, payload = await _ws_recv_frame(reader)
+                    event = json.loads(payload)
+                    if event["type"] == "state_update":
+                        return event["data"]
+
+        try:
+            view = apply_delta({}, await receive_state())
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] is None
+            radio._start_civ_rx_pump()
+            frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, command)
+            transport.queue_response(wrap_civ_in_udp(frame))
+
+            view = apply_delta(view, await receive_state())
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] == 250
+            assert radio.last_valid_frame_monotonic is None
+
+            await radio.soft_disconnect()
+            view = apply_delta(view, await receive_state())
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] is None
+        finally:
+            await _close_ws(writer)
+            radio.set_state_change_callback(None)
+            await radio._stop_civ_rx_pump()
+
+
 # ---------------------------------------------------------------------------
 # Public surfaces — /api/v1/info and the WebSocket state payload
 # ---------------------------------------------------------------------------
@@ -800,9 +939,22 @@ async def test_identity_only_liveness_refresh_reaches_existing_websocket(
 ) -> None:
     from types import SimpleNamespace
     from rigplane.web import runtime_helpers
+    from rigplane.web._delta_encoder import apply_delta
     from test_web_server import _close_ws, _ws_connect, _ws_recv_frame
 
     radio = IcomRadio("127.0.0.1", model="IC-7610")
+    # MOR-4214: the served frame age is wall-clock. Pin the payload clock to
+    # the latest frame stamp, so every build reports age 0 -- what a loaded
+    # host does when each broadcast is built in the same millisecond as its
+    # frame. Two refreshes then carry an equal age, and the delta encoder
+    # rightly leaves the unchanged ``connection`` block out of the second
+    # delta; the client view below is merged with the producer's
+    # ``apply_delta``, as a real client does.
+    monkeypatch.setattr(
+        runtime_helpers,
+        "time",
+        SimpleNamespace(monotonic=lambda: radio.last_valid_frame_monotonic or 0.0),
+    )
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     radio.set_state_change_callback(server._on_radio_state_change)
     listener = await asyncio.start_server(server._handle_connection, "127.0.0.1", 0)
@@ -820,7 +972,8 @@ async def test_identity_only_liveness_refresh_reaches_existing_websocket(
 
         try:
             baseline = await receive_state()
-            assert baseline["data"]["connection"]["liveness"]["lastFrameAgeMs"] is None
+            view = apply_delta({}, baseline)
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] is None
             before = radio._state_store.snapshot()
             for _ in range(2):
                 frame = parse_civ_frame(
@@ -832,15 +985,19 @@ async def test_identity_only_liveness_refresh_reaches_existing_websocket(
                     frame, generation=radio._civ_epoch
                 )
                 update = await receive_state()
-                body = update.get("changed", update.get("data"))
-                assert body["connection"]["liveness"]["lastFrameAgeMs"] is not None
+                view = apply_delta(view, update)
+                assert view["connection"]["liveness"]["lastFrameAgeMs"] == 0
                 assert update["transportSeq"] > baseline["transportSeq"]
                 key = server._public_state_delivery_key(before, health_revision=0)
                 with monkeypatch.context() as clock:
                     clock.setattr(
                         runtime_helpers,
                         "time",
-                        SimpleNamespace(monotonic=lambda: time.monotonic() + 1),
+                        SimpleNamespace(
+                            monotonic=lambda: (
+                                (radio.last_valid_frame_monotonic or 0.0) + 1
+                            )
+                        ),
                     )
                     assert (
                         server._public_state_delivery_key(before, health_revision=0)
@@ -859,11 +1016,21 @@ async def test_identity_only_liveness_refresh_reaches_existing_websocket(
 @pytest.mark.parametrize("model", ["IC-7300", "IC-705"])
 @pytest.mark.parametrize("command", [0x03, 0x25])
 async def test_relative_vfo_bootstrap_liveness_reaches_existing_websocket(
-    model: str, command: int
+    model: str, command: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from types import SimpleNamespace
+    from rigplane.web import runtime_helpers
+    from rigplane.web._delta_encoder import apply_delta
     from test_web_server import _close_ws, _ws_connect, _ws_recv_frame
 
     radio = IcomRadio("127.0.0.1", model=model)
+    # MOR-4214: payload age pinned to the latest frame stamp (see
+    # test_identity_only_liveness_refresh_reaches_existing_websocket).
+    monkeypatch.setattr(
+        runtime_helpers,
+        "time",
+        SimpleNamespace(monotonic=lambda: radio.last_valid_frame_monotonic or 0.0),
+    )
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     radio.set_state_change_callback(server._on_radio_state_change)
     listener = await asyncio.start_server(server._handle_connection, "127.0.0.1", 0)
@@ -881,7 +1048,8 @@ async def test_relative_vfo_bootstrap_liveness_reaches_existing_websocket(
 
         try:
             baseline = await receive_state()
-            assert baseline["data"]["connection"]["liveness"]["lastFrameAgeMs"] is None
+            view = apply_delta({}, baseline)
+            assert view["connection"]["liveness"]["lastFrameAgeMs"] is None
             store = radio._state_store
             store.configure_relative_vfo_retention(
                 generation=store.provider_generation, max_age=31, coherence_window=5
@@ -901,8 +1069,8 @@ async def test_relative_vfo_bootstrap_liveness_reaches_existing_websocket(
                 )
                 assert radio.last_valid_frame_monotonic is not None
                 update = await receive_state()
-                body = update.get("changed", update.get("data"))
-                assert body["connection"]["liveness"]["lastFrameAgeMs"] is not None
+                view = apply_delta(view, update)
+                assert view["connection"]["liveness"]["lastFrameAgeMs"] == 0
                 assert update["transportSeq"] > baseline["transportSeq"]
                 baseline = update
             after = store.snapshot()

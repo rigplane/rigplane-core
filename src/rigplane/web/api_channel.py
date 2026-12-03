@@ -17,11 +17,12 @@ adapter builds a ``StreamReader`` over the request body plus a capturing
 writer, runs the shared dispatch, and splits the captured HTTP bytes
 back into status/headers/body. What this transport serves is derived
 from the router's own ``API_ROUTE_TABLE`` — every ``/api/v1/*`` entry is
-reachable — so adding a route to the router is the only place to
-change. The router has no notion of "routes the UI needs", so there is
-no per-route api flag; reachability follows routing. Anything else (an
-unknown path or a routed path under the wrong method) answers 404
-without touching controller state.
+reachable except the WebRTC signalling routes under
+``API_CHANNEL_SIGNALLING_PREFIX`` — so adding a route to the router is
+the only place to change. The router has no notion of "routes the UI
+needs", so there is no per-route api flag; reachability follows routing.
+Anything else (an unknown path, a signalling route, or a routed path
+under the wrong method) answers 404 without touching controller state.
 
 TX-capable REST bodies are refused even where HTTP serves them: they key
 the transmitter, and over a data channel the UI keys PTT through the
@@ -43,8 +44,25 @@ Message types: REQ_HEAD carries UTF-8 JSON
 ``{method, path, query, headers}`` with ``query`` as
 ``{name: [values]}``; REQ_BODY carries raw bytes; a request is one
 REQ_HEAD, zero or more REQ_BODY, then END. The server answers RES_HEAD
-(JSON ``{status, headers}``), zero or more RES_BODY (each at most 16
-KB), then END; or one terminal ERROR (JSON ``{code, message}``).
+(JSON ``{status, headers}``), zero or more RES_BODY, then END; or one
+terminal ERROR (JSON ``{code, message}``).
+
+Chunking is part of the contract, in BOTH directions (MOR-272): no frame
+payload is bigger than ``RESPONSE_CHUNK_BYTES`` (16 KB), so a body is
+always a sequence of small frames carrying its request id, and END
+marks the last one (the channel is ordered and reliable, so position is
+the sequence). A sender never lets more than ``SEND_HIGH_WATER_BYTES``
+(32 KB) sit in the data channel's buffer: it waits on the channel's
+buffered amount before every frame. aiortc moves data-channel messages
+into SCTP one at a time from one queue shared by every channel and
+cannot interleave inside a message, so a single large message, or a deep
+buffer, holds back the ``control`` channel (the controller heartbeat)
+for as long as it takes to send at the current loss. A receiver answers
+an oversize frame with ERROR ``too_large`` and drops that request; a
+sender that relies on the peer to chunk is not conforming.
+:class:`ApiFrame` is the one frame encoder/parser, and
+:func:`api_request_messages` / :func:`api_response_messages` the one
+chunking rule, for Core and for an out-of-process peer.
 CANCEL asks the server to drop a request before it answers. Request ids
 are client-chosen and strictly increasing per channel: a REQ_HEAD with
 an id at or below the highest accepted one answers ERROR ``stale_id``
@@ -60,7 +78,7 @@ unchunked, proxies arbitrary URLs, and fails silently; go-webrtc/http
 max message size but no backpressure (a blocking receive stalls every
 request), no timeouts, and silent drops. This design keeps the
 id-multiplexing plus chunking idea and adds backpressure (wait while the
-data channel reports more than 256 KB buffered, resume on drain),
+data channel reports more than 32 KB buffered, resume on drain),
 per-request deadlines, explicit errors, and an allow-list instead of URL
 proxying.
 """
@@ -92,6 +110,7 @@ from typing import (
 from ..ws import WS_OP_BINARY  # noqa: TID251
 
 if TYPE_CHECKING:
+    from .channel_attach import DataChannelSpec  # noqa: TID251
     from .server import WebServer  # noqa: TID251
     from .transport.connection import Connection  # noqa: TID251
 
@@ -104,8 +123,13 @@ __all__ = [
     "SEND_HIGH_WATER_BYTES",
     "SEND_LOW_WATER_BYTES",
     "ApiChannelHandler",
+    "ApiFrame",
+    "ApiFrameError",
+    "ApiErrorFrame",
     "ApiMessageType",
+    "ApiPayloadError",
     "ApiRequestHead",
+    "ApiResponseHead",
     "ApiWireDefinition",
     "ApiWireHeader",
     "ApiWireHeaderField",
@@ -118,6 +142,8 @@ __all__ = [
     "api_channel_golden_documents_from_json",
     "api_channel_wire_definition",
     "api_path_allowed",
+    "api_request_messages",
+    "parse_api_server_frame",
     "api_response_messages",
 ]
 
@@ -143,7 +169,8 @@ class ApiMessageType(IntEnum):
 _FRAME_FORMAT: Final = ">BBIB"
 _FRAME_HEADER: Final = struct.Struct(_FRAME_FORMAT)
 
-#: Biggest RES_BODY payload the server ever emits in one frame.
+#: Biggest payload of ANY frame, in both directions (the name predates the
+#: rule covering requests; the browser reads it as its request chunk size).
 RESPONSE_CHUNK_BYTES: Final = 16 * 1024
 
 #: Biggest assembled request body the server accepts; past it ERROR ``too_large``.
@@ -156,11 +183,12 @@ MAX_IN_FLIGHT_REQUESTS: Final = 32
 #: ERROR ``timeout``. Read at request time so tests may patch it.
 REQUEST_DEADLINE_S: Final = 15.0
 
-#: While the data channel reports more than this buffered, sends wait.
-SEND_HIGH_WATER_BYTES: Final = 256 * 1024
+#: While the data channel reports more than this buffered, sends wait: at
+#: most two frames queue ahead of a control frame (see the module docstring).
+SEND_HIGH_WATER_BYTES: Final = 32 * 1024
 
 #: Resume threshold after a high-water wait (also the requested channel mark).
-SEND_LOW_WATER_BYTES: Final = 64 * 1024
+SEND_LOW_WATER_BYTES: Final = 16 * 1024
 
 #: Poll step for the drain wait (a short poll is the portable resume the
 #: wire contract requires; the threshold above is still requested).
@@ -239,6 +267,9 @@ class ApiWirePayload:
 #: change cannot drift past its exported contract.
 _WIRE_FIELD_TYPES: Final[Mapping[str, str]] = {
     "str": "string",
+    # ControllerRole is Literal["primary", "auxiliary"] — a string on the
+    # wire; the values are documented on the contract type itself.
+    "ControllerRole": "string",
     "str | None": "string | null",
     "int": "integer",
     "bool": "boolean",
@@ -253,6 +284,7 @@ def _payload_contract(
     carried_by: str,
     *,
     constant: tuple[str, str, str] | None = None,
+    exclude: frozenset[str] = frozenset(),
     optional: frozenset[str] = frozenset(),
     required: frozenset[str] = frozenset(),
     rename: Mapping[str, str] | None = None,
@@ -261,7 +293,7 @@ def _payload_contract(
 ) -> ApiWirePayload:
     """Derive one payload contract from the producer that owns it:
     names, order, types and required-ness come from the dataclass and
-    its defaults; notes, a leading constant, renames and the
+    its defaults; notes, a leading constant, exclusions, renames and the
     optional/required escapes (where the JSON shape differs from the
     dataclass) are declared by the caller. The wire-json tests conform
     the result to the real parsers and encoders.
@@ -270,6 +302,8 @@ def _payload_contract(
         [(constant[0], constant[1], True, constant[2])] if constant else []
     )
     for field in fields(producer):
+        if field.name in exclude:
+            continue
         name = (rename or {}).get(field.name, field.name)
         defaulted = field.default is not MISSING or field.default_factory is not MISSING
         rows.append(
@@ -318,6 +352,8 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
         ATTACH_ACK_VERSION,
         ChannelAttachedAck,
         ClientChannelParams,
+        RigctlAttachErrorCode,
+        RigctlAttachErrorV1,
     )
     from .handlers.control import ControlHello  # noqa: TID251
 
@@ -348,8 +384,9 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
         ),
         "attach_frame": _payload_contract(
             ClientChannelParams,
-            "first text frame on a client data channel",
+            "first text frame on control, api, scope-text and audio-text",
             constant=("type", '"attach"', "the attach discriminator"),
+            exclude=frozenset({"rigctl_version"}),
             rename={"controller_role": "role"},
             optional=frozenset({"controller_key"}),
             notes={
@@ -361,14 +398,34 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
         ),
         "attach_ack": _payload_contract(
             ChannelAttachedAck,
-            "first server text frame on a scope/audio channel",
+            "first server text frame on scope-text, audio-text or rigctl",
             constant=("type", '"attached"', "the ack discriminator"),
             rename={"version": "v"},
             required=frozenset({"channel", "version"}),
             notes={
-                "channel": 'the acked label: "scope" | "audio"',
-                "version": f"ack version, currently {ATTACH_ACK_VERSION}",
+                "channel": 'the acked kind: "scope" | "audio" | "rigctl"',
+                "v": f"ack version, currently {ATTACH_ACK_VERSION}",
             },
+        ),
+        "rigctl_attach_frame": ApiWirePayload(
+            1,
+            "first client attach frame on rigctl",
+            (
+                ("type", '"attach"', True, "the attach discriminator"),
+                ("controller_key", "string", True, "non-empty session key"),
+                ("role", "string", False, '"auxiliary" when absent'),
+                ("state_delta", "integer", False, "2 when absent"),
+                ("v", "integer", True, "requested rigctl protocol version"),
+            ),
+        ),
+        "rigctl_attach_error": _payload_contract(
+            RigctlAttachErrorV1,
+            "first server text frame on rigctl when attach is refused",
+            constant=("type", '"attach_error"', "the refusal discriminator"),
+            rename={"version": "v"},
+            required=frozenset({"channel", "version"}),
+            notes={"code": "receivers preserve unknown codes"},
+            codes=get_args(RigctlAttachErrorCode),
         ),
         "control_hello": _typed_dict_payload_contract(
             ControlHello,
@@ -391,7 +448,9 @@ class ApiWireDefinition:
     """The wire contract as a typed, JSON-serialisable record.
 
     The one machine-readable copy of the header layout, message types,
-    version, chunk size, limits, and the JSON payload contracts. Use
+    version, chunk size, limits, the JSON payload contracts, and the K5
+    data-channel set (``data_channels``: label, kind, ordering,
+    reliability and which frames each channel carries). Use
     :func:`dataclasses.asdict` for the plain-JSON form; every value
     round-trips through ``json`` unchanged.
     """
@@ -401,6 +460,7 @@ class ApiWireDefinition:
     message_types: ApiWireMessageTypes
     limits: ApiWireLimits
     payloads: dict[str, ApiWirePayload]
+    data_channels: tuple[DataChannelSpec, ...]
 
 
 def api_channel_wire_definition() -> ApiWireDefinition:
@@ -410,6 +470,8 @@ def api_channel_wire_definition() -> ApiWireDefinition:
     browser transport will consume and check this instead of re-listing
     values).
     """
+    from .channel_attach import DATA_CHANNELS  # noqa: TID251
+
     return ApiWireDefinition(
         version=API_CHANNEL_VERSION,
         header=ApiWireHeader(
@@ -435,6 +497,9 @@ def api_channel_wire_definition() -> ApiWireDefinition:
             send_low_water_bytes=SEND_LOW_WATER_BYTES,
         ),
         payloads=_api_channel_payload_contracts(),
+        # This contract is consumed by the browser transport, whose channel
+        # set excludes CAT. CAT offerers use the public Core attach codecs.
+        data_channels=tuple(spec for spec in DATA_CHANNELS if spec.kind != "rigctl"),
     )
 
 
@@ -507,6 +572,33 @@ class ApiRequestHead:
             headers[key] = value
         return cls(method=method, path=path, query=query, headers=headers)
 
+    def encode(self) -> bytes:
+        """Encode as the JSON payload of a REQ_HEAD frame (the client side)."""
+        return json.dumps(
+            {
+                "method": self.method,
+                "path": self.path,
+                "query": self.query,
+                "headers": self.headers,
+            }
+        ).encode("utf-8")
+
+
+class ApiPayloadError(ValueError):
+    """A RES_HEAD or ERROR payload a consumer's parser refuses (not JSON,
+    not an object, or a required field missing or mistyped)."""
+
+
+def _json_object(payload: bytes, what: str) -> dict[str, Any]:
+    """Decode a payload to a JSON object, or raise :class:`ApiPayloadError`."""
+    try:
+        obj = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ApiPayloadError(f"api {what} is not JSON: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ApiPayloadError(f"api {what} must be a JSON object")
+    return obj
+
 
 @dataclass(frozen=True, slots=True)
 class ApiResponseHead:
@@ -514,6 +606,33 @@ class ApiResponseHead:
 
     status: int
     headers: dict[str, str]
+
+    @classmethod
+    def parse(cls, payload: bytes) -> ApiResponseHead:
+        """Parse a RES_HEAD payload (the consumer side of :meth:`encode`).
+
+        Raises :class:`ApiPayloadError` on undecodable or non-object JSON,
+        a missing or non-integer ``status``, or a missing or mistyped
+        ``headers`` — the wire contract requires the ``headers`` key, as
+        the browser-side contract decoder enforces it. Unknown fields are
+        ignored (forward compatibility); a present-but-empty ``headers``
+        stays valid.
+        """
+        obj = _json_object(payload, "response head")
+        status = obj.get("status")
+        if type(status) is not int:
+            raise ApiPayloadError("api response head 'status' must be an integer")
+        headers_raw = obj.get("headers")
+        if not isinstance(headers_raw, dict):
+            raise ApiPayloadError("api response head 'headers' must be an object")
+        headers: dict[str, str] = {}
+        for key, value in headers_raw.items():
+            if type(key) is not str or type(value) is not str:
+                raise ApiPayloadError(
+                    "api response head 'headers' maps strings to strings"
+                )
+            headers[key] = value
+        return cls(status=status, headers=headers)
 
     def encode(self) -> bytes:
         """Encode as the JSON payload of a RES_HEAD frame."""
@@ -529,6 +648,22 @@ class ApiErrorFrame:
     code: str
     message: str
 
+    @classmethod
+    def parse(cls, payload: bytes) -> ApiErrorFrame:
+        """Parse an ERROR payload (the consumer side of :meth:`encode`).
+
+        Raises :class:`ApiPayloadError` on undecodable or non-object JSON
+        or a missing or non-string ``code``/``message``. ``code`` is kept
+        as the sender wrote it, so a code added later still parses.
+        Unknown fields are ignored.
+        """
+        obj = _json_object(payload, "error frame")
+        code = obj.get("code")
+        message = obj.get("message")
+        if type(code) is not str or type(message) is not str:
+            raise ApiPayloadError("api error frame 'code'/'message' must be strings")
+        return cls(code=code, message=message)
+
     def encode(self) -> bytes:
         """Encode as the JSON payload of an ERROR frame."""
         return json.dumps({"code": self.code, "message": self.message}).encode("utf-8")
@@ -539,6 +674,69 @@ def _encode_frame(msg_type: int, request_id: int, payload: bytes) -> bytes:
     return _FRAME_HEADER.pack(API_CHANNEL_VERSION, msg_type, request_id, 0) + payload
 
 
+API_CHANNEL_SIGNALLING_PREFIX = "/api/v1/transport/webrtc/"
+"""Route prefix the api channel never serves (see :func:`api_path_allowed`)."""
+
+
+class ApiFrameError(ValueError):
+    """A frame :meth:`ApiFrame.parse` refuses: ``code`` is the ERROR code
+    to answer (``malformed``, ``bad_version`` or ``too_large``) and
+    ``request_id`` the id it names (0 when the header is short)."""
+
+    def __init__(self, code: str, request_id: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.request_id = request_id
+
+
+@dataclass(frozen=True, slots=True)
+class ApiFrame:
+    """One binary api-channel frame: type, request id, payload.
+
+    ``type`` is the raw byte so an unknown type still parses (the server
+    answers it ``malformed``); compare with :class:`ApiMessageType`.
+    """
+
+    type: int
+    request_id: int
+    payload: bytes = b""
+
+    def encode(self) -> bytes:
+        """The wire bytes; raises :class:`ValueError` past the 16 KB rule."""
+        if len(self.payload) > RESPONSE_CHUNK_BYTES:
+            raise ValueError("api frame payload over RESPONSE_CHUNK_BYTES")
+        return _encode_frame(self.type, self.request_id, self.payload)
+
+    @classmethod
+    def parse(cls, data: bytes) -> ApiFrame:
+        """Parse wire bytes; raises :class:`ApiFrameError` for a short
+        frame, another version, or a payload over 16 KB."""
+        if len(data) < _FRAME_HEADER.size:
+            raise ApiFrameError(_MALFORMED, 0, "frame too short")
+        version, msg_type, request_id, _flags = _FRAME_HEADER.unpack_from(data)
+        if version != API_CHANNEL_VERSION:
+            raise ApiFrameError(_BAD_VERSION, request_id, "unsupported version")
+        payload = bytes(data[_FRAME_HEADER.size :])
+        if len(payload) > RESPONSE_CHUNK_BYTES:
+            raise ApiFrameError(_TOO_LARGE, request_id, "frame payload over 16 KB")
+        return cls(msg_type, request_id, payload)
+
+
+def parse_api_server_frame(frame: ApiFrame) -> ApiResponseHead | ApiErrorFrame | None:
+    """The typed meaning of a server frame's payload, with the producer's parsers.
+
+    RES_HEAD gives an :class:`ApiResponseHead` and ERROR an
+    :class:`ApiErrorFrame`. Every other type (RES_BODY, END, a type added
+    later) gives ``None``: a receiver skips what it does not know. Raises
+    :class:`ApiPayloadError` when a RES_HEAD or ERROR payload is malformed.
+    """
+    if frame.type == ApiMessageType.RES_HEAD:
+        return ApiResponseHead.parse(frame.payload)
+    if frame.type == ApiMessageType.ERROR:
+        return ApiErrorFrame.parse(frame.payload)
+    return None
+
+
 def api_path_allowed(method: str, path: str) -> bool:
     """True when the api channel routes ``(method, path)``.
 
@@ -547,9 +745,15 @@ def api_path_allowed(method: str, path: str) -> bool:
     under the wrong method) answers 404 without touching controller state.
     Transmit-capable *bodies* on reachable routes are refused later, before
     dispatch, with 403 (see :func:`_dispatch`).
+
+    The WebRTC signalling routes (:data:`API_CHANNEL_SIGNALLING_PREFIX`) are
+    not reachable: a peer that already holds a session cannot open another
+    peer connection through it, outside the signalling path that admitted it.
     """
     from .web_routing import api_route_for_path  # noqa: TID251
 
+    if path.startswith(API_CHANNEL_SIGNALLING_PREFIX):
+        return False
     route = api_route_for_path(path)
     if route is None:
         return False
@@ -559,8 +763,8 @@ def api_path_allowed(method: str, path: str) -> bool:
 class _ChannelHttpWriter:
     """An ``asyncio.StreamWriter`` stand-in capturing one HTTP response.
 
-    Handlers only ``write`` response bytes, ``drain`` them, read
-    ``peername`` (controller acquisition records the client), and
+    Handlers ``write`` response bytes, ``drain`` them, read
+    trusted ingress metadata, and
     ``close`` on oversize bodies — exactly the surface captured here.
     """
 
@@ -577,9 +781,11 @@ class _ChannelHttpWriter:
         """Capture needs no drain; present for the writer surface."""
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
-        """Answer ``peername`` with the data-channel peer, else the default."""
+        """Expose the peer address and ingress to the shared handlers."""
         if name == "peername":
             return self._peer
+        if name == "rigplane_api_channel":
+            return True
         return default
 
     def close(self) -> None:
@@ -776,18 +982,26 @@ class ApiChannelHandler:
 
     async def _handle_message(self, opcode: int, payload: bytes) -> bool:
         """Route one frame; True asks the receive loop to stop (closing)."""
-        if opcode != WS_OP_BINARY or len(payload) < _FRAME_HEADER.size:
+        if opcode != WS_OP_BINARY:
             await self._send_error(0, _MALFORMED, "frame too short")
             return False
-        version, msg_type, request_id, _flags = _FRAME_HEADER.unpack(
-            payload[: _FRAME_HEADER.size]
-        )
-        body = payload[_FRAME_HEADER.size :]
-        if version != API_CHANNEL_VERSION:
-            await self._send_error(request_id, _BAD_VERSION, "unsupported version")
-            with contextlib.suppress(Exception):
-                await self._conn.close(1000, "bad version")
-            return True
+        try:
+            frame = ApiFrame.parse(payload)
+        except ApiFrameError as exc:
+            state = self._requests.get(exc.request_id)
+            if exc.code == _TOO_LARGE and state is not None:
+                # An accepted request fails; one already dispatched ignores
+                # late frames exactly as ``_on_body`` does.
+                if not state.dispatched:
+                    self._fail_request(exc.request_id, _TOO_LARGE, str(exc))
+                return False
+            await self._send_error(exc.request_id, exc.code, str(exc))
+            if exc.code == _BAD_VERSION:
+                with contextlib.suppress(Exception):
+                    await self._conn.close(1000, "bad version")
+                return True
+            return False
+        msg_type, request_id, body = frame.type, frame.request_id, frame.payload
         if msg_type == ApiMessageType.REQ_HEAD:
             await self._on_head(request_id, body)
         elif msg_type == ApiMessageType.REQ_BODY:
@@ -829,15 +1043,18 @@ class ApiChannelHandler:
         if state is None or state.dispatched:
             return
         if len(state.buf) + len(payload) > MAX_REQUEST_BODY_BYTES:
-            state.dispatched = True
-            assert state.task is not None
-            state.task.cancel()
-            self._finish(request_id)
-            self._spawn_send(
-                self._send_error(request_id, _TOO_LARGE, "request body too large")
-            )
+            self._fail_request(request_id, _TOO_LARGE, "request body too large")
             return
         state.buf += payload
+
+    def _fail_request(self, request_id: int, code: str, message: str) -> None:
+        """Drop an accepted request and answer its terminal ERROR."""
+        state = self._requests[request_id]
+        state.dispatched = True
+        assert state.task is not None
+        state.task.cancel()
+        self._finish(request_id)
+        self._spawn_send(self._send_error(request_id, code, message))
 
     def _on_end(self, request_id: int) -> None:
         """Mark a request complete: its task now runs the HTTP dispatch."""
@@ -982,7 +1199,7 @@ class ApiChannelHandler:
     ) -> None:
         """Send one frame, waiting while the transport buffer is full.
 
-        While the data channel reports more than 256 KB still buffered,
+        While the data channel reports more than 32 KB still buffered,
         the send waits (short poll for the drain); the receive loop and
         every other request keep running meanwhile. With *timeout* the
         drain wait is bounded by the existing request deadline: past it
@@ -1006,7 +1223,7 @@ class ApiChannelHandler:
             except TimeoutError:
                 await self._abort_unwritable("send buffer stayed full")
                 raise
-        await self._conn.send_binary(_encode_frame(msg_type, request_id, payload))
+        await self._conn.send_binary(ApiFrame(msg_type, request_id, payload).encode())
 
 
 # Golden documents: the concrete frames the browser must handle,
@@ -1017,6 +1234,20 @@ _API_GOLDEN_TESTED_BY: Final = "tests/test_api_channel_golden.py::test_golden_do
 
 #: Where a live session key goes when replaying a committed attach frame.
 _GOLDEN_KEY_PLACEHOLDER: Final = "<SESSION-KEY>"
+
+
+def api_request_messages(
+    head: ApiRequestHead, body: bytes
+) -> list[tuple[ApiMessageType, bytes]]:
+    """REQ_HEAD, <=16 KB REQ_BODY chunks, END: the client side of the
+    chunking rule (an out-of-process peer sends exactly these)."""
+    messages = [(ApiMessageType.REQ_HEAD, head.encode())]
+    messages.extend(
+        (ApiMessageType.REQ_BODY, bytes(body[off : off + RESPONSE_CHUNK_BYTES]))
+        for off in range(0, len(body), RESPONSE_CHUNK_BYTES)
+    )
+    messages.append((ApiMessageType.END, b""))
+    return messages
 
 
 def api_response_messages(
@@ -1194,18 +1425,28 @@ def _golden_frame(
 
 
 def _golden_attach_document(label: str) -> GoldenTextDocument:
-    """The attach frame for one data-channel label (client -> server)."""
+    """The attach frame for one channel kind (client -> server); a split
+    kind's attach rides its reliable ``*-text`` companion."""
     keyless = label == "api"
-    decoded = {
-        "type": "attach",
-        "controller_key": None if keyless else _GOLDEN_KEY_PLACEHOLDER,
-        "state_delta": 2,
-        "role": "primary",
-    }
+    if label == "rigctl":
+        from .channel_attach import ClientChannelParams  # noqa: TID251
+
+        text = ClientChannelParams(
+            _GOLDEN_KEY_PLACEHOLDER, "auxiliary", state_delta=2, rigctl_version=1
+        ).to_attach_frame()
+        decoded = json.loads(text)
+    else:
+        decoded = {
+            "type": "attach",
+            "controller_key": None if keyless else _GOLDEN_KEY_PLACEHOLDER,
+            "state_delta": 2,
+            "role": "primary",
+        }
+        text = json.dumps(decoded)
     return GoldenTextDocument(
         direction="client->server",
         summary=f'the "{label}" attach frame (the first text frame)',
-        text=json.dumps(decoded),
+        text=text,
         decoded=decoded,
         template=None
         if keyless
@@ -1213,13 +1454,13 @@ def _golden_attach_document(label: str) -> GoldenTextDocument:
         outcome=(
             "silent until the first request (the keyless acquire path)"
             if keyless
-            else "answered by the attach ack; a resent frame is re-acknowledged"
+            else "answered by the attach ack (control: by the hello)"
         ),
     )
 
 
 def _golden_ack_document(kind: str) -> GoldenTextDocument:
-    """The attach ack for one lossy label (server -> client)."""
+    """The attach ack for one channel kind (server -> client)."""
     from .channel_attach import ChannelAttachedAck  # noqa: TID251
 
     text = ChannelAttachedAck(kind).encode()
@@ -1229,7 +1470,7 @@ def _golden_ack_document(kind: str) -> GoldenTextDocument:
         text=text,
         decoded=json.loads(text),
         template=None,
-        outcome="the client stops resending its attach",
+        outcome="the client opens its transport",
     )
 
 
@@ -1294,7 +1535,7 @@ def _golden_control_hello_document() -> GoldenTextDocument:
         decoded=json.loads(text),
         template=None,
         outcome=(
-            "the client stops resending its attach and learns the "
+            "the client opens its control transport and learns the "
             "server, radio and capability surface"
         ),
     )
@@ -1311,12 +1552,13 @@ def _request_head(
 
 
 async def api_channel_golden_documents() -> GoldenDocuments:
-    """Every concrete frame sequence the browser must handle, from the
-    server's own encoders; committed to ``api-channel-golden.json``,
+    """Concrete frame sequences from the server's own encoders,
+    committed to ``api-channel-golden.json``,
     replayed for real by ``tested_by``. Regenerate (repo root):
 
         uv run python -c "import asyncio, dataclasses, json; from rigplane.web.api_channel import api_channel_golden_documents as d; print(json.dumps(dataclasses.asdict(asyncio.run(d()))))" > frontend/src/lib/transport/api-channel-golden.json
     """
+    from .channel_attach import RigctlAttachErrorV1  # noqa: TID251
     from .server import _send_response  # noqa: TID251
 
     gf = _golden_frame
@@ -1407,13 +1649,22 @@ async def api_channel_golden_documents() -> GoldenDocuments:
     }
     documents: dict[str, GoldenDocument] = {
         f"attach_{label}": _golden_attach_document(label)
-        for label in ("control", "scope", "audio", "api")
+        for label in ("control", "scope", "audio", "api", "rigctl")
     }
     documents.update(
         {
             f"attach_ack_{kind}": _golden_ack_document(kind)
-            for kind in ("scope", "audio")
+            for kind in ("scope", "audio", "rigctl")
         }
+    )
+    rigctl_busy = RigctlAttachErrorV1("rigctl_busy").encode()
+    documents["attach_error_rigctl_busy"] = GoldenTextDocument(
+        direction="server->client",
+        summary="the rigctl attach refusal while a rigctl channel is active",
+        text=rigctl_busy,
+        decoded=json.loads(rigctl_busy),
+        template=None,
+        outcome="the server refuses the new rigctl channel",
     )
     documents["audio_tx_format_opus"] = _golden_audio_tx_format_document(
         opus_decode=True, sample_rate=48000

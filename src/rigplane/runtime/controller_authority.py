@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,17 @@ class _Session:
 
 
 _current: ContextVar[ControllerTicket | None] = ContextVar("controller", default=None)
+
+
+class ControllerStatus(TypedDict):
+    protocol_version: Literal[1]
+    mode: Literal["local", "remote"]
+    ptt_style: Literal["latch", "momentary"]
+    state: str
+    generation: int
+    ttl_ms: int
+    heartbeat_ms: int
+    remaining_ms: int
 
 
 class ControllerAuthority:
@@ -140,11 +151,16 @@ class ControllerAuthority:
         except Exception:
             return False
 
-    def status(self) -> dict[str, object]:
+    def status(self, *, momentary_only: bool = False) -> ControllerStatus:
         self._expire()
+        if self._state == "blocked" and self._is_ready():
+            self._state = "idle"
         return {
             "protocol_version": 1,
             "mode": self.mode,
+            "ptt_style": "momentary"
+            if momentary_only or self.mode == "remote"
+            else "latch",
             "state": self._state,
             "generation": self.generation,
             "ttl_ms": self.TTL_MS,
@@ -191,7 +207,7 @@ class ControllerAuthority:
             return self._open_session(client)
         if self._taking_back or self._state in ("held", "revoking"):
             raise ControllerError("controller_busy", 409)
-        if self._state == "blocked" or not self._is_ready():
+        if not self._is_ready():
             raise ControllerError("controller_not_ready", 503)
         self.generation += 1
         self._key = secrets.token_hex(32)
@@ -367,6 +383,38 @@ class ControllerAuthority:
         if ticket.session_id is None:
             raise ControllerError("controller_invalid")
         self._controls[ticket.session_id] = ticket
+
+    def control_session_ids(self, ticket: ControllerTicket) -> list[str]:
+        """Registration ids of the live control channels of *ticket*'s side.
+
+        A session's control channels attach with one label each: the
+        primary and every auxiliary control channel (the browser runs as
+        an auxiliary when a native controller holds the primary). An
+        auxiliary data channel (audio, scope) shares the session but
+        carries a different label. This lists the labels of the primary
+        and the session's registered channels, so a targeted
+        notification reaches every control channel of the session; the
+        server's session-queue registry filters out labels that never
+        registered. Empty when the ticket's side has no live primary:
+        the session expired or was released, the control channels
+        detached, or the ticket is the sessionless ambient one.
+        """
+        self.validate(ticket)
+        tickets: list[ControllerTicket] = []
+        if ticket.tx_owner is not None:
+            session = self._sessions.get(ticket.tx_owner)
+            if session is None:
+                return []
+            if session.primary is not None:
+                tickets.append(session.primary)
+            tickets.extend(session.channels)
+        else:
+            if self._primary is not None:
+                tickets.append(self._primary)
+            tickets.extend(self._channels)
+        return list(
+            dict.fromkeys(t.session_id for t in tickets if t.session_id is not None)
+        )
 
     def claim_audio(self, ticket: ControllerTicket, source: object) -> None:
         self.validate(ticket)

@@ -33,9 +33,11 @@ live request path.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from rigplane.core.serial_open import SerialOpenOsError
 
 __all__ = [
     "VfoSlotPublic",
@@ -66,6 +68,10 @@ __all__ = [
     "SdrStatusPublic",
     "WsClientsPublic",
     "ServerStatePublic",
+    "RadioOwnedModePublic",
+    "OperatingModeRestrictionPublic",
+    "OperatingModeEvidencePublic",
+    "OperatingModeObservationPublic",
     "StateUpdateEnvelope",
 ]
 
@@ -168,6 +174,9 @@ class ReceiverStatePublic(_Strict):
     toneFreq: int | None = None
     tsqlFreq: int | None = None
     repeaterShift: int | None = None
+    # Duplex offset magnitude in Hz (MOR-3624): read over CI-V 0C, written
+    # over 0D. ``None`` until observed.
+    repeaterOffsetHz: int | None = None
     # Neutral tone squelch type (MOR-3377): the observation adapters publish
     # the ``core/types.py: ToneSquelchType`` member value as a string, or
     # ``None`` for a selector code outside the profile's
@@ -230,11 +239,10 @@ class ScopeControlsPublic(_Strict):
 class FieldStatusPublic(_Strict):
     """Per-field freshness / availability entry (snapshot path only).
 
-    ``observed=False`` entries carry only the first four fields; observed
-    entries add ``lastObservedMonotonic`` / ``maxAge`` / ``source`` /
-    ``quality``. All five extras are therefore optional. ``quality`` (a
-    ``string[]``) is emitted at runtime but was absent from the old TS
-    interface (MOR-881 contract correction).
+    Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
+    ``source`` and ``quality``. A declared read failure adds a
+    ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
+    that contradicts a profile availability condition.
 
     ``available`` and ``stale`` come from an observed entry's freshness
     (``runtime_helpers._freshness_availability``). ``missing``,
@@ -244,17 +252,16 @@ class FieldStatusPublic(_Strict):
     carry it, ``unavailable`` when the caller's resolved availability map
     reads its ``available_when`` clauses as ``False`` or ``None``
     (``acquisition_scheduler.resolve_available_when``), ``missing``
-    otherwise. ``unavailable`` needs the availability argument and
-    ``undeclared`` needs the declared argument at
-    ``runtime_helpers.build_public_state_payload_from_snapshot``; either can
-    be emitted when its corresponding argument is passed alone. A caller that
-    passes neither gets ``missing``.
+    otherwise. ``runtime_helpers.build_public_state_payload_from_snapshot``
+    also projects an active declared read refusal as ``unavailable``.
     """
 
     storePath: str
     observed: bool
     freshness: Literal["unknown", "fresh", "stale"]
     availability: Literal["missing", "available", "stale", "unavailable", "undeclared"]
+    message: str | None = None
+    unavailableMode: str | None = None
     lastObservedMonotonic: float | None = None
     maxAge: float | None = None
     source: dict[str, object] | None = None
@@ -367,6 +374,7 @@ class RadioHealthPublic(_Strict):
     ]
     sinceMs: int
     lastError: str | None = None
+    osError: SerialOpenOsError | None = None
     # MOR-4014: True while the scope-health monitor judges the radio's scope
     # screen hidden (operator on a front-panel menu or another screen,
     # MOR-3690). Absent until it has judged; False once the scope is visible.
@@ -418,22 +426,27 @@ class AudioDeviceCandidatePublic(_Strict):
 
 
 class AudioReceiveFailurePublic(_Strict):
-    """The latest RX-start failure Core retained (schema version 1)."""
+    """Retained RX-start or RX-restoration failure (schema version 1).
+
+    Exhausted LAN repair uses ``stage=rx_recovery``,
+    ``code=core_rx_restore_failed``, ``reason=retries_exhausted``.
+    """
 
     stage: str
     code: str
     reason: str
+    message: str | None = None
     holder: str | None = None
     candidates: list[AudioDeviceCandidatePublic] = Field(default_factory=list)
 
 
 class AudioReceivePublic(_Strict):
-    """Structured RX-audio start facts (MOR-4279), served by ``GET
+    """Structured RX-audio failure facts, served by ``GET
     /api/v1/info`` and pushed on the control WS as a state-payload leaf.
 
     Produced by the one producer ``AudioBroadcaster.rx_start_status``;
-    ``failure`` is ``None`` while the last RX start succeeded. Optional on
-    :class:`ServerStatePublic`: only the web server injects it.
+    ``failure`` is ``None`` when no start or restoration failure is retained.
+    Optional on :class:`ServerStatePublic`: only the web server injects it.
     """
 
     schemaVersion: int
@@ -534,6 +547,54 @@ class WsClientsPublic(_Strict):
     audio: int = 0
 
 
+class OperatingModeRestrictionPublic(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    operation: str
+    receiver: str
+    certainty: str
+
+
+class OperatingModeEvidencePublic(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    kind: str
+    commandId: str
+    target: str
+    commandSource: str | None = None
+    sessionId: str | None = None
+    observedAtMonotonic: float | None = None
+    providerGeneration: int | None = None
+
+
+class OperatingModeObservationPublic(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    source: dict[str, Any]
+    observedAtMonotonic: float
+    maxAge: float | None = None
+    quality: list[str]
+    providerGeneration: int
+
+
+class RadioOwnedModePublic(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str
+    label: str
+    scope: str
+    activity: str = "unknown"
+    certainty: str | None = None
+    restrictions: list[OperatingModeRestrictionPublic] = Field(default_factory=list)
+    enterCapability: str = "unavailable"
+    leaveCapability: str = "unavailable"
+    enterInstruction: str = ""
+    enterProvenance: str = ""
+    leaveInstruction: str = ""
+    leaveProvenance: str = ""
+    evidenceRefs: list[str] = Field(default_factory=list)
+    evidence: list[OperatingModeEvidencePublic] = Field(default_factory=list)
+    message: str | None = None
+    translationKey: str = ""
+    observation: OperatingModeObservationPublic | None = None
+
+
 class ServerStatePublic(_Strict):
     """The full public radio-state payload (server-sent portion).
 
@@ -557,6 +618,7 @@ class ServerStatePublic(_Strict):
     # defaults preserve generated compile-time compatibility for old consumers.
     stateContractVersion: Literal[1] = 1
     providerGeneration: int = 0
+    radioOwnedModes: list[RadioOwnedModePublic] = Field(default_factory=list)
 
     # Global slow-state / TX flags.
     # ``active`` is set to "MAIN"/"SUB" in exactly three places:
@@ -636,7 +698,7 @@ class ServerStatePublic(_Strict):
     monitorMute: MonitorMutePublic | None = None
     # Live SDR panadapter status, likewise server-injected only (MOR-3201).
     sdr: SdrStatusPublic | None = None
-    # Structured RX-audio start facts, likewise server-injected only
+    # Structured RX-audio failure facts, likewise server-injected only
     # (MOR-4279); the same record ``GET /api/v1/info`` serves as its
     # ``audioReceive`` object.
     audioReceive: AudioReceivePublic | None = None

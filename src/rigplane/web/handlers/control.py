@@ -39,6 +39,10 @@ from ...core.types import MemoryProfile
 from ...runtime.controller_authority import ControllerAuthority, ControllerError
 from ...core.state_store import FreshnessState, StateStore
 from ..monitor_mute import MonitorMuteState, apply_monitor_mute  # noqa: TID251
+from ..mod_input_warning import (  # noqa: TID251
+    ModInputWarningHost,
+    warn_when_mod_input_blocks_voice,
+)
 from ...profiles import (
     CwTextSendCancelledError,
     MemoryWriteUnverifiedError,
@@ -48,7 +52,7 @@ from ...profiles import (
     resolve_radio_profile,
 )
 from ...profiles.control_domain import encode_legacy_control, validate_control_raw_value
-from ...runtime._poller_types import SetNarrow
+from ...runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED, SetNarrow
 from ...runtime._dual_rx_runtime import require_receiver_for_profile
 from ...runtime.tx_interlock import (
     RfState,
@@ -59,16 +63,21 @@ from ...runtime.tx_interlock import (
     resolve_rf_state,
     send_civ_frame,
 )
-from ...runtime.managed_tx_authority import ManagedTxAuthority
+from ...runtime.managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission
 from ...runtime.managed_tx_state import (
+    ActuationOperation,
+    ManagedTxActuationRefused,
     ManagedTxIntentKind,
     ManagedTxOutcome,
+    ManagedTxRefusalReason,
+    submission_refusal_reason,
     submission_refused_for_release_debt,
 )
 from ..protocol import (  # noqa: TID251
     decode_json,
     encode_json,
 )
+from ..api_contract import AudioRetryResult  # noqa: TID251
 from ..radio_poller import (  # noqa: TID251
     CommandQueue,
     ResetFilterWidth,
@@ -213,6 +222,7 @@ from ...capabilities import (
     CAP_XFC,
 )
 from ...radio_protocol import (
+    AudioRetryCapable,
     CivCommandCapable,
     ControlDomainCapable,
     MemoryCapable,
@@ -222,15 +232,19 @@ from ...radio_protocol import (
 __all__ = ["ControlHello", "ControlHandler", "control_hello_message"]
 
 logger = logging.getLogger(__name__)
+
 # Intent param carrying the TX owner `_enqueue_command` checked (MOR-3537).
 _TX_OWNER_PARAM = "_tx_owner"
 # Refusal wording when a rejected PTT receipt proves another owner held (MOR-3684).
 _PTT_HOLDER_CONFLICT = "another client is transmitting"
-# The only queue exception a rejected receipt may translate (MOR-3684):
-# `execute_positive_tx_queue_entry` collapsing a refused admission.
-_QUEUE_ADMISSION_REJECTED = "positive TX admission was rejected"
 # Refusal wording when a rejected PTT receipt proves a release is owed (MOR-3810).
 _PTT_RELEASING = "the previous transmission is still being released"
+
+
+class _ManagedPttRefused(CommandRejectedError):
+    def __init__(self, message: str, reason: ManagedTxRefusalReason) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class ControlHello(TypedDict):
@@ -303,7 +317,7 @@ def _queue_refused_for_ptt_holder(
     if (
         not isinstance(exc, CommandError)
         or isinstance(exc, CommandRejectedError)
-        or str(exc) != _QUEUE_ADMISSION_REJECTED
+        or str(exc) != POSITIVE_TX_ADMISSION_REJECTED
     ):
         return False
     return (
@@ -322,7 +336,7 @@ def _queue_refused_for_release_debt(
     if (
         not isinstance(exc, CommandError)
         or isinstance(exc, CommandRejectedError)
-        or str(exc) != _QUEUE_ADMISSION_REJECTED
+        or str(exc) != POSITIVE_TX_ADMISSION_REJECTED
     ):
         return False
     return (
@@ -839,6 +853,9 @@ class ControlHandler:
             decisions; defaults to ``time.monotonic``.
     """
 
+    # Each name's client metadata (params, state path, effect class) lives
+    # in ``command_metadata.py``; an unclassified name is published as
+    # ``forbidden`` (``contracts/command-vocabulary.json``).
     _COMMANDS = frozenset(
         [
             "set_freq",
@@ -983,6 +1000,7 @@ class ControlHandler:
             "get_af_mute",
             "set_af_mute",
             "set_monitor_mute",
+            "audio_retry",
             "get_tuning_step",
             "set_tuning_step",
             "get_utc_offset",
@@ -1142,7 +1160,7 @@ class ControlHandler:
                     "type": "state_update",
                     "data": initial,
                 }
-                await self._ws.send_text(encode_json(msg))
+                await self._send_direct(encode_json(msg))
                 self._enqueue_current_dx_spots()
                 await self._send_current_audio_session()
                 await self._send_current_managed_tx_document()
@@ -1254,7 +1272,7 @@ class ControlHandler:
             radio_ready=self._radio_ready(),
             capabilities=self._capabilities(),
         )
-        await self._ws.send_text(encode_json(msg))
+        await self._send_direct(encode_json(msg))
 
     def _capabilities(self) -> set[str]:
         caps = set(runtime_capabilities(self._radio)) - VFO_CAPABILITY_TAGS
@@ -1347,16 +1365,19 @@ class ControlHandler:
         elif msg_type == "controller_heartbeat":
             controller = getattr(self._radio, "_controller_authority", None)
             if isinstance(controller, ControllerAuthority):
-                await self._ws.send_text(
+                await self._send_direct(
                     encode_json(controller.heartbeat(controller.capture()))
                 )
         elif msg_type == "ping":
-            await self._send_json({"type": "pong"})
+            await self._send_direct(encode_json({"type": "pong"}))
         else:
             # Radio connect/disconnect is REST-only (``POST
             # /api/v1/radio/{connect,disconnect}``, MOR-3777); the old
             # ``radio_connect``/``radio_disconnect`` messages land here.
             logger.debug("control: unknown message type: %r", msg_type)
+
+    async def _send_direct(self, text: str) -> None:
+        await self._ws.send_text(text)
 
     async def _send_json(self, obj: dict[str, Any]) -> None:
         """Send a JSON message to the WebSocket client."""
@@ -1398,7 +1419,7 @@ class ControlHandler:
 
         if not callable(enqueue_baseline):
             msg_out = {"type": "state_update", "data": payload}
-            await self._ws.send_text(encode_json(msg_out))
+            await self._send_direct(encode_json(msg_out))
 
         self._enqueue_current_dx_spots()
 
@@ -1430,14 +1451,14 @@ class ControlHandler:
         if data is None:
             return
         try:
-            await self._ws.send_text(
+            await self._send_direct(
                 encode_json({"type": "event", "name": "audio_session", "data": data})
             )
         except BaseException as exc:
             logger.debug(
                 "control: failed to send audio_session snapshot", exc_info=True
             )
-            if isinstance(exc, asyncio.CancelledError):
+            if isinstance(exc, (asyncio.CancelledError, EOFError)):
                 raise
 
     async def _send_current_managed_tx_document(self) -> None:
@@ -1461,7 +1482,7 @@ class ControlHandler:
         if document is None:
             return
         try:
-            await self._ws.send_text(
+            await self._send_direct(
                 encode_json(
                     {
                         "type": "event",
@@ -1475,7 +1496,7 @@ class ControlHandler:
                 "control: failed to send managed-transmit document snapshot",
                 exc_info=True,
             )
-            if isinstance(exc, asyncio.CancelledError):
+            if isinstance(exc, (asyncio.CancelledError, EOFError)):
                 raise
 
     async def _handle_command(self, msg: dict[str, Any]) -> None:
@@ -1640,7 +1661,7 @@ class ControlHandler:
                     (now - last) * 1000,
                     count,
                 )
-            await self._ws.send_text(
+            await self._send_direct(
                 encode_json(
                     {
                         "type": "response",
@@ -1648,7 +1669,7 @@ class ControlHandler:
                         "ok": True,
                         "result": {"superseded": True},
                     }
-                )
+                ),
             )
         self._cmd_pending[key] = (cmd_id, name, params)
         if key not in self._cmd_flush_tasks:
@@ -1721,7 +1742,7 @@ class ControlHandler:
             return
 
         if self._radio is None:
-            await self._ws.send_text(
+            await self._send_direct(
                 encode_json(
                     {
                         "type": "response",
@@ -1729,8 +1750,13 @@ class ControlHandler:
                         "ok": False,
                         "error": "no_radio",
                         "message": "no radio connected",
+                        **(
+                            {"code": ManagedTxRefusalReason.OTHER}
+                            if name in self._MANAGED_PTT_COMMANDS
+                            else {}
+                        ),
                     }
-                )
+                ),
             )
             return
 
@@ -1741,7 +1767,10 @@ class ControlHandler:
                 command_id=str(cmd_id),
                 source="websocket",
             )
-            await self._ws.send_text(
+        except Exception as exc:
+            await self._send_command_failure(cmd_id, name, exc)
+        else:
+            await self._send_direct(
                 encode_json(
                     {
                         "type": "response",
@@ -1749,14 +1778,12 @@ class ControlHandler:
                         "ok": True,
                         "result": result,
                     }
-                )
+                ),
             )
-        except Exception as exc:
-            await self._send_command_failure(cmd_id, name, exc)
 
     async def _send_unknown_command(self, cmd_id: Any, name: Any) -> None:
         """Answer a command whose name is unknown (or not a string at all)."""
-        await self._ws.send_text(
+        await self._send_direct(
             encode_json(
                 {
                     "type": "response",
@@ -1765,7 +1792,7 @@ class ControlHandler:
                     "error": "unknown_command",
                     "message": f"unknown command: {name!r}",
                 }
-            )
+            ),
         )
 
     async def _send_command_failure(
@@ -1777,6 +1804,10 @@ class ControlHandler:
                 name,
                 exc,
                 exc_info=exc,
+            )
+        elif isinstance(exc, _ManagedPttRefused):
+            logger.warning(
+                "control: command %r failed: %s code=%s", name, exc, exc.reason.value
             )
         else:
             logger.warning("control: command %r failed: %s", name, exc)
@@ -1801,7 +1832,18 @@ class ControlHandler:
             error = "unsupported_command"
         else:
             error = "command_failed"
-        await self._ws.send_text(
+        refusal: dict[str, object] = {}
+        if name in self._MANAGED_PTT_COMMANDS:
+            reason = ManagedTxRefusalReason.OTHER
+            if isinstance(exc, _ManagedPttRefused):
+                reason = exc.reason
+            elif isinstance(exc, ControllerError):
+                if exc.code.startswith("controller_"):
+                    reason = ManagedTxRefusalReason.CONTROLLER_REFUSED
+            elif isinstance(exc, PermissionError) and self._read_only:
+                reason = ManagedTxRefusalReason.READ_ONLY
+            refusal["code"] = reason
+        await self._send_direct(
             encode_json(
                 {
                     "type": "response",
@@ -1809,8 +1851,9 @@ class ControlHandler:
                     "ok": False,
                     "error": error,
                     "message": message,
+                    **refusal,
                 }
-            )
+            ),
         )
 
     def _start_managed_ptt_disconnect(self) -> asyncio.Task[ManagedTxOutcome] | None:
@@ -2000,7 +2043,10 @@ class ControlHandler:
             )
         authority = self._managed_tx_authority
         if authority is None:
-            raise CommandRejectedError("managed transmit authority unavailable")
+            raise _ManagedPttRefused(
+                "managed transmit authority unavailable",
+                ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
+            )
         if name == "ptt":
             on = params.get("state")
             if type(on) is not bool:
@@ -2009,7 +2055,8 @@ class ControlHandler:
             on = name == "ptt_on"
         # Before the submission: a close while the key is in flight releases.
         self._last_ptt_on = on
-        pending: asyncio.Task[Any] | None = None
+        pending: asyncio.Task[ManagedTxSubmission] | None = None
+        submission: ManagedTxSubmission
         try:
             if on:
                 if self._server is None:
@@ -2037,19 +2084,61 @@ class ControlHandler:
             else:
                 submission = await authority.submit_ptt(False, self._tx_owner)
         except (CommandError, RuntimeError, TimeoutError) as exc:
+            if isinstance(exc, ManagedTxActuationRefused):
+                raise _ManagedPttRefused(
+                    "positive TX actuation was rejected", exc.reason
+                ) from exc
             if _queue_refused_for_ptt_holder(exc, pending, self._tx_owner):
-                raise CommandRejectedError(_PTT_HOLDER_CONFLICT) from exc
+                raise _ManagedPttRefused(
+                    _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                ) from exc
             if _queue_refused_for_release_debt(exc, pending):
-                raise CommandRejectedError(_PTT_RELEASING) from exc
-            raise CommandRejectedError(
-                "managed transmit authority unavailable"
+                raise _ManagedPttRefused(
+                    _PTT_RELEASING, ManagedTxRefusalReason.RELEASE_IN_PROGRESS
+                ) from exc
+            reason = (
+                ManagedTxRefusalReason.OTHER
+                if isinstance(exc, CommandError)
+                else ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE
+            )
+            if (
+                type(exc) is CommandError
+                and str(exc) == POSITIVE_TX_ADMISSION_REJECTED
+                and pending is not None
+                and pending.done()
+                and not pending.cancelled()
+                and pending.exception() is None
+            ):
+                reason = submission_refusal_reason(pending.result(), self._tx_owner)
+            raise _ManagedPttRefused(
+                "managed transmit authority unavailable", reason
             ) from exc
         if submission.outcome is not ManagedTxOutcome.ACCEPTED:
             if _ptt_refusal_names_holder(submission, self._tx_owner):
-                raise CommandRejectedError(_PTT_HOLDER_CONFLICT)
+                raise _ManagedPttRefused(
+                    _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                )
             if submission_refused_for_release_debt(submission):
-                raise CommandRejectedError(_PTT_RELEASING)
-            raise CommandRejectedError("managed PTT admission rejected")
+                raise _ManagedPttRefused(
+                    _PTT_RELEASING, ManagedTxRefusalReason.RELEASE_IN_PROGRESS
+                )
+            raise _ManagedPttRefused(
+                "managed PTT admission rejected",
+                submission_refusal_reason(submission, self._tx_owner),
+            )
+        server, radio = self._server, self._radio
+        if (
+            on
+            and radio is not None
+            and isinstance(server, ModInputWarningHost)
+            and any(
+                effect.operation is ActuationOperation.PTT_ON
+                for effect in submission.transition.effects
+            )
+        ):
+            server._spawn(
+                warn_when_mod_input_blocks_voice(server, radio, self._session_id)
+            )
         return {"state": on} if name == "ptt" else {}
 
     async def _execute_intent(
@@ -2321,6 +2410,18 @@ class ControlHandler:
             raise RuntimeError("radio does not support this command")
         year, month, day = await radio.get_system_date()
         return {"year": year, "month": month, "day": day}
+
+    async def _ro_audio_retry(
+        self, params: dict[str, Any], radio: "Radio | None"
+    ) -> dict[str, Any]:
+        result: AudioRetryResult
+        if not isinstance(radio, AudioRetryCapable):
+            result = {"accepted": False, "reason": "unsupported"}
+        elif await radio.retry_audio(wait=False):
+            result = {"accepted": True}
+        else:
+            result = {"accepted": False, "reason": "not_applicable"}
+        return dict(result)
 
     async def _ro_get_system_time(
         self, params: dict[str, Any], radio: "Radio | None"
@@ -2610,6 +2711,7 @@ class ControlHandler:
         ]
     ] = {
         "get_system_date": _ro_get_system_date,
+        "audio_retry": _ro_audio_retry,
         "get_system_time": _ro_get_system_time,
         "get_dual_watch": _ro_get_dual_watch,
         "get_tuner_status": _ro_get_tuner_status,

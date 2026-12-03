@@ -7,7 +7,12 @@ import { _resetLocale } from '$lib/i18n/store.svelte';
 import { validateCapabilities } from '$lib/types/capabilities';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { RxPlayer } from '../rx-player';
+import type { TxCaptureFailure } from '../tx-mic';
 type ConsumedRouting = Pick<RxPlayer, 'focus' | 'splitStereo' | 'setFocus' | 'setSplitStereo'>;
+
+const txFailure = (code: TxCaptureFailure['code'], category: string, reason: string): TxCaptureFailure => ({
+  code, category, reason, at: Date.now(),
+});
 // The rendered-toast describe runs the refusal through the REAL runtime
 // notification path. These imports are static on purpose: Toast, the i18n
 // runtime, the real ws-client bus, the audio manager singleton and the
@@ -94,7 +99,7 @@ vi.mock('../tx-mic', () => ({
     static supported() { return true; }
     constructor(
       _send: (data: ArrayBuffer) => void,
-      _onCaptureDied?: (reason: string) => void,
+      _onCaptureDied?: (failure: TxCaptureFailure) => void,
     ) {}
   },
 }));
@@ -292,9 +297,10 @@ describe('[new contract] AudioManager failure persistence and recovery (MOR-3753
   it('a genuine mic start failure latches txError without TX admission; an explicit stop acknowledges', async () => {
     const { audioManager } = await import('../audio-manager');
     const audio = await import('../../stores/audio.svelte');
-    txStart.mockResolvedValueOnce('TX MIC: permission denied');
+    const refused = txFailure('permission', 'NotAllowedError', 'permission denied');
+    txStart.mockResolvedValueOnce(refused);
 
-    await expect(audioManager.startTx()).resolves.toBe('TX MIC: permission denied');
+    await expect(audioManager.startTx()).resolves.toBe(refused.reason);
 
     expect(audioManager.txEnabled).toBe(false);
     expect(audio.getAudioState().txError).toBe(true);
@@ -307,11 +313,13 @@ describe('[new contract] AudioManager failure persistence and recovery (MOR-3753
   it('a retried capture clears the latched failure at entry, while the new capture is still pending', async () => {
     const { audioManager } = await import('../audio-manager');
     const audio = await import('../../stores/audio.svelte');
-    txStart.mockResolvedValueOnce('TX MIC: permission denied');
-    await expect(audioManager.startTx()).resolves.toBe('TX MIC: permission denied');
+    const refused = txFailure('permission', 'NotAllowedError', 'permission denied');
+    txStart.mockResolvedValueOnce(refused);
+    await expect(audioManager.startTx()).resolves.toBe(refused.reason);
     expect(audio.getAudioState().txError).toBe(true);
 
-    let settleCapture!: (reason: string | null) => void;
+    const retried = txFailure('capture', 'NotFoundError', 'capture failed (NotFoundError)');
+    let settleCapture!: (failure: TxCaptureFailure | null) => void;
     txStart.mockImplementationOnce(() => new Promise((resolve) => {
       settleCapture = resolve;
     }));
@@ -319,8 +327,8 @@ describe('[new contract] AudioManager failure persistence and recovery (MOR-3753
     expect(audio.getAudioState().txError).toBe(false);
     expect(audioManager.txEnabled).toBe(false);
 
-    settleCapture('TX MIC: capture failed (NotFoundError)');
-    await expect(retry).resolves.toBe('TX MIC: capture failed (NotFoundError)');
+    settleCapture(retried);
+    await expect(retry).resolves.toBe(retried.reason);
     expect(audio.getAudioState().txError).toBe(true);
     expect(audioManager.txEnabled).toBe(false);
     audioManager.stopTx();
@@ -329,21 +337,21 @@ describe('[new contract] AudioManager failure persistence and recovery (MOR-3753
   it('operator cancellation of the capture start latches no failure', async () => {
     const { audioManager } = await import('../audio-manager');
     const audio = await import('../../stores/audio.svelte');
-    txStart.mockResolvedValueOnce('TX MIC: capture start cancelled');
+    txStart.mockResolvedValueOnce(txFailure('cancelled', 'cancelled', 'capture start cancelled'));
 
-    await expect(audioManager.startTx()).resolves.toBe('TX MIC: capture start cancelled');
+    await expect(audioManager.startTx()).resolves.toBe('capture start cancelled');
 
     expect(audioManager.txEnabled).toBe(false);
     expect(audio.getAudioState().txError).toBe(false);
   });
 
-  it('a thrown capture-setup failure latches the failed state and still propagates', async () => {
+  it('a thrown capture-setup failure latches the failed state and resolves through the failure path', async () => {
     const { audioManager } = await import('../audio-manager');
     const audio = await import('../../stores/audio.svelte');
     const failure = new Error('AudioContext unavailable');
     txStart.mockRejectedValueOnce(failure);
 
-    await expect(audioManager.startTx()).rejects.toBe(failure);
+    await expect(audioManager.startTx()).resolves.toBe('Error: AudioContext unavailable');
 
     expect(audioManager.txEnabled).toBe(false);
     expect(audio.getAudioState().txError).toBe(true);
@@ -468,11 +476,19 @@ describe('[new contract] AudioManager failure persistence and recovery (MOR-3753
 // tests/test_web_usb_pairing_integration.py
 // ::test_w1_exclusive_preferred_in_use_refusal_reaches_ws_client
 // [codec-held-by-another-program]. The same test asserts that an
-// access-denied failure keeps `reason: 'other'`.
+// access-denied failure carries `reason: 'device_access_denied'` (P22).
 const IN_USE_REFUSAL_FRAME = {
   type: 'error',
   message: 'audio_start: RX audio failed to start: device_in_use',
   reason: 'device_in_use',
+};
+
+// P22: the exact wire frame the backend emits when Windows refuses the
+// open with E_ACCESSDENIED (see tests/test_audio_access_denied_p22.py).
+const ACCESS_DENIED_REFUSAL_FRAME = {
+  type: 'error',
+  message: 'audio_start: RX audio failed to start: device_access_denied',
+  reason: 'device_access_denied',
 };
 
 describe('RX refusal reason routing (MOR-3823)', () => {
@@ -630,6 +646,24 @@ describe('RX refusal reason routing (MOR-3823)', () => {
     );
   });
 
+  // P22: Windows refused the open with E_ACCESSDENIED — another program
+  // holds the endpoint or the microphone privacy toggle blocks it.
+  const ACCESS_DENIED_TOAST_TEXT =
+    "Another program is using the radio's audio device, or Windows privacy settings block access to it. Close the other program or allow microphone access, then reconnect.";
+
+  it('device_access_denied gets the access-denied toast once and latches the refusal', async () => {
+    const { audioManager, audio, notify, socket } = await rig('localhost');
+    const frame = ACCESS_DENIED_REFUSAL_FRAME;
+    serverText(socket, frame);
+    serverText(socket, frame);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(
+      'error', ACCESS_DENIED_TOAST_TEXT, 'rxAudioAccessDenied',
+    );
+    expect(audioManager.rxEnabled).toBe(false);
+    expect(audio.getAudioState().rxError).toBe(true);
+  });
+
   it('a holder name never changes the toast of another reason', async () => {
     const { notify, socket } = await rig('localhost');
     serverText(socket, { ...RX_REFUSAL_FRAME, reason: 'other', holder: 'wsjtx.exe' });
@@ -644,6 +678,30 @@ describe('RX refusal reason routing (MOR-3823)', () => {
     expect(audio.getAudioState().rxError).toBe(false);
     serverText(FakeWebSocket.instances[FakeWebSocket.instances.length - 1], frame);
     expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it('missing PortAudio explains installation once and stops automatic RX retries', async () => {
+    const { audioManager, audio, notify, socket } = await rig('localhost');
+    const frame = {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: Audio library missing',
+      reason: 'audio_library_missing',
+    };
+    serverText(socket, frame);
+    serverText(socket, frame);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining('sudo apt install libportaudio2'),
+      'rxAudioStartFailed',
+      { reason: expect.stringContaining('sudo apt install libportaudio2') },
+    );
+    expect(audioManager.rxEnabled).toBe(false);
+    expect(audio.getAudioState().rxError).toBe(true);
+    const sent = socket.sent.length;
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(socket.sent).toHaveLength(sent);
+    expect(notify).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -732,6 +790,23 @@ describe('RX refusal toast through the real runtime notification path (MOR-3823)
     expect(renderedErrorToasts()).toEqual([NEUTRAL_TOAST_TEXT]);
   });
 
+  it('renders the missing-library installation guidance through the production notifier', () => {
+    app = mount(Toast, { target: host });
+    flushSync();
+    runtimeBoundAudioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    serverText(socket, {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: Audio library missing',
+      reason: 'audio_library_missing',
+    });
+    flushSync();
+    expect(renderedErrorToasts()).toEqual([
+      expect.stringContaining('sudo apt install libportaudio2'),
+    ]);
+  });
+
   it.each([
     ['en-US', 'The radio\'s audio input is in use by another program. Close it, then turn the audio on again.'],
     ['ru-RU', 'Звуковой вход радио занят другой программой. Закройте её, затем включите аудио снова.'],
@@ -745,6 +820,24 @@ describe('RX refusal toast through the real runtime notification path (MOR-3823)
     const socket = FakeWebSocket.instances[0];
     socket.open();
     serverText(socket, IN_USE_REFUSAL_FRAME);
+    flushSync();
+
+    expect(renderedErrorToasts()).toEqual([text]);
+  });
+
+  it.each([
+    ['en-US', 'Another program is using the radio\'s audio device, or Windows privacy settings block access to it. Close the other program or allow microphone access, then reconnect.'],
+    ['ru-RU', 'Другая программа использует звуковое устройство радио, или параметры конфиденциальности Windows блокируют доступ к нему. Закройте другую программу или разрешите доступ к микрофону, затем переподключитесь.'],
+    ['ja-JP', '別のプログラムが無線機の音声デバイスを使用しているか、Windowsのプライバシー設定がアクセスをブロックしています。他のプログラムを閉じるか、マイクへのアクセスを許可してから、再接続してください。'],
+  ])('renders the access-denied sentence in %s through the real runtime path', (locale, text) => {
+    setLocale(locale as 'en-US' | 'ru-RU' | 'ja-JP');
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    runtimeBoundAudioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    serverText(socket, ACCESS_DENIED_REFUSAL_FRAME);
     flushSync();
 
     expect(renderedErrorToasts()).toEqual([text]);
@@ -876,7 +969,9 @@ describe('real capture results after manager stop (MOR-3753)', () => {
   it.each(['insecure', 'unsupported'] as const)('a current %s refusal still latches failure', async (reason) => {
     const { audioManager, getAudioState } = await rig();
     refuse(reason);
-    expect(await audioManager.startTx()).toMatch(/^TX MIC:/);
+    expect(await audioManager.startTx()).toBe(
+      reason === 'insecure' ? 'insecure context' : 'microphone capture not supported',
+    );
     expect(getAudioState().txError).toBe(true);
     expect(audioManager.txEnabled).toBe(false);
   });
@@ -884,7 +979,7 @@ describe('real capture results after manager stop (MOR-3753)', () => {
   it('a current PCM refusal still latches when TxMic internally tears capture down', async () => {
     const { audioManager, getAudioState } = await rig();
     enablePcm(44100);
-    await expect(audioManager.startTx()).resolves.toBe('TX MIC: unsupported mic sample rate 44100 Hz');
+    await expect(audioManager.startTx()).resolves.toBe('unsupported mic sample rate 44100 Hz');
     expect(track.stop).toHaveBeenCalledOnce();
     expect(getAudioState().txError).toBe(true);
     expect(audioManager.txEnabled).toBe(false);

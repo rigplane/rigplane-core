@@ -188,6 +188,7 @@ meter_coalescing_window_seconds = 0.2
 
 [state_acquisition.capabilities]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.unselected.freq_mode.freq_hz",
@@ -304,6 +305,13 @@ supported_controls = [
     "receiver.main.active.freq_mode.mode",
     "global.tx_state.ptt",
 ]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
 
 # MOR-2540: Po/SWR/ALC/COMP are TX-only 0x15 meters, gated exactly as
 # rigs/ic7610.toml (same Icom LAN/WiFi link family) and rigs/ic7300.toml's
@@ -537,6 +545,9 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): 18 01 turns the radio on only from standby
+# (CI-V guide note *4, p.5). From Icom documentation, not bench-proven.
+power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 # Per-band ratings are on the bands below (Basic manual, Specifications:
 # 10 W on 144/430/1200 MHz, 2 W on 2400/5600 MHz, SSB/CW/FM/RTTY/DV).
 max_watts = 10
@@ -564,6 +575,7 @@ table = "standard_50"
 # and ATV (23) are out of scope.
 list = ["USB", "LSB", "CW", "CW-R", "AM", "FM", "RTTY", "RTTY-R", "DV"]
 families = { cw = ["CW", "CW-R"] }
+entries = { "CW-R" = { hamlib = "CWR" }, "RTTY-R" = { hamlib = "RTTYR" } }
 
 [data_mode]
 # CI-V 0x1A 0x06 (p.14, format p.23): 00 = OFF, 01 = ON, filter 01-03.

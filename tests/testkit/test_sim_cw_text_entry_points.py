@@ -43,6 +43,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.rig_loader import load_rig
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
@@ -644,9 +645,37 @@ async def _pending_sends(
     first = asyncio.create_task(outcome(s.port, "AAA"))
     await asyncio.sleep(0.05)
     second = asyncio.create_task(outcome(s.port, "BBB"))
-    await asyncio.sleep(0.05)
-    # Observation only: the first send holds the send lock, KM not yet sent.
-    assert s.radio._cw_text_lock.locked()  # noqa: SLF001
+
+    # Observation only: both sends parked inside send_cw_text, KM not yet
+    # sent. A fixed sleep used to assume both sends cross client, server
+    # and radio within 50 ms; on a saturated box they need more turns, so
+    # wait for the parked state through the shared real-event waiter
+    # (``await_until``) instead of the clock. The lock alone is not
+    # enough: it only proves one send was admitted (its generation
+    # captured), while the other may still be unscheduled and would then
+    # be admitted after the stop below and succeed. One holder plus one
+    # queued waiter proves both were admitted before the stop. A send
+    # that finishes first fails here with its outcome instead of hanging
+    # to the deadline.
+    def both_parked() -> bool:
+        lock = s.radio._cw_text_lock  # noqa: SLF001
+        waiters = getattr(lock, "_waiters", None) or ()
+        finished = [task for task in (first, second) if task.done()]
+        if finished:
+            outcomes = []
+            for task in finished:
+                try:
+                    outcomes.append(task.result())
+                except BaseException as exc:
+                    outcomes.append(repr(exc))
+            raise AssertionError(
+                f"a send finished before parking behind the lock: {outcomes!r}"
+            )
+        return lock.locked() and len(waiters) >= 1
+
+    await await_until(
+        both_parked, timeout=10, description="both sends parked behind the send lock"
+    )
     assert s.model.keying_memory == {}
     assert not first.done() and not second.done()
     return first, second
@@ -695,7 +724,27 @@ async def _end_pending_sends(s: SimpleNamespace, how: str) -> tuple[int, dict]:
                 {"operation": "force_off"},
             )
         )
-    await asyncio.sleep(0.05)
+    # The stop has to reach the radio BEFORE the held reply is released:
+    # the first send writes its KM the moment the exchange gate opens, and
+    # only a send already ended refuses it. A fixed 50 ms sleep lost that
+    # race on a loaded host -- the reply went out while the HTTP stop was
+    # still in flight and "AAA" landed in the keyer memory -- so wait for
+    # the real event instead: the stop bumps the send generation, a
+    # force-off invalidates the abort fence first (its managed CW stop and
+    # the generation bump follow).
+    generation = s.radio._cw_text_generation  # noqa: SLF001
+    runner = getattr(s.radio, "_local_tx_work", None)
+    fence = getattr(runner, "_abort_fence", None)
+    epoch = fence.epoch if fence is not None else None
+
+    def sends_ended() -> bool:
+        if s.radio._cw_text_generation > generation:  # noqa: SLF001
+            return True
+        return fence is not None and fence.epoch > epoch  # type: ignore[operator]
+
+    await await_until(
+        sends_ended, timeout=10, description="the stop never ended the pending sends"
+    )
     s.wire.release.set()
     return await asyncio.wait_for(stop, 10)
 

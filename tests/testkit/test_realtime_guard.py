@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from rigplane.testing.realtime import scan_python
 from rigplane_testkit.realtime_guard import (
     TestFacts,
     analyze_source,
@@ -99,6 +100,24 @@ def test_a_keyword_delay_is_read_like_a_positional_one() -> None:
     )
     assert not facts["test_zero"].effects
     assert facts["test_positive"].effects == {"asyncio.sleep"}
+
+
+def test_inline_realtime_marker_applies_to_the_call_only() -> None:
+    facts = _facts(
+        """
+        import asyncio
+        import time
+
+        async def test_marked():
+            time.sleep(1)  # real-time: waits for a real socket timeout
+            await asyncio.sleep(1)
+
+        def test_empty_reason():
+            time.sleep(1)  # real-time:
+        """
+    )
+    assert facts["test_marked"].violations() == {"asyncio.sleep"}
+    assert facts["test_empty_reason"].violations() == {"time.sleep"}
 
 
 def test_import_aliases_are_resolved() -> None:
@@ -244,6 +263,61 @@ def test_the_virtual_clock_exempts_only_what_it_virtualizes() -> None:
     assert facts["test_thread_wait_on_a_virtual_loop"].violations() == {
         "thread-timeout"
     }
+
+
+def test_per_call_scan_preserves_virtual_clock_and_reports_real_calls() -> None:
+    source = """import asyncio as aio
+import time
+from rigplane.testing.timing import virtual_clock as clocked
+
+@clocked
+async def test_decorated(clock):
+    task = aio.create_task(aio.sleep(5))
+    await clock.elapse(5)
+    await task
+
+async def test_fixture(virtual_clock, event):
+    await aio.wait_for(event.wait(), timeout=5)
+    await aio.wait({aio.create_task(aio.sleep(5))}, timeout=5)
+    loop = aio.get_running_loop()
+    assert loop.time() - 10 > 0
+    time.sleep(1)
+    assert time.monotonic() - 10 > 0
+    assert aio.new_event_loop().time() - 10 > 0
+
+async def test_real_loop():
+    await aio.sleep(5)
+"""
+    assert scan_python(source) == [
+        (16, "time.sleep"),
+        (17, "wall-clock measurement"),
+        (18, "wall-clock measurement"),
+        (21, "asyncio.sleep"),
+    ]
+
+
+def test_per_call_scan_keeps_real_time_outside_the_virtual_loop_scope() -> None:
+    source = """import asyncio
+from rigplane.testing.timing import VirtualClock as Clock
+
+async def test_explicit(gate, monkeypatch):
+    gate.install(monkeypatch)
+    await asyncio.sleep(1)
+    async with Clock.on_running_loop():
+        await asyncio.sleep(2)
+    await asyncio.sleep(3)
+
+async def test_other_loop(virtual_clock):
+    def other_thread():
+        async def worker():
+            await asyncio.sleep(4)
+        asyncio.run(worker())
+"""
+    assert scan_python(source) == [
+        (6, "asyncio.sleep"),
+        (9, "asyncio.sleep"),
+        (14, "asyncio.sleep"),
+    ]
 
 
 def test_a_constructed_or_unrelated_clock_does_not_virtualize_the_loop() -> None:
@@ -792,6 +866,196 @@ def test_the_base_revision_is_the_first_parent_in_ci_and_origin_main_elsewhere(
     assert base_revision(tmp_path) == "HEAD^1"
     monkeypatch.setenv("RIGPLANE_REALTIME_BASE_REF", "feature-base")
     assert base_revision(tmp_path) == "feature-base"
+
+
+def test_a_ci_merge_checkout_compares_with_its_first_parent_the_pr_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pull_request event checks out refs/pull/N/merge: a merge commit whose
+    # first parent is the PR's base branch tip. That holds for a PR into
+    # release/<major>.<minor>.x exactly as for one into main, so HEAD^1 is
+    # always the tree's own base (MOR-4214).
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "base.txt").write_text("base", encoding="utf-8")
+    _git(tmp_path, "add", "base.txt")
+    _git(tmp_path, "commit", "-q", "-m", "base tip")
+    base = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    _git(tmp_path, "checkout", "-q", "-b", "feature")
+    (tmp_path / "head.txt").write_text("head", encoding="utf-8")
+    _git(tmp_path, "add", "head.txt")
+    _git(tmp_path, "commit", "-q", "-m", "head")
+    _git(tmp_path, "checkout", "-q", "main")
+    _git(tmp_path, "merge", "--no-ff", "-q", "--no-edit", "feature")
+
+    monkeypatch.delenv("RIGPLANE_REALTIME_BASE_REF", raising=False)
+    monkeypatch.setenv("CI", "true")
+    assert base_revision(tmp_path) == "HEAD^1"
+    first_parent = subprocess.run(
+        ["git", "rev-parse", "HEAD^1"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert first_parent == base  # the merge's first parent is the PR base
+
+
+def test_a_release_tree_compares_with_the_release_branch_tip_not_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A local tree cut from a release branch must not compare its baseline
+    # with main's moved tip: baseline entries main deleted after the fork
+    # would read as entries this tree "gained". The release branch's own tip
+    # is the tree's base (MOR-4214).
+    monkeypatch.delenv("RIGPLANE_REALTIME_BASE_REF", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    _git(tmp_path, "init", "-q", "-b", "main")
+    baseline = tmp_path / "baseline.txt"
+    baseline.write_text("# header\na.py::test_a\nb.py::test_b\n", encoding="utf-8")
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "fork point")
+    _git(tmp_path, "checkout", "-q", "-b", "release/3.3.x")
+    (tmp_path / "release.txt").write_text("r", encoding="utf-8")
+    _git(tmp_path, "add", "release.txt")
+    _git(tmp_path, "commit", "-q", "-m", "release work")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/release/3.3.x", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    baseline.write_text("# header\na.py::test_a\n", encoding="utf-8")  # main shrinks
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "main deletes an entry")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(tmp_path, "checkout", "-q", "release/3.3.x")
+    baseline.write_text("# header\na.py::test_a\nb.py::test_b\n", encoding="utf-8")
+
+    # The moved mainline tip would flag the still-listed entry as gained.
+    assert check_baseline_does_not_grow(baseline, "origin/main", tmp_path).status == (
+        "grew"
+    )
+    assert base_revision(tmp_path) == "origin/release/3.3.x"
+    check = check_baseline_does_not_grow(baseline, base_revision(tmp_path), tmp_path)
+    assert check.status == "ok"
+
+
+def test_an_exemption_restored_on_a_release_tree_is_still_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Comparing at the fork point (or with a stale tip) would be too lenient:
+    # an entry the release branch itself already removed must stay removed.
+    # The release branch's own tip carries the removal, so restoring the
+    # entry on top of it is growth (MOR-4214 pre-review P1).
+    monkeypatch.delenv("RIGPLANE_REALTIME_BASE_REF", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    _git(tmp_path, "init", "-q", "-b", "main")
+    baseline = tmp_path / "baseline.txt"
+    baseline.write_text("# header\na.py::test_a\nb.py::test_b\n", encoding="utf-8")
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "fork point")
+    _git(tmp_path, "checkout", "-q", "-b", "release/3.3.x")
+    baseline.write_text("# header\na.py::test_a\n", encoding="utf-8")  # release shrinks
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "release removes an entry")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/release/3.3.x", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    baseline.write_text("# header\na.py::test_a\n", encoding="utf-8")  # main shrinks
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "main removes the same entry")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(tmp_path, "checkout", "-q", "release/3.3.x")
+    baseline.write_text(
+        "# header\na.py::test_a\nb.py::test_b\n", encoding="utf-8"
+    )  # locally restored
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "restore the exemption")
+
+    assert base_revision(tmp_path) == "origin/release/3.3.x"
+    check = check_baseline_does_not_grow(baseline, base_revision(tmp_path), tmp_path)
+    assert (check.status, check.grown) == ("grew", ("b.py::test_b",))
+
+
+def test_a_mainline_tree_that_fell_behind_main_still_compares_with_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A mainline work branch cut where main had already removed an entry
+    # must keep comparing with main even after main advances past it: the
+    # older release cut point still lists the entry and would accept its
+    # restoration (MOR-4214 pre-review round 2).
+    monkeypatch.delenv("RIGPLANE_REALTIME_BASE_REF", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    _git(tmp_path, "init", "-q", "-b", "main")
+    baseline = tmp_path / "baseline.txt"
+    baseline.write_text("# header\na.py::test_a\nb.py::test_b\n", encoding="utf-8")
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "fork point")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/release/3.3.x", "HEAD")
+    baseline.write_text("# header\na.py::test_a\n", encoding="utf-8")  # main shrinks
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "main removes an entry")
+    _git(tmp_path, "checkout", "-q", "-b", "work")
+    baseline.write_text(
+        "# header\na.py::test_a\nb.py::test_b\n", encoding="utf-8"
+    )  # locally restored
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "restore the exemption")
+    _git(tmp_path, "checkout", "-q", "main")
+    (tmp_path / "main-only.txt").write_text("m", encoding="utf-8")
+    _git(tmp_path, "add", "main-only.txt")
+    _git(tmp_path, "commit", "-q", "-m", "main advances past the work branch")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(tmp_path, "checkout", "-q", "work")
+
+    assert base_revision(tmp_path) == "origin/main"
+    check = check_baseline_does_not_grow(baseline, base_revision(tmp_path), tmp_path)
+    assert (check.status, check.grown) == ("grew", ("b.py::test_b",))
+
+
+def test_the_release_base_advancing_past_the_local_tree_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The comparison uses the release branch's tip, so a removal that landed
+    # on the release branch after the local tree was cut is still enforced
+    # there (MOR-4214 pre-review round 2).
+    monkeypatch.delenv("RIGPLANE_REALTIME_BASE_REF", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    _git(tmp_path, "init", "-q", "-b", "main")
+    baseline = tmp_path / "baseline.txt"
+    baseline.write_text("# header\na.py::test_a\nb.py::test_b\n", encoding="utf-8")
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "fork point")
+    _git(tmp_path, "checkout", "-q", "-b", "release/3.3.x")
+    (tmp_path / "r1.txt").write_text("r1", encoding="utf-8")
+    _git(tmp_path, "add", "r1.txt")
+    _git(tmp_path, "commit", "-q", "-m", "release work")
+    _git(tmp_path, "checkout", "-q", "-b", "fix")
+    _git(tmp_path, "checkout", "-q", "release/3.3.x")
+    baseline.write_text("# header\na.py::test_a\n", encoding="utf-8")  # release shrinks
+    _git(tmp_path, "add", "baseline.txt")
+    _git(tmp_path, "commit", "-q", "-m", "release removes an entry")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/release/3.3.x", "HEAD")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", "main")
+    _git(tmp_path, "checkout", "-q", "fix")
+
+    assert base_revision(tmp_path) == "origin/release/3.3.x"
+    check = check_baseline_does_not_grow(baseline, base_revision(tmp_path), tmp_path)
+    assert (check.status, check.grown) == ("grew", ("b.py::test_b",))
+
+
+def test_a_mainline_local_tree_keeps_comparing_with_origin_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RIGPLANE_REALTIME_BASE_REF", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    _repo_with_baseline(tmp_path, "# header\n")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (tmp_path / "x.txt").write_text("x", encoding="utf-8")
+    _git(tmp_path, "add", "x.txt")
+    _git(tmp_path, "commit", "-q", "-m", "work on top of main")
+    assert base_revision(tmp_path) == "origin/main"
 
 
 def test_the_baseline_reader_skips_comments_and_blank_lines(tmp_path: Path) -> None:

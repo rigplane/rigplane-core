@@ -3,9 +3,12 @@
 Owner rule (2026-10-29): on a radio without a per-receiver addressing
 command (no cmd29 route for that command, no profile-declared direct
 selector) a receiver-scoped write or read goes only to the receiver the
-operator has selected; any other receiver -- and either receiver while the
-selection is unknown -- is refused with ``ReceiverNotSelectedError``
-(``reason_code == "receiver_not_selected"``).
+operator has selected; a receiver that is known not to be that one is
+refused with ``ReceiverNotSelectedError``
+(``reason_code == "receiver_not_selected"``). While the selection has
+never been established in this CI-V generation the answer is instead the
+retriable ``RadioNotReadyError`` (MOR-4382 follow-up): no receiver can be
+addressed yet, which is not a receiver being not selected.
 
 The backbone is one wire-level test over every receiver-scoped operation
 that used to switch the selection, on three profiles (IC-9700: no cmd29,
@@ -27,6 +30,7 @@ import pytest
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.exceptions import (
     CommandError,
+    RadioNotReadyError,
     ReceiverNotSelectedError,
     TimeoutError,
 )
@@ -39,6 +43,7 @@ from rigplane.core.types import (
 )
 from rigplane.radio import IcomRadio
 from rigplane.runtime.callable_support import unselected_selector_is_sub
+from rigplane.testing.timing import VirtualClock, await_until
 
 from test_radio import MockTransport
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -136,10 +141,11 @@ def _radio(model: str) -> tuple[IcomRadio, Wire]:
     radio._radio_state.sub.mode = "USB"
     # The Wire answers, so the radio model is "talking". Deliver one benign
     # answered frame through the real RX path so CI-V liveness
-    # (``last_valid_frame_monotonic``) says so too: a radio that has not
-    # answered since the link came up classifies its refusals as the
-    # retriable RadioNotReadyError, not ReceiverNotSelectedError (MOR-4382
-    # follow-up). The S-meter frame touches no freq/mode/selection path.
+    # (``last_valid_frame_monotonic``) says so too: the selection-unknown
+    # cases below then exercise the window where the radio answered while
+    # its 0x07 0xD2 selection read is still unanswered (the not-ready
+    # answer), not the never-answered window. The S-meter frame touches no
+    # freq/mode/selection path.
     _radio_answered_once(radio)
     return radio, wire
 
@@ -331,6 +337,11 @@ def _expected(radio: IcomRadio, op: Op, receiver: int, selected: int | None) -> 
         return "cmd29"
     if receiver == 0 and (profile.supports_cmd29(*op.cmd) or selected == 0):
         return "sent"
+    if selected is None:
+        # The selection was never established in this CI-V generation (the
+        # radio answered, the 0x07 0xD2 read did not): no receiver can be
+        # addressed yet -- the retriable not-ready answer, not a refusal.
+        return "not_ready"
     if selected == receiver:
         return "plain"
     return "refused"
@@ -369,6 +380,12 @@ class TestNoHiddenSelectionSwitch:
             with pytest.raises(ReceiverNotSelectedError) as excinfo:
                 await op.call(radio, receiver)
             assert excinfo.value.reason_code == "receiver_not_selected"
+            assert wire.frames == []
+        elif expected == "not_ready":
+            with pytest.raises(TimeoutError) as excinfo:
+                await op.call(radio, receiver)
+            assert isinstance(excinfo.value, RadioNotReadyError)
+            assert not isinstance(excinfo.value, ReceiverNotSelectedError)
             assert wire.frames == []
         else:
             await op.call(radio, receiver)
@@ -419,18 +436,23 @@ class TestSelectionIsFailClosed:
     @pytest.mark.asyncio
     async def test_defaulted_cache_is_not_a_selection(self) -> None:
         radio, wire = _radio("IC-9700")
-        # RadioState.active defaults to MAIN before any readback.
+        # RadioState.active defaults to MAIN before any readback, and the
+        # radio answered without reporting a selection: the command is not
+        # answerable for any receiver yet (not-ready), never a refusal that
+        # would lend the defaulted cache the authority of a selection.
         assert radio._radio_state.active == "MAIN"
-        with pytest.raises(ReceiverNotSelectedError):
+        with pytest.raises(RadioNotReadyError):
             await radio.set_freq(_FREQ, receiver=0)
         assert wire.frames == []
 
     @pytest.mark.asyncio
     async def test_lost_d2_reply_then_late_answer(self) -> None:
         radio, wire = _radio("IC-9700")
-        # The connect-time 0x07 0xD2 query's reply was lost: refuse.
+        # The connect-time 0x07 0xD2 query's reply was lost: the radio
+        # answered CI-V but the selection is still unknown, so both
+        # receivers answer the retriable not-ready.
         for receiver in (0, 1):
-            with pytest.raises(ReceiverNotSelectedError):
+            with pytest.raises(RadioNotReadyError):
                 await radio.set_mode("FM", receiver=receiver)
         assert wire.frames == []
         # The next poll's answer establishes the selection.
@@ -470,9 +492,10 @@ class TestSelectionIsFailClosed:
         _observe_selection(radio, 0)
         radio._civ_runtime.advance_generation("reconnect-attempt")
         # The new generation heard the radio again (but not a selection):
-        # the refusal below is the receiver refusal, not not-ready.
+        # the selection was never established in the new generation, so the
+        # answer below is the retriable not-ready, not a refusal.
         _radio_answered_once(radio)
-        with pytest.raises(ReceiverNotSelectedError):
+        with pytest.raises(RadioNotReadyError):
             await radio.set_freq(_FREQ, receiver=0)
         assert wire.frames == []
 
@@ -597,8 +620,8 @@ class TestStableReasonCode:
 
     def test_admission_stays_route_based(self) -> None:
         radio, _ = _radio("IC-9700")
-        # Selection unknown: MAIN is admitted (the call refuses with the
-        # stable code), SUB without a cmd29 route is not admitted.
+        # Selection unknown: MAIN is admitted (the call answers the
+        # retriable not-ready), SUB without a cmd29 route is not admitted.
         assert radio.supports_command("set_af_level", receiver=0) is True
         assert radio.supports_command("set_af_level", receiver=1) is False
 
@@ -628,6 +651,12 @@ def _commander_radio(
     from _helpers import observe_selected_receiver
 
     radio = IcomRadio("192.168.1.102", timeout=timeout, model=model)
+    # Selection-at-dispatch is orthogonal to the CI-V pacing gap: disable it
+    # so the queued command reaches check_current(pre_wire=True) on virtual
+    # time alone. Otherwise the wait_response=False write path parks on
+    # asyncio.sleep(remaining) — a positive timer the frozen loop never
+    # advances — and the test hangs on host scheduling (round-2 review P1).
+    radio._civ_min_interval = 0.0
     transport = MockTransport()
     radio._civ_transport = transport
     radio._ctrl_transport = transport
@@ -652,6 +681,7 @@ async def _queued_behind_a_selection_change(
     transport: MockTransport,
     operation: Callable[[IcomRadio], Awaitable[Any]],
     new_selection: int,
+    clock: VirtualClock,
 ) -> asyncio.Task[Any]:
     """Queue ``operation`` behind a raw in-flight read, then let the radio
     report ``new_selection`` before the queued command reaches the wire."""
@@ -659,17 +689,23 @@ async def _queued_behind_a_selection_change(
 
     # A raw 1C 00 read (no receiver admission) occupies the serialized send.
     blocker = asyncio.create_task(radio.send_civ(0x1C, 0x00))
-    async with asyncio.timeout(2):
-        while not transport.sent_packets:
-            await asyncio.sleep(0)
+    await await_until(
+        lambda: transport.sent_packets,
+        description="the blocking read reaching the wire",
+    )
     queued = asyncio.create_task(operation(radio))
-    await asyncio.sleep(0.01)
+    # Settle on virtual time so the queued command is admitted and parked
+    # behind the blocker before the selection changes, instead of sleeping
+    # out a real 10 ms.
+    await clock.elapse(0)
     assert not queued.done()
     _observe_selection(radio, new_selection)  # the radio reports the change
     transport.queue_response(
         wrap_civ_in_udp(build_civ_frame(CONTROLLER_ADDR, 0xA2, 0x1C, 0x00, b"\x00"))
     )
-    await asyncio.wait_for(blocker, 2)
+    # The answer was queued above, so the blocker completes deterministically:
+    # no timeout to raise.
+    await blocker
     return queued
 
 
@@ -678,6 +714,7 @@ class TestSelectionCheckedAtWireDispatch:
     queued plain command before it reaches the wire."""
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
         ("operation", "opcode"),
         [
@@ -688,16 +725,19 @@ class TestSelectionCheckedAtWireDispatch:
         ids=["set_freq", "set_vfo_slot", "set_af_level"],
     )
     async def test_queued_main_write_refused_when_sub_becomes_selected(
-        self, operation: Callable[[IcomRadio], Awaitable[Any]], opcode: int
+        self,
+        virtual_clock: VirtualClock,
+        operation: Callable[[IcomRadio], Awaitable[Any]],
+        opcode: int,
     ) -> None:
         radio, transport = _commander_radio("IC-9700")
         radio._civ_runtime.start_worker()
         try:
             write = await _queued_behind_a_selection_change(
-                radio, transport, operation, new_selection=1
+                radio, transport, operation, new_selection=1, clock=virtual_clock
             )
             with pytest.raises(ReceiverNotSelectedError):
-                await asyncio.wait_for(write, 2)
+                await write
         finally:
             await radio._civ_runtime.stop_worker()
             radio._connected = False
@@ -706,6 +746,7 @@ class TestSelectionCheckedAtWireDispatch:
         assert opcode not in [frame[0] for frame in sent[1:]]
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
         ("operation", "opcode"),
         [
@@ -719,6 +760,7 @@ class TestSelectionCheckedAtWireDispatch:
     )
     async def test_queued_selected_read_refused_when_selection_changes(
         self,
+        virtual_clock: VirtualClock,
         operation: Callable[[IcomRadio, int], Awaitable[Any]],
         opcode: int,
         receiver: int,
@@ -733,9 +775,10 @@ class TestSelectionCheckedAtWireDispatch:
                 transport,
                 lambda r: operation(r, receiver),
                 new_selection=new_selection,
+                clock=virtual_clock,
             )
             with pytest.raises(ReceiverNotSelectedError):
-                await asyncio.wait_for(read, 2)
+                await read
         finally:
             await radio._civ_runtime.stop_worker()
             radio._connected = False
@@ -767,7 +810,11 @@ class TestFailedSelectLeavesSelectionUnknown:
         assert wire.frames == []
 
     @pytest.mark.asyncio
-    async def test_cancelled_select(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_cancelled_select(self, virtual_clock: VirtualClock) -> None:
+        # The clock fixture owns loop time (paired with the timeout watchdog
+        # above); the select handoff is a same-loop event awaited below.
+        _ = virtual_clock
         radio, wire = _radio("IC-9700")
         _observe_selection(radio, 0)
         entered, never = asyncio.Event(), asyncio.Event()
@@ -779,7 +826,7 @@ class TestFailedSelectLeavesSelectionUnknown:
 
         wire.on_select = hang
         task = asyncio.create_task(radio.select_receiver(1))
-        await asyncio.wait_for(entered.wait(), 1)
+        await await_until(entered.is_set, description="the select reaching the wire")
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -821,7 +868,9 @@ class TestMalformedSelectors:
         radio, wire = _radio("IC-9700")
         _feed(radio, 0x07, 0xD2, value)
         assert radio._selected_receiver() is None
-        with pytest.raises(ReceiverNotSelectedError):
+        # A malformed selector establishes nothing, so the selection stays
+        # unknown (never-established): the retriable not-ready answer.
+        with pytest.raises(RadioNotReadyError):
             await radio.set_freq(_FREQ, receiver=1)
         assert wire.frames == []
         with pytest.raises(KeyError):
@@ -867,11 +916,11 @@ class TestMainReadsAreReceiverAware:
         assert wire.frames == []  # the plain 03/04 would read SUB
 
     @pytest.mark.asyncio
-    async def test_main_read_with_unknown_selection_is_refused(self) -> None:
+    async def test_main_read_with_unknown_selection_is_not_ready(self) -> None:
         radio, wire = _radio("IC-9700")
-        with pytest.raises(ReceiverNotSelectedError):
+        with pytest.raises(RadioNotReadyError):
             await radio.get_freq(receiver=0)
-        with pytest.raises(ReceiverNotSelectedError):
+        with pytest.raises(RadioNotReadyError):
             await radio.get_mode_info(receiver=0)
         assert wire.frames == []
 
@@ -1013,7 +1062,10 @@ class TestSelectionEstablishedByReading:
     @pytest.mark.asyncio
     async def test_unanswered_read_stays_fail_closed(self) -> None:
         radio, wire = _radio("IC-9700")
-        with pytest.raises(ReceiverNotSelectedError):
+        # One bounded selection read, nothing established, nothing sent:
+        # fail-closed as the retriable not-ready (never a value, never a
+        # selection switch, never a receiver refusal).
+        with pytest.raises(RadioNotReadyError):
             await radio.get_freq()
         assert len(wire.selection_reads) == 1
         assert wire.frames == []

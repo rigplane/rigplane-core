@@ -123,6 +123,8 @@ features = [
     # and is not a shift direction, so there is no "repeater_shift_ars".
     # Tier B-: not hardware-verified.
     "repeater_shift",
+    # MOR-3624: duplex offset magnitude over 0C/0D (guide p.4). Tier B-.
+    "repeater_offset",
     # Data
     "data_mode",
     # System
@@ -158,6 +160,7 @@ meter_coalescing_window_seconds = 0.2
 
 [state_acquisition.capabilities]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     # 0x07 0xD2 (get_main_sub_band): IC-9700 CI-V Reference Guide p.4, "Send/read
     # main band selection". Pinned by
     # test_state_queries.py: test_main_sub_profiles_poll_active_receiver.
@@ -184,6 +187,7 @@ polling_only = [
     "global.tx_state.split",
     # MOR-3623: read by the same 0F query as split.
     "receiver.main.operator_controls.repeater_shift",
+    "receiver.main.operator_controls.repeater_offset_hz",
     "scope_controls.global.display.receiver",
     "scope_controls.global.display.dual",
     "scope_controls.global.display.mode",
@@ -220,6 +224,13 @@ supported_controls = [
     "receiver.sub.active.freq_mode.mode",
     "global.tx_state.ptt",
 ]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
 
 # MOR-2540: Po/SWR/ALC/COMP are TX-only 0x15 meters, gated exactly as
 # rigs/ic7610.toml (same Icom LAN link family) and rigs/ic7300.toml's
@@ -376,6 +387,11 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): CI-V 18 01 turns the radio back on only
+# from standby, over USB and LAN, and only with "Power OFF Setting (for
+# Remote Control)" = Standby, so the radio stays reachable after power-off.
+# From Icom documentation, not bench-proven.
+power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 max_watts = 100
 
 # ── Memory channels (MOR-3627) ───────────────────────────────────
@@ -417,8 +433,10 @@ frequency_ranges = [
 # setting" is the read block's mode + filter pair); the tone fields use
 # the 1B 00 encoding (guide p.19). The select byte's high nibble is fixed
 # 0 (guide: "Fixed"); duplex nibble 3 is RPS, valid in DD mode only
-# (guide p.14). Fields the write API does not expose yet carry their
-# documented OFF value (as on the IC-705 above).
+# (guide p.14). The DTCS field is the caller's polarity byte and code and
+# the duplex offset the caller's value in 100 Hz units (MOR-3648, the same
+# record shape as the IC-705); the remaining fields the write API does not
+# expose carry their documented OFF value (as on the IC-705 above).
 [memory.write_layout]
 clear = "1a00_ff"  # guide p.14: 1A 00 + the address + FF
 record_length = 64  # one copy: select + 47-byte block + 16-byte name
@@ -434,9 +452,9 @@ fields = [
   { field = "digital_squelch", offset = 10, length = 1, encoding = "fixed", value = "00" },         # 14: 00 = off
   { field = "tone", offset = 11, length = 3, encoding = "tone" },                                   # 15-17
   { field = "tsql", offset = 14, length = 3, encoding = "tsql" },                                   # 18-20
-  { field = "dtcs", offset = 17, length = 3, encoding = "fixed", value = "000023" },                # 21-23: polarity NN, code 023 (the same record shape as the IC-705)
+  { field = "dtcs", offset = 17, length = 3, encoding = "dtcs" },                                         # 21-23: polarity byte + caller's code (MOR-3648)
   { field = "dv_code", offset = 20, length = 1, encoding = "fixed", value = "00" },                 # 24
-  { field = "duplex_offset", offset = 21, length = 3, encoding = "fixed", value = "000000" },       # 25-27: 0 Hz (not exposed, MOR-3644 slice)
+  { field = "duplex_offset", offset = 21, length = 3, encoding = "duplex_offset" },                 # 25-27: caller's offset, 100 Hz units (MOR-3648)
   { field = "callsigns", offset = 24, length = 24, encoding = "fixed", value = "202020202020202020202020202020202020202020202020" },  # 28-51: UR/R1/R2 blank
   { field = "name", offset = 48, length = 16, encoding = "name" },                                  # 52-67
 ]
@@ -465,6 +483,7 @@ table = "standard_50"
 list = ["USB", "LSB", "CW", "CW-R", "AM", "FM", "RTTY", "RTTY-R", "DV"]
 # MOR-3679: the CW modes, named once here for every client.
 families = { cw = ["CW", "CW-R"] }
+entries = { "CW-R" = { hamlib = "CWR" }, "RTTY-R" = { hamlib = "RTTYR" } }
 
 [data_mode]
 # CI-V 0x1A 0x06: DATA sub-mode (0=OFF, 1=DATA1)
@@ -612,6 +631,21 @@ sub_select = [0xD1]
 swap_main_sub = [0xB0]
 equal_main_sub = [0xB1]
 
+# MOR-5004: IC-9700 firmware older than 1.10 does not answer the selected-VFO
+# reads 25 00 / 26 00. Source: Icom America IC-9700 firmware 1.10 download
+# page (Jun.07.2019), "Changes from Version 1.06": "The CI-V commands 25 and
+# 26 work correctly."; FB News 2019-06 lists "Bugs for CI-V command 25 and
+# 26" among the 1.10 fixes. Field report: two IC-9700 owners over LAN whose
+# start-up stopped on unanswered 25 00 / 26 00 reads (MOR-5004).
+# When one stays silent, Core may read the plain 03 / 04 instead, but only
+# while that answer can only be MAIN's: the radio's own 07 D2 answer says
+# MAIN is selected (fresh) and split is observed off. Otherwise start-up
+# fails as before, and the abort carries the note below.
+[vfo.selected_vfo_read_fallback]
+get_selected_freq = "get_freq"
+get_selected_mode = "get_mode"
+firmware_note = "IC-9700 firmware older than 1.10 does not answer this read; updating the radio firmware fixes it."
+
 # ── Frequency Ranges ─────────────────────────────────────────────
 # USA version: IC-9700
 # Basic Manual, Specifications, "Frequency coverage (unit: MHz)",
@@ -635,6 +669,8 @@ label = "2m"
 start_hz = 144_000_000
 end_hz = 148_000_000
 repeater = true
+# MOR-3624: 3-byte BCD offset without the 10 MHz digit (1.2 GHz only).
+max_repeater_offset_hz = 9_999_900
 
 # Per-band rated TX power in watts (MOR-3634), from the IC-9700 manuals:
 # 144 MHz 100 W, 430 MHz 75 W, 1.2 GHz 10 W. Tier B- -- not hardware-verified;
@@ -656,6 +692,7 @@ label = "70cm"
 start_hz = 430_000_000
 end_hz = 450_000_000
 repeater = true
+max_repeater_offset_hz = 9_999_900
 
 [[freq_ranges.ranges.bands]]
 name = "70cm"
@@ -672,6 +709,8 @@ label = "23cm"
 start_hz = 1_240_000_000
 end_hz = 1_300_000_000
 repeater = true
+# MOR-3624: the guide admits the 10 MHz BCD digit on 1.2 GHz only.
+max_repeater_offset_hz = 99_999_900
 
 [[freq_ranges.ranges.bands]]
 name = "23cm"
@@ -756,6 +795,11 @@ set_split = [0x0F]
 # 13 (RPS) is a DD-mode duplex, not a shift direction. Tier B-.
 get_repeater_shift = [0x0F]              # source: IC-9700 CI-V Reference Guide (Icom, 2019) p.4
 set_repeater_shift = [0x0F]              # source: IC-9700 CI-V Reference Guide (Icom, 2019) p.4
+# MOR-3624: duplex offset magnitude, 3-byte BCD in 100 Hz units (guide
+# p.4); the 10 MHz digit is valid on the 1.2 GHz band only (per-band
+# max_repeater_offset_hz in freq_ranges). Tier B-.
+get_freq_offset = [0x0C]                 # source: IC-9700 CI-V Reference Guide (Icom, 2019) p.4
+set_freq_offset = [0x0D]                 # source: IC-9700 CI-V Reference Guide (Icom, 2019) p.4
 # Dual Watch on/off: previously declared at 0x07 0xC2/0xC1/0xC0 (read/ON/OFF)
 # citing "Icom CI-V reference guide" as authority -- this guide's own
 # cmd-0x07 table has no C0/C1/C2 rows at all (only 00/01/A0/B0/D0/D1/D2).

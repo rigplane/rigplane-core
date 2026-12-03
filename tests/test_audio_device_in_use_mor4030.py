@@ -11,10 +11,15 @@ category ``device_in_use``), which the RX-start refusal frame and the
 its current category and message.
 
 A fake ``sounddevice`` stands in for PortAudio: no audio device, no Windows.
+
+P22 moved the access-denied refusal out of ``other`` into its own
+``device_access_denied`` category (see tests/test_audio_access_denied_p22.py);
+this file keeps the open-layer pins and every non-denied category.
 """
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import threading
 
@@ -27,7 +32,7 @@ from test_audio_backend_capture_mode_mor4030 import (
     _backend,
 )
 
-from rigplane.audio import _usb_holder
+from rigplane.audio import _windows_audio_sessions
 from rigplane.audio.backend import (
     AudioDeviceBusyError,
     AudioDeviceId,
@@ -164,10 +169,9 @@ ACCESS_DENIED = FakePortAudioError(
             "Error opening InputStream: Invalid number of channels", -9998
         ),
         FakePortAudioError("Error opening InputStream: Invalid sample rate", -9997),
-        ACCESS_DENIED,
         OSError("Error opening stream: shared refused"),
     ],
-    ids=["channels", "sample-rate", "access-denied", "plain-oserror"],
+    ids=["channels", "sample-rate", "plain-oserror"],
 )
 async def test_other_shared_failures_keep_their_own_error(shared, direction):
     sd = FakeSd(
@@ -186,6 +190,10 @@ async def test_access_denied_on_both_attempts_stays_the_old_error():
     with pytest.raises(FakePortAudioError) as raised:
         await _start(_backend(sd), "rx")
     assert raised.value is ACCESS_DENIED
+    # The open layer is unchanged (the raw refusal still propagates, never a
+    # holder error); only the start-failure category moved (P22: see
+    # tests/test_audio_access_denied_p22.py).
+    assert audio_start_failure_reason(raised.value) == "device_access_denied"
 
 
 @pytest.mark.parametrize("direction", ["rx", "tx"])
@@ -372,8 +380,104 @@ async def test_the_lookup_is_not_asked_when_the_open_is_not_a_busy_refusal():
     assert lookup.calls == []
 
 
-def test_the_production_lookup_has_no_mechanism_yet():
-    assert _usb_holder.find_holder_name("Microphone (USB Audio CODEC)") is None
+# --- _windows_audio_sessions._enumerate (MOR-4041) -------------------------
+#
+# The COM walk is faked at its module seams: CoCreateInstance, the interface
+# wrapper, the friendly-name read and the per-endpoint session listing. The
+# selection logic under test — which endpoint's sessions are reported — runs
+# for real.
+
+
+class _FakeEndpoint:
+    def __init__(self, name: str, sessions: list[tuple[int, int, bool]]):
+        self.name = name
+        self.sessions = sessions
+
+    def release(self) -> None:
+        pass
+
+
+class _FakeCollection:
+    def __init__(self, endpoints: list[_FakeEndpoint]):
+        self._endpoints = endpoints
+
+    def call(self, slot: int, argtypes: tuple, out) -> int:
+        # The production count call passes ``byref(count)``: a byref object
+        # takes no attribute writes, so write through the pointer, as the
+        # real vtable function would (the cast pattern of
+        # tests/test_usb_audio_close_ownership.py).
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_uint))[0] = len(self._endpoints)
+        return 0
+
+    def child(self, slot: int, argtypes: tuple, index: int) -> _FakeEndpoint:
+        return self._endpoints[index]
+
+    def release(self) -> None:
+        pass
+
+
+class _FakeEnumerator:
+    def __init__(self, collection: _FakeCollection):
+        self._collection = collection
+
+    def child(self, slot: int, argtypes: tuple, *args) -> _FakeCollection:
+        return self._collection
+
+    def release(self) -> None:
+        pass
+
+
+class _FakeOle32:
+    @staticmethod
+    def CoCreateInstance(*args) -> int:
+        return 0  # S_OK
+
+
+def _fake_com(monkeypatch: pytest.MonkeyPatch, endpoints: list[_FakeEndpoint]) -> None:
+    enumerator = _FakeEnumerator(_FakeCollection(endpoints))
+    monkeypatch.setattr(_windows_audio_sessions, "ctypes", _FakeCtypes())
+    monkeypatch.setattr(_windows_audio_sessions, "_Interface", lambda _p: enumerator)
+    monkeypatch.setattr(_windows_audio_sessions, "_friendly_name", lambda d: d.name)
+    monkeypatch.setattr(
+        _windows_audio_sessions, "_endpoint_sessions", lambda d: list(d.sessions)
+    )
+
+
+class _FakeCtypes:
+    """The only ``ctypes`` attribute ``_enumerate`` touches off Windows."""
+
+    WinDLL = staticmethod(lambda _name: _FakeOle32())
+
+
+_NAME = "Microphone (USB Audio CODEC)"
+
+
+def test_the_only_matching_endpoint_reports_its_sessions(monkeypatch):
+    _fake_com(
+        monkeypatch,
+        [
+            _FakeEndpoint("Headset Microphone", [(7, 1, False)]),
+            _FakeEndpoint(_NAME, [(100, 1, False)]),
+        ],
+    )
+    assert _windows_audio_sessions._enumerate(_NAME) == [(100, 1, False)]
+
+
+def test_two_active_endpoints_with_one_name_report_no_sessions(monkeypatch):
+    """MOR-4041: two ACTIVE capture endpoints with the same friendly name —
+    a session cannot be attributed to the one PortAudio named, and merging
+    them would let ``pick_holder`` name a program holding the OTHER
+    endpoint. The enumeration reports nothing, so the in-use refusal keeps
+    its generic wording instead of a wrong program name."""
+    _fake_com(
+        monkeypatch,
+        [
+            _FakeEndpoint(_NAME, [(100, 1, False)]),
+            _FakeEndpoint("Headset Microphone", [(7, 1, False)]),
+            _FakeEndpoint(" microphone (USB audio codec) ", [(101, 1, False)]),
+        ],
+    )
+    assert _windows_audio_sessions._enumerate(_NAME) is None
 
 
 async def test_the_lookup_is_only_asked_for_the_capture_direction():

@@ -27,6 +27,7 @@ const intentSpecs = [
   { names: ['set_repeater_tone', 'set_repeater_tsql'], params: { on: 'boolean', receiver: 'receiver' } },
   { names: ['set_tone_freq', 'set_tsql_freq'], params: { freq: 'integer', receiver: 'receiver' } },
   { names: ['set_repeater_shift'], params: { direction: 'integer', receiver: 'receiver' } },
+  { names: ['set_repeater_offset'], params: { offset_hz: 'integer', receiver: 'receiver' } },
   { names: [
     'set_anti_vox_gain', 'set_break_in_delay', 'set_compressor_level', 'set_drive_gain', 'set_mic_gain',
     'set_monitor_gain', 'set_nb_depth', 'set_nb_width', 'set_vox_delay', 'set_vox_gain',
@@ -44,7 +45,7 @@ const intentSpecs = [
   { names: ['scan_start'], params: { type: 'integer' } },
   { names: ['set_attenuator'], params: { db: 'integer', receiver: 'receiver' } },
   { names: ['set_band'], params: { band: 'integer' } },
-  { names: ['set_dash_ratio'], params: { ratio: 'integer' } },
+  { names: ['set_dash_ratio'], params: { value: 'integer' } },
   { names: ['set_filter'], params: { filter: 'integer', receiver: 'receiver?' } },
   { names: ['set_filter_shape'], params: { shape: 'integer', receiver: 'receiver' } },
   { names: ['set_filter_width'], params: { width: 'integer', receiver: 'receiver?' } },
@@ -88,9 +89,9 @@ export type RadioIntentName = RadioIntent['name'];
 const specEntries = intentSpecs.flatMap(({ names, params }) => names.map((name) => [name, params] as const));
 export const RADIO_INTENT_NAMES = Object.freeze(specEntries.map(([name]) => name)) as readonly RadioIntentName[];
 const specsByName = new Map<string, Readonly<Record<string, FieldSpec>>>(specEntries);
-/** Read-only view of each intent's declared parameter names, required and optional together. */
-export const RADIO_INTENT_PARAM_NAMES: Readonly<Record<string, readonly string[]>> = Object.freeze(
-  Object.fromEntries(specEntries.map(([name, params]) => [name, Object.freeze(Object.keys(params))])),
+/** Read-only view of each intent's declared parameters: name -> kind, a trailing `?` marks it optional. */
+export const RADIO_INTENT_PARAM_SPECS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze(
+  Object.fromEntries(specEntries.map(([name, params]) => [name, Object.freeze({ ...params })])),
 );
 
 export function isNormalizedLevel(value: unknown): value is number {

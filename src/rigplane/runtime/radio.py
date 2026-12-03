@@ -73,12 +73,15 @@ from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
+from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
     ActuationResult,
     EffectToken,
+    ManagedTxActuationRefused,
+    ManagedTxRefusalReason,
 )
 
 # Import split modules
@@ -92,7 +95,7 @@ from rigplane.runtime._control_phase import (
     ControlPhaseSessionMechanism,
 )
 from rigplane.runtime.session_lifecycle import CoreRadioSessionLifecycle, LifecycleEvent
-from rigplane.audio import AudioPacket, AudioStream
+from rigplane.audio import AudioPacket, AudioState, AudioStream
 from rigplane.core.civ import CivRequestTracker
 from rigplane.commands.commander import IcomCommander, Priority
 from rigplane.commands import (
@@ -166,6 +169,7 @@ from rigplane.commands import (
     parse_memory_entry,
     parse_data_mode_response,
     parse_frequency_response,
+    parse_freq_offset_response,
     parse_level_response,
     parse_meter_response,
     parse_mode_response,
@@ -196,6 +200,7 @@ from rigplane.runtime._dual_rx_runtime import (
     RECEIVER_ADMISSION,
     radio_not_ready,
     receiver_not_selected,
+    selection_unknown_not_ready,
 )
 from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
@@ -205,10 +210,13 @@ from rigplane.core.radio_protocol import (
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_observation import (
+    ObservedPtt,
     TX_READ_DEADLINE_SECONDS,
     TxStateReading,
+    project_observed_ptt,
 )
 from rigplane.core.tx_safety import (
+    RadioTx,
     TxOutcome,
     TxSafetySnapshot,
 )
@@ -530,6 +538,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
         self._audio_ensure_lock = asyncio.Lock()
+        self._raw_ptt_release_epoch = 0
         self._audio_stream: AudioStream | None = None
         self._pcm_transcoder: PcmOpusTranscoder | None = None
         self._pcm_transcoder_fmt: tuple[int, int, int] | None = None
@@ -573,6 +582,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._receiver_select_inflight: int = 0
         self._selection_known_since: float | None = None
         self._vfo_selection_epoch: int = 1
+        # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
+        self._selected_read_fallback = SelectedReadFallback(self)
         self._token_task: asyncio.Task[None] | None = None
         self._auto_reconnect = auto_reconnect
         self._reconnect_delay = reconnect_delay
@@ -939,11 +950,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     @property
     def startup_busy_hold_event(self) -> asyncio.Event:
-        """Set while the first connect waits out a busy reject (MOR-3391).
+        """Set during first-connect busy or silent-discovery retry cooldowns.
 
         Read-only for consumers: wait on it or probe ``is_set()``, never
         set or clear it. The session lifecycle sets it when the first
-        connect enters the SESSION_BUSY_REJECT cooldown and clears it on
+        connect enters one of these cooldowns and clears it on
         CONNECTED/DISCONNECTED; reconnect busy rejects never set it.
         Lets start-up serve not-ready while the same connect keeps running.
         """
@@ -1003,6 +1014,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     #: MOR-3845: liveness source label for the ``connection.liveness`` web
     #: field — this backend family talks to the radio directly.
     liveness_source = "radio"
+
+    @property
+    def last_reply_monotonic(self) -> float | None:
+        return self._civ_runtime.reply_health.last_reply_monotonic
 
     @property
     def liveness_stale_after_ms(self) -> int:
@@ -1506,7 +1521,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if self._audio_bus is None:
             from rigplane.audio.bus import AudioBus
 
-            self._audio_bus = AudioBus(self)
+            self._audio_bus = AudioBus(self, rx_stats=self.get_audio_stats)
         return self._audio_bus
 
     @property
@@ -1538,10 +1553,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         it is the SAME episode and the attempt count continues. Measuring
         from the settled baseline absorbs one buffered pre-death frame
         landing mid-task. A round whose ``reestablish()`` succeeds
-        therefore never resets the budget — only frames (or a new epoch)
-        do — so a leg that re-arms but stays frameless still caps
+        therefore never resets the budget, so a leg that re-arms but stays
+        frameless still caps
         at 3 attempts with one FAILED instead of looping forever. A second
         ``rx_silent`` while the task runs schedules nothing.
+        An explicit client ``rx_reopened`` starts a fresh episode too.
         ``rx_resumed`` is itself frame-based so it still ends the episode,
         but only once its repair task is done: a stray resumed edge (e.g. a
         buffered frame landing mid-repair) must not fund an extra round.
@@ -1550,18 +1566,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         and rigctld are separate classes outside this path entirely.
         """
         reason = event.reason
-        if reason == "rx_resumed":
+        if reason in ("rx_resumed", "rx_reopened"):
             task = self._audio_silence_repair_task
             if task is None or task.done():
-                self._audio_silence_repair_attempts = 0
-                self._audio_silence_repair_episode_epoch = self._civ_epoch
-                heartbeat = self._silence_repair_rx_heartbeat()
-                self._audio_silence_repair_episode_start_heartbeat = heartbeat
-                self._audio_silence_repair_baseline_heartbeat = heartbeat
-                self._audio_silence_repair_teardown_completed = None
+                self._reset_audio_silence_repair_episode()
             return
         if reason != "rx_silent":
             return
+        self._schedule_audio_silence_repair()
+
+    def _schedule_audio_silence_repair(self) -> None:
+        """Admit automatic repair against the existing episode and demand."""
         if self.backend_id != "rigplane":
             return
         task = self._audio_silence_repair_task
@@ -1584,18 +1599,56 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._audio_silence_repair_baseline_heartbeat = heartbeat
         if self._silence_repair_budget_spent():
             return
-        if not self._silence_repair_preconditions_ok(
+        if not self._silence_repair_episode_current(
             self._civ_epoch,
             self._owner_stop_epoch,
         ):
             return
-        self._audio_silence_repair_task = asyncio.get_running_loop().create_task(
+        self._start_audio_silence_repair()
+
+    async def retry_audio(self, *, wait: bool = True) -> bool:
+        """Start or join the bounded LAN audio repair with live RX demand.
+
+        An explicit retry renews a spent episode; automatic repair rounds
+        retain their existing cap. Concurrent calls join the same task.
+        Cancelling this caller leaves the repair owned by the radio; owner
+        disconnect still cancels it through the existing task slot.
+        With ``wait=False``, return as soon as the task is accepted/joined.
+
+        Returns True for an accepted/joined task, not proof of fresh audio.
+        Returns False without LAN RX demand on a connected control session,
+        or while PTT, managed transmit intent or recent TX frames are active.
+        """
+        if self.backend_id != "rigplane" or not self._silence_repair_preconditions_ok(
+            self._civ_epoch, self._owner_stop_epoch
+        ):
+            return False
+        task = self._audio_silence_repair_task
+        if task is None or task.done():
+            self._reset_audio_silence_repair_episode()
+            task = self._start_audio_silence_repair()
+        if wait:
+            await asyncio.shield(task)
+        return True
+
+    def _reset_audio_silence_repair_episode(self) -> None:
+        self._audio_silence_repair_attempts = 0
+        self._audio_silence_repair_episode_epoch = self._civ_epoch
+        heartbeat = self._silence_repair_rx_heartbeat()
+        self._audio_silence_repair_episode_start_heartbeat = heartbeat
+        self._audio_silence_repair_baseline_heartbeat = heartbeat
+        self._audio_silence_repair_teardown_completed = None
+
+    def _start_audio_silence_repair(self) -> asyncio.Task[None]:
+        task = asyncio.get_running_loop().create_task(
             self._run_audio_silence_repair(
                 civ_epoch=self._civ_epoch,
                 owner_stop_epoch=self._owner_stop_epoch,
             ),
             name="audio-silence-repair",
         )
+        self._audio_silence_repair_task = task
+        return task
 
     def _silence_repair_rx_heartbeat(self) -> float | None:
         """Bus RX heartbeat: monotonic stamp of the last arrived RX frame.
@@ -1613,8 +1666,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """RX frames resumed and are still flowing: stop without teardown.
 
         Newer than the episode start is not enough — one buffered
-        pre-death frame landing mid-task, or the teardown's own
-        jitter-buffer flush, must not stop the repair. Only a heartbeat
+        pre-death frame landing mid-task must not stop the repair. Only a heartbeat
         that is both newer than the last teardown completion and fresher
         than the session's own silence definition
         (``RX_LIVENESS_TIMEOUT_S``, the same threshold
@@ -1632,16 +1684,52 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             reference = completed
         if reference is None or heartbeat <= reference:
             return False
-        return time.monotonic() - heartbeat < RX_LIVENESS_TIMEOUT_S
+        return asyncio.get_running_loop().time() - heartbeat < RX_LIVENESS_TIMEOUT_S
 
     def _silence_repair_preconditions_ok(
         self, civ_epoch: int, owner_stop_epoch: int
     ) -> bool:
+        return (
+            self._silence_repair_episode_current(civ_epoch, owner_stop_epoch)
+            and not self._audio_repair_transmitting()
+        )
+
+    def _audio_repair_transmitting(self) -> bool:
+        from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
+        from rigplane.core.acquisition_scheduler import derive_tx_active
+        from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
+
+        observed = project_observed_ptt(self.state_store.snapshot())
+        if observed is ObservedPtt.ON or derive_tx_active(self.state_store):
+            return True
+        composition = self._managed_tx_composition
+        if composition is not None:
+            projection = composition.authority.snapshot_nowait()
+            if projection.state.intent.kind is not ManagedTxIntentKind.RX:
+                return True
+        snapshot = self.tx_snapshot
+        if snapshot is not None and (
+            snapshot.radio_tx is RadioTx.ON or snapshot.lease_id is not None
+        ):
+            return True
+        stream = self._audio_stream
+        if stream is None or stream.state is not AudioState.TRANSMITTING:
+            return False
+        last = stream.last_tx_frame_monotonic
+        return (
+            last is not None
+            and asyncio.get_running_loop().time() - last < RX_LIVENESS_TIMEOUT_S
+        )
+
+    def _silence_repair_episode_current(
+        self, civ_epoch: int, owner_stop_epoch: int
+    ) -> bool:
         """Whether the silence repair may (still) run for a trigger episode.
 
-        RX demand must still be held, the radio must be CONNECTED (not
-        RECONNECTING or mid soft-reconnect), and the CI-V / owner-stop epochs must still name the
-        trigger generation — any reconnect or owner stop since then aborts.
+        RX demand must still be held.
+        The radio must be CONNECTED (not RECONNECTING or mid soft-reconnect),
+        and the CI-V / owner-stop epochs must still name the trigger
+        generation — any reconnect or owner stop since then aborts.
         """
         session = self._audio_session
         return bool(
@@ -1676,8 +1764,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         one attempt. Re-establishing demand does NOT reset the budget:
         only real RX frames (or a new CI-V epoch) close the episode, so a
         leg that re-arms yet stays frameless
-        consumes the shared budget and reports FAILED once through
-        ``_on_audio_recovery`` instead of looping with a fresh budget per
+        consumes the shared budget and retains the session's RX restoration
+        failure, also reporting FAILED through ``_on_audio_recovery``,
+        instead of looping with a fresh budget per
         task. A successful final round observes frames for at most
         ``RX_LIVENESS_TIMEOUT_S`` before reporting FAILED. Before every
         round (after the backoff sleep) the task stops quietly when frames
@@ -1689,6 +1778,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             while not self._silence_repair_budget_spent():
                 if self._audio_silence_repair_attempts:
                     await asyncio.sleep(self._silence_repair_backoff_s())
+                while self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
+                    if self._silence_repair_silence_over():
+                        return
+                    if not self._audio_repair_transmitting():
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    return
                 if self._silence_repair_silence_over():
                     return
                 if not self._silence_repair_preconditions_ok(
@@ -1697,20 +1794,29 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 ):
                     return
                 try:
-                    await self._teardown_audio_transport()
-                    self._audio_silence_repair_teardown_completed = time.monotonic()
-                    if not self._silence_repair_preconditions_ok(
-                        civ_epoch,
-                        owner_stop_epoch,
-                    ):
-                        return
-                    await self._ensure_audio_transport()
-                    if not self._silence_repair_preconditions_ok(
-                        civ_epoch,
-                        owner_stop_epoch,
-                    ):
-                        return
-                    await self._audio_session.reestablish()
+                    async with self._audio_session._lock:
+                        async with self._audio_tx_admission_lock:
+                            if not self._silence_repair_preconditions_ok(
+                                civ_epoch,
+                                owner_stop_epoch,
+                            ):
+                                continue
+                            await self._teardown_audio_transport()
+                            self._audio_silence_repair_teardown_completed = (
+                                asyncio.get_running_loop().time()
+                            )
+                            if not self._silence_repair_preconditions_ok(
+                                civ_epoch,
+                                owner_stop_epoch,
+                            ):
+                                continue
+                            await self._ensure_audio_transport(reestablish=False)
+                            if not self._silence_repair_preconditions_ok(
+                                civ_epoch,
+                                owner_stop_epoch,
+                            ):
+                                continue
+                            await self._audio_session._reestablish_locked()
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -1724,13 +1830,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if self._silence_repair_budget_spent():
                     from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
 
-                    deadline = time.monotonic() + RX_LIVENESS_TIMEOUT_S
-                    while self._silence_repair_preconditions_ok(
+                    deadline = asyncio.get_running_loop().time() + RX_LIVENESS_TIMEOUT_S
+                    while self._silence_repair_episode_current(
                         civ_epoch, owner_stop_epoch
                     ):
                         if self._silence_repair_silence_over():
                             return
-                        remaining = deadline - time.monotonic()
+                        if self._audio_repair_transmitting():
+                            await asyncio.sleep(0.05)
+                            continue
+                        remaining = deadline - asyncio.get_running_loop().time()
                         if remaining <= 0:
                             break
                         await asyncio.sleep(min(0.05, remaining))
@@ -1738,6 +1847,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         return
                 break
             if self._silence_repair_budget_spent():
+                while self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
+                    if self._silence_repair_silence_over():
+                        return
+                    if not self._audio_repair_transmitting():
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    return
                 if (
                     not self._silence_repair_preconditions_ok(
                         civ_epoch, owner_stop_epoch
@@ -1745,6 +1862,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     or self._silence_repair_silence_over()
                 ):
                     return
+                self._audio_session.mark_rx_restore_failed()
                 report = self._on_audio_recovery
                 if report is not None:
                     try:
@@ -1767,6 +1885,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             if self._audio_silence_repair_task is asyncio.current_task():
                 self._audio_silence_repair_task = None
+                if (
+                    self._civ_epoch == civ_epoch
+                    and self._owner_stop_epoch == owner_stop_epoch
+                    and self._silence_repair_silence_over()
+                ):
+                    self._reset_audio_silence_repair_episode()
 
     @property
     def profile(self) -> RadioProfile:
@@ -2373,6 +2497,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         dedupe: bool = False,
         wait_response: bool = True,
         timeout: float | None = None,
+        reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: "Callable[[], bool] | None" = None,
     ) -> CivFrame | None:
@@ -2401,6 +2526,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 dedupe=dedupe,
                 wait_response=wait_response,
                 timeout=timeout,
+                reply_timeout=reply_timeout,
                 wait_dispatch=wait_dispatch,
                 is_current=is_current,
             )
@@ -2420,6 +2546,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 dedupe=dedupe,
                 wait_response=wait_response,
                 timeout=timeout,
+                reply_timeout=reply_timeout,
                 wait_dispatch=wait_dispatch,
                 is_current=admitted_is_current,
             )
@@ -2473,6 +2600,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     # ------------------------------------------------------------------
 
     _initial_state_fetched: bool = False
+    # MOR-4995: True only when the latest initial fetch actually sent the
+    # main-frequency read; the startup gate's +1 counts that fetch read
+    # only then (a withheld or failed send is not a failed read).
+    _initial_main_freq_read_sent: bool = False
 
     _INITIAL_STATE_GAP_LAN: float = 0.012
     _INITIAL_STATE_GAP_SERIAL: float = 0.050
@@ -2704,10 +2835,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         A read never switches the selection (MOR-3591). SUB is read through
         selector 01 where profile data make that the physical SUB. Otherwise
         the plain command is used only while ``receiver`` is the selected
-        receiver; for a receiver that is not selected (or while the
-        selection is unknown) the value last observed while it was selected
-        is returned, and with none :class:`ReceiverNotSelectedError` is
-        raised.
+        receiver; for a receiver that is not selected the value last
+        observed while it was selected is returned, and with none
+        :class:`ReceiverNotSelectedError` is raised. While the selection is
+        not known yet (never established in this CI-V generation) the answer
+        is the retriable :class:`RadioNotReadyError`: no receiver can be
+        addressed, which is not a receiver being not selected.
         """
         self._check_connected()
         self._require_receiver(receiver, operation="get_freq")
@@ -2734,14 +2867,19 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         first known in this CI-V generation are owned by a known receiver;
         earlier ones (e.g. right after a reconnect, filed under a stale
         selection) are not trusted. Nothing trusted:
-        :class:`ReceiverNotSelectedError` -- unless the radio has not
-        answered CI-V since the link was established at all, when the
-        answer is the retriable :class:`RadioNotReadyError` instead
-        (MOR-4382 follow-up): the selection is unknown because the radio is
-        silent, not because a receiver is not selected.
+        :class:`ReceiverNotSelectedError` -- unless the selection was never
+        established in this CI-V generation at all, when the answer is the
+        retriable :class:`RadioNotReadyError` instead (MOR-4382 follow-up):
+        a selection that is still unknown (the radio is silent since the
+        link came up, or it answered while its 0x07 0xD2 selection read is
+        still unanswered and ``radio_ready`` can already be True -- the
+        v3.3.0rc1 rehearsal run 44869231087 window) means no receiver can
+        be addressed yet, which is not a receiver being not selected.
         """
-        if self._never_answered_since_connect():
-            raise radio_not_ready(operation, self._profile.model)
+        if self._selection_known_since is None:
+            if self._never_answered_since_connect():
+                raise radio_not_ready(operation, self._profile.model)
+            raise selection_unknown_not_ready(operation, self._profile.model)
         known_since = self._selection_known_since
         try:
             field = self._state_store.snapshot().field(
@@ -2771,9 +2909,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
         A receiver is reached by its cmd29 route, by the selector-01 SET
         where profile data make that the physical SUB, or by the plain
-        command while it is the selected receiver; otherwise
-        :class:`ReceiverNotSelectedError` is raised and nothing is sent.
-        The selection is never switched to reach it (MOR-3591).
+        command while it is the selected receiver; while the selection is
+        not known yet (never established in this CI-V generation) the
+        answer is the retriable :class:`RadioNotReadyError`, and once it is
+        known and the receiver is not it, :class:`ReceiverNotSelectedError`
+        is raised and nothing is sent. The selection is never switched to
+        reach it (MOR-3591).
         """
         self._check_connected()
         self._require_receiver(receiver, operation="set_freq")
@@ -3118,12 +3259,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         sub: int,
         prefix: bytes = b"",
         bcd_bytes: int = 2,
+        read_after_dispatch: bool = False,
     ) -> int:
         """Send a GET command and parse a BCD-encoded integer response."""
-        self._check_connected()
-        resp = await self._send_civ_expect(
-            civ, key=key, dedupe=True, label="get_bcd_level"
-        )
+        if read_after_dispatch:
+            resp = await self._civ_runtime.read_civ_after_dispatch(civ)
+        else:
+            self._check_connected()
+            resp = await self._send_civ_expect(
+                civ, key=key, dedupe=True, label="get_bcd_level"
+            )
         return parse_level_response(
             resp,
             command=command,
@@ -4405,7 +4550,25 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             if on
             else self._commands.ptt_off(to_addr=self._radio_addr)
         )
-        await self._send_civ_raw(civ, priority=Priority.IMMEDIATE, wait_response=False)
+        if on:
+            release_epoch = self._raw_ptt_release_epoch
+            civ_epoch = self._civ_epoch
+            owner_stop_epoch = self._owner_stop_epoch
+            await self._send_civ_raw(
+                civ,
+                priority=Priority.IMMEDIATE,
+                wait_response=False,
+                is_current=lambda: (
+                    release_epoch == self._raw_ptt_release_epoch
+                    and civ_epoch == self._civ_epoch
+                    and owner_stop_epoch == self._owner_stop_epoch
+                ),
+            )
+        else:
+            self._raw_ptt_release_epoch += 1
+            await self._send_civ_raw(
+                civ, priority=Priority.IMMEDIATE, wait_response=False
+            )
         logger.debug("set_ptt(%s) sent (fire-and-forget)", on)
 
     _PTT_READBACK_SETTLE_S: float = 0.2
@@ -4434,6 +4597,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         abort = self._ABORT_COMMANDS.get(operation)
         return abort is not None and self.supports_command(abort[0])
 
+    # MOR-4846 adviser-provided IC-705 tx-smoke measurements with this PR:
+    # worst key HTTP reply 43.6 ms over USB and 22.8 ms over Wi-Fi/LAN.
+    # Each includes the ACK wait, so it upper-bounds the observed ACK latency.
+    # Three times 43.6 ms is 130.8 ms (~131 ms), rounded to 0.15 s, below
+    # the adviser's 0.5 s cap. A lost key ACK delays a following release by
+    # at most this wait; it mostly indicates a down link that cannot release.
+    ICOM_PTT_ON_ACK_TIMEOUT_S = 0.15
+
     async def actuate(
         self,
         token: EffectToken,
@@ -4458,9 +4629,28 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 civ = getattr(self._commands, name)(*args, to_addr=self._radio_addr)
                 priority = Priority.ABORT
             else:
+                raise CommandError("unsupported managed TX operation")
+        except CommandError as exc:
+            raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
+        if operation in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON):
+            try:
+                reply = await self._send_civ_raw(
+                    civ,
+                    priority=priority,
+                    wait_response=True,
+                    reply_timeout=self.ICOM_PTT_ON_ACK_TIMEOUT_S,
+                    is_current=is_current,
+                )
+            except CommandRejectedError:
                 return ActuationResult.REJECTED
-        except CommandError:
-            return ActuationResult.REJECTED
+            except (StaleBeforeWireError, CommandError) as exc:
+                raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
+            acknowledged = None if reply is None else parse_ack_nak(reply)
+            if acknowledged is None:
+                return ActuationResult.ACCEPTED
+            return (
+                ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
+            )
         if operation is not ActuationOperation.FORCE_RECEIVE:
             await self._send_civ_raw(
                 civ,
@@ -4477,7 +4667,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 wait_response=True,
                 is_current=is_current,
             )
-        except TimeoutError:
+        except (TimeoutError, StaleBeforeWireError):
             reply = None
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
@@ -4601,7 +4791,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         civ = (self._commands.ptt_on if on else self._commands.ptt_off)(
             to_addr=self._radio_addr
         )
-        await self._civ_runtime.write_managed_ptt(civ, provider_generation)
+        if on:
+            release_epoch = self._raw_ptt_release_epoch
+            await self._civ_runtime.write_managed_ptt(
+                civ,
+                provider_generation,
+                is_current=lambda: release_epoch == self._raw_ptt_release_epoch,
+            )
+        else:
+            self._raw_ptt_release_epoch += 1
+            await self._civ_runtime.write_managed_ptt(civ, provider_generation)
 
     async def _retire_managed_tx_port(self, provider_generation: int) -> None:
         await self._civ_runtime.retire_managed_tx_port(provider_generation)
@@ -4948,6 +5147,57 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         resp = await self._send_civ_expect(civ, label="set_repeater_shift")
         if parse_ack_nak(resp) is False:
             raise CommandError(f"Radio rejected repeater shift {direction!r}")
+
+    async def get_repeater_offset(self, receiver: int = 0) -> int:
+        """Read the duplex offset magnitude in Hz (CI-V ``0x0C``, MOR-3624).
+
+        MOR-3591: the plain command reaches only the selected receiver --
+        any other receiver, or either receiver while the selection is
+        unknown, raises ``ReceiverNotSelectedError`` and sends nothing.
+        """
+        self._check_connected()
+        self._require_receiver(receiver, operation="get_repeater_offset")
+        self._require_cmd29_route(
+            0x0C, None, receiver=receiver, operation="get_repeater_offset"
+        )
+        civ = self._commands.get_freq_offset(to_addr=self._radio_addr)
+        resp = await self._send_civ_expect(civ, label="get_repeater_offset")
+        offset_hz = parse_freq_offset_response(resp.data)
+        if offset_hz is None:
+            raise CommandError(
+                f"invalid repeater offset readback: {resp.data.hex() or 'empty'}"
+            )
+        return offset_hz
+
+    async def set_repeater_offset(self, offset_hz: int, receiver: int = 0) -> None:
+        """Set the duplex offset magnitude in Hz (CI-V ``0x0D``, MOR-3624).
+
+        Input validation only (owner guard rule 2026-10-30): refuse a
+        value above the profile's declared offset maximum
+        (``profiles/__init__.py: RadioProfile.repeater_offset_max_hz``);
+        the wire builder refuses a negative, bool or sub-100 Hz value.
+        Which band the tuned frequency sits in and where TX lands are the
+        radio's own refusal, not a Core guard.
+
+        MOR-3591: the plain command reaches only the selected receiver --
+        any other receiver, or either receiver while the selection is
+        unknown, raises ``ReceiverNotSelectedError`` and sends nothing.
+        """
+        self._check_connected()
+        maximum = self._profile.repeater_offset_max_hz
+        if maximum is not None and offset_hz > maximum:
+            raise ValueError(
+                "repeater offset refused: above the profile's declared "
+                f"maximum ({maximum} Hz), got {offset_hz} Hz"
+            )
+        self._require_receiver(receiver, operation="set_repeater_offset")
+        self._require_cmd29_route(
+            0x0D, None, receiver=receiver, operation="set_repeater_offset"
+        )
+        civ = self._commands.set_freq_offset(offset_hz, to_addr=self._radio_addr)
+        resp = await self._send_civ_expect(civ, label="set_repeater_offset")
+        if parse_ack_nak(resp) is False:
+            raise CommandError(f"Radio rejected repeater offset {offset_hz} Hz")
 
     async def get_tone_squelch_type(self, receiver: int = 0) -> ToneSquelchType:
         """Read the exclusive tone squelch selector (CI-V ``0x16 0x5D``).
@@ -5867,6 +6117,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             sub=sub,
             prefix=prefix,
             bcd_bytes=1,
+            read_after_dispatch=True,
         )
 
     async def set_data_off_mod_input(self, source: int) -> None:

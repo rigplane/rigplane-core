@@ -34,6 +34,7 @@ from rigplane.profiles import RadioProfile
 
 _RECEIVER_IDS = {"0": 0, "main": 0, "1": 1, "sub": 1}
 _RECEIVER_TOGGLE_GETTERS = {
+    "dcd": "get_s_meter_sql_status",
     "digisel": "get_digisel",
     "ipplus": "get_ip_plus",
     "nb": "get_nb",
@@ -71,6 +72,7 @@ _RECEIVER_CONTROL_GETTERS = {
     "tone_freq": "get_tone_freq",
     "tsql_freq": "get_tsql_freq",
     "repeater_shift": "get_repeater_shift",
+    "repeater_offset_hz": "get_freq_offset",
     "tone_squelch_type": "get_tone_squelch_type",
 }
 _GLOBAL_METER_GETTERS = {

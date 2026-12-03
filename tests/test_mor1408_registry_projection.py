@@ -145,6 +145,12 @@ _MOR1406_CONTROL_ROWS: tuple[tuple[FieldPath, str, Any], ...] = tuple(
             f"{receiver}.repeaterShift",
             2,
         ),
+        # repeater_offset_hz (MOR-3624): duplex offset magnitude in Hz.
+        (
+            FieldPath.receiver(receiver, "operator_controls", "repeater_offset_hz"),
+            f"{receiver}.repeaterOffsetHz",
+            600_000,
+        ),
     )
 ) + (
     (
@@ -347,10 +353,12 @@ def test_connection_health_projection_prefers_store_and_has_pr_a_fallback() -> N
         receiver_count=1,
         radio_health=fallback_health,
     )
+    # The live control status overrides stale stored evidence of a healthy link,
+    # matching the fallback above while the other fields still prefer the store.
     assert projected["connection"] == {
         "rigConnected": False,
         "radioReady": False,
-        "controlConnected": True,
+        "controlConnected": False,
         "liveness": {
             "lastFrameAgeMs": None,
             "staleAfterMs": 2000,

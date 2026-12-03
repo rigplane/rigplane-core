@@ -122,6 +122,22 @@ function bindRunPullRequest(run, liveBaseSha) { const liveMain = assertSha(liveB
   if (associatedBase !== liveMain) { throw new ObservationError('stale_base', 'workflow run recorded base is not live main', {publish: false, targetSha: headSha}); }
   return {pullNumber, headSha, baseSha: associatedBase};
 }
+// MOR-4647: release branches carry quick.yml with `branches: [main,
+// 'release/**']` (MOR-4214), so every completed release-target legacy run
+// also fires this observer. The observation domain is live main by design,
+// so a release-target completion skips green without publication, before the
+// main-only binding assessment (which would fail it as invalid_binding and
+// red both jobs while posting nothing). Anything not shaped exactly like a
+// canonical release-target association falls through and still fails closed.
+function releaseTargetAssociation(run) {
+  if (!Array.isArray(run?.pull_requests) || run.pull_requests.length !== 1) { return null; }
+  const associated = run.pull_requests[0];
+  if (!Number.isSafeInteger(associated?.number) || associated.number <= 0) { return null; }
+  if (!canonicalRunRepository(associated?.head?.repo) || !canonicalRunRepository(associated?.base?.repo)) { return null; }
+  const ref = associated?.base?.ref;
+  if (typeof ref !== 'string' || !ref.startsWith('release/') || ref.length <= 'release/'.length) { return null; }
+  return associated;
+}
 function bindPull(pull, liveBaseSha, expectedHeadSha = null) { const headSha = assertSha(pull.head?.sha, 'pull request head');
   const baseSha = assertSha(pull.base?.sha, 'pull request base');
   if (expectedHeadSha !== null && headSha !== expectedHeadSha) { throw new ObservationError('stale_head', 'run head is no longer current', { publish: false, targetSha: headSha, }); }
@@ -159,7 +175,9 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // halves run on build pools (MOR-4214), not on the 2 GiB gate pool.
 // MOR-4373: each half additionally has a sharded matrix tier —
 // `quick-python-tests (1)`..`(4)` beside quick-python and
-// `quick-frontend-e2e (visual|guards|journey)` beside quick-frontend. A
+// `quick-frontend-e2e (visual|guards|journey-N)` beside quick-frontend
+// (MOR-4685: the journey leg is itself QUICK_JOURNEY_SHARDS
+// `playwright --shard=i/n` legs). A
 // matrix job whose job-level `if` is false collapses to exactly ONE entry
 // named after the job id (verified on Pro's skipped pytest matrix), so each
 // tier's topology is valid either as its full leg set or as that single
@@ -168,12 +186,37 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // suite tier, because the base core route also covers unknown roots whose
 // runs legitimately skip it — the aggregator's own selection check is what
 // fails a skipped selected tier there.
-const FRONTEND_LABELS = Object.freeze(['self-hosted', 'Linux', 'ARM64', 'build']);
-const PYTHON_LABELS = Object.freeze(['self-hosted', 'Linux', 'X64', 'build']);
-const LIGHT_LABELS = Object.freeze(['self-hosted', 'Linux', 'ARM64', 'light']);
+// Owner direction 2026-11-20: quick-frontend, the guards/journey e2e legs
+// and the python halves request the arch-neutral build set, so any build
+// runner (ARM64 or X64) may serve them. A job's `labels` field is the
+// REQUESTED runs-on set, not the runner's architecture, so the rules below
+// police the request: an arch-neutral request matches, and an architecture
+// request on an arch-neutral worker is still a routing mismatch (the
+// immutable gate test pins both directions). The visual e2e leg is the one
+// architecture pin left — its pixel baselines are arm64 Linux Chromium
+// renders — so it must request the ARM64 queue-arm64 lane (2026-11-25: on
+// the build pool arch-neutral jobs took every ARM64 slot and starved it).
+// MOR-4097: merge_group runs of the worker jobs request the reserved queue
+// lane (self-hosted,Linux,queue; ARM64,queue-arm64 for the visual leg) instead of
+// the build set. This observer only binds pull_request runs (see
+// assertCanonicalRun), which request the build set for every worker except
+// the visual leg, so a queue request on any other observed worker is a mismatch.
+// MOR-4789: lowercase scheme spelling; build/queue remain reservation exceptions.
+const BUILD_POOL_LABELS = Object.freeze(['self-hosted', 'linux', 'build']);
+const ARM64_VISUAL_LABELS = Object.freeze(['self-hosted', 'linux', 'arm64', 'queue-arm64']);
+const LIGHT_LABELS = Object.freeze(['self-hosted', 'linux', 'light']);
 const PYTHON_TEST_LEGS = Object.freeze(['quick-python-tests (1)', 'quick-python-tests (2)', 'quick-python-tests (3)', 'quick-python-tests (4)']);
-const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (guards)', 'quick-frontend-e2e (journey)']);
-function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.includes(label)); }
+const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (guards)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
+function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
+// Neutral or ARM64 build request (the pre-2026-11-20 frontend shape) is
+// valid; an X64 request on a frontend worker is not.
+const frontendWorkerPool = (job) => hasLabels(job, BUILD_POOL_LABELS) && !hasLabels(job, ['x64']);
+// Neutral or X64 build request (the pre-2026-11-20 python shape) is valid;
+// an ARM64 request on a python worker is not.
+const pythonWorkerPool = (job) => hasLabels(job, BUILD_POOL_LABELS) && !hasLabels(job, ['arm64']);
+// The visual leg keeps the ARM64 pin (arm64 pixel baselines) on the
+// queue-arm64 lane, so its request must include that lane's labels.
+const visualLegPool = (job) => hasLabels(job, ARM64_VISUAL_LABELS);
 function ranOnRunner(job) { return job !== undefined && job.conclusion !== 'skipped' && typeof job.runner_name === 'string' && job.runner_name.length > 0; }
 function tierShape(jobs, legs, bareName) {
   const bare = jobs.filter((job) => job.name === bareName);
@@ -196,11 +239,11 @@ function evaluateJobTopology(run, jobs, routes, draft) {
   const expectedCount = singleNames.length + (pythonTests.ranInFull ? PYTHON_TEST_LEGS.length : 1) + (frontendE2e.ranInFull ? FRONTEND_E2E_LEGS.length : 1);
   const topologyMatches = singles.every((found) => found.length === 1) && (pythonTests.ranInFull || pythonTests.skipped) && (frontendE2e.ranInFull || frontendE2e.skipped) && jobs.length === expectedCount && jobs.every((job) => job.run_attempt === run.run_attempt && job.status === 'completed');
   const [classify, frontend, python, quick] = singles.map((found) => found[0]);
-  const workers = [[frontend, FRONTEND_LABELS], [python, PYTHON_LABELS], ...pythonTests.legs.map((job) => [job, PYTHON_LABELS]), ...frontendE2e.legs.map((job) => [job, FRONTEND_LABELS])];
+  const workers = [[frontend, frontendWorkerPool], [python, pythonWorkerPool], ...pythonTests.legs.map((job) => [job, pythonWorkerPool]), ...frontendE2e.legs.map((job) => [job, job.name === 'quick-frontend-e2e (visual)' ? visualLegPool : frontendWorkerPool])];
   const frontendRequired = routes.frontend === true;
   const pythonRequired = routes.ci === true;
   const classifyMatches = classify?.conclusion === 'success' && hasLabels(classify, LIGHT_LABELS);
-  const workersBound = workers.every(([job, labels]) => job?.conclusion === 'skipped' || (ranOnRunner(job) && hasLabels(job, labels)));
+  const workersBound = workers.every(([job, pool]) => job?.conclusion === 'skipped' || (ranOnRunner(job) && pool(job)));
   const skippedWork = quick?.conclusion === 'skipped' || (frontendRequired && frontend?.conclusion === 'skipped') || (frontendRequired && frontendE2e.skipped && frontendE2e.bare?.conclusion === 'skipped') || (pythonRequired && python?.conclusion === 'skipped');
   const quickWasSubstantive = ranOnRunner(quick) && (!frontendRequired || (ranOnRunner(frontend) && frontendE2e.legs.every((job) => ranOnRunner(job)))) && (!pythonRequired || ranOnRunner(python));
   const labelsMatch = hasLabels(quick, LIGHT_LABELS) && workersBound;
@@ -270,6 +313,7 @@ function assertJobTopologyUnchanged(jobs, expectedTopology, headSha) { if (jobTo
 async function assessWorkflowRun({github, context, liveBaseSha}) { const payloadRun = context.payload.workflow_run;
   if (payloadRun?.event !== 'pull_request') { return assessment({kind: 'workflow_run', code: 'ignored_non_pr'}); }
   const response = await github.request( 'GET /repos/{owner}/{repo}/actions/runs/{run_id}', {owner: REPOSITORY.owner, repo: REPOSITORY.repo, run_id: payloadRun.id}, ); const run = response.data;
+  if (releaseTargetAssociation(run) !== null) { return assessment({kind: 'workflow_run', code: 'out_of_domain'}); }
   let headSha = assertSha(run.head_sha, 'workflow run head'); let runBinding = null;
   try { runBinding = await assertCanonicalRun(github, context, run, payloadRun, liveBaseSha);
     headSha = runBinding.headSha;
@@ -312,4 +356,4 @@ async function assess({github, context, liveBaseSha}) { assertSha(liveBaseSha, '
   if (context.eventName === 'workflow_run') { return assessWorkflowRun({github, context, liveBaseSha}); }
   return assessment({kind: 'unknown', code: 'ignored_event'});
 }
-module.exports = { CONTROL_PATHS, LEGACY_WORKFLOW, OBSERVATION_CONTEXT, OBSERVER_PATH, REPOSITORY, assess, assertControlsUnchanged, assertJobTopologyUnchanged, assertRunPublicationSnapshot, assertUniqueCurrentPullMatchesRun, bindPull, bindRunPullRequest, evaluateJobTopology, getTreeEntry, jobTopologySnapshot, listAttemptJobs, rebindForPublication, relevantLifecycle, stableAssessment, };
+module.exports = { CONTROL_PATHS, LEGACY_WORKFLOW, OBSERVATION_CONTEXT, OBSERVER_PATH, REPOSITORY, assess, assertControlsUnchanged, assertJobTopologyUnchanged, assertRunPublicationSnapshot, assertUniqueCurrentPullMatchesRun, bindPull, bindRunPullRequest, evaluateJobTopology, getTreeEntry, jobTopologySnapshot, listAttemptJobs, rebindForPublication, releaseTargetAssociation, relevantLifecycle, stableAssessment, };

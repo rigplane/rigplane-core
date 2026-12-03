@@ -46,6 +46,17 @@ origin; the LAN HTTP URL itself remains insecure. This requirement affects
 browser microphone capture and voice TX; it does not imply that every control
 or receive operation fails over HTTP.
 
+### Microphone processing
+
+The browser microphone is sent raw by default: echo cancellation, noise
+suppression and automatic gain control are all off, and the radio's own speech
+processing shapes the audio. If a noisy room or a weak microphone needs the
+browser's processing, choose **Browser processing** under **Microphone
+processing**: in the phone's TX settings sheet, in the TX levels dialog of the
+sidebar TX panel, or under **TX AUDIO** in Settings on the desktop layout
+where the sidebar TX panel is replaced by the instrument deck. The choice is
+kept per browser or desktop app and applies from the next transmission.
+
 ## What Runs Where
 
 | Layer | Implementation | Notes |
@@ -539,8 +550,8 @@ The frontend keeps one behavior path and splits responsibilities by module:
 
 Skin entry points are registered in `frontend/src/skins/registry.ts` and may
 compose semantic surfaces or shared layout components. Layout replacement
-does not recreate runtime bootstrap or TX ownership. The accepted dependency
-direction is documented in the [v3 architecture decision](../plans/2026-07-25-ui-composition-architecture-v3.md).
+does not recreate runtime bootstrap or TX ownership: skins compose surfaces
+and layout, never the runtime or TX ownership.
 
 ### Backend CI-V poll cadence (state freshness)
 
@@ -712,7 +723,7 @@ document is held read-only for the session until explicit whole-document
 reset or a valid import; normal edits do not silently overwrite it. Legacy
 pre-workspace keys are retained. An older build reads those retained old
 preferences, not edits made only to the new workspace. The
-[workspace verification runbook](../validation/workspace-v1-verification.md)
+workspace verification runbook (`docs/validation/workspace-v1-verification.md` in the repository)
 records a historical storage probe, not final installed-release acceptance.
 
 ### Bottom sheet gestures
@@ -866,7 +877,7 @@ const sub = state.sub ?? null;
   UI updates can be overwritten by server state.
 - **Scope recovery behavior:** scope enable/re-enable is deferred until `radio_ready=true`;
   all-zero scope frames trigger automatic re-enable attempts.
-- **No v1 UI:** `?ui=v1` is no longer supported (since v0.20+) — the app only ships
+- **No v1 UI:** `?ui=v1` is no longer supported — the app only ships
   the current skins-based UI. Mobile interactions (sheet/panel swipe, touch-first
   PTT flow) are always active on a mobile-sized viewport; no query param or stored
   selection is required.
@@ -877,4 +888,3 @@ const sub = state.sub ?? null;
 
 - [CLI Reference](cli.md#web)
 - [Troubleshooting](troubleshooting.md)
-- [Reliability semantics](../internals/reliability-semantics.md) — timeouts, cache TTLs, and `radio_ready` / connection state behavior.

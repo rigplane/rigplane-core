@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { ScopeRenderTrace, type TraceToken, type TraceSource, type TraceStatus } from '../../lib/runtime/scope-render-trace';
   import SpectrumCanvas from './SpectrumCanvas.svelte';
@@ -39,6 +39,7 @@
   import type { ScopePassbandDiagnostics } from '../../lib/runtime/adapters/scope-passband-display';
   import type { ManagedScopeRegion } from '../../lib/runtime/adapters/scope-display-projection';
   import type { ScopeFrame, ScopeGeometry } from '../../lib/runtime/scope-frame';
+  import type { ScopePanoramaState } from '../../lib/runtime/scope-stream';
   import { projectScopeCoverage, type ScopeCoverageProjection } from '../../lib/runtime/scope-frame';
   import { scopeSlotKey } from '../../lib/runtime/adapters/scope-adapter';
   import {
@@ -47,11 +48,14 @@
   } from '../../lib/runtime/scope-view';
   import { ScopeRenderScheduler } from '../../lib/canvas/scope-render-scheduler';
   import { CanvasSurface } from '../../lib/canvas/canvas-surface.svelte';
+  import { bindPanoramaSnapshotSource, type PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
   import { getStageScale } from '../../primitives/stage/stage-scale';
-  import { scopePresets, type ScopePreset } from '../../lib/runtime/scope-presets';
+  import { followScopePreset, scopeOverlayTargets, scopePresets, type ScopePreset } from '../../lib/runtime/scope-presets';
+  import SpectrumZoomOverlay from './SpectrumZoomOverlay.svelte';
   import { getManagedAppTxController } from '../../lib/runtime/tx-controller/managed-app-host';
   import type { ManagedTxState } from '../../lib/runtime/tx-controller/managed-state';
   import SpectrumToolbar from './SpectrumToolbar.svelte';
+  import type { ScopeRefOffset } from './spectrum-toolbar-logic';
   import StatusIndicator from '../../lib/Button/StatusIndicator.svelte';
   import { getBandPlanRegion, loadBandPlanConfig } from '$lib/stores/band-plan-region.svelte';
   import BandPlanOverlay from './BandPlanOverlay.svelte';
@@ -63,8 +67,7 @@
     getPassbandGeometry,
   } from './passband-geometry';
   import {
-    formatFreqOffset,
-    deriveFreqTicks,
+    freqTickDecimals,
     isRadioOwnedWindowScope as isRadioOwnedWindowScopeFn,
     isSpanDisabledScope,
     nativeWidthFromSpanChoice,
@@ -112,6 +115,8 @@
   // phone layout can own them from its SCOPE chip tab. Callers that do not
   // bind them behave exactly as before. MOR-4383 adds `enableSmooth` (the
   // waterfall temporal-smoothing toggle, default ON) to the same mechanism.
+  // MOR-4605 adds `autoFloor` (the AUTO waterfall noise-floor toggle,
+  // default OFF until the owner's bench look) the same way.
   //
   // `colorRoles` is resolved over the defaults once, and the one resolved
   // record feeds the canvas renderer options, the CSS custom properties the
@@ -119,12 +124,15 @@
   // panel root — one resolution for all three, pinned by `resolves the roles
   // once per mount for both the root attribute and the renderer options`.
   let { hideSourceControls = false, hideScopeControls = false, hideAutoStepToggle = false, hideToolbar = false,
-    enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), showBandPlan = $bindable(true), scopeControls,
+    enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(false), showBandPlan = $bindable(true), scopeControls,
     scopeStatusIndicator, scopeRegion, scopeDemanded = true, onScopeDemandChange, colorRoles,
     captureTraceTimeline = false, onTraceComplete, defaultSplitRatio = 0.3 }: {
     hideSourceControls?: boolean; hideScopeControls?: boolean; hideAutoStepToggle?: boolean; hideToolbar?: boolean;
-    enableAvg?: boolean; enablePeakHold?: boolean; enableSmooth?: boolean; showBandPlan?: boolean;
-    scopeControls?: Snippet<[allowBare?: boolean, screenGroup?: Snippet]>;
+    enableAvg?: boolean; enablePeakHold?: boolean; enableSmooth?: boolean; autoFloor?: boolean; showBandPlan?: boolean;
+    scopeControls?: Snippet<[
+      allowBare?: boolean, screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet?: boolean,
+      refOffset?: ScopeRefOffset,
+    ]>;
     scopeStatusIndicator?: Snippet;
     scopeRegion?: ManagedScopeRegion | null;
     scopeDemanded?: boolean; onScopeDemandChange?: (enabled: boolean) => void;
@@ -173,27 +181,29 @@
   // pixels reach the renderers through the stream sinks, never `$state`.
   let frameGeometry = $state.raw<ScopeGeometry | null>(null);
   let frameGrant = $state.raw<ScopeGranted | null>(null);
-  // One availability fact for overlays, gestures and the trace: frames for
-  // THIS display are flowing (transport + liveness + qualified geometry).
-  let scopeConnected = $derived((audioFft
+  let selectedSlot = $state<string | null>(null);
+  let panorama = $state.raw<ReadonlyMap<string, ScopePanoramaState>>(new Map());
+  let heldViewport = $state.raw<{ centerHz: number; spanHz: number } | null>(null);
+  let panoramaState = $derived(selectedSlot === null ? undefined : panorama.get(selectedSlot));
+  let scopeAttached = $derived(audioFft
     ? runtime.defaultScopeStatus.transport === 'connected'
-    : runtime.scope.hardwareScopeConnected && runtime.scope.hardwareScopeFrameLive
-      && frameGeometry !== null) && (!managed || (scopeDemandOn
+    : runtime.scope.hardwareScopeConnected);
+  let scopeWaiting = $derived(scopeDemandOn && panoramaState?.phase === 'waiting');
+  let scopeFramePaused = $derived(panoramaState?.phase === 'waiting' || panoramaState?.phase === 'stalled');
+  let scopeConnected = $derived(scopeAttached && !scopeFramePaused && (audioFft
+    || (runtime.scope.hardwareScopeFrameLive
+      && frameGeometry !== null)) && (!managed || (scopeDemandOn
       && scopeRegion?.geometryAdmitted !== false)));
   let managedUnavailable = $derived(managed && (!scopeDemandOn || !scopeConnected));
-  // R53: when the scope drops the trace goes dark instead of freezing under
-  // the disconnect overlay. The unmanaged audio-FFT source keeps its canvas:
-  // there `scopeConnected` reads `runtime.defaultScopeStatus`, a different
-  // observation than the frames this panel paints.
-  let scopeTraceLive = $derived(scopeConnected || (!managed && audioFft));
+  let scopeGestureBlocked = $derived(managedUnavailable || scopeFramePaused);
+  let scopeTraceVisible = $derived(scopeWaiting || scopeConnected || (!managed && audioFft && !scopeFramePaused));
+  let displayGeometry = $derived(panoramaState?.phase === 'waiting' && scopeWaiting
+    ? panoramaState.geometry : scopeTraceVisible ? frameGeometry : null);
   // Q3 (MOR-4241): out-of-range keeps its typed state end to end — an OOR
   // frame with retained pixels stays live content (SDR TX freeze).
-  let scopeContentState = $derived(frameGeometry?.outOfRange === true && frameGeometry.hasPixels === false
+  let scopeContentState = $derived(displayGeometry?.outOfRange === true && displayGeometry.hasPixels === false
     ? 'out-of-range' as const : undefined);
-  // R53: the sample plane (window, mode, coverage) clears when the trace is
-  // not live; the geometry store itself keeps the last facts for the store's
-  // own consumers.
-  let displayGeometry = $derived(scopeTraceLive ? frameGeometry : null);
+  let waterfallHidden = $derived((!scopeWaiting && (managedUnavailable || scopeFramePaused)) || scopeContentState === 'out-of-range');
   // MOR-2859: the managed TX snapshot is the only TX truth (invariant R9,
   // the same source as the global TX lamp) — never `state.ptt`. The lookup
   // is optional: mounts without the provider read as "TX not known".
@@ -218,11 +228,26 @@
   // scope is the radio's display: the menu says nothing about an audio-FFT
   // or IQ-FFT stream.
   let scopeHiddenOnRadio = $derived(!audioFft && !sdrSource && runtime.radioHealth?.scopeHidden === true);
+  let scopeStatusOverlay = $derived.by(() => {
+    if (!scopeDemandOn) return 'off';
+    if (scopeWaiting) return 'waiting';
+    if (scopeConnected) return scopeContentState === 'out-of-range' ? 'out-of-range' : null;
+    if (scopeTxKnown) return 'transmitting';
+    if (scopeHiddenOnRadio) return 'hidden';
+    if (runtime.caps !== null && runtime.caps.scope !== true && selectedScopeId === null) return 'no-source';
+    return 'disconnected';
+  });
   let scopeLease: ReturnType<typeof runtime.acquireHardwareScope> | null = null;
   let brtLevel = $state(0);
+  // MOR-4605: while AUTO is on, the REF keys step this client-side offset
+  // from the tracked noise floor (bound to the toolbar like brtLevel).
+  let autoFloorRef = $state(0);
   let colorScheme = $state<ColorSchemeName>('classic');
   let spectrumPush: ((data: Uint8Array, token?: TraceToken | null) => void) | null = null;
   let waterfallPush: ((data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) | null = null;
+  let waterfallClear: ((options?: { repaint?: boolean }) => void) | null = null;
+  let spectrumSnapshot: (() => PanoramaLayer | null) | null = null;
+  let waterfallSnapshot: (() => PanoramaLayer | null) | null = null;
   const traceCandidate = import.meta.env.VITE_SCOPE_TRACE_CANDIDATE === '1';
   let trace: ScopeRenderTrace | null = $state(null);
   let traceStatus: 'idle' | TraceStatus = $state('idle');
@@ -315,7 +340,16 @@
     }
   }
 
+  // MOR-5011: the panes as shown, spectrum above waterfall; a hidden pane
+  // is left out.
+  const unbindPanoramaSnapshot = bindPanoramaSnapshotSource({
+    receiver: () => scopeSubscriptionValue.receiver,
+    layers: () => [spectrumSnapshot?.() ?? null, waterfallHidden ? null : waterfallSnapshot?.() ?? null]
+      .filter((layer): layer is PanoramaLayer => layer !== null),
+  });
+
   onDestroy(() => {
+    unbindPanoramaSnapshot();
     unsubscribeTrace?.();
     trace?.dispose();
     panoramaScheduler.dispose();
@@ -524,6 +558,9 @@
   );
   let spanHz = $derived(endFreq > startFreq ? endFreq - startFreq : 0);
   let spectrumAuthority = $derived(audioFft ? null : toSpectrumAuthority(runtime.state, runtime.caps));
+  // Control fields can age out before scope frames resume. Keep the display
+  // subscribed to its qualified receiver while tuning authority is absent.
+  let scopeReceiver = $derived(spectrumAuthority?.receiver ?? (frameGeometry?.receiver === 1 ? 1 : 0));
   let scopeControlsMode = $derived.by(() => {
     if (audioFft || sdrSource) return null;
     const reading = spectrumAuthority?.scopeControls?.mode.reading;
@@ -534,9 +571,17 @@
   // geometry (before the first scope frame endFreq <= startFreq, so
   // handleDragStart bails — the cursor must not claim otherwise).
   let canPan = $derived(
-    spectrumAuthority !== null && spectrumAuthority.frequencyHz !== null && spanHz > 0,
+    !scopeGestureBlocked && spectrumAuthority !== null && spectrumAuthority.frequencyHz !== null && spanHz > 0,
   );
-  let scopeMode = $derived(frameScopeMode);
+  // MOR-4214: the radio-owned window is an OBSERVED radio fact. The
+  // frame-stream context mode reads 0 through a reconnect's clearMode()
+  // while the radio is still in FIX — keying `fixed` on it let the panel
+  // wipe the user's FIX crop and repaint the follow window with a CENTER
+  // zoom's leftover requested width (merge-group run 44770631929, the
+  // MOR-4392 journey row). The tune-line doctrine applies: only observed
+  // scope-control facts establish CENTER; the frame mode stays the
+  // fallback while the readback is unobserved.
+  let scopeMode = $derived(scopeControlsMode ?? frameScopeMode);
   let isRadioOwnedWindow = $derived(isRadioOwnedWindowScopeFn(scopeMode));
   let displayTuple = $derived(!managedUnavailable && scopeRegion
     && scopeContentState !== 'out-of-range'
@@ -615,7 +660,7 @@
   // the command lifecycle's busy target may hold that projection; confirmed
   // radio state remains the source of truth for every other state.
   let passbandHz = $derived(
-    managed
+    scopeFramePaused ? 0 : managed
       ? displayTuple ? ((!displayStale && confirmedPassband
         ? activeResizePassbandHz ?? lifecyclePassbandHz : null) ?? displayTuple.widthHz) : 0
       : confirmedPassband ? (activeResizePassbandHz ?? lifecyclePassbandHz ?? spectrumAuthority!.filterWidthHz!) : 0,
@@ -935,11 +980,13 @@
   // key (first frame or a context change), the frame's own center is the
   // viewport — a stale visual center never reaches the renderers.
   let panoramaViewportHz = $derived(
-    panoramaActive && panoramaKeyApplied === panoramaResetKey ? visualCenterHz
+    scopeWaiting && heldViewport ? heldViewport.centerHz
+      : panoramaActive && panoramaKeyApplied === panoramaResetKey ? visualCenterHz
       : !audioFft && spanHz > 0 && effectiveView.endHz > effectiveView.startHz ? viewCenterHz(effectiveView) : centerHz,
   );
-  let viewportSpanHz = $derived(spanHz > 0 && !audioFft && effectiveView.endHz > effectiveView.startHz
-    ? effectiveView.endHz - effectiveView.startHz : spanHz);
+  let viewportSpanHz = $derived(scopeWaiting && heldViewport ? heldViewport.spanHz
+    : spanHz > 0 && !audioFft && effectiveView.endHz > effectiveView.startHz
+      ? effectiveView.endHz - effectiveView.startHz : spanHz);
   let viewportShiftHz = $derived(!audioFft ? panoramaViewportHz - centerHz : 0);
   let viewportStartFreq = $derived(!audioFft && spanHz > 0 ? panoramaViewportHz - viewportSpanHz / 2 : startFreq);
   let viewportEndFreq = $derived(!audioFft && spanHz > 0 ? panoramaViewportHz + viewportSpanHz / 2 : endFreq);
@@ -951,7 +998,7 @@
       ? Math.min(100, Math.max(0, ((tuneHz - viewportStartFreq) / viewportSpanHz) * 100))
       : 50
   );
-  let spectrumGeometryKey = $derived(`${spectrumAuthority?.providerGeneration ?? 'x'}|${displayGeometry?.receiver ?? 'legacy'}|${startFreq}|${endFreq}|${frameGeometry?.width ?? 0}|${audioProjection?.zero ?? 'legacy'}|${audioProjection?.perHz ?? 0}`);
+  let spectrumGeometryKey = $derived(`${spectrumAuthority?.providerGeneration ?? 'x'}|${displayGeometry?.receiver ?? 'legacy'}|${startFreq}|${endFreq}|${displayGeometry?.width ?? 0}|${audioProjection?.zero ?? 'legacy'}|${audioProjection?.perHz ?? 0}`);
   // MOR-4270: the coverage projection hatches the requested view's
   // uncovered columns with the typed reason — never stretched pixels.
   // MOR-4451: the hatch reads the native width above (the reviewer's P2:
@@ -998,13 +1045,17 @@
     // the radio's fixed edges (a radio write for a pure display crop). An
     // explicit band/segment preset keeps the absolute subscription — there
     // the fixed-window change IS the user's intent.
-    const view = !audioFft && explicitView !== null ? explicitView
-      : { follow: 'vfo' as const, spanHz: followSpanHz ?? (audioFft ? 48000 : 100000) };
+    // MOR-4604: every audio_fft surface requests the one passband view
+    // (scope-adapter `audioScopePassbandView`), so the shared stream's
+    // widest-surface grant serves the Audio Scope at native resolution too.
+    const view = audioFft ? audioScopePassbandView(runtime.state, runtime.caps)
+      : explicitView !== null ? explicitView
+      : { follow: 'vfo' as const, spanHz: followSpanHz ?? 100000 };
     const facts = spectrumFacts;
     const requestSeq = followRequestSeq;
     return scopeSubscription({
       sourceId: stream.sourceId,
-      receiver: audioFft || sdrSource ? null : spectrumAuthority?.receiver ?? 0,
+      receiver: audioFft || sdrSource ? null : scopeReceiver,
       view, width: facts?.backingW ?? 0, visible: facts?.visible ?? false, maxFps: 20,
       requestSeq: followRequestTracked ? requestSeq : undefined,
     });
@@ -1047,12 +1098,36 @@
     return scopePresets(runtime.caps?.freqRanges ?? [], frequencyHz, bandPlanRegion, undefined,
       spanHz > 0 ? spanHz : 100_000);
   });
+  // MOR-4386: the overlay's [S] / [B] targets come from the same presets.
+  let scopeOverlay = $derived(scopeOverlayTargets(
+    scopePresetOptions, spectrumAuthority?.frequencyHz ?? displayFrequencyHz ?? null));
+  // MOR-4386: S/B pin an absolute view and the radio answers in a window it
+  // owns (FIX). Returning the radio to CTR is the way back to following the
+  // VFO, so leaving a radio-owned window retires the pin.
+  let wasRadioOwnedWindow = false;
+  $effect(() => {
+    const owned = isRadioOwnedWindow;
+    untrack(() => {
+      if (wasRadioOwnedWindow && !owned && explicitView !== null) {
+        explicitView = null;
+        requestedView = null;
+        scopeView.set('gesture', null);
+      }
+      wasRadioOwnedWindow = owned;
+    });
+  });
   function applyScopePreset(preset: ScopePreset): void {
     if (preset.kind === 'follow') {
       explicitView = null;
       requestedView = null;
       requestFollowSpan('spanHz' in preset.view ? preset.view.spanHz : spanHz);
       scopeView.set('gesture', null);
+      // MOR-4386 (review P1): a pinned S/B segment leaves the radio in a
+      // window it owns (FIX on the IC-7610); pressing the lit key again
+      // must hand the window back, which is the radio's CTR mode — the
+      // same scope-controls path the out-of-range overlay's CTR button
+      // already uses, not a new mechanism.
+      if (isRadioOwnedWindow) scopeHandlers.onModeChange(0);
       return;
     }
     if ('startHz' in preset.view && 'endHz' in preset.view) {
@@ -1160,13 +1235,19 @@
   // scope data that the IC-7610 sends over LAN, so applying refDb here
   // would double-shift. BRT is the frontend-only display adjustment.
   let refLevel = $derived(brtLevel);
+  // MOR-4605: while AUTO is on, REF is an offset from the tracked floor —
+  // the waterfall alone receives it (the spectrum trace keeps true levels,
+  // so its calibration stays BRT-only) and the toolbar never writes the
+  // radio REF then. With AUTO off the waterfall keeps the BRT scale,
+  // pixel-identical to before the toggle existed.
+  let waterfallRefLevel = $derived(autoFloor ? brtLevel + autoFloorRef : refLevel);
 
   let spectrumOptions = $derived<SpectrumOptions>({
     ...defaultSpectrumOptions,
     ...spectrumColorRolesToOptions(resolvedColorRoles),
     spanHz: viewportSpanHz,
     sampleSpanHz: spanHz,
-    coverage: audioFft ? undefined : frameGeometry?.coverage,
+    coverage: audioFft ? undefined : displayGeometry?.coverage,
     // MOR-4451: the ONE hatch decision — the same projectScopeCoverage
     // ranges the DOM overlay renders (empty when the native is as wide as
     // the view, whatever the offset). The renderer paints only these; its
@@ -1175,7 +1256,7 @@
     hatchRanges: coverageHatched.length > 0
       ? coverageHatched.map(({ start, end }) => ({ start, end }))
       : null,
-    sampleOffset: audioFft && !audioProjection ? Math.floor((frameGeometry?.width ?? 0) / 2) : 0,
+    sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax: audioFft ? 160 : 80,
     showRfOverlays: !audioFft,
@@ -1194,15 +1275,16 @@
   let waterfallOptions = $derived<WaterfallOptions>({
     ...defaultWaterfallOptions,
     temporalSmoothing: enableSmooth,
+    autoFloor,
     spanHz: viewportSpanHz,
     sampleSpanHz: spanHz,
-    coverage: audioFft ? undefined : frameGeometry?.coverage,
-    sampleOffset: audioFft && !audioProjection ? Math.floor((frameGeometry?.width ?? 0) / 2) : 0,
+    coverage: audioFft ? undefined : displayGeometry?.coverage,
+    sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax: audioFft ? 160 : 80,
     centerHz: panoramaViewportHz,
     panoramaShiftHz: viewportShiftHz,
-    refLevel,
+    refLevel: waterfallRefLevel,
     colorScheme,
   });
 
@@ -1218,12 +1300,10 @@
         position: index * 25,
         label: `${Number(((startFreq + spanHz * index / 4) / 1000).toFixed(2))} kHz`,
       }))
-    : explicitView || isRadioOwnedWindow
-      ? viewportSpanHz > 0 ? Array.from({ length: 5 }, (_, index) => ({
-          position: index * 25,
-          label: ((viewportStartFreq + viewportSpanHz * index / 4) / 1e6).toFixed(3),
-        })) : []
-      : deriveFreqTicks(viewportSpanHz));
+    : viewportSpanHz > 0 ? Array.from({ length: 5 }, (_, index) => ({
+        position: index * 25,
+        label: ((viewportStartFreq + viewportSpanHz * index / 4) / 1e6).toFixed(freqTickDecimals(viewportSpanHz / 4)),
+      })) : []);
 
   // Passband overlay position derived from the same geometry as the spectrum renderer.
   let passbandOverlay = $derived(
@@ -1259,6 +1339,7 @@
     shiftHz: spectrumAuthority?.ifShiftHz ?? null,
     tuple: displayTuple !== null,
     tupleState: managed ? scopeRegion?.passband.state ?? 'unavailable' : 'legacy',
+    tupleFrameMode: displayTuple?.frameMode ?? null,
     tupleReason: (() => {
       const passband = managed ? scopeRegion?.passband : undefined;
       return passband?.state === 'unknown' ? passband.reason : null;
@@ -1275,7 +1356,7 @@
 
   function completeGestureAuthority(requireRule: boolean): SpectrumAuthority | null {
     const current = readAuthority();
-    if (managed && (managedUnavailable || scopeRegion?.passband.state !== 'current')) return null;
+    if (scopeGestureBlocked || (managed && scopeRegion?.passband.state !== 'current')) return null;
     if (!current || current.frequencyHz === null || current.mode === null
       || current.filterWidthHz === null || current.ifShiftHz === null
       || (requireRule && current.rule === null)) return null;
@@ -1295,7 +1376,7 @@
   }
 
   function readSampleGeometry(element: HTMLElement): SampleGeometry | null {
-    if (managedUnavailable) return null;
+    if (scopeGestureBlocked) return null;
     const { width } = element.getBoundingClientRect();
     if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(startFreq)
       || !Number.isFinite(endFreq) || endFreq <= startFreq
@@ -1471,7 +1552,7 @@
   }
 
   function handleTune(hz: number): void {
-    if (managedUnavailable) return;
+    if (scopeGestureBlocked) return;
     const current = readAuthority();
     const frequency = snapFrequency(Math.round(hz));
     if (current?.frequencyHz === null || current?.frequencyHz === undefined || frequency === null) return;
@@ -1481,7 +1562,7 @@
   // --- Scroll-to-tune (mouse wheel on spectrum/waterfall) ---
   function handleWheel(event: WheelEvent): void {
     event.preventDefault();
-    if (managedUnavailable) return;
+    if (scopeGestureBlocked) return;
     const current = readAuthority();
     const step = getTuningStep();
     if (current?.frequencyHz === null || current?.frequencyHz === undefined
@@ -1631,16 +1712,14 @@
     handleDragCancel(event);
   }
 
-  // R53: the panel keeps no pixels across a drop — replay may only paint a
-  // frame the sink actually delivered to THIS display since the last drop.
   let samplePlaneLive = false;
+  let paintedSlot: string | null = null;
+  let sampleIdentity = $state(0);
   let scopeError = $state<string | null>(null);
   let cachedWhileOff = false;
   let acceptScopeFrame: ((frame: ScopeFrame, slotKey: string) => void) | null = null;
 
-  function clearSample(): void {
-    const hadSample = samplePlaneLive;
-    samplePlaneLive = false;
+  function cancelScopeGestures(): void {
     resizeCapture = null;
     resizeCandidate = null;
     dragCapture = null;
@@ -1648,18 +1727,27 @@
     dragCandidate = null;
     clearDragPreview();
     dragging = false;
+  }
+
+  function clearSample(): void {
+    const hadSample = samplePlaneLive;
+    samplePlaneLive = false;
+    cancelScopeGestures();
     dxSpots = [];
-    // A cleared LIVE sample plane keeps no spectrum registration (that
-    // canvas unmounts with the trace); the waterfall registration survives
-    // — its canvas only hides, and real frame silence stops the deliveries.
-    if (hadSample) {
-      spectrumPush = null;
-    }
+    if (hadSample) spectrumPush = null;
+  }
+
+  function retirePanorama(options?: { repaint?: boolean }): void {
+    if (paintedSlot === null) return;
+    paintedSlot = null;
+    clearSample();
+    waterfallClear?.(options);
+    sampleIdentity += 1;
   }
 
   $effect(() => {
-    if (scopeTraceLive) return;
-    untrack(() => clearSample());
+    if (!scopeTraceVisible) untrack(clearSample);
+    else if (scopeWaiting) untrack(cancelScopeGestures);
   });
 
   $effect(() => { if (managed) scopeDemandOn = scopeDemanded; });
@@ -1687,6 +1775,7 @@
     const sourceIsManaged = managed;
     return untrack(() => {
       fullscreen = false;
+      retirePanorama();
       clearSample();
       if (sourceIsAudio) runtime.scope.registerPresentationDriver(presentationResources);
       const scopeStream = runtime.scope.stream(sourceIsAudio ? 'audio_fft' : 'hardware');
@@ -1700,7 +1789,21 @@
           settledGrant = { ...settledGrant, [`${grant.sourceId}:${grant.receiver}`]: { epoch, seq: grant.requestSeq } };
         }
       });
-      const stopGeometry = scopeStream.geometry.subscribe((geometry) => { frameGeometry = geometry; });
+      const stopGeometry = scopeStream.geometry.subscribe((geometry) => {
+        frameGeometry = geometry;
+        selectedSlot = scopeStream.selectedSlot;
+      });
+      const stopPanorama = scopeStream.panorama.subscribe(states => untrack(() => {
+        const selectedPhase = selectedSlot === null ? undefined : states.get(selectedSlot)?.phase;
+        if (selectedPhase === 'waiting') {
+          heldViewport ??= { centerHz: panoramaViewportHz, spanHz: viewportSpanHz };
+        } else heldViewport = null;
+        panorama = states;
+        const phase = paintedSlot === null ? undefined : states.get(paintedSlot)?.phase;
+        if (phase === undefined) retirePanorama();
+        // Hidden history can reset its rows without painting the empty canvas.
+        else if (phase === 'stalled') retirePanorama({ repaint: !waterfallHidden });
+      }));
       cachedWhileOff = false;
       const acceptFrame = (frame: ScopeFrame, slotKey: string) => {
         const geometry = frameGeometry;
@@ -1720,7 +1823,9 @@
         if (traceStart && (sourceIsAudio ? 'audio_fft' : 'hardware') !== traceSource) trace?.stop('source_changed');
         const token = trace?.tokenForFrame(frame) ?? null;
         const pixels = frame.pixels;
+        if (paintedSlot !== null && paintedSlot !== slotKey) retirePanorama();
         if (pixels === null) { clearSample(); return; }
+        paintedSlot = slotKey;
         samplePlaneLive = true;
         spectrumPush?.(pixels, token);
         // MOR-3158: a TX-frozen SDR source adds no waterfall row — the
@@ -1752,6 +1857,7 @@
         cachedWhileOff = false;
         stopError();
         stopGeometry();
+        stopPanorama();
         stopGrant();
         stopFrames();
         unsubDx();
@@ -1772,7 +1878,9 @@
       const stream = runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware');
       const slot = stream.selectedSlot;
       const frame = slot ? stream.latest(slot) : null;
-      if (frame && slot) acceptScopeFrame?.(frame, slot);
+      if (frame && slot && panorama.get(slot)?.phase === 'live' && frameGeometry?.freshness === 'fresh') {
+        acceptScopeFrame?.(frame, slot);
+      }
     });
   });
 </script>
@@ -1854,7 +1962,7 @@
        tab instead. An audio-FFT source keeps its original no-toolbar
        branch. -->
   {:else if !hideToolbar}
-    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopePresets={scopePresetOptions} onScopePresetSelect={applyScopePreset} onScopeZoom={nudgeScopeZoom} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
+    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
   {/if}
   {#if (audioFft || hideToolbar) && scopeError}{@render panelScopeStatus()}{/if}
   <div
@@ -1875,15 +1983,20 @@
       requestSeq: scopeSubscriptionValue.requestSeq,
       revision: audioFft ? audioScopeFactsRevision(runtime.state, runtime.caps) : spectrumAuthority?.digest,
     }} onpointerdown={handleDragStart} onlostpointercapture={handleDragLostCapture} role="presentation">
-      {#if !scopeDemandOn}
+      {#if scopeStatusOverlay === 'off'}
         <div class="scope-disconnected-overlay scope-demand-off-overlay">Scope viewer OFF</div>
-      {:else if scopeTxKnown && !scopeConnected}
+      {:else if scopeStatusOverlay === 'waiting'}
+        <span class="scope-waiting-dot" role="status" aria-label={t('core.statusbar.indicator.scope', { state: 'waiting' })}
+          title={t('core.statusbar.indicator.scope', { state: 'waiting' })}></span>
+      {:else if scopeStatusOverlay === 'transmitting'}
         <div class="scope-tx-overlay" data-testid="scope-tx-overlay">{t('core.overlay.scopeTransmitting')}</div>
-      {:else if scopeHiddenOnRadio && !scopeConnected}
+      {:else if scopeStatusOverlay === 'hidden'}
         <div class="scope-disconnected-overlay" data-testid="scope-hidden-overlay">{t('core.overlay.scopeHiddenOnRadio')}</div>
-      {:else if !scopeConnected}
+      {:else if scopeStatusOverlay === 'no-source'}
+        <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
+      {:else if scopeStatusOverlay === 'disconnected'}
         <div class="scope-disconnected-overlay">{t('core.overlay.scopeDisconnected')}</div>
-      {:else if scopeContentState === 'out-of-range'}
+      {:else if scopeStatusOverlay === 'out-of-range'}
         <div class="scope-disconnected-overlay scope-out-of-range" data-testid="scope-out-of-range">
           <span>{t('core.overlay.scopeOutOfRange', {
             start: (startFreq / 1e6).toFixed(3), end: (endFreq / 1e6).toFixed(3),
@@ -1893,17 +2006,19 @@
         </div>
       {/if}
       {#if !audioFft}<BandPlanOverlay startFreq={viewportStartFreq} endFreq={viewportEndFreq} visible={showBandPlan} {hiddenLayers} region={bandPlanRegion} />{/if}
-      {#if scopeTraceLive && scopeContentState !== 'out-of-range' && frameGeometry?.hasPixels !== false}
+      {#if scopeTraceVisible && scopeContentState !== 'out-of-range' && displayGeometry?.hasPixels !== false}
+      {#key sampleIdentity}
       <SpectrumCanvas data={null} options={spectrumOptions} spanHz={viewportSpanHz} absoluteLabels={explicitView !== null || isRadioOwnedWindow} {enableAvg} {enablePeakHold} trace={traceStatus === 'recording' ? trace : null} surface={spectrumSurface} onRegisterPush={(fn) => {
         spectrumPush = fn;
-        const geometry = frameGeometry;
-        const frame = geometry && scopeDemandOn && samplePlaneLive && geometry.freshness === 'fresh'
+        const geometry = displayGeometry;
+        const frame = geometry && scopeDemandOn && samplePlaneLive && (scopeWaiting || geometry.freshness === 'fresh')
           ? runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware')
             .latest(scopeSlotKey(geometry.sourceId, geometry.receiver)) : null;
         if (frame?.pixels) fn(frame.pixels);
-      }} {colorScheme} />
+      }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} />
+      {/key}
       {/if}
-      {#if scopeTraceLive && scopeContentState !== 'out-of-range'}
+      {#if scopeTraceVisible && scopeContentState !== 'out-of-range'}
       {#each coverageHatched as hatched (hatched.reason + hatched.start)}
         <div
           class="scope-hatch"
@@ -1915,6 +2030,11 @@
       {/if}
       {#if spectrumCenterReferenceVisible}
         <div class="tune-line" style="left:{tuneLinePct}%"></div>
+      {/if}
+      {#if scopePresetOptions.length > 0}
+        <SpectrumZoomOverlay targets={scopeOverlay} pinnedView={explicitView}
+          onZoom={nudgeScopeZoom} onPreset={applyScopePreset}
+          onFollow={() => { const follow = followScopePreset(scopePresetOptions); if (follow) applyScopePreset(follow); }} />
       {/if}
       {#if tuneVisible && spanHz > 0 && pbWidthPct > 0 && canResizePassband}
         <button
@@ -1960,11 +2080,14 @@
     <div class="waterfall-scale"></div>
     <div class="waterfall-content" class:panning={dragging} class:draggable={canPan} bind:this={waterfallContent} onpointerdown={handleDragStart} onlostpointercapture={handleDragLostCapture} role="presentation">
       {#key runtime.state?.providerGeneration}
-      <div class="waterfall-history" style:visibility={managedUnavailable || scopeContentState === 'out-of-range' ? 'hidden' : 'visible'} aria-hidden={managedUnavailable || scopeContentState === 'out-of-range'}>
+      <div class="waterfall-history" style:visibility={waterfallHidden ? 'hidden' : 'visible'} aria-hidden={waterfallHidden}>
         <WaterfallCanvas
           options={waterfallOptions}
           trace={traceStatus === 'recording' ? trace : null}
-          onFreqClick={audioFft || managedUnavailable ? undefined : handleTune}
+          waiting={scopeWaiting}
+          onFreqClick={audioFft || scopeGestureBlocked ? undefined : handleTune}
+          onRegisterClear={(fn) => { waterfallClear = fn; }}
+          onRegisterSnapshot={(fn) => { waterfallSnapshot = fn; }}
           onRegisterPush={(fn) => {
             // MOR-4206: backlog handling is consolidated into the canvas's
             // latest-wins rAF pump — every delivery reaches the pump

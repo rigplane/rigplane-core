@@ -11,7 +11,8 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Awaitable, Callable
+from types import MappingProxyType
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -33,6 +34,8 @@ from rigplane.commands._codec import (
 )
 from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.core.exceptions import CommandError
+from rigplane.core.radio_transport import RadioTransport
+from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
 from rigplane.core.types import (
@@ -44,6 +47,10 @@ from rigplane.core.types import (
 from rigplane.core.usb_identity import UsbAudioIdentity
 
 __all__ = [
+    "SELECTED_VFO_READ_FALLBACK_PAIRS",
+    "SelectedVfoReadFallback",
+    "PowerOnByCommand",
+    "PowerOnByCommandByTransport",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -60,9 +67,11 @@ __all__ = [
     "FilterWidthRule",
     "IqLanSpec",
     "MeterCalibrationPoint",
+    "ModeEntry",
     "PowerWriteQuantum",
     "RadioProfile",
     "RuleSpec",
+    "TransportCapabilityGaps",
     "TxPolicy",
     "get_radio_profile",
     "preferred_serial_bauds",
@@ -73,6 +82,14 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ModeEntry:
+    """Optional attributes of a native name in ``[modes].list``."""
+
+    hamlib: str | None = None
+    data_partner: str | None = None
 
 
 class ControlLookupPoint(TypedDict):
@@ -238,6 +255,14 @@ class FreqRangeInfo:
     #: strip on a receiver's own frequency falling inside a flagged range;
     #: no band name or frequency lives in code.
     repeater: bool = False
+    #: Maximum duplex offset magnitude in Hz declared for this repeater range
+    #: (MOR-3624). Profile data, not a code constant: the guides' 3-byte BCD
+    #: offset carries a 10 MHz digit valid on a 1.2 GHz band only, so every
+    #: other band's maximum is one digit lower. Input validation for
+    #: ``set_repeater_offset`` uses the largest declared value
+    #: (``RadioProfile.repeater_offset_max_hz``); the tuned band itself is
+    #: the radio's own refusal (owner guard rule 2026-10-30).
+    max_repeater_offset_hz: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,8 +422,19 @@ class CwTextSpec:
 
 
 # MOR-4385: the meaning of one ``scope_span_presets_hz`` entry on the
-# radio's own wire — a +/- half-width (Icom CI-V) or a full display width.
+# radio's own wire — a +/- half-width (the Icom rigs' ``0x27 0x15``) or a
+# full display width (the Xiegu G7250, MOR-4436).
 SpanPresetSemantics: TypeAlias = Literal["half_width", "full_width"]
+
+# MOR-5021: ``[power].power_on_by_command`` -- whether a power-on command turns
+# this radio back on over a given transport. ``from_standby``: it does, but
+# only from standby: the radio must still be powered and its control link
+# (USB serial port, LAN server) still alive after power-off; on radios with a
+# "Power OFF Setting (for Remote Control)" menu that menu must be Standby.
+# ``unsupported``: Core cannot turn the radio back on by command. A closed
+# set for profiles; API receivers must treat values they do not know as
+# ``unsupported``.
+PowerOnByCommand: TypeAlias = Literal["from_standby", "unsupported"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,6 +453,88 @@ class IqLanSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class TransportCapabilityGaps:
+    """Per-transport capability gaps (MOR-4437).
+
+    Capability tags the profile declares NOT available on a specific
+    control transport.  ``RadioProfile.has_lan`` only says the radio model
+    offers a LAN interface; these fields say which declared capabilities a
+    given transport actually answers — e.g. the Xiegu G7250 firmware
+    V1.0.1 answers CI-V scope ``27 00`` over LAN and stays silent over USB
+    serial (LIVE 2026-11-09/13, MOR-4352/MOR-4436).  All-empty (the default
+    for every profile that declares no difference) keeps the declared
+    capability set unchanged on every transport, so existing profiles keep
+    today's behaviour.
+
+    Populated from ``[capabilities.transport_gaps]`` in the rig TOML by
+    ``profiles/rig_loader.py``.  This dataclass — not raw dict keys — is
+    the typed contract the loader validates into.
+    """
+
+    lan: frozenset[str] = frozenset()
+    serial: frozenset[str] = frozenset()
+    remote: frozenset[str] = frozenset()
+
+    def for_transport(self, transport: RadioTransport) -> frozenset[str]:
+        """The gap set applying to *transport* (empty for UNKNOWN)."""
+        if transport is RadioTransport.LAN:
+            return self.lan
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.REMOTE:
+            return self.remote
+        return frozenset()
+
+
+@dataclass(frozen=True)
+class PowerOnByCommandByTransport:
+    """``[power].power_on_by_command`` per control transport (MOR-5021).
+
+    The typed contract the loader validates into. A transport the radio does
+    not have, and the transports with no entry (``remote``, ``unknown``),
+    are ``unsupported``.
+    """
+
+    serial: PowerOnByCommand = "unsupported"
+    lan: PowerOnByCommand = "unsupported"
+
+    def for_transport(self, transport: RadioTransport) -> PowerOnByCommand:
+        """The value for *transport* (``unsupported`` for REMOTE/UNKNOWN)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return "unsupported"
+
+
+#: MOR-5004: the only reads ``[vfo.selected_vfo_read_fallback]`` may name,
+#: each with the one plain read it may fall back to: the selected-VFO
+#: frequency read (CI-V 25 00) to the plain frequency read (03), the
+#: selected-VFO mode read (26 00) to the plain mode read (04).
+SELECTED_VFO_READ_FALLBACK_PAIRS: Mapping[str, str] = MappingProxyType(
+    {"get_selected_freq": "get_freq", "get_selected_mode": "get_mode"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedVfoReadFallback:
+    """``[vfo.selected_vfo_read_fallback]``: plain reads a selected-VFO read may use.
+
+    MOR-5004. Some firmware never answers the selected-VFO reads (IC-9700
+    before 1.10: CI-V 25/26). ``reads`` maps each declared selected-VFO
+    getter to the plain getter that may stand in for it, both names in the
+    profile's command map, pairs drawn from
+    :data:`SELECTED_VFO_READ_FALLBACK_PAIRS`. ``firmware_note`` is plain
+    text the start-up abort adds as a hint when that read stays silent
+    (empty: no hint). Whether a fallback answer may bind is decided at run
+    time by ``runtime.selected_read_fallback``, never by this data alone.
+    """
+
+    reads: tuple[tuple[str, str], ...]
+    firmware_note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class RadioProfile:
     """Runtime radio profile used by command routing and capability checks."""
 
@@ -426,6 +544,9 @@ class RadioProfile:
     receiver_count: int
     capabilities: frozenset[str]
     cmd29_routes: frozenset[tuple[int, int | None]]
+    radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
+        default=(), kw_only=True
+    )
     vfo_main_code: int | None = None
     vfo_sub_code: int | None = None
     # Explicit split (issue #710):
@@ -453,6 +574,7 @@ class RadioProfile:
     has_lan: bool = False
     freq_ranges: tuple[FreqRangeInfo, ...] = ()
     modes: tuple[str, ...] = ()
+    mode_entries: dict[str, ModeEntry] = field(default_factory=dict, kw_only=True)
     filters: tuple[str, ...] = ()
     command_names: frozenset[str] = frozenset()
     # Command names this radio is confirmed NOT to have, per a named source
@@ -522,6 +644,15 @@ class RadioProfile:
     # like every field appended after the positional-contract freeze
     # (tests/test_discovery_probe_baud_order.py).
     power_write_quantum: PowerWriteQuantum | None = field(default=None, kw_only=True)
+    # MOR-5021: ``[power].power_on_by_command`` per transport.
+    # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport, kw_only=True
+    )
+    # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
+    selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
+        default=None, kw_only=True
+    )
     att_values: tuple[int, ...] | None = None
     att_labels: dict[str, str] | None = None
     pre_values: tuple[int, ...] | None = None
@@ -696,14 +827,20 @@ class RadioProfile:
     # CI-V Reference Guide p.14; runtime/_civ_rx.py:
     # CivRuntime._publish_scope_span_observation derives frame edges as
     # center - span / center + span). ``"full_width"``: the preset is the
-    # full display width. Every shipped profile with presets (all Icom
-    # CI-V) declares ``"half_width"``; the loader requires the field
+    # full display width. The shipped Icom rigs with a ±half-width span
+    # declare ``"half_width"`` and the Xiegu G7250 (MOR-4436) declares
+    # ``"full_width"``; the loader requires the field
     # whenever presets are declared. The default covers direct Python
     # construction of CI-V-style profiles. Keyword-only and appended so
     # no positional argument shifts.
     scope_span_preset_semantics: SpanPresetSemantics = field(
         default="half_width", kw_only=True
     )
+    # BCD width of the 0x27 0x15 span value on the wire
+    # (``[scope].span_value_bytes``): 5 on Icom (the default), 6 on the
+    # Xiegu G7250 (LIVE G7250 LAN 2026-11-13, MOR-4436). Replies of either
+    # width decode (commands/scope.py: parse_scope_span_response).
+    scope_span_value_bytes: int = field(default=5, kw_only=True)
     # Optional radio-LAN IQ wire facts from ``[iq_lan]`` (MOR-4398). The
     # dataclass stays in profiles to preserve the profiles/sdr independence.
     iq_lan: IqLanSpec | None = field(default=None, kw_only=True)
@@ -715,6 +852,18 @@ class RadioProfile:
     # Keyword-only and appended so no positional argument shifts
     # (tests/test_discovery_probe_baud_order.py).
     tx_func: TxFuncSpec | None = field(default=None, kw_only=True)
+    # MOR-4437: per-transport capability gaps
+    # (``[capabilities.transport_gaps]`` in the rig TOML) — capability
+    # tags a declared capability set does NOT get on a specific control
+    # transport, e.g. the G7250's CI-V scope answers over LAN only.
+    # All-empty (the default) keeps the declared set on every transport.
+    # The transport of the CURRENT connection comes from the backend in
+    # use (``rigplane.core.radio_transport.control_transport_of``), never
+    # from ``has_lan`` above. Keyword-only and appended so no positional
+    # argument shifts.
+    transport_capability_gaps: TransportCapabilityGaps = field(
+        default_factory=TransportCapabilityGaps, kw_only=True
+    )
 
     @property
     def vfo_swap_code(self) -> int | None:
@@ -738,9 +887,9 @@ class RadioProfile:
 
         MOR-4385: the single preset-to-view-width conversion, consumed by
         the scope source capabilities and the web capabilities endpoint.
-        A ``half_width`` preset (Icom CI-V) covers twice its number, a
-        ``full_width`` preset covers exactly its number. Empty when no
-        presets are declared.
+        A ``half_width`` preset (the Icom ±half-width rigs) covers twice
+        its number, a ``full_width`` preset covers exactly its number.
+        Empty when no presets are declared.
         """
         if not self.scope_span_presets_hz:
             return ()
@@ -749,6 +898,24 @@ class RadioProfile:
 
     def supports_capability(self, capability: str) -> bool:
         return capability in self.capabilities
+
+    def capabilities_for_transport(
+        self, transport: RadioTransport, capabilities: Collection[str]
+    ) -> set[str]:
+        """Capability tags from *capabilities* that are available on *transport*.
+
+        MOR-4437: applies the profile's per-transport capability gaps.
+        A profile with no gaps (the default) returns the input unchanged
+        on every transport — existing profiles keep today's behaviour.
+        ``UNKNOWN`` transports carry no gaps and likewise keep the input.
+        Callers pass the transport of the connection actually in use
+        (``rigplane.core.radio_transport.control_transport_of``), which
+        comes from the backend, not from this profile's ``has_lan``.
+        """
+        gap = self.transport_capability_gaps.for_transport(transport)
+        if not gap:
+            return set(capabilities)
+        return set(capabilities) - set(gap)
 
     def supports_receiver(self, receiver: int) -> bool:
         return 0 <= receiver < self.receiver_count
@@ -953,7 +1120,12 @@ class RadioProfile:
         return bcd_encode_value(payload_value, byte_count=1)
 
     def declared_filter_width(
-        self, mode: str | None, filter_num: int | None, *, data_mode: int = 0
+        self,
+        mode: str | None,
+        filter_num: int | None,
+        *,
+        data_mode: int = 0,
+        allow_mode_default: bool = False,
     ) -> int | None:
         """Profile-declared width of one filter slot in a fixed-width mode.
 
@@ -966,16 +1138,15 @@ class RadioProfile:
         Returns ``None`` — and the caller must publish nothing rather than
         invent a width — when the mode resolves to no rule, the rule is not
         fixed, ``defaults`` is empty (X6200 AM/FM), or the slot is outside
-        the declared table.
+        the declared table. Audio-scope callers can opt in to adjustable-mode
+        defaults and use the first default when the selected slot is unknown.
         """
-        if filter_num is None or filter_num < 1:
-            return None
         rule = self.resolve_filter_rule(mode, data_mode=data_mode)
-        if rule is None or not rule.fixed:
+        if rule is None or not rule.defaults or not (rule.fixed or allow_mode_default):
             return None
-        if filter_num > len(rule.defaults):
-            return None
-        return rule.defaults[filter_num - 1]
+        if filter_num is not None and 1 <= filter_num <= len(rule.defaults):
+            return rule.defaults[filter_num - 1]
+        return rule.defaults[0] if allow_mode_default else None
 
     def admitted_filter_width(
         self, mode: str | None, width_hz: int, *, narrow: bool = False
@@ -1003,6 +1174,26 @@ class RadioProfile:
             return None
         table = rule.narrow_table if narrow and rule.narrow_table else rule.table
         return table[hz_to_table_index(width_hz, table=table)]
+
+    @property
+    def repeater_offset_max_hz(self) -> int | None:
+        """Largest duplex offset (Hz) the profile declares (MOR-3624).
+
+        The maximum ``max_repeater_offset_hz`` over the repeater-flagged
+        frequency ranges — the 10 MHz BCD digit is valid on a 1.2 GHz band
+        only, so a radio with such a band declares a higher ceiling — or
+        ``None`` when no repeater range declares one. This is the
+        input-validation ceiling for ``set_repeater_offset``; which band
+        the tuned frequency sits in, and where TX lands, are the radio's
+        own refusal (owner guard rule 2026-10-30). Pinned by
+        tests/test_mor3624_repeater_offset.py.
+        """
+        maxima = [
+            rng.max_repeater_offset_hz
+            for rng in self.freq_ranges
+            if rng.repeater and rng.max_repeater_offset_hz is not None
+        ]
+        return max(maxima) if maxima else None
 
 
 # ── TOML-driven profile registry ──────────────────────────────────

@@ -22,7 +22,9 @@ the same authority with owner ``rigctld-client-N``.
 
 The real IC-7610 behaviour for an active PTT when its LAN session ends is
 UNRECORDED (TX is never actuated on the bench), so every simulator fault
-cell runs under both ``ptt_on_session_loss`` values.
+cell runs under both ``ptt_on_session_loss`` values. In the reboot cells,
+the radio unkeys at power-off and the test checks that the client recovers
+without keying again after the reboot.
 
 FAKE RADIO ONLY — the simulator; nothing here can key a real radio.
 """
@@ -116,8 +118,7 @@ _PATIENCE_S = 10.0
 # Software TOT (seconds) written into the composition's config file with
 # the production store (ManagedTxTotConfigStore). The stall cells use a
 # short TOT because a stalled-but-answering radio leaves the TOT as the
-# only force-off; every other cell keeps the TOT beyond its budget so the
-# reconnect-driven release is the mechanism the cell pins.
+# only force-off. Every other cell keeps the TOT beyond its budget.
 _STALL_TOT_S = 3.0
 _LINK_FAULT_TOT_S = 30.0
 
@@ -1088,7 +1089,7 @@ async def test_a_tx_no_owner_keyed_is_never_keyed_over_and_force_off_unkeys_it(
         on = {"operation": "transmit_on"}
         assert await _http_json(port, "POST", path, on, key) == (
             409,
-            {"error": "radio_tx_unowned"},
+            {"error": "radio_tx_unowned", "code": "other"},
         )
         # The refusals sent nothing to the radio.
         assert sim.ptt_on and sim.ptt_set_writes[writes:] == []
