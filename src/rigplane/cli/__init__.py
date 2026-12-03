@@ -2554,7 +2554,12 @@ class _ManagedTxRadioSession:
                 raise
             recover()
             return self._radio
-        if not bool(getattr(entered, "managed_tx_transport_lifecycle_owned", False)):
+        if not bool(
+            getattr(entered, "managed_tx_transport_lifecycle_owned", False)
+        ) or (
+            self._composition.command_path_identity is None
+            and bool(getattr(entered, "connected", False))
+        ):
             await self._composition.transport_ready(entered)
         return entered
 

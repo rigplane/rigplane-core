@@ -204,6 +204,7 @@ class ManagedTxAuthority:
         self._attempt_timeout = attempt_timeout_seconds
         self._retry_delay = retry_delay_seconds
         self._lock = asyncio.Lock()
+        self._provider_retiring = False
         # Serializes an admitted owner-specific TX audio push
         # (``owned_tx_submission``) and the ``before_on`` keying preparation
         # against every Core-client keying transition. Lock order is this
@@ -253,6 +254,7 @@ class ManagedTxAuthority:
             and not (
                 self._closing
                 or self._closed
+                or self._provider_retiring
                 or self._shutdown_requested
                 or self._shutting_down
                 or self._terminated
@@ -416,6 +418,8 @@ class ManagedTxAuthority:
                 async with self._tx_admission_lock:
                     async with self._lock:
                         self._require_ingress_open_locked()
+                        if self._provider_retiring:
+                            raise RuntimeError("managed TX provider is retiring")
                         if controller_ticket is not None:
                             controller_ticket.authority.validate_positive(
                                 controller_ticket
@@ -837,7 +841,7 @@ class ManagedTxAuthority:
         if isinstance(operation, AbortOperation):
             operation = ActuationOperation.FORCE_RECEIVE
         if operation is not ActuationOperation.FORCE_RECEIVE:
-            if self._shutdown_requested:
+            if self._shutdown_requested or self._provider_retiring:
                 return False
             ticket = self._controller_effects.get(token)
             if ticket is None and self._controller is not None:
@@ -933,6 +937,20 @@ class ManagedTxAuthority:
         not wait on a stuck authority (MOR-2875); no ``await`` runs between
         its reads."""
         return self._projection_locked()
+
+    def fence_provider_retirement(self) -> None:
+        self._provider_retiring = True
+
+    @property
+    def provider_retiring(self) -> bool:
+        return self._provider_retiring
+
+    def note_unconfirmed_retirement(self) -> None:
+        self._state = replace(
+            self._state,
+            last_error="unkey unconfirmed; the radio may still be transmitting",
+        )
+        self._notify_changed_locked()
 
     def tx_holder_nowait(self) -> str | None:
         """Owner of the held transmitter, read without the lock (MOR-3534).
@@ -1058,6 +1076,7 @@ class ManagedTxAuthority:
                 raise ValueError("provider generation must increase")
             self._generation_high_water = generation
             self._provider_generation = generation
+            self._provider_retiring = False
             if self._release_is_retryable_locked():
                 transition = self._reduce_locked(
                     RetryForceReceive(generation, self._attempt_id_locked())

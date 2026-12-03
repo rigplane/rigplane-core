@@ -6,6 +6,7 @@ serial-backed radios (IC-705, IC-7300, IC-9700, IC-7610).
 """
 
 from __future__ import annotations
+from ..runtime.managed_tx_composition import release_managed_tx_before_retirement
 
 import asyncio
 import fnmatch
@@ -692,41 +693,44 @@ class _IcomSerialRadioBase(CoreRadio):
         await self.disconnect()
 
     async def disconnect(self) -> None:
-        if self._conn_state != RadioConnectionState.CONNECTED:
-            self._advance_civ_generation("serial-disconnect")
-        self.serial_open_error = None
-        self.serial_open_os_error = None
-        # MOR-3436: move the owner-stop counter on EVERY teardown branch.
-        # The two early returns below never reach ``CoreRadio.disconnect``
-        # (which increments it itself), and the connect/soft_reconnect
-        # audio tails read it to skip recovery against a torn-down radio.
-        self._owner_stop_epoch += 1
-        self.serial_baud_notice = None
-        # Always stop watchdog first to avoid orphan retry loops on failed reconnects.
-        self._cancel_serial_identity_reread()
-        self._connection_identity = None
-        self._serial_identity_gate_running = False
-        self._serial_identity_answer_epoch = None
-        self._serial_identity_hold_reconnect_origin = False
-        self._serial_deferred_audio = None
-        self._civ_runtime._notify_change("connection_facts_changed", {})
-        await self._stop_civ_data_watchdog()
-        await self._stop_serial_audio_driver()
-        if self._conn_state != RadioConnectionState.CONNECTED:
-            await self._stop_civ_worker()
-            await self._stop_civ_rx_pump()
+        async with release_managed_tx_before_retirement(
+            self, self._civ_transport, eligible=self._serial_io_available()
+        ):
+            if self._conn_state != RadioConnectionState.CONNECTED:
+                self._advance_civ_generation("serial-disconnect")
+            self.serial_open_error = None
+            self.serial_open_os_error = None
+            # MOR-3436: move the owner-stop counter on EVERY teardown branch.
+            # The two early returns below never reach ``CoreRadio.disconnect``
+            # (which increments it itself), and the connect/soft_reconnect
+            # audio tails read it to skip recovery against a torn-down radio.
+            self._owner_stop_epoch += 1
+            self.serial_baud_notice = None
+            # Always stop watchdog first to avoid orphan retry loops on failed reconnects.
+            self._cancel_serial_identity_reread()
+            self._connection_identity = None
+            self._serial_identity_gate_running = False
+            self._serial_identity_answer_epoch = None
+            self._serial_identity_hold_reconnect_origin = False
+            self._serial_deferred_audio = None
+            self._civ_runtime._notify_change("connection_facts_changed", {})
+            await self._stop_civ_data_watchdog()
+            await self._stop_serial_audio_driver()
+            if self._conn_state != RadioConnectionState.CONNECTED:
+                await self._stop_civ_worker()
+                await self._stop_civ_rx_pump()
+                await self._serial_session.disconnect()
+                self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
+                self._civ_transport = None
+                self._conn_state = RadioConnectionState.DISCONNECTED
+                self._civ_stream_ready = False
+                self._civ_recovering = False
+                self._serial_link_health.end_session()
+                return
+            await super().disconnect()
             await self._serial_session.disconnect()
             self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
-            self._civ_transport = None
-            self._conn_state = RadioConnectionState.DISCONNECTED
-            self._civ_stream_ready = False
-            self._civ_recovering = False
             self._serial_link_health.end_session()
-            return
-        await super().disconnect()
-        await self._serial_session.disconnect()
-        self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
-        self._serial_link_health.end_session()
 
     async def soft_reconnect(self) -> None:
         if (
