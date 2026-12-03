@@ -224,7 +224,6 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const visualPool = ['self-hosted', 'Linux', 'ARM64', 'queue-arm64'];
   both[2] = ran('quick-frontend-e2e (visual)', visualPool, 'mini-server-queue-core-1');
   both.splice(3, 0,
-    ran('quick-frontend-e2e (guards)', frontendPool, 'mini-server-build-core-2'),
     ran('quick-frontend-e2e (journey-1)', frontendPool, 'mini-server-build-core-3'),
     ran('quick-frontend-e2e (journey-2)', frontendPool, 'mini-server-build-core-4'),
     ran('quick-frontend-e2e (journey-3)', frontendPool, 'mini-server-build-core-5'));
