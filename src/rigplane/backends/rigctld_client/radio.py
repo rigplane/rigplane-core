@@ -843,7 +843,7 @@ class RigctldClientRadio:
 
     async def disconnect(self) -> None:
         async with release_managed_tx_before_retirement(
-            self, self._transport, eligible=self._transport.connected
+            self, eligible=self._transport.connected
         ):
             self._intentional_disconnect = True
             await self._transport.close()

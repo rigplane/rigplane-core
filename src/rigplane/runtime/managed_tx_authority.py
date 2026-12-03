@@ -418,6 +418,8 @@ class ManagedTxAuthority:
                 async with self._tx_admission_lock:
                     async with self._lock:
                         self._require_ingress_open_locked()
+                        if self._provider_retiring:
+                            raise RuntimeError("managed TX provider is retiring")
                         if controller_ticket is not None:
                             controller_ticket.authority.validate_positive(
                                 controller_ticket
@@ -1584,9 +1586,7 @@ class ManagedTxAuthority:
         ingress, or shutdown would drain a possibly keyed rig as clean).
         """
         self._require_open_locked()
-        if self._shutting_down or (
-            (self._shutdown_requested or self._provider_retiring) and not release
-        ):
+        if self._shutting_down or (self._shutdown_requested and not release):
             raise RuntimeError("managed TX authority is shutting down")
 
     def _require_provider_change_locked(self) -> None:

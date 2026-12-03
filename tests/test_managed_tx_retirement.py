@@ -15,6 +15,7 @@ from rigplane.core.types import CivFrame
 from rigplane.commands import parse_civ_frame
 from rigplane.core.tx_observation import ObservedPtt
 from rigplane.diagnostics.contributors.radio import RadioContributor
+from rigplane.diagnostics.contributors import radio as radio_reports
 from rigplane.runtime.radio import CoreRadio, RadioConnectionState
 from rigplane.runtime._control_phase import ControlPhaseSessionMechanism
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
@@ -237,8 +238,11 @@ async def test_retirement_bound_reports_unconfirmed_release(clock, tmp_path, kin
         assert any(p.state.last_error == state.last_error for p in changes)
         RadioContributor().contribute(SimpleNamespace(radio=radio), tmp_path)
         report = json.loads((tmp_path / "radio.json").read_text())
-        assert report["managed_transmit"]["last_error"] == state.last_error
-        assert report["managed_transmit"]["release_required"] is True
+        managed = radio_reports.parse_managed_transmit_report(
+            report["managed_transmit"]
+        )
+        assert managed["last_error"] == state.last_error
+        assert managed["release_required"] is True
     finally:
         composition._transition_lock.release()
         if not stop.done():
@@ -435,4 +439,357 @@ async def test_concurrent_shutdown_keeps_its_provider_until_release_drains(
         terminal = composition.authority._shutdown_termination
         if terminal is not None:
             terminal.set()
+        await asyncio.gather(shutdown, stopping, return_exceptions=True)
+
+
+class RigctldWire(Path):
+    async def connect(self):
+        self.connected = self.io_available = True
+
+    async def command(self, command, *, is_current=None, **kwargs):
+        assert self.connected
+        assert is_current is None or is_current()
+        if command in ("T 1", "T 0"):
+            self.events.append("on" if command == "T 1" else "off")
+
+    async def query_decoded(self, command, *, decode, **kwargs):
+        return decode(["0" if command == "t" else "VFOA"])
+
+
+async def production_backend(tmp_path, kind):
+    from rigplane.cli import _ManagedTxRadioSession
+    from rigplane.runtime.managed_tx_composition import install_managed_tx_composition
+
+    events = []
+    if kind == "rigctld":
+        path = RigctldWire(events)
+        radio = RigctldClientRadio(host="unused", transport=path)
+    else:
+        radio = YaesuCatRadio("/nonexistent", profile="ftx1")
+        path = radio._transport
+
+        async def connect():
+            path._connected = True
+            path._writer = SimpleNamespace(close=lambda: None, wait_closed=AsyncMock())
+
+        async def query(command, **kwargs):
+            if command == "ID;":
+                return "ID" + radio.profile.expected_identity_ids[0]
+            if command == "TX;":
+                return "TX0"
+            raise OSError("unimplemented fake wire query")
+
+        async def write(command, *, is_current=None, **kwargs):
+            assert path.io_available
+            assert is_current is None or is_current()
+            if command in ("TX1;", "TX0;"):
+                events.append("on" if command == "TX1;" else "off")
+
+        original_close = path.close
+
+        async def close():
+            events.append("close")
+            await original_close()
+
+        path.connect = connect
+        path.query = query
+        path.write = write
+        path.close = close
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    await _ManagedTxRadioSession(radio, composition).__aenter__()
+    return radio, path, composition, events
+
+
+@pytest.mark.parametrize("kind", ["rigctld", "yaesu", "yaesu-recovered"])
+@virtual_clock
+async def test_production_session_disconnect_uses_registered_identity(
+    clock, tmp_path, kind
+):
+    radio, path, composition, events = await production_backend(tmp_path, kind)
+    store = StateStore()
+    await composition.bind_state_store(store)
+    try:
+        if kind == "yaesu-recovered":
+            previous_writer = path._writer
+            poller = radio.create_observation_poller(callback=lambda observations: None)
+            poller.bind_provider_generation(
+                capture=lambda: store.provider_generation,
+                advance=store.begin_provider_generation,
+            )
+            for _ in range(5):
+                path._stats.record_error("fake lost link")
+            reconnect = asyncio.create_task(poller._try_reconnect())
+            await clock.elapse(1.0)
+            await reconnect
+            assert path._writer is not previous_writer
+            assert composition.command_path_identity is path._writer
+            events.clear()
+        await composition.authority.ptt_down("operator")
+        assert events[-1] == "on"
+        await radio.disconnect()
+        assert events.index("on") < events.index("off") < events.index("close")
+        assert not composition.authority.snapshot_nowait().state.release_required
+    finally:
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
+
+
+class HttpWriter:
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def write(self, data):
+        self.buffer.extend(data)
+
+    async def drain(self):
+        pass
+
+    @property
+    def status(self):
+        return int(self.buffer.split(b" ", 2)[1])
+
+    @property
+    def payload(self):
+        return json.loads(self.buffer.split(b"\r\n\r\n", 1)[1])
+
+
+async def http(server, method, path, payload=None):
+    body = json.dumps(payload or {}).encode()
+    reader = asyncio.StreamReader()
+    reader.feed_data(body)
+    reader.feed_eof()
+    writer = HttpWriter()
+    await server._handle_http(
+        writer, method, path, headers={"content-length": str(len(body))}, reader=reader
+    )
+    return writer
+
+
+async def production_web(tmp_path):
+    from rigplane.web.server import WebConfig, WebServer
+    from rigplane.web.web_startup import attach_managed_tx_composition
+
+    radio, path, composition, events = await production_backend(tmp_path, "rigctld")
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    server.command_queue.bind_connection_generation(lambda: path)
+    await composition.bind_state_store(server.command_state_store)
+    attach_managed_tx_composition(server, composition)
+    return server, radio, path, composition, events
+
+
+async def drain_positive_command(server):
+    from rigplane.runtime._poller_types import (
+        execute_command_queue_entry,
+        execute_positive_tx_queue_entry,
+        validate_command_queue_entry_currency,
+    )
+
+    await server.command_queue.wait()
+    entry = server.command_queue.take_entry()
+    assert entry is not None
+    validate_command_queue_entry_currency(
+        entry,
+        now=asyncio.get_running_loop().time(),
+        provider_generation=server.command_state_store.provider_generation,
+        connection_generation=server.command_queue.capture_connection_generation(),
+        session_is_live=server.command_queue.session_is_live,
+        require_connection_generation=True,
+    )
+    await execute_command_queue_entry(entry, execute_positive_tx_queue_entry)
+
+
+@virtual_clock
+async def test_operator_api_disconnect_delivers_unconfirmed_warning(
+    clock, tmp_path, monkeypatch
+):
+    import rigplane.runtime.managed_tx_authority as authority_module
+    import rigplane.runtime.managed_tx_effect_lane as lane_module
+
+    clock.scope_to(monkeypatch, authority_module)
+    clock.scope_to(monkeypatch, lane_module)
+    server, radio, path, composition, events = await production_web(tmp_path)
+    drain = asyncio.create_task(drain_positive_command(server))
+    response = await http(
+        server, "POST", "/api/v1/managed-transmit/command", {"operation": "transmit_on"}
+    )
+    assert response.status == 202, (
+        response.payload,
+        events,
+        composition.authority.snapshot_nowait(),
+    )
+    await drain
+    await clock.elapse(0)
+    assert events[-1] == "on"
+    await composition._transition_lock.acquire()
+    stop = asyncio.create_task(http(server, "POST", "/api/v1/radio/disconnect"))
+    try:
+        await clock.elapse(5.1)
+        assert stop.done()
+        assert (await stop).status == 200
+        response = await http(server, "GET", "/api/v1/managed-transmit")
+        warning = "unkey unconfirmed; the radio may still be transmitting"
+        assert response.status == 200
+        assert response.payload["managedTransmit"]["lastError"] == warning
+        assert response.payload["managedTransmit"]["releaseRequired"] is True
+        assert response.payload["txObservation"]["observedPtt"] == "unknown"
+        RadioContributor().contribute(SimpleNamespace(radio=radio), tmp_path)
+        report = json.loads((tmp_path / "radio.json").read_text())
+        managed = radio_reports.parse_managed_transmit_report(
+            report["managed_transmit"]
+        )
+        assert managed["last_error"] == warning
+        assert managed["release_required"] is True
+    finally:
+        composition._transition_lock.release()
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
+
+
+@virtual_clock
+async def test_tot_api_remains_writable_after_operator_disconnect(clock, tmp_path):
+    server, radio, path, composition, events = await production_web(tmp_path)
+    try:
+        assert (await http(server, "POST", "/api/v1/radio/disconnect")).status == 200
+        response = await http(
+            server, "PUT", "/api/v1/managed-transmit/tot", {"configuredSeconds": 42}
+        )
+        assert response.status == 200, response.payload
+        assert (await composition.authority.get_tot_config()).timeout_seconds == 42
+        from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore
+
+        assert (
+            ManagedTxTotConfigStore(tmp_path / "tx.json").config.timeout_seconds == 42
+        )
+    finally:
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
+
+
+class EofWebSocket:
+    outbound_progress = 0
+
+    def __init__(self):
+        self.messages = []
+
+    async def send_text(self, text):
+        self.messages.append(json.loads(text))
+
+    async def recv(self):
+        raise EOFError
+
+
+@pytest.mark.parametrize("release", ["ptt_up", "owner_disconnect"])
+@virtual_clock
+async def test_ws_owner_can_release_during_operator_retirement(
+    clock, tmp_path, monkeypatch, release
+):
+    import rigplane.runtime.managed_tx_authority as authority_module
+    import rigplane.runtime.managed_tx_effect_lane as lane_module
+    from rigplane.web.handlers.control import ControlHandler
+
+    clock.scope_to(monkeypatch, authority_module)
+    clock.scope_to(monkeypatch, lane_module)
+    server, radio, path, composition, events = await production_web(tmp_path)
+    ws = EofWebSocket()
+    handler = ControlHandler(
+        ws=ws,
+        radio=radio,
+        server=server,
+        server_version="test",
+        radio_model=radio.model,
+        session_id="owner",
+        managed_tx_authority=composition.authority,
+    )
+    server.command_queue.register_session("owner")
+    drain = asyncio.create_task(drain_positive_command(server))
+    await handler._handle_text(
+        json.dumps({"type": "cmd", "id": "down", "name": "ptt_on", "params": {}})
+    )
+    await drain
+    assert events[-1] == "on"
+    await composition._transition_lock.acquire()
+    stop = asyncio.create_task(http(server, "POST", "/api/v1/radio/disconnect"))
+    try:
+        await clock.elapse(0)
+        assert composition.authority.provider_retiring
+        with pytest.raises(RuntimeError):
+            await composition.authority.submit_ptt(True, "new-owner")
+        drain = asyncio.create_task(drain_positive_command(server))
+        response = await http(
+            server,
+            "POST",
+            "/api/v1/managed-transmit/command",
+            {"operation": "transmit_on"},
+        )
+        await asyncio.gather(drain, return_exceptions=True)
+        assert response.status == 503, response.payload
+        assert events.count("on") == 1
+        if release == "ptt_up":
+            await handler._handle_text(
+                json.dumps({"type": "cmd", "id": "up", "name": "ptt_off", "params": {}})
+            )
+            assert ws.messages[-1]["ok"] is True, ws.messages[-1]
+        else:
+            await handler.run()
+        await clock.elapse(0)
+        assert events[-1] == "off"
+        assert not composition.authority.snapshot_nowait().state.release_required
+    finally:
+        composition._transition_lock.release()
+        await clock.elapse(5.1)
+        await stop
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
+
+
+@virtual_clock
+async def test_core_lifecycle_and_shutdown_share_one_retirement_budget(clock, tmp_path):
+    from rigplane.runtime.session_lifecycle import (
+        AttemptOutcome,
+        AttemptResult,
+        CoreRadioSessionLifecycle,
+    )
+
+    radio, path, composition, actuator, events = await assemble(
+        tmp_path, "lan", production=True
+    )
+    radio._session_lifecycle = CoreRadioSessionLifecycle(radio._session_mechanism)
+    radio._control_phase.connect_attempt = AsyncMock(
+        return_value=AttemptResult(AttemptOutcome.CONNECTED)
+    )
+    del radio._control_phase.disconnect
+    radio._ctrl_transport = SimpleNamespace(
+        my_id=1,
+        remote_id=2,
+        send_tracked=AsyncMock(),
+        disconnect=AsyncMock(),
+    )
+    await radio._session_lifecycle.connect()
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def retire_provider(event):
+        started.set()
+        await gate.wait()
+
+    composition._retire_provider = retire_provider
+    shutdown = asyncio.create_task(composition.shutdown(asyncio.Event()))
+    await clock.elapse(0)
+    assert started.is_set()
+    stopping = asyncio.create_task(radio.disconnect())
+    try:
+        await clock.elapse(4.9)
+        assert "close" not in events
+        await clock.elapse(0.1)
+        assert "close" in events, "nested teardown spent a second five-second budget"
+        assert stopping.done()
+        await stopping
+        assert not shutdown.done()
+    finally:
+        gate.set()
+        await clock.elapse(10)
         await asyncio.gather(shutdown, stopping, return_exceptions=True)

@@ -85,6 +85,9 @@ class ManagedTxCompositionPort(Protocol):
     ) -> None: ...
 
     @property
+    def command_path_identity(self) -> object | None: ...
+
+    @property
     def retiring_command_path(self) -> object | None: ...
 
     def validate_state_store(
@@ -162,6 +165,7 @@ class ManagedTxComposition:
         self._unsubscribe: Callable[[], None] | None = None
         self._observation_generation: int | None = None
         self._live_transport_identity: object | None = None
+        self._retirement_deadline: tuple[object, float] | None = None
         self._stale_transport_identities: list[object] = []
         self._active_provider: _ProviderEvent | None = None
         self._events: dict[int, _ProviderEvent] = {}
@@ -179,6 +183,10 @@ class ManagedTxComposition:
     @property
     def local_tx_work_runner(self) -> LocalTxWorkRunner:
         return self._local_tx_work_runner
+
+    @property
+    def command_path_identity(self) -> object | None:
+        return self._live_transport_identity
 
     @property
     def retiring_command_path(self) -> object | None:
@@ -270,6 +278,11 @@ class ManagedTxComposition:
         if identity is None or self._live_transport_identity is not identity:
             return
         self._authority.fence_provider_retirement()
+        loop = asyncio.get_running_loop()
+        retirement = self._retirement_deadline
+        if retirement is None or retirement[0] is not identity:
+            retirement = (identity, loop.time() + timeout)
+            self._retirement_deadline = retirement
 
         async def release() -> None:
             async with self._transition_lock:
@@ -280,8 +293,9 @@ class ManagedTxComposition:
             await asyncio.shield(shutdown)
 
         try:
-            if eligible:
-                await asyncio.wait_for(release(), timeout)
+            remaining = retirement[1] - loop.time()
+            if eligible and remaining > 0:
+                await asyncio.wait_for(release(), remaining)
         except Exception:
             logger.warning("managed TX command-path retirement failed", exc_info=True)
         finally:
@@ -665,9 +679,11 @@ class ManagedTxComposition:
 
 @asynccontextmanager
 async def release_managed_tx_before_retirement(
-    radio: object, identity: object, *, eligible: bool
+    radio: object, identity: object = None, *, eligible: bool
 ) -> AsyncIterator[None]:
     composition = getattr(radio, "_managed_tx_composition", None)
+    if identity is None:
+        identity = getattr(composition, "command_path_identity", None)
     release_command_path = getattr(composition, "release_command_path", None)
     from rigplane.runtime.radio import _MANAGED_TX_TEARDOWN_TIMEOUT_S
 

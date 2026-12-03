@@ -542,7 +542,7 @@ class YaesuCatRadio:
     async def disconnect(self) -> None:
         """Close the serial port."""
         async with release_managed_tx_before_retirement(
-            self, self._transport, eligible=self._transport.io_available
+            self, eligible=self._transport.io_available
         ):
             self._waiting_for_serial_port = False
             self.last_error = None
