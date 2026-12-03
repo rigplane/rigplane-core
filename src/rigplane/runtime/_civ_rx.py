@@ -1457,6 +1457,7 @@ class CivRuntime:
         reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
+        pre_wire_only: bool = False,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response (public API)."""
         return await self._send_civ_raw(
@@ -1469,6 +1470,7 @@ class CivRuntime:
             reply_timeout=reply_timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
+            pre_wire_only=pre_wire_only,
         )
 
     async def _send_civ_frame_now(
@@ -2792,12 +2794,9 @@ class CivRuntime:
                 continue
             try:
                 previous = store.field(observation.path)
-                changed = (
-                    previous.value != observation.value
-                    or previous.freshness is not FreshnessState.FRESH
-                )
+                changed = previous.value != observation.value
             except KeyError:
-                changed = True
+                changed = False
             invalidated = None
             if changed:
                 if observation.path != active:
@@ -4982,6 +4981,7 @@ class CivRuntime:
         reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
+        pre_wire_only: bool = False,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
         if self._host._civ_transport is None or not self._host._connected:
@@ -5018,6 +5018,7 @@ class CivRuntime:
                 civ_frame,
                 wait_response=wait_response,
                 is_current=is_current,
+                pre_wire_only=pre_wire_only,
                 reply_timeout=reply_timeout,
             )
 
@@ -5036,7 +5037,11 @@ class CivRuntime:
             timeout=timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
-            **({"dispatch": dispatch} if reply_timeout is not None else {}),
+            **(
+                {"dispatch": dispatch}
+                if reply_timeout is not None or pre_wire_only
+                else {}
+            ),
         )
 
     @staticmethod
@@ -5154,6 +5159,7 @@ class CivRuntime:
         wait_response: bool = True,
         *,
         is_current: Callable[[], bool] | None = None,
+        pre_wire_only: bool = False,
         deferred_read: _ReadReceipt | None = None,
         reply_timeout: float | None = None,
     ) -> "CivFrame | None":
@@ -5187,7 +5193,11 @@ class CivRuntime:
                 error_type = StaleBeforeWireError if pre_wire else ConnectionError
                 return error_type("CI-V execution belongs to a retired session")
             try:
-                current = is_current is None or is_current()
+                current = (
+                    (pre_wire_only and not pre_wire)
+                    or is_current is None
+                    or is_current()
+                )
             except Exception:
                 current = False
             if current:
@@ -5209,7 +5219,7 @@ class CivRuntime:
                 raise error
 
         def write_is_current() -> bool:
-            return current_error() is None
+            return current_error(pre_wire=True) is None
 
         guard = {"is_current": write_is_current} if is_current is not None else {}
 

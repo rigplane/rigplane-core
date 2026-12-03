@@ -637,9 +637,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         SET currency reuses the synchronous before_set validator at dispatch.
         Other hooks run after a positive ACK and after readback I/O.
         """
-        selector = self._frequency_vfo_selector(selected=selected)
-        role = "selected" if selector == 0 else "unselected"
         absolute = self._profile.operating_frequency_from_03
+        selector = (
+            self._frequency_vfo_selector(selected=selected)
+            if absolute
+            else (0 if selected else 1)
+        )
+        role = "selected" if selector == 0 else "unselected"
         selection_epoch = self._vfo_selection_epoch if absolute else None
         provider_generation = (
             self._state_store.provider_generation if absolute else None
@@ -670,6 +674,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 data=prefix + bcd_encode(freq_hz),
                 wait_response=True,
                 is_current=is_current if before_set is not None or absolute else None,
+                **({"pre_wire_only": True} if absolute else {}),
             )
         except ConnectionError:
             if before_set is not None:

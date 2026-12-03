@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from itertools import permutations
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from rigplane.commands import build_civ_frame, parse_civ_frame
-from rigplane.core.exceptions import CommandError
+from rigplane.commands.commander import IcomCommander
+from rigplane.core.exceptions import CommandError, StaleBeforeWireError
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
 )
@@ -20,7 +23,8 @@ from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import load_rig, RigLoadError
 from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
 from rigplane.runtime.radio import IcomRadio
-from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
+from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo, SetFreq
+from rigplane.testing.timing import VirtualClock
 
 from serial_stub import SplitIcomTransport
 
@@ -129,6 +133,170 @@ def value(radio, path):
 async def refresh(radio):
     for command, data in ((0x25, b"\x00"), (0x25, b"\x01"), (0x03, b"")):
         await radio.send_civ(command, data=data, wait_response=True)
+
+
+@pytest.fixture(params=[False, True], ids=["direct", "commander"])
+async def write_pair(pair, request):
+    radio, _, _ = pair
+    if request.param:
+        commander = IcomCommander(radio._civ_runtime.execute_civ_raw)
+        commander.start()
+        radio._commander = commander
+    try:
+        yield pair
+    finally:
+        if request.param:
+            await commander.stop()
+            radio._commander = None
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("order", tuple(permutations((0, 1, 2))))
+async def test_staggered_first_poll_after_b_select_keeps_write_route(
+    write_pair, monkeypatch, virtual_clock: VirtualClock, order
+):
+    from rigplane.runtime import _civ_rx
+
+    radio, wire, poller = write_pair
+    virtual_clock.scope_to(monkeypatch, _civ_rx)
+    monkeypatch.setattr(
+        radio.state_store, "_freshness_clock", SimpleNamespace(now=virtual_clock)
+    )
+    await radio.set_vfo_slot("B")
+    for _ in range(50):
+        await virtual_clock.elapse(0.2)
+        await radio.send_civ(0x03, wait_response=True)
+    queries = ((0x03, b""), (0x25, b"\x00"), (0x25, b"\x01"))
+    for index in order:
+        command, data = queries[index]
+        await virtual_clock.elapse(0.1)
+        await radio.send_civ(command, data=data, wait_response=True)
+    assert radio.radio_state.main.freq == 14_244_000
+    await poller._execute(SetFreq(14_245_000))
+    assert wire.frequencies == {"A": 7_278_000, "B": 14_245_000}
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "slot,freq", [("A", 7_279_000), ("A", 7_278_000), ("B", 14_245_000)]
+)
+@pytest.mark.parametrize("ack_in_send", [False, True])
+async def test_polling_new_frequency_before_ack_does_not_fail_applied_write(
+    write_pair, monkeypatch, slot, freq, ack_in_send, virtual_clock: VirtualClock
+):
+    from rigplane.runtime import _civ_rx
+
+    radio, wire, poller = write_pair
+    virtual_clock.scope_to(monkeypatch, _civ_rx)
+    wire.selected = slot
+    if freq == 7_278_000:
+        wire.frequencies["A"] = 7_279_000
+    await refresh(radio)
+    applied = asyncio.Event()
+    release_ack = asyncio.Event()
+    route = radio._civ_runtime._route_civ_frame
+    pending_ack = []
+
+    async def delayed_ack(frame, **kwargs):
+        if frame.command == 0xFB:
+            pending_ack.append((frame, kwargs))
+            applied.set()
+            if ack_in_send:
+                await release_ack.wait()
+            else:
+                return
+        await route(frame, **kwargs)
+
+    monkeypatch.setattr(radio._civ_runtime, "_route_civ_frame", delayed_ack)
+    writing = asyncio.create_task(poller._execute(SetFreq(freq)))
+    try:
+        await applied.wait()
+        assert wire.frequencies[slot] == freq
+        for command, data in ((0x03, b""), (0x25, b"\x00"), (0x25, b"\x01")):
+            await virtual_clock.elapse(0.05)
+            reply = (
+                bytes([command]) + bcd_encode(wire.frequencies[slot])
+                if command == 0x03
+                else bytes([command])
+                + data
+                + bcd_encode(wire.frequencies["B" if data[0] else "A"])
+            )
+            await route(
+                parse_civ_frame(
+                    build_civ_frame(0xE0, radio._radio_addr, reply[0], data=reply[1:])
+                ),
+                generation=radio._civ_epoch,
+            )
+        release_ack.set()
+        if not ack_in_send:
+            frame, kwargs = pending_ack.pop()
+            await route(frame, **kwargs)
+        await writing
+    finally:
+        release_ack.set()
+        writing.cancel()
+        await asyncio.gather(writing, return_exceptions=True)
+    assert wire.frequencies[slot] == freq
+
+
+@pytest.mark.timeout(10)
+async def test_stale_unchanged_slots_do_not_discard_new_operating_sample(
+    write_pair, monkeypatch, virtual_clock: VirtualClock
+):
+    from rigplane.runtime import _civ_rx
+
+    radio, wire, _ = write_pair
+    virtual_clock.scope_to(monkeypatch, _civ_rx)
+    monkeypatch.setattr(
+        radio.state_store, "_freshness_clock", SimpleNamespace(now=virtual_clock)
+    )
+    await refresh(radio)
+    ttl = radio.state_store.field(ACTIVE).max_age
+    await virtual_clock.elapse(ttl + 1)
+    radio.state_store.mark_stale_due(now=virtual_clock())
+    for command, data in ((0x03, b""), (0x25, b"\x00"), (0x25, b"\x01")):
+        await virtual_clock.elapse(0.1)
+        await radio.send_civ(command, data=data, wait_response=True)
+    await radio.set_freq(7_279_000)
+    assert wire.frequencies["A"] == 7_279_000
+
+
+@pytest.mark.timeout(10)
+async def test_selection_change_at_final_wire_guard_refuses_without_set(
+    write_pair, monkeypatch
+):
+    radio, wire, _ = write_pair
+    await refresh(radio)
+    sent = list(wire.bodies)
+    send = wire.send_tracked
+
+    async def selection_moves_before_send(packet, *, is_current=None):
+        with radio._vfo_selection_change():
+            await send(packet, is_current=is_current)
+
+    monkeypatch.setattr(wire, "send_tracked", selection_moves_before_send)
+    with pytest.raises(StaleBeforeWireError):
+        await radio.set_freq(7_279_000)
+    assert wire.bodies == sent
+    assert wire.frequencies == {"A": 7_278_000, "B": 14_244_000}
+
+
+@pytest.mark.timeout(10)
+async def test_retired_session_after_set_is_still_rejected(write_pair, monkeypatch):
+    from rigplane.core.exceptions import ConnectionError
+
+    radio, wire, _ = write_pair
+    await refresh(radio)
+    send = wire.send_tracked
+
+    async def retire_after_send(packet, *, is_current=None):
+        await send(packet, is_current=is_current)
+        radio._civ_epoch += 1
+
+    monkeypatch.setattr(wire, "send_tracked", retire_after_send)
+    with pytest.raises(ConnectionError, match="retired session"):
+        await radio.set_freq(7_279_000)
+    assert wire.frequencies["A"] == 7_279_000
 
 
 async def test_capture_b_selected_never_publishes_a_as_current(pair):
