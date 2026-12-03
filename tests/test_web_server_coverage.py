@@ -647,9 +647,7 @@ async def test_web_fallback_observation_store_advances_before_attach_and_detach(
             item.path for item in server.command_state_store.snapshot().fields
         }
         server._broadcast_state_update.assert_not_called()
-        current = _store_observation(
-            path, 7_074_000, at=virtual_clock(), generation=1
-        )
+        current = _store_observation(path, 7_074_000, at=virtual_clock(), generation=1)
         poller._callback((current,))
         poller._callback((current,))
         assert server._broadcast_state_update.call_count == 2

@@ -451,9 +451,7 @@ class TestAudioStreamStats:
         await stream.start_rx(lambda pkt: received.append(pkt), jitter_depth=2)
         # Wait for all three packets (seq 0, 2, 3, plus the None gap for the
         # missing seq 1) to come out of the jitter buffer.
-        await await_until(
-            lambda: len(received) >= 4, description="jittered delivery"
-        )
+        await await_until(lambda: len(received) >= 4, description="jittered delivery")
 
         stats = stream.get_audio_stats()
         assert stats["active"] is True

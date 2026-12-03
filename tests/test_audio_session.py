@@ -210,9 +210,12 @@ async def test_subscribe_rx_starts_rx_and_delivers_frames(clock: VirtualClock) -
     radio.rx_callback(_PACKET)  # type: ignore[operator]
     # The bus fans the injected frame out with a synchronous put_nowait, so the
     # delivery is a real event the waiter observes — not a wall-clock bound.
-    assert await await_until(
-        lambda: sub.get_nowait(), timeout=5.0, description="rx frame delivery"
-    ) == _PACKET
+    assert (
+        await await_until(
+            lambda: sub.get_nowait(), timeout=5.0, description="rx frame delivery"
+        )
+        == _PACKET
+    )
     await sub.release()
     assert session.state is AudioSessionState.IDLE
     assert radio.state == "idle"

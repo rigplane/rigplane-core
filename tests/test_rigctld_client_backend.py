@@ -763,7 +763,9 @@ async def test_controlled_authority_replacement_keeps_debt_after_late_on_rprt(
             )
             if tasks[0].done():
                 await tasks[0]
-            assert entered.is_set(), "request did not reach the intended exchange boundary"
+            assert entered.is_set(), (
+                "request did not reach the intended exchange boundary"
+            )
             assert server.commands_seen == ["T 1"]
             displacing = asyncio.create_task(managed.force_off())
             tasks.append(displacing)

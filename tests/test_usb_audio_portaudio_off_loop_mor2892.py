@@ -590,9 +590,7 @@ async def test_probe_timeout_keeps_http_and_ws_answering(
     server = TestServer(app)
     await server.start_server()
     session = ClientSession()
-    ws = await session.ws_connect(
-        str(server.make_url("/api/v1/ws")), autoping=False
-    )
+    ws = await session.ws_connect(str(server.make_url("/api/v1/ws")), autoping=False)
     try:
         start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
         await await_until(
@@ -1205,33 +1203,47 @@ async def test_capture_open_timeout_carries_typed_reason(
     assert driver.selected_rx_device is None
 
 
-@virtual_clock(inline_threads=False)
-@pytest.mark.timeout(10)
+@pytest.mark.timeout(30)
 async def test_actual_windows_resolver_mapping_shares_selection_deadline(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    monkeypatch: pytest.MonkeyPatch,
+    windows_selection: None,
+    virtual_clock: VirtualClock,
 ) -> None:
     await _assert_windows_resolver_mapping_shares_selection_deadline(
-        clock, monkeypatch, mapping_submission_delay_s=0.0
+        monkeypatch, virtual_clock, mapping_submission_delay_s=0.0
     )
 
 
-@virtual_clock(inline_threads=False)
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(60)
 async def test_actual_windows_resolver_mapping_shares_selection_deadline_under_load(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, windows_selection: None
+    monkeypatch: pytest.MonkeyPatch,
+    windows_selection: None,
+    virtual_clock: VirtualClock,
 ) -> None:
     for _ in range(50):
         await _assert_windows_resolver_mapping_shares_selection_deadline(
-            clock, monkeypatch, mapping_submission_delay_s=0.02
+            monkeypatch, virtual_clock, mapping_submission_delay_s=0.02
         )
 
 
 async def _assert_windows_resolver_mapping_shares_selection_deadline(
-    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
+    clock: VirtualClock,
     *,
     mapping_submission_delay_s: float,
 ) -> None:
+    """The driver's selection deadline and the pool's own bound share one clock.
+
+    ``clock`` is the test loop's time (the ``virtual_clock`` fixture) and
+    the driver's ``monotonic``: the bound ``run_bounded`` puts on the
+    resolver is ``asyncio.wait`` on this loop, so it expires when the clock
+    says the selection deadline is gone, whatever the runner is doing
+    (MOR-5212: with real time the bound expired before a loaded worker had
+    even reached the gated SDK call). The worker threads stay real: the
+    test waits for the resolver to reach the gate, then advances the clock
+    past the bound.
+    """
+    from rigplane.audio.usb_driver import bounded_portaudio_pool
     from test_usb_pairing_windows import _inject_windows, _synthetic_session
 
     total_budget = 0.25
@@ -1253,7 +1265,9 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
 
     async def record_submission(fn, *, what, direction, timeout, warn_on_timeout=True):
         if len(submissions) == 2 and mapping_submission_delay_s:
-            clock.advance(mapping_submission_delay_s)
+            # A loaded loop thread: the bound above was computed, the
+            # submission lands this much later.
+            await clock.sleep(mapping_submission_delay_s)
         submissions.append((what, timeout))
         return await run_bounded(
             fn,
@@ -1279,17 +1293,20 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     sd.query_devices = query_devices
     try:
-        start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
+        attempt = asyncio.create_task(driver.start_rx(lambda _frame: None))
+        # Real event: the resolver worker (a real thread) reached the gated
+        # SDK call, so the mapping's bound is the one timer left on the loop.
         await await_until(
-            entered.is_set,
-            timeout=5.0,
-            description="actual resolver to reach the gated SDK call",
+            lambda: entered.is_set() or attempt.done(),
+            timeout=10.0,
+            description="the resolver worker to reach the gated SDK call",
         )
-        await clock.elapse(total_budget + 0.05)
-        with pytest.raises(AudioCaptureOpenTimeoutError):
-            await start_task
+        assert not attempt.done(), "start_rx ended before the mapping was bounded"
         assert entered.is_set(), "actual resolver must reach the gated SDK call"
         assert sdk_threads and all(t != threading.get_ident() for t in sdk_threads)
+        await clock.elapse(submissions[2][1] + 1e-6)
+        with pytest.raises(AudioCaptureOpenTimeoutError):
+            await attempt
         assert [what for what, _ in submissions] == [
             "device enumeration",
             "optional USB topology",
@@ -1313,12 +1330,13 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
         assert driver.selected_tx_device is None
     finally:
         gate.set()
+        # ``drain_pool`` parks on ``asyncio.sleep``, which a virtual loop
+        # only leaves on ``elapse``: the same real-event wait bounds it here.
         await await_until(
-            lambda: bounded_portaudio_pool.inflight == before,
-            timeout=2.0,
+            lambda: bounded_portaudio_pool.inflight == 0,
+            timeout=10.0,
             description="abandoned resolver worker to drain",
         )
-        await drain_pool()
     assert driver.selected_rx_device is None
     assert driver.selected_tx_device is None
     assert not backend.rx_streams

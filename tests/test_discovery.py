@@ -510,6 +510,24 @@ class TestParseXieguModelIdReply:
     def test_short_reply_is_not_a_xiegu(self) -> None:
         assert _parse_xiegu_model_id_reply("/dev/x", bytes([0xFE, 0xFE, 0xE0])) is None
 
+    @pytest.mark.parametrize(
+        "data",
+        [
+            _XIEGU_MODEL_ID_REPLY[:6],
+            _XIEGU_MODEL_ID_REPLY[:7],
+            _XIEGU_MODEL_ID_REPLY[:8],
+            b"\xfe\xfe\xe0\xa4\x1d\x19\xfd",
+            b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xfd",
+            b"\xfe\xfe\xe0\xa4\x1d\x19\xfd\x62\x00\xfd",
+            b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xfe\xfe\xe0\xa4\x03\x00\xfd",
+            b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xff\xfd",
+        ],
+    )
+    def test_incomplete_or_malformed_reply_is_not_an_identity(
+        self, data: bytes
+    ) -> None:
+        assert _parse_xiegu_model_id_reply("/dev/x", data) is None
+
     def test_command_echo_before_reply_is_ignored(self) -> None:
         # The radio's echo of our command (dest 0xA4) lacks the FE FE E0
         # controller preamble, so only the real reply is matched.
@@ -517,7 +535,134 @@ class TestParseXieguModelIdReply:
         assert _parse_xiegu_model_id_reply("/dev/x", data) == b"\x62\x00"
 
 
+def test_cli_explicit_model_survives_fingerprint_fallback(monkeypatch, capsys) -> None:
+    import signal
+
+    from rigplane import cli
+    from rigplane.backends.factory import create_radio
+    from rigplane.backends.ic705.serial import XieguSerialRadio
+
+    port = _make_port(
+        "/dev/ttyUSB0",
+        "USB Dual_Serial",
+        "USB VID:PID=1A86:55D2",
+        vid=0x1A86,
+        pid=0x55D2,
+        product="USB Dual_Serial",
+    )
+    reader = _FakeReader([_IC705_RESPONSE])
+    writer = _FakeWriter()
+    radios = []
+
+    def create(config):
+        radio = create_radio(config)
+        radios.append(radio)
+        return radio
+
+    async def enter(radio):
+        return radio
+
+    async def exit_radio(_radio, *_args):
+        pass
+
+    async def frequency(_radio):
+        return 14_074_000
+
+    async def mode(_radio):
+        return "USB", 1
+
+    def exit_cli(code):
+        raise SystemExit(code)
+
+    monkeypatch.setenv("ICOM_LOG_FILE", "off")
+    monkeypatch.setenv("ICOM_PID_FILE", "")
+    for name in ("ICOM_HOST", "ICOM_SERIAL_DEVICE", "ICOM_SERIAL_BAUDRATE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["rigplane", "--model", "X6100", "--radio-addr", "0xA4", "status"]
+    )
+    monkeypatch.setattr(cli, "create_radio", create)
+    monkeypatch.setattr(cli, "acquire_resident_lock", lambda _identity: None)
+    monkeypatch.setattr(cli.os, "_exit", exit_cli)
+    monkeypatch.setattr(XieguSerialRadio, "__aenter__", enter)
+    monkeypatch.setattr(XieguSerialRadio, "__aexit__", exit_radio)
+    monkeypatch.setattr(XieguSerialRadio, "get_freq", frequency)
+    monkeypatch.setattr(XieguSerialRadio, "get_mode", mode)
+    monkeypatch.setattr(
+        XieguSerialRadio, "capabilities", property(lambda _radio: set())
+    )
+    monkeypatch.setattr(
+        "rigplane.discovery.discover_serial_radios",
+        partial(discover_serial_radios, _open_serial=_make_open(reader, writer)),
+    )
+    handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+    try:
+        with (
+            _fast_probes(),
+            patch("serial.tools.list_ports.comports", return_value=[port]),
+            pytest.raises(SystemExit) as excinfo,
+        ):
+            cli.main()
+    finally:
+        signal.signal(signal.SIGTERM, handlers[0])
+        signal.signal(signal.SIGINT, handlers[1])
+    output = capsys.readouterr()
+    assert excinfo.value.code == 0, output.err
+    assert len(radios) == 1
+    assert radios[0].profile.model == "X6100"
+    assert radios[0]._radio_addr == 0xA4
+    assert _XIEGU_MODEL_ID_CMD in writer.written
+    assert "14,074,000 Hz" in output.out
+    assert "/dev/ttyUSB0" in output.out
+    assert "X6200" not in output.out
+
+
 class TestProbeXieguModelId:
+    @pytest.mark.parametrize("split", range(1, len(_XIEGU_MODEL_ID_REPLY)))
+    @pytest.mark.asyncio
+    async def test_fragmented_reply_is_read_to_completion(self, split: int) -> None:
+        reader = _FakeReader(
+            [_XIEGU_MODEL_ID_REPLY[:split], _XIEGU_MODEL_ID_REPLY[split:]]
+        )
+        writer = _FakeWriter()
+        result = await probe_xiegu_model_id(
+            "/dev/x", 19200, 0xA4, timeout=0.1, _open_serial=_make_open(reader, writer)
+        )
+        assert result == b"\x62\x00"
+        assert writer.written == [_XIEGU_MODEL_ID_CMD]
+        assert writer.closed
+
+    @pytest.mark.parametrize("length", [6, 7, 8])
+    @pytest.mark.asyncio
+    async def test_truncated_reply_uses_the_original_deadline(
+        self, length: int, virtual_clock
+    ) -> None:
+        reader = _FakeReader([_XIEGU_MODEL_ID_REPLY[:length]])
+        writer = _FakeWriter()
+        task = asyncio.create_task(
+            probe_xiegu_model_id(
+                "/dev/x",
+                19200,
+                0xA4,
+                timeout=0.1,
+                _open_serial=_make_open(reader, writer),
+            )
+        )
+        try:
+            await virtual_clock.elapse(0.05)
+            assert not task.done()
+            reader._queue.put_nowait(_XIEGU_MODEL_ID_REPLY[length:8] or b"\x00")
+            await virtual_clock.elapse(0.04)
+            assert not task.done()
+            await virtual_clock.elapse(0.02)
+            assert task.done()
+            assert task.result() is None
+            assert writer.closed
+            assert writer.written == [_XIEGU_MODEL_ID_CMD]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     @pytest.mark.asyncio
     async def test_x6200_reply_returns_its_model_id_bytes(self) -> None:
         radio = CivRadioFake("X6200")
@@ -1440,6 +1585,28 @@ class TestDiscoverSerialRadios:
         assert r.product == "USB Dual_Serial"
 
     @pytest.mark.asyncio
+    async def test_truncated_xiegu_id_keeps_fingerprint_fallback(self) -> None:
+        reader = _FakeReader([_IC705_RESPONSE, b"\xfe\xfe\xe0\xa4\x1d\x19\x62\xfd"])
+        port = _make_port(
+            "/dev/ttyUSB0",
+            "USB Dual_Serial",
+            "USB VID:PID=1A86:55D2",
+            vid=0x1A86,
+            pid=0x55D2,
+            product="USB Dual_Serial",
+        )
+        with (
+            _fast_probes(),
+            patch("serial.tools.list_ports.comports", return_value=[port]),
+        ):
+            results = await discover_serial_radios(
+                _open_serial=_make_open(reader, _FakeWriter()),
+            )
+        assert len(results) == 1
+        assert results[0].model == "X6200"
+        assert results[0].profile_id == "xiegu_x6200"
+
+    @pytest.mark.asyncio
     async def test_civ_addr_0xA4_without_xiegu_hwid_stays_ic705(self) -> None:
         """MOR-170: at 0xA4, ports that do NOT match the X6200 fingerprint
         must keep classifying as IC-705 — the existing behaviour for
@@ -1691,6 +1858,43 @@ class TestDiscoverSerialRadios:
             )
 
         assert len(results) == 1
+        assert results[0].model == "Unknown Xiegu (model id 5100)"
+        assert results[0].profile_id == ""
+
+    @pytest.mark.asyncio
+    async def test_civ_addr_0xA4_fingerprint_does_not_hide_foreign_model_id(
+        self,
+    ) -> None:
+        """MOR-4801: a radio answering at 0xA4 behind the X6200 CH342
+        fingerprint whose own 0x1D
+        0x19 answer matches no profile must be named "Unknown Xiegu",
+        not mislabeled X6200. Before the fix the fingerprint match
+        suppressed the model-ID probe entirely."""
+        # First read → CI-V transceiver-ID probe response (addr 0xA4);
+        # second read → the Xiegu model-ID reply to 0x1D 0x19.
+        reader = _FakeReader([_IC705_RESPONSE, _XIEGU_UNKNOWN_MODEL_ID_REPLY])
+        writer = _FakeWriter()
+
+        port = _make_port(
+            "/dev/cu.usbmodem58910181093",
+            "USB Dual_Serial",
+            "USB VID:PID=1A86:55D2 SER=5891018109 LOCATION=0-1.2.4",
+            vid=0x1A86,
+            pid=0x55D2,
+            manufacturer=None,
+            product="USB Dual_Serial",
+            serial_number="5891018109",
+        )
+        with (
+            _fast_probes(),
+            patch("serial.tools.list_ports.comports", return_value=[port]),
+        ):
+            results = await discover_serial_radios(
+                _open_serial=_make_open(reader, writer),
+            )
+
+        assert len(results) == 1
+        assert results[0].address == 0xA4
         assert results[0].model == "Unknown Xiegu (model id 5100)"
         assert results[0].profile_id == ""
 
@@ -2717,9 +2921,7 @@ class TestProbeLanRadioRealSocket:
         finally:
             sock.close()
 
-        task = asyncio.ensure_future(
-            probe_lan_radio("127.0.0.1", port, timeout=1.0)
-        )
+        task = asyncio.ensure_future(probe_lan_radio("127.0.0.1", port, timeout=1.0))
         await await_until(
             lambda: task.done(),
             timeout=1.0 + 2.0,
@@ -3214,41 +3416,55 @@ class TestCivProbeFraming:
         assert _parse_probe_response("fake", 115200, data) is None
 
     @pytest.mark.asyncio
-    @pytest.mark.timeout(30)
+    @pytest.mark.timeout(10)
     async def test_repeated_non_id_chunks_share_one_read_deadline(
-        self, monkeypatch, virtual_clock: VirtualClock
+        self, virtual_clock: VirtualClock
     ):
-        original_wait_for = asyncio.wait_for
-        deadlines, budgets = [], []
+        """Every read waits on what is left of ONE deadline (MOR-5212).
 
-        async def recording_wait_for(awaitable, timeout):
-            deadlines.append(asyncio.get_running_loop().time() + timeout)
-            budgets.append(timeout)
-            return await original_wait_for(awaitable, timeout=timeout)
+        Virtual clock: the per-chunk delay and the probe's read loop are
+        loop timers, so the two 5 ms delays cost no real time and the
+        deadline arithmetic is exact. On the real clock a loaded runner
+        could spend the 30 ms budget inside the first two reads, the loop
+        then never issued the third and the count read 2 instead of 3.
+        ``asyncio.wait_for`` itself is left alone: the shared deadline is
+        read off when each read started and when the last one was
+        cancelled.
+        """
+        starts: list[float] = []
+        cancelled_at: list[float] = []
 
         class Reader(_FakeReader):
             async def read(self, size):
+                starts.append(asyncio.get_running_loop().time())
                 if not self._queue.empty():
-                    # Model the 5 ms a chunk spends on the wire as elapsed
-                    # virtual time. A nested-class sleep would not count as
-                    # virtual for the realtime guard, and nothing here needs
-                    # a timer to fire: the queued chunk is returned at once.
-                    virtual_clock.advance(0.005)
-                return await super().read(size)
+                    await asyncio.sleep(0.005)
+                try:
+                    return await super().read(size)
+                except asyncio.CancelledError:
+                    cancelled_at.append(asyncio.get_running_loop().time())
+                    raise
 
         unrelated = b"\xfe\xfe\xe0\x94\x03\x00\x00\xfd"
         reader, writer = Reader([unrelated, unrelated]), _FakeWriter()
-        monkeypatch.setattr(asyncio, "wait_for", recording_wait_for)
-        task = asyncio.ensure_future(
+        probe = asyncio.create_task(
             probe_serial_civ(
                 "fake", [115200], 0.03, _open_serial=_make_open(reader, writer)
             )
         )
-        # One elapse covers both inter-chunk waits and the final read
-        # deadline: every timer the probe sets fires on the way.
-        await virtual_clock.elapse(0.1)
-        assert await task is None
-        assert len(budgets) == 3
-        assert max(deadlines) - min(deadlines) < 0.004
-        assert budgets[-1] < budgets[0] - 0.005
+        # One shared 30 ms deadline: 5 ms + 5 ms of chunk delay, then the
+        # remaining 20 ms spent waiting for a third chunk that never comes.
+        await virtual_clock.elapse(0.05)
+        assert await probe is None
+        assert len(starts) == 3
+        t0 = starts[0]
+        assert [start - t0 for start in starts] == [
+            pytest.approx(offset, rel=0, abs=1e-6) for offset in (0.0, 0.005, 0.010)
+        ]
+        # Three reads, one deadline: the last read is cancelled at the
+        # FIRST read's deadline, not 30 ms after its own start.
+        assert [timestamp - t0 for timestamp in cancelled_at] == [
+            pytest.approx(0.03, rel=0, abs=1e-6)
+        ]
+        assert cancelled_at[0] - starts[-1] < 0.03 - 0.005
         assert writer.closed

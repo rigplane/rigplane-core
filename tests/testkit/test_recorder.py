@@ -8,11 +8,16 @@ assertions live in ``test_replay.py``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
+import random
 import socket
 import struct
+import subprocess
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from rigplane.core.auth import (
@@ -41,25 +46,87 @@ _PASS = "recorderpass9"  # 12-16 chars so the encoding span is distinctive
 _GUID_SALT = b"rigplane-testkit-guid:"
 
 
-def _free_port_run(count: int = 3) -> int:
-    """Find a UDP port whose run of ``count`` ports (itself included) is free."""
-    for _ in range(100):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            base = probe.getsockname()[1]
-        held: list[socket.socket] = []
+# The first port of the ephemeral range on the suite's hosts: Linux's
+# default (macOS and Windows start higher). A host that publishes its own
+# range is read instead (``_ephemeral_floor``).
+_LOWEST_DEFAULT_EPHEMERAL_PORT = 32768
+
+_EPHEMERAL_FLOOR: int | None = None
+
+
+def _ephemeral_floor() -> int:
+    """The first port a ``bind(0)`` can hand out on this host."""
+    global _EPHEMERAL_FLOOR
+    if _EPHEMERAL_FLOOR is None:
+        floor: int | None = None
         try:
-            for offset in range(count):
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.bind(("127.0.0.1", base + offset))
-                held.append(sock)
-        except OSError:
-            for sock in held:
-                sock.close()
-            continue  # occupied run; try another base
+            if sys.platform.startswith("linux"):
+                text = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text()
+                floor = int(text.split()[0])
+            elif sys.platform == "darwin":
+                floor = int(
+                    subprocess.run(
+                        ["sysctl", "-n", "net.inet.ip.portrange.first"],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=10,
+                    ).stdout.split()[0]
+                )
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            floor = None
+        _EPHEMERAL_FLOOR = floor or _LOWEST_DEFAULT_EPHEMERAL_PORT
+    return _EPHEMERAL_FLOOR
+
+
+def _hold_port_run(base: int, count: int) -> list[socket.socket] | None:
+    """Bind ``base..base+count-1`` on the wildcard address; ``None`` if taken."""
+    held: list[socket.socket] = []
+    try:
+        for offset in range(count):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("0.0.0.0", base + offset))
+            held.append(sock)
+    except (OSError, OverflowError):
         for sock in held:
             sock.close()
-        return base
+        return None
+    return held
+
+
+@contextlib.contextmanager
+def _free_port_run(count: int = 3) -> Iterator[int]:
+    """Hold a run of ``count`` consecutive UDP ports and yield its base.
+
+    The run is taken below the host's ephemeral range and every port of it
+    stays bound for the ``with`` block. Both matter (MOR-5212): the run is
+    released when the block ends and the caller rebinds it on the next loop
+    turn, and in between only a fixed-port bind can take a port of the run.
+    The old helper picked the run with ``bind(0)`` — inside the ephemeral
+    range — and released it before the recorder's bind, where the next
+    ``bind(0)`` (the mock's listeners, the recorder's own upstream sockets,
+    another xdist worker's) landed on it: ``Address already in use``.
+
+    Without a usable band (an ephemeral range reaching the privileged
+    ports) the base comes from ``bind(0)`` as before.
+    """
+    floor = _ephemeral_floor()
+    for _ in range(100):
+        if floor > 1024 + count:
+            base = random.randint(1024, floor - count)
+        else:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("0.0.0.0", 0))
+            base = probe.getsockname()[1]
+        held = _hold_port_run(base, count)
+        if held is None:
+            continue  # occupied run; try another base
+        try:
+            yield base
+        finally:
+            for sock in held:
+                sock.close()
+        return
     raise RuntimeError("no free consecutive UDP port run found")
 
 
@@ -375,41 +442,47 @@ class TestRecordSession:
     async def test_fixed_listen_ports(self, tmp_path) -> None:
         """listen_port=N binds control=N, civ=N+1, audio=N+2, and a full
         client session through the pinned ports still logs in."""
-        base = _free_port_run()
         mock = MockIcomRadio(username=_USER, password=_PASS)
-        await mock.start()
-        out = tmp_path / "fixed.jsonl"
-        recorder = IcomSessionRecorder(
-            "127.0.0.1", mock.control_port, out, listen_port=base
-        )
-        await recorder.start()
+        await mock.start()  # its ephemeral binds precede the choice of the run
         try:
-            assert recorder.control_port == base
-            assert recorder.civ_port == base + 1
-            assert recorder.audio_port == base + 2
-            radio = IcomRadio(
-                host="127.0.0.1",
-                port=recorder.control_port,
-                username=_USER,
-                password=_PASS,
-                model="IC-7610",
-            )
-            with fast_connect():
-                await radio.connect()
-            assert radio.connected
-            await radio.get_freq()
-            await radio.disconnect()
+            # The run is released here and ``start`` rebinds it on the next
+            # loop turn (``_free_port_run``).
+            with _free_port_run() as base:
+                recorder = IcomSessionRecorder(
+                    "127.0.0.1",
+                    mock.control_port,
+                    tmp_path / "fixed.jsonl",
+                    listen_port=base,
+                )
+            await recorder.start()
+            try:
+                assert recorder.control_port == base
+                assert recorder.civ_port == base + 1
+                assert recorder.audio_port == base + 2
+                radio = IcomRadio(
+                    host="127.0.0.1",
+                    port=recorder.control_port,
+                    username=_USER,
+                    password=_PASS,
+                    model="IC-7610",
+                )
+                with fast_connect():
+                    await radio.connect()
+                assert radio.connected
+                await radio.get_freq()
+                await radio.disconnect()
+            finally:
+                await recorder.stop()
         finally:
-            await recorder.stop()
             await mock.stop()
 
     async def test_fixed_upstream_ports(self, tmp_path) -> None:
         """upstream_port=N binds the CI-V upstream socket to N and the
         audio upstream to N+1; the control upstream stays ephemeral."""
-        base = _free_port_run()
-        recorder = IcomSessionRecorder(
-            "127.0.0.1", 1, tmp_path / "upstream.jsonl", upstream_port=base
-        )
+        with _free_port_run() as base:
+            recorder = IcomSessionRecorder(
+                "127.0.0.1", 1, tmp_path / "upstream.jsonl", upstream_port=base
+            )
         await recorder.start()
         try:
             assert recorder._channels["civ"].upstream_port == base

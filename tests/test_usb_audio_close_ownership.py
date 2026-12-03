@@ -345,11 +345,15 @@ async def test_inflight_retired_rx_callback_cannot_reach_new_subscriber_or_healt
     worker = threading.Thread(target=native_frame)
     worker.start()
     try:
-        await await_until(
-            submitted.is_set,
-            timeout=2.0,
-            description="native frame to reach the watchdog",
-        )
+        # Blocks the loop on purpose, exactly as the real-clock original did.
+        # The native thread only hands the frame to the old stream's loop
+        # handoff; the loop drains it on its next turn, and ``stop_rx`` below
+        # retires the old generation before its first await, so the drained
+        # frame finds it retired. A wait that yielded to the loop
+        # (``await_until``) let the loop drain the frame to ``first`` — the
+        # live subscriber at that moment — before the stop: a different
+        # scenario, and ``first == []`` failed about every other run.
+        assert submitted.wait(2)
         await driver.stop_rx()
         await driver.start_rx(second.append)
         release.set()

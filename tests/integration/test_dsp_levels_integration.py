@@ -350,9 +350,11 @@ _DELIVERY_TIMEOUT_S = 5.0
 def _observed_control(dsp_radio: IcomRadio, receiver_id: str, name: str) -> object:
     """State-store value of a receiver operator control, None if never observed."""
     try:
-        return dsp_radio.state_store.snapshot().field(
-            f"receiver.{receiver_id}.operator_controls.{name}"
-        ).value
+        return (
+            dsp_radio.state_store.snapshot()
+            .field(f"receiver.{receiver_id}.operator_controls.{name}")
+            .value
+        )
     except KeyError:
         return None
 
@@ -391,8 +393,10 @@ class TestApfTypeLevel:
         await dsp_radio.set_apf_type_level(100, receiver=RECEIVER_MAIN)
         await dsp_radio.set_apf_type_level(200, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._apf_level[RECEIVER_MAIN] == 100
-            and dsp_mock._apf_level[RECEIVER_SUB] == 200,
+            lambda: (
+                dsp_mock._apf_level[RECEIVER_MAIN] == 100
+                and dsp_mock._apf_level[RECEIVER_SUB] == 200
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving APF levels 100/200 on MAIN/SUB",
         )
@@ -483,8 +487,10 @@ class TestNrLevel:
         await dsp_radio.set_nr_level(100, receiver=RECEIVER_MAIN)
         await dsp_radio.set_nr_level(200, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._nr_level[RECEIVER_MAIN] == 100
-            and dsp_mock._nr_level[RECEIVER_SUB] == 200,
+            lambda: (
+                dsp_mock._nr_level[RECEIVER_MAIN] == 100
+                and dsp_mock._nr_level[RECEIVER_SUB] == 200
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving NR levels 100/200 on MAIN/SUB",
         )
@@ -578,8 +584,10 @@ class TestPbtInner:
         await dsp_radio.set_pbt_inner(100, receiver=RECEIVER_MAIN)
         await dsp_radio.set_pbt_inner(200, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._pbt_inner[RECEIVER_MAIN] == 100
-            and dsp_mock._pbt_inner[RECEIVER_SUB] == 200,
+            lambda: (
+                dsp_mock._pbt_inner[RECEIVER_MAIN] == 100
+                and dsp_mock._pbt_inner[RECEIVER_SUB] == 200
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving PBT Inner 100/200 on MAIN/SUB",
         )
@@ -666,8 +674,10 @@ class TestPbtOuter:
         await dsp_radio.set_pbt_outer(100, receiver=RECEIVER_MAIN)
         await dsp_radio.set_pbt_outer(200, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._pbt_outer[RECEIVER_MAIN] == 100
-            and dsp_mock._pbt_outer[RECEIVER_SUB] == 200,
+            lambda: (
+                dsp_mock._pbt_outer[RECEIVER_MAIN] == 100
+                and dsp_mock._pbt_outer[RECEIVER_SUB] == 200
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving PBT Outer 100/200 on MAIN/SUB",
         )
@@ -754,8 +764,10 @@ class TestNbLevel:
         await dsp_radio.set_nb_level(80, receiver=RECEIVER_MAIN)
         await dsp_radio.set_nb_level(160, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._nb_level[RECEIVER_MAIN] == 80
-            and dsp_mock._nb_level[RECEIVER_SUB] == 160,
+            lambda: (
+                dsp_mock._nb_level[RECEIVER_MAIN] == 80
+                and dsp_mock._nb_level[RECEIVER_SUB] == 160
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving NB levels 80/160 on MAIN/SUB",
         )
@@ -849,8 +861,10 @@ class TestDigiSelShift:
         await dsp_radio.set_digisel_shift(50, receiver=RECEIVER_MAIN)
         await dsp_radio.set_digisel_shift(210, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._digisel_shift[RECEIVER_MAIN] == 50
-            and dsp_mock._digisel_shift[RECEIVER_SUB] == 210,
+            lambda: (
+                dsp_mock._digisel_shift[RECEIVER_MAIN] == 50
+                and dsp_mock._digisel_shift[RECEIVER_SUB] == 210
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving DIGI-SEL shifts 50/210 on MAIN/SUB",
         )
@@ -938,8 +952,10 @@ class TestAgcTimeConstant:
         await dsp_radio.set_agc_time_constant(5, receiver=RECEIVER_MAIN)
         await dsp_radio.set_agc_time_constant(10, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._agc_time_constant[RECEIVER_MAIN] == 5
-            and dsp_mock._agc_time_constant[RECEIVER_SUB] == 10,
+            lambda: (
+                dsp_mock._agc_time_constant[RECEIVER_MAIN] == 5
+                and dsp_mock._agc_time_constant[RECEIVER_SUB] == 10
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving AGC time constants 5/10 on MAIN/SUB",
         )
@@ -1055,8 +1071,10 @@ class TestFilterShape:
         await dsp_radio.set_filter_shape(FilterShape.SOFT, receiver=RECEIVER_MAIN)
         await dsp_radio.set_filter_shape(FilterShape.SHARP, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._filter_shape[RECEIVER_MAIN] == int(FilterShape.SOFT)
-            and dsp_mock._filter_shape[RECEIVER_SUB] == int(FilterShape.SHARP),
+            lambda: (
+                dsp_mock._filter_shape[RECEIVER_MAIN] == int(FilterShape.SOFT)
+                and dsp_mock._filter_shape[RECEIVER_SUB] == int(FilterShape.SHARP)
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving filter shapes SOFT/SHARP on MAIN/SUB",
         )
@@ -1215,8 +1233,10 @@ class TestAfMute:
         await dsp_radio.set_af_mute(True, receiver=RECEIVER_MAIN)
         await dsp_radio.set_af_mute(False, receiver=RECEIVER_SUB)
         await await_until(
-            lambda: dsp_mock._af_mute[RECEIVER_MAIN] is True
-            and dsp_mock._af_mute[RECEIVER_SUB] is False,
+            lambda: (
+                dsp_mock._af_mute[RECEIVER_MAIN] is True
+                and dsp_mock._af_mute[RECEIVER_SUB] is False
+            ),
             timeout=_DELIVERY_TIMEOUT_S,
             description="mock receiving AF mute on/off on MAIN/SUB",
         )
