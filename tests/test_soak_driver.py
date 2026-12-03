@@ -916,180 +916,184 @@ async def test_soak_multi_session_tx_fails_when_a_session_outlives_its_channel(
 # ---------------------------------------------------------------------------
 
 
+def _set_soak_clock_at_readiness(
+    monkeypatch: pytest.MonkeyPatch, clock: VirtualClock
+) -> None:
+    """Control the operated window while socket I/O and TX timers use real time."""
+    real_wait_ready = soak_driver.SoakDriver._wait_ready
+
+    async def wait_ready(self: soak_driver.SoakDriver, timeout_s: float) -> bool:
+        ready = await real_wait_ready(self, timeout_s)
+        if ready:
+            monkeypatch.setattr(self, "_elapsed", clock)
+        return ready
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_wait_ready", wait_ready)
+
+
+@pytest.mark.timeout(90, method="thread")
 async def test_soak_deadline_completion_fails_a_sabotaged_open_round(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A first TX execution delayed past the window must still fail loudly.
-
-    The gate parks the run's first TX attempt until shutdown starts the
-    completion: with the session leak sabotaged (``detach`` a no-op) the
-    completion runs the open round as real events and the run reports
-    FAIL, not the NOT_EVALUATED the window alone would certify. The
-    first real cycle starts past the configured window.
-    """
-    from rigplane.runtime.controller_authority import ControllerAuthority
-
+    """Shutdown detects a real session leak when no TX ran in the window."""
+    config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    clock = VirtualClock()
+    _set_soak_clock_at_readiness(monkeypatch, clock)
     monkeypatch.setattr(ControllerAuthority, "detach", lambda self, ticket: None)
     monkeypatch.setattr(soak_driver, "_TX_END_MODES", ("unkey",))
     parked = asyncio.Event()
-    release = asyncio.Event()
-    cycle_started_at: list[float] = []
+    periodic_stopped = asyncio.Event()
+    cycle_starts: list[tuple[float, bool]] = []
     real_once = soak_driver.SoakDriver._tx_sessions_once
     real_cycle = soak_driver.SoakDriver._tx_sessions_cycle
 
     async def gated_once(self: soak_driver.SoakDriver) -> None:
         if not parked.is_set():
             parked.set()
-            await release.wait()
+            clock.advance(config.duration_s + 1.0)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                periodic_stopped.set()
         await real_once(self)
 
     async def recording_cycle(self: soak_driver.SoakDriver, mode: str) -> list[str]:
-        cycle_started_at.append(self._elapsed())
+        cycle_starts.append((self._elapsed(), periodic_stopped.is_set()))
         return await real_cycle(self, mode)
-
-    real_complete = soak_driver.SoakDriver._complete_open_tx_round
-
-    async def releasing_complete(self: soak_driver.SoakDriver) -> None:
-        release.set()
-        await real_complete(self)
 
     monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_once", gated_once)
     monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_cycle", recording_cycle)
-    monkeypatch.setattr(
-        soak_driver.SoakDriver, "_complete_open_tx_round", releasing_complete
-    )
-    config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
     report = await asyncio.wait_for(
         soak_driver.run_soak(config),
         timeout=90.0,
     )
-    assert parked.is_set() and release.is_set()
-    assert cycle_started_at and cycle_started_at[0] > config.duration_s
+    assert cycle_starts == [(config.duration_s + 1.0, True)]
     tx = report["criteria"]["txSessions"]
     assert tx["status"] == "FAIL", tx
     assert any("left after the cycle" in v for v in tx["violations"]), tx
     assert report["verdict"] == "FAIL"
 
 
+@pytest.mark.timeout(90, method="thread")
+@pytest.mark.parametrize(
+    "modes", [soak_driver._TX_END_MODES, ("unkey",)], ids=["partial", "certified"]
+)
 async def test_soak_deadline_completion_finishes_a_partial_round_but_leaves_a_certified_run_alone(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, modes: tuple[str, ...],
 ) -> None:
-    """The shutdown completion drains exactly the open round's remainder.
+    """Finish exactly the unrun modes after the first cycle closes the window."""
+    config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    clock = VirtualClock()
+    _set_soak_clock_at_readiness(monkeypatch, clock)
+    monkeypatch.setattr(soak_driver, "_TX_END_MODES", modes)
+    cycle_starts: list[tuple[str, float]] = []
+    real_cycle = soak_driver.SoakDriver._tx_sessions_cycle
 
-    With one of four modes done in-window the completion runs the other
-    three (4 cycles, PASS); with a one-mode round already certified
-    in-window the completion never starts (1 cycle, PASS).
-    """
-    partial = await asyncio.wait_for(
-        soak_driver.run_soak(
-            _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
-        ),
+    async def recording_cycle(self: soak_driver.SoakDriver, mode: str) -> list[str]:
+        started_at = self._elapsed()
+        problems = await real_cycle(self, mode)
+        cycle_starts.append((mode, started_at))
+        if len(cycle_starts) == 1:
+            clock.advance(config.duration_s + 1.0)
+        return problems
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_cycle", recording_cycle)
+    report = await asyncio.wait_for(
+        soak_driver.run_soak(config),
         timeout=90.0,
     )
-    tx = partial["criteria"]["txSessions"]
+    tx = report["criteria"]["txSessions"]
     assert tx["status"] == "PASS", tx
-    # One in-window cycle plus the three remaining modes past the deadline.
-    assert tx["cycles"] == 4, tx
-
-    completions: list[int] = []
-    real_complete = soak_driver.SoakDriver._complete_open_tx_round
-
-    async def counting_complete(self: soak_driver.SoakDriver) -> None:
-        completions.append(1)
-        await real_complete(self)
-
-    monkeypatch.setattr(
-        soak_driver.SoakDriver, "_complete_open_tx_round", counting_complete
-    )
-    monkeypatch.setattr(soak_driver, "_TX_END_MODES", ("unkey",))
-    certified = await asyncio.wait_for(
-        soak_driver.run_soak(
-            _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
-        ),
-        timeout=90.0,
-    )
-    tx = certified["criteria"]["txSessions"]
-    assert tx["status"] == "PASS", tx
-    assert tx["cycles"] == 1, tx
-    assert completions == []
+    assert tx["cycles"] == len(modes), tx
+    assert sorted(mode for mode, _ in cycle_starts) == sorted(modes)
+    assert [elapsed for _, elapsed in cycle_starts] == [0.0] + [
+        config.duration_s + 1.0
+    ] * (len(modes) - 1)
 
 
+@pytest.mark.timeout(10, method="thread")
 async def test_soak_shutdown_completion_is_bounded_and_records_a_failure(
     monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
 ) -> None:
-    """A stalled controller reply must not hang the run past its report.
-
-    The shutdown completion reuses the driver's 60 s shutdown bound: with
-    the completion cycle parked on a reply that never comes, the virtual
-    clock jumps past the bound and the completion still returns, recording
-    the unfinished round as a failure (the report criterion FAILs on any
-    violation, even with no finished cycle). No stack runs here: the
-    completion helper and one parked cycle are all the loop holds, so the
-    clock settles while the full-stack tests above cover the wiring.
-    """
+    """A controller that stalls on open yields a FAIL after 60 virtual seconds."""
     driver = soak_driver.SoakDriver(
         _smoke_config(tx_sessions_interval_s=100.0),
         "http://127.0.0.1:1",
         "127.0.0.1:1",
-        SimpleNamespace(),
+        SimpleNamespace(ptt_on=False),
     )
     driver._connection_state = "connected"
     entered = asyncio.Event()
     stalled = asyncio.Event()
 
-    async def stalling_once() -> None:
+    async def stalling_open(self: soak_driver._TxSessionClient) -> None:
         entered.set()
         await stalled.wait()
 
-    monkeypatch.setattr(driver, "_tx_sessions_once", stalling_once)
-    completion = asyncio.create_task(driver._complete_open_tx_round())
-    await virtual_clock.elapse(0)
-    assert entered.is_set()
-    await virtual_clock.elapse(61.0)
-    await completion
-    (violation,) = driver._tx_violations
-    assert violation.startswith("completion: "), driver._tx_violations
-    assert (
-        soak_driver.evaluate_tx_sessions(0, driver._tx_violations)["status"] == "FAIL"
-    )
+    async def periodic() -> None:
+        await stalled.wait()
+
+    monkeypatch.setattr(soak_driver._TxSessionClient, "open", stalling_open)
+    periodic_task = asyncio.create_task(periodic())
+    completion = asyncio.create_task(driver._finish_tx_at_shutdown(periodic_task))
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        assert periodic_task.cancelled()
+        await virtual_clock.elapse(59.0)
+        assert not completion.done()
+        await virtual_clock.elapse(2.0)
+        assert completion.done(), "TX completion outlived its shutdown bound"
+        completion.result()
+    finally:
+        completion.cancel()
+        periodic_task.cancel()
+        await asyncio.gather(completion, periodic_task, return_exceptions=True)
+    report = driver._build_report()
+    tx = report["criteria"]["txSessions"]
+    assert tx["status"] == "FAIL" and tx["cycles"] == 0, tx
+    (violation,) = tx["violations"]
+    assert violation.startswith("completion: "), tx
+    assert report["verdict"] == "FAIL"
 
 
+@pytest.mark.timeout(90, method="thread")
 async def test_soak_cancelling_during_deadline_completion_finishes_driver_tasks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancelling while the shutdown completion awaits a TX cycle must still
     cancel and gather the background loops: no driver-owned task survives."""
-    entered_completion = asyncio.Event()
-    never = asyncio.Event()
-    real_cycle = soak_driver.SoakDriver._tx_sessions_cycle
+    config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    clock = VirtualClock(start=config.duration_s + 1.0)
+    _set_soak_clock_at_readiness(monkeypatch, clock)
+    live_driver_tasks: set[asyncio.Task[Any]] = set()
 
     async def gated_cycle(self: soak_driver.SoakDriver, mode: str) -> list[str]:
-        if self._elapsed() < self._cfg.duration_s:
-            return await real_cycle(self, mode)
-        entered_completion.set()
-        await never.wait()
+        assert self._elapsed() > config.duration_s
+        live_driver_tasks.update(
+            task for task in asyncio.all_tasks() if task.get_name().startswith("soak-")
+        )
+        await asyncio.Event().wait()
         raise AssertionError("unreachable: the cancellation unwinds the wait")
 
     monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_cycle", gated_cycle)
-    run_task = asyncio.create_task(
-        soak_driver.run_soak(
-            _smoke_config(
-                duration_s=6.0,
-                tx_sessions_interval_s=100.0,
-                reconnect_interval_s=3600.0,
-            )
-        ),
-        name="soak-test-cancel-during-completion",
-    )
-    await entered_completion.wait()
-    run_task.cancel()
-    await asyncio.gather(run_task, return_exceptions=True)
+    run_task = asyncio.create_task(soak_driver.run_soak(config))
+    try:
+        await await_until(
+            lambda: bool(live_driver_tasks) or run_task.done(),
+            timeout=30.0,
+            description="shutdown to enter the stalled TX cycle",
+        )
+        assert not run_task.done(), "soak exited before TX completion"
+    finally:
+        run_task.cancel()
+        await asyncio.gather(run_task, return_exceptions=True)
     assert run_task.cancelled()
-    leftover = [
-        task
-        for task in asyncio.all_tasks()
-        if task.get_name().startswith("soak-") and not task.done()
-    ]
+    assert {task.get_name() for task in live_driver_tasks} >= {
+        "soak-ws-state",
+        "soak-ws-audio",
+    }
+    leftover = [task.get_name() for task in live_driver_tasks if not task.done()]
     assert leftover == []
 
 
