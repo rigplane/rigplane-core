@@ -668,12 +668,13 @@ async def release_managed_tx_before_retirement(
     radio: object, identity: object, *, eligible: bool
 ) -> AsyncIterator[None]:
     composition = getattr(radio, "_managed_tx_composition", None)
+    release_command_path = getattr(composition, "release_command_path", None)
     from rigplane.runtime.radio import _MANAGED_TX_TEARDOWN_TIMEOUT_S
 
     cancelled = None
     try:
-        if composition is not None:
-            await composition.release_command_path(
+        if callable(release_command_path):
+            await release_command_path(
                 identity, _MANAGED_TX_TEARDOWN_TIMEOUT_S, eligible=eligible
             )
     except asyncio.CancelledError as exc:
