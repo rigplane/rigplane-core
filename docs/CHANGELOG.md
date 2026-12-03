@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.0rc2] — 2026-12-03
+
+Second release candidate of 3.6.0: the code of `v3.6.0rc1` plus the LAN RX playout fix cherry-picked from main at 2f6ea6bbfb.
+
+### Fixed
+
+- LAN audio receive keeps delivering after packet loss and reordering instead of going silent while the radio keeps sending. (MOR-5193, #5076)
+
 ## [3.6.0rc1] — 2026-12-02
 
 First release candidate of 3.6.0, cut on release/3.6.x from main at 45187c1dd4.
