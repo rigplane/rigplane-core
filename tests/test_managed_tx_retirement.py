@@ -638,6 +638,84 @@ async def test_production_backend_reconnect_republishes_provider(
         await composition.shutdown(terminal)
 
 
+@virtual_clock
+async def test_rigctld_reconnect_publishes_writer_reopened_by_startup_ptt_timeout(
+    clock, tmp_path, monkeypatch
+):
+    from rigplane.runtime.managed_tx_composition import install_managed_tx_composition
+    from rigplane.runtime.managed_tx_state import ManagedTxOutcome
+
+    class Stream:
+        def __init__(self, *, timeout_ptt=False):
+            self.closed = False
+            self.timeout_ptt = timeout_ptt
+            self.writes = []
+            self.responses = asyncio.Queue()
+
+        def write(self, data):
+            self.writes.append(data)
+            reply = b"VFOA\n" if data == b"v\n" else b"RPRT 0\n"
+            if data == b"t\n":
+                reply = TimeoutError() if self.timeout_ptt else b"0\n"
+            self.responses.put_nowait(reply)
+
+        async def readline(self):
+            reply = await self.responses.get()
+            if isinstance(reply, TimeoutError):
+                raise reply
+            return reply
+
+        async def drain(self):
+            pass
+
+        async def read(self, size):
+            raise TimeoutError
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            pass
+
+    old, timed_out, reopened = Stream(), Stream(timeout_ptt=True), Stream()
+    opening = AsyncMock(
+        side_effect=[(stream, stream) for stream in (old, timed_out, reopened)]
+    )
+    monkeypatch.setattr(asyncio, "open_connection", opening)
+    radio = RigctldClientRadio(host="unused")
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    store = StateStore()
+    radio.bind_provider_generation(advance=store.begin_provider_generation)
+    await radio.connect()
+    await composition.bind_state_store(store)
+    try:
+        assert (
+            await composition.authority.ptt_down("before") is ManagedTxOutcome.ACCEPTED
+        )
+        await radio.disconnect()
+        generation = store.provider_generation
+        await radio.connect()
+        assert timed_out.closed
+        assert timed_out.writes == [b"v\n", b"t\n"]
+        assert store.provider_generation == generation + 1
+        assert radio.connected and radio._transport._writer is reopened
+        assert composition.command_path_identity is reopened
+        assert not composition.authority.provider_retiring
+        assert (
+            await composition.authority.ptt_down("after") is ManagedTxOutcome.ACCEPTED
+        )
+        assert reopened.writes[-1] == b"T 1\n"
+    finally:
+        await radio.disconnect()
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
+
+
 @pytest.mark.parametrize("kind", ["rigctld", "yaesu"])
 @virtual_clock
 async def test_operator_api_reconnect_republishes_provider(

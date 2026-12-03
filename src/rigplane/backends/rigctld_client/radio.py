@@ -846,6 +846,13 @@ class RigctldClientRadio:
         writer = getattr(self._transport, "_writer", None)
         if composition is not None and writer is not None and self.connected:
             await composition.transport_ready(writer)
+            current_writer = getattr(self._transport, "_writer", None)
+            if (
+                current_writer is not None
+                and current_writer is not writer
+                and self.connected
+            ):
+                await composition.transport_ready(current_writer)
 
     async def disconnect(self) -> None:
         async with release_managed_tx_before_retirement(
