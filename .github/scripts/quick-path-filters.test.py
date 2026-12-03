@@ -644,6 +644,9 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIsNotNone(group_matrix)
         assert legs is not None and group_matrix is not None
         self.assertEqual(
+            legs.group(1).split(), ["visual", "journey-1", "journey-2", "journey-3"]
+        )
+        self.assertEqual(
             [value.strip() for value in group_matrix.group(1).split(",")],
             legs.group(1).split(),
         )
