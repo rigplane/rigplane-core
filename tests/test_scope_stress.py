@@ -9,7 +9,6 @@ Uses mock transport and scope helpers; no real hardware.
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from typing import ClassVar, TYPE_CHECKING
 from unittest.mock import call, create_autospec
 
@@ -296,9 +295,12 @@ async def test_scope_stress_slow_consumer_queue_bounded(
         ]
         assert handler not in server._scope_handlers
     finally:
+        ws.abort()
         consumer.cancel()
-        with suppress(asyncio.CancelledError):
-            await consumer
+        await await_until(
+            consumer.done, description="scope handler cancellation settles"
+        )
+        await asyncio.gather(consumer, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -327,28 +329,46 @@ async def test_scope_stress_clean_teardown_no_lingering_tasks(
             consumer_done.set()
 
     consumer_task = asyncio.create_task(consume(radio.scope_stream()))
-    # Real event: the pump delivers queued packets into the scope buffer.
-    await await_until(
-        lambda: received,
-        description="the pump to deliver scope frames to the consumer",
-    )
-    # Bounded run: advance virtual time instead of wall-clock sleeping.
-    await virtual_clock.elapse(0.5)
-    # The stress must actually have happened: frames flowed while slow.
-    assert received
-    radio._connected = False
-    # Let the consumer observe the disconnect at its next frame boundary (or
-    # at the stream's 1 s idle poll) and exit; no raised timeout.
-    await virtual_clock.elapse(1.5)
-    assert consumer_task.done()
-    await consumer_task
-    assert consumer_done.is_set()
+    try:
+        await await_until(
+            lambda: received,
+            description="the pump to deliver scope frames to the consumer",
+        )
+        await virtual_clock.elapse(0.5)
+        assert received
+        radio._connected = False
+        await virtual_clock.elapse(1.5)
+        assert consumer_task.done()
+        await consumer_task
+        assert consumer_done.is_set()
 
-    await radio._civ_runtime.stop_pump()
-    await virtual_clock.elapse(0.15)
+        stopping = asyncio.create_task(radio._civ_runtime.stop_pump())
+        try:
+            await await_until(stopping.done, description="scope pump stops")
+            await stopping
+        finally:
+            stopping.cancel()
+        await virtual_clock.elapse(0.15)
 
-    civ_rx_task = getattr(radio, "_civ_rx_task", None)
-    assert civ_rx_task is None or civ_rx_task.done(), (
-        "CIV RX pump task should be stopped"
-    )
-    assert consumer_task.done()
+        civ_rx_task = getattr(radio, "_civ_rx_task", None)
+        assert civ_rx_task is None or civ_rx_task.done(), (
+            "CIV RX pump task should be stopped"
+        )
+        assert consumer_task.done()
+    finally:
+        radio._connected = False
+        consumer_task.cancel()
+        try:
+            await await_until(
+                consumer_task.done, description="scope consumer cancellation settles"
+            )
+            await asyncio.gather(consumer_task, return_exceptions=True)
+        finally:
+            stopping = asyncio.create_task(radio._civ_runtime.stop_pump())
+            try:
+                await await_until(
+                    stopping.done, description="scope pump cleanup completes"
+                )
+                await stopping
+            finally:
+                stopping.cancel()

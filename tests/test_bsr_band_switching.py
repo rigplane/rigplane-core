@@ -227,8 +227,14 @@ class TestSetBandBSRRecall:
         execute_task = asyncio.ensure_future(
             poller._execute(SetBand(band=3))  # noqa: SLF001
         )
-        await virtual_clock.elapse(poller._gap + 0.5)  # noqa: SLF001
-        await execute_task
+        try:
+            await virtual_clock.elapse(poller._gap + 0.5)  # noqa: SLF001
+            await await_until(execute_task.done, description="BSR recall completes")
+            await execute_task
+        finally:
+            execute_task.cancel()
+            await await_until(execute_task.done, description="BSR recall task settles")
+            await asyncio.gather(execute_task, return_exceptions=True)
 
         snapshot_after = poller._state_store.snapshot()  # noqa: SLF001
         assert snapshot_after.state_revision > snapshot_before.state_revision
@@ -266,8 +272,16 @@ class TestSetBandBSRRecall:
         execute_task = asyncio.ensure_future(
             poller._execute(SetBand(band=3))  # noqa: SLF001
         )
-        await virtual_clock.elapse(poller._gap + 0.5)  # noqa: SLF001
-        await execute_task
+        try:
+            await virtual_clock.elapse(poller._gap + 0.5)  # noqa: SLF001
+            await await_until(execute_task.done, description="BSR readback completes")
+            await execute_task
+        finally:
+            execute_task.cancel()
+            await await_until(
+                execute_task.done, description="BSR readback task settles"
+            )
+            await asyncio.gather(execute_task, return_exceptions=True)
 
         assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
         observed_at = virtual_clock()
@@ -859,15 +873,20 @@ class TestSetBandProductionComposition:
             await poller._execute_queued_entry(entry)  # noqa: SLF001
 
         consumer = asyncio.create_task(drain_one())
-        try:
-            # Completion is event-driven (queue entry → poller → CI-V pump),
-            # so no wall-clock timeout: the @pytest.mark.timeout watchdog
-            # above bounds a stuck run instead.
-            writer = await _post_json(
+        request = asyncio.create_task(
+            _post_json(
                 srv,
                 "/api/v1/commands",
                 {"id": "bsr-miss", "name": "set_band", "params": {"band": band}},
             )
+        )
+        try:
+            await await_until(
+                lambda: request.done() and consumer.done(),
+                timeout=10.0,
+                description="HTTP band command and its consumer complete",
+            )
+            writer = await request
             await consumer
             assert writer.response_status == 200
             assert writer.response_body["ok"] is True
@@ -894,13 +913,27 @@ class TestSetBandProductionComposition:
 
             await await_until(
                 _settled_on_fallback,
-                timeout=30.0,
+                timeout=5.0,
                 description="radio state settles on the fallback freq/mode",
             )
         finally:
+            request.cancel()
             consumer.cancel()
-            await asyncio.gather(consumer, return_exceptions=True)
-            await radio._force_cleanup_civ()  # noqa: SLF001
+            try:
+                await await_until(
+                    lambda: request.done() and consumer.done(),
+                    description="HTTP band command tasks settle",
+                )
+                await asyncio.gather(request, consumer, return_exceptions=True)
+            finally:
+                cleanup = asyncio.create_task(radio._force_cleanup_civ())  # noqa: SLF001
+                try:
+                    await await_until(
+                        cleanup.done, description="CI-V cleanup completes"
+                    )
+                    await cleanup
+                finally:
+                    cleanup.cancel()
 
     @pytest.mark.asyncio
     async def test_ftx1_uses_native_band_recall_not_the_profile_default(self) -> None:
