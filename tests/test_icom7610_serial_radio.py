@@ -761,6 +761,7 @@ async def test_serial_radio_ready_tracks_serial_link_health(
         step=0.05,
         description="the radio to report ready",
     )
+    assert radio.radio_ready
 
     link.ready = False
     link.healthy = False
@@ -771,6 +772,7 @@ async def test_serial_radio_ready_tracks_serial_link_health(
         step=0.05,
         description="the radio to report not ready",
     )
+    assert not radio.radio_ready
 
     link.ready = True
     link.healthy = True
@@ -781,6 +783,7 @@ async def test_serial_radio_ready_tracks_serial_link_health(
         step=0.05,
         description="the radio to report ready again",
     )
+    assert radio.radio_ready
 
     await _disconnect_driven(radio, virtual_clock)
 
@@ -4587,6 +4590,7 @@ async def test_retained_sdk_scope_resumes_after_late_serial_identity(
             step=0.01,
             description="the identity hold to report no_response",
         )
+        assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
         link.policy_answer = True
         await _elapse_until(
             virtual_clock,
@@ -4595,6 +4599,7 @@ async def test_retained_sdk_scope_resumes_after_late_serial_identity(
             step=0.01,
             description="the late answer to reconnect",
         )
+        assert radio.connected
         await _elapse_until(
             virtual_clock,
             lambda: link.scope_state[0x11],
@@ -4602,5 +4607,6 @@ async def test_retained_sdk_scope_resumes_after_late_serial_identity(
             step=0.01,
             description="the scope session to resume",
         )
+        assert link.scope_state[0x11]
     finally:
         await _disconnect_driven(radio, virtual_clock)
