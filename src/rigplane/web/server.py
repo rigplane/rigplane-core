@@ -3838,6 +3838,7 @@ class WebServer:
         """Start the HTTP/WS listener and RadioPoller (if radio is connected)."""
         from .web_startup import start_web_server  # noqa: TID251
 
+        await asyncio.to_thread(webrtc_available)
         self._stopping = False
         self.scope_hub
         self._attach_audio_session_listener()
