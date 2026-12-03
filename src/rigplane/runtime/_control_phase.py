@@ -19,6 +19,7 @@ from rigplane.core.auth import (
     parse_status_response,
 )
 from ._connection_state import RadioConnectionState
+from .managed_tx_composition import release_managed_tx_before_retirement
 from rigplane.core.exceptions import AuthenticationError, ConnectionError, TimeoutError
 from ._audio_recovery import AudioRecoveryState
 from .startup_checks import wait_for_radio_startup_ready
@@ -920,7 +921,10 @@ class ControlPhaseRuntime:
                     "action": "tearing_down_stalled_transport_for_rebuild",
                 },
             )
-            await h._force_cleanup_civ()
+            async with release_managed_tx_before_retirement(
+                h, h._civ_transport, eligible=transport_open
+            ):
+                await h._force_cleanup_civ()
             if h._civ_transport is not None:
                 # Defensive: _force_cleanup_civ normally nulls the transport.
                 # If a subclass/mock left it set, do not loop forever — bail.
@@ -1583,14 +1587,20 @@ class ControlPhaseSessionMechanism:
         process left a possibly-keyed rig with no release even attempted.
         """
         h = self._cp._host
-        await self._shutdown_supervised_tx(h)
-        if getattr(h, "_conn_state", None) is RadioConnectionState.CONNECTED:
-            # Full graceful teardown (audio/CI-V stop, generation advance,
-            # token-remove, ctrl disconnect).  This already sends token-remove,
-            # so do NOT also run the partial-claim ``release`` afterwards.
-            await self._cp.disconnect()
-            return
-        await self._cp.release()
+        transport = getattr(h, "_civ_transport", None)
+        async with release_managed_tx_before_retirement(
+            h,
+            transport,
+            eligible=getattr(transport, "_udp_transport", None) is not None,
+        ):
+            await self._shutdown_supervised_tx(h)
+            if getattr(h, "_conn_state", None) is RadioConnectionState.CONNECTED:
+                # Full graceful teardown (audio/CI-V stop, generation advance,
+                # token-remove, ctrl disconnect).  This already sends token-remove,
+                # so do NOT also run the partial-claim ``release`` afterwards.
+                await self._cp.disconnect()
+                return
+            await self._cp.release()
 
     @staticmethod
     async def _shutdown_supervised_tx(host: object) -> None:
