@@ -977,7 +977,8 @@ async def _start_web_server(
         await server._radio_poller.select_vfo_a_on_connect(
             read_only=server._config.read_only
         )
-        if server._radio_poller._profile.operating_frequency_from_03:
+        profile = getattr(server._radio, "profile", None)
+        if isinstance(profile, RadioProfile) and profile.operating_frequency_from_03:
             await _await_initial_state_acquisition(server, sweep=startup_sweep)
 
     server._server = await asyncio.start_server(
