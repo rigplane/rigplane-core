@@ -9,9 +9,10 @@ union of the legs is the unsharded selection. Node IDs without a recorded
 duration use 0.01 seconds. With missing or invalid timing data, the plugin
 warns and uses the original crc32 partition.
 
-To refresh ``pytest_durations.json``, extract the ``shard-pytest-output-*``
-artifacts from all Python legs of a single green quick run. From the repo
-root run ``uv run --no-sync python .github/scripts/update_pytest_durations.py
+To refresh ``tests/fixtures/pytest_durations.json``, extract the
+``shard-pytest-output-*`` artifacts from all Python legs of a single green quick
+run. From the repo root run
+``uv run --no-sync python .github/scripts/update_pytest_durations.py
 <artifact-dir>/shard-pytest-output-*/pytest-junit-*.xml``.
 """
 
@@ -30,7 +31,9 @@ from pathlib import Path
 import pytest
 
 _SHARD: pytest.StashKey[tuple[int, int]] = pytest.StashKey()
-_DURATIONS_PATH = Path(__file__).with_name("pytest_durations.json")
+_DURATIONS_PATH = (
+    Path(__file__).resolve().parents[2] / "tests/fixtures/pytest_durations.json"
+)
 _DEFAULT_DURATION = Decimal("0.01")
 
 

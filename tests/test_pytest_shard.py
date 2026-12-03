@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / ".github" / "scripts" / "pytest_shard.py"
+_DURATIONS_PATH = ROOT / "tests/fixtures/pytest_durations.json"
 
 _SPEC = importlib.util.spec_from_file_location("pytest_shard_ci", PLUGIN)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -183,6 +184,10 @@ def test_updater_round_trips_junit_shard_artifacts(tmp_path: Path) -> None:
     shard_one = tmp_path / "pytest-junit-1.xml"
     shard_one.write_text(
         "<testsuites><testsuite>"
+        '<testcase classname="" name="tests/test_tci_eesdr_conformance.py" '
+        'time="0.000">'
+        '<skipped type="pytest.skip" message="collection skipped" />'
+        "</testcase>"
         '<testcase classname="tests.test_other" name="test_kept" time="0.05" />'
         '<testcase classname="tests.test_other" name="test_fast" time="0.049" />'
         "</testsuite></testsuites>\n",
@@ -290,7 +295,7 @@ def test_shard_composes_with_marker_deselection(
     assert collected == 4
     assert deselected == 2
     # Balance the selected tests after pytest's own -m deselection.
-    durations = _pytest_shard.load_durations(PLUGIN.with_name("pytest_durations.json"))
+    durations = _pytest_shard.load_durations(_DURATIONS_PATH)
     assert durations is not None
     assignment = _pytest_shard.assign_shards(fast, 2, durations)
     assigned: list[str] = []

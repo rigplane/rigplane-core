@@ -1,4 +1,4 @@
-"""Rebuild pytest_durations.json from one green quick run's JUnit artifacts."""
+"""Rebuild the pytest duration baseline from one green quick run's JUnit artifacts."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-_OUTPUT = Path(__file__).with_name("pytest_durations.json")
+_OUTPUT = Path(__file__).resolve().parents[2] / "tests/fixtures/pytest_durations.json"
 _MIN_DURATION = 0.05
 
 
@@ -16,6 +16,9 @@ def read_durations(paths: list[Path]) -> dict[str, float]:
     durations: dict[str, float] = {}
     for path in paths:
         for case in ET.parse(path).iter("testcase"):
+            # Collection skips have no test item or node ID to time.
+            if case.attrib["classname"] == "" and case.find("skipped") is not None:
+                continue
             # Pytest's xunit2 classname joins the path and optional classes
             # with dots. Core uses test_*.py modules and Test* classes.
             parts = case.attrib["classname"].split(".")

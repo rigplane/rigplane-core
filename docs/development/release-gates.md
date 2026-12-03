@@ -44,7 +44,7 @@ Every pull request to `main`, before it merges. `AGENTS.md`, section "Delivery b
 
 While a pull request is a draft, the self-hosted jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests` and `quick` (`quick.yml`) and `visual` (`visual.yml`) are skipped by their `if:` conditions (`github.event.pull_request.draft == false`). They start when the pull request is marked ready for review.
 
-`quick.yml` passes no `-m` to pytest, so `addopts` in `pyproject.toml` (`-m 'not slow and not benchmark'`) deselects the `slow`-marked tests; `tests/test_ci_pytest_invocation.py: test_quick_passes_no_marker_selection` pins that. The ledger meta-tests described in [Test-quality gates](test-quality-gates.md) are ordinary files under `tests/`, so they run inside the sharded `pytest tests/` steps of `quick` (`quick-python-tests`; the crc32 shard partition keeps every test in exactly one leg, MOR-4373).
+`quick.yml` passes no `-m` to pytest, so `addopts` in `pyproject.toml` (`-m 'not slow and not benchmark'`) deselects the `slow`-marked tests. `tests/test_ci_pytest_invocation.py: test_quick_passes_no_marker_selection` pins that. The ledger meta-tests described in [Test-quality gates](test-quality-gates.md) run in the sharded `pytest tests/` steps of `quick` (`quick-python-tests`). The duration-balanced partition uses `tests/fixtures/pytest_durations.json` and falls back to crc32 if the timing data is missing or invalid. Both partitions assign each selected test to exactly one leg (MOR-5314).
 
 ## Merge queue
 
