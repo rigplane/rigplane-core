@@ -90,15 +90,19 @@ async def api(tmp_path, monkeypatch):
                             # MOR-5246: every non-readback reply stays
                             # withheld so late delivery keeps receipt order,
                             # but only read A counts toward the delivery
-                            # assertion below. Any other in-flight PTT read
-                            # in the window — e.g. the web poller's periodic
-                            # TX-state acquisition (owner None), which a real
-                            # IC-7610 / IC-7300 session also sends — lands
-                            # here too on a slow loop.
+                            # assertion below. The release's own
+                            # authoritative confirmation read
+                            # (TxSafetySupervisor READ_PTT via
+                            # ManagedRadioRuntime._host_read, recorded with
+                            # owner None) can land here too on a slow loop.
+                            # A real IC-7610 / IC-7300 session sends it the
+                            # same way through the shared Icom backend, so it
+                            # is legitimate traffic, not a duplicate from the
+                            # release path.
                             script["held"].append(response)
                             if owner is script["a_owner"]:
                                 script["a_held"] += 1
-                            return None
+                        return None
             return response
 
         monkeypatch.setattr(stack.sim, "_dispatch_civ", scripted)
