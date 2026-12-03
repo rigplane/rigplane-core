@@ -94,9 +94,27 @@ def _kill_client_audio_only(radio: object) -> object:
     return audio_t
 
 
+async def _await_rx_heartbeat(radio: Any) -> float | None:
+    """Wait for a REAL RX frame to stamp the bus heartbeat.
+
+    The first queued packet may be PLC concealment filler
+    (``concealed=True`` from ``_RxPlayoutBuffer._conceal``): subscribers
+    receive it, but ``AudioBus._on_opus_packet`` never stamps
+    ``last_rx_frame_monotonic`` for it. Reading the heartbeat right after
+    the first ``sub.get`` therefore races filler against ingress on a slow
+    loop; wait for the delivery event itself (MOR-5258).
+    """
+    await await_until(
+        lambda: radio.audio_bus.last_rx_frame_monotonic is not None,
+        timeout=_SANITY_FIRST_FRAME_S,
+        description="a real RX frame stamping the bus heartbeat",
+    )
+    return radio.audio_bus.last_rx_frame_monotonic
+
+
 async def _drive_rx_silent(radio: Any) -> float:
     session = radio.audio_session
-    heartbeat = radio.audio_bus.last_rx_frame_monotonic
+    heartbeat = await _await_rx_heartbeat(radio)
     assert heartbeat is not None, "no RX heartbeat to drive silence from"
     started = max(heartbeat, session._rx_armed_at)
     decision = ManualClock(start=started)
@@ -867,7 +885,9 @@ async def test_two_rx_silent_start_one_repair_task(
             if later_watchdog_edge:
                 # A replacement without frames gets the real liveness decision,
                 # with only its clock advanced; no socket callback runs here.
-                heartbeat = bus.last_rx_frame_monotonic
+                # The pre-death heartbeat may not have landed yet if the first
+                # queued packet was concealment filler (MOR-5258).
+                heartbeat = await _await_rx_heartbeat(radio)
                 assert heartbeat is not None
                 clock = ManualClock(start=max(heartbeat, session._rx_armed_at))
                 clock.advance(RX_LIVENESS_TIMEOUT_S)
@@ -1027,7 +1047,7 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
                 # the frames below stay real, and the real watchdog firing
                 # later sees RECOVERING with a stale heartbeat and schedules
                 # nothing new.
-                heartbeat = radio.audio_bus.last_rx_frame_monotonic
+                heartbeat = await _await_rx_heartbeat(radio)
                 assert heartbeat is not None, "no RX heartbeat before the second death"
                 decision = ManualClock(start=max(heartbeat, session._rx_armed_at))
                 decision.advance(RX_LIVENESS_TIMEOUT_S)
@@ -1204,7 +1224,7 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             the same ManualClock advance the spent-budget and two_rx_silent
             tests use. The repair execution and frame observation stay
             real; only the decision threshold is driven."""
-            heartbeat = radio.audio_bus.last_rx_frame_monotonic
+            heartbeat = await _await_rx_heartbeat(radio)
             assert heartbeat is not None, "no RX heartbeat to drive silence from"
             decision = ManualClock(start=max(heartbeat, session._rx_armed_at))
             decision.advance(RX_LIVENESS_TIMEOUT_S)
