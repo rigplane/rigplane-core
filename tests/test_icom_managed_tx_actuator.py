@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from importlib import import_module
 from unittest.mock import AsyncMock
 
 import pytest
@@ -291,18 +292,23 @@ async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
     runs on one virtual clock, so a slow loop cannot move the second unkey past
     the answer window. The past-window product path is MOR-5293's follow-up.
     """
-    from rigplane.backends import _icom_serial_base
-    from rigplane.core import civ as civ_module
-    from rigplane.runtime import _civ_rx, radio as radio_module
+    from rigplane.core.civ import PttReplyLedger
 
-    for module in (radio_module, civ_module, _civ_rx, _icom_serial_base):
+    # The legacy shim can replace a parent package's module attribute.
+    for name in (
+        "rigplane.runtime.radio",
+        "rigplane.core.civ",
+        "rigplane.runtime._civ_rx",
+        "rigplane.backends._icom_serial_base",
+    ):
+        module = import_module(name)
         virtual_clock.scope_to(monkeypatch, module)
         # Keep sleeps on the same loop clock as wait()/wait_for().
         monkeypatch.setattr(module, "asyncio", asyncio)
     link = _FakeSerialCivLink(ptt_off_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
-    radio._civ_runtime._ptt_ledger = civ_module.PttReplyLedger(
+    radio._civ_runtime._ptt_ledger = PttReplyLedger(
         clock=virtual_clock, answer_window=radio._civ_get_timeout
     )
     unkey = radio._commands.ptt_off(to_addr=radio._radio_addr)
