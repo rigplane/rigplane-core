@@ -40,8 +40,27 @@ describe('panorama pipeline drain', () => {
     const events: string[] = [];
     const { win } = drawnPage(events);
     await drainAfterFirstDraw(win, async () => { events.push('frame'); });
-    expect(events).toEqual(['finish', 'frame', 'finish']);
+    expect(events).toEqual(['frame', 'finish']);
     expect(win.__journeyGlDraws).toBe(1);
+  });
+
+  it('flushes the GPU once per drain, however many frames stability takes (MOR-5212)', async () => {
+    // Under software WebGL on a loaded runner every `finish()` is a full
+    // rasterizer stall, and the next frame's paint invalidates it anyway:
+    // the drain must wait out slow layout on rAF alone and flush once.
+    const events: string[] = [];
+    const { win, resize } = drawnPage(events);
+    let frames = 0;
+    const bounds = await drainAfterFirstDraw(win, async () => {
+      frames++;
+      events.push(`frame${frames}`);
+      if (frames === 1) resize();
+      if (frames > 4) throw new Error('geometry never settled');
+    });
+    expect(frames).toBe(2);
+    expect(bounds).toEqual({ x: 10, y: 20, width: 200, height: 50 });
+    expect(events.filter((event) => event === 'finish')).toHaveLength(1);
+    expect(events.indexOf('finish')).toBe(events.length - 1);
   });
 
   it('drains only after a draw was submitted, even when the first draw lands after several frames', async () => {
@@ -61,7 +80,7 @@ describe('panorama pipeline drain', () => {
     };
     await drainAfterFirstDraw(win, nextFrame);
     expect(events.indexOf('finish')).toBeGreaterThan(events.indexOf('draw'));
-    expect(events.filter((event) => event === 'finish')).toHaveLength(2);
+    expect(events.filter((event) => event === 'finish')).toHaveLength(1);
   });
   it('does not drain a page that never drew', async () => {
     const { win, context } = drawnPage([], 0);
