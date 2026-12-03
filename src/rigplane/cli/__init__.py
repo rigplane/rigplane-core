@@ -4814,6 +4814,7 @@ async def _cmd_web(
     import pathlib
 
     from rigplane.web.server import WebConfig, WebServer
+    from rigplane.web.transport.webrtc import webrtc_available
 
     _apply_log_level(args)
 
@@ -5044,6 +5045,9 @@ async def _cmd_web(
     loopback_hint: str | None = None
     if bridge_device is None:
         loopback_hint = _detect_loopback_hint()
+
+    # Complete the WebRTC import before any bundled listener can accept requests.
+    await asyncio.to_thread(webrtc_available)
 
     # Start rigctld if requested. MOR-1437: any bind failure (including a
     # busy port — the common orphaned-instance case) aborts startup rather

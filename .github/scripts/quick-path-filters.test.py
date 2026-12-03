@@ -634,18 +634,18 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         )
         self.assertIsNotNone(shard_matrix)
         assert shards is not None and shard_matrix is not None
-        # MOR-5174: the plain shards are followed by one fixed shard per
-        # release-validate interpreter (`1-py3.12`, `1-py3.13`).
-        entries = shard_matrix.group(1).split(",")
-        self.assertEqual(
-            [int(value) for value in entries if value.strip().isdigit()],
-            list(range(1, int(shards.group(1)) + 1)),
-        )
+        shard_count = int(shards.group(1))
+        entries = json.loads(f"[{shard_matrix.group(1)}]")
+        # The publish workflow contract pins the release interpreter legs.
+        self.assertEqual(entries[:shard_count], list(range(1, shard_count + 1)))
         group_matrix = re.search(
             r"^        group: \[([a-z0-9-, ]+)\]$", jobs["quick-frontend-e2e"], re.M
         )
         self.assertIsNotNone(group_matrix)
         assert legs is not None and group_matrix is not None
+        self.assertEqual(
+            legs.group(1).split(), ["visual", "journey-1", "journey-2", "journey-3"]
+        )
         self.assertEqual(
             [value.strip() for value in group_matrix.group(1).split(",")],
             legs.group(1).split(),
@@ -705,6 +705,51 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # rides the same PYTHONPATH as the worker diagnostics.
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
+
+    def test_relocated_guards_run_on_the_visual_leg(self) -> None:
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        body = quick.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
+        steps_block = jobs["quick-frontend-e2e"].split("\n    steps:\n", 1)[1]
+        steps = re.split(r"(?m)(?=^      - )", steps_block)[1:]
+        self.assertNotIn("'guards'", steps_block)
+
+        visual_condition = "matrix.group == 'visual'"
+        condition_pattern = r"(?m)^      (?:- |  )if: *(.*)$"
+        ftx1_run = "        run: npx playwright test --project ftx1-rit"
+        for run in (
+            "        run: npm run test:e2e:placeholder-guard",
+            "        run: npm run test:e2e:chrome-top-inset",
+            ftx1_run,
+        ):
+            matches = [step for step in steps if run in step.splitlines()]
+            self.assertEqual(len(matches), 1, run.strip())
+            (step,) = matches
+            self.assertEqual(
+                re.findall(condition_pattern, step), [visual_condition], run.strip()
+            )
+            self.assertNotRegex(
+                step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+            )
+
+        ftx1_index = next(
+            index for index, step in enumerate(steps) if ftx1_run in step.splitlines()
+        )
+        for setup in (
+            r"uses: astral-sh/setup-uv@",
+            r"run: uv python install 3\.11$",
+            r"run: uv sync --all-extras$",
+        ):
+            with self.subTest(setup=setup):
+                matches = [
+                    step
+                    for step in steps[:ftx1_index]
+                    if re.search(rf"(?m)^      (?:- |  ){setup}", step)
+                ]
+                self.assertEqual(len(matches), 1)
+                self.assertIn(
+                    re.findall(condition_pattern, matches[0]), ([], [visual_condition])
+                )
 
     def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
         # MOR-4718 (owner rule: do not store big artifacts in GitHub): the

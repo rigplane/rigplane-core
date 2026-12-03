@@ -27,6 +27,7 @@ from rigplane.audio.bus import AudioBus
 from rigplane.audio.lan_stream import AudioPacket
 from rigplane.audio.session import AudioSession, AudioSessionState
 from rigplane.core.types import AudioCodec
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 _PACKET = AudioPacket(ident=0x0080, send_seq=1, data=b"\x01\x00" * 160)
 
@@ -198,7 +199,8 @@ async def test_session_starts_idle_with_reserved_states() -> None:
     assert AudioSessionState.FAILED is not None
 
 
-async def test_subscribe_rx_starts_rx_and_delivers_frames() -> None:
+@virtual_clock
+async def test_subscribe_rx_starts_rx_and_delivers_frames(clock: VirtualClock) -> None:
     radio = LanLikeRadio()
     session = AudioSession(radio)
     sub = await session.subscribe_rx("test-consumer")
@@ -206,7 +208,14 @@ async def test_subscribe_rx_starts_rx_and_delivers_frames() -> None:
     assert radio.state == "receiving"
     assert radio.rx_callback is not None
     radio.rx_callback(_PACKET)  # type: ignore[operator]
-    assert await sub.get(timeout=1.0) == _PACKET
+    # The bus fans the injected frame out with a synchronous put_nowait, so the
+    # delivery is a real event the waiter observes — not a wall-clock bound.
+    assert (
+        await await_until(
+            lambda: sub.get_nowait(), timeout=5.0, description="rx frame delivery"
+        )
+        == _PACKET
+    )
     await sub.release()
     assert session.state is AudioSessionState.IDLE
     assert radio.state == "idle"

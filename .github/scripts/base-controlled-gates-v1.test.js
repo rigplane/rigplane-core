@@ -203,8 +203,8 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const light = ['self-hosted', 'Linux', 'light'];
   const ran = (name, labels, runner) => ({name, status: 'completed', conclusion: 'success', run_attempt: 2, runner_name: runner, labels});
   const skipped = (name, labels) => ({name, status: 'completed', conclusion: 'skipped', run_attempt: 2, runner_name: null, labels});
-  // MOR-4373: a core-only run. quick-python-tests runs in full (four legs on
-  // the X64 build pool); the frontend tier is job-level skipped, which
+  // MOR-4373: a core-only run. quick-python-tests runs in full on the X64
+  // build pool; the frontend tier is job-level skipped, which
   // collapses each matrix to exactly one bare entry named after the job id.
   // MOR-5174: shard 1 also runs once on each interpreter the release
   // validate uses, as two further legs of the same matrix.
@@ -213,7 +213,7 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
     skipped('quick-frontend', frontendPool),
     skipped('quick-frontend-e2e', frontendPool),
     ran('quick-python', pythonPool, 'nsu-build-core-1'),
-    ...[1, 2, 3, 4].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
+    ...[1, 2, 3, 4, 5, 6, 7].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
     ...['3.12', '3.13'].map((version) => ran(`quick-python-tests (1-py${version})`, pythonPool, `nsu-build-core-py${version}`)),
     ran('quick', light, 'mm-light-core-1'),
   ];
@@ -227,7 +227,6 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const visualPool = ['self-hosted', 'Linux', 'ARM64', 'queue-arm64'];
   both[2] = ran('quick-frontend-e2e (visual)', visualPool, 'mini-server-queue-core-1');
   both.splice(3, 0,
-    ran('quick-frontend-e2e (guards)', frontendPool, 'mini-server-build-core-2'),
     ran('quick-frontend-e2e (journey-1)', frontendPool, 'mini-server-build-core-3'),
     ran('quick-frontend-e2e (journey-2)', frontendPool, 'mini-server-build-core-4'),
     ran('quick-frontend-e2e (journey-3)', frontendPool, 'mini-server-build-core-5'));

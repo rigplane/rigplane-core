@@ -8,17 +8,16 @@ assertions live in ``test_replay.py``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import logging
-import random
 import socket
 import struct
-import subprocess
-import sys
-from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
+
+from rigplane_testkit.ports import UdpPorts
 
 from rigplane.core.auth import (
     build_conninfo_packet,
@@ -27,6 +26,7 @@ from rigplane.core.auth import (
     parse_status_response,
 )
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import await_until
 
 from rigplane_testkit.icom import (
     IcomSessionRecorder,
@@ -45,88 +45,84 @@ _PASS = "recorderpass9"  # 12-16 chars so the encoding span is distinctive
 _GUID_SALT = b"rigplane-testkit-guid:"
 
 
-# The first port of the ephemeral range on the suite's hosts: Linux's
-# default (macOS and Windows start higher). A host that publishes its own
-# range is read instead (``_ephemeral_floor``).
-_LOWEST_DEFAULT_EPHEMERAL_PORT = 32768
-
-_EPHEMERAL_FLOOR: int | None = None
-
-
-def _ephemeral_floor() -> int:
-    """The first port a ``bind(0)`` can hand out on this host."""
-    global _EPHEMERAL_FLOOR
-    if _EPHEMERAL_FLOOR is None:
-        floor: int | None = None
-        try:
-            if sys.platform.startswith("linux"):
-                text = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text()
-                floor = int(text.split()[0])
-            elif sys.platform == "darwin":
-                floor = int(
-                    subprocess.run(
-                        ["sysctl", "-n", "net.inet.ip.portrange.first"],
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                        timeout=10,
-                    ).stdout.split()[0]
-                )
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-            floor = None
-        _EPHEMERAL_FLOOR = floor or _LOWEST_DEFAULT_EPHEMERAL_PORT
-    return _EPHEMERAL_FLOOR
-
-
-def _hold_port_run(base: int, count: int) -> list[socket.socket] | None:
-    """Bind ``base..base+count-1`` on the wildcard address; ``None`` if taken."""
-    held: list[socket.socket] = []
+async def test_udp_reservations_stay_bound_until_endpoint_handoff(udp_ports) -> None:
+    ports = udp_ports.reserve(3)
+    assert ports == tuple(range(ports[0], ports[0] + 3))
+    loop = asyncio.get_running_loop()
+    transports = []
     try:
-        for offset in range(count):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.bind(("0.0.0.0", base + offset))
-            held.append(sock)
-    except (OSError, OverflowError):
-        for sock in held:
-            sock.close()
-        return None
-    return held
+        for port in ports:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rival:
+                with pytest.raises(OSError):
+                    rival.bind(("127.0.0.1", port))
+            transport, _ = await loop.create_datagram_endpoint(
+                asyncio.DatagramProtocol, local_addr=("127.0.0.1", port)
+            )
+            transports.append(transport)
+            assert transport.get_extra_info("sockname") == ("127.0.0.1", port)
+    finally:
+        for transport in transports:
+            transport.close()
 
 
-@contextlib.contextmanager
-def _free_port_run(count: int = 3) -> Iterator[int]:
-    """Hold a run of ``count`` consecutive UDP ports and yield its base.
+async def test_udp_reservation_handoff_preserves_connected_peer(udp_ports) -> None:
+    (peer_port,) = udp_ports.reserve()
+    (local_port,) = udp_ports.reserve()
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(
+        asyncio.DatagramProtocol,
+        local_addr=("127.0.0.1", local_port),
+        remote_addr=("127.0.0.1", peer_port),
+    )
+    try:
+        assert transport.get_extra_info("sockname") == ("127.0.0.1", local_port)
+        assert transport.get_extra_info("peername") == ("127.0.0.1", peer_port)
+    finally:
+        transport.close()
 
-    The run is taken below the host's ephemeral range and every port of it
-    stays bound for the ``with`` block. Both matter (MOR-5212): the run is
-    released when the block ends and the caller rebinds it on the next loop
-    turn, and in between only a fixed-port bind can take a port of the run.
-    The old helper picked the run with ``bind(0)`` — inside the ephemeral
-    range — and released it before the recorder's bind, where the next
-    ``bind(0)`` (the mock's listeners, the recorder's own upstream sockets,
-    another xdist worker's) landed on it: ``Address already in use``.
 
-    Without a usable band (an ephemeral range reaching the privileged
-    ports) the base comes from ``bind(0)`` as before.
-    """
-    floor = _ephemeral_floor()
-    for _ in range(100):
-        if floor > 1024 + count:
-            base = random.randint(1024, floor - count)
-        else:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-                probe.bind(("0.0.0.0", 0))
-            base = probe.getsockname()[1]
-        held = _hold_port_run(base, count)
-        if held is None:
-            continue  # occupied run; try another base
-        try:
-            yield base
-        finally:
-            for sock in held:
-                sock.close()
-        return
-    raise RuntimeError("no free consecutive UDP port run found")
+def test_unused_udp_reservations_close_without_handoff() -> None:
+    ports = UdpPorts()
+    try:
+        (port,) = ports.reserve()
+        sock = ports.pending[("127.0.0.1", port)]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rival:
+            with pytest.raises(OSError):
+                rival.bind(("127.0.0.1", port))
+        ports.close()
+        assert sock.fileno() == -1
+        assert not ports.pending
+    finally:
+        ports.close()
+
+
+def _read_rows(out: Path) -> list[dict]:
+    """Parse the recorder JSONL written so far (each row is flushed on forward)."""
+    return [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
+
+
+def _directions_and_ports_present(rows: list[dict]) -> bool:
+    """Both directions and the control + CI-V ports have been recorded."""
+    return {r["dir"] for r in rows} == {"c2r", "r2c"} and {"control", "civ"} <= {
+        r["port"] for r in rows
+    }
+
+
+def _unsolicited_timeline(rows: list[dict]) -> list[tuple[float, bytes]]:
+    """The responder's unsolicited stream for the already-recorded ``rows``."""
+    recording = Recording(
+        [
+            Record(
+                t=r["t"],
+                direction=r["dir"],
+                port=r["port"],
+                data=bytes.fromhex(r["hex"]),
+                redacted=tuple(r.get("redacted", ())),
+            )
+            for r in rows
+        ]
+    )
+    return list(ReplayResponder(recording).unsolicited())
 
 
 async def _record_session(
@@ -156,7 +152,21 @@ async def _record_session(
         assert radio.connected
         await radio.get_freq()
         await radio.get_mode()
-        await asyncio.sleep(0.2)  # let keepalives + unsolicited frames flow
+        if unsolicited:
+            # The mock emits on its own cadence; wait for the frames the
+            # timeline assertion reads instead of hoping a fixed sleep covers it.
+            await await_until(
+                lambda: len(_unsolicited_timeline(_read_rows(out))) >= 2,
+                description="two unsolicited frames land in the recording",
+            )
+        else:
+            # Handshake and query rows are recorded synchronously on forward,
+            # so they are flushed once the queries return; gate on them
+            # instead of sleeping for keepalives no assertion reads.
+            await await_until(
+                lambda: _directions_and_ports_present(_read_rows(out)),
+                description="both directions and ports appear in the recording",
+            )
         await radio.disconnect()
     finally:
         await recorder.stop()
@@ -389,40 +399,25 @@ class TestRecordSession:
 
     async def test_unsolicited_frames_on_timeline(self, tmp_path) -> None:
         _mock, rows = await _record_session(tmp_path, unsolicited=True)
-        recording = Recording(
-            [
-                Record(
-                    t=r["t"],
-                    direction=r["dir"],
-                    port=r["port"],
-                    data=bytes.fromhex(r["hex"]),
-                    redacted=tuple(r.get("redacted", ())),
-                )
-                for r in rows
-            ]
-        )
-        responder = ReplayResponder(recording)
-        timeline = list(responder.unsolicited())
+        timeline = _unsolicited_timeline(rows)
         # The mock emits one cmd-0x00 frame on open plus periodic freq reports.
         assert len(timeline) >= 2
         assert [t for t, _ in timeline] == sorted(t for t, _ in timeline)
         assert all(f[4] in (0x00, 0x03) for _, f in timeline)
 
-    async def test_fixed_listen_ports(self, tmp_path) -> None:
+    async def test_fixed_listen_ports(self, tmp_path, udp_ports) -> None:
         """listen_port=N binds control=N, civ=N+1, audio=N+2, and a full
         client session through the pinned ports still logs in."""
         mock = MockIcomRadio(username=_USER, password=_PASS)
-        await mock.start()  # its ephemeral binds precede the choice of the run
+        await mock.start()
         try:
-            # The run is released here and ``start`` rebinds it on the next
-            # loop turn (``_free_port_run``).
-            with _free_port_run() as base:
-                recorder = IcomSessionRecorder(
-                    "127.0.0.1",
-                    mock.control_port,
-                    tmp_path / "fixed.jsonl",
-                    listen_port=base,
-                )
+            base = udp_ports.reserve(3)[0]
+            recorder = IcomSessionRecorder(
+                "127.0.0.1",
+                mock.control_port,
+                tmp_path / "fixed.jsonl",
+                listen_port=base,
+            )
             await recorder.start()
             try:
                 assert recorder.control_port == base
@@ -445,13 +440,13 @@ class TestRecordSession:
         finally:
             await mock.stop()
 
-    async def test_fixed_upstream_ports(self, tmp_path) -> None:
+    async def test_fixed_upstream_ports(self, tmp_path, udp_ports) -> None:
         """upstream_port=N binds the CI-V upstream socket to N and the
         audio upstream to N+1; the control upstream stays ephemeral."""
-        with _free_port_run() as base:
-            recorder = IcomSessionRecorder(
-                "127.0.0.1", 1, tmp_path / "upstream.jsonl", upstream_port=base
-            )
+        base = udp_ports.reserve(2, host="0.0.0.0")[0]
+        recorder = IcomSessionRecorder(
+            "127.0.0.1", 1, tmp_path / "upstream.jsonl", upstream_port=base
+        )
         await recorder.start()
         try:
             assert recorder._channels["civ"].upstream_port == base
@@ -479,7 +474,10 @@ class TestRecordSession:
             client_transport.sendto(
                 b"\x00" * 0x40, ("127.0.0.1", recorder.control_port)
             )
-            await asyncio.sleep(0.1)
+            await await_until(
+                lambda: len(out.read_text().splitlines()) >= 1,
+                description="the recorder records the forwarded packet",
+            )
             rows = [json.loads(line) for line in out.read_text().splitlines()]
             assert len(rows) == 1  # recorded and forwarded, not dropped
             control = recorder._channels["control"]
@@ -550,10 +548,11 @@ class TestConninfoPortRewrite:
                 audio_local_port=45556,
             )
             client_transport.sendto(orig, ("127.0.0.1", recorder.control_port))
-            for _ in range(100):
-                if radio_proto.received:
-                    break
-                await asyncio.sleep(0.02)
+            await await_until(
+                lambda: radio_proto.received,
+                timeout=2.0,
+                description="the forwarded conninfo reaches the fake radio",
+            )
             forwarded = radio_proto.received[0]
             civ_upstream = recorder._channels["civ"].upstream_port
             audio_upstream = recorder._channels["audio"].upstream_port

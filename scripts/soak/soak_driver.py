@@ -61,6 +61,7 @@ from rigplane.web.web_startup import (
 )
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 from rigplane_testkit.icom.simulator import MockIcomRadio
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S
 
 logger = logging.getLogger("soak")
 
@@ -1216,6 +1217,14 @@ async def _start_simulator_stack(
     sim = MockIcomRadio(
         radio_addr=profile.civ_addr,
         single_owner=True,
+        # The recorded IC-7610 dead-session hold (83.4-85.9 s, MOR-3391; the
+        # standalone simulator's default), not the constructor's accelerated
+        # 0.5 s. That equals one PING_PERIOD, so a live, pinging client has
+        # no margin: one late control ping on a loaded runner let the hold
+        # expire, which retired the token, and the stack's data watchdog
+        # reconnected mid-window, under the post probe (MOR-5229; MOR-4946
+        # is the same defect in the test fixtures).
+        keepalive_hold_s=DEFAULT_KEEPALIVE_HOLD_S,
         unsolicited_civ=True,
         unsolicited_interval_s=0.1,
         enable_audio=enable_audio,
@@ -1786,6 +1795,7 @@ class SoakDriver:
         self._tx_rng = random.Random(self._tx_seed)
         self._tx_modes: list[str] = []
         self._tx_cycles = 0
+        self._tx_rounds_done = 0
         self._tx_violations: list[str] = []
         self._session: aiohttp.ClientSession | None = None
         self._ws_session: aiohttp.ClientSession | None = None
@@ -2063,9 +2073,30 @@ class SoakDriver:
                 self._tx_keyed = False
         self._tx_cycles += 1
         self._counts[f"txSessionCycles.{mode}"] += 1
+        if not self._tx_modes:
+            # The open round ran every mode once.
+            self._tx_rounds_done += 1
         for problem in problems:
             logger.warning("soak: multi-session TX (%s): %s", mode, problem)
             self._tx_violations.append(f"{mode}: {problem} (seed {self._tx_seed})")
+
+    async def _finish_tx_at_shutdown(self, periodic_task: asyncio.Task[None]) -> None:
+        """Wait for in-flight TX and finish the first round within the shutdown bound."""
+        try:
+            async with asyncio.timeout(60.0):
+                async with self._exclusive:
+                    # Stop the periodic task while it cannot start a cycle.
+                    # From here on the shutdown drain owns the TX round.
+                    periodic_task.cancel()
+                    await asyncio.gather(periodic_task, return_exceptions=True)
+                while self._tx_rounds_done == 0 and not self._skip_operator_action():
+                    await self._tx_sessions_once()
+        except asyncio.TimeoutError:
+            self._tx_violations.append(
+                "completion: multi-session TX did not finish "
+                "in the 60 s shutdown bound "
+                f"(seed {self._tx_seed})"
+            )
 
     async def _tx_sessions_cycle(self, mode: str) -> list[str]:
         problems: list[str] = []
@@ -2688,23 +2719,23 @@ class SoakDriver:
                     name="soak-metrics",
                 ),
             ]
+            tx_task = None
             if self._cfg.tx_sessions_interval_s > 0:
-                tasks.append(
-                    asyncio.create_task(
-                        self._run_periodic(
-                            "tx-sessions",
-                            self._cfg.tx_sessions_interval_s,
-                            self._tx_sessions_once,
-                        ),
-                        name="soak-tx-sessions",
-                    )
+                tx_task = asyncio.create_task(
+                    self._run_periodic(
+                        "tx-sessions",
+                        self._cfg.tx_sessions_interval_s,
+                        self._tx_sessions_once,
+                    ),
+                    name="soak-tx-sessions",
                 )
+                tasks.append(tx_task)
             reconnect_task = asyncio.create_task(
                 self._reconnect_loop(), name="soak-reconnect"
             )
+            tasks.append(reconnect_task)
             try:
                 await asyncio.sleep(max(0.0, self._cfg.duration_s - self._elapsed()))
-            finally:
                 # The reconnect loop starts no new cycles past the
                 # deadline; let an in-flight one conclude (its post probe
                 # needs the operator loops still running) before the
@@ -2719,10 +2750,9 @@ class SoakDriver:
                 except asyncio.TimeoutError:
                     reconnect_task.cancel()
                     await asyncio.gather(reconnect_task, return_exceptions=True)
-                # A multi-session TX cycle in flight ends on its own; cancelling
-                # it mid-transmission would only leave the stack to clean up.
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self._exclusive.acquire(), timeout=60.0)
+                if tx_task is not None:
+                    await self._finish_tx_at_shutdown(tx_task)
+            finally:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

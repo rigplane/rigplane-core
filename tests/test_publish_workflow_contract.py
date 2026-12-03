@@ -253,18 +253,18 @@ def test_quick_python_tests_matrix_cannot_be_narrowed_or_shadowed() -> None:
 
 def test_quick_python_tests_release_legs_exist_and_resolve(tmp_path: Path) -> None:
     """MOR-5174: one `1-py<V>` leg per validate interpreter, decoded by the resolver."""
-    job = yaml.safe_load(QUICK.read_text())["jobs"]["quick-python-tests"]
+    workflow = yaml.safe_load(QUICK.read_text())
+    job = workflow["jobs"]["quick-python-tests"]
+    shards = list(range(1, int(workflow["env"]["QUICK_PYTHON_SHARDS"]) + 1))
     interpreters = _parsed()["jobs"]["validate"]["strategy"]["matrix"]["python-version"]
     legs = [f"1-py{version}" for version in interpreters]
-    assert job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, *legs]
+    assert job["strategy"]["matrix"]["shard"] == [*shards, *legs]
     name = "Resolve the shard and the interpreter"
     resolve = next(step for step in job["steps"] if step.get("name") == name)
     env_file = tmp_path / "env"
-    # (matrix label, the lines the step must write to GITHUB_ENV), run as GitHub does
-    for leg, expected in [
-        ("3", ["SHARD=3", "UV_PYTHON=3.11"]),
-        *[(leg, ["SHARD=1", f"UV_PYTHON={leg[4:]}"]) for leg in legs],
-    ]:
+    cases = [(str(shard), shard, "3.11") for shard in shards]
+    cases.extend((f"1-py{version}", 1, version) for version in interpreters)
+    for leg, shard, version in cases:
         env_file.write_text("")
         script = resolve["run"].replace("${{ matrix.shard }}", shlex.quote(leg))
         subprocess.run(
@@ -272,7 +272,10 @@ def test_quick_python_tests_release_legs_exist_and_resolve(tmp_path: Path) -> No
             env={**os.environ, "GITHUB_ENV": str(env_file)},
             check=True,
         )
-        assert env_file.read_text().splitlines() == expected
+        assert env_file.read_text().splitlines() == [
+            f"SHARD={shard}",
+            f"UV_PYTHON={version}",
+        ]
 
 
 def _reuse_script() -> str:

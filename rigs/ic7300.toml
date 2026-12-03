@@ -608,11 +608,10 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E family: source IC-7300 Advanced Manual (11a) p.19-3 + live
-# bench 2026-08-30 (0E 13 ACKed). 0x13 = fine dF scan, absent from the old
-# code-level VALID_SCAN_TYPES frozenset this domain replaces (MOR-2007
-# ruling 4).
+# CI-V 0x0E: IC-7300 Advanced Manual (11a), p.19-3.
+# MOR-2007 bench, 2026-08-30: 0E 13 ACKed.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan" }
 
 [scan_resume]
 # CI-V 0x0E family: source IC-7300 Advanced Manual (11a) p.19-3, per the
@@ -620,6 +619,7 @@ values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
 # these two states -- not the 0xD1/0xD2 5s/10s the old code-level
 # VALID_SCAN_RESUME frozenset accepted on every radio (MOR-2007 ruling 4).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 tx_count = 1
