@@ -5,12 +5,17 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable
+from dataclasses import asdict, dataclass, fields
 import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
-import re
 import subprocess
+import sys
+from typing import Literal
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import pre_push_scope
 
 _SPEC = importlib.util.spec_from_file_location(
     "classify_quick_paths", Path(__file__).with_name("classify-quick-paths.py")
@@ -31,98 +36,70 @@ def changed_paths(repo: Path, base: str, head: str) -> list[str]:
     return [os.fsdecode(path) for path in diff.split(b"\0") if path]
 
 
-def module_reference(parts: tuple[str, ...]) -> re.Pattern[str]:
-    package = parts[:-1]
-    module = parts[-1].removesuffix(".py")
-    if module == "__init__":
-        package, module = package[:-1], package[-1]
-    dotted_package = re.escape(".".join(package))
-    module = re.escape(module)
-    return re.compile(
-        rf"\b{dotted_package}\.{module}\b"
-        rf"|\bfrom\s+{dotted_package}\s+import\s*\(?\s*"
-        rf"(?:\w+(?:\s+as\s+\w+)?\s*,\s*)*{module}\b"
-    )
+@dataclass(frozen=True)
+class ShadowReport:
+    event: str
+    changed: list[str]
+    mode: Literal["all", "mapped"]
+    reason: str
+    tests: list[str]
+    total_test_files: int
 
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2)
 
-def data_reference(path: PurePosixPath) -> re.Pattern[str]:
-    names = [path.name]
-    if path.parent.name:
-        names.append(path.parent.name)
-    literals = "|".join(re.escape(name) for name in names)
-    return re.compile(rf"(?<![\w-])(?:{literals})(?![\w-])")
-
-
-def select_tests(
-    repo: Path, changed: list[str], tests: list[str]
-) -> tuple[str, str, list[str]]:
-    selected: set[str] = set()
-    references: list[re.Pattern[str]] = []
-    for name in changed:
-        path = PurePosixPath(name)
-        parts = path.parts
+    @classmethod
+    def parse(cls, source: str) -> ShadowReport:
+        data = json.loads(source)
+        if not isinstance(data, dict) or data.keys() != {
+            field.name for field in fields(cls)
+        }:
+            raise ValueError("invalid shadow report fields")
         if (
-            name in {"pyproject.toml", "uv.lock"}
-            or parts[0] == ".github"
-            or path.name == "conftest.py"
+            data["mode"] not in ("all", "mapped")
+            or any(not isinstance(data[name], str) for name in ("event", "reason"))
+            or type(data["total_test_files"]) is not int
+            or any(
+                not isinstance(data[name], list)
+                or not all(isinstance(value, str) for value in data[name])
+                for name in ("changed", "tests")
+            )
         ):
-            return "all", name, tests
-        if parts[0] == "tests":
-            if not (path.name.startswith("test_") and path.suffix == ".py"):
-                return "all", name, tests
-            selected.add(name)
-        elif PATHS.is_documentation(name) or parts[0] == "frontend":
-            continue
-        elif (
-            len(parts) >= 4
-            and parts[:2] == ("src", "rigplane")
-            and path.suffix == ".py"
-        ):
-            references.append(module_reference(parts[1:]))
-        elif (
-            parts[0] in {"rigs", "contracts", "profiles", "data", "band-plans"}
-            or path.suffix.lower() in PATHS.DOCS_DATA_SUFFIXES
-            or name in PATHS.CORE_DOCS_TEST_INPUT_EXACT
-        ):
-            references.append(data_reference(path))
-        else:
-            return "all", name, tests
-
-    if not selected and not references:
-        return "mapped", "no-python-shards", []
-
-    mapped = []
-    for name in tests:
-        if name in selected:
-            mapped.append(name)
-        elif references:
-            source = (repo / name).read_text(encoding="utf-8", errors="replace")
-            if any(pattern.search(source) for pattern in references):
-                mapped.append(name)
-    return "mapped", "path-mapping", mapped
+            raise ValueError("invalid shadow report field values")
+        return cls(**data)
 
 
-def make_report(
-    repo: Path, paths: Iterable[str], *, event: str, pr: int, base: str, head: str
-) -> dict:
-    changed = sorted(set(paths))
-    tests = sorted(
-        path.relative_to(repo).as_posix()
-        for path in (repo / "tests").rglob("test_*.py")
-        if path.is_file() and not path.is_symlink()
+def needs_all(path: str, matches: set[str], test_files: set[str]) -> bool:
+    parts = PurePosixPath(path).parts
+    return (
+        not matches
+        or not matches.issubset(test_files)
+        or path in {"pyproject.toml", "uv.lock"}
+        or parts[0] == ".github"
+        or parts[-1] in {"__init__.py", "conftest.py", "_optional_deps.py"}
+        or (parts[0] == "tests" and matches != {path})
+        or (parts[:2] == ("src", "rigplane") and len(parts) == 3)
+        or parts[:2] == ("src", "icom_lan")
     )
-    mode, reason, selected = select_tests(repo, changed, tests)
-    return {
-        "event": event,
-        "pr": pr,
-        "base": base,
-        "head": head,
-        "changed": changed,
-        "mode": mode,
-        "reason": reason,
-        "tests": selected,
-        "total_test_files": len(tests),
-    }
+
+
+def make_report(repo: Path, paths: Iterable[str], *, event: str) -> ShadowReport:
+    changed = sorted(set(paths))
+    changes = [
+        pre_push_scope.Change("M" if (repo / path).is_file() else "D", path)
+        for path in changed
+    ]
+    matches, tests = pre_push_scope.resolve_related_tests(
+        repo, changes, include_indirect=True
+    )
+    test_files = set(tests)
+    fallback = [path for path in changed if needs_all(path, matches[path], test_files)]
+    if fallback:
+        return ShadowReport(
+            event, changed, "all", ", ".join(fallback), tests, len(tests)
+        )
+    selected = sorted({test for related in matches.values() for test in related})
+    return ShadowReport(event, changed, "mapped", "path-mapping", selected, len(tests))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -131,7 +108,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
     parser.add_argument("--event", default="pull_request")
-    parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--summary-file", type=Path)
     args = parser.parse_args(argv)
 
@@ -139,17 +115,14 @@ def main(argv: list[str] | None = None) -> int:
         args.repo,
         changed_paths(args.repo, args.base, args.head),
         event=args.event,
-        pr=args.pr,
-        base=args.base,
-        head=args.head,
     )
-    print(json.dumps(report, indent=2))
+    print(report.to_json())
     if args.summary_file:
         with args.summary_file.open("a", encoding="utf-8") as summary:
             summary.write(
                 "### Mapped-test shadow (MOR-5324)\n"
-                f"- Mode: `{report['mode']}`\n"
-                f"- Test files selected: {len(report['tests'])} of {report['total_test_files']}\n"
+                f"- Mode: `{report.mode}`\n"
+                f"- Test files selected: {len(report.tests)} of {report.total_test_files}\n"
             )
     return 0
 

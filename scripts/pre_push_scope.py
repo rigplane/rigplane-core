@@ -22,6 +22,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from types import ModuleType
 
@@ -75,24 +76,67 @@ def _needles(path: str) -> list[str]:
     return needles
 
 
-def related_tests(root: Path, changes: Sequence[Change]) -> list[str]:
-    """Changed test files, plus every test whose source mentions a changed file.
+def _reference(path: str) -> re.Pattern[str]:
+    alternatives = [re.escape(name) for name in _needles(path)]
+    if path.endswith(".py") and Path(path).name not in GENERIC_NAMES:
+        if path.startswith("src/"):
+            module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
+            package, _, name = module.rpartition(".")
+            if package:
+                name = re.escape(name)
+                relative = r"\.+(?:\w+\.)*"
+                alternatives.append(
+                    rf"\bfrom\s+(?:{re.escape(package)}|{relative}\w*)\s+import\s*\(?\s*"
+                    rf"(?:\w+(?:\s+as\s+\w+)?\s*,\s*)*{name}\b"
+                )
+                alternatives.append(rf"\bfrom\s+{relative}{name}\s+import\b")
+        elif path.startswith("tests/"):
+            alternatives.append(rf"\b{re.escape(Path(path).stem)}\b")
+    return re.compile("|".join(alternatives))
 
-    "Mentions" = the repo path, the basename, or (for src/ modules) the dotted module path.
-    A test that pins `.github/workflows/quick.yml` therefore runs when that file changes, which
-    is exactly the dependency pytest cannot see.
+
+def resolve_related_tests(
+    root: Path, changes: Sequence[Change], *, include_indirect: bool = False
+) -> tuple[dict[str, set[str]], list[str]]:
+    """Return matches per changed path and the test-file inventory.
+
+    With include_indirect, also report Python consumers outside the collected
+    test files so callers can detect dependencies the test scan cannot follow.
     """
-    needles = {n for c in changes for n in _needles(c.path)}
-    selected: set[str] = set()
-    for test in sorted((root / "tests").rglob("test_*.py")):
-        rel = test.relative_to(root).as_posix()
-        if any(c.status != "D" and c.path == rel for c in changes):
-            selected.add(rel)
+    matches: dict[str, set[str]] = {change.path: set() for change in changes}
+    references = {path: _reference(path) for path in matches}
+    live_changes = {change.path for change in changes if change.status != "D"}
+    modules = {path: ref for path, ref in references.items() if path.endswith(".py")}
+    candidates = (root / "tests").rglob("test_*.py")
+    if include_indirect and modules:
+        candidates = chain((root / "tests").rglob("*.py"), (root / "src").rglob("*.py"))
+    tests = []
+    for file in candidates:
+        if file.is_symlink() or not file.is_file():
             continue
-        text = test.read_text(encoding="utf-8", errors="replace")
-        if any(n in text for n in needles):
-            selected.add(rel)
-    return sorted(selected)
+        rel = file.relative_to(root).as_posix()
+        is_test = rel.startswith("tests/") and file.name.startswith("test_")
+        if is_test:
+            tests.append(rel)
+        relevant = references if is_test else modules
+        if not relevant:
+            continue
+        source = file.read_text(encoding="utf-8", errors="replace")
+        for path, reference in relevant.items():
+            if path == rel:
+                if is_test and rel in live_changes:
+                    matches[path].add(rel)
+            elif reference.search(source):
+                matches[path].add(rel)
+    return matches, sorted(tests)
+
+
+def related_tests(root: Path, changes: Sequence[Change]) -> list[str]:
+    """Changed test files plus tests that mention a changed path or module."""
+    if not changes:
+        return []
+    matches, _ = resolve_related_tests(root, changes)
+    return sorted({test for tests in matches.values() for test in tests})
 
 
 def _classifier() -> ModuleType:

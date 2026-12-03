@@ -127,21 +127,20 @@ jobs:
         id: shadow-mapped
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 1
         env:
           QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           QUICK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          python3 -B .github/scripts/shadow_mapped_tests.py \
+          timeout 20s python3 -B .github/scripts/shadow_mapped_tests.py \
             --repo . --base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA" \
-            --event "$GITHUB_EVENT_NAME" --pr "$PR_NUMBER" \
+            --event "$GITHUB_EVENT_NAME" \
             --summary-file "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/shadow-mapped-tests.json"
 
       - name: Upload mapped-test shadow
         if: github.event_name == 'pull_request' && steps.shadow-mapped.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 1
         uses: actions/upload-artifact@v7
         with:
           name: shadow-mapped-tests
@@ -658,7 +657,7 @@ jobs:
         # would fail collection on a clean runner before this contract runs.
         run: >-
           uv run --no-project --with pytest --with 'pyyaml>=6'
-          pytest --noconftest tests/test_workflow_hidden_artifacts.py
+          pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_shadow_mapped_tests.py
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
