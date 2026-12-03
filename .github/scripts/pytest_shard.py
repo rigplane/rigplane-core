@@ -10,10 +10,11 @@ duration use 0.01 seconds. With missing or invalid timing data, the plugin
 warns and uses the original crc32 partition.
 
 To refresh ``tests/fixtures/pytest_durations.json``, extract the
-``shard-pytest-output-*`` artifacts from all Python legs of a single green quick
-run. From the repo root run
+``shard-pytest-output-1`` through ``shard-pytest-output-6`` artifacts from a
+single green quick run. These Python 3.11 artifacts cover the full partition.
+From the repo root run
 ``uv run --no-sync python .github/scripts/update_pytest_durations.py
-<artifact-dir>/shard-pytest-output-*/pytest-junit-*.xml``.
+<artifact-dir>/shard-pytest-output-[1-6]/pytest-junit-*.xml``.
 """
 
 from __future__ import annotations

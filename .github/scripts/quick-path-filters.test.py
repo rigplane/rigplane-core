@@ -630,15 +630,15 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         body = quick.split("\njobs:\n", 1)[1]
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
         shard_matrix = re.search(
-            r"^        shard: \[([\d, ]+)\]$", jobs["quick-python-tests"], re.M
+            r"^        shard: \[(.+)\]$", jobs["quick-python-tests"], re.M
         )
         self.assertIsNotNone(shard_matrix)
         assert shards is not None and shard_matrix is not None
-        self.assertEqual(int(shards.group(1)), 6)  # MOR-5314
-        self.assertEqual(
-            [int(value) for value in shard_matrix.group(1).split(",")],
-            list(range(1, int(shards.group(1)) + 1)),
-        )
+        shard_count = int(shards.group(1))
+        self.assertEqual(shard_count, 6)  # MOR-5314
+        entries = json.loads(f"[{shard_matrix.group(1)}]")
+        # The publish workflow contract pins the release interpreter legs.
+        self.assertEqual(entries[:shard_count], list(range(1, shard_count + 1)))
         group_matrix = re.search(
             r"^        group: \[([a-z0-9-, ]+)\]$", jobs["quick-frontend-e2e"], re.M
         )
@@ -682,7 +682,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn(
             '-p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS"', tests_job
         )
-        self.assertIn("SHARD: ${{ matrix.shard }}", tests_job)
+        self.assertIn('echo "SHARD=$SHARD" >> "$GITHUB_ENV"', tests_job)
         self.assertIn("worker-diagnostics-quick-${{ matrix.shard }}", tests_job)
         # MOR-4685: the journey legs shard Playwright the same way — the
         # shard index is stripped from the leg name and every leg shifts all
