@@ -5,6 +5,15 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+// The first test's module graph is the file's own: compiled once at file
+// import, outside every test's clock (MOR-5212). The other tests reset the
+// registry and import theirs afresh.
+import { flushSync, mount, unmount } from 'svelte';
+import AmberCockpit from '../AmberCockpit.svelte';
+import AmberScope from '../AmberScope.svelte';
+import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
+import { setRadioState } from '$lib/stores/radio.svelte';
+import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
 
 const txHarness = new ManagedAppTxHarness();
 
@@ -43,8 +52,9 @@ const mocks = vi.hoisted(() => {
   let epoch = 0;
   const messageHandlers = new Set<(message: import('$lib/types/protocol').WsIncoming) => void>();
   const sessionHandlers = new Set<(value: { state: MockConnectionState; epoch: number }) => void>();
-  // A send is an event a test awaits instead of polling the clock (MOR-5212).
-  const sendWaiters = new Set<(message: Record<string, unknown>) => void>();
+  // A channel call is an event a test awaits instead of polling the clock (MOR-5212).
+  const channelWaiters = new Set<() => void>();
+  const announce = () => { for (const waiter of channelWaiters) waiter(); };
   const setState = (next: MockConnectionState) => {
     if (next === 'connected' && state !== 'connected') epoch += 1;
     state = next;
@@ -57,10 +67,11 @@ const mocks = vi.hoisted(() => {
     connect: vi.fn(() => {
       setState('connecting');
       setState('connected');
+      announce();
     }),
-    disconnect: vi.fn(() => { setState('disconnected'); }),
-    sendRaw: vi.fn((message: Record<string, unknown>) => {
-      for (const waiter of sendWaiters) waiter(message);
+    disconnect: vi.fn(() => { setState('disconnected'); announce(); }),
+    sendRaw: vi.fn((_message: Record<string, unknown>) => {
+      announce();
       return true;
     }),
     onMessage(handler: (message: import('$lib/types/protocol').WsIncoming) => void) {
@@ -84,7 +95,7 @@ const mocks = vi.hoisted(() => {
   };
   return {
     channel,
-    sendWaiters,
+    channelWaiters,
     fetchCapabilities: vi.fn(),
     startPolling: vi.fn(),
     stopPolling: vi.fn(),
@@ -142,6 +153,33 @@ vi.mock('../AmberAfScope.svelte', async (importOriginal) => {
   };
 });
 
+/**
+ * Awaits a channel event instead of polling the clock for it (MOR-5212): at
+ * once when `condition` holds already, else when the next channel call makes
+ * it hold. The waiter leaves with the test, so a body that outlives its own
+ * timeout never resumes on the next test's channel traffic.
+ */
+function channelEvent(condition: () => boolean): Promise<void> {
+  if (condition()) return Promise.resolve();
+  return new Promise((resolveEvent) => {
+    const waiter = () => {
+      if (!condition()) return;
+      mocks.channelWaiters.delete(waiter);
+      resolveEvent();
+    };
+    mocks.channelWaiters.add(waiter);
+    onTestFinished(() => { mocks.channelWaiters.delete(waiter); });
+  });
+}
+
+/** The mock channel's n-th `connect` (`disconnect`) call. */
+const channelCall = (name: 'connect' | 'disconnect', count = 1): Promise<void> =>
+  channelEvent(() => mocks.channel[name].mock.calls.length >= count);
+
+/** A sent message that `matches`. */
+const sent = (matches: (message: Record<string, unknown>) => boolean): Promise<void> =>
+  channelEvent(() => mocks.channel.sendRaw.mock.calls.some(([message]) => matches(message)));
+
 const canonicalCapabilities: Capabilities = {
   model: 'test',
   scope: true,
@@ -192,8 +230,9 @@ function hasDefaultScopeStatus(
 }
 
 describe('LCD audio-FFT demand ownership', () => {
-  it('boots canonical authority and shares only the two mounted panel leases', async () => {
-    vi.resetModules();
+  it('boots canonical authority and shares only the two mounted panel leases', async ({ signal }) => {
+    // The file's own graph, imported above, never asked for the scope channel.
+    expect(mocks.getChannel).not.toHaveBeenCalled();
     vi.clearAllMocks();
     vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
       expect(url).toBe('/api/v1/controller');
@@ -207,12 +246,17 @@ describe('LCD audio-FFT demand ownership', () => {
       disconnect() {}
     });
 
-    const { flushSync, mount, unmount } = await import('svelte');
-    const { default: AmberCockpit } = await import('../AmberCockpit.svelte');
-    const { default: AmberScope } = await import('../AmberScope.svelte');
-    const { presentationResources, runtime } = await import('$lib/runtime/frontend-runtime');
-    const { setRadioState } = await import('$lib/stores/radio.svelte');
-    const { clearCapabilities, setCapabilities } = await import('$lib/stores/capabilities.svelte');
+    // MOR-5212: a test that times out keeps running beside the next one, so a
+    // `finally` would run late, on the next test's stubs and module registry.
+    // Each step registers its undo with onTestFinished instead: they run in
+    // reverse order before the next test, and what waits on real time is
+    // either an awaited channel event, which leaves with the test, or checked
+    // against `signal` before the body goes on.
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    });
+    onTestFinished(clearCapabilities);
     const configure = vi.spyOn(presentationResources, 'configure');
     const acquire = vi.spyOn(presentationResources, 'acquire');
     const release = vi.spyOn(presentationResources, 'release');
@@ -230,148 +274,145 @@ describe('LCD audio-FFT demand ownership', () => {
       return exactUnsubscribe;
     });
     const targets = [document.createElement('div'), document.createElement('div')];
+    onTestFinished(() => { for (const target of targets) target.remove(); });
     let cockpit: ReturnType<typeof mount> | undefined;
     let scope: ReturnType<typeof mount> | undefined;
-    let cleanup: (() => void) | undefined;
 
-    try {
-      expect(presentationResources.snapshot('audio-fft')).toMatchObject({
-        available: false, selected: false, demand: 0, health: 'inactive',
+    expect(presentationResources.snapshot('audio-fft')).toMatchObject({
+      available: false, selected: false, demand: 0, health: 'inactive',
+    });
+    expect(mocks.getChannel).not.toHaveBeenCalled();
+
+    const cleanup = await runtime.bootstrap();
+    if (signal.aborted) return cleanup();
+    onTestFinished(cleanup);
+    expect(mocks.fetchCapabilities).not.toHaveBeenCalled();
+    expect(presentationResources.snapshot('hardware-scope')).toMatchObject({
+      available: false, selected: false, demand: 0, health: 'inactive',
+    });
+    expect(presentationResources.snapshot('audio-fft')).toMatchObject({
+      available: false, selected: false, demand: 0, health: 'inactive',
+    });
+    expect(presentationResources.snapshot('rx-audio')).toMatchObject({
+      available: false, selected: true, demand: 0, health: 'inactive',
+    });
+    expect(mocks.getChannel).not.toHaveBeenCalled();
+    expect(mocks.sendCommand).not.toHaveBeenCalled();
+
+    expect(setCapabilities(canonicalCapabilities)).toBe(true);
+    const audioConfigurations = configure.mock.calls.filter(
+      ([resource]) => resource === 'audio-fft',
+    );
+    expect(audioConfigurations).toHaveLength(2);
+    expect(audioConfigurations[0]?.[1]).toMatchObject({
+      available: false, selected: false,
+    });
+    expect(audioConfigurations[1]?.[1]).toMatchObject({
+      available: true, selected: true,
+    });
+    expect(presentationResources.snapshot('hardware-scope')).toMatchObject({
+      available: true, selected: true, demand: 0, health: 'inactive',
+    });
+    expect(presentationResources.snapshot('audio-fft')).toMatchObject({
+      available: true, selected: true, demand: 0, health: 'inactive',
+    });
+    expect(presentationResources.snapshot('rx-audio')).toMatchObject({
+      available: true, selected: true, demand: 0, health: 'inactive',
+    });
+    if (hasDefaultScopeStatus(runtime)) {
+      expect(runtime.defaultScopeStatus).toEqual({
+        source: 'hardware',
+        available: true,
+        resourceSelected: true,
+        demand: 0,
+        lifecycle: 'inactive',
+        transport: 'disconnected',
+        frameSeen: false,
       });
-      expect(mocks.getChannel).not.toHaveBeenCalled();
-
-      cleanup = await runtime.bootstrap();
-      expect(mocks.fetchCapabilities).not.toHaveBeenCalled();
-      expect(presentationResources.snapshot('hardware-scope')).toMatchObject({
-        available: false, selected: false, demand: 0, health: 'inactive',
-      });
-      expect(presentationResources.snapshot('audio-fft')).toMatchObject({
-        available: false, selected: false, demand: 0, health: 'inactive',
-      });
-      expect(presentationResources.snapshot('rx-audio')).toMatchObject({
-        available: false, selected: true, demand: 0, health: 'inactive',
-      });
-      expect(mocks.getChannel).not.toHaveBeenCalled();
-      expect(mocks.sendCommand).not.toHaveBeenCalled();
-
-      expect(setCapabilities(canonicalCapabilities)).toBe(true);
-      const audioConfigurations = configure.mock.calls.filter(
-        ([resource]) => resource === 'audio-fft',
-      );
-      expect(audioConfigurations).toHaveLength(2);
-      expect(audioConfigurations[0]?.[1]).toMatchObject({
-        available: false, selected: false,
-      });
-      expect(audioConfigurations[1]?.[1]).toMatchObject({
-        available: true, selected: true,
-      });
-      expect(presentationResources.snapshot('hardware-scope')).toMatchObject({
-        available: true, selected: true, demand: 0, health: 'inactive',
-      });
-      expect(presentationResources.snapshot('audio-fft')).toMatchObject({
-        available: true, selected: true, demand: 0, health: 'inactive',
-      });
-      expect(presentationResources.snapshot('rx-audio')).toMatchObject({
-        available: true, selected: true, demand: 0, health: 'inactive',
-      });
-      if (hasDefaultScopeStatus(runtime)) {
-        expect(runtime.defaultScopeStatus).toEqual({
-          source: 'hardware',
-          available: true,
-          resourceSelected: true,
-          demand: 0,
-          lifecycle: 'inactive',
-          transport: 'disconnected',
-          frameSeen: false,
-        });
-      }
-      expect(mocks.getChannel).not.toHaveBeenCalled();
-
-      expect(setRadioState(radioState(1))).toBe(true);
-      for (const target of targets) document.body.appendChild(target);
-      cockpit = mount(AmberCockpit, { target: targets[0] });
-      flushSync();
-      expect(presentationResources.snapshot('audio-fft').demand).toBe(1);
-      expect(scopeSubscribe).toHaveBeenCalledOnce();
-      expect(cockpitFrameHandler).toBeTypeOf('function');
-      expect(cockpitUnsubscribe).not.toHaveBeenCalled();
-
-      await vi.waitFor(() => expect(mocks.channel.connect).toHaveBeenCalledTimes(1));
-      const buffer = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null, viewStartHz: 14_012_345, viewEndHz: 14_098_765, pixels: new Uint8Array([3, 17, 91, 205, 254]) });
-      mocks.channel.fire(buffer);
-      flushSync();
-      const delivered = stream.latest('audio_fft:*')!.pixels!;
-      expect(delivered.buffer).toBe(buffer);
-      expect(scopeChildProbe.pushed).toHaveBeenCalledExactlyOnceWith(delivered);
-      expect(scopeChildProbe.props?.data).toBeNull();
-      expect(scopeChildProbe.props?.bandwidth).toBe(86_420);
-
-      scope = mount(AmberScope, { target: targets[1] });
-      flushSync();
-      await vi.waitFor(() => expect(mocks.channel.connect).toHaveBeenCalledTimes(1));
-      expect(presentationResources.snapshot('audio-fft').demand).toBe(2);
-      expect(mocks.getChannel).toHaveBeenCalledExactlyOnceWith('scope');
-      expect(mocks.channel.connect).toHaveBeenCalledExactlyOnceWith('/api/v1/scope');
-      expect(mocks.channel.onBinary).toHaveBeenCalledTimes(1);
-      expect(mocks.channel.onStateChange).toHaveBeenCalledTimes(1);
-      expect(mocks.channel.binaryHandlerCount()).toBe(1);
-      expect(mocks.channel.stateHandlerCount()).toBe(1);
-      expect(scopeSubscribe).toHaveBeenCalledTimes(2);
-      expect(acquire.mock.calls.map(([resource, consumer]) => [resource, consumer])).toEqual([
-        ['audio-fft', 'AmberCockpit'],
-        ['audio-fft', 'AmberScope'],
-      ]);
-      expect(presentationResources.snapshot('hardware-scope').demand).toBe(0);
-      if (hasDefaultScopeStatus(runtime)) expect(runtime.defaultScopeStatus.demand).toBe(0);
-
-      for (let revision = 2; revision < 7; revision += 1) {
-        // Prove the churn stimulus actually enters the store — a rejected
-        // state would make the no-re-acquire assertions below vacuous.
-        expect(setRadioState(radioState(revision))).toBe(true);
-        flushSync();
-      }
-      await Promise.resolve();
-      expect(acquire).toHaveBeenCalledTimes(2);
-      expect(release).not.toHaveBeenCalled();
-      expect(configure.mock.calls.filter(([resource]) => resource === 'audio-fft')).toHaveLength(2);
-      expect(mocks.getChannel).toHaveBeenCalledTimes(1);
-      expect(mocks.channel.connect).toHaveBeenCalledTimes(1);
-      expect(mocks.sendCommand).not.toHaveBeenCalled();
-
-      await unmount(cockpit);
-      cockpit = undefined;
-      expect(cockpitUnsubscribe).toHaveBeenCalledOnce();
-      expect(presentationResources.snapshot('audio-fft').demand).toBe(1);
-      expect(mocks.channel.disconnect).not.toHaveBeenCalled();
-      expect(mocks.channel.binaryHandlerCount()).toBe(1);
-      expect(mocks.channel.stateHandlerCount()).toBe(1);
-
-      await unmount(scope);
-      scope = undefined;
-      await vi.waitFor(() => expect(mocks.channel.disconnect).toHaveBeenCalledTimes(1));
-      expect(presentationResources.snapshot('audio-fft').demand).toBe(0);
-      expect(mocks.channel.binaryHandlerCount()).toBe(0);
-      expect(mocks.channel.stateHandlerCount()).toBe(0);
-      expect(release).toHaveBeenCalledTimes(2);
-
-      await cleanup();
-      const configureCountAfterCleanup = configure.mock.calls.length;
-      clearCapabilities();
-      expect(configure).toHaveBeenCalledTimes(configureCountAfterCleanup);
-      await cleanup();
-      // MOR-1409 A09b: the HTTP polling writer is gone; WS is the sole state
-      // writer, so cleanup never has polling to stop.
-      expect(mocks.stopPolling).not.toHaveBeenCalled();
-      expect(txHarness.trace()).toEqual([]);
-    } finally {
-      if (cockpit) await unmount(cockpit);
-      if (scope) await unmount(scope);
-      if (cleanup) await cleanup();
-      clearCapabilities();
-      for (const target of targets) target.remove();
-      vi.unstubAllGlobals();
-      vi.resetModules();
     }
+    expect(mocks.getChannel).not.toHaveBeenCalled();
+
+    expect(setRadioState(radioState(1))).toBe(true);
+    for (const target of targets) document.body.appendChild(target);
+    cockpit = mount(AmberCockpit, { target: targets[0] });
+    onTestFinished(() => { if (cockpit) return unmount(cockpit); });
+    flushSync();
+    expect(presentationResources.snapshot('audio-fft').demand).toBe(1);
+    expect(scopeSubscribe).toHaveBeenCalledOnce();
+    expect(cockpitFrameHandler).toBeTypeOf('function');
+    expect(cockpitUnsubscribe).not.toHaveBeenCalled();
+
+    await channelCall('connect');
+    expect(mocks.channel.connect).toHaveBeenCalledTimes(1);
+    const buffer = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null, viewStartHz: 14_012_345, viewEndHz: 14_098_765, pixels: new Uint8Array([3, 17, 91, 205, 254]) });
+    mocks.channel.fire(buffer);
+    flushSync();
+    const delivered = stream.latest('audio_fft:*')!.pixels!;
+    expect(delivered.buffer).toBe(buffer);
+    expect(scopeChildProbe.pushed).toHaveBeenCalledExactlyOnceWith(delivered);
+    expect(scopeChildProbe.props?.data).toBeNull();
+    expect(scopeChildProbe.props?.bandwidth).toBe(86_420);
+
+    scope = mount(AmberScope, { target: targets[1] });
+    onTestFinished(() => { if (scope) return unmount(scope); });
+    flushSync();
+    await channelCall('connect');
+    expect(mocks.channel.connect).toHaveBeenCalledTimes(1);
+    expect(presentationResources.snapshot('audio-fft').demand).toBe(2);
+    expect(mocks.getChannel).toHaveBeenCalledExactlyOnceWith('scope');
+    expect(mocks.channel.connect).toHaveBeenCalledExactlyOnceWith('/api/v1/scope');
+    expect(mocks.channel.onBinary).toHaveBeenCalledTimes(1);
+    expect(mocks.channel.onStateChange).toHaveBeenCalledTimes(1);
+    expect(mocks.channel.binaryHandlerCount()).toBe(1);
+    expect(mocks.channel.stateHandlerCount()).toBe(1);
+    expect(scopeSubscribe).toHaveBeenCalledTimes(2);
+    expect(acquire.mock.calls.map(([resource, consumer]) => [resource, consumer])).toEqual([
+      ['audio-fft', 'AmberCockpit'],
+      ['audio-fft', 'AmberScope'],
+    ]);
+    expect(presentationResources.snapshot('hardware-scope').demand).toBe(0);
+    if (hasDefaultScopeStatus(runtime)) expect(runtime.defaultScopeStatus.demand).toBe(0);
+
+    for (let revision = 2; revision < 7; revision += 1) {
+      // Prove the churn stimulus actually enters the store — a rejected
+      // state would make the no-re-acquire assertions below vacuous.
+      expect(setRadioState(radioState(revision))).toBe(true);
+      flushSync();
+    }
+    await Promise.resolve();
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(release).not.toHaveBeenCalled();
+    expect(configure.mock.calls.filter(([resource]) => resource === 'audio-fft')).toHaveLength(2);
+    expect(mocks.getChannel).toHaveBeenCalledTimes(1);
+    expect(mocks.channel.connect).toHaveBeenCalledTimes(1);
+    expect(mocks.sendCommand).not.toHaveBeenCalled();
+
+    await unmount(cockpit);
+    cockpit = undefined;
+    expect(cockpitUnsubscribe).toHaveBeenCalledOnce();
+    expect(presentationResources.snapshot('audio-fft').demand).toBe(1);
+    expect(mocks.channel.disconnect).not.toHaveBeenCalled();
+    expect(mocks.channel.binaryHandlerCount()).toBe(1);
+    expect(mocks.channel.stateHandlerCount()).toBe(1);
+
+    await unmount(scope);
+    scope = undefined;
+    await channelCall('disconnect');
+    expect(mocks.channel.disconnect).toHaveBeenCalledTimes(1);
+    expect(presentationResources.snapshot('audio-fft').demand).toBe(0);
+    expect(mocks.channel.binaryHandlerCount()).toBe(0);
+    expect(mocks.channel.stateHandlerCount()).toBe(0);
+    expect(release).toHaveBeenCalledTimes(2);
+
+    await cleanup();
+    const configureCountAfterCleanup = configure.mock.calls.length;
+    clearCapabilities();
+    expect(configure).toHaveBeenCalledTimes(configureCountAfterCleanup);
+    await cleanup();
+    // MOR-1409 A09b: the HTTP polling writer is gone; WS is the sole state
+    // writer, so cleanup never has polling to stop.
+    expect(mocks.stopPolling).not.toHaveBeenCalled();
+    expect(txHarness.trace()).toEqual([]);
   });
 
   it('contains no direct transport or hardware-scope fallback', () => {
@@ -519,19 +560,6 @@ describe('MOR-4604 audio_fft consumers request the recorded passband view', () =
   const isAudioFftSubscribe = (message: Record<string, unknown>) =>
     message['type'] === 'subscribe' && message['sourceId'] === 'audio_fft';
   const subscriptions = () => mocks.channel.sendRaw.mock.calls.map(([message]) => message).filter(isAudioFftSubscribe);
-
-  function sent(matches: (message: Record<string, unknown>) => boolean): Promise<void> {
-    if (mocks.channel.sendRaw.mock.calls.some(([message]) => matches(message))) return Promise.resolve();
-    return new Promise((resolveSent) => {
-      const waiter = (message: Record<string, unknown>) => {
-        if (!matches(message)) return;
-        mocks.sendWaiters.delete(waiter);
-        resolveSent();
-      };
-      mocks.sendWaiters.add(waiter);
-      onTestFinished(() => { mocks.sendWaiters.delete(waiter); });
-    });
-  }
 
   async function harness(widthOf: (element: Element) => number) {
     onTestFinished(() => {

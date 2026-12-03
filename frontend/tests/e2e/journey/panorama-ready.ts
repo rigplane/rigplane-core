@@ -214,6 +214,12 @@ export async function trackWebglContexts(page: Page): Promise<void> {
 /**
  * Waits for the mounted waterfalls' own draws and unchanged bounds across
  * an animation frame, draining their GPU work before returning coordinates.
+ * The GPU flush happens once, after stability is confirmed: flushing on
+ * every iteration stalls the pipeline per frame (MOR-5212 — under software
+ * WebGL on a loaded runner each `finish()` costs a full rasterizer stall,
+ * and the next frame's paint invalidates it anyway), while the return
+ * condition — an observed draw per visible canvas plus two consecutive
+ * frames with identical bounds — is unchanged.
  * The unit cases in panorama-ready-drain.isolated.test.ts cover late mount, resize
  * and a draw from an unrelated canvas.
  */
@@ -234,12 +240,12 @@ export async function drainAfterFirstDraw(
     const current = surfaces();
     if (current.length > 0 && current.every(({ canvas, context }) => canvas.width > 0 && canvas.height > 0
       && context !== undefined && win.__journeyGlDrawnContexts!.has(context))) {
-      for (const { context } of current) context!.finish();
       if (current.length === previous.length && current.every(({ canvas, bounds }, index) => {
         const before = previous[index]!;
         return canvas === before.canvas && bounds.x === before.bounds.x && bounds.y === before.bounds.y
           && bounds.width === before.bounds.width && bounds.height === before.bounds.height;
       })) {
+        for (const { context } of current) context!.finish();
         const { x, y, width, height } = current[0]!.bounds;
         return { x, y, width, height };
       }
