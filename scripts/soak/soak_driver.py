@@ -2071,6 +2071,31 @@ class SoakDriver:
             logger.warning("soak: multi-session TX (%s): %s", mode, problem)
             self._tx_violations.append(f"{mode}: {problem} (seed {self._tx_seed})")
 
+    async def _complete_open_tx_round(self) -> None:
+        """Finish the open multi-session TX round as real events.
+
+        MOR-5260: when the operated window ends mid-round, run the
+        round's remaining modes instead of cancelling them away, so the
+        run certifies (or fails) instead of reporting NOT_EVALUATED.
+        A run that already certified a round never reaches here: the
+        shutdown path checks ``_tx_rounds_done`` first. The drain keeps
+        the same 60 s bound style as the shutdown lock waits above: a
+        stalled controller response ends the run with a recorded
+        failure instead of hanging it past its report.
+        """
+        try:
+            await asyncio.wait_for(self._drain_open_tx_round(), timeout=60.0)
+        except asyncio.TimeoutError:
+            self._tx_violations.append(
+                "completion: the open TX round did not finish "
+                "in the 60 s shutdown bound "
+                f"(seed {self._tx_seed})"
+            )
+
+    async def _drain_open_tx_round(self) -> None:
+        while self._tx_rounds_done == 0 and not self._skip_operator_action():
+            await self._tx_sessions_once()
+
     async def _tx_sessions_cycle(self, mode: str) -> list[str]:
         problems: list[str] = []
         clients = [_TxSessionClient(self._base_url), _TxSessionClient(self._base_url)]
@@ -2725,38 +2750,40 @@ class SoakDriver:
                     await asyncio.gather(reconnect_task, return_exceptions=True)
                 # A multi-session TX cycle in flight ends on its own; cancelling
                 # it mid-transmission would only leave the stack to clean up.
-                settled = False
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self._exclusive.acquire(), timeout=60.0)
-                    settled = True
-                if (
-                    settled
-                    and self._cfg.tx_sessions_interval_s > 0
-                    and self._tx_rounds_done == 0
-                    and not self._skip_operator_action()
-                ):
-                    # MOR-5260: the operated window is wall time and a slow
-                    # ready can consume it before the scenario's first cycle
-                    # starts (its only cycle at long intervals), leaving
-                    # NOT_EVALUATED where a verdict belongs. When no full
-                    # round completed in-window, finish the open round as
-                    # real events instead of cancelling it away; a run that
-                    # already certified a round is untouched.
-                    self._exclusive.release()
-                    try:
-                        while (
-                            self._tx_rounds_done == 0
-                            and not self._skip_operator_action()
-                        ):
-                            await self._tx_sessions_once()
-                    finally:
-                        with contextlib.suppress(asyncio.TimeoutError):
-                            await asyncio.wait_for(
-                                self._exclusive.acquire(), timeout=60.0
-                            )
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                try:
+                    settled = False
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._exclusive.acquire(), timeout=60.0)
+                        settled = True
+                    if (
+                        settled
+                        and self._cfg.tx_sessions_interval_s > 0
+                        and self._tx_rounds_done == 0
+                        and not self._skip_operator_action()
+                    ):
+                        # MOR-5260: the operated window is wall time and a slow
+                        # ready can consume it before the scenario's first cycle
+                        # starts (its only cycle at long intervals), leaving
+                        # NOT_EVALUATED where a verdict belongs. When no full
+                        # round completed in-window, finish the open round as
+                        # real events instead of cancelling it away; a run that
+                        # already certified a round is untouched. The drain
+                        # keeps the same 60 s bound style as the lock waits
+                        # above: a stalled controller response ends the run
+                        # with a recorded failure instead of hanging it past
+                        # its report.
+                        self._exclusive.release()
+                        try:
+                            await self._complete_open_tx_round()
+                        finally:
+                            with contextlib.suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(
+                                    self._exclusive.acquire(), timeout=60.0
+                                )
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     def _build_report(self) -> dict[str, Any]:
         criteria = evaluate_report(self._cfg, self._samples, self._reconnects)
