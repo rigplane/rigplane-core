@@ -4113,6 +4113,11 @@ class RadioPoller:
 
             if self._profile.operating_frequency_from_03:
                 await self._radio.get_freq(receiver=receiver)
+                if (
+                    generation != self._vfo_binding_generation
+                    or provider_generation != self._provider_generation()
+                ):
+                    return
             else:
                 if not isinstance(self._radio, RelativeVfoReadbackCapable):
                     raise CommandError("provider lacks relative VFO readback")
@@ -4141,11 +4146,6 @@ class RadioPoller:
                             else FieldPath.unselected(receiver_id, "freq_mode", name)
                         )
                         apply(relative_path, value)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )

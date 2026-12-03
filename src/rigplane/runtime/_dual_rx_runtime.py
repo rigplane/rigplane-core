@@ -637,8 +637,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Other hooks run after a positive ACK and after readback I/O.
         """
         absolute = self._profile.operating_frequency_from_03
-        selection_epoch = self._vfo_selection_epoch
-        generation = self._state_store.provider_generation
+        selection_epoch = self._vfo_selection_epoch if absolute else None
+        generation = self._state_store.provider_generation if absolute else None
         role = "selected" if selected else "unselected"
         cmd_map = self._profile.command_map
         required = (
@@ -669,9 +669,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             return True
 
         async def send(
-            name: str, data: bytes = b"", *, validate: bool = False
+            wire: tuple[int, int | None, bytes],
+            data: bytes = b"",
+            *,
+            validate: bool = False,
         ) -> CivFrame | None:
-            opcode, sub, prefix = decode_wire_tuple(cmd_map.get(name))
+            opcode, sub, prefix = wire
             check_selection()
             if absolute:
                 return await self._civ_runtime._execute_civ_raw(
@@ -698,10 +701,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             )
 
         first = self._commands.get_freq(to_addr=self._radio_addr) if absolute else b""
+        selector = 0 if selected else 1
 
-        async def transaction() -> CivFrame:
+        async def transaction() -> CivFrame | None:
+            nonlocal selector
             check_selection()
-            selector = 0 if selected else 1
             if absolute:
                 response = await self._civ_runtime._execute_civ_raw(first)
                 if response is None:
@@ -709,7 +713,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 operating = parse_frequency_response(response)
                 frequencies = []
                 for index, name in enumerate(("selected", "unselected")):
-                    response = await send(f"get_{name}_freq")
+                    response = await send(
+                        decode_wire_tuple(cmd_map.get(f"get_{name}_freq"))
+                    )
                     if response is None:
                         raise CommandError("VFO frequency readback unavailable")
                     response_selector, frequency = _parse_selected_freq_response(
@@ -727,11 +733,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     )
                 selector = int((slot == "B") == selected)
             wire_role = "selected" if selector == 0 else "unselected"
+            set_wire = decode_wire_tuple(cmd_map.get(f"set_{wire_role}_freq"))
             is_current()
             try:
-                response = await send(
-                    f"set_{wire_role}_freq", bcd_encode(freq_hz), validate=True
-                )
+                response = await send(set_wire, bcd_encode(freq_hz), validate=True)
             except ConnectionError:
                 if before_set is not None:
                     before_set()
@@ -743,15 +748,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise CommandError("direct VFO frequency was not acknowledged")
             if after_ack is not None:
                 after_ack()
-            readback = await send(f"get_{wire_role}_freq")
+            readback = await send(
+                decode_wire_tuple(cmd_map.get(f"get_{wire_role}_freq"))
+            )
             if after_readback is not None:
                 after_readback()
-            if readback is None:
-                raise CommandError("direct VFO frequency readback unavailable")
             check_selection()
-            response_selector, _ = _parse_selected_freq_response(readback)
-            if response_selector != selector:
-                raise CommandError("direct VFO readback selector mismatch")
             return readback
 
         if absolute and self._commander is not None:
@@ -760,7 +762,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             readback = await transaction()
         if readback is None:
             raise CommandError("direct VFO frequency readback unavailable")
-        return int(_parse_selected_freq_response(readback)[1])
+        response_selector, observed_freq = _parse_selected_freq_response(readback)
+        if response_selector != selector:
+            raise CommandError("direct VFO readback selector mismatch")
+        return cast(int, observed_freq)
 
     async def write_relative_vfo_mode(
         self,

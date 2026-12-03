@@ -293,6 +293,49 @@ async def test_web_session_serves_the_bench_state_over_http(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_startup_selection_keeps_bench_tuple_observed_before_bind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.web.server import WebConfig, WebServer
+
+    fake = _G7250BenchFake()
+    _mount(monkeypatch, fake, [])
+    args = _build_parser().parse_args(
+        ["--model", "G7250", "--serial-port", _DEVICE, "status"]
+    )
+    radio = create_radio(await _build_backend_config(args))
+    radio._civ_get_timeout = _ANSWER_WINDOW_S
+    radio._enumerate_serial_ports_fn = lambda: []
+    web = WebServer(
+        radio, WebConfig(host="127.0.0.1", port=0, await_initial_state=True)
+    )
+
+    class BeforeBind(Exception):
+        pass
+
+    async def before_bind(*args: Any, **kwargs: Any) -> Any:
+        state = web.build_public_state()
+        assert state["main"]["freqHz"] == 7_138_000
+        assert state["main"]["mode"] == "LSB"
+        assert state["main"]["filterWidth"] == 2900
+        for key in ("main.freqHz", "main.mode", "main.filterWidth"):
+            assert state["fieldStatus"][key]["observed"] is True, key
+        assert any(
+            frame.command == 0x07 and frame.data == b"\x00" for frame in fake.commands
+        )
+        raise BeforeBind
+
+    monkeypatch.setattr(asyncio, "start_server", before_bind)
+    try:
+        await asyncio.wait_for(radio.connect(), 30)
+        with pytest.raises(BeforeBind):
+            await asyncio.wait_for(web.start(), 90)
+    finally:
+        await web.stop()
+        await radio.disconnect()
+
+
 @pytest.mark.parametrize(
     ("model", "civ_addr", "model_id"),
     [

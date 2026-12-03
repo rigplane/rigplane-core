@@ -1460,6 +1460,7 @@ class CivRuntime:
         pre_wire_only: bool = False,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response (public API)."""
+        wire_options: dict[str, Any] = {"pre_wire_only": True} if pre_wire_only else {}
         return await self._send_civ_raw(
             civ_frame,
             priority=priority,
@@ -1470,7 +1471,7 @@ class CivRuntime:
             reply_timeout=reply_timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
-            pre_wire_only=pre_wire_only,
+            **wire_options,
         )
 
     async def _send_civ_frame_now(
@@ -5048,11 +5049,14 @@ class CivRuntime:
         self._ensure_civ_runtime()
 
         async def dispatch() -> CivFrame | None:
+            wire_options: dict[str, Any] = (
+                {"pre_wire_only": True} if pre_wire_only else {}
+            )
             return await self._execute_civ_raw(
                 civ_frame,
                 wait_response=wait_response,
                 is_current=is_current,
-                pre_wire_only=pre_wire_only,
+                **wire_options,
                 reply_timeout=reply_timeout,
             )
 
