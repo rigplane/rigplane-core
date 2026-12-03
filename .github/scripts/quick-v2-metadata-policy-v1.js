@@ -177,8 +177,11 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // `quick-python-tests (1)`..`(7)` beside quick-python and
 // `quick-frontend-e2e (visual|journey-N)` beside quick-frontend
 // (MOR-4685: the journey leg is itself QUICK_JOURNEY_SHARDS
-// `playwright --shard=i/n` legs). A
-// matrix job whose job-level `if` is false collapses to exactly ONE entry
+// `playwright --shard=i/n` legs). MOR-5174: the python tier also carries
+// shard 1 once on each interpreter the release validate uses, as the
+// `quick-python-tests (1-py3.12)` and `(1-py3.13)` legs of the same matrix
+// (the version is inside the one matrix key, preserving plain shard names).
+// A matrix job whose job-level `if` is false collapses to exactly ONE entry
 // named after the job id (verified on Pro's skipped pytest matrix), so each
 // tier's topology is valid either as its full leg set or as that single
 // skipped entry. The frontend tier is required exactly by the frontend route
@@ -213,6 +216,8 @@ const PYTHON_TEST_LEGS = Object.freeze([
   'quick-python-tests (5)',
   'quick-python-tests (6)',
   'quick-python-tests (7)',
+  'quick-python-tests (1-py3.12)',
+  'quick-python-tests (1-py3.13)',
 ]);
 const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
