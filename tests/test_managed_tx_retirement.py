@@ -458,7 +458,7 @@ class RigctldWire(Path):
         return decode(["0" if command == "t" else "VFOA"])
 
 
-async def production_backend(tmp_path, kind):
+async def production_backend(tmp_path, kind, *, preconnected=False):
     from rigplane.cli import _ManagedTxRadioSession
     from rigplane.runtime.managed_tx_composition import install_managed_tx_composition
 
@@ -497,10 +497,40 @@ async def production_backend(tmp_path, kind):
         path.query = query
         path.write = write
         path.close = close
+    if preconnected:
+        await radio.connect()
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
     await _ManagedTxRadioSession(radio, composition).__aenter__()
     return radio, path, composition, events
+
+
+@virtual_clock
+async def test_preconnected_yaesu_session_passes_startup_currency_check(
+    clock, tmp_path
+):
+    from rigplane.cli import _ManagedTxRadioSession
+
+    radio, path, composition, events = await production_backend(
+        tmp_path, "yaesu", preconnected=True
+    )
+    try:
+        store = StateStore()
+        await composition.bind_state_store(store)
+        composition.validate_state_store(store)
+        identity = composition.command_path_identity
+        await _ManagedTxRadioSession(radio, composition).__aenter__()
+        assert composition.command_path_identity is identity
+        await composition.authority.ptt_down("operator")
+        assert events[-1] == "on"
+        await radio.disconnect()
+        assert events.index("on") < events.index("off") < events.index("close")
+        assert not composition.authority.snapshot_nowait().state.release_required
+    finally:
+        await radio.disconnect()
+        terminal = asyncio.Event()
+        terminal.set()
+        await composition.shutdown(terminal)
 
 
 @pytest.mark.parametrize("kind", ["rigctld", "yaesu", "yaesu-recovered"])
