@@ -983,7 +983,8 @@ async def test_soak_deadline_completion_fails_a_sabotaged_open_round(
     "modes", [soak_driver._TX_END_MODES, ("unkey",)], ids=["partial", "certified"]
 )
 async def test_soak_deadline_completion_finishes_a_partial_round_but_leaves_a_certified_run_alone(
-    monkeypatch: pytest.MonkeyPatch, modes: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+    modes: tuple[str, ...],
 ) -> None:
     """Finish exactly the unrun modes after the first cycle closes the window."""
     config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
