@@ -767,7 +767,9 @@ def test_frequency_policy_and_queries_are_profile_data(model):
 
 
 def test_runtime_constructor_needs_no_profile():
-    CivRuntime(SimpleNamespace())
+    host = SimpleNamespace()
+    runtime = CivRuntime(host)
+    assert runtime._host is host
 
 
 def test_decoder_separates_absolute_frequencies_from_shared_mode(normalized_store):
@@ -806,7 +808,7 @@ async def test_direct_writes_keep_slot_identity_and_shared_mode(
         await radio.send_civ(0x25, data=b"\x01" + bcd_encode(14_200_000))
         await poller._execute(SelectVfo(selected))
         assert radio.state_store.field(_MODE).value == "LSB"
-        fake.commands.clear()
+        sent_before = len(fake.commands)
         observed = await radio.write_relative_vfo_frequency(
             7_250_000, selected=target == selected
         )
@@ -814,10 +816,11 @@ async def test_direct_writes_keep_slot_identity_and_shared_mode(
         assert await radio.get_vfo_slot() == selected
         assert radio.state_store.field(_A if target == "A" else _B).value == observed
         assert radio.state_store.field(_MODE).value == "LSB"
-        writes = [f for f in fake.commands if f.command == 0x25 and len(f.data) == 6]
+        commands = fake.commands[sent_before:]
+        writes = [f for f in commands if f.command == 0x25 and len(f.data) == 6]
         assert len(writes) == 1
         assert writes[0].data == bytes([target == "B"]) + bcd_encode(observed)
-        assert not any(f.command in (0x05, 0x07) for f in fake.commands)
+        assert not any(f.command in (0x05, 0x07) for f in commands)
         state = await _http_state(*_addr(web))
         assert state["main"]["activeSlot"] == selected
         assert state["main"]["mode"] == "LSB"
@@ -863,11 +866,12 @@ async def test_frequency_set_checks_fences_at_wire_dispatch(monkeypatch, fence):
             return await send(command, sub, data=data, **kwargs)
 
         monkeypatch.setattr(radio, "send_civ", move_before_set)
-        fake.commands.clear()
+        sent_before = len(fake.commands)
         with pytest.raises(StaleBeforeWireError):
             await radio.set_freq(7_250_000)
-        assert not any(f.command == 0x25 and len(f.data) == 6 for f in fake.commands)
-        assert not any(f.command == 0x05 for f in fake.commands)
+        commands = fake.commands[sent_before:]
+        assert not any(f.command == 0x25 and len(f.data) == 6 for f in commands)
+        assert not any(f.command == 0x05 for f in commands)
 
 
 @pytest.mark.asyncio
@@ -879,8 +883,9 @@ async def test_unknown_frequency_target_refuses_without_writing(
         poller.reset_vfo_session()
         if contradiction:
             fake._frequency_hz = 10_000_000
-        fake.commands.clear()
+        sent_before = len(fake.commands)
         with pytest.raises(CommandError, match="selection is unknown"):
             await radio.set_freq(7_250_000)
-        assert not any(f.command == 0x25 and len(f.data) == 6 for f in fake.commands)
-        assert not any(f.command == 0x05 for f in fake.commands)
+        commands = fake.commands[sent_before:]
+        assert not any(f.command == 0x25 and len(f.data) == 6 for f in commands)
+        assert not any(f.command == 0x05 for f in commands)
