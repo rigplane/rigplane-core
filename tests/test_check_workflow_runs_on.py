@@ -57,7 +57,7 @@ def test_rejects_ubuntu_latest(tmp_path: Path) -> None:
     assert "ubuntu-latest" in result.stdout or "GitHub-hosted" in result.stdout
 
 
-def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
+def test_rejects_light_pool_without_linux(tmp_path: Path) -> None:
     write_workflow(
         tmp_path,
         "legacy.yml",
@@ -66,7 +66,7 @@ def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
         on: push
         jobs:
           gate:
-            runs-on: [self-hosted, linux, light]
+            runs-on: [self-hosted, light]
             steps:
               - run: echo no
         """,
@@ -76,16 +76,19 @@ def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
     assert "not an approved pool" in result.stdout
 
 
-def test_accepts_approved_light_pool(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "labels", ["Linux, light", "Linux, ARM64, light", "linux, light"]
+)
+def test_accepts_approved_light_pool(tmp_path: Path, labels: str) -> None:
     write_workflow(
         tmp_path,
         "ok.yml",
-        """
+        f"""
         name: ok
         on: push
         jobs:
           gate:
-            runs-on: [self-hosted, Linux, ARM64, light]
+            runs-on: [self-hosted, {labels}]
             steps:
               - run: echo yes
         """,
@@ -99,6 +102,7 @@ def test_accepts_approved_light_pool(tmp_path: Path) -> None:
     [
         "runs-on: [self-hosted, linux, arm64, light]",
         "runs-on: [SELF-HOSTED, LiNuX, ArM64, light]",
+        "runs-on: [SELF-HOSTED, LiNuX, light]",
         "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, arm64, heavy]",
         "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, Linux, ARM64, heavy]",
     ],
@@ -129,6 +133,7 @@ def test_accepts_scheme_pools(tmp_path: Path, runs_on: str) -> None:
         "runs-on:\n  group: rigplane-ci\n"
         "  labels: [self-hosted, linux, arm64, heavy, docker]",
         "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, arm64, light]",
+        "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, light]",
     ],
 )
 def test_rejects_unverified_scheme_destinations(tmp_path: Path, runs_on: str) -> None:

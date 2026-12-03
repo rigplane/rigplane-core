@@ -6,10 +6,11 @@ import type { ScopeGranted, ScopeSubscription } from '../../../src/lib/runtime/s
 import type { RadioIntent } from '../../../src/lib/runtime/commands/radio-intents';
 import type { WsCommand } from '../../../src/lib/types/protocol';
 import { installSampler, stopSampler, expectPassbandProbeReady, readPassbandDiagnostics } from './panorama-passband-probe';
-import { awaitRenderPipeline, clickPanorama, expectPanoramaFrequency, installPanoramaWorkProbe, observePanorama, openPanorama } from './panorama-ready';
+import { awaitRenderPipeline, clickPanorama, expectPanoramaFrequency, installPanoramaWorkProbe, observePanorama, openPanorama, staticAxisRedraws } from './panorama-ready';
 import { journeyPort, startJourneyServer } from './server-process';
 import { parseScopeWriteReceipt } from './panorama-receipt';
 import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
+import { tuningBurstProblems } from './tuning-burst';
 
 // The tune command's parameters as the producer declares them.
 type SetFreqParams = Extract<RadioIntent, { name: 'set_freq' }>['params'];
@@ -195,7 +196,9 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         const report = { model, before, quietStart, quietEnd, idleStart, idleEnd, sent, grants, frames,
           writes: await writes(), commands, errors };
         await writeFile(info.outputPath('measurement.json'), JSON.stringify(report, null, 2));
-        console.log(JSON.stringify({ model, before, quietStart, quietEnd, idleStart, idleEnd, errors }));
+        console.log(JSON.stringify({ model, before, quietStart, quietEnd, idleStart, idleEnd, errors },
+          // The attribution log stays in measurement.json; the console gets the counters.
+          (_key, value: unknown) => _key === 'events' ? undefined : value));
         expect.soft(quietEnd.subscriptions - quietStart.subscriptions).toBe(0);
         expect.soft(before.work.draw).toBeGreaterThan(0);
         expect.soft(sent.every(request => 'follow' in request.view)).toBe(true);
@@ -205,7 +208,23 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         expect.soft(commands.slice(quietStart.commands).filter(command => command.name === 'set_freq')).toHaveLength(0);
         expect.soft(quietEnd.subscriptions - before.subscriptions).toBeLessThanOrEqual(8);
         expect.soft(quietEnd.work.texture - quietStart.work.texture).toBe(0);
-        expect.soft(quietEnd.work.static - quietStart.work.static).toBe(0);
+        // MOR-5192: an idle page repaints no cached text. The one legitimate
+        // cause inside the quiet window is the product's own reaction to a
+        // frame gap past SCOPE_FRAME_SILENCE_MS (500 ms, common on a starved
+        // runner): it suspends the passband tuple as `frame-unavailable` and
+        // restores it on the next frame, and each transition changes a static
+        // key of the spectrum renderer (tuneHz / passbandHz /
+        // showTuneIndicator), i.e. repaints the frequency axis once. Every
+        // paint is attributed to a recorded transition (the probe logs both in
+        // execution order): none may be unexplained, and the total must be
+        // exactly one axis redraw per suspension and per restore — a redraw
+        // for any other reason (a stray retune, a resize, a stale tuple) still
+        // fails here as it did when the expected value was a bare 0.
+        const quietRedraws = staticAxisRedraws(quietStart.work, quietEnd.work);
+        expect.soft(quietRedraws.unexplained, `static-axis redraws no data-passband-state suspension or restore explains `
+          + `(${quietRedraws.summary}): ${JSON.stringify(quietRedraws.unexplained)}`).toEqual([]);
+        expect.soft(quietEnd.work.static - quietStart.work.static,
+          `paints must equal what the recorded suspensions explain (${quietRedraws.summary})`).toBe(quietRedraws.explained);
         expect.soft(quietEnd.work.raf - quietStart.work.raf).toBeLessThanOrEqual(3 * (quietEnd.frames - quietStart.frames) + 8);
         expect.soft(idleEnd.raf - idleStart.raf).toBeLessThanOrEqual(4);
         expect.soft(idleEnd.draw - idleStart.draw).toBe(0);
@@ -271,6 +290,8 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
         .map(command => (command.params as SetFreqParams).freq);
       await expect.poll(() => clickTunes().length, { timeout: 10_000 }).toBe(3);
       await expect.poll(radioState, { timeout: 10_000 }).toMatchObject({ main: { freqHz: clickTunes().at(-1) } });
+      // Captured before the arrows: clickTunes() lists every set_freq, the arrow writes included.
+      const clickedHz = clickTunes().at(-1)!;
       const sentBefore = state.sent;
       const commandsBeforeArrows = wsCommands.length;
       // The 150 ms input cadence must overlap delayed readbacks.
@@ -280,11 +301,19 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       const arrowSteps = () => wsCommands.slice(commandsBeforeArrows)
         .filter(command => command.name === 'set_freq')
         .map(command => (command.params as SetFreqParams).freq);
-      await expect.poll(() => arrowSteps().length, { timeout: 15_000 }).toBe(12);
-      const steps = arrowSteps();
-      for (let i = 1; i < steps.length; i++) expect(steps[i]! - steps[i - 1]!).toBe(1_000);
-      await expect.poll(radioState).toMatchObject({ main: { freqHz: steps.at(-1) } });
-      await expectPanoramaFrequency(page, steps.at(-1)!);
+      // MOR-5192: assert the accumulator's contract, not its write count. A
+      // key that arrives before the paced flush coalesces into the next write
+      // (tuning-accumulator.ts scheduleFlush), so on a starved host 12 presses
+      // left as few as 11 writes (CI run 46901856593 sent 14.277, 14.279,
+      // 14.280 … 14.288 MHz: steps 2 and 3 as one write) while the radio
+      // still landed on clicked + 12 kHz. The proof is the contract: every
+      // write steps up by a positive whole multiple of the 1 kHz tuning step,
+      // the steps sum to exactly +12 kHz from the clicked frequency, the last
+      // write is clicked + 12 kHz, and 12 presses never leave more than 12
+      // writes. A lost step (sum < 12 kHz) or a stray one still fails.
+      await expect.poll(radioState, { timeout: 15_000 }).toMatchObject({ main: { freqHz: clickedHz + 12_000 } });
+      expect(tuningBurstProblems(arrowSteps(), clickedHz), 'tuning accumulator contract').toEqual([]);
+      await expectPanoramaFrequency(page, clickedHz + 12_000);
       await expect(marker).toBeVisible();
       expect(state.sent - sentBefore).toBe(0);
       expectPanoramaSettled(watch);

@@ -301,6 +301,7 @@ def test_playback_diagnostics_is_bounded_anonymous_and_detached() -> None:
     snapshot = broadcaster.playback_diagnostics()
     assert snapshot == {
         "schemaVersion": 1,
+        "rxSilentWhileFed": False,
         "state": "available",
         "activeClients": 10,
         "reportedClients": 10,
@@ -322,6 +323,7 @@ def test_playback_diagnostics_missing_legacy_invalid_and_disconnected() -> None:
     broadcaster = AudioBroadcaster(None)
     assert broadcaster.playback_diagnostics() == {
         "schemaVersion": 1,
+        "rxSilentWhileFed": False,
         "state": "no_clients",
         "activeClients": 0,
         "reportedClients": 0,
@@ -343,6 +345,7 @@ def test_playback_diagnostics_missing_legacy_invalid_and_disconnected() -> None:
         broadcaster._client_link_quality[id(queue)] = stats
         assert broadcaster.playback_diagnostics() == {
             "schemaVersion": 1,
+            "rxSilentWhileFed": False,
             "state": "no_playback_reports",
             "activeClients": 1,
             "reportedClients": 0,

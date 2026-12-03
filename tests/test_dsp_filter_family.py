@@ -187,13 +187,23 @@ class TestFtx1Table5LoaderPins:
         tables = {rules[mode].table for mode in _FTX1_CW_FAMILY}
         assert len(tables) == 1
 
-    def test_every_mode_list_entry_except_c4fm_resolves_a_rule(self) -> None:
+    def test_every_mode_list_entry_except_c4fm_and_wfm_resolves_a_rule(self) -> None:
         config = load_rig(_RIGS_DIR / "ftx1.toml")
         profile = config.to_profile()
         for mode in config.modes:
-            if mode in {"C4FM-DN", "C4FM-VW"}:
+            if mode in {"C4FM-DN", "C4FM-VW", "WFM"}:
                 continue
             assert profile.resolve_filter_rule(mode) is not None, mode
+
+    def test_wfm_has_no_width_rule(self) -> None:
+        """MOR-5170: WFM is profile data only. The profile declares no
+        ``[filters.width.WFM]`` rule and invents no width, so the scope
+        keeps its full-spectrum placement."""
+        config = load_rig(_RIGS_DIR / "ftx1.toml")
+        assert config.mode_codes[config.modes.index("WFM")] == "0"
+        profile = config.to_profile()
+        assert "WFM" not in (profile.filter_config or {})
+        assert profile.resolve_filter_rule("WFM") is None
 
     def test_first_code_is_loaded_from_the_toml(self) -> None:
         profile = load_rig(_RIGS_DIR / "ftx1.toml").to_profile()
