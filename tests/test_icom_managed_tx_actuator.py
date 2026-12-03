@@ -329,9 +329,7 @@ async def test_pre_wire_release_failure_still_requires_verified_rx_readback(
     "scenario",
     ["within-window", "past-window", "expired-sink", "raw-none", "two-timeouts"],
 )
-@pytest.mark.parametrize(
-    "verified_rx", [False, True], ids=["still-tx", "verified-rx"]
-)
+@pytest.mark.parametrize("verified_rx", [False, True], ids=["still-tx", "verified-rx"])
 async def test_late_write_fb_requires_verified_rx(
     monkeypatch: pytest.MonkeyPatch,
     virtual_clock: VirtualClock,
