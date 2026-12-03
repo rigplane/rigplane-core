@@ -40,13 +40,22 @@ _SHARDS = 4
 _UPDATER = PLUGIN.with_name("update_pytest_durations.py")
 
 
-def _scripts_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give the child pytest the same import path the CI step has."""
-    monkeypatch.setenv("PYTHONPATH", str(PLUGIN.parent))
+def _run_pytest(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    *args: str,
+    scripts: Path = PLUGIN.parent,
+) -> RunResult:
+    with monkeypatch.context() as child:
+        child.setenv("PYTHONPATH", str(scripts))
+        child.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        child.delenv("PYTEST_PLUGINS", raising=False)
+        return pytester.runpytest_subprocess("--collect-only", "-q", *args)
 
 
 def _make_suite(pytester: pytest.Pytester) -> None:
     """20 tests in 4 files: enough for a non-degenerate 4-way split."""
+    pytester.makeini("[pytest]\n")
     for file_index in range(4):
         pytester.makepyfile(
             **{
@@ -79,10 +88,7 @@ def _summary_counts(result: RunResult) -> tuple[int, int]:
 def _collect_shard(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, *args: str
 ) -> tuple[list[str], int, int]:
-    _scripts_on_path(monkeypatch)
-    result = pytester.runpytest_subprocess(
-        "--collect-only", "-q", "-p", "pytest_shard", *args
-    )
+    result = _run_pytest(pytester, monkeypatch, "-p", "pytest_shard", *args)
     assert result.ret == 0, result.stdout
     return _collected_lines(result), *_summary_counts(result)
 
@@ -269,9 +275,8 @@ def test_default_durations_are_relative_to_plugin(
 
     pytester.makeini("[pytest]\n")
     pytester.makepyfile(test_example="def test_a(): pass\ndef test_b(): pass")
-    monkeypatch.setenv("PYTHONPATH", str(scripts))
-    result = pytester.runpytest_subprocess(
-        "--collect-only", "-q", "-p", "pytest_shard", "--shard", "1/2"
+    result = _run_pytest(
+        pytester, monkeypatch, "-p", "pytest_shard", "--shard", "1/2", scripts=scripts
     )
     assert result.ret == 0, result.stdout
     assert _collected_lines(result) == ["test_example.py::test_b"]
@@ -281,10 +286,9 @@ def test_bad_spec_fails_the_run_with_a_usage_error(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _make_suite(pytester)
-    _scripts_on_path(monkeypatch)
     for spec in ("0/4", "5/4", "two/4"):
-        result = pytester.runpytest_subprocess(
-            "--collect-only", "-q", "-p", "pytest_shard", "--shard", spec
+        result = _run_pytest(
+            pytester, monkeypatch, "-p", "pytest_shard", "--shard", spec
         )
         assert result.ret == pytest.ExitCode.USAGE_ERROR, spec
         assert "--shard" in "\n".join(result.stderr.lines)
@@ -340,10 +344,21 @@ def test_unsharded_run_is_unchanged_by_the_loaded_plugin(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _make_suite(pytester)
-    _scripts_on_path(monkeypatch)
-    without = pytester.runpytest_subprocess("--collect-only", "-q")
+    without = _run_pytest(pytester, monkeypatch)
     assert without.ret == 0
-    with_plugin, collected, deselected = _collect_shard(pytester, monkeypatch)
+    with_plugin = _run_pytest(
+        pytester,
+        monkeypatch,
+        "-p",
+        "pytest_shard",
+        "--shard-durations",
+        str(pytester.path / "missing-durations.json"),
+    )
+    assert with_plugin.ret == 0, with_plugin.stdout
+    collected, deselected = _summary_counts(with_plugin)
     assert collected == 20
     assert deselected == 0
-    assert _collected_lines(without) == with_plugin
+    assert _collected_lines(without) == _collected_lines(with_plugin)
+    assert "falling back to crc32" not in "\n".join(
+        with_plugin.outlines + with_plugin.errlines
+    )

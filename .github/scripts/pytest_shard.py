@@ -30,10 +30,6 @@ from pathlib import Path
 
 import pytest
 
-_SHARD: pytest.StashKey[tuple[int, int]] = pytest.StashKey()
-_DURATIONS_PATH = (
-    Path(__file__).resolve().parents[2] / "tests/fixtures/pytest_durations.json"
-)
 _DEFAULT_DURATION = Decimal("0.01")
 
 
@@ -121,32 +117,42 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--shard-durations",
         type=Path,
-        default=_DURATIONS_PATH,
         metavar="PATH",
         help="Override the repository's pytest duration baseline for --shard.",
     )
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    spec = config.getoption("shard")
-    if spec is not None:
-        config.stash[_SHARD] = parse_shard_spec(spec)
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(
-    config: pytest.Config, items: list[pytest.Item]
-) -> None:
-    shard = config.stash.get(_SHARD, None)
-    if shard is None:
+    spec = config.getoption("shard", default=None)
+    if spec is None:
         return
-    index, total = shard
-    durations = load_durations(config.getoption("shard_durations"))
-    assignment = assign_shards((item.nodeid for item in items), total, durations)
-    kept: list[pytest.Item] = []
-    dropped: list[pytest.Item] = []
-    for item in items:
-        (kept if assignment[item.nodeid] == index else dropped).append(item)
-    items[:] = kept
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
+    index, total = parse_shard_spec(spec)
+    durations_path = config.getoption("shard_durations")
+    if durations_path is None:
+        durations_path = (
+            Path(__file__).resolve().parents[2] / "tests/fixtures/pytest_durations.json"
+        )
+    config.pluginmanager.register(_ShardSelection(index, total, durations_path))
+
+
+class _ShardSelection:
+    def __init__(self, index: int, total: int, durations_path: Path) -> None:
+        self.index = index
+        self.total = total
+        self.durations_path = durations_path
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(
+        self, config: pytest.Config, items: list[pytest.Item]
+    ) -> None:
+        durations = load_durations(self.durations_path)
+        assignment = assign_shards(
+            (item.nodeid for item in items), self.total, durations
+        )
+        kept: list[pytest.Item] = []
+        dropped: list[pytest.Item] = []
+        for item in items:
+            (kept if assignment[item.nodeid] == self.index else dropped).append(item)
+        items[:] = kept
+        if dropped:
+            config.hook.pytest_deselected(items=dropped)
