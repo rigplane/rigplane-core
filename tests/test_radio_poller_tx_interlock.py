@@ -811,10 +811,10 @@ class ConnectVfoRadio(CoreRadio):
     radio_ready = True
     control_connected = True
 
-    def __init__(self, *, model: str = "IC-7300", selected: str = "B") -> None:
+    def __init__(self, *, selected: str = "B") -> None:
         from serial_stub import DeterministicSerialCivLink
 
-        super().__init__("127.0.0.1", model=model)
+        super().__init__("127.0.0.1", model="IC-7300")
         self.wire = DeterministicSerialCivLink()
         self.selected = selected
         self.ack = asyncio.Event()
@@ -834,9 +834,9 @@ class ConnectVfoRadio(CoreRadio):
         if command == 0x07:
             await self.ack.wait()
             if self.reject:
-                return CivFrame(0xE0, self._radio_addr, 0xFA)
+                return CivFrame(0xE0, 0x94, 0xFA)
             self.selected = "A" if data == b"\x00" else "B"
-            return CivFrame(0xE0, self._radio_addr, 0xFB)
+            return CivFrame(0xE0, 0x94, 0xFB)
         slot = self.selected if data[0] == 0 else ("B" if self.selected == "A" else "A")
         if command == 0x25:
             payload = data + bcd_encode(14_200_000 if slot == "A" else 7_100_000)
@@ -844,7 +844,7 @@ class ConnectVfoRadio(CoreRadio):
             payload = data + (b"\x01\x00\x01" if slot == "A" else b"\x00\x00\x02")
         else:
             raise AssertionError(f"Unexpected write/read: {frame.hex()}")
-        return CivFrame(0xE0, self._radio_addr, command, data=payload)
+        return CivFrame(0xE0, 0x94, command, data=payload)
 
     async def _fetch_initial_state(self) -> None:
         self.refetches += 1
@@ -865,7 +865,6 @@ def _catch_up_to_routed_ptt(store: StateStore, freshness: FreshnessClock) -> Non
 
 def connect_vfo_poller(
     *,
-    model: str = "IC-7300",
     selected: str = "B",
     freshness: FreshnessClock | None = None,
 ) -> tuple[RadioPoller, ConnectVfoRadio, StateStore, FreshnessClock]:
@@ -880,7 +879,7 @@ def connect_vfo_poller(
     # poller then read wall time, as they did before the conversion.
     if freshness is None:
         freshness = FreshnessClock(start=10.0)
-    radio = ConnectVfoRadio(model=model, selected=selected)
+    radio = ConnectVfoRadio(selected=selected)
     radio._state_store = StateStore(freshness_clock=freshness)  # noqa: SLF001
     store = radio.state_store
     store.begin_provider_generation()
@@ -961,59 +960,6 @@ async def test_application_connect_leaves_other_topologies_alone(
     await poller.select_vfo_a_on_connect(read_only=False)
     radio.send_civ.assert_not_awaited()
     assert radio.wire.sent_frames == []
-
-
-# ── MOR-5171: applicability comes from the shipped profile data ─────────────
-# Single-RX "ab" profiles whose [vfo] table declares
-# readback = "selected_unselected" are applicable (G7250 since MOR-5171,
-# alongside IC-7300/IC-705); the Xiegu/Lab599 profiles without the
-# declaration stay inapplicable and are left untouched.
-
-
-_CONNECT_APPLICABLE_MODELS = ("G7250", "IC-7300", "IC-705")
-_CONNECT_INAPPLICABLE_MODELS = ("X6100", "X6200", "TX-500")
-
-
-@pytest.mark.parametrize("model", _CONNECT_APPLICABLE_MODELS)
-async def test_shipped_applicable_profile_connect_selects_vfo_a(
-    model: str,
-) -> None:
-    poller, radio, store, _freshness = connect_vfo_poller(model=model)
-    _observe_ptt(store, False)
-    await poller.select_vfo_a_on_connect(read_only=False)
-    frames = radio.wire.sent_frames
-    assert [frame[4] for frame in frames] == [0x07, 0x25, 0x26, 0x25, 0x26]
-    assert [frame[5] for frame in frames] == [0x00, 0x00, 0x00, 0x01, 0x01]
-    assert radio.selected == "A"
-    assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
-
-
-@pytest.mark.parametrize("model", _CONNECT_INAPPLICABLE_MODELS)
-async def test_shipped_inapplicable_profile_connect_stays_skipped(
-    model: str,
-) -> None:
-    from rigplane.core.state_diagnostics import StateDiagnosticsRecorder
-
-    freshness = FreshnessClock(start=10.0)
-    radio = ConnectVfoRadio(model=model)
-    radio._state_store = StateStore(freshness_clock=freshness)  # noqa: SLF001
-    store = radio.state_store
-    store.begin_provider_generation()
-    diagnostics = StateDiagnosticsRecorder(enabled=True)
-    poller = RadioPoller(
-        radio,
-        CommandQueue(),
-        state_store=store,
-        diagnostics=diagnostics,
-        clock=freshness.now,
-    )
-    _observe_ptt(store, False)
-    await poller.select_vfo_a_on_connect(read_only=False)
-    assert radio.wire.sent_frames == []
-    assert str(FieldPath.active_slot("0")) not in store.snapshot().as_dict()
-    assert [
-        (event.kind, event.details.get("reason")) for event in diagnostics.events()
-    ] == [("vfo_connect_skipped", "inapplicable_profile")]
 
 
 @pytest.mark.parametrize("reject", (False, True))

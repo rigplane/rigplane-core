@@ -192,17 +192,6 @@ meter_coalescing_window_seconds = 0.25
 polling_only = [
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
-    # MOR-5171: the unselected pair mirrors rigs/ic7300.toml's polling_only
-    # (its :196-197). Both GETs answered LIVE G7250 2026-11-09 (MOR-4352) —
-    # see [commands] get_unselected_freq / get_unselected_mode and the
-    # readback note under [vfo]. With readback = "selected_unselected" the
-    # retention bootstrap holds every 03/04/25/26 answer pending until BOTH
-    # the active and the unselected freq_hz and mode are observed; without
-    # these polls a skipped connect policy (read_only / rf_not_confirmed_rx /
-    # ...) leaves main.freqHz empty forever. The IC-7300 carries the same
-    # two lines for the same reason.
-    "receiver.main.unselected.freq_mode.freq_hz",
-    "receiver.main.unselected.freq_mode.mode",
     "receiver.main.operator_controls.att",
     "receiver.main.operator_controls.af_level",
     "receiver.main.operator_controls.rf_gain",
@@ -214,11 +203,6 @@ polling_only = [
     "global.operator_controls.mic_gain",
     "global.operator_controls.monitor_gain",
     "global.tx_state.ptt",
-    # MOR-5171 (review r2 P1): the split read the TX-target derivation
-    # needs — the same membership rigs/ic7300.toml (:214) and
-    # rigs/ic705.toml (:200) carry. GET LIVE G7250 2026-11-09: answered
-    # 00 (split off); see [commands] get_split.
-    "global.tx_state.split",
     # MOR-4454: SWR is read like the IC-7300's, TX only (policy below).
     "global.meters.swr",
     # LIVE G7250 LAN 2026-11-13 (MOR-4436): 27 14 00 / 27 15 00 / 27 16 /
@@ -238,11 +222,6 @@ command_response_observable = [
     "receiver.main.active.freq_mode.filter_width",
     "global.operator_controls.cw_pitch",
     "global.operator_controls.key_speed",
-    # MOR-5171 (review r2 P1): the 0x0F split reply decodes into
-    # global.tx_state.split (runtime/_civ_rx.py), so a set_split command
-    # response observes it too — the same membership rigs/ic7300.toml
-    # (:290) and rigs/ic705.toml (:267) carry.
-    "global.tx_state.split",
 ]
 supported_controls = [
     "receiver.main.active.freq_mode.freq_hz",
@@ -379,18 +358,6 @@ fixed = true
 
 [vfo]
 scheme = "ab"
-# All four 0x25/0x26 GETs (selected/unselected freq and mode) answered
-# LIVE on the G7250 2026-11-09 (MOR-4352) — see [commands]
-# get_selected_freq / get_unselected_freq / get_selected_mode /
-# get_unselected_mode — so the selected/unselected readback model holds
-# and the connect policy may select VFO A (MOR-5171).
-readback = "selected_unselected"  # LIVE G7250 2026-11-09 (MOR-4352): 25/26 00/01 GETs answered
-# Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-3 / page 3:
-# 07 00/01/A0/B0 are real sets. Inherited from X6200, not probed on the
-# G7250 — the same provenance the set_vfo declaration in [commands]
-# carries.
-main_select = [0x00]  # 07 00 selects VFO A — Reference Rev 1.2 Table 1-3 / page 3
-sub_select  = [0x01]  # 07 01 selects VFO B — Reference Rev 1.2 Table 1-3 / page 3
 
 # Xiegu G7250 CI-V Reference Rev 1.2 (2026-11-06), Table 1-3 / page 3:
 # selected-VFO ATT read 11 A, write only A=00 OFF or 20 ON; any other
@@ -798,16 +765,9 @@ get_band_edge_freq = [0x02]
 # are 25 00 / 26 00 below. Never poll bare 07.
 set_vfo          = [0x07]  # 07 00/01/A0/B0 are real sets; inherited from X6200, not probed on G7250
 
-# Split. LIVE G7250 2026-11-09: the 0x0F READ answered 00 (split off); the
-# SET is inherited from X6200, not probed on G7250. The read is declared
-# (MOR-5171 review r2 P1): TX-target derivation over
-# readback = "selected_unselected" requires a FRESH global.tx_state.split
-# fact, and a profile that declares only set_split gives acquisition no
-# way to produce one — the served TX target then stays not-observed on a
-# healthy session. Scheduled like rigs/ic7300.toml/rigs/ic705.toml:
-# polling_only above polls the 0x0F GET.
-get_split        = [0x0F]
-set_split        = [0x0F]  # inherited from X6200, not probed on G7250
+# Split. LIVE G7250 2026-11-09: 0x0F read answered 00 (split off); SET
+# inherited.
+set_split        = [0x0F]
 
 # Attenuator / preamp (reads LIVE: 11 00, 16 02 00)
 get_attenuator   = [0x11]
