@@ -9,6 +9,16 @@ description: Install RigPlane from PyPI on macOS, Linux, or Windows — Python 3
 - **Python 3.11+**
 - A supported radio: see [Supported Radios](radios.md)
 - For a LAN radio, network access to it; auto-discovery needs the same subnet
+- For USB audio capture or a local audio bridge on Debian, Ubuntu, or Raspberry
+  Pi OS (including aarch64), install the native PortAudio library:
+
+  ```bash
+  sudo apt install libportaudio2
+  ```
+
+  If RX reports "Audio library missing", install the package and restart
+  RigPlane. The Python `sounddevice` dependency alone does not supply this
+  system library on Linux.
 
 ## Install from PyPI
 
@@ -16,7 +26,7 @@ description: Install RigPlane from PyPI on macOS, Linux, or Windows — Python 3
 pip install rigplane
 ```
 
-This installs RigPlane 3.0. Upgrading from 2.x? 3.0 requires the radio model,
+This installs the current RigPlane 3.5 release. Upgrading from 2.x? 3.x requires the radio model,
 so read [What's New in 3.0](../whats-new.md) and the
 [migration guide](../migrate.md) first. To stay on 2.x for now, pin it with
 `pip install "rigplane<3"`.

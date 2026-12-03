@@ -188,6 +188,7 @@ meter_coalescing_window_seconds = 0.2
 
 [state_acquisition.capabilities]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.unselected.freq_mode.freq_hz",
@@ -304,6 +305,13 @@ supported_controls = [
     "receiver.main.active.freq_mode.mode",
     "global.tx_state.ptt",
 ]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
 
 # MOR-2540: Po/SWR/ALC/COMP are TX-only 0x15 meters, gated exactly as
 # rigs/ic7610.toml (same Icom LAN/WiFi link family) and rigs/ic7300.toml's
@@ -484,13 +492,14 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E (p.3): 01 programmed/memory, 02 programmed, 03 dF, 12 fine
-# programmed, 13 fine dF, 22 memory, 23 select memory, 24 mode select.
+# CI-V 0x0E: IC-905 CI-V Reference Guide, p.3.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23, 0x24]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan", "36" = "Mode select scan" }
 
 [scan_resume]
-# CI-V 0x0E (p.3): D0 = resume OFF, D3 = resume ON (close & delay).
+# CI-V 0x0E: IC-905 CI-V Reference Guide, p.3 (D3: Close&Delay).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 # No 0x12 antenna-select or 0x16 0x53 RX-antenna row in the guide.
@@ -537,6 +546,9 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): 18 01 turns the radio on only from standby
+# (CI-V guide note *4, p.5). From Icom documentation, not bench-proven.
+power_on_by_command = { serial = "from_standby", lan = "from_standby" }
 # Per-band ratings are on the bands below (Basic manual, Specifications:
 # 10 W on 144/430/1200 MHz, 2 W on 2400/5600 MHz, SSB/CW/FM/RTTY/DV).
 max_watts = 10

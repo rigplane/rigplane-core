@@ -30,7 +30,7 @@ def _no_ambient_host(monkeypatch: pytest.MonkeyPatch) -> None:
 def _scan_serial_finds(
     monkeypatch: pytest.MonkeyPatch, device: str = "/dev/ttyUSB9"
 ) -> None:
-    async def _serial() -> tuple[str, int | None]:
+    async def _serial(*, model: str | None) -> tuple[str, int | None]:
         return device, 115200
 
     async def _no_lan(**_kwargs: object) -> str:
@@ -246,3 +246,50 @@ def test_main_status_without_host_or_port_and_no_radio_exits_with_a_clear_error(
     assert run.configs == []
     assert "no radios found on serial ports" in run.stderr
     assert "--serial-port" in run.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "selected"),
+    [
+        (["--model", "IC-7300"], True),
+        (["--model", "FTX-1"], True),
+        (["--backend", "serial", "--radio-addr", "0x94"], False),
+        (["--backend", "yaesu-cat"], False),
+    ],
+)
+@pytest.mark.parametrize("count", [1, 2])
+def test_main_serial_scan_output_respects_model_selection(
+    args: list[str],
+    selected: bool,
+    count: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    found = [
+        RadioDiscoveryResult(
+            port=f"/dev/ttyUSB{i}",
+            protocol="civ",
+            model=model,
+            profile_id="x",
+            baudrate=baud,
+            address=0x94,
+            description="USB radio",
+        )
+        for i, (model, baud) in enumerate(
+            [("INFERRED-ONE", 115200), ("INFERRED-TWO", 38400)], 1
+        )
+    ][:count]
+    _usb_scan(monkeypatch, found)
+    run = run_main([*args, "status"], monkeypatch, capsys)
+    assert run.exit_code == (0 if count == 1 else 1), run.stderr
+    scan_lines = run.stdout.splitlines()
+    if count == 1:
+        expected = "radio" if selected else "INFERRED-ONE"
+        assert f"  Found {expected} on /dev/ttyUSB1 (115200 baud)" in scan_lines
+    else:
+        assert "  Found 2 radios — please specify one with --serial-port:" in scan_lines
+        for i, radio in enumerate(found, 1):
+            name = "" if selected else f"{radio.model} on "
+            assert f"    {i}. {name}{radio.port} ({radio.baudrate} baud)" in scan_lines
+    if selected:
+        assert all(radio.model not in run.stdout for radio in found)

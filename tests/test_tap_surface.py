@@ -24,7 +24,7 @@ from rigplane.audio import AudioPacket
 from rigplane.audio.bus import STAGE_RX_PCM, STAGE_RX_POST_DSP, AudioBus
 from rigplane.capabilities import CAP_AUDIO, CAP_SCOPE
 from rigplane.radio_protocol import AudioCapable, ScopeCapable
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import ManualClock
 from rigplane.types import AudioCodec
 from rigplane.web.handlers.audio import AudioBroadcaster, RxPcmTapSource
 
@@ -35,12 +35,14 @@ def bus():
         start_audio_rx_opus=AsyncMock(),
         stop_audio_rx_opus=AsyncMock(),
     )
-    return AudioBus(radio)
+    return AudioBus(radio, monotonic=ManualClock())
 
 
 class TestRxPcmStage:
     """``rx.pcm`` — passive tap at the AudioBus fan-out."""
 
+    @pytest.mark.timeout(5)
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_tap_observes_frames_without_altering_delivery(self, bus):
         sub = bus.subscribe(name="s1")
         await sub.start()
@@ -50,15 +52,8 @@ class TestRxPcmStage:
         pkt = AudioPacket(ident=0x80, send_seq=1, data=b"abc")
         bus._on_opus_packet(pkt)
         assert seen == [b"abc"]
-        # Passive observer: subscriber delivery and heartbeat are untouched.
-        # Delivery is a synchronous queue put; wait for it as a real event
-        # (await_until), not a raised timeout on the wall clock.
-        await await_until(
-            lambda: sub.stats["queued"] > 0,
-            timeout=5.0,
-            description="subscriber delivery of the tapped frame",
-        )
-        assert await sub.get() is pkt
+        # The bus queues the packet synchronously before feeding the tap.
+        assert sub.get_nowait() is pkt
         assert bus.last_rx_frame_monotonic is not None
 
         bus.taps(STAGE_RX_PCM).unregister(handle)
@@ -72,12 +67,20 @@ class TestRxPcmStage:
         assert bus.taps(STAGE_RX_PCM).active is False
         assert bus.last_rx_frame_monotonic is not None
 
-    def test_none_packet_is_not_fed_to_taps(self, bus):
+    @pytest.mark.parametrize("received_frame", [False, True])
+    def test_none_packet_is_not_fed_to_taps(self, bus, received_frame):
+        clock = ManualClock(start=1000.0)
+        bus._monotonic = clock
+        if received_frame:
+            bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=1, data=b"abc"))
+        expected_heartbeat = clock() if received_frame else None
+        assert bus.last_rx_frame_monotonic == expected_heartbeat
+        clock.advance(1.0)
         seen: list[bytes] = []
         bus.taps(STAGE_RX_PCM).register("debug", seen.append)
-        bus._on_opus_packet(None)  # EOF/idle marker
+        bus._on_opus_packet(None)  # Jitter-buffer gap marker.
         assert seen == []
-        assert bus.last_rx_frame_monotonic is not None, "heartbeat preserved"
+        assert bus.last_rx_frame_monotonic == expected_heartbeat
 
     def test_reserved_stage_has_no_registry(self, bus):
         with pytest.raises(KeyError):

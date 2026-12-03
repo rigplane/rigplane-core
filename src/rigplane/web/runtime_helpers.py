@@ -5,11 +5,12 @@ import datetime
 import functools
 import time
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from ..core.acquisition_scheduler import resolve_available_when
 from ..core.radio_transport import control_transport_of
+from ..core.serial_open import SerialOpenOsError
 from ..core.state_acquisition_policy import RadioAcquisitionProfile
 from ..core.state_pipeline_contracts import FieldFamily, FieldScope, FieldPath, VfoSlot
 from ..core.state_store import (
@@ -19,7 +20,7 @@ from ..core.state_store import (
     StateStore,
     is_immutable_value,
 )
-from ..core.radio_protocol import RadioIdentityStatus
+from ..core.radio_protocol import RadioIdentityStatus, ReplyObservable
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..core.radio_owned_modes import ModeWriteEvidence, project_radio_owned_modes
@@ -1036,6 +1037,10 @@ def classify_radio_health(
             "lastError": last_error_value,
         }
 
+    os_error = getattr(radio, "serial_open_os_error", None)
+    os_error_field = (
+        {"osError": asdict(os_error)} if isinstance(os_error, SerialOpenOsError) else {}
+    )
     serial_error = getattr(radio, "serial_open_error", None)
     if isinstance(serial_error, str):
         return {
@@ -1045,6 +1050,7 @@ def classify_radio_health(
             "likelyCause": "radio_not_connected",
             "sinceMs": 0,
             "lastError": serial_error,
+            **os_error_field,
         }
 
     if served_without_port and last_error_value is not None:
@@ -1055,6 +1061,7 @@ def classify_radio_health(
             "likelyCause": "radio_not_connected",
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     if served_with_silent_link or served_without_port:
@@ -1072,6 +1079,7 @@ def classify_radio_health(
             "likelyCause": "radio_powered_off_likely",
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     if ready:
@@ -1084,7 +1092,8 @@ def classify_radio_health(
             "lastError": last_error_value,
         }
 
-    if radio_link in {"reconnecting", "disconnected"}:
+    serial_no_reply = _bool_attr(radio, "serial_no_reply")
+    if serial_no_reply or radio_link in {"reconnecting", "disconnected"}:
         # Distinguish "host reachable but the radio's CI-V/remote-control
         # server is not listening" (e.g. right after a power-cycle, before the
         # network server comes up: ICMP port-unreachable / EPIPE on a connected
@@ -1093,7 +1102,7 @@ def classify_radio_health(
         # on the radio — so surface a distinct cause.
         # A serial/USB link has no network to lose (MOR-4654): a silent
         # radio there is not answering on its port, so say that instead.
-        if _serial_link_episodes(radio) is not None:
+        if serial_no_reply or _serial_link_episodes(radio) is not None:
             likely_cause = "radio_not_responding"
         else:
             remote_unreachable = _bool_attr(radio, "remote_control_unreachable")
@@ -1109,6 +1118,7 @@ def classify_radio_health(
             "likelyCause": likely_cause,
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     last_civ = getattr(radio, "_last_civ_data_received", None)
@@ -1130,6 +1140,7 @@ def classify_radio_health(
                 "likelyCause": "radio_not_responding",
                 "sinceMs": 0,
                 "lastError": last_error_value,
+                **os_error_field,
             }
         return {
             "serverReachable": True,
@@ -1138,6 +1149,7 @@ def classify_radio_health(
             "likelyCause": "unknown",
             "sinceMs": 0,
             "lastError": last_error_value,
+            **os_error_field,
         }
 
     idle_s = 0.0
@@ -1168,6 +1180,7 @@ def classify_radio_health(
         ),
         "sinceMs": int(idle_s * 1000),
         "lastError": last_error_value,
+        **os_error_field,
     }
 
 
@@ -1180,14 +1193,30 @@ _DEFAULT_LIVENESS_STALE_AFTER_MS: Final = 2000
 _LIVENESS_SOURCES: Final = frozenset({"radio", "daemon", "simulator"})
 
 
+def connection_reply_stamp(radio: "Radio | None") -> float | None:
+    """Use both protocol replies and decoded radio observations for display."""
+    stamps = (
+        radio.last_reply_monotonic if isinstance(radio, ReplyObservable) else None,
+        getattr(radio, "last_valid_frame_monotonic", None),
+    )
+    return max(
+        (
+            float(stamp)
+            for stamp in stamps
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+        ),
+        default=None,
+    )
+
+
 def connection_liveness_payload(
     radio: "Radio | None", *, now: float | None = None
 ) -> dict[str, Any] | None:
     """MOR-3845: the ``connection.liveness`` block for /api/v1/info and WS state.
 
     ``None`` when no radio is attached. Otherwise the age is computed at
-    call (response) time from the backend's decode-point stamp
-    (:attr:`rigplane.core.radio_protocol.Radio.last_valid_frame_monotonic`);
+    call (response) time from the backend's latest protocol reply or
+    decoded observation;
     ``lastFrameAgeMs`` is ``None`` when the radio has never answered on this
     connection generation. ``staleAfterMs``/``source`` are backend-declared
     data (``liveness_stale_after_ms``/``liveness_source``) with duck-typed
@@ -1195,11 +1224,11 @@ def connection_liveness_payload(
     """
     if radio is None:
         return None
-    stamp = getattr(radio, "last_valid_frame_monotonic", None)
+    stamp = connection_reply_stamp(radio)
     age_ms: int | None = None
-    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+    if stamp is not None:
         current = time.monotonic() if now is None else now
-        age_ms = int(max(0.0, current - float(stamp)) * 1000)
+        age_ms = int(max(0.0, current - stamp) * 1000)
     stale_after = getattr(radio, "liveness_stale_after_ms", None)
     if (
         not isinstance(stale_after, (int, float))
@@ -1857,6 +1886,8 @@ def declared_field_paths(
 def snapshot_field_status_inputs(
     acquisition: RadioAcquisitionProfile,
     snapshot: StateSnapshot,
+    *,
+    mode_blocked_fields: dict[FieldPath, str | None] | None = None,
 ) -> tuple[dict[FieldPath, bool | None], frozenset[FieldPath]]:
     """Return the ``availability`` / ``declared`` pair for one profile.
 
@@ -1866,8 +1897,11 @@ def snapshot_field_status_inputs(
     which covers both ``unsupported`` and ``unknown``).
     """
 
-    return resolve_available_when(acquisition, snapshot), declared_field_paths(
-        acquisition
+    return (
+        resolve_available_when(
+            acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
+        ),
+        declared_field_paths(acquisition),
     )
 
 
@@ -1879,6 +1913,7 @@ def build_public_state_payload_from_snapshot(
     availability: Mapping[FieldPath, bool | None] | None = None,
     declared: Collection[FieldPath] | None = None,
     read_refusals: Mapping[FieldPath, str] | None = None,
+    mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
     updated_at: str | None = None,
     scope_clients: int = 0,
     control_clients: int = 0,
@@ -1895,14 +1930,20 @@ def build_public_state_payload_from_snapshot(
         for path, message in (read_refusals or {}).items()
         for public_path in _snapshot_field_public_paths(path)
     }
-    if refused_public_fields:
-        # A refusal supersedes the last good reading, including snapshot
-        # aliases that project to the same public leaf.
+    mode_restricted_fields = {
+        public_path: (path, mode)
+        for path, mode in (mode_blocked_fields or {}).items()
+        for public_path in _snapshot_field_public_paths(path)
+    }
+    if refused_public_fields or mode_restricted_fields:
+        # Withhold readings superseded by a refusal or a mode change,
+        # including aliases that project to the same public leaf.
         fields = tuple(
             field
             for field in fields
             if not any(
                 public_path in refused_public_fields
+                or public_path in mode_restricted_fields
                 for public_path in _snapshot_field_public_paths(field.path)
             )
         )
@@ -1918,6 +1959,14 @@ def build_public_state_payload_from_snapshot(
         statuses[public_path] = {
             **_missing_field_status(path, "unavailable"),
             "message": message,
+        }
+    for public_path, (path, mode) in mode_restricted_fields.items():
+        if mode is None:
+            continue  # Field-status seeds already describe the missing reading.
+        statuses[public_path] = {
+            **_missing_field_status(path, "unavailable"),
+            "message": f"Control is unavailable in {mode} mode.",
+            "unavailableMode": mode,
         }
     state["field_status"] = statuses
     return _build_public_state_payload_from_dict(

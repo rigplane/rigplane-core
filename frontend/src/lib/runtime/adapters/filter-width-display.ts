@@ -12,6 +12,8 @@
  * (design §1 truth table):
  *
  *  1. `unsupported`      — no `filter_width` capability at all;
+ *     A mode exclusion returns `not-observed` so the row uses the field's
+ *     localized availability reason.
  *  2. `narrow`           — NARROW confirmed on AND the width leaf withheld
  *                          (the MOR-2803 declared-absent discard): the
  *                          per-mode NAR WIDTH owns the passband, and its Hz
@@ -75,6 +77,7 @@ export function deriveFilterWidthDisplay(
   const base = receiver === 'SUB' ? 'sub.' : 'main.';
   const rx = receiver === 'SUB' ? state?.sub : state?.main;
   const widthStatus = state?.fieldStatus?.[`${base}filterWidth`];
+  if (widthStatus?.unavailableMode) return { state: 'unknown', reason: 'not-observed' };
 
   // Row 2 — NARROW wins, but only once the width leaf is actually withheld
   // (see the header: the one-tick NARROW-over-SH window stays `known`).

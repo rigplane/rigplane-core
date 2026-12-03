@@ -30,6 +30,7 @@ from rigplane.core.state_store import StateStore
 from rigplane.radio_protocol import MetersCapable
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
+from rigplane.testing.timing import await_until
 from rigplane.types import Mode
 
 # ---------------------------------------------------------------------------
@@ -444,15 +445,20 @@ class TestQuitWire:
         self, wire_server: RigctldServer
     ) -> None:
         r, w = await _connect(wire_server)
-        await asyncio.sleep(0.05)  # let server register client
-        assert wire_server._client_count == 1
+        assert await await_until(
+            lambda: wire_server._client_count == 1,
+            timeout=5.0,
+            description="the server to register the quit test client",
+        )
 
         w.write(b"q\n")
         await w.drain()
         await _read_eof(r)
-        await asyncio.sleep(0.05)  # let done-callback fire
-
-        assert wire_server._client_count == 0
+        assert await await_until(
+            lambda: wire_server._client_count == 0,
+            timeout=5.0,
+            description="the quit done-callback to fire",
+        )
         await _close(w)
 
 

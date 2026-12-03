@@ -232,10 +232,32 @@ async def test_local_cw_issued_during_usb_identity_recovery_never_plays_after_re
 
                 poller = asyncio.create_task(_poll_loop(s.radio, asyncio.Event()))
                 tasks.push_async_callback(_cancel_task, poller)
-                s.fake.silence(30.0)
-                await clock.elapse(8.0)
+                # MOR-4946: the silence evidence clock reads the virtual
+                # clock, so the silence limit is measured in the same time
+                # the watchdog ticks in. The radio captured the wall clock
+                # at construction (before this clock was installed), so
+                # without this seam the declaration below needs wall time
+                # the elapse happens to burn -- and misses on hosts that
+                # burn 8 virtual seconds in less than the silence limit
+                # (mirrors test_serial_silent_link.py).
+                s.radio._civ_silence_time_source = clock
+                s.fake.silence(30.0)  # virtual window; costs no real time
+                outage_started = clock.now
+                while s.radio.connected and clock.now - outage_started < 8.0:
+                    await clock.elapse(s.radio._SERIAL_WATCHDOG_INTERVAL_S)
                 radio = s.radio
                 assert not radio.connected, "silent USB link never went down"
+                # Declaration runs on the virtual schedule now (silence
+                # limit ~0.6 virtual seconds), not on wall luck: pin it.
+                assert clock.now - outage_started <= 1.5, (
+                    "link-down arrived on wall time, not the virtual clock: "
+                    f"{clock.now - outage_started:.2f} virtual seconds"
+                )
+                while (
+                    s.fake.open_count <= initial_opens
+                    and clock.now - outage_started < 8.0
+                ):
+                    await clock.elapse(s.radio._SERIAL_WATCHDOG_INTERVAL_S)
                 assert s.fake.open_count > initial_opens
                 assert radio._civ_epoch > initial_civ_epoch
                 assert radio._civ_link_down_ever_declared

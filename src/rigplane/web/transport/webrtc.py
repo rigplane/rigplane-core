@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
+from functools import cache
 from typing import TYPE_CHECKING, Final
 
 from ...ws import WS_OP_BINARY, WS_OP_TEXT  # noqa: TID251
@@ -81,8 +82,9 @@ class WebRtcUnavailableError(RuntimeError):
     """Raised when WebRTC is requested but ``aiortc`` is not installed."""
 
 
+@cache
 def webrtc_available() -> bool:
-    """Return True if the ``aiortc`` optional dependency is importable."""
+    """Cache whether the optional ``aiortc`` dependency is importable."""
     try:
         import aiortc  # noqa: F401
     except ImportError:

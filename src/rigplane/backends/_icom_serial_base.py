@@ -22,7 +22,7 @@ from ..audio import AudioPacket
 from ..audio.lan_stream import SYNTHETIC_RX_IDENT
 from ..core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from ..core.serial_health import SerialLinkHealth
-from ..core.serial_open import serial_open_diagnostic
+from ..core.serial_open import SerialOpenOsError, serial_open_details
 from ..exceptions import (
     AudioFormatError,
     CommandError,
@@ -57,6 +57,36 @@ _TWO_CHANNEL_CODECS = {
 _ICOM_SERIAL_CIV_MIN_INTERVAL_MS = 25.0
 _NON_ICOM_SERIAL_CIV_MIN_INTERVAL_MS = 50.0
 _SERIAL_SCOPE_MIN_BAUD = 115200
+
+# MOR-4964: CI-V wake-preamble table. A sleeping Icom answers nothing, so
+# the controller first sends a run of FE bytes so the radio can wake and
+# lock onto the baud rate before the power-on frame arrives (IC-7300 full
+# manual p.160-161, IC-7610 CI-V reference p.10; the IC-7100 manual adds
+# the two lowest rates). (baud, FE count) pairs, lowest baud first.
+_ICOM_CIV_WAKE_FE_BY_BAUD: tuple[tuple[int, int], ...] = (
+    (300, 2),
+    (1200, 3),
+    (4800, 7),
+    (9600, 13),
+    (19200, 25),
+    (38400, 50),
+    (57600, 75),
+    (115200, 150),
+)
+
+
+def icom_civ_wake_preamble_fe_count(baud: int) -> int:
+    """FE bytes a sleeping Icom needs ahead of the power-on frame (MOR-4964).
+
+    The count comes from the Icom CI-V reference table keyed by the link's
+    baud rate. A baud with no table entry rounds UP to the next higher
+    listed rate's count — fewer FEs risk the radio never waking — so
+    anything above the top listed rate takes the top count.
+    """
+    for listed_baud, count in _ICOM_CIV_WAKE_FE_BY_BAUD:
+        if baud <= listed_baud:
+            return count
+    return _ICOM_CIV_WAKE_FE_BY_BAUD[-1][1]
 
 
 def low_baud_scope_guidance() -> str:
@@ -167,6 +197,11 @@ class _IcomSerialRadioBase(CoreRadio):
     # ``_SERIAL_WATCHDOG_RETRY_S`` uses).
     _SERIAL_IDENTITY_REREAD_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
     _SERIAL_IDENTITY_REREAD_STEADY_S: float = 15.0
+    # MOR-4964: how long a power-on sent into an identity hold may take to
+    # wake the radio before the hold reports it did not wake. Measured on
+    # the existing clock seam (``_civ_silence_time_source``), so tests drive
+    # it without a private clock.
+    _SERIAL_WAKE_TIMEOUT_S: float = 30.0
 
     def __init__(
         self,
@@ -259,6 +294,7 @@ class _IcomSerialRadioBase(CoreRadio):
         self._serial_link_health: SerialLinkHealth = getattr(
             serial_link, "_link_health", SerialLinkHealth()
         )
+        self._civ_runtime.reply_health = self._serial_link_health
         self._serial_session = session_driver or SerialSessionDriver(
             serial_link, link_health=self._serial_link_health
         )
@@ -298,6 +334,11 @@ class _IcomSerialRadioBase(CoreRadio):
         # seam so tests can drive a fake clock.
         self._civ_silence_started_monotonic: float | None = None
         self._civ_silence_time_source: Callable[[], float] = time.monotonic
+        # MOR-4964: wake pending after a power-on write into the identity
+        # hold. A deadline on the clock seam above (``None`` while no wake
+        # is pending) and a latch for the fired failure sentence.
+        self._serial_wake_deadline_monotonic: float | None = None
+        self._serial_wake_failed = False
         self._civ_link_down_note = ""
         # Transport changes rebaseline the watchdog's lifetime counters.
         self._civ_watchdog_last_transport: object | None = None
@@ -316,6 +357,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # succeeds.
         self.last_error: str | None = None
         self.serial_open_error: str | None = None
+        self.serial_open_os_error: SerialOpenOsError | None = None
         # MOR-2876: set once a port open succeeds; no sibling-port search
         # before that (``_maybe_rediscover_serial_device``).
         self._has_connected_once = False
@@ -459,6 +501,10 @@ class _IcomSerialRadioBase(CoreRadio):
         return self._serial_session.connected
 
     @property
+    def serial_no_reply(self) -> bool:
+        return self._serial_link_health.no_reply
+
+    @property
     def serial_reconnects_total(self) -> int:
         """Link-loss episodes since this radio was created."""
         return self._serial_reconnects_total
@@ -543,7 +589,7 @@ class _IcomSerialRadioBase(CoreRadio):
         try:
             await self._serial_session.connect()
         except Exception as exc:
-            diagnostic = serial_open_diagnostic(exc)
+            diagnostic, os_error = serial_open_details(exc)
             message = (
                 f"Failed to connect serial session on {self._serial_device}: {exc}"
             )
@@ -553,11 +599,15 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_recovering = False
                 self.last_error = f"Failed to connect serial session: {diagnostic}"
                 self.serial_open_error = diagnostic
-            raise ConnectionError(message) from exc
+                self.serial_open_os_error = os_error
+            failure = ConnectionError(message)
+            failure.serial_open_os_error = os_error
+            raise failure from exc
         if self._civ_epoch != attempt_epoch:
             return
         self.last_error = None
         self.serial_open_error = None
+        self.serial_open_os_error = None
         self._has_connected_once = True
 
         # A connect() over a runtime whose CI-V worker and RX pump still
@@ -645,6 +695,7 @@ class _IcomSerialRadioBase(CoreRadio):
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._advance_civ_generation("serial-disconnect")
         self.serial_open_error = None
+        self.serial_open_os_error = None
         # MOR-3436: move the owner-stop counter on EVERY teardown branch.
         # The two early returns below never reach ``CoreRadio.disconnect``
         # (which increments it itself), and the connect/soft_reconnect
@@ -739,7 +790,7 @@ class _IcomSerialRadioBase(CoreRadio):
             # MOR-3064: a retired attempt (its generation was replaced
             # underneath it) writes no state — whoever replaced the link
             # owns the connection state now.
-            diagnostic = serial_open_diagnostic(exc)
+            diagnostic, os_error = serial_open_details(exc)
             message = (
                 f"Failed to reconnect serial session on {self._serial_device}: {exc}"
             )
@@ -749,11 +800,15 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_recovering = True
                 self.last_error = f"Failed to reconnect serial session: {diagnostic}"
                 self.serial_open_error = diagnostic
-            raise ConnectionError(message) from exc
+                self.serial_open_os_error = os_error
+            failure = ConnectionError(message)
+            failure.serial_open_os_error = os_error
+            raise failure from exc
         if self._civ_epoch != attempt_epoch:
             return
         self.last_error = None
         self.serial_open_error = None
+        self.serial_open_os_error = None
         self._has_connected_once = True
 
         self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
@@ -936,12 +991,26 @@ class _IcomSerialRadioBase(CoreRadio):
         ``_wait_for_civ_transport_recovery`` (``_connected`` is false while
         the connect is held) and kick a fast ``soft_reconnect`` — a port
         reopen that toggles DTR/RTS and that this phase must never do. The
-        re-read task then picks the radio up once it boots.
+        frame goes out behind the MOR-4964 baud-keyed FE wake run in one
+        contiguous write, and the hold then tracks the wake (waking until
+        the radio answers, a visible failure past the bound) while the
+        re-read task picks the radio up once it boots.
         """
         if on and self._power_on_allowed_in_no_response():
             civ = self._commands.power_on(to_addr=self._radio_addr)
+            # MOR-4964: one shared serial mechanism for all CI-V radios —
+            # the wake run for the link's baud rate, then the power-on
+            # frame, in a single write. An identity read from the re-read
+            # task slipping between the run and the frame would leave the
+            # sleeping radio with nothing to lock onto. (The tracker parses
+            # the leading FEs as an unknown command, which is benign here:
+            # NAKs still settle on the oldest sent entry whatever its key,
+            # and a silent radio sends no echo to match.)
+            wake = (
+                b"\xfe" * icom_civ_wake_preamble_fe_count(self._serial_baudrate) + civ
+            )
             try:
-                await self._execute_civ_raw(civ, wait_response=False)
+                await self._execute_civ_raw(wake, wait_response=False)
             except OSError as exc:
                 # MOR-3078: a dead writer (the unplugged-cable shape,
                 # where ``connected``/``ready`` linger while writes fail)
@@ -951,8 +1020,83 @@ class _IcomSerialRadioBase(CoreRadio):
                     f"POWER ON could not be sent on {self._serial_device}: {exc}"
                 )
                 raise ConnectionError(self.last_error) from exc
+            self._note_serial_wake_started()
             return
         await super().set_powerstat(on)
+
+    def _serial_waking_message(self) -> str:
+        """The hold's waking sentence while a sent power-on is pending."""
+        return (
+            f"Power-on sent to the {self.model} on {self._serial_device}; "
+            "waiting for the radio to wake up and answer."
+        )
+
+    def _note_serial_wake_started(self) -> None:
+        """Mark the hold waking after a power-on write (MOR-4964).
+
+        Arms the wake bound on the existing clock seam and reports the
+        waking state through the existing contract — ``last_error`` (what
+        the UI already shows as ``radioHealth.lastError``) beside the
+        unchanged ``no_response`` identity status. Restarts the re-read
+        cadence so the first identity poll after the write goes out
+        promptly instead of up to one steady interval later.
+        """
+        self._cancel_serial_identity_reread()
+        self._start_serial_identity_reread()
+        self._serial_wake_failed = False
+        self._serial_wake_deadline_monotonic = (
+            self._civ_silence_time_source() + self._SERIAL_WAKE_TIMEOUT_S
+        )
+        self.last_error = self._serial_waking_message()
+        self._civ_runtime._notify_change("connection_facts_changed", {})
+
+    def _serial_wake_failure_message(self) -> str:
+        """The hold's visible failure sentence once the wake bound passes."""
+        return (
+            f"The {self.model} on {self._serial_device} did not wake up: "
+            f"power-on was sent, but the radio never answered within "
+            f"{self._SERIAL_WAKE_TIMEOUT_S:g} s. Check that the radio "
+            "allows power-on by CI-V and that the CI-V address and the "
+            "USB cable are right."
+        )
+
+    def _refresh_serial_wake_state(self) -> None:
+        """Fold a silent identity poll into the pending wake (MOR-4964).
+
+        Runs in the re-read loop after a poll with no answer. Before the
+        bound the hold keeps reporting waking; past the bound it reports,
+        visibly, that the radio did not wake. Both sentences are
+        re-asserted on every silent poll — the poll's generic no-answer
+        record would otherwise overwrite them — but only the transitions
+        (the power-on announcement, the bound expiry) notify, so the bus
+        is not spammed once per poll.
+
+        A poll that answered with another radio's identity is not silent:
+        the mismatch sentence owns ``last_error`` and the wake is over
+        (something on this port heard us), so this leaves the message
+        alone and retires the pending wake instead (MOR-4964 round 2).
+        """
+        if (
+            self._connection_identity is not None
+            and self._connection_identity.status
+            is RadioIdentityStatus.IDENTITY_MISMATCH
+        ):
+            self._serial_wake_deadline_monotonic = None
+            self._serial_wake_failed = False
+            return
+        if self._serial_wake_failed:
+            self.last_error = self._serial_wake_failure_message()
+            return
+        deadline = self._serial_wake_deadline_monotonic
+        if deadline is None:
+            return
+        if self._civ_silence_time_source() >= deadline:
+            self._serial_wake_failed = True
+            self._serial_wake_deadline_monotonic = None
+            self.last_error = self._serial_wake_failure_message()
+            self._civ_runtime._notify_change("connection_facts_changed", {})
+        else:
+            self.last_error = self._serial_waking_message()
 
     async def _read_serial_identity_payload(self) -> bytes | None:
         """Send the profile's ``get_transceiver_id`` read; ``None`` = silence.
@@ -1252,6 +1396,11 @@ class _IcomSerialRadioBase(CoreRadio):
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
         self._serial_identity_reread_task = None
+        # MOR-4964: every retirement of the hold's live poll — a latch, a
+        # disconnect, a fresh attempt, the wake restart — also retires the
+        # pending wake beside it.
+        self._serial_wake_deadline_monotonic = None
+        self._serial_wake_failed = False
 
     def _abandon_serial_identity_hold(
         self, reason: str, *, exc: BaseException | None = None
@@ -1334,6 +1483,7 @@ class _IcomSerialRadioBase(CoreRadio):
                         )
                     return
                 if not self._record_serial_identity_payload(payload):
+                    self._refresh_serial_wake_state()
                     continue
                 self.last_error = None
                 # MOR-3078: consume the origin once, before anything can

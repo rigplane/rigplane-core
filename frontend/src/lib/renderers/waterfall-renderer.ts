@@ -1,6 +1,7 @@
 import type { View } from '../runtime/scope-view';
 import type { ScopeFrame } from '../runtime/scope-frame';
 import { estimateNoiseFloor, followNoiseFloor } from './noise-floor';
+import { readDrawingBuffer, type PixelFrame } from '../canvas/panorama-snapshot';
 
 interface ColorStop {
   stop: number;
@@ -501,6 +502,13 @@ export class WaterfallRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
+  /** Repaints the history and reads it back in the same task (MOR-5011). */
+  snapshot(): PixelFrame | null {
+    if (this.destroyed || !this.program || this.width <= 0 || this.height <= 0) return null;
+    this.draw();
+    return readDrawingBuffer(this.gl, this.width, this.height);
+  }
+
   updateOptions(options: Partial<WaterfallOptions>): boolean {
     if ((options.colorScheme !== undefined && options.colorScheme !== this.options.colorScheme)
       || (options.refLevel !== undefined && options.refLevel !== this.options.refLevel)
@@ -519,11 +527,12 @@ export class WaterfallRenderer {
     return this.width > 0 && this.options.spanHz > 0
       ? this.options.centerHz - this.options.spanHz / 2 + x / this.width * this.options.spanHz : this.options.centerHz;
   }
-  clear(): void {
+  clear({ repaint = true }: { repaint?: boolean } = {}): void {
     this.head = -1; this.count = 0;
     this.smoothBins = 0; this.previousValid = false;
+    this.lastStream = null; this.lastSeq = -1;
     this.floor = null;
-    this.draw();
+    if (repaint) this.draw();
   }
   destroy(): void {
     if (!this.destroyed) {

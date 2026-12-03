@@ -3,7 +3,9 @@
 Opt in with RIGPLANE_WORKER_DIAG_DIR and -p pytest_worker_diagnostics.
 Snapshots contain filenames/functions/line numbers, never locals or source text.
 Parameters, task names, environment values and exception text are not retained.
-Latest 120/240-second snapshots replace older ones; append logs stop at 1 MiB.
+Latest 120/240-second snapshots replace older ones; append logs keep the
+last 1 MiB (MOR-4924: an overflowing journal compacts to its final events)
+and raw dumps keep their tail on bounding.
 Raw fatal/timeout files are capped after reap and again before artifact upload.
 --finalize limits the upload to 32 MiB, 2 MiB/file and 256 known files, recording
 truncation in bounds.json. Incomplete/truncated evidence is not a PASS verdict.
@@ -567,31 +569,74 @@ def _safe_nodeid(nodeid):
     return nodeid.split("[", 1)[0][:512]
 
 
+# MOR-4924: the same lock guards the read-modify-write compaction below.
+# Events, soak phases and controller exits are appended from the main
+# thread and from asyncio hook threads of the same worker process.
+_APPEND_LOCK = threading.Lock()
+
+
 def _append_bounded(path, line):
+    """Append a line, keeping the LAST ``MAX_APPEND_BYTES`` on overflow.
+
+    The old code froze the file at the first MiB and dropped every later
+    event, so a red shard's journal ended long before the failure. Now an
+    overflow compacts: the file keeps its last half (aligned to a line
+    start so every kept JSONL row stays whole) behind a truncation marker,
+    then takes the new write. The cap is unchanged.
+    """
     encoded = line.encode("utf-8", errors="replace")
     if len(encoded) > 8192:
         return
-    marker = b'{"event":"TRUNCATED_APPEND_LOG"}\n'
-    size = path.stat().st_size if path.exists() else 0
-    if size > MAX_APPEND_BYTES - len(marker):
-        return
-    if size + len(encoded) > MAX_APPEND_BYTES - len(marker):
-        encoded = marker
-    with path.open("ab") as stream:
-        stream.write(encoded)
-        stream.flush()
-        os.fsync(stream.fileno())
+    marker = b'{"event":"TRUNCATED_HEAD_DROPPED"}\n'
+    with _APPEND_LOCK:
+        size = path.stat().st_size if path.exists() else 0
+        if size + len(encoded) <= MAX_APPEND_BYTES:
+            with path.open("ab") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            return
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = b""
+        tail = raw[-(MAX_APPEND_BYTES // 2) :]
+        cut = tail.find(b"\n")
+        tail = tail[cut + 1 :] if cut != -1 else b""
+        room = MAX_APPEND_BYTES - len(marker) - len(encoded)
+        if room <= 0:
+            # A single write bigger than the whole cap cannot land; record
+            # the drop like the old code did. Unreachable in production
+            # (writes are <= 8192 bytes against a 1 MiB cap).
+            out = marker
+        else:
+            tail = tail[-room:] if room < len(tail) else tail
+            cut = tail.find(b"\n")
+            tail = tail[cut + 1 :] if cut != -1 else b""
+            out = marker + tail + encoded
+        # Atomic replace: a kill between truncate and write must not eat
+        # the journal the compaction was trying to preserve.
+        tmp = path.with_name(path.name + ".tmp")
+        with tmp.open("wb") as stream:
+            stream.write(out)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
 
 
 def _truncate(path, limit):
+    """Bound a raw dump to ``limit`` bytes, keeping the tail (traceback)."""
     marker = b"\n[TRUNCATED diagnostic evidence]\n"
-    if path.stat().st_size > limit:
-        with path.open("r+b") as stream:
-            stream.truncate(limit)
-            stream.seek(max(0, limit - len(marker)))
-            stream.write(marker[:limit])
-        return True
-    return False
+    size = path.stat().st_size
+    if size <= limit:
+        return False
+    with path.open("rb") as stream:
+        stream.seek(max(0, size - limit + len(marker)))
+        tail = stream.read()
+    cut = tail.find(b"\n")
+    tail = tail[cut + 1 :] if cut != -1 else tail[-(limit - len(marker)) :]
+    path.write_bytes(marker + tail)
+    return True
 
 
 def _cap_worker_raw_files(directory, pid):

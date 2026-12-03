@@ -26,14 +26,15 @@ profile = OperatingProfile(
 ## API
 
 ```python
-from rigplane import OperatingProfile, apply_profile, PRESETS
+from rigplane import OperatingProfile, apply_profile, create_radio, LanBackendConfig
 
+config = LanBackendConfig(host="radio.example", username="YOUR_USER", password="YOUR_PASSWORD", model="IC-7610")
 async with create_radio(config) as radio:
-    # Apply a profile — returns a snapshot for later restore
-    profile = OperatingProfile(frequency_hz=145_500_000, mode="FM", data_mode=True, vox=False)
+    # Apply a 20 m FT8 profile and save a snapshot for later restore.
+    profile = OperatingProfile(frequency_hz=14_074_000, mode="USB", data_mode=True, vox=False)
     snapshot = await apply_profile(radio, profile)
 
-    # ... operate (APRS, packet, etc.) ...
+    # ... operate on 20 m ...
 
     # Restore previous state
     await radio.restore_state(snapshot)
@@ -45,10 +46,10 @@ async with create_radio(config) as radio:
 |-------|------|---------|-------------|
 | `frequency_hz` | `int \| None` | `None` | Tuning frequency in Hz |
 | `mode` | `str \| None` | `None` | Operating mode: `"FM"`, `"USB"`, `"LSB"`, `"CW"`, etc. |
-| `filter_width` | `int \| None` | `None` | Passband filter width in Hz (passed to `set_mode`) |
+| `filter_width` | `int \| None` | `None` | Filter value forwarded as `set_mode(mode, filter_width=...)`: filter number (1–3) on Icom, passband in Hz on external `rigctld`, and ignored by Yaesu CAT. Where the backend supports passband-width operations, use `set_filter_width(width_hz)` / `get_filter_width()` |
 | `vox` | `bool \| None` | `None` | `True` = enable VOX, `False` = disable |
 | `split` | `bool \| None` | `None` | `True` = enable split, `False` = disable |
-| `vfo` | `str \| None` | `None` | Select VFO: `"A"` or `"B"` |
+| `vfo` | `str \| None` | `None` | Select VFO: `"A"`, `"B"`, `"MAIN"` or `"SUB"` |
 | `data_mode` | `bool \| None` | `None` | `True` = enable DATA mode, `False` = disable |
 | `data_off_mod_input` | `int \| None` | `None` | DATA-OFF modulation input source index |
 | `data1_mod_input` | `int \| None` | `None` | DATA-1 modulation input source index. Captured for compatibility; apply/restore do not rewrite it because DATA1 is user-owned. |
@@ -156,7 +157,7 @@ await restore_ic705_data_profile(radio, snapshot)
 
 1. **Snapshot:** `apply_profile` calls `radio.snapshot_state()` to capture the current state
 2. **Apply:** Each field maps to a setter method (`frequency_hz` → `set_freq`, `vox` → `set_vox`, etc.)
-3. **Capability check:** `hasattr(radio, setter_name)` — if the radio lacks a setter, skip it
+3. **Capability check:** most fields map to a setter that is skipped with a `DEBUG` log when the radio lacks it; VFO routes through the receiver/slot protocols (`select_receiver` for `"MAIN"`/`"SUB"`, `set_vfo_slot` for `"A"`/`"B"`, with cross-protocol fallback), and VFO equalize dispatches to `equalize_main_sub()` on dual-RX profiles versus `equalize_vfo_ab(0)` on single-RX ones
 4. **Ordered execution:** VOX → VFO → split → frequency → mode → DATA → modulation inputs → VFO equalize → squelch → scope → final VFO re-select
 5. **Restore:** `radio.restore_state(snapshot)` reverses all changes (best-effort per field)
 

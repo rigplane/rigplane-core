@@ -66,6 +66,9 @@ export default defineConfig({
     toHaveScreenshot: COMPARATOR,
   },
   reporter: process.env.CI ? [['list'], ['html', { open: false }]] : 'list',
+  // MOR-5212 — `webServer.url` is ready before the module graph is; this waits
+  // for every fixture entry to reach `data-harness-ready` before test 1 starts.
+  globalSetup: './tests/e2e/visual/global-setup.ts',
   globalTeardown: './tests/e2e/visual/global-teardown.ts',
   use: {
     baseURL: `http://127.0.0.1:${PORT}`,

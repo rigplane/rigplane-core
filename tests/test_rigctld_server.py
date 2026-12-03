@@ -2225,8 +2225,17 @@ class TestMaxClients:
 
 
 class TestConcurrentClients:
-    async def test_three_concurrent_clients(self, server: RigctldServer) -> None:
-        """All three clients should receive independent responses."""
+    @pytest.mark.timeout(30)
+    async def test_three_concurrent_clients(
+        self, server: RigctldServer, virtual_clock: VirtualClock
+    ) -> None:
+        """All three clients should receive independent responses.
+
+        Frozen virtual time (MOR-5269): the replies arrive through real
+        socket callbacks while the 0.3 s command / 0.5 s idle / 1.0 s read
+        budgets never advance, so a slow loop can no longer turn a reply
+        into ETIMEOUT (RPRT -5) or an EOF mid-round-trip.
+        """
         conns = [await _connect(server) for _ in range(3)]
 
         for _, w in conns:

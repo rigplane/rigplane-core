@@ -89,6 +89,9 @@ TIER1_SYMBOLS: tuple[str, ...] = (
     "RadioProfile",
     "VfoSlotState",
     "YaesuStateExtension",
+    # Start-up abort reason codes (MOR-4972)
+    "StartupAbortReason",
+    "parse_startup_abort_reason",
 )
 
 # Tier-3 module prefixes that must NOT be loaded transitively by tier-1 imports.
