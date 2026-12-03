@@ -61,6 +61,7 @@ from rigplane.web.web_startup import (
 )
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 from rigplane_testkit.icom.simulator import MockIcomRadio
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S
 
 logger = logging.getLogger("soak")
 
@@ -1216,6 +1217,14 @@ async def _start_simulator_stack(
     sim = MockIcomRadio(
         radio_addr=profile.civ_addr,
         single_owner=True,
+        # The recorded IC-7610 dead-session hold (83.4-85.9 s, MOR-3391; the
+        # standalone simulator's default), not the constructor's accelerated
+        # 0.5 s. That equals one PING_PERIOD, so a live, pinging client has
+        # no margin: one late control ping on a loaded runner let the hold
+        # expire, which retired the token, and the stack's data watchdog
+        # reconnected mid-window, under the post probe (MOR-5229; MOR-4946
+        # is the same defect in the test fixtures).
+        keepalive_hold_s=DEFAULT_KEEPALIVE_HOLD_S,
         unsolicited_civ=True,
         unsolicited_interval_s=0.1,
         enable_audio=enable_audio,
