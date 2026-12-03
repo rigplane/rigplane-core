@@ -282,17 +282,14 @@ def acquisition_query_resolver_for_profile(
 
     def resolve_freq_mode(path: FieldPath, receiver: int) -> AcquisitionQuery | None:
         slot = None if path.slot is None else path.slot.value
-        if profile.has_civ_ab_readback and profile.vfo_readback == "absolute":
-            if path.name == "freq_hz" and slot in {"A", "B"}:
+        if profile.operating_frequency_from_03 and path.name == "freq_hz":
+            if slot in {"active", None}:
+                return from_getter("get_freq")
+            if slot in {"A", "B"}:
                 return from_getter(
                     "get_selected_freq" if slot == "A" else "get_unselected_freq"
                 )
-            if slot not in {"active", None}:
-                return None
-            if path.name in {"mode", "filter_num"}:
-                return from_getter("get_mode")
-            if path.name == "freq_hz":
-                return from_getter("get_freq")
+            return None
         if slot in {"A", "B"} or (slot == "unselected" and receiver != 0):
             return None
         selected = receiver == 0 and slot != "unselected"

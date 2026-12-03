@@ -2462,8 +2462,11 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
 def _declared_tx_target_source(profile: Any) -> str | None:
     """Name the mechanism that produces ``global.tx_state.tx_target``, if any."""
 
-    if profile.has_civ_ab_readback:
-        return "RadioPoller selected/unselected derivation (MOR-1496)"
+    if (
+        profile.vfo_readback == "selected_unselected"
+        or profile.operating_frequency_from_03
+    ):
+        return "RadioPoller selected/unselected derivation (MOR-1496, MOR-5291)"
     acquisition = profile.state_acquisition
     if acquisition is None:
         return None

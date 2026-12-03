@@ -876,6 +876,7 @@ class RigConfig:
     filters: tuple[str, ...]
     vfo_scheme: str
     vfo_readback: str
+    operating_frequency_from_03: bool = field(default=False, kw_only=True)
     vfo_main_select: tuple[int, ...] | None
     vfo_sub_select: tuple[int, ...] | None
     vfo_swap_ab: tuple[int, ...] | None
@@ -1166,6 +1167,7 @@ class RigConfig:
             equal_main_sub_code=equal_main_sub,
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
+            operating_frequency_from_03=self.operating_frequency_from_03,
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
             tx_func=self.tx_func,
@@ -3548,6 +3550,20 @@ def load_rig(path: Path) -> RigConfig:
             f"with [vfo].scheme = {scheme!r}; expected {expected_receiver_count}"
         )
 
+    operating_frequency_from_03 = vfo.get("operating_frequency_from_03", False)
+    if type(operating_frequency_from_03) is not bool:
+        raise RigLoadError(
+            f"{filename}: [vfo].operating_frequency_from_03 must be a bool"
+        )
+    if operating_frequency_from_03 and (
+        vfo_readback != "absolute"
+        or scheme != "ab"
+        or data.get("protocol", {}).get("type", "civ") != "civ"
+    ):
+        raise RigLoadError(
+            f"{filename}: operating_frequency_from_03 requires CI-V absolute A/B readback"
+        )
+
     # Validate [modes]
     modes = data["modes"].get("list", [])
     if not isinstance(modes, list) or not all(isinstance(mode, str) for mode in modes):
@@ -4565,6 +4581,7 @@ def load_rig(path: Path) -> RigConfig:
         selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
+        operating_frequency_from_03=operating_frequency_from_03,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,

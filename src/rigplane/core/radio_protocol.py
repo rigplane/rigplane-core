@@ -1656,9 +1656,9 @@ class RelativeVfoState:
     """Provider-neutral Selected/Unselected frequency-mode tuple."""
 
     freq_hz: int
-    mode: str | None
+    mode: str
     filter_num: int | None = None
-    data_mode: int | None = 0
+    data_mode: int = 0
 
 
 class RadioIdentityStatus(Enum):

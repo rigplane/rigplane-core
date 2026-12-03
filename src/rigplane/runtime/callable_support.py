@@ -268,11 +268,9 @@ def _relation_supported(
                 for name in dual_commands
             )
         return (
-            profile.has_civ_ab_readback
-            and (
-                profile.vfo_readback != "absolute"
-                or relation.operation == "write_relative_vfo_frequency"
-            )
+            profile.receiver_count == 1
+            and profile.vfo_scheme == "ab"
+            and profile.vfo_readback == "selected_unselected"
             and all(
                 command_map.has(name) and profile.supports_command(name)
                 for name in relation.commands

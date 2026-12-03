@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,13 +12,12 @@ from rigplane.commands import build_civ_frame, parse_civ_frame
 from rigplane.core.exceptions import CommandError
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
-    Observation,
-    SourceMetadata,
 )
-from rigplane.core.state_store import FreshnessClock, FreshnessState, StateStore
 from rigplane.core.tx_target import KnownTxTarget, UnknownTxTarget
 from rigplane.core.types import bcd_decode, bcd_encode
 from rigplane.core.types import Mode
+from rigplane.profiles import get_radio_profile
+from rigplane.profiles.rig_loader import load_rig, RigLoadError
 from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
 from rigplane.runtime.radio import IcomRadio
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
@@ -25,7 +25,8 @@ from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
 from serial_stub import SplitIcomTransport
 
 # Trimmed from the receive-only G7250 LAN capture, 2026-12-03,
-# t=29.125347..29.202824; scope frames omitted. Keep the A reply AFTER B select.
+# Scope frames omitted; 03 is from the subsequent selected-frequency probe.
+# Keep the A reply AFTER B select.
 CAPTURE = (
     ("c2r", "fefea0e00701fd"),
     ("r2c", "fefee0a00701fd"),
@@ -37,6 +38,8 @@ CAPTURE = (
     ("r2c", "fefee0a025010040241400fd"),
     ("c2r", "fefea0e02601fd"),
     ("r2c", "fefee0a02601000001fd"),
+    ("c2r", "fefea0e003fd"),
+    ("r2c", "fefee0a0030040241400fd"),
 )
 
 
@@ -74,8 +77,14 @@ class VfoPeer(SplitIcomTransport):
                 reply = b"\xfb"
             else:
                 reply = bytes([command]) + data + bcd_encode(self.frequencies[slot])
+        elif command == 0x03:
+            reply = b"\x03" + bcd_encode(self.frequencies[self.selected])
         elif command == 0x26:
-            reply = bytes([command]) + data + b"\x00\x00\x01"
+            if len(data) == 4:
+                self.mode = data[1:]
+                reply = b"\xfb"
+            else:
+                reply = bytes([command]) + data + getattr(self, "mode", b"\x00\x00\x01")
         elif command == 0x04:
             reply = b"\x04\x00\x01"
         elif command == 0x0F:
@@ -94,8 +103,7 @@ class VfoPeer(SplitIcomTransport):
 
 @pytest.fixture
 async def pair(request):
-    model = getattr(request, "param", "G7250")
-    radio = IcomRadio("127.0.0.1", model=model)
+    radio = IcomRadio("127.0.0.1", model=getattr(request, "param", "G7250"))
     wire = VfoPeer(radio)
     radio._connected = True
     radio._civ_transport = wire
@@ -109,16 +117,38 @@ async def pair(request):
         radio._civ_transport = None
 
 
+ACTIVE = FieldPath.active("0", "freq_mode", "freq_hz")
+BINDING = FieldPath.active_slot("0")
+OTHER = FieldPath.unselected("0", "freq_mode", "freq_hz")
+
+
 def value(radio, path):
-    return radio.state_store.snapshot().field(path).value
+    return radio.state_store.field(path).value
 
 
-async def test_exact_capture_b_select_does_not_publish_a_as_current(pair):
+async def refresh(radio):
+    for command, data in ((0x25, b"\x00"), (0x25, b"\x01"), (0x03, b"")):
+        await radio.send_civ(command, data=data, wait_response=True)
+
+
+async def test_capture_b_selected_never_publishes_a_as_current(pair):
     radio, wire, poller = pair
-    assert radio.profile.vfo_readback == "absolute"
-    await radio.set_vfo_slot("B")  # Real tracker consumes 07 01 echo as ACK.
+
+    published = []
+
+    def on_state_change(name, data):
+        if name != "state_store_changed":
+            return
+        try:
+            current = value(radio, ACTIVE)
+        except KeyError:
+            return
+        published.append((current, radio.radio_state.main.freq))
+
+    radio._on_state_change = on_state_change
+    await radio.set_vfo_slot("B")
     assert wire.bodies == [b"\x07\x01"]
-    assert value(radio, FieldPath.active_slot("0")) == "B"
+    assert value(radio, BINDING) == "B"
     for direction, hex_frame in CAPTURE[2:]:
         if direction != "r2c":
             continue
@@ -126,179 +156,114 @@ async def test_exact_capture_b_select_does_not_publish_a_as_current(pair):
             parse_civ_frame(bytes.fromhex(hex_frame)), generation=radio._civ_epoch
         )
         try:
-            current = value(radio, FieldPath.active("0", "freq_mode", "freq_hz"))
+            current = value(radio, ACTIVE)
         except KeyError:
             continue
         assert current == 14_244_000
-    assert (
-        value(radio, FieldPath.vfo_slot("0", "A", "freq_mode", "freq_hz")) == 7_278_000
-    )
-    assert (
-        value(radio, FieldPath.vfo_slot("0", "B", "freq_mode", "freq_hz")) == 14_244_000
-    )
-    assert value(radio, FieldPath.active("0", "freq_mode", "freq_hz")) == 14_244_000
-    assert value(radio, FieldPath.unselected("0", "freq_mode", "freq_hz")) == 7_278_000
+        assert radio.radio_state.main.freq == 14_244_000
+    assert published
+    assert set(published) == {(14_244_000, 14_244_000)}
+    assert value(radio, ACTIVE) == 14_244_000
+    assert value(radio, BINDING) == "B"
+    assert value(radio, OTHER) == 7_278_000
+    for slot in ("A", "B"):
+        assert (
+            value(radio, FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz"))
+            == wire.frequencies[slot]
+        )
     await radio.send_civ(0x0F, wait_response=True)
     assert poller._compute_tx_target() == KnownTxTarget(
         receiver="MAIN", slot="B", frequency_hz=14_244_000
     )
-    wire.split = True
-    await radio.send_civ(0x0F, wait_response=True)
-    assert poller._compute_tx_target() == KnownTxTarget(
-        receiver="MAIN", slot="A", frequency_hz=7_278_000
-    )
 
 
-@pytest.mark.parametrize("pair", ["G7250", "IC-7300", "IC-705"], indirect=True)
-async def test_shared_select_binding_and_tx_target(pair):
+async def test_front_panel_switch_is_followed_without_core_select(pair):
     radio, wire, poller = pair
-    await poller._execute(SelectVfo("B"))
-    assert value(radio, FieldPath.active_slot("0")) == "B"
-    assert value(radio, FieldPath.active("0", "freq_mode", "freq_hz")) == 14_244_000
-    assert (
-        value(radio, FieldPath.vfo_slot("0", "A", "freq_mode", "freq_hz")) == 7_278_000
-    )
-    assert (
-        value(radio, FieldPath.vfo_slot("0", "B", "freq_mode", "freq_hz")) == 14_244_000
-    )
-    if radio.profile.vfo_readback == "absolute":
-        assert not any(body[0] == 0x26 for body in wire.bodies)
-        with pytest.raises(KeyError):
-            value(radio, FieldPath.vfo_slot("0", "A", "freq_mode", "mode"))
-        for builder in (FieldPath.active, FieldPath.unselected):
-            with pytest.raises(KeyError):
-                value(radio, builder("0", "freq_mode", "data_mode"))
-    else:
-        assert b"\x26\x00" in wire.bodies and b"\x26\x01" in wire.bodies
+    await refresh(radio)
+    assert value(radio, BINDING) == "A"
+    published = []
 
+    def on_state_change(name, data):
+        if name != "state_store_changed":
+            return
+        try:
+            current = value(radio, ACTIVE)
+        except KeyError:
+            return
+        published.append((current, radio.radio_state.main.freq))
 
-async def test_unknown_selection_preserves_absolute_slots_without_guessing(pair):
-    radio, _, poller = pair
-    for direction, hex_frame in CAPTURE[2:]:
-        if direction == "r2c":
-            await radio._civ_runtime._route_civ_frame(
-                parse_civ_frame(bytes.fromhex(hex_frame)), generation=radio._civ_epoch
-            )
-    assert (
-        value(radio, FieldPath.vfo_slot("0", "B", "freq_mode", "freq_hz")) == 14_244_000
-    )
-    for path in (
-        FieldPath.active_slot("0"),
-        FieldPath.active("0", "freq_mode", "freq_hz"),
-        FieldPath.active("0", "freq_mode", "mode"),
-    ):
-        with pytest.raises(KeyError):
-            value(radio, path)
+    radio._on_state_change = on_state_change
+    wire.selected = "B"
+    await radio.send_civ(0x03, wait_response=True)
+    assert published
+    assert set(published) == {(14_244_000, 14_244_000)}
+    assert value(radio, ACTIVE) == 14_244_000
+    with pytest.raises(KeyError):
+        value(radio, BINDING)
     assert isinstance(poller._compute_tx_target(), UnknownTxTarget)
-    with pytest.raises(CommandError, match="selection is unknown"):
-        await radio.read_relative_vfo(selected=True)
+    await refresh(radio)
+    assert value(radio, BINDING) == "B"
+    assert value(radio, OTHER) == 7_278_000
+    assert not any(body[0] == 0x07 for body in wire.bodies)
 
 
-async def test_connect_policy_selects_a_once_and_reset_loses_selection(pair):
+@pytest.mark.parametrize("known", [None, "A", "B"])
+async def test_equal_frequencies_keep_only_last_known_slot(pair, known):
+    radio, wire, _ = pair
+    if known:
+        await radio.set_vfo_slot(known)
+    wire.frequencies["B"] = wire.frequencies["A"]
+    await refresh(radio)
+    assert value(radio, ACTIVE) == 7_278_000
+    if known:
+        assert await radio.get_vfo_slot() == known
+        await radio.set_freq(7_279_000)
+        assert wire.frequencies[known] == 7_279_000
+    else:
+        with pytest.raises(CommandError, match="selection is unknown"):
+            await radio.set_freq(7_279_000)
+        assert all(body[0] != 0x05 and len(body) <= 2 for body in wire.bodies)
+
+
+async def test_equal_frequencies_preserve_last_passively_resolved_slot(pair):
+    radio, wire, _ = pair
+    wire.selected = "B"
+    await refresh(radio)
+    wire.frequencies["A"] = wire.frequencies["B"]
+    await refresh(radio)
+    assert await radio.get_vfo_slot() == "B"
+
+
+async def test_connect_selects_a_once_and_session_reset_forgets_it(pair):
     radio, wire, poller = pair
     await poller.select_vfo_a_on_connect(read_only=False)
     await poller.select_vfo_a_on_connect(read_only=False)
     assert wire.bodies.count(b"\x07\x00") == 1
-    assert value(radio, FieldPath.active_slot("0")) == "A"
+    assert value(radio, BINDING) == "A"
+    wire.frequencies["B"] = wire.frequencies["A"]
+    await refresh(radio)
+    assert await radio.get_vfo_slot() == "A"
     poller.reset_vfo_session()
-    with pytest.raises(KeyError):
-        value(radio, FieldPath.active_slot("0"))
+    await refresh(radio)
+    with pytest.raises(CommandError, match="selection is unknown"):
+        await radio.get_vfo_slot()
 
 
-async def test_absolute_poll_queries_read_slots_and_plain_selected_mode(pair):
-    radio, _, _ = pair
-    resolver = acquisition_query_resolver_for_profile(radio.profile)
-    for slot, selector in (("A", 0), ("B", 1)):
-        query = resolver(FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz"))
-        assert (
-            query is not None
-            and query.command == 0x25
-            and query.data == bytes([selector])
-        )
-    query = resolver(FieldPath.active("0", "freq_mode", "mode"))
-    assert query is not None and query.command == 0x04
-    assert resolver(FieldPath.unselected("0", "freq_mode", "mode")) is None
-    assert not replace(radio.profile, protocol_type="yaesu_cat").has_civ_ab_readback
-    assert not replace(radio.profile, receiver_count=2).has_civ_ab_readback
-
-
-def test_absolute_frequency_refresh_does_not_renew_mode():
-    clock = FreshnessClock(start=10)
-    store = StateStore(freshness_clock=clock)
-    store.configure_relative_vfo_retention(
-        generation=store.provider_generation,
-        max_age=8,
-        coherence_window=2,
-        require_mode=False,
-    )
-
-    def observe(path, value):
-        store.apply_current(
-            Observation(
-                path=path,
-                value=value,
-                source=SourceMetadata(source="command_response", provider="icom_civ"),
-                timestamp_monotonic=clock.now(),
-            )
-        )
-
-    observe(FieldPath.active_slot("0"), "B")
-    mode = FieldPath.active("0", "freq_mode", "mode")
-    observe(mode, "LSB")
-    for _ in range(4):
-        observe(FieldPath.active("0", "freq_mode", "freq_hz"), 14_244_000)
-        observe(FieldPath.unselected("0", "freq_mode", "freq_hz"), 7_278_000)
-        clock.advance(3)
-    store.mark_stale_due(now=clock.now())
-    assert store.field(mode).freshness is FreshnessState.STALE
-    assert (
-        store.field(FieldPath.vfo_slot("0", "B", "freq_mode", "mode")).freshness
-        is FreshnessState.STALE
-    )
-    assert (
-        store.field(FieldPath.active("0", "freq_mode", "freq_hz")).freshness
-        is FreshnessState.FRESH
-    )
-
-
-@pytest.mark.parametrize("reject", [False, True])
-async def test_bare_sdk_selection_invalidates_current_without_poller(
-    monkeypatch, reject
-):
-    radio = IcomRadio("127.0.0.1", model="G7250")
-    monkeypatch.setattr(radio, "_check_connected", lambda: None)
-    response = AsyncMock(return_value=parse_civ_frame(bytes.fromhex("fefee0a0fbfd")))
-    monkeypatch.setattr(radio, "_send_civ_expect", response)
-    await radio.set_vfo_slot("A")
-    radio._civ_runtime._update_state_cache_from_frame(
-        parse_civ_frame(bytes.fromhex("fefee0a0030080270700fd"))
-    )
-    assert value(radio, FieldPath.active("0", "freq_mode", "freq_hz")) == 7_278_000
-    if reject:
-        response.return_value = parse_civ_frame(bytes.fromhex("fefee0a0fafd"))
-        with pytest.raises(CommandError):
-            await radio.set_vfo_slot("B")
-        with pytest.raises(CommandError, match="selection is unknown"):
-            await radio.get_vfo_slot()
-    else:
-        await radio.set_vfo_slot("B")
-        assert await radio.get_vfo_slot() == "B"
-    with pytest.raises(KeyError):
-        value(radio, FieldPath.active("0", "freq_mode", "freq_hz"))
-
-
-async def test_ambiguous_mode_writes_fail_before_io(pair):
+@pytest.mark.parametrize("selected", ["A", "B"])
+async def test_frequency_write_uses_resolved_slot_never_05(pair, selected):
     radio, wire, _ = pair
-    with pytest.raises(CommandError, match="unverified"):
-        await radio.set_mode(Mode.USB)
-    with pytest.raises(CommandError, match="unavailable"):
-        await radio.write_relative_vfo_mode(Mode.USB, selected=False)
-    assert wire.bodies == []
+    wire.selected = selected
+    await refresh(radio)
+    await radio.set_freq(14_245_000)
+    assert wire.frequencies[selected] == 14_245_000
+    other = "A" if selected == "B" else "B"
+    assert wire.frequencies[other] == (7_278_000 if other == "A" else 14_244_000)
+    assert not any(body[0] == 0x05 for body in wire.bodies)
+    selector = b"\x00" if selected == "A" else b"\x01"
+    assert b"\x25" + selector + bcd_encode(14_245_000) in wire.bodies
 
 
-async def test_queued_absolute_frequency_write_refuses_after_selection_aba(
-    pair, monkeypatch
-):
+async def test_queued_write_refuses_selection_aba(pair, monkeypatch):
     radio, wire, _ = pair
     await radio.set_vfo_slot("A")
 
@@ -306,50 +271,184 @@ async def test_queued_absolute_frequency_write_refuses_after_selection_aba(
         await radio.set_vfo_slot("B")
         await radio.set_vfo_slot("A")
         kwargs["is_current"]()
-        raise AssertionError("stale SET must not reach the wire")
+        raise AssertionError("stale SET reached the wire")
 
     monkeypatch.setattr(radio, "send_civ", queued_send)
     with pytest.raises(CommandError, match="selection changed"):
-        await radio.write_relative_vfo_frequency(14_245_000, selected=False)
+        await radio.write_relative_vfo_frequency(14_245_000, selected=True)
     assert all(body[0] == 0x07 for body in wire.bodies)
 
 
-async def test_absolute_tuple_rejects_selection_aba_during_mode_read(pair, monkeypatch):
+async def test_partial_refresh_does_not_reuse_previous_slot_pair(pair):
+    radio, wire, _ = pair
+    await refresh(radio)
+    wire.frequencies["A"] = 7_279_000
+    await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+    # A changed slot cannot republish the preceding operating-frequency read.
+    with pytest.raises(KeyError):
+        value(radio, ACTIVE)
+    with pytest.raises(KeyError):
+        value(radio, BINDING)
+    await radio.send_civ(0x03, wait_response=True)
+    assert value(radio, ACTIVE) == 7_279_000
+    with pytest.raises(KeyError):
+        value(radio, BINDING)
+    await radio.send_civ(0x25, data=b"\x01", wait_response=True)
+    assert value(radio, BINDING) == "A"
+
+
+async def test_profile_queries_change_frequency_only(pair):
     radio, _, _ = pair
-    await radio.set_vfo_slot("A")
-    original = radio._send_civ_expect
-
-    async def read(frame, **kwargs):
-        response = await original(frame, **kwargs)
-        if frame[4] == 0x04:
-            await radio.set_vfo_slot("B")
-            await radio.set_vfo_slot("A")
-        return response
-
-    monkeypatch.setattr(radio, "_send_civ_expect", read)
-    with pytest.raises(CommandError, match="selection changed"):
-        await radio.read_relative_vfo(selected=True)
+    assert radio.profile.operating_frequency_from_03 is True
+    resolve = acquisition_query_resolver_for_profile(radio.profile)
+    assert resolve(ACTIVE).command == 0x03
+    for slot, selector in (("A", 0), ("B", 1)):
+        query = resolve(FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz"))
+        assert (query.command, query.data) == (0x25, bytes([selector]))
+    query = resolve(FieldPath.active("0", "freq_mode", "mode"))
+    assert (query.command, query.data) == (0x26, b"\x00")
+    assert resolve(OTHER) is None
 
 
-@pytest.mark.parametrize("selected", ["A", "B"])
-async def test_normal_frequency_set_uses_selected_absolute_slot(pair, selected):
+async def test_mode_writes_keep_origin_main_26_route(pair):
     radio, wire, _ = pair
-    await radio.set_vfo_slot(selected)
+    await radio.set_mode(Mode.CW)
+    assert any(body[:2] == b"\x26\x00" and len(body) == 5 for body in wire.bodies)
+    assert not any(body[0] == 0x04 for body in wire.bodies)
+
+
+@pytest.mark.parametrize("pair", ["IC-7300", "IC-705"], indirect=True)
+async def test_selected_unselected_profiles_unchanged(pair):
+    radio, wire, poller = pair
+    assert not radio.profile.operating_frequency_from_03
+    assert radio.profile.vfo_readback == "selected_unselected"
+    await poller._execute(SelectVfo("B"))
+    assert value(radio, ACTIVE) == 14_244_000
+    assert b"\x26\x00" in wire.bodies
+    assert b"\x26\x01" in wire.bodies
+    query = acquisition_query_resolver_for_profile(radio.profile)(ACTIVE)
+    assert (query.command, query.data) == (0x25, b"\x00")
+
+
+def test_cat_and_dual_rx_profiles_do_not_opt_in():
+    for model in ("FT-991A", "IC-7610"):
+        assert not get_radio_profile(model).operating_frequency_from_03
+
+
+@pytest.mark.parametrize("raw", ['"yes"', "1"])
+def test_profile_rejects_untyped_operating_frequency_fact(tmp_path, raw):
+    source = (
+        Path("rigs/g7250.toml")
+        .read_text()
+        .replace(
+            "operating_frequency_from_03 = true", f"operating_frequency_from_03 = {raw}"
+        )
+    )
+    path = tmp_path / "bad.toml"
+    path.write_text(source)
+    with pytest.raises(RigLoadError, match="must be a bool"):
+        load_rig(path)
+
+
+async def test_shared_mechanism_uses_profile_fact_without_model_identity(pair):
+    radio, wire, _ = pair
+    radio._profile = replace(
+        get_radio_profile("IC-705"),
+        vfo_readback="absolute",
+        operating_frequency_from_03=True,
+    )
+    wire.selected = "B"
+    await refresh(radio)
+    assert value(radio, ACTIVE) == 14_244_000
+    assert await radio.get_vfo_slot() == "B"
     await radio.set_freq(14_245_000)
-    assert wire.frequencies[selected] == 14_245_000
-    other = "B" if selected == "A" else "A"
-    assert wire.frequencies[other] == (14_244_000 if other == "B" else 7_278_000)
-    selector = b"\x01" if selected == "B" else b"\x00"
-    assert wire.bodies[-2:] == [
-        b"\x25" + selector + bcd_encode(14_245_000),
-        b"\x25" + selector,
-    ]
+    assert wire.frequencies["B"] == 14_245_000
 
 
-@pytest.mark.parametrize("split", [False, True])
-async def test_current_frequency_read_uses_selected_b_even_with_split(pair, split):
+async def test_tuning_between_reads_reports_unknown_until_new_pair(pair):
     radio, wire, _ = pair
-    await radio.set_vfo_slot("B")
-    wire.split = split
-    assert await radio.get_freq(bypass_cache=True) == 14_244_000
-    assert wire.bodies[-1] == b"\x25\x01"
+    await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+    await radio.send_civ(0x25, data=b"\x01", wait_response=True)
+    wire.frequencies["A"] = 7_279_000
+    await radio.send_civ(0x03, wait_response=True)
+    assert value(radio, ACTIVE) == 7_279_000
+    with pytest.raises(CommandError, match="selection is unknown"):
+        await radio.set_freq(7_280_000)
+    await refresh(radio)
+    assert await radio.get_vfo_slot() == "A"
+
+
+async def test_retired_generation_cannot_restore_selection(pair):
+    radio, _, _ = pair
+    await refresh(radio)
+    generation = radio.state_store.provider_generation
+    radio.state_store.begin_provider_generation()
+    for _, hex_frame in CAPTURE:
+        if hex_frame[4:8] != "e0a0":
+            continue
+        radio._civ_runtime._apply_state_store_observations(
+            parse_civ_frame(bytes.fromhex(hex_frame)), generation=generation
+        )
+    with pytest.raises(CommandError, match="selection is unknown"):
+        await radio.get_vfo_slot()
+
+
+async def test_expired_partial_pair_cannot_resolve_selection(pair, monkeypatch):
+    from rigplane.runtime import _civ_rx
+    from rigplane.testing.timing import VirtualClock
+
+    clock = VirtualClock(start=100)
+    clock.scope_to(monkeypatch, _civ_rx)
+    radio, _, _ = pair
+    monkeypatch.setattr(
+        radio.state_store, "_freshness_clock", SimpleNamespace(now=clock)
+    )
+    await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+    a = radio.state_store.field(FieldPath.vfo_slot("0", "A", "freq_mode", "freq_hz"))
+    clock.advance(a.max_age + 1)
+    await radio.send_civ(0x25, data=b"\x01", wait_response=True)
+    await radio.send_civ(0x03, wait_response=True)
+    assert value(radio, ACTIVE) == 7_278_000
+    with pytest.raises(CommandError, match="selection is unknown"):
+        await radio.set_freq(7_279_000)
+    await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+    assert await radio.get_vfo_slot() == "A"
+
+
+async def test_expired_resolved_binding_refuses_write_without_freshness_tick(
+    pair, monkeypatch
+):
+    from rigplane.runtime import _civ_rx
+    from rigplane.testing.timing import VirtualClock
+
+    clock = VirtualClock(start=100)
+    clock.scope_to(monkeypatch, _civ_rx)
+    radio, wire, _ = pair
+    monkeypatch.setattr(
+        radio.state_store, "_freshness_clock", SimpleNamespace(now=clock)
+    )
+    await refresh(radio)
+    binding = radio.state_store.field(BINDING)
+    clock.advance(binding.max_age + 1)
+    sent = list(wire.bodies)
+    with pytest.raises(CommandError, match="selection is unknown"):
+        await radio.set_freq(7_279_000)
+    assert wire.bodies == sent
+
+
+async def test_03_before_old_selected_slot_cannot_change_legacy_current(pair):
+    radio, wire, _ = pair
+    wire.selected = "B"
+    await refresh(radio)
+    assert radio.radio_state.main.freq == 14_244_000
+    wire.selected = "A"
+    await radio.send_civ(0x03, wait_response=True)
+    assert radio.radio_state.main.freq == 7_278_000
+    await radio.send_civ(0x25, data=b"\x01", wait_response=True)
+    assert radio.radio_state.main.freq == 7_278_000
+    await radio.send_civ(0x25, data=b"\x00", wait_response=True)
+    assert radio.radio_state.main.freq == 7_278_000
+    await radio.send_civ(0x03, wait_response=True)
+    assert await radio.get_vfo_slot() == "A"
+    assert radio.radio_state.main.vfo_a.freq_hz == 7_278_000
+    assert radio.radio_state.main.vfo_b.freq_hz == 14_244_000

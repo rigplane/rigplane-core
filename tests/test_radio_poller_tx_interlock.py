@@ -946,7 +946,7 @@ async def test_application_connect_refuses_without_fresh_rx(state: str) -> None:
 
 @pytest.mark.parametrize(
     "overrides",
-    ({"receiver_count": 2}, {"vfo_scheme": "main_sub"}, {"vfo_readback": "none"}),
+    ({"receiver_count": 2}, {"vfo_scheme": "main_sub"}, {"vfo_readback": "absolute"}),
 )
 async def test_application_connect_leaves_other_topologies_alone(
     overrides: dict,
