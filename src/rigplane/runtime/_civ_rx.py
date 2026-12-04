@@ -71,6 +71,7 @@ from rigplane.core.exceptions import (
     TimeoutError,
 )
 from rigplane.core.transport import IcomTransport
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
 from rigplane.core.tx_safety import ProviderPttObservation, RadioTx
 from rigplane.core.tx_target import (
@@ -3829,7 +3830,9 @@ class CivRuntime:
         """Decode a 0x1A/0x03 filter-width frame to Hz.
 
         Profile-dependent: ``segmented_bcd_index`` BCD-decodes the response
-        byte, while ``raw_byte_index`` uses the first data byte directly. The
+        byte, while ``segmented_binary_index`` and ``raw_byte_index`` use the
+        first data byte directly. The encoding may be overridden per
+        transport by ``[filters].encoding_by_transport`` (MOR-5172). The
         resulting index is mapped to Hz via the mode/data-mode filter rule.
         Shared by ``_observations_from_frame`` and ``_handle_1a`` (MOR-437).
         """
@@ -3837,14 +3840,24 @@ class CivRuntime:
         from rigplane.commands import _bcd_decode_value, filter_index_to_hz
 
         profile = getattr(self._host, "_profile", None)
-        encoding = getattr(profile, "filter_width_encoding", None)
-        if encoding == "raw_byte_index":
+        if profile is not None:
+            # MOR-5172: the index byte's encoding is per-transport profile
+            # data (``[filters].encoding_by_transport``) — e.g. the G7250
+            # answers 1A 03 with the index in packed BCD over USB serial and
+            # in plain binary over LAN (LIVE 2026-12-02).
+            encoding = profile.filter_width_encoding_for_transport(
+                control_transport_of(self._host)
+            )
+        else:
+            encoding = None
+        if encoding in {"raw_byte_index", "segmented_binary_index"}:
             filter_index = frame.data[0]
         else:
             filter_index = _bcd_decode_value(frame.data)
         rx = self._resolve_filter_width_receiver(frame)
         if profile is not None and encoding in {
             "segmented_bcd_index",
+            "segmented_binary_index",
             "raw_byte_index",
         }:
             rule = profile.resolve_filter_rule(

@@ -5,7 +5,8 @@
  *
  * The rows pin the operator-facing contract the width row and the spectrum
  * chip render from:
- *  - no `filter_width` capability → `unsupported`;
+ *  - no `filter_width_readback` capability (MOR-5172: the width READING is
+ *    unobservable) → `unsupported`;
  *  - NARROW confirmed on while the width leaf is withheld (the declared-
  *    absent discard of MOR-2803) → `narrow`, never a Hz value;
  *  - the `filterWidthRadioDefault` flag confirmed true → `radio-default`
@@ -86,8 +87,11 @@ function state(overrides: {
 }
 
 describe('deriveFilterWidthDisplay truth table (MOR-3677)', () => {
-  it('a radio without the filter_width capability is unsupported', () => {
-    const withoutWidth = FTX1_CAPABILITIES.capabilities.filter((name) => name !== 'filter_width');
+  // MOR-5172: the gate moved to the loader-derived READBACK tag — the FTX-1
+  // keeps its write-side `filter_width` here and still reads unsupported
+  // exactly when no width READING can arrive.
+  it('a radio without the filter_width_readback capability is unsupported', () => {
+    const withoutWidth = FTX1_CAPABILITIES.capabilities.filter((name) => name !== 'filter_width_readback');
     expect(deriveFilterWidthDisplay(state(), caps({ capabilities: withoutWidth }), 'MAIN'))
       .toEqual({ state: 'unsupported' });
   });

@@ -383,6 +383,90 @@ def test_polled_squelch_leaf_stream_rebuilds_what_the_top_level_delta_rebuilds(
     )
 
 
+# ── MOR-5172: the connected G7250 over LAN ───────────────────────────────
+# The frontend companion
+# `frontend/src/components-v2/wiring/__tests__/semantic-scope-projection.component.test.ts`
+# replays these two documents through the real ws-client into the scope
+# wiring: the read-only width must draw the passband overlay with the
+# known-zero shift. Both documents come from a real radio-backed server
+# (only the CI-V hardware faked at the frame boundary), so a server that
+# stops publishing the width capability or the width observation fails
+# here and in the generator drift check above — never silently.
+
+
+def test_connected_lan_case_exists_only_for_g7250() -> None:
+    with_case = {model for model, entry in _GOLDENS.items() if "connectedLan" in entry}
+    assert with_case == {"G7250"}
+    assert "connectedLanCapabilities" in _GOLDENS["G7250"]
+
+
+def test_connected_lan_envelope_matches_wire_schema() -> None:
+    validated = StateUpdateEnvelope.model_validate(_GOLDENS["G7250"]["connectedLan"])
+    assert validated.type == "full"
+
+
+def test_connected_lan_envelope_and_capabilities_share_one_epoch() -> None:
+    entry = _GOLDENS["G7250"]
+    envelope = entry["connectedLan"]
+    capabilities = entry["connectedLanCapabilities"]
+    assert envelope["stateContractVersion"] == envelope["data"]["stateContractVersion"]
+    assert envelope["providerGeneration"] == envelope["data"]["providerGeneration"]
+    assert envelope["providerGeneration"] == capabilities["providerGeneration"]
+    assert capabilities["model"] == "G7250"
+
+
+def test_connected_lan_capabilities_publish_the_readback_and_scope_tags() -> None:
+    """The width/scope facts exist only because a radio backs the server."""
+    entry = _GOLDENS["G7250"]
+    connected = entry["connectedLanCapabilities"]
+    assert "filter_width_readback" in connected["capabilities"]
+    assert "scope" in connected["capabilities"]
+    assert connected["scope"] is True
+    assert "radio" in connected["scopeSources"]
+    # The no-radio body publishes no tags: these are connected-only facts.
+    assert "filter_width_readback" not in entry["capabilities"]["capabilities"]
+    assert "scope" not in entry["capabilities"]["capabilities"]
+
+
+def test_connected_lan_polled_is_the_next_width_poll() -> None:
+    """The same width reply observed again: newer marker, same 2400 Hz."""
+    entry = _GOLDENS["G7250"]
+    baseline = entry["connectedLan"]
+    polled = entry["connectedLanPolled"]
+    assert StateUpdateEnvelope.model_validate(polled).type == "full"
+    assert polled["data"]["main"]["filterWidth"] == 2400
+    base_status = baseline["data"]["fieldStatus"]["main.filterWidth"]
+    poll_status = polled["data"]["fieldStatus"]["main.filterWidth"]
+    assert poll_status["observed"] is True
+    assert poll_status["lastObservedMonotonic"] > base_status["lastObservedMonotonic"]
+    assert polled["observationSeq"] > baseline["observationSeq"]
+
+
+def test_connected_lan_observes_the_width_scenario() -> None:
+    """Selected freq/mode/filter and the LAN width read, all observed fresh."""
+    data = _GOLDENS["G7250"]["connectedLan"]["data"]
+    main = data["main"]
+    field_status = data["fieldStatus"]
+    assert data["active"] == "MAIN"
+    assert main["freqHz"] == 1_825_000
+    assert main["mode"] == "USB"
+    assert main["filter"] == 2
+    assert main["filterWidth"] == 2400
+    # The G7250 reports no slot letter: the slot stays unobserved, which is
+    # what lets the frontend project the slotless single selection.
+    assert main["activeSlot"] is None
+    assert field_status["main.activeSlot"]["observed"] is False
+    for path in (
+        "active",
+        "main.freqHz",
+        "main.mode",
+        "main.filter",
+        "main.filterWidth",
+    ):
+        assert field_status[path]["observed"] is True, path
+        assert field_status[path]["availability"] == "available", path
+
+
 # ── MOR-4711: the slotted A/B capture scenario ─────────────────────────────
 # The frontend companion
 # `frontend/src/semantic/__tests__/VfoSurface.slotted-band-wire.isolated.test.ts`

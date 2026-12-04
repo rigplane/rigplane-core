@@ -82,7 +82,7 @@ function liveCaps(): Capabilities {
   return {
     stateContractVersion: 1, providerGeneration: PROVIDER_GENERATION,
     model: 'fixture', scope: false, audio: false, tx: false,
-    capabilities: ['filter_width', 'filter_shape', 'pbt'],
+    capabilities: ['filter_width', 'filter_width_readback', 'filter_shape', 'pbt'],
     receivers: 1, vfoScheme: 'single',
     freqRanges: [], modes: ['USB'], filters: ['FIL1'],
     filterWidthMin: 50, filterWidthMax: 3600,

@@ -272,6 +272,12 @@ export function withModeFilter(fixture: RadioViewModel): RadioViewModel {
     filterWidthDisplay: { state: 'known', hz: 2400, stale: false },
     filterWidthMin: known(50),
     filterWidthMax: known(3600),
+    // MOR-5172 review round: "fully observed" means a radio with a REAL
+    // width write (e.g. IC-7300/FTX-1), so this base fixture defaults the
+    // write-presentation gate to true — tests exercising the read-only
+    // (G7250/X6200-shaped, no `filter_width`) case override it explicitly
+    // in the consuming test file.
+    filterWidthControlStructural: true,
   };
   return { ...fixture, modeFilter };
 }

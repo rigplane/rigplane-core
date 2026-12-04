@@ -209,6 +209,10 @@ function withMeters(state: ServerState): ServerState {
  * structural everywhere; what they lack on the bare topology states is a
  * READING — `mainSubState` observes only `freqHz`/`mode`/`filter`, so the
  * chips render unknown (dimmed, no value). This overlay makes them known.
+ * MOR-5172: the BW chip is a READ-side width fact, so it gates on the
+ * loader-derived `filter_width_readback` tag (`radio-view-model-adapter.ts`
+ * `deriveReceiverIndicators`), not on the write-side `filter_width`;
+ * `baseCaps` declares both, exactly as the real IC-7610 server does.
  *
  * DELIBERATELY an overlay applied only by the phone-witness fixture below,
  * never by `mainSubState` itself: every desktop/reference/LCD fixture is
@@ -319,7 +323,12 @@ const baseCaps = (): Capabilities => ({
     // receivers, so the real server serves both notch-width tags too.
     'manual_notch_width', 'manual_notch_width_sub',
     'antenna', 'rx_antenna', 'nb', 'nr', 'notch', 'apf', 'twin_peak', 'pbt',
-    'filter_width', 'filter_shape', 'split', 'ssb_tx_bw', 'cw', 'break_in', 'rit', 'xit',
+    // MOR-5172: `filter_width_readback` is the loader-derived READ-side tag
+    // (`get_filter_width` + a `[filters.width]` table, `rig_loader.py:
+    // load_rig`); the real server serves it beside the write-side
+    // `filter_width` for this IC-7610 shape, and every read-side width
+    // surface (width row, BW chip, passband overlay) gates on it.
+    'filter_width', 'filter_width_readback', 'filter_shape', 'split', 'ssb_tx_bw', 'cw', 'break_in', 'rit', 'xit',
     'meters', 'data_mode', 'mod_input_routing', 'agc', 'power_control', 'dial_lock',
     'scan', 'bsr', 'main_sub_tracking', 'tuning_step', 'band_edge', 'xfc', 'system_settings',
     'scope', 'vox', 'compressor', 'monitor', 'drive_gain',

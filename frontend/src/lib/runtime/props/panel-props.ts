@@ -453,6 +453,15 @@ export interface FilterProps {
    *  lit (MOR-2978). */
   filterShape: number | null;
   hasFilterShape: boolean;
+  /**
+   * MOR-5172 review round: whether the radio has a REAL `set_filter_width`
+   * command of its own (the write-side `filter_width` tag). Read-only
+   * radios (G7250, X6200) carry the `filter_width_readback` tag but not
+   * this one — `FilterPanel.svelte` gates its width slider, preset
+   * sliders and reset paths on this flag while the BW readout keeps
+   * showing the observed reading. Same shape as `hasFilterShape` above.
+   */
+  hasFilterWidth: boolean;
   filterLabels: string[];
   filterWidth: number;
   /** MOR-3677: the Hz-less width display states the legacy sidebar names
@@ -550,6 +559,10 @@ export function toFilterProps(
     // buttons commanding a control the radio does not have (same class
     // as MOR-1494's IF-shift row).
     hasFilterShape: hasCap(caps, 'filter_shape'),
+    // MOR-5172 review round: the width WRITE gate — the write-side
+    // `filter_width` tag, never the read-side `filter_width_readback`
+    // tag the width READING follows.
+    hasFilterWidth: hasCap(caps, 'filter_width'),
     filterLabels: caps?.filters ?? [],
     filterWidth: rx?.filterWidth ?? Number.NaN,
     // MOR-3677: both leaves are gated on their own field availability, the

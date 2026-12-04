@@ -33,6 +33,16 @@ For every profile in ``rigs/*.toml``, a ``WebServer`` built with no radio and
 ``_EXCLUDED_MODELS`` profiles contribute a ``capabilities`` entry only: their
 state payloads are left out to keep the committed file small.
 
+- ``connectedLan`` / ``connectedLanCapabilities`` (MOR-5172, G7250): the
+  capabilities body and the ``full`` envelope a LAN-connected server builds
+  around a real ``IcomRadio`` after the radio's own CI-V receive path
+  ingests the selected-receiver, selected frequency/mode and LAN width
+  replies (only the hardware is faked, at the frame boundary). The
+  no-radio capabilities body publishes no tags, so the
+  ``filter_width_readback`` and ``scope`` tags and the observed width exist
+  only here. The frontend companion
+  ``semantic-scope-projection.component.test.ts`` replays both documents
+  through the real ws-client and scope wiring.
 - ``slottedAbBands`` / ``slottedAbBandsCapabilities`` (MOR-4711, IC-705): the
   capabilities body and the ``full`` envelope a radio-backed server builds
   after the compatibility poller projection
@@ -98,7 +108,7 @@ from rigplane.core.state_pipeline_contracts import (  # noqa: E402
     Observation,
     SourceMetadata,
 )
-from rigplane.core.types import ToneSquelchType  # noqa: E402
+from rigplane.core.types import ToneSquelchType, bcd_encode  # noqa: E402
 from rigplane.profiles import RadioProfile, get_radio_profile  # noqa: E402
 from rigplane.profiles.rig_loader import discover_rigs  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
@@ -248,7 +258,7 @@ def _observe_declared(server: WebServer, profile: RadioProfile) -> None:
         )
 
 
-def _pin_volatile(payload: dict[str, Any]) -> None:
+def _pin_volatile(payload: dict[str, Any], *, pin_observations: bool = True) -> None:
     """Pin the clock-derived fields of a public-state body or a delta's changes.
 
     A delta carries only the top-level keys that changed, so each pin applies
@@ -265,14 +275,17 @@ def _pin_volatile(payload: dict[str, Any]) -> None:
     # the source (``_pinned_liveness`` freezes ``connection_liveness_payload``
     # for the whole render), because pinning it here would be too late: the
     # delta change-detection already ran on the unpinned ages.
-    for status in payload.get("fieldStatus", {}).values():
-        if "lastObservedMonotonic" in status:
-            status["lastObservedMonotonic"] = _PINNED_MONOTONIC
+    if pin_observations:
+        for status in payload.get("fieldStatus", {}).values():
+            if "lastObservedMonotonic" in status:
+                status["lastObservedMonotonic"] = _PINNED_MONOTONIC
 
 
-def _full_envelope(server: WebServer) -> dict[str, Any]:
+def _full_envelope(
+    server: WebServer, *, pin_observations: bool = True
+) -> dict[str, Any]:
     envelope = server.build_state_update_envelope(force_full=True)
-    _pin_volatile(envelope["data"])
+    _pin_volatile(envelope["data"], pin_observations=pin_observations)
     return cast("dict[str, Any]", envelope)
 
 
@@ -471,6 +484,61 @@ def _build_slotted_ab_bands_goldens(model: str) -> dict[str, Any]:
     }
 
 
+# MOR-5172: the connected G7250 over LAN. The no-radio ``allObserved``
+# case cannot carry this: with no radio attached the server publishes no
+# capability tags at all, so the loader-derived ``filter_width_readback``
+# tag, the LAN ``scope`` tag and every observed width/frequency/mode/filter
+# fact below exist only when a real ``IcomRadio`` backs the server. The
+# radio is never connected — the hardware is faked at the CI-V frame
+# boundary with the shared frame builders, and each frame lands through
+# the radio's real CI-V receive path (``_update_state_cache_from_frame``,
+# the same handler the polled-squelch cases use), so the store
+# observations, the capabilities body (``_serve_capabilities``) and the
+# full envelope (``build_state_update_envelope``) are the server's own.
+# After the MOR-5291 revert, the selected frequency and mode come from
+# 0x03 and 0x04. The fixture uses 1 825 000 Hz and USB FIL2; the
+# 0x1A 0x03 LAN width is a binary index (MOR-5172), with index 28
+# resolving to 2400 Hz in the SSB table.
+_CONNECTED_G7250_FREQ_HZ = 1_825_000
+_CONNECTED_G7250_WIDTH_INDEX = 28  # LAN binary index -> 2400 Hz (SSB)
+
+
+def _build_connected_g7250_goldens() -> dict[str, Any]:
+    radio = IcomRadio(_UNCONNECTED_RADIO_HOST, model="G7250")
+    server = WebServer(radio, WebConfig(radio_model="G7250"))
+
+    def ingest(command: int, sub: int | None, data: bytes) -> None:
+        frame = parse_civ_frame(
+            build_civ_frame(
+                CONTROLLER_ADDR, radio._radio_addr, command, sub=sub, data=data
+            )
+        )
+        radio._update_state_cache_from_frame(frame)
+
+    # The 0x07 0xD2 selected-receiver answer the connect flow asks for
+    # (MAIN selected), then the selected-VFO frequency/mode reads and the
+    # LAN width read — the exact replies a connected G7250 gives its
+    # poller, in poll order.
+    clock = VirtualClock(start=_PINNED_MONOTONIC)
+    with pytest.MonkeyPatch.context() as patch:
+        clock.scope_to(patch, _civ_rx)
+        clock.scope_to(patch, _server_module)
+        ingest(0x07, None, bytes([0xD2, 0]))
+        ingest(0x03, None, bcd_encode(_CONNECTED_G7250_FREQ_HZ))
+        ingest(0x04, None, bytes([1, 2]))  # USB, FIL2
+        ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
+        connected = _full_envelope(server, pin_observations=False)
+        # The next width poll arrives one second after the baseline.
+        clock.advance(_SERVER_CLOCK_STEP_S)
+        ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
+        polled = _full_envelope(server, pin_observations=False)
+    return {
+        "connectedLanCapabilities": _capabilities(server),
+        "connectedLan": connected,
+        "connectedLanPolled": polled,
+    }
+
+
 async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:
     # Reuse the startup test's radio replies at the CAT transport boundary.
     test_paths = [str(_REPO_ROOT / "tests"), str(_REPO_ROOT)]
@@ -540,6 +608,8 @@ def _build_profile_goldens(model: str) -> dict[str, Any]:
         golden.update(_build_polled_squelch_goldens(model))
     if model == _SLOTTED_AB_MODEL:
         golden.update(_build_slotted_ab_bands_goldens(model))
+    if model == "G7250":
+        golden.update(_build_connected_g7250_goldens())
     if model == "FTX-1":
         golden.update(asyncio.run(_build_mic_gain_goldens(config)))
     return golden

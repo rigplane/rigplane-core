@@ -70,6 +70,9 @@ EXPECTED_BASELINE_CAPABILITIES = {
     "twin_peak",
     "pbt",
     "filter_width",
+    # MOR-5172: loader-derived read-side tag (get_filter_width declared +
+    # a [filters.width] table); never hand-listed in the TOML features.
+    "filter_width_readback",
     "filter_shape",
     "tx",
     "split",

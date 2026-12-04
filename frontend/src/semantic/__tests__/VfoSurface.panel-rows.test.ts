@@ -562,6 +562,10 @@ describe('MODE/FIL three-way presence (2/main_sub)', () => {
       filterWidthDisplay: { state: 'unsupported' },
       filterWidthMin: absent,
       filterWidthMax: absent,
+      // MOR-5172 review round: the write-presentation sibling of the
+      // width fact (a plain boolean, not a field — same idiom as
+      // `ifShiftControlStructural`).
+      filterWidthControlStructural: false,
     },
   });
 
