@@ -12,9 +12,11 @@ because after that point no real frame can stamp a fresh heartbeat.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from rigplane.testing.timing import await_until
+from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
+from rigplane.testing.timing import ManualClock, await_until
 
 _RX_HEARTBEAT_TIMEOUT_S = 10.0
 
@@ -43,3 +45,12 @@ async def await_rx_heartbeat(
     assert heartbeat is not None
     assert baseline is None or heartbeat > baseline
     return heartbeat
+
+
+def advance_rx_silence(clock: ManualClock) -> float:
+    """Advance to the first representable time at or beyond the RX threshold."""
+    start = clock()
+    now = clock.advance(RX_LIVENESS_TIMEOUT_S)
+    if now - start < RX_LIVENESS_TIMEOUT_S:
+        now = clock.advance(math.nextafter(now, math.inf) - now)
+    return now
