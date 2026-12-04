@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 import xml.etree.ElementTree as ET
 
 from shadow_mapped_tests import ShadowReport
@@ -75,9 +76,13 @@ def junit_failures(path: Path) -> tuple[set[str], bool]:
         return set(), False
     files: set[str] = set()
     cases = list(root.iter("testcase"))
-    complete = bool(cases) and b"<!--partial:" not in source and (
-        root.tag == "testsuite"
-        or (root.tag == "testsuites" and root.find("testsuite") is not None)
+    complete = (
+        bool(cases)
+        and b"<!--partial:" not in source
+        and (
+            root.tag == "testsuite"
+            or (root.tag == "testsuites" and root.find("testsuite") is not None)
+        )
     )
     for case in cases:
         if case.find("failure") is None and case.find("error") is None:
@@ -93,6 +98,7 @@ def junit_failures(path: Path) -> tuple[set[str], bool]:
 class Attempt(TypedDict):
     conclusion: str
     shards: dict[str, int | None]
+    timing: NotRequired[dict[str, dict[str, float]]]
 
 
 def read_inventory(directory: Path) -> dict[str, list[Attempt]]:
@@ -162,6 +168,51 @@ def run_evidence(run: Path, attempts: list[Attempt]) -> tuple[set[str], bool]:
     return failures, complete
 
 
+def estimated_savings(
+    run: Path, attempts: list[Attempt], report: ShadowReport
+) -> float | None:
+    """Estimate seconds saved in shard jobs, keeping their fixed costs intact."""
+    total = 0.0
+    for number, attempt in enumerate(attempts, start=1):
+        timings = attempt.get("timing")
+        if not isinstance(timings, dict):
+            return None
+        for shard in attempt["shards"]:
+            timing = timings.get(shard)
+            if not isinstance(timing, dict):
+                return None
+            job = timing.get("job_seconds")
+            step = timing.get("test_seconds")
+            if not all(
+                type(value) in (int, float) and math.isfinite(value)
+                for value in (job, step)
+            ):
+                return None
+            if not 0 <= step <= job:
+                return None
+            directory = run / f"attempt-{number}" / f"shard-pytest-output-{shard}"
+            xmls = list(directory.glob("pytest-junit-*.xml"))
+            if len(xmls) != 1:
+                return None
+            try:
+                cases = ET.parse(xmls[0]).getroot().iter("testcase")
+                selected = all_cases = 0.0
+                for case in cases:
+                    file = junit_file(case)
+                    duration = float(case.get("time", ""))
+                    if not file or not math.isfinite(duration) or duration < 0:
+                        return None
+                    all_cases += duration
+                    if file in report.tests:
+                        selected += duration
+            except (OSError, ET.ParseError, ValueError):
+                return None
+            if all_cases <= 0:
+                return None
+            total += step * (1 - selected / all_cases)
+    return total
+
+
 def ratio(part: int, whole: int, unit: str = "") -> str:
     if not whole:
         return f"{part}/{whole}{unit} (n/a)"
@@ -180,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
     mapped_runs = missed_runs = missed_files = selected_total = available_total = (
         unknown_runs
     ) = missing_shadow = 0
+    savings_seconds = 0.0
+    timing_runs = 0
     for run_id, attempts in sorted(runs.items()):
         run = args.directory / run_id
         report = read_report(run)
@@ -197,6 +250,10 @@ def main(argv: list[str] | None = None) -> int:
         if complete and report:
             selected_total += len(report.tests)
             available_total += report.total_test_files
+            estimate = estimated_savings(run, attempts, report)
+            if estimate is not None:
+                savings_seconds += estimate
+                timing_runs += 1
 
         failing = ", ".join(sorted(failures)) or ("none" if complete else "unknown")
         covered = "unknown"
@@ -212,6 +269,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Runs with missing or invalid shadow: {missing_shadow}")
     print(f"Mapped mode: {ratio(mapped_runs, len(runs), ' runs')}")
     print(f"Selected test-file share: {ratio(selected_total, available_total)}")
+    savings = f"{savings_seconds / 60:.1f}" if timing_runs else "unknown"
+    print(
+        f"Estimated shard runner-minutes saved: {savings}"
+        f" ({timing_runs}/{len(runs)} runs with complete timing; excludes shadow overhead)"
+    )
     return 0
 
 

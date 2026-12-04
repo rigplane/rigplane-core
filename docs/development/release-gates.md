@@ -64,6 +64,14 @@ shows a partial initial record and a retry of shard 5. An empty `shards` object
 is unknown evidence, including for a retry with no recorded shard jobs; do not
 infer completeness from a successful workflow conclusion alone.
 
+To estimate runner minutes, also record `timing` on each attempt, keyed by each
+recorded shard: `{"job_seconds":40,"test_seconds":20}`. Derive job seconds
+from that job's Actions `started_at`/`completed_at`, and test seconds from the
+same attempt's **Run tests** step timestamps. Preserve the full JUnit XML with
+per-test `time` values and the list of all expected PR quick runs, including
+missing data. A missing, invalid, or incomplete timing makes that run's estimate
+unknown; never fill it with zero.
+
 Collect the shadow JSON under each run ID and download each shard artifact by
 its ID from the corresponding job's upload log, before the one-day retention
 expires. Both attempts can publish the same artifact name. Extract each under
@@ -83,6 +91,18 @@ cost to all 632 attempts in that window would give about 158 runner-minutes.
 Both projections assume the same traffic and runner timings, exclude queue
 wait, and treat retries that reuse those jobs as free in the first projection.
 The selected file share measures file count. Runtime savings require timing data.
+The comparator estimates gross shard runner minutes by retaining each job's
+measured non-test time and scaling its measured test-step time by the fraction
+of JUnit testcase time belonging to selected files, separately for each shard
+and attempt. This assumes selected tests consume wall time in the same
+proportion as their summed testcase times; xdist scheduling and per-shard
+imbalance can change the actual result. It assumes all original shard jobs and
+their fixed setup still run, excludes the shadow overhead above and all other
+jobs, and is not a prediction of elapsed CI time. Sum the estimate over a full
+week of eligible PR pushes; report the number with complete timing and unknown
+runs alongside it. Subtract separately measured shadow overhead only when the
+same population and retry accounting are used. Missing data prevents a claim
+of total weekly savings.
 
 Remove the shadow step, upload job, and temporary CI test invocation after
 the observation window.

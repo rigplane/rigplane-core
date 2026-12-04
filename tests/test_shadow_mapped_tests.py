@@ -325,6 +325,38 @@ def test_compare_treats_retry_without_shard_jobs_as_unknown(
     assert "Selected test-file share: 0/0 (n/a)" in output
 
 
+@pytest.mark.parametrize("missing_timing", [False, True])
+def test_compare_estimates_savings_per_shard_with_fixed_costs(
+    checkout: Path, capsys, missing_timing: bool
+) -> None:
+    root = checkout / "runs"
+    shards = dict.fromkeys(COMPARE.EXPECTED_SHARDS, 0)
+    timing = {shard: {"job_seconds": 40, "test_seconds": 20} for shard in shards}
+    if missing_timing:
+        del timing["5"]
+    write(
+        root,
+        "expected-runs.json",
+        json.dumps(
+            {"100": [{"conclusion": "success", "shards": shards, "timing": timing}]}
+        ),
+    )
+    report = shadow(checkout, "src/rigplane/core/civ.py")
+    write(root, "100/shadow-mapped-tests.json", report.to_json())
+    for shard in shards:
+        write(
+            root,
+            f"100/attempt-1/shard-pytest-output-{shard}/pytest-junit-1.xml",
+            '<testsuite><testcase classname="tests.test_z" name="test_x" time="10"/>'
+            '<testcase classname="tests.test_b" name="test_y" time="30"/></testsuite>',
+        )
+    assert COMPARE.main([str(root)]) == 0
+    output = capsys.readouterr().out
+    # Each shard keeps its 20s fixed cost and one quarter of its 20s test step.
+    expected = "unknown (0/1" if missing_timing else "2.2 (1/1"
+    assert f"Estimated shard runner-minutes saved: {expected}" in output
+
+
 @pytest.mark.parametrize(
     ("conclusion", "exit_code", "evidence"),
     [
