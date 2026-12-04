@@ -232,10 +232,12 @@ async def test_menu_silence_verdict_reads_the_public_liveness_stamp(
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("delayed_refresh", [False, True])
 async def test_continuing_menu_evidence_stays_fresh_past_the_grace_window(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    delayed_refresh: bool,
 ) -> None:
     """A menu held open past the 300 s grace keeps re-confirming the hidden
     verdict every monitor window; the reconnect afterwards must still see
@@ -259,6 +261,10 @@ async def test_continuing_menu_evidence_stays_fresh_past_the_grace_window(
             windows,
             between=lambda: _fresh_civ(radio, virtual_clock),
         )
+        if delayed_refresh:
+            # Model a monitor delayed beyond the grace period, then let the
+            # continuing CI-V producer supply evidence for its next window.
+            virtual_clock.advance(srv._radio_scope_session.hidden_grace_seconds + 1.0)
         # MOR-5263: the reconnect below reads the guard's freshness clock
         # (ScopeSession.menu_guard_active), not the published verdict — a
         # verdict can still read True while the last refresh handling lags
@@ -271,7 +277,17 @@ async def test_continuing_menu_evidence_stays_fresh_past_the_grace_window(
             description="menu guard evidence refresh",
         )
 
-    await _run_monitor(srv, scenario())
+    async def live_civ_producer() -> None:
+        while True:
+            _fresh_civ(radio, virtual_clock)
+            await asyncio.sleep(0)
+
+    producer = asyncio.create_task(live_civ_producer())
+    try:
+        await _run_monitor(srv, scenario())
+    finally:
+        producer.cancel()
+        await asyncio.gather(producer, return_exceptions=True)
     assert _scope_hidden_verdict(srv) is True
 
     await srv._refetch_and_reenable()  # noqa: SLF001

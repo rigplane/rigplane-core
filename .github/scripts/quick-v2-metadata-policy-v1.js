@@ -244,11 +244,12 @@ function tierShape(jobs, legs, bareName) {
   };
 }
 function evaluateJobTopology(run, jobs, routes, draft) {
+  const shadowUpload = jobs.find((job) => job.name === 'shadow-mapped-upload');
   const singleNames = ['classify', 'quick-frontend', 'quick-python', 'quick'];
   const singles = singleNames.map((name) => jobs.filter((job) => job.name === name));
   const pythonTests = tierShape(jobs, PYTHON_TEST_LEGS, 'quick-python-tests');
   const frontendE2e = tierShape(jobs, FRONTEND_E2E_LEGS, 'quick-frontend-e2e');
-  const expectedCount = singleNames.length + (pythonTests.ranInFull ? PYTHON_TEST_LEGS.length : 1) + (frontendE2e.ranInFull ? FRONTEND_E2E_LEGS.length : 1);
+  const expectedCount = singleNames.length + (pythonTests.ranInFull ? PYTHON_TEST_LEGS.length : 1) + (frontendE2e.ranInFull ? FRONTEND_E2E_LEGS.length : 1) + Number(Boolean(shadowUpload));
   const topologyMatches = singles.every((found) => found.length === 1) && (pythonTests.ranInFull || pythonTests.skipped) && (frontendE2e.ranInFull || frontendE2e.skipped) && jobs.length === expectedCount && jobs.every((job) => job.run_attempt === run.run_attempt && job.status === 'completed');
   const [classify, frontend, python, quick] = singles.map((found) => found[0]);
   const workers = [[frontend, frontendWorkerPool], [python, pythonWorkerPool], ...pythonTests.legs.map((job) => [job, pythonWorkerPool]), ...frontendE2e.legs.map((job) => [job, job.name === 'quick-frontend-e2e (visual)' ? visualLegPool : frontendWorkerPool])];
@@ -260,9 +261,9 @@ function evaluateJobTopology(run, jobs, routes, draft) {
   const quickWasSubstantive = ranOnRunner(quick) && (!frontendRequired || (ranOnRunner(frontend) && frontendE2e.legs.every((job) => ranOnRunner(job)))) && (!pythonRequired || ranOnRunner(python));
   const labelsMatch = hasLabels(quick, LIGHT_LABELS) && workersBound;
   const routeConcordance = topologyMatches && classifyMatches && labelsMatch && routes.docs === false && draft === false && quickWasSubstantive;
-  // A draft pull request runs only classify: quick.yml skips every worker and the aggregator by its draft condition.
+  // A draft pull request can classify and upload the shadow report while the workers and aggregator are skipped.
   // That is the expected draft shape, observed as pending (as the lifecycle leg does), not a skipped-substantive failure.
-  const draftShape = draft === true && run.conclusion === 'success' && topologyMatches && classifyMatches && jobs.every((job) => job.name === 'classify' || job.conclusion === 'skipped');
+  const draftShape = draft === true && run.conclusion === 'success' && topologyMatches && classifyMatches && jobs.every((job) => job.name === 'classify' || job === shadowUpload || job.conclusion === 'skipped');
   if (draftShape) { return {ok: false, pending: true, code: 'draft', routeConcordance: false};
   }
   if (run.conclusion === 'success' && skippedWork) { return {ok: false, code: 'skipped_substantive', routeConcordance: false};

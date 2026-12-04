@@ -46,6 +46,69 @@ While a pull request is a draft, the self-hosted jobs `quick-frontend`, `quick-f
 
 `quick.yml` passes no `-m` to pytest, so `addopts` in `pyproject.toml` (`-m 'not slow and not benchmark'`) deselects the `slow`-marked tests. `tests/test_ci_pytest_invocation.py: test_quick_passes_no_marker_selection` pins that. The ledger meta-tests described in [Test-quality gates](test-quality-gates.md) run in the sharded `pytest tests/` steps of `quick` (`quick-python-tests`). The duration-balanced partition uses `tests/fixtures/pytest_durations.json` and falls back to crc32 if the timing data is missing or invalid. Both algorithms assign each selected test to exactly one of the six shards (MOR-5314). The Python 3.12 and 3.13 legs each run shard 1 (MOR-5174).
 
+For one week after rollout (MOR-5324), the `classify` job records which Python
+test files a mapped mode would select on `pull_request` runs. A separate
+`shadow-mapped-upload` job publishes the `shadow-mapped-tests` artifact.
+The existing workflow outputs still select the tests that actually run.
+
+Build `expected-runs.json` from the Actions list of `quick.yml` pull-request
+runs in the observation window, including cancelled runs and runs with no
+artifacts. Map each run ID to its attempts, in order starting at 1. Each attempt
+has a `conclusion` and a `shards` object mapping matrix labels to pytest exit
+codes (0 for success, the process exit code from a failed **Run tests** step,
+or `null` when the code is unknown). Use the jobs from each attempt and compare
+their timestamps to omit reused jobs from retries. Include a record for every
+attempt, even if its jobs or conclusion are unavailable. For example,
+`{"100":[{"conclusion":"failure","shards":{"1":0,"5":1}},{"conclusion":"success","shards":{"5":0}}]}`
+shows a partial initial record and a retry of shard 5. An empty `shards` object
+is unknown evidence, including for a retry with no recorded shard jobs; do not
+infer completeness from a successful workflow conclusion alone.
+
+To estimate runner minutes, also record `timing` on each attempt, keyed by each
+recorded shard: `{"job_seconds":40,"test_seconds":20}`. Derive job seconds
+from that job's Actions `started_at`/`completed_at`, and test seconds from the
+same attempt's **Run tests** step timestamps. Preserve the full JUnit XML with
+per-test `time` values and the list of all expected PR quick runs, including
+missing data. A missing, invalid, or incomplete timing makes that run's estimate
+unknown; never fill it with zero.
+
+Collect the shadow JSON under each run ID and download each shard artifact by
+its ID from the corresponding job's upload log, before the one-day retention
+expires. Both attempts can publish the same artifact name. Extract each under
+`<run-id>/attempt-<number>/shard-pytest-output-<matrix-label>/`.
+Run `python3 .github/scripts/shadow_mapped_compare.py <collection-directory>` at the end
+of the week. Observed failures count across attempts, so a green retry keeps
+the initial failure. Coverage is unknown if the shadow is missing, an attempt
+was aborted, or expected shard evidence is incomplete. The reported misses are
+a lower bound and the selected file share uses only runs with complete evidence.
+
+In [quick run 47193983508, attempt 1][mor-5324-cost], the Actions timestamps
+showed 1 second for the mapping step and 14 seconds of runner time for the
+upload job, including setup and teardown. At that rate, 584 PR quick runs
+(the count for Nov 27 through Dec 3, 2026 UTC) would cost about 146 additional
+light runner-minutes per week if each run executes both once. Applying the same
+cost to all 632 attempts in that window would give about 158 runner-minutes.
+Both projections assume the same traffic and runner timings, exclude queue
+wait, and treat retries that reuse those jobs as free in the first projection.
+The selected file share measures file count. Runtime savings require timing data.
+The comparator estimates gross shard runner minutes by retaining each job's
+measured non-test time and scaling its measured test-step time by the fraction
+of JUnit testcase time belonging to selected files, separately for each shard
+and attempt. This assumes selected tests consume wall time in the same
+proportion as their summed testcase times; xdist scheduling and per-shard
+imbalance can change the actual result. It assumes all original shard jobs and
+their fixed setup still run, excludes the shadow overhead above and all other
+jobs, and is not a prediction of elapsed CI time. Sum the estimate over a full
+week of eligible PR pushes; report the number with complete timing and unknown
+runs alongside it. Subtract separately measured shadow overhead only when the
+same population and retry accounting are used. Missing data prevents a claim
+of total weekly savings.
+
+Remove the shadow step, upload job, and temporary CI test invocation after
+the observation window.
+
+[mor-5324-cost]: https://github.com/rigplane/rigplane-core/actions/runs/47193983508/attempts/1
+
 ## Merge queue
 
 `quick.yml` also runs on `merge_group`, with the same `classify` job and the same `quick` job as the pull-request run (no second copy). `merge-queue-gates.yml` re-derives the pull-request-level `Agent Review Gate` for the queue ref. `rebrand-gate.yml` also runs on `merge_group` (job `grep-gate`), so it can be a required context without stalling the queue. The informational path-filtered gates (`visual.yml`, `consumer-contracts-gate.yml`, `state-types-gate.yml`, `doc-citation-gate.yml`) do not run on `merge_group`, because that event cannot be path-filtered and they are not required contexts; the scheduled `full.yml` run calls them on `main`.
