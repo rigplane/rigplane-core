@@ -28,6 +28,10 @@ from typing import Any
 
 import pytest
 
+from rigplane.audio._bridge_metrics import BridgeMetrics
+from rigplane.web.api_contract import RESPONSE_FIELD_CONTRACTS
+from rigplane.web.server import WebServer
+
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bench" / "rx_rows.py"
 _FIXTURES = Path(__file__).resolve().parent / "fixtures" / "rx-smoke"
 
@@ -49,19 +53,28 @@ def _fixture(name: str) -> dict[str, Any]:
 
 
 def _last_runtime(counters: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Nest the counters' ``last`` values back into a runtime-shaped document."""
-    runtime: dict[str, Any] = {}
+    """Rebuild the post-window runtime read through the real bridge payload.
+
+    The counters' ``last`` values are merged into a real ``BridgeMetrics``
+    shape and served through ``WebServer._runtime_bridge_payload``, mounted
+    under the ``bridge`` runtime key exactly as the producer mounts it
+    (``server.py`` runtime assembly; a required ``/api/v1/runtime`` key).
+    All matched counters of this seam live under ``bridge.stats``.
+    """
+    assert all(path.startswith("bridge.stats.") for path in counters), (
+        f"counters outside bridge.stats need their own producer: {sorted(counters)}"
+    )
+    assert "bridge" in RESPONSE_FIELD_CONTRACTS["/api/v1/runtime"]["required"]
+    stats = BridgeMetrics().to_dict()
     for path, entry in counters.items():
-        node = runtime
-        *parents, leaf = path.split(".")
-        for key in parents:
-            child = node.get(key)
-            if not isinstance(child, dict):
-                child = {}
-                node[key] = child
-            node = child
-        node[leaf] = entry["last"]
-    return runtime
+        stats[path.split(".")[-1]] = entry["last"]
+    return {
+        "bridge": WebServer._runtime_bridge_payload(
+            SimpleNamespace(
+                _audio_bridge=SimpleNamespace(stats=lambda: stats, running=True)
+            )
+        )
+    }
 
 
 def _run_audio_row(

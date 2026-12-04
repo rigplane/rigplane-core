@@ -109,6 +109,7 @@ Both receipts are JSON objects written before the release is published and uploa
 | `verdict` | both | string | `"PASS"` |
 | `generated_at` | both | string | ISO 8601 timestamp, parseable and not in the future |
 | `radios` | `rx` | object | non-empty map of radio name to `"PASS"` |
+| `audio_rows` | `rx` | object | optional map of `session/row` to `{verdict, frames_received}` — since MOR-5313 every listed audio row carries its delivered-frame count (integer ≥ 0), and a `PASS` row needs at least one frame |
 | `sequences` | `tx` | object | exactly the keys `single`, `rekey_150ms`, `rekey_immediate`, `double_cycle`, `force_off_inflight`, each `"PASS"` |
 | `stuck_tx` | `tx` | boolean | `false` — no wedged transmitter was observed |
 | `release_debt` | `tx` | boolean | `false` — no undrained TX-side work remained |

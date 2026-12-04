@@ -4,7 +4,8 @@
 The fixtures model the two v3.6.0rc3 G7250 LAN 300 s runs: the silent first
 attempt (0 client frames, yet the probe verdict was PASS — the bug) and its
 clean repeat (32515 frames, PASS). Wire shapes come from the producer, not
-from hand-written guesses (pre-review P1): sample states are
+from hand-written guesses (pre-review P1): the runtime envelopes go through
+the real ``WebServer`` payload methods, sample states are
 ``AudioSessionState`` values, ``lastEvent`` blobs go through the real
 ``_audio_session_event_json`` serializer, bridge stats come from
 ``BridgeMetrics().to_dict()``, and the counters are derived with the probe's
@@ -22,12 +23,17 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 from rigplane.audio._bridge_metrics import BridgeMetrics
-from rigplane.audio.session import AudioSessionEvent, AudioSessionState
-from rigplane.web.server import _audio_session_event_json
+from rigplane.audio.session import (
+    AudioSession,
+    AudioSessionEvent,
+    AudioSessionState,
+)
+from rigplane.web.api_contract import RESPONSE_FIELD_CONTRACTS
+from rigplane.web.server import WebServer, _audio_session_event_json
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -50,23 +56,35 @@ def _load_probe() -> ModuleType:
 
 probe = _load_probe()
 
-FIRST_RUNTIME: dict[str, Any] = {
-    # Partial runtime doc: the audioSession + bridge subtrees the verdict
-    # reads (no other runtime subtree carries silence/recovery counter
-    # names, so the rest is verdict-irrelevant). audioSession keys follow
-    # WebServer._runtime_audio_session_payload, which defines no type.
-    "audioSession": {
-        "enabled": True,
-        "state": AudioSessionState.RX_ONLY.value,
-        "lastEvent": None,
-        "rxSilent": False,
-    },
-    "bridge": {
-        "enabled": True,
-        "running": True,
-        "stats": BridgeMetrics().to_dict(),
-    },
-}
+
+def _first_runtime() -> dict[str, Any]:
+    """Build the first per-second runtime blob through the real producers.
+
+    Calls the unbound ``WebServer`` payload methods (which read only their
+    own slot) with a real ``AudioSession`` and the real ``BridgeMetrics``
+    shape, mounted under the producer's runtime keys (``server.py`` runtime
+    assembly: ``bridge`` — a required ``/api/v1/runtime`` key — and the
+    conditional ``audioSession`` subtree). Partial doc: the two subtrees the
+    verdict reads (no other runtime subtree carries silence/recovery counter
+    names).
+    """
+    assert "bridge" in RESPONSE_FIELD_CONTRACTS["/api/v1/runtime"]["required"]
+    session = AudioSession(None, bus=SimpleNamespace())
+    session._state = AudioSessionState.RX_ONLY  # noqa: SLF001 — fixture tooling
+    stats = BridgeMetrics().to_dict()
+    return {
+        "audioSession": WebServer._runtime_audio_session_payload(  # noqa: SLF001 — the producer
+            SimpleNamespace(_radio=SimpleNamespace(_audio_session=session))
+        ),
+        "bridge": WebServer._runtime_bridge_payload(  # noqa: SLF001 — the producer
+            SimpleNamespace(
+                _audio_bridge=SimpleNamespace(stats=lambda: stats, running=True)
+            )
+        ),
+    }
+
+
+FIRST_RUNTIME = _first_runtime()
 
 
 def _counters(first: dict[str, Any]) -> dict[str, dict[str, Any]]:
