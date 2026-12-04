@@ -76,7 +76,7 @@ Collect the shadow JSON under each run ID and download each shard artifact by
 its ID from the corresponding job's upload log, before the one-day retention
 expires. Both attempts can publish the same artifact name. Extract each under
 `<run-id>/attempt-<number>/shard-pytest-output-<matrix-label>/`.
-Run `.github/scripts/shadow_mapped_compare.py <collection-directory>` at the end
+Run `python3 .github/scripts/shadow_mapped_compare.py <collection-directory>` at the end
 of the week. Observed failures count across attempts, so a green retry keeps
 the initial failure. Coverage is unknown if the shadow is missing, an attempt
 was aborted, or expected shard evidence is incomplete. The reported misses are
