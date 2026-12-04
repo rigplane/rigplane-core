@@ -361,8 +361,12 @@ export function toSpectrumAuthority(
       ? knownSemanticReading(passband?.ifShift)
       : null;
   const supportsData = caps.capabilities.includes('data_mode');
+  // MOR-5172: the width RULE is read-side data (the observed width's lattice
+  // and bounds), so it follows the loader-derived readback tag — a radio
+  // that reports its width without accepting a write (G7250/X6200) still
+  // resolves it. `filter_width` stays the write-side tag.
   const rule = mode !== null && modeFact === mode && filterWidthHz !== null
-    && (!supportsData || dataMode !== null) && caps.capabilities.includes('filter_width')
+    && (!supportsData || dataMode !== null) && caps.capabilities.includes('filter_width_readback')
     ? normalizeFilterRule(resolveFilterModeConfig(caps, mode, supportsData ? dataMode! : 0, narrowFact)) : null;
   const core = {
     providerGeneration: generation,

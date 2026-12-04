@@ -156,7 +156,7 @@ describe('filterPassband per-field structural gates (MOR-1284)', () => {
 
   it('pbtInner/pbtOuter are structurally absent without pbt, even with filter_width present', () => {
     const view = model(bareState(), caps({
-      filters: ['FIL1'], capabilities: ['filter_width'],
+      filters: ['FIL1'], capabilities: ['filter_width', 'filter_width_readback'],
     }));
     expect(view.filterPassband!.pbtInner.availability.structural).toBe(false);
     expect(view.filterPassband!.pbtOuter.availability.structural).toBe(false);
@@ -205,7 +205,7 @@ describe('filterPassband per-field structural gates (MOR-1284)', () => {
       active: 'SUB',
       sub: { ...bareState().sub, filterShape: 3 },
       fieldStatus: { ...bareState().fieldStatus, 'sub.filterShape': fresh },
-    }), caps({ filters: ['FIL1'], capabilities: ['filter_width'] }));
+    }), caps({ filters: ['FIL1'], capabilities: ['filter_width', 'filter_width_readback'] }));
     expect(view.filterPassband!.filterShape.reading).toEqual({ status: 'known', value: 3 });
   });
 });
@@ -521,7 +521,7 @@ describe('ifShift raw-field vs PBT-derived branch selection (MOR-1284)', () => {
 
   it('with neither if_shift nor pbt, ifShift is structurally absent', () => {
     const view = model(bareState(), caps({
-      filters: ['FIL1'], capabilities: ['filter_width'],
+      filters: ['FIL1'], capabilities: ['filter_width', 'filter_width_readback'],
     }));
     expect(view.filterPassband!.ifShift.availability.structural).toBe(false);
     expect(view.filterPassband!.ifShift.reading).toEqual({ status: 'unknown' });
@@ -583,7 +583,7 @@ describe('ifShiftControlStructural — the presentation-only IF-shift control ga
 
   it('neither if_shift nor pbt: false', () => {
     const view = model(bareState(), caps({
-      filters: ['FIL1'], capabilities: ['filter_width'],
+      filters: ['FIL1'], capabilities: ['filter_width', 'filter_width_readback'],
     }));
     expect(view.filterPassband!.ifShiftControlStructural).toBe(false);
   });
@@ -611,7 +611,7 @@ describe('filterShapeControlStructural — the presentation-only filter-shape co
       main: { ...bareState().main, filterShape: 1 },
       fieldStatus: { ...bareState().fieldStatus, 'main.filterShape': fresh },
     }), caps({
-      filters: ['FIL1', 'FIL2', 'FIL3'], capabilities: ['filter_width'],
+      filters: ['FIL1', 'FIL2', 'FIL3'], capabilities: ['filter_width', 'filter_width_readback'],
     }));
     expect(view.filterPassband!.filterShapeControlStructural).toBe(false);
     // The trap: a naive fix that reused `hasWidth` for this flag too
@@ -623,7 +623,7 @@ describe('filterShapeControlStructural — the presentation-only filter-shape co
 
   it('IC-7300-shaped (filter_width + filter_shape): true', () => {
     const view = model(bareState(), caps({
-      filters: ['FIL1', 'FIL2', 'FIL3'], capabilities: ['filter_width', 'filter_shape'],
+      filters: ['FIL1', 'FIL2', 'FIL3'], capabilities: ['filter_width', 'filter_width_readback', 'filter_shape'],
     }));
     expect(view.filterPassband!.filterShapeControlStructural).toBe(true);
   });
@@ -695,7 +695,7 @@ describe('filterPassband validator round-trip (MOR-1284)', () => {
   it('degrades a malformed raw value (wrong JS type) to unknown rather than throwing or coercing', () => {
     const view = model(bareState({
       main: { ...bareState().main, filterShape: 'sharp' as unknown as number },
-    }), caps({ filters: ['FIL1'], capabilities: ['filter_width'] }));
+    }), caps({ filters: ['FIL1'], capabilities: ['filter_width', 'filter_width_readback'] }));
     expect(view.filterPassband!.filterShape.reading).toEqual({ status: 'unknown' });
   });
 });

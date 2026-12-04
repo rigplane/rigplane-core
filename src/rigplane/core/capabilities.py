@@ -30,6 +30,7 @@ __all__ = [
     "CAP_PBT",
     "CAP_FILTER_WIDTH",
     "CAP_FILTER_WIDTH_RADIO_DEFAULT",
+    "CAP_FILTER_WIDTH_READBACK",
     "CAP_FILTER_SHAPE",
     "CAP_IF_SHIFT",
     "CAP_CONTOUR",
@@ -126,6 +127,14 @@ CAP_TWIN_PEAK = "twin_peak"
 # Filter
 CAP_PBT = "pbt"
 CAP_FILTER_WIDTH = "filter_width"
+# The radio can REPORT its current filter width (e.g. CI-V ``0x1A 0x03``
+# readback, Yaesu CAT ``SH`` read) even when it cannot be SET from here.
+# Not declared in any TOML ``features`` list: ``rig_loader`` derives it from
+# the facts "``get_filter_width`` is declared and a ``[filters.width]`` table
+# exists", so the tag exists exactly when a width reading can arrive. Gates
+# every READ-side width surface (passband overlay, spectrum authority, the
+# width display row); ``filter_width`` stays the WRITE-side tag.
+CAP_FILTER_WIDTH_READBACK = "filter_width_readback"
 # The radio can return the filter width to its OWN mode-dependent default
 # (FTX-1 CAT ``SH`` code 00, 2508-C Table 5 "(Default)"). Not declared in any
 # TOML ``features`` list: ``rig_loader`` derives it from the profile's
@@ -260,6 +269,7 @@ KNOWN_CAPABILITIES: frozenset[str] = frozenset(
         CAP_PBT,
         CAP_FILTER_WIDTH,
         CAP_FILTER_WIDTH_RADIO_DEFAULT,
+        CAP_FILTER_WIDTH_READBACK,
         CAP_FILTER_SHAPE,
         CAP_IF_SHIFT,
         CAP_CONTOUR,

@@ -25,6 +25,7 @@
       "dual_watch",
       "filter_shape",
       "filter_width",
+      "filter_width_readback",
       "ip_plus",
       "memory_read",
       "meters",

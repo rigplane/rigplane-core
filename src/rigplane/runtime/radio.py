@@ -208,6 +208,7 @@ from rigplane.core.radio_protocol import (
     RadioIdentity,
     RadioIdentityStatus,
 )
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_observation import (
@@ -3129,7 +3130,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"sub 0x{0 if resp.sub is None else resp.sub:02x}"
             )
 
-        if self._profile.filter_width_encoding == "raw_byte_index":
+        # MOR-5172: the index byte's encoding is per-transport profile data
+        # (``[filters].encoding_by_transport``) — e.g. the G7250 answers 1A 03
+        # with the index in packed BCD over USB serial and in plain binary
+        # over LAN (LIVE 2026-12-02).
+        encoding = self._profile.filter_width_encoding_for_transport(
+            control_transport_of(self)
+        )
+        if encoding in {"raw_byte_index", "segmented_binary_index"}:
             if not resp.data:
                 raise ValueError("Filter-width response payload too short")
             value = resp.data[0]

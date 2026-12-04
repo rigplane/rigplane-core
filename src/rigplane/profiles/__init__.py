@@ -51,6 +51,8 @@ __all__ = [
     "SelectedVfoReadFallback",
     "PowerOnByCommand",
     "PowerOnByCommandByTransport",
+    "FilterWidthEncodingByTransport",
+    "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -507,6 +509,45 @@ class PowerOnByCommandByTransport:
         return "unsupported"
 
 
+#: Encodings a ``[filters].encoding_by_transport`` entry may name (MOR-5172).
+#: Both belong to the segmented-index family: the index byte is packed BCD
+#: (``segmented_bcd_index``, the Icom default) or plain binary
+#: (``segmented_binary_index``); the segment tables under
+#: ``[filters.width.*]`` are shared unchanged. ``table_index`` is the Yaesu
+#: CAT family and is not a CI-V transport override.
+VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS: frozenset[str] = frozenset(
+    {"segmented_bcd_index", "segmented_binary_index"}
+)
+
+
+@dataclass(frozen=True)
+class FilterWidthEncodingByTransport:
+    """``[filters].encoding_by_transport`` per control transport (MOR-5172).
+
+    Some firmware answers the same CI-V width-index read with a different
+    byte encoding per link: the Xiegu G7250 V1.0.1 answers 1A 03 with the
+    index in packed BCD over USB serial (0x33 = 33) and in plain binary over
+    LAN (0x21 = 33) — LIVE 2026-11-09 (MOR-4352) and LIVE LAN 2026-12-02
+    (MOR-5172). A field left ``None`` keeps the profile-level
+    ``[filters].encoding`` for that transport; the transports with no entry
+    (``remote``, ``unknown``) always keep it, so existing profiles and
+    backends without a transport identity keep today's behaviour.
+
+    The typed contract the loader validates into — not raw dict keys.
+    """
+
+    serial: str | None = None
+    lan: str | None = None
+
+    def for_transport(self, transport: RadioTransport) -> str | None:
+        """The override for *transport* (``None`` = profile-level encoding)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
+
+
 #: MOR-5004: the only reads ``[vfo.selected_vfo_read_fallback]`` may name,
 #: each with the one plain read it may fall back to: the selected-VFO
 #: frequency read (CI-V 25 00) to the plain frequency read (03), the
@@ -648,6 +689,13 @@ class RadioProfile:
     # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
     power_on_by_command: PowerOnByCommandByTransport = field(
         default_factory=PowerOnByCommandByTransport, kw_only=True
+    )
+    # MOR-5172: ``[filters].encoding_by_transport`` — per-transport overrides
+    # of ``filter_width_encoding`` for the CI-V width-index read; all-``None``
+    # (every profile without the table) keeps the base encoding on every
+    # transport.
+    filter_width_encoding_by_transport: FilterWidthEncodingByTransport = field(
+        default_factory=FilterWidthEncodingByTransport, kw_only=True
     )
     # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
     selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
@@ -1084,6 +1132,18 @@ class RadioProfile:
             if override is not None:
                 return override
         return self.filter_width_first_code
+
+    def filter_width_encoding_for_transport(self, transport: RadioTransport) -> str:
+        """Effective ``[filters].encoding`` for the link in use (MOR-5172).
+
+        A transport entry in ``[filters].encoding_by_transport`` wins over the
+        profile-level ``filter_width_encoding``; everything else — no entry,
+        ``remote``/``unknown`` transports (backends that predate the explicit
+        transport value) — keeps the profile-level encoding, so every profile
+        without the table behaves exactly as before.
+        """
+        override = self.filter_width_encoding_by_transport.for_transport(transport)
+        return override if override is not None else self.filter_width_encoding
 
     def encode_filter_width(
         self, width_hz: int, mode: str | None, *, data_mode: int = 0

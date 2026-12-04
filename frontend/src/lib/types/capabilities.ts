@@ -231,6 +231,17 @@ export interface Capabilities {
   audioTxRoute?: 'lan' | 'usb' | 'acc' | null;
   audioTxRequiredModInputSource?: number | null;
   capabilities: string[];
+  /** Notes on two loader-derived tags in `capabilities` (MOR-2535,
+   *  MOR-5172), never hand-listed in a profile `features` array:
+   *  - `filter_width_radio_default`: present exactly when the profile
+   *    declares a writeable radio-default width code; gates
+   *    `reset_filter_width`.
+   *  - `filter_width_readback`: present exactly when the profile declares
+   *    `get_filter_width` AND a `[filters.width]` table — a width READING
+   *    can arrive, including radios whose width is read-only (G7250,
+   *    X6200). Every READ-side width surface (passband overlay, spectrum
+   *    authority, width row) gates on this tag; the WRITE side
+   *    (`set_filter_width`, the width slider) stays on `filter_width`. */
   /** Whether the profile binds a CI-V power-on command (`power_on` in
    *  rigs/*.toml, MOR-2841) — gates the power-off overlay's Power ON
    *  action. `power_control` alone does not imply it: X6100/X6200 declare
