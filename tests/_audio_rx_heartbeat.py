@@ -16,7 +16,7 @@ import math
 from typing import Any
 
 from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
-from rigplane.testing.timing import ManualClock, await_until
+from rigplane.testing.timing import ManualClock, VirtualClock, await_until
 
 _RX_HEARTBEAT_TIMEOUT_S = 10.0
 
@@ -47,9 +47,7 @@ async def await_rx_heartbeat(
     return heartbeat
 
 
-def advance_rx_silence(clock: ManualClock) -> float:
-    """Advance to the first representable time at or beyond the RX threshold."""
-    start = clock()
+def _rx_silence_deadline(start: float) -> float:
     target = start + RX_LIVENESS_TIMEOUT_S
     if target - start < RX_LIVENESS_TIMEOUT_S:
         target = math.nextafter(target, math.inf)
@@ -57,7 +55,21 @@ def advance_rx_silence(clock: ManualClock) -> float:
     while previous - start >= RX_LIVENESS_TIMEOUT_S:
         target = previous
         previous = math.nextafter(target, -math.inf)
+    return target
+
+
+def advance_rx_silence(clock: ManualClock) -> float:
+    """Advance to the first representable time at or beyond the RX threshold."""
+    start = clock()
+    target = _rx_silence_deadline(start)
     # A single addition can round past target when the spacing changes at a
     # power of two. Advance in two steps so the exact target stays reachable.
     clock.advance((target - start) / 2)
     return clock.advance(target - clock())
+
+
+async def elapse_rx_silence(clock: VirtualClock, reference: float) -> None:
+    """Run timers until the first representable time meeting the threshold."""
+    target = _rx_silence_deadline(reference)
+    await clock.elapse(max(0.0, (target - clock()) / 2))
+    await clock.elapse(max(0.0, target - clock()))

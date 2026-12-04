@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
@@ -10,7 +11,11 @@ from typing import get_args
 
 import pytest
 import pytest_asyncio
-from _audio_rx_heartbeat import advance_rx_silence, await_rx_heartbeat
+from _audio_rx_heartbeat import (
+    advance_rx_silence,
+    await_rx_heartbeat,
+    elapse_rx_silence,
+)
 from test_audio import _make_audio_bytes
 from test_audio_reconnect_rearm import _connect_fd_only, _reserve_audio_socket
 from test_managed_tx_authority import FakeConfigStore, FakeFence, FakeLane
@@ -283,7 +288,9 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
         monkeypatch.setattr(session, "_reestablish_locked", record_reestablish)
         try:
             await initial_transport.disconnect()
-            await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+            heartbeat = session.bus.last_rx_frame_monotonic
+            assert heartbeat is not None
+            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
             session._check_liveness_locked()
             repair = radio._audio_silence_repair_task
             assert repair is not None
@@ -350,7 +357,9 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             assert session.last_event.reason == "rx_resumed"
 
             # A subsequent silence starts a new episode with all three attempts.
-            await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+            heartbeat = session.bus.last_rx_frame_monotonic
+            assert heartbeat is not None
+            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
             session._check_liveness_locked()
             next_episode = radio._audio_silence_repair_task
             assert next_episode is not None
@@ -359,6 +368,60 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             await asyncio.gather(next_episode, return_exceptions=True)
         finally:
             restore.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("start", [1012.082370445, 1022.082370445, 1030.082370445])
+async def test_cut_recovery_renews_silence_at_float_boundaries(
+    demanded_radio: IcomRadio, monkeypatch: pytest.MonkeyPatch, start: float
+) -> None:
+    """Drive the real cut/recovery test across first and second silence edges."""
+    session = demanded_radio.audio_session
+    original_factory = VirtualClock.on_running_loop
+    original_check = AudioSession._check_liveness_locked
+    used = False
+    transitions: list[tuple[AudioSessionState, AudioSessionState]] = []
+
+    @contextlib.asynccontextmanager
+    async def boundary_clock() -> AsyncIterator[VirtualClock]:
+        nonlocal used
+        if used:
+            async with original_factory() as clock:
+                yield clock
+            return
+        used = True
+        loop = asyncio.get_running_loop()
+        clock = VirtualClock(start=start)
+        # The existing test established a real heartbeat before the cut.
+        # Rebase that same heartbeat with the loop clock, not onto a second
+        # time base (MOR-5247).
+        previous = session.bus._last_rx_frame_monotonic
+        assert previous is not None
+        session.bus._last_rx_frame_monotonic = clock()
+        clock.install(loop)
+        try:
+            yield clock
+        finally:
+            clock.uninstall(loop)
+            session.bus._last_rx_frame_monotonic = previous
+
+    def check_liveness(current: AudioSession) -> None:
+        before = current.state
+        original_check(current)
+        if current is session:
+            transitions.append((before, current.state))
+
+    monkeypatch.setattr(VirtualClock, "on_running_loop", boundary_clock)
+    monkeypatch.setattr(AudioSession, "_check_liveness_locked", check_liveness)
+    await test_audio_cut_returns_with_one_retry_after_failed(
+        demanded_radio, monkeypatch, 10.0, "python", True
+    )
+    assert transitions == [
+        (AudioSessionState.RX_TX, AudioSessionState.RECOVERING),
+        (AudioSessionState.RX_TX, AudioSessionState.RX_TX),
+        (AudioSessionState.RX_TX, AudioSessionState.RECOVERING),
+    ]
 
 
 @pytest.mark.asyncio
