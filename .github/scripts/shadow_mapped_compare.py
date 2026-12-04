@@ -95,10 +95,29 @@ def junit_failures(path: Path) -> tuple[set[str], bool]:
     return files, complete
 
 
+class ShardTiming(TypedDict):
+    job_seconds: float
+    test_seconds: float
+
+
 class Attempt(TypedDict):
     conclusion: str
     shards: dict[str, int | None]
-    timing: NotRequired[dict[str, dict[str, float]]]
+    timing: NotRequired[dict[str, ShardTiming | None]]
+
+
+def parse_shard_timing(value: object) -> ShardTiming | None:
+    if not isinstance(value, dict):
+        return None
+    job = value.get("job_seconds")
+    step = value.get("test_seconds")
+    if not all(
+        type(item) in (int, float) and math.isfinite(item) for item in (job, step)
+    ):
+        return None
+    if not 0 <= step <= job:
+        return None
+    return {"job_seconds": job, "test_seconds": step}
 
 
 def read_inventory(directory: Path) -> dict[str, list[Attempt]]:
@@ -120,6 +139,13 @@ def read_inventory(directory: Path) -> dict[str, list[Attempt]]:
                 )
             ):
                 raise ValueError(f"invalid attempt in {INVENTORY} for run {run_id}")
+            timing = attempt.get("timing")
+            if isinstance(timing, dict):
+                attempt["timing"] = {
+                    shard: parse_shard_timing(value) for shard, value in timing.items()
+                }
+            elif timing is not None:
+                attempt["timing"] = {}
     return runs
 
 
@@ -160,9 +186,17 @@ def run_evidence(run: Path, attempts: list[Attempt]) -> tuple[set[str], bool]:
             "success",
             "failure",
         }
-        for shard, code in attempt["shards"].items():
-            directory = run / f"attempt-{number}" / f"shard-pytest-output-{shard}"
-            files, shard_complete = shard_evidence(directory, code)
+        attempt_dir = run / f"attempt-{number}"
+        artifacts = {
+            path.name.removeprefix("shard-pytest-output-")
+            for path in attempt_dir.glob("shard-pytest-output-*")
+            if path.is_dir()
+        }
+        for shard in set(attempt["shards"]) | (artifacts & set(EXPECTED_SHARDS)):
+            directory = attempt_dir / f"shard-pytest-output-{shard}"
+            files, shard_complete = shard_evidence(
+                directory, attempt["shards"].get(shard)
+            )
             failures.update(files)
             complete &= shard_complete
     return failures, complete
@@ -179,17 +213,9 @@ def estimated_savings(
             return None
         for shard in attempt["shards"]:
             timing = timings.get(shard)
-            if not isinstance(timing, dict):
+            if timing is None:
                 return None
-            job = timing.get("job_seconds")
-            step = timing.get("test_seconds")
-            if not all(
-                type(value) in (int, float) and math.isfinite(value)
-                for value in (job, step)
-            ):
-                return None
-            if not 0 <= step <= job:
-                return None
+            step = timing["test_seconds"]
             directory = run / f"attempt-{number}" / f"shard-pytest-output-{shard}"
             xmls = list(directory.glob("pytest-junit-*.xml"))
             if len(xmls) != 1:

@@ -325,15 +325,51 @@ def test_compare_treats_retry_without_shard_jobs_as_unknown(
     assert "Selected test-file share: 0/0 (n/a)" in output
 
 
-@pytest.mark.parametrize("missing_timing", [False, True])
+def test_compare_keeps_failure_artifact_without_job_metadata(
+    checkout: Path, capsys
+) -> None:
+    root = checkout / "runs"
+    write(
+        root,
+        "expected-runs.json",
+        json.dumps(
+            {
+                "100": [
+                    {"conclusion": "failure", "shards": {}},
+                    {"conclusion": "success", "shards": {"5": 0}},
+                ]
+            }
+        ),
+    )
+    write(
+        root,
+        "100/shadow-mapped-tests.json",
+        shadow(checkout, "src/rigplane/core/civ.py").to_json(),
+    )
+    write(
+        root,
+        "100/attempt-1/shard-pytest-output-5/pytest-failures-5.txt",
+        "call tests/test_b.py::test_y\n",
+    )
+    write_junit(root, "100/attempt-2", "5")
+    assert COMPARE.main([str(root)]) == 0
+    output = capsys.readouterr().out
+    assert "100 mapped | failing files: tests/test_b.py | covered: unknown" in output
+    assert "Would have missed: 1 test file(s) across 1 run(s)" in output
+    assert "Runs with unknown coverage: 1/1" in output
+
+
+@pytest.mark.parametrize("missing_timing", ["no", "missing", "invalid"])
 def test_compare_estimates_savings_per_shard_with_fixed_costs(
-    checkout: Path, capsys, missing_timing: bool
+    checkout: Path, capsys, missing_timing: str
 ) -> None:
     root = checkout / "runs"
     shards = dict.fromkeys(COMPARE.EXPECTED_SHARDS, 0)
     timing = {shard: {"job_seconds": 40, "test_seconds": 20} for shard in shards}
-    if missing_timing:
+    if missing_timing == "missing":
         del timing["5"]
+    elif missing_timing == "invalid":
+        timing["5"] = {"job_duration_seconds": 40, "test_seconds": 20}
     write(
         root,
         "expected-runs.json",
@@ -353,7 +389,7 @@ def test_compare_estimates_savings_per_shard_with_fixed_costs(
     assert COMPARE.main([str(root)]) == 0
     output = capsys.readouterr().out
     # Each shard keeps its 20s fixed cost and one quarter of its 20s test step.
-    expected = "unknown (0/1" if missing_timing else "2.2 (1/1"
+    expected = "2.2 (1/1" if missing_timing == "no" else "unknown (0/1"
     assert f"Estimated shard runner-minutes saved: {expected}" in output
 
 
