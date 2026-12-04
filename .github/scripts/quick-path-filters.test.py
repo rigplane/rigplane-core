@@ -516,6 +516,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             set(jobs),
             {
                 "classify",
+                "shadow-mapped-upload",
                 "quick-frontend",
                 "quick-frontend-e2e",
                 "quick-python",
