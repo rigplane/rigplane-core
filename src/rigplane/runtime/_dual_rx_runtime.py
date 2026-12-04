@@ -35,6 +35,12 @@ from rigplane.commands import (
 )
 from rigplane.commands._frame import decode_wire_tuple
 from rigplane.core.radio_protocol import RelativeVfoState
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
+from rigplane.core.state_store import FreshnessState
 from rigplane.commands import (
     parse_selected_freq_response as _parse_selected_freq_response,
 )
@@ -53,6 +59,7 @@ from rigplane.core.exceptions import (
 from rigplane.core.types import Mode, bcd_encode
 from rigplane.profiles import RadioProfile
 from rigplane.runtime.callable_support import (
+    _absolute_vfo_frequency_readback,
     split_tx_routes_unselected_selector,
     unselected_selector_is_sub,
 )
@@ -88,6 +95,8 @@ def _relative_vfo_routing_available(
     """
     if cmd_map is None or not all(cmd_map.has(key) for key in required):
         return False
+    if _absolute_vfo_frequency_readback(profile):
+        return all(key.endswith("_freq") for key in required)
     if split_tx_routes_unselected_selector(profile):
         return True
     return (
@@ -413,6 +422,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self, freq_hz: int, *, update_cache: bool = True
     ) -> None:
         """Set MAIN receiver frequency with optional cache updates."""
+        if _absolute_vfo_frequency_readback(self._profile):
+            observed = await self.write_relative_vfo_frequency(freq_hz, selected=True)
+            if observed != freq_hz:
+                raise CommandError(f"set_freq: readback {observed} != {freq_hz} Hz")
+            return
         civ = self._commands.set_freq(
             freq_hz, to_addr=self._radio_addr, receiver=RECEIVER_MAIN
         )
@@ -583,6 +597,22 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             data_mode=int(data_mode),
         )
 
+    def _frequency_vfo_selector(self, *, selected: bool) -> int:
+        try:
+            binding = self._state_store.field(FieldPath.active_slot("0"))
+        except KeyError as exc:
+            raise CommandError("VFO selection is unknown") from exc
+        if (
+            binding.freshness is not FreshnessState.FRESH
+            or binding.value not in {"A", "B"}
+            or binding.max_age is None
+            or self._state_store.snapshot().generated_at_monotonic
+            - binding.last_observed_monotonic
+            >= binding.max_age
+        ):
+            raise CommandError("VFO selection is unknown or stale")
+        return int((binding.value == "B") == selected)
+
     async def write_relative_vfo_frequency(
         self,
         freq_hz: int,
@@ -597,14 +627,57 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         SET currency reuses the synchronous before_set validator at dispatch.
         Other hooks run after a positive ACK and after readback I/O.
         """
+        absolute = _absolute_vfo_frequency_readback(self._profile)
+        epoch = self._vfo_selection_epoch if absolute else None
+        generation = self._state_store.provider_generation if absolute else 0
         role = "selected" if selected else "unselected"
         cmd_map = self._profile.command_map
+        required = (
+            tuple(
+                f"{action}_{role}_freq"
+                for action in ("get", "set")
+                for role in ("selected", "unselected")
+            )
+            if absolute
+            else (f"set_{role}_freq", f"get_{role}_freq")
+        )
         if cmd_map is None or not _relative_vfo_routing_available(
-            self._profile, cmd_map, (f"set_{role}_freq", f"get_{role}_freq")
+            self._profile, cmd_map, required
         ):
             raise CommandError("direct VFO frequency is unavailable")
 
+        def check_selection() -> None:
+            if absolute and (
+                generation != self._state_store.provider_generation
+                or self._vfo_selection_epoch_moved(epoch)
+            ):
+                raise CommandError("VFO selection changed during frequency write")
+
+        async def refresh() -> None:
+            for opcode, data in ((0x03, b""), (0x25, b"\x00"), (0x25, b"\x01")):
+                check_selection()
+                reply = await self.send_civ(opcode, data=data, wait_response=True)
+                if reply is None:
+                    raise CommandError("VFO frequency readback unavailable")
+                if (
+                    opcode == 0x25
+                    and _parse_selected_freq_response(reply)[0] != data[0]
+                ):
+                    raise CommandError("direct VFO readback selector mismatch")
+            check_selection()
+
+        if absolute:
+            await refresh()
+            selector = self._frequency_vfo_selector(selected=selected)
+            pinned_slot = "B" if (selector == 1) == selected else "A"
+            role = "selected" if selector == 0 else "unselected"
+        else:
+            selector = 0 if selected else 1
+
         def is_current() -> bool:
+            check_selection()
+            if absolute and self._state_store.retained_vfo_slot != pinned_slot:
+                raise CommandError("VFO selection is unknown, stale, or contradictory")
             if before_set is not None:
                 before_set()
             return True
@@ -618,7 +691,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 sub,
                 data=prefix + bcd_encode(freq_hz),
                 wait_response=True,
-                is_current=is_current if before_set is not None else None,
+                is_current=is_current if absolute or before_set is not None else None,
             )
         except ConnectionError:
             if before_set is not None:
@@ -629,17 +702,25 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise CommandRejectedError("Radio rejected direct VFO frequency")
         if ack is not True:
             raise CommandError("direct VFO frequency was not acknowledged")
+        check_selection()
         if after_ack is not None:
             after_ack()
         opcode, sub, data = decode_wire_tuple(cmd_map.get(f"get_{role}_freq"))
         readback = await self.send_civ(opcode, sub, data=data, wait_response=True)
-        if after_readback is not None:
+        if not absolute and after_readback is not None:
             after_readback()
         if readback is None:
             raise CommandError("direct VFO frequency readback unavailable")
-        selector, observed_freq = _parse_selected_freq_response(readback)
-        if selector != (0 if selected else 1):
+        response_selector, observed_freq = _parse_selected_freq_response(readback)
+        if response_selector != selector:
             raise CommandError("direct VFO readback selector mismatch")
+        if absolute:
+            await refresh()
+            if self._frequency_vfo_selector(selected=selected) != selector:
+                raise CommandError("VFO selection changed during frequency write")
+        check_selection()
+        if absolute and after_readback is not None:
+            after_readback()
         return observed_freq
 
     async def write_relative_vfo_mode(
@@ -1104,6 +1185,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         raise :class:`ValueError`.
         """
         self._check_vfo_slot_receiver(receiver, operation="get_vfo_slot")
+        if _absolute_vfo_frequency_readback(self._profile):
+            return "B" if self._frequency_vfo_selector(selected=True) else "A"
         if self.receiver_count > 1:
             rx_state = (
                 self._radio_state.sub if receiver == 1 else self._radio_state.main
@@ -1141,6 +1224,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._check_vfo_slot_receiver(receiver, operation=operation)
         norm_slot = self._normalize_vfo_slot(slot)
         slot_code = 0x00 if norm_slot == "A" else 0x01
+        absolute = _absolute_vfo_frequency_readback(self._profile)
+        generation = self._state_store.provider_generation if absolute else 0
+        if absolute:
+            confirmed = True
 
         async def emit() -> None:
             civ = build_civ_frame(
@@ -1161,9 +1248,37 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 else self._radio_state.main
             )
             rx_state.active_slot = norm_slot
+            if absolute:
+                if generation != self._state_store.provider_generation:
+                    raise CommandError("VFO selection belongs to a retired provider")
+                self._state_store.reset_relative_vfo_retention(generation=generation)
+                acquisition = self._profile.state_acquisition
+                assert acquisition is not None
+                self._state_store.apply(
+                    Observation(
+                        path=FieldPath.active_slot("0"),
+                        value=norm_slot,
+                        source=SourceMetadata(
+                            source="command_response", provider="icom_civ"
+                        ),
+                        timestamp_monotonic=time.monotonic(),
+                        provider_generation=generation,
+                        max_age=acquisition.default_policy.freshness_ttl_seconds,
+                    )
+                )
 
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation=operation
         )
         with self._vfo_selection_change():
-            await emit()
+            if absolute:
+                self._state_store.reset_relative_vfo_retention(generation=generation)
+                self._state_cache.invalidate_freq()
+            try:
+                await emit()
+            except BaseException:
+                if absolute and generation == self._state_store.provider_generation:
+                    self._state_store.reset_relative_vfo_retention(
+                        generation=generation
+                    )
+                raise

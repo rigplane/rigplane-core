@@ -246,6 +246,8 @@ class _RelativeVfoRetention:
     coherence_window: float
     pending: dict[FieldPath, Observation]
     expires_at: float | None = None
+    absolute_frequencies: bool = False
+    slot_proof: Observation | None = None
 
 
 class FreshnessClock:
@@ -354,6 +356,9 @@ class StateStore:
         if retention is not None:
             retention.pending.clear()
             retention.expires_at = None
+            retention.slot_proof = None
+            if retention.absolute_frequencies:
+                retention.generation = self._provider_generation
         removed = tuple(
             FieldChange(path=path, previous=_copy_value(entry.value), current=None)
             for path, entry in sorted(
@@ -533,10 +538,11 @@ class StateStore:
         generation: int,
         max_age: float,
         coherence_window: float,
+        absolute_frequencies: bool = False,
     ) -> None:
-        """Enable generation-scoped retention for Selected/Unselected tuples.
+        """Enable generation-scoped retention for relative or absolute tuples.
 
-        A complete frequency+mode base is required before relative fields enter
+        For relative tuples, a frequency+mode base is required before fields enter
         the canonical store. After that bootstrap, each same-generation leaf is
         authoritative immediately; a complete coherent mandatory refresh is
         required only to advance the common finite expiry deadline.
@@ -544,11 +550,35 @@ class StateStore:
 
         if generation < 0 or max_age <= 0 or coherence_window <= 0:
             raise ValueError("relative VFO retention values must be positive")
+        retention = self._relative_vfo_retention
+        if (
+            absolute_frequencies
+            and retention is not None
+            and retention.absolute_frequencies
+            and retention.max_age == max_age
+            and retention.coherence_window == coherence_window
+        ):
+            return
         paths = frozenset(
             builder("0", "freq_mode", name)
             for builder in (FieldPath.active, FieldPath.unselected)
             for name in ("freq_hz", "mode", "filter_num", "data_mode")
         )
+        required_paths = frozenset(
+            path for path in paths if path.name in {"freq_hz", "mode"}
+        )
+        if absolute_frequencies:
+            required_paths = frozenset(
+                (FieldPath.active("0", "freq_mode", "freq_hz"),)
+                + tuple(
+                    FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")
+                    for slot in ("A", "B")
+                )
+            )
+            paths = required_paths | {
+                FieldPath.active_slot("0"),
+                FieldPath.unselected("0", "freq_mode", "freq_hz"),
+            }
         now = self._freshness_clock.now()
         existing = tuple(
             Observation(
@@ -572,13 +602,12 @@ class StateStore:
         self.discard(paths)
         self._relative_vfo_retention = _RelativeVfoRetention(
             generation=generation,
-            required_paths=frozenset(
-                path for path in paths if path.name in {"freq_hz", "mode"}
-            ),
+            required_paths=required_paths,
             paths=paths,
             max_age=float(max_age),
             coherence_window=float(coherence_window),
             pending={},
+            absolute_frequencies=absolute_frequencies,
         )
         self.apply_relative_vfo_observations(existing, generation=generation)
 
@@ -591,7 +620,22 @@ class StateStore:
         retention.generation = generation
         retention.pending.clear()
         retention.expires_at = None
+        retention.slot_proof = None
         return self.discard(self._relative_vfo_session_paths(retention))
+
+    @property
+    def retained_vfo_slot(self) -> str | None:
+        retention = self._relative_vfo_retention
+        proof = None if retention is None else retention.slot_proof
+        if (
+            retention is None
+            or proof is None
+            or proof.provider_generation != self._provider_generation
+            or self._freshness_clock.now() - proof.timestamp_monotonic
+            >= retention.max_age
+        ):
+            return None
+        return str(proof.value)
 
     def apply_relative_vfo_observations(
         self,
@@ -627,6 +671,8 @@ class StateStore:
         )
         changesets: list[ChangeSet] = []
         if not relative:
+            if retention.absolute_frequencies:
+                return self._apply_observation_batch(batch)
             return self._empty_changeset()
 
         newest_at = max(item.timestamp_monotonic for item in relative)
@@ -646,6 +692,11 @@ class StateStore:
         ):
             changesets.append(self.reset_relative_vfo_retention(generation=generation))
             return self._merge_changesets(changesets)
+
+        if retention.absolute_frequencies:
+            return self._merge_changesets(
+                (*changesets, self._apply_absolute_vfo_observations(batch, retention))
+            )
 
         for observation in relative:
             previous = retention.pending.get(observation.path)
@@ -718,6 +769,75 @@ class StateStore:
         retention.pending.clear()
         return self._merge_changesets(changesets)
 
+    def _apply_absolute_vfo_observations(
+        self, batch: tuple[Observation, ...], retention: _RelativeVfoRetention
+    ) -> ChangeSet:
+        binding = FieldPath.active_slot("0")
+        other = FieldPath.unselected("0", "freq_mode", "freq_hz")
+        changes: list[ChangeSet] = []
+        for item in batch:
+            entry = self._entries.get(item.path)
+            if entry is not None and self._strictly_older_than_entry(item, entry):
+                continue
+            if item.path == binding:
+                item = replace(item, max_age=retention.max_age)
+                retention.slot_proof = item if item.value in {"A", "B"} else None
+                retention.expires_at = item.timestamp_monotonic + retention.max_age
+            if item.path in retention.required_paths:
+                if entry is not None and entry.value != item.value:
+                    if item.path in retention.pending:
+                        retention.pending.clear()
+                    changes.append(self.discard((binding, other)))
+                retention.pending[item.path] = item
+            changes.append(self._apply_one(item))
+        if not retention.required_paths <= retention.pending.keys():
+            return self._merge_changesets(changes)
+        samples = tuple(retention.pending[path] for path in retention.required_paths)
+        times = [item.timestamp_monotonic for item in samples]
+        if max(times) - min(times) > retention.coherence_window:
+            return self._merge_changesets(changes)
+        by_path = {item.path: item for item in samples}
+        operating = by_path[FieldPath.active("0", "freq_mode", "freq_hz")]
+        slots = {
+            slot: by_path[FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")]
+            for slot in ("A", "B")
+        }
+        matches = [
+            slot for slot, item in slots.items() if item.value == operating.value
+        ]
+        proof = retention.slot_proof
+        selected = (
+            matches[0]
+            if len(matches) == 1
+            else proof.value
+            if len(matches) == 2
+            and proof is not None
+            and max(times) - proof.timestamp_monotonic < retention.max_age
+            else None
+        )
+        retention.expires_at = max(times) + retention.max_age
+        if selected is None:
+            retention.slot_proof = None
+            changes.append(self.discard((binding, other)))
+        else:
+            if len(matches) == 1:
+                proof = replace(
+                    operating,
+                    path=binding,
+                    value=selected,
+                    timestamp_monotonic=min(times),
+                    max_age=retention.max_age,
+                )
+            assert proof is not None
+            retention.expires_at = proof.timestamp_monotonic + retention.max_age
+            retention.slot_proof = proof
+            changes.append(
+                self._apply_observation_batch(
+                    (proof, replace(slots["B" if selected == "A" else "A"], path=other))
+                )
+            )
+        return self._merge_changesets(changes)
+
     def _relative_vfo_session_paths(
         self,
         retention: _RelativeVfoRetention,
@@ -739,7 +859,10 @@ class StateStore:
                 ),
             )
         }
-        return retention.paths | frozenset(identity)
+        paths = retention.paths | frozenset(identity)
+        if retention.absolute_frequencies:
+            paths -= {FieldPath.active("0", "freq_mode", "freq_hz")}
+        return paths
 
     def _bound_relative_vfo_alias_path(
         self,
@@ -751,6 +874,11 @@ class StateStore:
             VfoSlot.ACTIVE,
             VfoSlot.UNSELECTED,
         }:
+            return None
+        if (
+            self._relative_vfo_retention is not None
+            and self._relative_vfo_retention.absolute_frequencies
+        ):
             return None
         binding = self._entries.get(FieldPath.active_slot(path.receiver_id))
         if (
@@ -791,6 +919,9 @@ class StateStore:
             return ()
         retention.expires_at = None
         retention.pending.clear()
+        retention.slot_proof = None
+        if retention.absolute_frequencies:
+            return tuple(self._relative_vfo_session_paths(retention))
         aliases = {
             alias
             for path in retention.paths
