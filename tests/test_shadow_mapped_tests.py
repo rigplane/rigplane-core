@@ -238,76 +238,118 @@ def test_quick_shadow_is_bounded_and_does_not_gate_other_jobs() -> None:
     )
 
 
-def test_compare_joins_run_artifacts_and_reports_misses(checkout: Path, capsys) -> None:
-    mapped = shadow(checkout, "src/rigplane/core/civ.py")
-    all_tests = shadow(checkout, "pyproject.toml")
-    for run, report in [
-        ("100", mapped),
-        ("101", all_tests),
-        ("102", mapped),
-        ("103", mapped),
-    ]:
-        write(
-            checkout,
-            f"runs/{run}/shadow-mapped-tests/shadow-mapped-tests.json",
-            report.to_json(),
-        )
+def write_junit(root: Path, attempt: str, shard: str, *, failed: bool = False) -> None:
+    result = "<failure />" if failed else ""
     write(
-        checkout,
-        "runs/100/shard-pytest-output-1/pytest-failures-1.txt",
-        "call tests/test_z.py::test_x\n",
+        root,
+        f"{attempt}/shard-pytest-output-{shard}/pytest-junit-{shard.split('-')[0]}.xml",
+        '<testsuites><testsuite><testcase classname="tests.test_b.TestGroup" name="test_y">'
+        f"{result}</testcase></testsuite></testsuites>",
     )
-    for shard in COMPARE.EXPECTED_SHARDS:
-        write(
-            checkout,
-            f"runs/100/shard-pytest-output-{shard}/pytest-junit-{shard.split('-')[0]}.xml",
-            '<testsuites><testsuite><testcase classname="tests.test_b.TestGroup" name="test_y">'
-            '<failure /></testcase><testcase classname="tests.test_c" name="test_pass" />'
-            "</testsuite></testsuites>",
-        )
-    write(checkout, "runs/101/failures.txt", "tests/test_c.py::test_x[param]\n")
-    write(checkout, "runs/102/failures.txt")
-
-    assert COMPARE.main([str(checkout / "runs")]) == 0
-    output = capsys.readouterr().out
-    assert (
-        "100 mapped | failing files: tests/test_b.py, tests/test_z.py | covered: no"
-        in output
-    )
-    assert "101 all | failing files: tests/test_c.py | covered: yes" in output
-    assert "102 mapped | failing files: none | covered: yes" in output
-    assert "103 mapped | failing files: unknown | covered: unknown" in output
-    assert "Would have missed: 1 test file(s) across 1 run(s)" in output
-    assert "Mapped mode: 3/4 runs (75.0%)" in output
-    assert "Selected test-file share: 8/12 (66.7%)" in output
 
 
-@pytest.mark.parametrize("durable_text", [False, True])
-def test_compare_reports_unknown_when_a_shard_has_no_completed_xml(
-    checkout: Path, capsys, durable_text: bool
+@pytest.mark.parametrize("initial_evidence", ["xml", "durable", "missing"])
+def test_compare_keeps_initial_failure_after_green_retry(
+    checkout: Path, capsys, initial_evidence: str
 ) -> None:
+    root = checkout / "runs"
+    initial_shards = dict.fromkeys(COMPARE.EXPECTED_SHARDS, 0)
+    initial_shards["5"] = 1
+    write(
+        root,
+        "expected-runs.json",
+        json.dumps(
+            {
+                "100": [
+                    {"conclusion": "failure", "shards": initial_shards},
+                    {"conclusion": "success", "shards": {"5": 0}},
+                ]
+            }
+        ),
+    )
     report = shadow(checkout, "src/rigplane/core/civ.py")
-    write(checkout, "runs/100/shadow-mapped-tests.json", report.to_json())
-    for shard in COMPARE.EXPECTED_SHARDS[:-1]:
+    write(root, "100/shadow-mapped-tests/shadow-mapped-tests.json", report.to_json())
+    for shard in COMPARE.EXPECTED_SHARDS:
+        if shard != "5" or initial_evidence == "xml":
+            write_junit(root, "100/attempt-1", shard, failed=shard == "5")
+    if initial_evidence == "durable":
         write(
-            checkout,
-            f"runs/100/shard-pytest-output-{shard}/pytest-junit-{shard.split('-')[0]}.xml",
-            '<testsuite><testcase classname="tests.test_b" name="test_x"><failure /></testcase></testsuite>',
+            root,
+            "100/attempt-1/shard-pytest-output-5/pytest-failures-5.txt",
+            "call tests/test_b.py::test_y\n",
         )
-    if durable_text:
-        shard = COMPARE.EXPECTED_SHARDS[-1]
-        write(
-            checkout,
-            f"runs/100/shard-pytest-output-{shard}/pytest-failures-{shard}.txt",
-            "call tests/test_z.py::test_x\n",
-        )
+    write_junit(root, "100/attempt-2", "5")
 
-    assert COMPARE.main([str(checkout / "runs")]) == 0
+    assert COMPARE.main([str(root)]) == 0
     output = capsys.readouterr().out
-    files = "tests/test_b.py, tests/test_z.py" if durable_text else "tests/test_b.py"
-    assert f"100 mapped | failing files: {files} | covered: unknown" in output
-    assert "Would have missed: 1 test file(s) across 1 run(s)" in output
-    assert "Runs with missing or incomplete failure evidence: 1" in output
+    complete = initial_evidence == "xml"
+    coverage = "no" if complete else "unknown"
+    failing = "unknown" if initial_evidence == "missing" else "tests/test_b.py"
+    misses = int(initial_evidence != "missing")
+    assert f"100 mapped | failing files: {failing} | covered: {coverage}" in output
+    assert f"Would have missed: {misses} test file(s) across {misses} run(s)" in output
+    assert "Mapped mode: 1/1 runs (100.0%)" in output
+    assert f"Runs with unknown coverage: {int(not complete)}/1" in output
+    share = "2/4 (50.0%)" if complete else "0/0 (n/a)"
+    assert f"Selected test-file share: {share}" in output
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "exit_code", "evidence"),
+    [
+        ("cancelled", 0, "complete"),
+        ("failure", 2, "complete"),
+        ("success", 0, "partial"),
+        ("success", 0, "missing"),
+    ],
+)
+def test_compare_counts_missing_shadow_and_incomplete_runs(
+    checkout: Path, capsys, conclusion: str, exit_code: int, evidence: str
+) -> None:
+    root = checkout / "runs"
+    initial_shards = dict.fromkeys(COMPARE.EXPECTED_SHARDS, 0)
+    write(
+        root,
+        "expected-runs.json",
+        json.dumps(
+            {
+                "100": [{"conclusion": "success", "shards": initial_shards}],
+                "101": [
+                    {
+                        "conclusion": conclusion,
+                        "shards": initial_shards | {"1-py3.13": exit_code},
+                    }
+                ],
+                "102": [{"conclusion": "success", "shards": initial_shards}],
+                "103": [{"conclusion": "cancelled", "shards": {}}],
+            }
+        ),
+    )
+    all_tests = shadow(checkout, "pyproject.toml").to_json()
+    write(root, "101/shadow-mapped-tests.json", all_tests)
+    write(root, "102/shadow-mapped-tests.json", all_tests)
+    for shard in COMPARE.EXPECTED_SHARDS:
+        write_junit(root, "100/attempt-1", shard)
+        write_junit(root, "102/attempt-1", shard)
+        if shard != "1-py3.13" or evidence == "complete":
+            write_junit(root, "101/attempt-1", shard)
+    if evidence == "partial":
+        write(
+            root,
+            "101/attempt-1/shard-pytest-output-1-py3.13/pytest-junit-1.xml",
+            "<testsuite><!--partial: runner killed--></testsuite>",
+        )
+    write(root, "101/failures.txt")
+
+    assert COMPARE.main([str(root)]) == 0
+    output = capsys.readouterr().out
+    assert "100 missing shadow | failing files: none | covered: unknown" in output
+    assert "101 all | failing files: unknown | covered: unknown" in output
+    assert "102 all | failing files: none | covered: yes" in output
+    assert "103 missing shadow | failing files: unknown | covered: unknown" in output
+    assert "Runs with unknown coverage: 3/4" in output
+    assert "Runs with missing or invalid shadow: 2" in output
+    assert "Selected test-file share: 4/4 (100.0%)" in output
 
 
 def test_compare_reads_collection_errors_and_partial_shard_records(

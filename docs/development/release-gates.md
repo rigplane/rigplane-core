@@ -46,7 +46,46 @@ While a pull request is a draft, the self-hosted jobs `quick-frontend`, `quick-f
 
 `quick.yml` passes no `-m` to pytest, so `addopts` in `pyproject.toml` (`-m 'not slow and not benchmark'`) deselects the `slow`-marked tests; `tests/test_ci_pytest_invocation.py: test_quick_passes_no_marker_selection` pins that. The ledger meta-tests described in [Test-quality gates](test-quality-gates.md) are ordinary files under `tests/`, so they run inside the sharded `pytest tests/` steps of `quick` (`quick-python-tests`; the crc32 partition assigns every test to one shard, MOR-4373; the matrix also runs shard 1 on the two release interpreters, MOR-5174).
 
-For one week after rollout (MOR-5324), `quick.yml`'s `classify` job records a shadow selection on `pull_request` runs. The separate `shadow-mapped-upload` job publishes the `shadow-mapped-tests` artifact with the event name, changed paths, mapping mode and reason, hypothetical Python test files, and total test-file count. Test selection stays on the existing workflow outputs, including the separate web Python subset on frontend changes. Collect each run's shadow artifact and all corresponding `shard-pytest-output-*` artifacts in a directory named for that run. The shard artifacts expire after one day, so collect them daily. At the end of the week, run `.github/scripts/shadow_mapped_compare.py` with the parent directory to count missed failures and estimate the selected file share. The comparator reports coverage as unknown when a run lacks completed XML for any shard, unless supplied with a consolidated `failures.txt`. Remove the shadow step, upload job, and their CI-only test invocation after the observation window.
+For one week after rollout (MOR-5324), the `classify` job records which Python
+test files a mapped mode would select on `pull_request` runs. A separate
+`shadow-mapped-upload` job publishes the `shadow-mapped-tests` artifact.
+The existing workflow outputs still select the tests that actually run.
+
+Build `expected-runs.json` from the Actions list of `quick.yml` pull-request
+runs in the observation window, including cancelled runs and runs with no
+artifacts. Map each run ID to its attempts, in order starting at 1. Each attempt
+has a `conclusion` and a `shards` object mapping matrix labels to pytest exit
+codes (0 for success, the process exit code from a failed **Run tests** step,
+or `null` when the code is unknown). Use the jobs from each attempt and compare
+their timestamps to omit reused jobs from retries. Include a record for every
+attempt, even if its jobs or conclusion are unavailable. For example,
+`{"100":[{"conclusion":"failure","shards":{"1":0,"5":1}},{"conclusion":"success","shards":{"5":0}}]}`
+shows a partial initial record and a retry of shard 5.
+
+Collect the shadow JSON under each run ID and download each shard artifact by
+its ID from the corresponding job's upload log, before the one-day retention
+expires. Both attempts can publish the same artifact name. Extract each under
+`<run-id>/attempt-<number>/shard-pytest-output-<matrix-label>/`.
+Run `.github/scripts/shadow_mapped_compare.py <collection-directory>` at the end
+of the week. Observed failures count across attempts, so a green retry keeps
+the initial failure. Coverage is unknown if the shadow is missing, an attempt
+was aborted, or expected shard evidence is incomplete. The reported misses are
+a lower bound and the selected file share uses only runs with complete evidence.
+
+In [quick run 47193983508, attempt 1][mor-5324-cost], the Actions timestamps
+showed 1 second for the mapping step and 14 seconds of runner time for the
+upload job, including setup and teardown. At that rate, 584 PR quick runs
+(the count for Nov 27 through Dec 3, 2026 UTC) would cost about 146 additional
+light runner-minutes per week if each run executes both once. Applying the same
+cost to all 632 attempts in that window would give about 158 runner-minutes.
+Both projections assume the same traffic and runner timings, exclude queue
+wait, and treat retries that reuse those jobs as free in the first projection.
+The selected file share measures file count. Runtime savings require timing data.
+
+Remove the shadow step, upload job, and temporary CI test invocation after
+the observation window.
+
+[mor-5324-cost]: https://github.com/rigplane/rigplane-core/actions/runs/47193983508/attempts/1
 
 ## Merge queue
 
