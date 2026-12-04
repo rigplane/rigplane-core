@@ -1,0 +1,274 @@
+"""MOR-5313: the RX-smoke audio_run row FAILs on zero delivered frames.
+
+The v3.6.0rc3 bench probe (``rx_rows.py``, bench-only at the time) marked a
+300 s G7250 LAN run PASS although the client received 0 audio frames: the
+row's verdict looked at elapsed time, runtime samples, reopen counters and
+the close state, but never at the delivered-frame count. The fixed probe
+lives at ``scripts/bench/rx_rows.py``; these tests drive its ``row_audio_run``
+offline, with the websocket capture and the ``/api/v1/runtime`` reads stubbed
+from fixtures (``tests/fixtures/rx-smoke/``) that model the silent run and its
+clean repeat.
+
+The script is loaded by path (same shape as
+``tests/test_check_radio_smoke.py``) because ``scripts/`` is not a package.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bench" / "rx_rows.py"
+_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "rx-smoke"
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("rx_rows", _SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+probe = _load()
+
+
+def _fixture(name: str) -> dict[str, Any]:
+    return json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _last_runtime(counters: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Nest the counters' ``last`` values back into a runtime-shaped document."""
+    runtime: dict[str, Any] = {}
+    for path, entry in counters.items():
+        node = runtime
+        *parents, leaf = path.split(".")
+        for key in parents:
+            child = node.get(key)
+            if not isinstance(child, dict):
+                child = {}
+                node[key] = child
+            node = child
+        node[leaf] = entry["last"]
+    return runtime
+
+
+def _run_audio_row(
+    tmp_path: Path, document: dict[str, Any], *, seconds: float = 300.0
+) -> tuple[str, dict[str, Any]]:
+    """Drive the ported ``row_audio_run`` with capture/runtime stubbed offline.
+
+    ``_audio`` returns the fixture's capture result (everything but the
+    recomputed ``transitions``/``counters``); the post-window runtime read
+    returns the counters' ``last`` values. Returns (verdict, rows.jsonl row).
+    """
+    args = SimpleNamespace(
+        base="http://127.0.0.1:9",
+        radio="G7250-lan",
+        out=str(tmp_path),
+        client_id="fixture",
+        audio_run=seconds,
+    )
+    worker = probe.Probe(args)
+    capture = {
+        key: copy.deepcopy(value)
+        for key, value in document.items()
+        if key not in ("transitions", "counters")
+    }
+
+    async def fake_audio(secs: float, sample_runtime: bool = False) -> dict[str, Any]:
+        assert secs == seconds and sample_runtime is True
+        return copy.deepcopy(capture)
+
+    def fake_get(path: str, timeout: float = 8) -> dict[str, Any]:
+        assert path == "/api/v1/runtime"
+        return _last_runtime(document["counters"])
+
+    worker._audio = fake_audio  # noqa: SLF001 — the seam under test is the verdict, not the socket
+    worker.get = fake_get  # noqa: SLF001 — same; one post-window read per row
+    verdict = worker.row_audio_run()
+
+    saved = json.loads((tmp_path / "audio-run.json").read_text(encoding="utf-8"))
+    assert saved["counters"] == document["counters"], (
+        "the row must recompute the fixture counters from first/last runtime reads"
+    )
+    assert saved["transitions"] == document["transitions"], (
+        "the row must recompute the fixture transitions from the samples"
+    )
+    line = (
+        (tmp_path / "rows.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1]
+    )
+    row = json.loads(line)
+    assert row["row"] == "audio_run" and row["verdict"] == verdict
+    return verdict, row
+
+
+def _pre_mor5313_ok(
+    *,
+    elapsed_s: float,
+    n_samples: int,
+    n_errors: int,
+    reopen_delta: int | None,
+    closed: Any,
+    seconds: float,
+) -> bool:
+    """The row_audio_run verdict before MOR-5313: no frames term.
+
+    Snapshot of the bench condition that marked the silent rc3 run PASS;
+    kept so the silent fixture stays a true reproduction of that run.
+    """
+    return (
+        elapsed_s >= seconds - 1
+        and n_samples >= seconds - 5
+        and n_errors == 0
+        and reopen_delta in (None, 0)
+        and closed is None
+    )
+
+
+def _reopen_delta(counters: dict[str, dict[str, Any]]) -> int | None:
+    deltas = [
+        entry["delta"]
+        for path, entry in counters.items()
+        if re.search("reopen", path, re.I)
+    ]
+    return sum(deltas) if deltas else None
+
+
+def test_silent_run_is_fail_with_zero_frames(tmp_path: Path) -> None:
+    """The rc3 silent run (0 frames in 300 s) is FAIL under the fixed probe."""
+    document = _fixture("audio-run-silent.json")
+    assert document["frames"] == 0
+    verdict, row = _run_audio_row(tmp_path, document)
+    assert verdict == "FAIL", (
+        "0 delivered frames must FAIL the audio_run row (MOR-5313)"
+    )
+    assert row["detail"]["frames"] == 0
+    assert row["detail"]["runtime_samples"] == 299
+
+
+def test_silent_fixture_reproduces_mor5313() -> None:
+    """The silent fixture passes the pre-fix rule: it is the observed bug shape."""
+    document = _fixture("audio-run-silent.json")
+    samples = document["samples"]
+    assert _pre_mor5313_ok(
+        elapsed_s=document["elapsed_s"],
+        n_samples=len(samples),
+        n_errors=sum(1 for sample in samples if "error" in sample),
+        reopen_delta=_reopen_delta(document["counters"]),
+        closed=document["closed"],
+        seconds=document["seconds"],
+    ), "the silent fixture must keep passing the pre-MOR-5313 rule (the rc3 PASS)"
+
+
+def test_clean_run_passes(tmp_path: Path) -> None:
+    """The clean repeat (32515 frames) stays PASS: the fix changes nothing else."""
+    document = _fixture("audio-run-clean.json")
+    verdict, row = _run_audio_row(tmp_path, document)
+    assert verdict == "PASS"
+    assert row["detail"]["frames"] == 32515
+    assert row["detail"]["audio_reopen_delta"] is None
+
+
+@pytest.mark.parametrize(
+    ("frames", "expected"),
+    [(0, "FAIL"), (1, "PASS")],
+    ids=["zero-frames-fail", "one-frame-passes"],
+)
+def test_frames_boundary(tmp_path: Path, frames: int, expected: str) -> None:
+    """The MOR-5313 boundary: PASS needs at least one delivered frame."""
+    document = _fixture("audio-run-clean.json")
+    document["frames"] = frames
+    verdict, row = _run_audio_row(tmp_path, document)
+    assert verdict == expected
+    assert row["detail"]["frames"] == frames
+
+
+def _tweak_closed(document: dict[str, Any]) -> None:
+    document["closed"] = {"type": "CLOSE", "code": 1006}
+
+
+def _tweak_reopen(document: dict[str, Any]) -> None:
+    document["counters"]["bridge.audio_reopen_count"] = {
+        "first": 0,
+        "last": 1,
+        "delta": 1,
+    }
+    bridge = document["samples"][0]["runtime"]["bridge"]
+    bridge["audio_reopen_count"] = 0
+
+
+def _tweak_elapsed(document: dict[str, Any]) -> None:
+    document["elapsed_s"] = 100.0
+
+
+def _tweak_error(document: dict[str, Any]) -> None:
+    document["samples"][5]["error"] = "boom"
+
+
+def _tweak_short(document: dict[str, Any]) -> None:
+    document["samples"] = document["samples"][:-10]
+
+
+@pytest.mark.parametrize(
+    ("tweak", "case"),
+    [
+        (_tweak_closed, "closed-stream"),
+        (_tweak_reopen, "reopen-delta"),
+        (_tweak_elapsed, "short-elapsed"),
+        (_tweak_error, "sample-error"),
+        (_tweak_short, "few-samples"),
+    ],
+    ids=[
+        "closed-stream",
+        "reopen-delta",
+        "short-elapsed",
+        "sample-error",
+        "few-samples",
+    ],
+)
+def test_other_verdict_terms_preserved(tmp_path: Path, tweak: Any, case: str) -> None:
+    """Every non-frames term of the verdict still fails the row (the port
+    adds the frames term without weakening the rest)."""
+    document = _fixture("audio-run-clean.json")
+    tweak(document)
+    verdict, _ = _run_audio_row(tmp_path, document)
+    assert verdict == "FAIL", f"{case}: the preserved term must still fail the row"
+
+
+def test_probe_is_self_contained() -> None:
+    """The probe stays stdlib-only at import and never imports rigplane.
+
+    The bench contract (docstring): self-contained ``stdlib + aiohttp`` that
+    never imports the package under test; aiohttp stays function-local so
+    offline verdict checks need no third-party install.
+    """
+    import ast
+
+    tree = ast.parse(_SCRIPT.read_text(encoding="utf-8"))
+    top_level: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            top_level.add(node.module.split(".")[0])
+    assert top_level <= set(sys.stdlib_module_names), (
+        f"non-stdlib top-level imports: {sorted(top_level - set(sys.stdlib_module_names))}"
+    )
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".")[0])
+    assert "rigplane" not in names, "the probe must never import the package under test"
+    assert "aiohttp" not in top_level, "aiohttp must stay function-local"
