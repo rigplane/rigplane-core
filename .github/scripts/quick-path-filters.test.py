@@ -635,6 +635,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIsNotNone(shard_matrix)
         assert shards is not None and shard_matrix is not None
         shard_count = int(shards.group(1))
+        self.assertEqual(shard_count, 6)  # MOR-5314
         entries = json.loads(f"[{shard_matrix.group(1)}]")
         # The publish workflow contract pins the release interpreter legs.
         self.assertEqual(entries[:shard_count], list(range(1, shard_count + 1)))

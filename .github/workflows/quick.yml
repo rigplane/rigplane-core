@@ -80,7 +80,7 @@ env:
   # tie the plain Python shards and frontend legs to their constants. The
   # release-interpreter legs use the same Python shard count. The quick-v2
   # observer pins the leg names.
-  QUICK_PYTHON_SHARDS: "7"
+  QUICK_PYTHON_SHARDS: "6"
   QUICK_FRONTEND_E2E_LEGS: "visual journey-1 journey-2 journey-3"
   # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
   # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
@@ -692,12 +692,12 @@ jobs:
           uv run pytest tests/web tests/test_web_*.py -n auto --maxprocesses 4
           --tb=short --timeout=300 --timeout-method=thread
 
-  # The heavy pytest tier of quick-python (MOR-4373), sharded over the crc32
-  # partition in .github/scripts/pytest_shard.py (loaded with -p pytest_shard,
-  # the same PYTHONPATH the worker diagnostics ride). Only the core route
+  # The heavy pytest tier of quick-python uses the duration-balanced
+  # partition (MOR-5314) in .github/scripts/pytest_shard.py (loaded with
+  # -p pytest_shard, the same PYTHONPATH as worker diagnostics). Only the core route
   # selects it: a ci-only change still runs quick-python's control tests but
   # not the suite, and the web subset stays in quick-python. Deliberately no
-  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(7)`,
+  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(6)`,
   # and a job-level skip collapses the matrix to ONE entry named
   # `quick-python-tests`; the quick-v2 observer accepts both shapes. MOR-5174:
   # the matrix also carries one fixed shard on each interpreter the release
@@ -732,7 +732,7 @@ jobs:
         # test_publish_workflow_contract.py pins the extra legs to the
         # publish.yml validate matrix. Encoding the version in the shard label
         # preserves the plain leg names the quick-v2 observer expects.
-        shard: [1, 2, 3, 4, 5, 6, 7, "1-py3.12", "1-py3.13"]
+        shard: [1, 2, 3, 4, 5, 6, "1-py3.12", "1-py3.13"]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.

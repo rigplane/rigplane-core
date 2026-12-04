@@ -213,7 +213,7 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
     skipped('quick-frontend', frontendPool),
     skipped('quick-frontend-e2e', frontendPool),
     ran('quick-python', pythonPool, 'nsu-build-core-1'),
-    ...[1, 2, 3, 4, 5, 6, 7].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
+    ...[1, 2, 3, 4, 5, 6].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
     ...['3.12', '3.13'].map((version) => ran(`quick-python-tests (1-py${version})`, pythonPool, `nsu-build-core-py${version}`)),
     ran('quick', light, 'mm-light-core-1'),
   ];
