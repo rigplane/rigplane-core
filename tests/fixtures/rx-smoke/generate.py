@@ -1,57 +1,116 @@
 #!/usr/bin/env python3
-"""Generate the MOR-5313 audio_run fixtures (deterministic, stdlib only).
+"""Generate the MOR-5313 audio_run fixtures (deterministic).
 
 The fixtures model the two v3.6.0rc3 G7250 LAN 300 s runs: the silent first
 attempt (0 client frames, yet the probe verdict was PASS — the bug) and its
-clean repeat (32515 frames, PASS). Verdict-relevant values (frames, elapsed,
-samples, errors, counters, closed) follow the recorded runs; verdict-
-irrelevant payloads (per-second runtime blobs, ws texts) are minimal
-placeholders — the probe's verdict never reads them. The counter paths are
-the real ``/api/v1/runtime`` names the probe matched on those runs.
+clean repeat (32515 frames, PASS). Wire shapes come from the producer, not
+from hand-written guesses (pre-review P1): sample states are
+``AudioSessionState`` values, ``lastEvent`` blobs go through the real
+``_audio_session_event_json`` serializer, bridge stats come from
+``BridgeMetrics().to_dict()``, and the counters are derived with the probe's
+own ``interesting_numbers`` matcher. Only the clock readings are synthetic
+(fixed 1 s grid, fixed monotonic stamps). The derived counters are exactly
+the two the rc3 runs recorded (``rx_underruns``/``tx_overruns``).
 
-Regenerate: ``python3 tests/fixtures/rx-smoke/generate.py`` (from repo root).
+Regenerate: ``uv run python tests/fixtures/rx-smoke/generate.py`` (repo root;
+needs the project environment for the producer imports).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
+from rigplane.audio._bridge_metrics import BridgeMetrics
+from rigplane.audio.session import AudioSessionEvent, AudioSessionState
+from rigplane.web.server import _audio_session_event_json
+
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
 
 SECONDS = 300.0
 N_SAMPLES = 299  # one /api/v1/runtime read per second, starting at t=1 s
 RX_LEVEL_DBFS = -96.0  # G7250 LAN audio level on those runs (no antenna)
 
-# The numeric silence/recovery counters the probe diffed on both runs
-# (bridge.stats.* — neither name matches "reopen", so the reopen delta
-# of both fixtures is None, as recorded).
-COUNTERS: dict[str, dict[str, int]] = {
-    "bridge.stats.rx_underruns": {"first": 0, "last": 0, "delta": 0},
-    "bridge.stats.tx_overruns": {"first": 0, "last": 0, "delta": 0},
+
+def _load_probe() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "rx_rows", ROOT / "scripts" / "bench" / "rx_rows.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+probe = _load_probe()
+
+FIRST_RUNTIME: dict[str, Any] = {
+    # Partial runtime doc: the audioSession + bridge subtrees the verdict
+    # reads (no other runtime subtree carries silence/recovery counter
+    # names, so the rest is verdict-irrelevant). audioSession keys follow
+    # WebServer._runtime_audio_session_payload, which defines no type.
+    "audioSession": {
+        "enabled": True,
+        "state": AudioSessionState.RX_ONLY.value,
+        "lastEvent": None,
+        "rxSilent": False,
+    },
+    "bridge": {
+        "enabled": True,
+        "running": True,
+        "stats": BridgeMetrics().to_dict(),
+    },
 }
 
-# First per-second sample's runtime blob: carries the counters' "first"
-# values so the probe recomputes COUNTERS from it plus a last-read built
-# from the counters' "last" values (see tests/test_rx_rows_audio_run.py).
-FIRST_RUNTIME: dict[str, Any] = {
-    "audioSession": {"state": "rx_only", "rxSilent": False},
-    "bridge": {"stats": {"rx_underruns": 0, "tx_overruns": 0}},
-}
+
+def _counters(first: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Derive the fixture counters with the probe's own name matcher.
+
+    Both recorded runs were counter-stable (first == last), so each matched
+    numeric path becomes a zero-delta entry — the shape the probe's row
+    recomputes from its first/last runtime reads.
+    """
+    return {
+        path: {"first": value, "last": value, "delta": 0}
+        for path, value in sorted(probe.interesting_numbers(first).items())
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
+COUNTERS = _counters(FIRST_RUNTIME)
+
+
+def _event(state: AudioSessionState, timestamp: float) -> dict[str, Any]:
+    """A lastEvent blob through the producer's serializer.
+
+    ``reason="rx_silent"``/``leg="rx"`` are the producer's own call-site
+    values (``AudioSession._emit``); the timestamps are synthetic.
+    """
+    return _audio_session_event_json(
+        AudioSessionEvent(
+            state=state, reason="rx_silent", leg="rx", timestamp=timestamp
+        ),
+        rx_silent=False,
+    )
 
 
 def _sample(
     index: int,
     *,
-    state: str,
+    state: AudioSessionState,
     last_event: dict[str, Any] | None,
     runtime: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "t_s": round(float(index + 1), 1),
         "rxSilent": False,
-        "state": state,
+        "state": state.value,
         "lastEvent": last_event,
         "rx_level_dbfs": RX_LEVEL_DBFS,
         "numbers": {},  # per-second interesting counters: verdict-irrelevant
@@ -61,20 +120,21 @@ def _sample(
 
 def _silent_samples() -> list[dict[str, Any]]:
     """299 samples flapping rx_only -> recovering on rx_silent (recorded shape)."""
-    first_event = {
-        "state": "recovering",
-        "reason": "rx_silent",
-        "leg": "rx",
-        "timestamp": 1000.0,
-        "rxSilent": False,
-    }
-    second_event = {**first_event, "timestamp": 1005.0}
     samples = [
-        _sample(0, state="rx_only", last_event=first_event, runtime=FIRST_RUNTIME),
-        _sample(1, state="recovering", last_event=second_event),
+        _sample(
+            0,
+            state=AudioSessionState.RX_ONLY,
+            last_event=_event(AudioSessionState.RECOVERING, 1000.0),
+            runtime=FIRST_RUNTIME,
+        ),
+        _sample(
+            1,
+            state=AudioSessionState.RECOVERING,
+            last_event=_event(AudioSessionState.RECOVERING, 1005.0),
+        ),
     ]
     samples += [
-        _sample(index, state="recovering", last_event=None)
+        _sample(index, state=AudioSessionState.RECOVERING, last_event=None)
         for index in range(2, N_SAMPLES)
     ]
     return samples
@@ -82,9 +142,16 @@ def _silent_samples() -> list[dict[str, Any]]:
 
 def _clean_samples() -> list[dict[str, Any]]:
     """299 steady rx_only samples (the clean repeat's shape)."""
-    samples = [_sample(0, state="rx_only", last_event=None, runtime=FIRST_RUNTIME)]
+    samples = [
+        _sample(
+            0,
+            state=AudioSessionState.RX_ONLY,
+            last_event=None,
+            runtime=FIRST_RUNTIME,
+        )
+    ]
     samples += [
-        _sample(index, state="rx_only", last_event=None)
+        _sample(index, state=AudioSessionState.RX_ONLY, last_event=None)
         for index in range(1, N_SAMPLES)
     ]
     return samples
@@ -116,6 +183,10 @@ def _document(
 
 
 def main() -> None:
+    assert set(COUNTERS) == {
+        "bridge.stats.rx_underruns",
+        "bridge.stats.tx_overruns",
+    }, f"derived counters drifted from the recorded pair: {sorted(COUNTERS)}"
     silent_samples = _silent_samples()
     silent = _document(
         frames=0,
@@ -126,12 +197,12 @@ def main() -> None:
         transitions=[
             {
                 "t_s": 1.0,
-                "state": "rx_only",
+                "state": AudioSessionState.RX_ONLY.value,
                 "lastEvent": silent_samples[0]["lastEvent"],
             },
             {
                 "t_s": 2.0,
-                "state": "recovering",
+                "state": AudioSessionState.RECOVERING.value,
                 "lastEvent": silent_samples[1]["lastEvent"],
             },
         ],
@@ -143,7 +214,9 @@ def main() -> None:
         first_len=1372,
         client_dbfs={"min": -120.0, "max": -120.0, "n": 1301},
         samples=clean_samples,
-        transitions=[{"t_s": 1.0, "state": "rx_only", "lastEvent": None}],
+        transitions=[
+            {"t_s": 1.0, "state": AudioSessionState.RX_ONLY.value, "lastEvent": None}
+        ],
     )
     for name, document in (
         ("audio-run-silent.json", silent),

@@ -8,8 +8,8 @@ lives at ``scripts/bench/rx_rows.py``; these tests drive its ``row_audio_run``
 offline, with the websocket capture and the ``/api/v1/runtime`` reads stubbed
 from fixtures (``tests/fixtures/rx-smoke/``) that model the silent run and its
 clean repeat, plus offline regressions for the pre-review findings on
-``write`` (a rejected command is no match) and ``main`` (automatic rows join
-the exit status).
+``write`` (a rejected command is no match), ``af_diag`` (the final write
+must be accepted) and ``main`` (automatic rows join the exit status).
 
 The script is loaded by path (same shape as
 ``tests/test_check_radio_smoke.py``) because ``scripts/`` is not a package.
@@ -289,6 +289,40 @@ def test_write_needs_an_accepted_command(
     assert record["match"] is expected
     assert record["http"] == code
     assert record["reply"] == reply
+
+
+@pytest.mark.parametrize(
+    ("code", "reply", "expected", "af_changed"),
+    [
+        (200, {"ok": True, "name": "set_af_level", "result": {}}, "PASS", False),
+        (403, {"ok": False, "error": "read_only"}, "FAIL", True),
+    ],
+    ids=["accepted", "rejected"],
+)
+def test_af_diag_needs_an_accepted_final_write(
+    tmp_path: Path, code: int, reply: dict[str, Any], expected: str, af_changed: bool
+) -> None:
+    """af_diag fails when the target readback came from rejected writes.
+
+    Pre-review P1, sibling of the ``write`` fix: the diagnostic used to judge
+    by readback alone, so with AF already at the target every rejected write
+    still reported PASS (and disarmed restoration). The final step must be an
+    accepted write; intermediate quantization is still tolerated step by step.
+    """
+    worker = probe.Probe(
+        SimpleNamespace(
+            base="http://127.0.0.1:9",
+            radio="R",
+            out=str(tmp_path),
+            client_id="fixture",
+            af_target=0.0,
+            af_steps="2,13,26,2",
+        )
+    )
+    worker.state = lambda: {"main": {"afLevel": 0.0}}  # noqa: SLF001 — stub the readback
+    worker.command = lambda name, params: (code, reply)  # noqa: SLF001 — stub the reply
+    assert worker.row_af_diag() == expected
+    assert worker.af_changed is af_changed
 
 
 class _MainProbe:

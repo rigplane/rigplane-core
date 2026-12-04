@@ -21,13 +21,37 @@
    "numbers": {},
    "runtime": {
     "audioSession": {
+     "enabled": true,
      "state": "rx_only",
+     "lastEvent": null,
      "rxSilent": false
     },
     "bridge": {
+     "enabled": true,
+     "running": true,
      "stats": {
+      "running": false,
+      "label": "",
+      "bridge_state": "idle",
+      "reconnect_attempt": 0,
+      "rx_frames": 0,
+      "tx_frames": 0,
+      "rx_drops": 0,
+      "tx_silence_suppressed": 0,
+      "tx_gate_suppressed": 0,
       "rx_underruns": 0,
-      "tx_overruns": 0
+      "tx_overruns": 0,
+      "capture_input_overflows": 0,
+      "capture_input_underflows": 0,
+      "capture_callback_status_flags": {},
+      "uptime_seconds": 0.0,
+      "rx_interval_ms": 0.0,
+      "tx_interval_ms": 0.0,
+      "rx_jitter_ms": 0.0,
+      "tx_jitter_ms": 0.0,
+      "rx_level_dbfs": -96.0,
+      "tx_level_dbfs": -96.0,
+      "buffer_size": 0
      }
     }
    }

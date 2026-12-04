@@ -258,6 +258,7 @@ class Probe:
             "reply": reply,
             "readback": got,
             "after_s": round(time.monotonic() - started, 2),
+            "accepted": accepted,
             "match": accepted and self._equal(got, value),
         }
 
@@ -750,7 +751,7 @@ class Probe:
                         {**record, "note": note, "original_af": self.original["afLevel"]})
 
     def row_af_diag(self) -> str:
-        """Diagnostic: which AF levels does the radio actually apply? Ends on --af-target (readback)."""
+        """Diagnostic: which AF levels does the radio actually apply? Ends on --af-target (accepted write with readback)."""
         target = self.args.af_target
         target_raw = round(target * 255)
         steps = []
@@ -758,11 +759,12 @@ class Probe:
             record = self.write("set_af_level", raw / 255, settle=12.0)
             readback = None if record["readback"] is None else round(record["readback"] * 255, 3)
             steps.append({"requested_raw": raw, "http": record["http"], "reply": record["reply"], "readback_raw": readback,
-                          "after_s": record["after_s"], "match": record["match"], "readback_is_target": readback == target_raw})
+                          "after_s": record["after_s"], "match": record["match"], "accepted": record["accepted"],
+                          "readback_is_target": readback == target_raw})
             if readback == target_raw:
                 break
         self.save("af-diag.json", steps)
-        ok = bool(steps) and steps[-1]["readback_is_target"]
+        ok = bool(steps) and steps[-1]["readback_is_target"] and steps[-1]["accepted"]
         self.af_changed = not ok
         return self.row("af_diag", "PASS" if ok else "FAIL", {"target_raw": target_raw, "steps": steps})
 
