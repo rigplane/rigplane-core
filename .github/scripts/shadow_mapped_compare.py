@@ -23,7 +23,7 @@ from shadow_mapped_tests import ShadowReport
 
 REPORT = "shadow-mapped-tests.json"
 INVENTORY = "expected-runs.json"
-EXPECTED_SHARDS = ("1", "2", "3", "4", "5", "6", "7", "1-py3.12", "1-py3.13")
+EXPECTED_SHARDS = ("1", "2", "3", "4", "5", "6", "1-py3.12", "1-py3.13")
 NODE_FILE = re.compile(r"(?:^|/)(tests/[^\r\n]+?\.py)(?:::|$)")
 
 

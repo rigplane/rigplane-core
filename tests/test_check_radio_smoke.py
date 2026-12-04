@@ -161,6 +161,29 @@ def test_tag_without_leading_v_matches_the_same_version(
     assert rc == 0
 
 
+def test_audio_rows_with_frame_counts_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """MOR-5313: listed audio rows pass with counts (extra keys tolerated).
+
+    A PASS row needs >= 1 delivered frame; FAIL/NA rows need a count that may
+    be zero. A receipt without the optional section still passes (existing
+    ``test_valid_pair_passes`` covers that shape unchanged).
+    """
+    rx, tx = _rx_payload(), _tx_payload()
+    rx["audio_rows"] = {
+        "g7250-lan/audio_run": {
+            "verdict": "PASS",
+            "frames_received": 32515,
+            "seconds": 300.01,
+        },
+        "g7250-lan-run1/audio_run": {"verdict": "FAIL", "frames_received": 0},
+        "ic7300-usb/audio": {"verdict": "NA", "frames_received": 0},
+    }
+    rc, stderr = _run(tmp_path, capsys, rx=rx, tx=tx)
+    assert rc == 0, f"counted audio rows must pass; stderr: {stderr}"
+
+
 def test_stdlib_only() -> None:
     tree = checker.__dict__
     assert tree, "module must load"
@@ -305,6 +328,57 @@ VIOLATION_CASES: list[tuple[str, Mutator, list[str]]] = [
         "non-pass-radio",
         _mutate(rx__radios={"IC-7610": "PASS", "IC-705": "FAIL"}),
         ["rx:", "radios", "IC-705", "FAIL"],
+    ),
+    (
+        "audio-row-missing-frames",
+        _mutate(rx__audio_rows={"g7250-lan/audio_run": {"verdict": "PASS"}}),
+        ["rx:", "audio_rows", "frames_received"],
+    ),
+    (
+        "audio-row-zero-frames-pass",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "PASS", "frames_received": 0}
+            }
+        ),
+        ["rx:", "audio_rows", "PASS", "0 delivered frames"],
+    ),
+    (
+        "audio-row-negative-frames",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "FAIL", "frames_received": -1}
+            }
+        ),
+        ["rx:", "audio_rows", "frames_received"],
+    ),
+    (
+        "audio-row-bool-frames",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "PASS", "frames_received": True}
+            }
+        ),
+        ["rx:", "audio_rows", "frames_received"],
+    ),
+    (
+        "audio-row-bad-verdict",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "MAYBE", "frames_received": 5}
+            }
+        ),
+        ["rx:", "audio_rows", "verdict"],
+    ),
+    (
+        "audio-rows-not-object",
+        _mutate(rx__audio_rows=["not", "a", "dict"]),
+        ["rx:", "audio_rows", "object"],
+    ),
+    (
+        "audio-row-not-object",
+        _mutate(rx__audio_rows={"g7250-lan/audio_run": "PASS"}),
+        ["rx:", "audio_rows", "object"],
     ),
 ]
 

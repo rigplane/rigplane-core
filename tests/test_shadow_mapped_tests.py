@@ -389,7 +389,7 @@ def test_compare_estimates_savings_per_shard_with_fixed_costs(
     assert COMPARE.main([str(root)]) == 0
     output = capsys.readouterr().out
     # Each shard keeps its 20s fixed cost and one quarter of its 20s test step.
-    expected = "2.2 (1/1" if missing_timing == "no" else "unknown (0/1"
+    expected = "2.0 (1/1" if missing_timing == "no" else "unknown (0/1"
     assert f"Estimated shard runner-minutes saved: {expected}" in output
 
 
