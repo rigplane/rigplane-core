@@ -924,28 +924,35 @@ async def test_g7250_web_startup_selects_vfo_a_only_for_fresh_rx(
     radio._civ_get_timeout = _ANSWER_WINDOW_S
     radio._civ_min_interval = 0.0
     radio._enumerate_serial_ports_fn = lambda: []
-    await asyncio.wait_for(radio.connect(), 30)
-    server = WebServer(
-        radio,
-        WebConfig(
-            host="127.0.0.1",
-            port=0,
-            discovery=False,
-            read_only=condition == "read_only",
-            await_initial_state=True,
-        ),
-    )
-    try:
-        await server.start()
-        poller = server._radio_poller
-        assert poller is not None
-        await poller.select_vfo_a_on_connect(read_only=condition == "read_only")
-        selects = [
+
+    def selections() -> list[bytes]:
+        return [
             bytes(command.data)
             for command in fake.commands
             if command.command == 0x07 and command.data in (b"\x00", b"\x01")
         ]
-        assert selects == ([b"\x00"] if condition == "rx" else [])
+
+    expected = [b"\x00"] if condition == "rx" else []
+    try:
+        await asyncio.wait_for(radio.connect(), 30)
+        server = WebServer(
+            radio,
+            WebConfig(
+                host="127.0.0.1",
+                port=0,
+                discovery=False,
+                read_only=condition == "read_only",
+                await_initial_state=True,
+            ),
+        )
+        try:
+            await server.start()
+            assert selections() == expected
+            poller = server._radio_poller
+            assert poller is not None
+            await poller.select_vfo_a_on_connect(read_only=condition == "read_only")
+            assert selections() == expected
+        finally:
+            await server.stop()
     finally:
-        await server.stop()
         await radio.disconnect()
