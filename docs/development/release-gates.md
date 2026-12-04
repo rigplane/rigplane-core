@@ -60,7 +60,9 @@ or `null` when the code is unknown). Use the jobs from each attempt and compare
 their timestamps to omit reused jobs from retries. Include a record for every
 attempt, even if its jobs or conclusion are unavailable. For example,
 `{"100":[{"conclusion":"failure","shards":{"1":0,"5":1}},{"conclusion":"success","shards":{"5":0}}]}`
-shows a partial initial record and a retry of shard 5.
+shows a partial initial record and a retry of shard 5. An empty `shards` object
+is unknown evidence, including for a retry with no recorded shard jobs; do not
+infer completeness from a successful workflow conclusion alone.
 
 Collect the shadow JSON under each run ID and download each shard artifact by
 its ID from the corresponding job's upload log, before the one-day retention

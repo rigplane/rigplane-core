@@ -150,7 +150,10 @@ def run_evidence(run: Path, attempts: list[Attempt]) -> tuple[set[str], bool]:
     failures: set[str] = set()
     complete = bool(attempts) and set(attempts[0]["shards"]) == set(EXPECTED_SHARDS)
     for number, attempt in enumerate(attempts, start=1):
-        complete &= attempt["conclusion"] in {"success", "failure"}
+        complete &= bool(attempt["shards"]) and attempt["conclusion"] in {
+            "success",
+            "failure",
+        }
         for shard, code in attempt["shards"].items():
             directory = run / f"attempt-{number}" / f"shard-pytest-output-{shard}"
             files, shard_complete = shard_evidence(directory, code)

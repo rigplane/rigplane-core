@@ -294,6 +294,37 @@ def test_compare_keeps_initial_failure_after_green_retry(
     assert f"Selected test-file share: {share}" in output
 
 
+def test_compare_treats_retry_without_shard_jobs_as_unknown(
+    checkout: Path, capsys
+) -> None:
+    root = checkout / "runs"
+    initial_shards = dict.fromkeys(COMPARE.EXPECTED_SHARDS, 0)
+    initial_shards["5"] = 1
+    write(
+        root,
+        "expected-runs.json",
+        json.dumps(
+            {
+                "100": [
+                    {"conclusion": "failure", "shards": initial_shards},
+                    {"conclusion": "success", "shards": {}},
+                ]
+            }
+        ),
+    )
+    report = shadow(checkout, "src/rigplane/core/civ.py")
+    write(root, "100/shadow-mapped-tests.json", report.to_json())
+    for shard in COMPARE.EXPECTED_SHARDS:
+        write_junit(root, "100/attempt-1", shard, failed=shard == "5")
+
+    assert COMPARE.main([str(root)]) == 0
+    output = capsys.readouterr().out
+    assert "100 mapped | failing files: tests/test_b.py | covered: unknown" in output
+    assert "Would have missed: 1 test file(s) across 1 run(s)" in output
+    assert "Runs with unknown coverage: 1/1" in output
+    assert "Selected test-file share: 0/0 (n/a)" in output
+
+
 @pytest.mark.parametrize(
     ("conclusion", "exit_code", "evidence"),
     [
