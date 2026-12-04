@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import get_args
 
 import pytest
 import pytest_asyncio
-from _audio_rx_heartbeat import await_rx_heartbeat
+from _audio_rx_heartbeat import advance_rx_silence, await_rx_heartbeat
 from test_audio import _make_audio_bytes
 from test_audio_reconnect_rearm import _connect_fd_only, _reserve_audio_socket
 from test_managed_tx_authority import FakeConfigStore, FakeFence, FakeLane
@@ -112,6 +113,17 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
         await radio.disconnect()
 
 
+@pytest.mark.parametrize("reference", [1.0 - 2**-52, 1022.082370445, 1030.082370445])
+def test_fake_silence_decision_crosses_threshold_at_first_representable_time(
+    reference: float,
+) -> None:
+    clock = ManualClock(start=reference)
+    reached = advance_rx_silence(clock)
+    assert reached - reference >= RX_LIVENESS_TIMEOUT_S
+    assert math.nextafter(reached, -math.inf) - reference < RX_LIVENESS_TIMEOUT_S
+    assert clock() == reached
+
+
 @pytest.mark.asyncio
 async def test_ensure_rebuild_with_held_demand_arms_bus_reader(
     demanded_radio: IcomRadio,
@@ -161,7 +173,7 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
 
     with monkeypatch.context() as patch:
         patch.setattr(IcomTransport, "connect", offline)
-        decision_clock.advance(RX_LIVENESS_TIMEOUT_S)
+        advance_rx_silence(decision_clock)
         session._check_liveness_locked()
         task = radio._audio_silence_repair_task
         assert task is not None
@@ -196,7 +208,7 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
         assert packet is not None and packet.data == b"fresh-after-failed"
     assert session.bus.last_rx_frame_monotonic == session._monotonic()
 
-    decision_clock.advance(RX_LIVENESS_TIMEOUT_S)
+    advance_rx_silence(decision_clock)
     session._check_liveness_locked()
     next_episode = radio._audio_silence_repair_task
     assert next_episode is not None
@@ -400,7 +412,7 @@ async def test_explicit_audio_retry_joins_active_repair_and_survives_caller_canc
     monkeypatch.setattr(IcomTransport, "connect", delayed_connect)
     decision_clock = session._monotonic
     assert isinstance(decision_clock, ManualClock)
-    decision_clock.advance(RX_LIVENESS_TIMEOUT_S)
+    advance_rx_silence(decision_clock)
     session._check_liveness_locked()
     repair = radio._audio_silence_repair_task
     assert repair is not None
@@ -622,7 +634,7 @@ async def test_control_run_receives_while_audio_retry_connect_is_pending(
     if join_active:
         clock = radio.audio_session._monotonic
         assert isinstance(clock, ManualClock)
-        clock.advance(RX_LIVENESS_TIMEOUT_S)
+        advance_rx_silence(clock)
         radio.audio_session._check_liveness_locked()
         existing_repair = radio._audio_silence_repair_task
         assert existing_repair is not None
@@ -781,7 +793,7 @@ async def test_tx_rebuild_after_spent_repair_rearms_held_rx(
         patch.setattr(IcomTransport, "connect", offline)
         clock = session._monotonic
         assert isinstance(clock, ManualClock)
-        clock.advance(RX_LIVENESS_TIMEOUT_S)
+        advance_rx_silence(clock)
         session._check_liveness_locked()
         repair = radio._audio_silence_repair_task
         assert repair is not None
