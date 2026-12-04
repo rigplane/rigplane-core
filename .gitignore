@@ -109,12 +109,6 @@ scripts/*
 !scripts/mutation/
 # And the radio-smoke release-receipt checker is tracked (MOR-3839).
 !scripts/release/
-# And the RX-only radio-smoke probe is tracked (MOR-5313). The bench
-# directory itself must be re-included first (a file under an excluded
-# directory cannot be re-included), then denied again except for the probe.
-!scripts/bench/
-scripts/bench/*
-!scripts/bench/rx_rows.py
 # But CI scripts under .github/ are tracked.
 !.github/scripts/
 # And frontend tooling scripts (e.g. i18n lint) are tracked.
