@@ -2096,7 +2096,7 @@
             // registration or post-gap burst, defeating latest-wins). This
             // wiring is pinned by the 'consolidates backlog handling into
             // the rAF pump' case in SpectrumPanel.component.test.ts; the
-            // delayed case of scope-hidden-delivery.characterization.test.ts
+            // delayed case of scope-hidden-delivery.characterization.component.test.ts
             // mirrors this registration. The registration replay below is a
             // canvas repaint of the current sample, not a delivery.
             waterfallPush = fn;
