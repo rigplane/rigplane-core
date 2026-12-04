@@ -50,7 +50,14 @@ async def await_rx_heartbeat(
 def advance_rx_silence(clock: ManualClock) -> float:
     """Advance to the first representable time at or beyond the RX threshold."""
     start = clock()
-    now = clock.advance(RX_LIVENESS_TIMEOUT_S)
-    if now - start < RX_LIVENESS_TIMEOUT_S:
-        now = clock.advance(math.nextafter(now, math.inf) - now)
-    return now
+    target = start + RX_LIVENESS_TIMEOUT_S
+    if target - start < RX_LIVENESS_TIMEOUT_S:
+        target = math.nextafter(target, math.inf)
+    previous = math.nextafter(target, -math.inf)
+    while previous - start >= RX_LIVENESS_TIMEOUT_S:
+        target = previous
+        previous = math.nextafter(target, -math.inf)
+    # A single addition can round past target when the spacing changes at a
+    # power of two. Advance in two steps so the exact target stays reachable.
+    clock.advance((target - start) / 2)
+    return clock.advance(target - clock())

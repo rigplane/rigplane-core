@@ -113,7 +113,7 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
         await radio.disconnect()
 
 
-@pytest.mark.parametrize("reference", [1022.082370445, 1030.082370445])
+@pytest.mark.parametrize("reference", [1.0 - 2**-52, 1022.082370445, 1030.082370445])
 def test_fake_silence_decision_crosses_threshold_at_first_representable_time(
     reference: float,
 ) -> None:
