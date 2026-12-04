@@ -889,3 +889,63 @@ async def test_unknown_frequency_target_refuses_without_writing(
         commands = fake.commands[sent_before:]
         assert not any(f.command == 0x25 and len(f.data) == 6 for f in commands)
         assert not any(f.command == 0x05 for f in commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition", ["rx", "tx", "unknown", "read_only"])
+async def test_g7250_web_startup_selects_vfo_a_only_for_fresh_rx(
+    monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    """Exercise the application startup policy against G7250 CI-V frames."""
+
+    class StartupFake(_G7250OperatorFake):
+        def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
+            if (
+                condition == "unknown"
+                and parsed.command == 0x1C
+                and parsed.sub == 0x00
+                and not parsed.data
+            ):
+                return self._nak()
+            return super()._answer(parsed, connection, frame)
+
+    fake = StartupFake()
+    fake._ptt = condition == "tx"
+    fake._selected_vfo = 1
+
+    async def opener(*, url: str, baudrate: int, **kw: Any) -> Any:
+        return await fake.opener(url=url, baudrate=baudrate, **kw)
+
+    monkeypatch.setattr(serial_open, "_open_with_idle_lines", opener)
+    args = _build_parser().parse_args(
+        ["--model", "G7250", "--serial-port", _DEVICE, "status"]
+    )
+    radio = create_radio(await _build_backend_config(args))
+    radio._civ_get_timeout = _ANSWER_WINDOW_S
+    radio._civ_min_interval = 0.0
+    radio._enumerate_serial_ports_fn = lambda: []
+    await asyncio.wait_for(radio.connect(), 30)
+    server = WebServer(
+        radio,
+        WebConfig(
+            host="127.0.0.1",
+            port=0,
+            discovery=False,
+            read_only=condition == "read_only",
+            await_initial_state=True,
+        ),
+    )
+    try:
+        await server.start()
+        poller = server._radio_poller
+        assert poller is not None
+        await poller.select_vfo_a_on_connect(read_only=condition == "read_only")
+        selects = [
+            bytes(command.data)
+            for command in fake.commands
+            if command.command == 0x07 and command.data in (b"\x00", b"\x01")
+        ]
+        assert selects == ([b"\x00"] if condition == "rx" else [])
+    finally:
+        await server.stop()
+        await radio.disconnect()
