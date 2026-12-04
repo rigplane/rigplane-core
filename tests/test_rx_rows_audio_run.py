@@ -7,7 +7,9 @@ the close state, but never at the delivered-frame count. The fixed probe
 lives at ``scripts/bench/rx_rows.py``; these tests drive its ``row_audio_run``
 offline, with the websocket capture and the ``/api/v1/runtime`` reads stubbed
 from fixtures (``tests/fixtures/rx-smoke/``) that model the silent run and its
-clean repeat.
+clean repeat, plus offline regressions for the pre-review findings on
+``write`` (a rejected command is no match) and ``main`` (automatic rows join
+the exit status).
 
 The script is loaded by path (same shape as
 ``tests/test_check_radio_smoke.py``) because ``scripts/`` is not a package.
@@ -197,16 +199,6 @@ def _tweak_closed(document: dict[str, Any]) -> None:
     document["closed"] = {"type": "CLOSE", "code": 1006}
 
 
-def _tweak_reopen(document: dict[str, Any]) -> None:
-    document["counters"]["bridge.audio_reopen_count"] = {
-        "first": 0,
-        "last": 1,
-        "delta": 1,
-    }
-    bridge = document["samples"][0]["runtime"]["bridge"]
-    bridge["audio_reopen_count"] = 0
-
-
 def _tweak_elapsed(document: dict[str, Any]) -> None:
     document["elapsed_s"] = 100.0
 
@@ -223,14 +215,12 @@ def _tweak_short(document: dict[str, Any]) -> None:
     ("tweak", "case"),
     [
         (_tweak_closed, "closed-stream"),
-        (_tweak_reopen, "reopen-delta"),
         (_tweak_elapsed, "short-elapsed"),
         (_tweak_error, "sample-error"),
         (_tweak_short, "few-samples"),
     ],
     ids=[
         "closed-stream",
-        "reopen-delta",
         "short-elapsed",
         "sample-error",
         "few-samples",
@@ -243,6 +233,145 @@ def test_other_verdict_terms_preserved(tmp_path: Path, tweak: Any, case: str) ->
     tweak(document)
     verdict, _ = _run_audio_row(tmp_path, document)
     assert verdict == "FAIL", f"{case}: the preserved term must still fail the row"
+
+
+def test_non_reopen_counter_delta_still_passes(tmp_path: Path) -> None:
+    """A delta on a real non-reopen counter does not trip the reopen term.
+
+    The producer's bridge stats carry ``rx_underruns``/``tx_overruns`` and no
+    numeric ``*reopen*`` counter (the reopen check stays future-proof), so the
+    reopen term is pinned from the producer-backed side: underruns happened,
+    nothing reopened, the clean run stays PASS.
+    """
+    document = _fixture("audio-run-clean.json")
+    document["counters"]["bridge.stats.rx_underruns"] = {
+        "first": 0,
+        "last": 5,
+        "delta": 5,
+    }
+    verdict, row = _run_audio_row(tmp_path, document)
+    assert verdict == "PASS"
+    assert row["detail"]["audio_reopen_delta"] is None
+
+
+@pytest.mark.parametrize(
+    ("code", "reply", "expected"),
+    [
+        (200, {"ok": True, "name": "set_af_level", "result": {}}, True),
+        (403, {"ok": False, "error": "read_only"}, False),
+        (409, {"ok": False, "error": "radio_nak"}, False),
+        (200, {"ok": False, "error": "command_failed"}, False),
+        (200, {"raw": "not json"}, False),
+    ],
+    ids=["accepted", "forbidden", "nak", "ok-false", "no-envelope"],
+)
+def test_write_needs_an_accepted_command(
+    tmp_path: Path, code: int, reply: dict[str, Any], expected: bool
+) -> None:
+    """A rejected write is no match even when the readback already equals it.
+
+    Pre-review P1: ``match`` used to be readback equality alone, so a command
+    the server rejected still reported PASS when the state was already at the
+    target value. The success shape is HTTP 200 plus ``ok: true``
+    (``WebServer._handle_http_single_command``).
+    """
+    worker = probe.Probe(
+        SimpleNamespace(
+            base="http://127.0.0.1:9",
+            radio="R",
+            out=str(tmp_path),
+            client_id="fixture",
+        )
+    )
+    worker.state = lambda: {"main": {"afLevel": 0.0}}  # noqa: SLF001 — stub the readback
+    worker.command = lambda name, params: (code, reply)  # noqa: SLF001 — stub the reply
+    record = worker.write("set_af_level", 0.0, settle=0.2)
+    assert record["match"] is expected
+    assert record["http"] == code
+    assert record["reply"] == reply
+
+
+class _MainProbe:
+    """Minimal Probe double driving ``main()`` offline (exit-status tests)."""
+
+    af_changed = False
+    af_restore = "PASS"
+    end_ptt = False
+
+    def __init__(self, args: SimpleNamespace) -> None:
+        self.results: dict[str, str] = {}
+        self.rows_path = str(Path(args.out) / "rows.jsonl")
+        self.ptt_true = 0
+
+    def wait_http(self, timeout: float) -> None:
+        pass
+
+    def row_connect(self) -> str:
+        return self.row("connect", "PASS", {})
+
+    def row(self, name: str, verdict: str, detail: dict[str, Any], **extra: Any) -> str:
+        self.results[name] = verdict
+        return verdict
+
+    def save(self, name: str, document: Any) -> None:
+        pass
+
+    def restore_dial(self) -> None:
+        return None
+
+    def row_af_restore(self) -> str:
+        return self.row("af_restore", type(self).af_restore, {})
+
+    def state(self) -> dict[str, Any]:
+        return {}
+
+    def facts(self, state: dict[str, Any]) -> dict[str, Any]:
+        return {"ptt": type(self).end_ptt}
+
+
+@pytest.mark.parametrize(
+    ("af_changed", "af_restore", "end_ptt", "expected"),
+    [
+        (False, "PASS", False, 0),
+        (True, "PASS", False, 0),
+        (True, "FAIL", False, 4),
+        (False, "PASS", True, 4),
+    ],
+    ids=["clean", "restored", "af-restore-fails", "end-state-fails"],
+)
+def test_exit_status_includes_automatic_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    af_changed: bool,
+    af_restore: str,
+    end_ptt: bool,
+    expected: int,
+) -> None:
+    """Automatic rows join the exit status (pre-review P1).
+
+    Requested rows PASS in every case; a failed ``af_restore`` or ``end_state``
+    must still return nonzero. ``_MainProbe`` needs no server: ``main()``
+    only exercises the double.
+    """
+    _MainProbe.af_changed = af_changed
+    _MainProbe.af_restore = af_restore
+    _MainProbe.end_ptt = end_ptt
+    monkeypatch.setattr(probe, "Probe", _MainProbe)
+    rc = probe.main(
+        [
+            "--base",
+            "http://127.0.0.1:9",
+            "--radio",
+            "R",
+            "--out",
+            str(tmp_path),
+            "--rows",
+            "connect",
+            "--expect-version",
+            "9.9.9",
+        ]
+    )
+    assert rc == expected
 
 
 def test_probe_is_self_contained() -> None:

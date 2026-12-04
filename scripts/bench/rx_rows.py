@@ -19,7 +19,7 @@ usage:
 rows: info connect af state width preamp smeter rigctld scope audio fm_scope audio_run
 The dial (after fm_scope) and the AF gain are always restored with readback in `finally`.
 Every row appends one line to <out>/rows.jsonl: {"row", "verdict": PASS|FAIL|NA, "detail", ...}.
-Exit code: 0 when every requested row is PASS, 4 when any is not, 2 on a transport/probe error.
+Exit code: 0 when every requested and automatic row is PASS, 4 when any is not, 2 on a transport/probe error.
 """
 
 from __future__ import annotations
@@ -232,7 +232,7 @@ class Probe:
         return got == value
 
     def write(self, name: str, value, settle: float = 8.0) -> dict:
-        """One allow-listed write with readback; returns a record with `match`."""
+        """One allow-listed write with readback; `match` needs an accepted command and equal readback."""
         key, path = ALLOWED[name]
         params = {key: value}
         if name in RECEIVER_COMMANDS:
@@ -240,6 +240,7 @@ class Probe:
         before = pick(self.state(), path)
         sent = now_iso()
         code, reply = self.command(name, params)
+        accepted = code == 200 and isinstance(reply, dict) and reply.get("ok") is True
         started = time.monotonic()
         got = None
         while time.monotonic() - started < settle:
@@ -257,7 +258,7 @@ class Probe:
             "reply": reply,
             "readback": got,
             "after_s": round(time.monotonic() - started, 2),
-            "match": self._equal(got, value),
+            "match": accepted and self._equal(got, value),
         }
 
     def caps(self) -> dict:
@@ -829,8 +830,9 @@ def main(argv: list[str]) -> int:
             probe.row("restore", "FAIL", {"error": repr(exc)})
             rc = 2
     verdicts = [probe.results.get(r) for r in rows]
-    print(json.dumps({"rows": dict(zip(rows, verdicts)), "ptt_true_samples": probe.ptt_true, "rows_file": probe.rows_path}))
-    if rc == 0 and any(v != "PASS" for v in verdicts):
+    auto = {name: verdict for name, verdict in probe.results.items() if name not in rows}
+    print(json.dumps({"rows": dict(zip(rows, verdicts)), "auto": auto, "ptt_true_samples": probe.ptt_true, "rows_file": probe.rows_path}))
+    if rc == 0 and any(v != "PASS" for v in verdicts + list(auto.values())):
         rc = 4
     return rc
 
