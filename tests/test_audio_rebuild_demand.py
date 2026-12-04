@@ -11,7 +11,11 @@ from typing import get_args
 
 import pytest
 import pytest_asyncio
-from _audio_rx_heartbeat import advance_rx_silence, await_rx_heartbeat, elapse_rx_silence
+from _audio_rx_heartbeat import (
+    advance_rx_silence,
+    await_rx_heartbeat,
+    elapse_rx_silence,
+)
 from test_audio import _make_audio_bytes
 from test_audio_reconnect_rearm import _connect_fd_only, _reserve_audio_socket
 from test_managed_tx_authority import FakeConfigStore, FakeFence, FakeLane
