@@ -39,5 +39,4 @@ export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
     }
   }
   return send(init);
-
 }
