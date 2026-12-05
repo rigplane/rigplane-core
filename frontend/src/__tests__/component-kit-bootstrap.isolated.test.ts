@@ -82,7 +82,7 @@ describe('component-kit application bootstrap', () => {
     expect(events.indexOf('css')).toBeGreaterThan(events.indexOf('activation'));
     expect(events.at(-1)).toBe('mount');
     expect(mount).toHaveBeenCalledOnce();
-    expect(mount.mock.calls[0][1]).toEqual({ target: document.getElementById('app') });
+    expect(mount.mock.calls[0][1]).toEqual({ target: document.getElementById('app'), props: {} });
   });
 
   it('renders one host-owned failure surface and never evaluates or mounts App after activation fails', async () => {
