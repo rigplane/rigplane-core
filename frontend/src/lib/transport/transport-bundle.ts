@@ -51,6 +51,14 @@ export function webSocketBundle(): TransportBundle {
   };
 }
 
+let installed = webSocketBundle();
+
+export function currentBundle(): TransportBundle { return installed; }
+export function installBundle(bundle: TransportBundle): void { installed = bundle; }
+
+/** Negotiated links are replaced by their host. */
+export function canReconnectChannel(): boolean { return installed.kind === 'websocket'; }
+
 function isClosing(channel: DataChannelLike): boolean {
   return channel.readyState === 'closed' || channel.readyState === 'closing';
 }
