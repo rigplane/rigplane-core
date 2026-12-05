@@ -11,16 +11,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.1rc1]
+
+### Fixed
+
+- The main spectrum passband overlay now draws on radios whose filter width is readable but not settable (Xiegu G7250; the same shape as the X6200). The overlay used to require the write-side `filter_width` capability plus `if_shift` or `pbt`; it now gates on a new loader-derived `filter_width_readback` capability tag (present exactly when the profile declares `get_filter_width` and a `[filters.width]` table — never hand-listed, like `filter_width_radio_default`) and treats the passband shift as the known zero for a radio with neither `if_shift` nor `pbt` (it cannot displace the band). Every read-side width surface (overlay, spectrum authority, the width row) moved to the readback tag; every write path (`set_filter_width`, the width slider) stays on `filter_width`. (MOR-5172)
+### Known limitations
+
+- Xiegu G7250: after you select VFO B on the radio, RigPlane may still show the VFO A frequency as current. (MOR-5291)
+
+## [3.6.0] — 2026-12-03
+
+Third release candidate of 3.6.0: the code of `v3.6.0rc2` plus one startup fix.
+
+### Fixed
+
+- The first capabilities request after start no longer freezes the server for several seconds: the WebRTC libraries are imported at startup, before any listener opens. A transmit request sent during that freeze could be executed after its client had given up. (MOR-5294)
+
+## [3.6.0rc2] — 2026-12-03
+
+Second release candidate of 3.6.0: the code of `v3.6.0rc1` plus two LAN RX playout fixes cherry-picked from main (#5076 at 2f6ea6bbfb, #5089 at 5518c1de75).
+
+### Fixed
+
+- LAN audio receive keeps delivering after packet loss and reordering instead of going silent while the radio keeps sending. (MOR-5193, #5076)
+- After a loss longer than the receive window parks RX playout, paced live packets re-anchor it instead of being rejected, so audio resumes without waiting for a stream reopen. (MOR-5193, #5089)
+
+## [3.6.0rc1] — 2026-12-02
+
+First release candidate of 3.6.0, cut on release/3.6.x from main at 45187c1dd4.
+
 ### Added
 
 - `GET /api/v1/scope/summary` reports a compact numeric summary of fresh scope frames, with
   frequency coverage, a noise floor, and relative signal peaks. (MOR-5104)
 
 - `GET /api/v1/capabilities` publishes `powerOnByCommand` (`"from_standby"` or `"unsupported"`) for the active connection's transport and `powerOnByCommandByTransport` (`serial`, `lan`): whether a power-on command turns the radio back on, from the new profile key `[power].power_on_by_command`. `from_standby` means only from standby, with the radio still powered and its USB serial port or LAN server still up; on the IC-7610 and IC-9700 power-on by command, over USB as well as LAN, also needs "Power OFF Setting (for Remote Control)" = Standby. IC-7610, IC-905 and IC-9700 report `from_standby` on serial and LAN (from Icom documentation, not bench-proven); IC-705, IC-7300, IC-7300MK2 and every non-Icom profile report `unsupported`. The IC-7300 evidence is mixed: two bench power cycles by command over USB passed, but after a later power-off by command Windows lost USB enumeration of the radio (code 43, "Device Descriptor Request Failed") until the cable was replugged, so power-on by command is not reliable over USB and stays `unsupported`. Unlike `powerOnCommand` (the command exists), this says whether it works. Clients must treat a value they do not know as `unsupported`. (MOR-5021)
-
-### Fixed
-
-- The main spectrum passband overlay now draws on radios whose filter width is readable but not settable (Xiegu G7250; the same shape as the X6200). The overlay used to require the write-side `filter_width` capability plus `if_shift` or `pbt`; it now gates on a new loader-derived `filter_width_readback` capability tag (present exactly when the profile declares `get_filter_width` and a `[filters.width]` table — never hand-listed, like `filter_width_radio_default`) and treats the passband shift as the known zero for a radio with neither `if_shift` nor `pbt` (it cannot displace the band). Every read-side width surface (overlay, spectrum authority, the width row) moved to the readback tag; every write path (`set_filter_width`, the width slider) stays on `filter_width`. (MOR-5172)
 
 ## [3.5.1] — 2026-12-01
 
