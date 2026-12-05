@@ -245,6 +245,7 @@
   "core.toast.txAudioCaptureUnsupported": "このブラウザーはマイクのキャプチャに対応していません",
   "core.toast.txAudioInsecureContext": "マイクには安全な接続が必要です。このページを https://（サーバーの --tls アドレス）または localhost で開いてください。",
   "core.toast.txAudioStartFailed": "TX オーディオを開始できませんでした",
+  "core.toast.txAudioStartRefused": "無線機は送信状態になりませんでした: TX オーディオを開始できませんでした。{reason}",
   "core.statusbar.audio.restoreFailed": "RX 音声を復旧できませんでした",
   "core.statusbar.audio.retry": "再試行",
   "core.statusbar.audio.retryUnsupported": "音声の再試行はサポートされていません。",

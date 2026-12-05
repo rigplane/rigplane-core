@@ -215,7 +215,8 @@ import {
 
 const RX: ManagedTxState = Object.freeze({
   phase: 'idle', intent: null, radioTx: 'off', txRisk: 'none', fault: null,
-  faultDetail: null, fresh: true, releaseRequired: false, remainingMs: null,
+  faultDetail: null, fresh: true, everFresh: true, refusedStalePress: false,
+  releaseRequired: false, remainingMs: null,
   configuredSeconds: 180, lastOperation: null,
 });
 

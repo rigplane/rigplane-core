@@ -31,6 +31,17 @@ export interface TxAuthoritySnapshot {
   fault: string | null;
   faultDetail?: readonly string[] | null;
   fresh?: boolean;
+  /**
+   * MOR-4934 — latched by the owning `ManagedTxController`, not computed
+   * here. Absent (hand-built snapshots, projections without history) reads
+   * as never-fresh, so the surface stays quiet at startup.
+   */
+  everFresh?: boolean;
+  /**
+   * MOR-4934 — set by the owning controller when a press is refused for
+   * unavailable authority, until a fresh snapshot supersedes it.
+   */
+  refusedStalePress?: boolean;
 }
 
 export type RfState = 'receiving' | 'transmitting' | 'uncertain' | 'unknown';

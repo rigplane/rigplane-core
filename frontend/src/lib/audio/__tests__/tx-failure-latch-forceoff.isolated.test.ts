@@ -162,6 +162,8 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
         fault: null,
         faultDetail: null,
         fresh: true,
+        everFresh: true,
+        refusedStalePress: false,
         releaseRequired: false,
         configuredSeconds: 180,
         remainingMs: null,
@@ -284,7 +286,8 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
       snapshot: () => ({
         phase: pttActive ? 'active' : 'idle', intent: pttActive ? 'momentary' : null,
         radioTx: pttActive ? 'on' : 'off', txRisk: pttActive ? 'confirmed-on' : 'none',
-        fault: null, faultDetail: null, fresh: true, releaseRequired: pttActive,
+        fault: null, faultDetail: null, fresh: true, everFresh: true, refusedStalePress: false,
+        releaseRequired: pttActive,
         configuredSeconds: 180, remainingMs: null, lastOperation,
       }),
       refresh: async () => {},
