@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from collections.abc import Callable
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,6 +16,7 @@ from rigplane import IcomRadio, RadioConnectionState
 from rigplane.backends._icom_serial_base import (
     _IcomSerialRadioBase,
     _derive_reconnect_glob,
+    icom_civ_wake_preamble_fe_count,
 )
 from rigplane.backends.discovery import SerialPortCandidate
 from rigplane.backends.ic705 import Ic705SerialRadio
@@ -49,7 +50,9 @@ from rigplane.types import AudioCodec
 from rigplane.types import bcd_encode
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import _await_initial_state_acquisition
-from rigplane.testing.timing import await_until
+import rigplane.backends._icom_serial_base as _serial_base
+import rigplane.core.civ as _civ_requests
+from rigplane.testing.timing import VirtualClock, await_until
 
 try:  # MOR-3071: absent on the merge-base — the identity-gate tests below
     # fail first there (RED); the try keeps the module collectable so each
@@ -145,18 +148,163 @@ def _scope_state_response(sub: int, enabled: bool) -> bytes:
     )
 
 
-async def _silence_clock_reset_gap(radio) -> None:  # type: ignore[no-untyped-def]
+def _pin_time_to_clock(monkeypatch: pytest.MonkeyPatch, clock: VirtualClock) -> None:
+    """Pin production monotonic sources to the virtual clock (MOR-3920).
+
+    The serial stack and the CI-V request tracker stamp waiter ages with
+    their own module-level ``time``; pointing those names at the clock keeps
+    every age in the same virtual seconds the test advances. The
+    process-wide ``time`` module is never touched.
+    """
+    clock_source = SimpleNamespace(monotonic=clock)
+    monkeypatch.setattr(_serial_base, "time", clock_source)
+    monkeypatch.setattr(_civ_requests, "time", clock_source)
+
+
+async def _elapse_until(
+    clock: VirtualClock,
+    condition: Callable[[], object],
+    *,
+    total: float,
+    step: float,
+    description: str,
+) -> None:
+    """Drive virtual timers until ``condition`` holds (bounded, deterministic).
+
+    The virtual-clock twin of ``await_until`` for conditions that depend on
+    timers (watchdog ticks, answer windows, re-read backoffs): each step
+    fires exactly the timers due in that window, in order, letting woken
+    tasks run to quiescence before the next step. Fails loudly instead of
+    hanging when the condition never arrives; every converted test pairs
+    this with a real-time ``@pytest.mark.timeout`` watchdog.
+    """
+    elapsed = 0.0
+    while not condition():
+        if elapsed >= total:
+            raise AssertionError(
+                "condition not met after "
+                f"{total}s of virtual time waiting for {description}"
+            )
+        await clock.elapse(step)
+        elapsed += step
+
+
+async def _drive_task(
+    clock: VirtualClock,
+    task: asyncio.Task[Any],
+    *,
+    total: float,
+    step: float,
+    description: str,
+) -> None:
+    """Drive virtual timers until ``task`` completes (bounded, deterministic).
+
+    A direct ``await`` would park forever when the task waits on a virtual
+    timer nobody advances; this advances the clock in fixed steps until the
+    task settles. Afterwards ``await task`` re-raises whatever it finished
+    with, so ``pytest.raises`` around that await keeps working.
+    """
+    await _elapse_until(
+        clock, task.done, total=total, step=step, description=description
+    )
+
+
+async def _expect_civ_timeout(
+    radio: Icom7610SerialRadio, clock: VirtualClock, frame: bytes
+) -> None:
+    """One CI-V command timing out on the virtual clock (MOR-3920).
+
+    Runs the send as a task and advances the clock past the answer window
+    so the timeout fires deterministically; the watchdog ticks that run
+    along the way are part of the pinned behaviour, not test noise.
+    """
+    send_task = asyncio.create_task(
+        radio._send_civ_raw(frame, wait_response=True)  # noqa: SLF001
+    )
+    await _drive_task(
+        clock,
+        send_task,
+        total=radio._civ_get_timeout + 1.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the CI-V command to time out",
+    )
+    with pytest.raises(RigplaneTimeoutError):
+        await send_task
+
+
+async def _connect_driven(
+    radio: _IcomSerialRadioBase, clock: VirtualClock, *, total: float = 5.0
+) -> None:
+    """``connect()`` driven past its virtual-timer waits (MOR-3920).
+
+    The identity gate spends the CI-V answer window (and the re-read its
+    backoff) on virtual timers; a direct ``await`` would park until
+    something advances the clock. Afterwards the connection either holds
+    or latches — the test asserts which.
+    """
+    connect_task = asyncio.create_task(radio.connect())
+    await _drive_task(
+        clock,
+        connect_task,
+        total=total,
+        step=0.01,
+        description="the connect to settle",
+    )
+    await connect_task
+
+
+async def _disconnect_driven(radio: _IcomSerialRadioBase, clock: VirtualClock) -> None:
+    """``disconnect()`` driven past teardown waits (MOR-3920)."""
+    disconnect_task = asyncio.create_task(radio.disconnect())
+    await _drive_task(
+        clock,
+        disconnect_task,
+        total=5.0,
+        step=0.01,
+        description="the disconnect to settle",
+    )
+    await disconnect_task
+
+
+async def _silence_clock_reset_gap(
+    radio: Icom7610SerialRadio, clock: VirtualClock
+) -> None:
     """Quiet gap between timed-out commands (MOR-2861 silence path).
 
     The silence clock survives the tick that consumes a command-timeout
     delta (a timeout is itself silence evidence), so back-to-back timed-out
     commands would let it run continuously across their windows and declare
     at 2 x answer window + one tick — before the consecutive-timeout
-    threshold the MOR-1440 tests pin. Sleeping past two watchdog ticks
-    lets one tick see nothing outstanding and clear the clock, keeping each
-    command's accrued silence below the limit.
+    threshold the MOR-1440 tests pin. Only a tick that sees nothing
+    outstanding clears the clock, keeping each command's accrued silence
+    below the limit. The gap waits for that tick instead of sleeping a
+    fixed number of ticks: a stalled loop (MOR-5212) can run the
+    delta-consuming tick alone inside a timed gap, and the next command is
+    outstanding again before the watchdog looks. Once the link is declared
+    down the watchdog stops evaluating evidence (``_serial_civ_watchdog_loop``
+    checks it only while CONNECTED) and rebaselines on the next transport, so
+    a link no longer CONNECTED ends the gap too.
     """
-    await asyncio.sleep(radio._SERIAL_WATCHDOG_INTERVAL_S * 3)
+    await _elapse_until(
+        clock,
+        lambda: (
+            radio._civ_silence_started_monotonic is None
+            or radio.conn_state != RadioConnectionState.CONNECTED
+        ),
+        total=5.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the serial watchdog clearing its silence clock",
+    )
+
+
+# MOR-5212, ``test_serial_link_down_gap_is_a_watchdog_observation_not_a_duration``:
+# the forced stall between the watchdog's delta-consuming tick and the next one,
+# for that test's 0.02 s answer window and 0.005 s tick. Longer than the three
+# ticks a timed gap sleeps, so a timed gap's next command is outstanding before
+# the watchdog looks again; that look comes inside the command's answer window,
+# so no tick sees the gap, and the silence clock kept running from the previous
+# command's window crosses its 0.045 s limit while the command is outstanding.
+_FORCED_STALL_S = 0.020
 
 
 class _FakeSerialCivLink:
@@ -593,29 +741,60 @@ def test_serial_radio_rejects_unsupported_ptt_mode() -> None:
 
 
 @pytest.mark.asyncio
-async def test_serial_radio_ready_tracks_serial_link_health() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_radio_ready_tracks_serial_link_health(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink()
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
         civ_link=link,
     )
 
-    await radio.connect()
-    assert await await_until(lambda: radio.radio_ready)
+    await _connect_driven(radio, virtual_clock)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.radio_ready,
+        total=5.0,
+        step=0.05,
+        description="the radio to report ready",
+    )
+    assert radio.radio_ready
 
     link.ready = False
     link.healthy = False
-    assert await await_until(lambda: not radio.radio_ready)
+    await _elapse_until(
+        virtual_clock,
+        lambda: not radio.radio_ready,
+        total=5.0,
+        step=0.05,
+        description="the radio to report not ready",
+    )
+    assert not radio.radio_ready
 
     link.ready = True
     link.healthy = True
-    assert await await_until(lambda: radio.radio_ready)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.radio_ready,
+        total=5.0,
+        step=0.05,
+        description="the radio to report ready again",
+    )
+    assert radio.radio_ready
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_serial_watchdog_retries_after_transient_soft_reconnect_failure() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_watchdog_retries_after_transient_soft_reconnect_failure(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls={2})
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
@@ -624,17 +803,22 @@ async def test_serial_watchdog_retries_after_transient_soft_reconnect_failure() 
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.05  # type: ignore[attr-defined]
     radio._SERIAL_WATCHDOG_RETRY_S = 0.01  # type: ignore[attr-defined]
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert link.connect_calls == 1
     assert radio.radio_ready is True
 
     link.ready = False
     link.healthy = False
-    assert await await_until(lambda: link.connect_calls >= 3, timeout=2.0)
-    assert await await_until(lambda: radio.radio_ready, timeout=2.0)
+    await _elapse_until(
+        virtual_clock,
+        lambda: link.connect_calls >= 3 and radio.radio_ready,
+        total=5.0,
+        step=0.01,
+        description="the watchdog to reconnect and the radio to report ready",
+    )
     assert radio.conn_state == RadioConnectionState.CONNECTED
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 def test_serial_watchdog_retry_delay_is_capped_exponential_backoff() -> None:
@@ -660,27 +844,54 @@ def test_serial_watchdog_retry_delay_is_capped_exponential_backoff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_serial_watchdog_recovers_after_overflow_sized_outage() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_watchdog_recovers_after_overflow_sized_outage(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Overflow-sized outage on virtual time: 1,025 consecutive failed
+    # reconnects must neither break the capped backoff (the delay math
+    # saturates at ``_SERIAL_WATCHDOG_RETRY_MAX_S`` however large the failure
+    # count grows) nor prevent recovery once the port returns. Positive
+    # watchdog/retry ticks park on virtual timers, so the outage is driven
+    # with explicit clock advances (``_elapse_until``), not real-time
+    # polling: on a virtual loop ``await_until`` gets one loop turn per
+    # ~10 ms poll, far too few turns for 1,025 two-suspension failures.
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 1027)))
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
         civ_link=link,
     )
-    radio._SERIAL_WATCHDOG_INTERVAL_S = 0.0  # type: ignore[attr-defined]
-    radio._SERIAL_WATCHDOG_RETRY_S = 0.0  # type: ignore[attr-defined]
-    radio._SERIAL_WATCHDOG_RETRY_MAX_S = 0.0  # type: ignore[attr-defined]
+    radio._SERIAL_WATCHDOG_INTERVAL_S = 0.001  # type: ignore[attr-defined]
+    radio._SERIAL_WATCHDOG_RETRY_S = 0.001  # type: ignore[attr-defined]
+    radio._SERIAL_WATCHDOG_RETRY_MAX_S = 0.005  # type: ignore[attr-defined]
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     link.ready = False
     link.healthy = False
 
-    assert await await_until(lambda: link.connect_calls >= 1027, timeout=2.0)
-    assert await await_until(lambda: radio.radio_ready)
+    # About 6.5 s of virtual time covers the whole outage: one watchdog tick
+    # plus one capped backoff sleep per failed attempt.
+    await _elapse_until(
+        virtual_clock,
+        lambda: link.connect_calls >= 1027,
+        total=15.0,
+        step=0.005,
+        description="the watchdog to exhaust the overflow-sized outage",
+    )
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.radio_ready,
+        total=5.0,
+        step=0.005,
+        description="the radio to report ready again",
+    )
     assert radio.conn_state == RadioConnectionState.CONNECTED
     assert radio._civ_data_watchdog_task is not None
     assert not radio._civ_data_watchdog_task.done()
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
@@ -733,14 +944,19 @@ async def test_serial_watchdog_quiet_after_transient_open_failure(
 
 
 @pytest.mark.asyncio
-async def test_serial_disconnect_cleans_watchdog_when_already_disconnected() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_disconnect_cleans_watchdog_when_already_disconnected(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
         civ_link=_FakeSerialCivLink(),
     )
     radio._conn_state = RadioConnectionState.DISCONNECTED
     radio._civ_data_watchdog_task = asyncio.create_task(asyncio.sleep(10))
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
     assert getattr(radio, "_civ_data_watchdog_task", None) is None
 
 
@@ -756,7 +972,10 @@ class _FakeManagedTxRuntime:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_serial_link_down_detected_when_healthy_flag_stays_stuck_true(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MOR-1440: a vanished USB-serial device that never raises OSError/EOF.
@@ -772,13 +991,14 @@ async def test_serial_link_down_detected_when_healthy_flag_stays_stuck_true(
     # No responses ever queued -> every awaited command times out. Reconnect
     # attempts also fail (device never returns on the same path) so the
     # detected link-down state doesn't self-heal mid-assertion.
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_min_interval = 0.001
     radio._civ_get_timeout = 0.03
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.radio_ready is True
 
     frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
@@ -787,19 +1007,21 @@ async def test_serial_link_down_detected_when_healthy_flag_stays_stuck_true(
         # First timeout alone must not trip anything, and the raw flag must
         # still report healthy — this is exactly the evidence the low-level
         # watchdog (keyed off that flag) cannot see on its own.
-        with pytest.raises(RigplaneTimeoutError):
-            await radio._send_civ_raw(frame, wait_response=True)
+        await _expect_civ_timeout(radio, virtual_clock, frame)
         assert link.healthy is True
         assert radio.conn_state == RadioConnectionState.CONNECTED
-        await _silence_clock_reset_gap(radio)
+        await _silence_clock_reset_gap(radio, virtual_clock)
 
         for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD - 1):
-            with pytest.raises(RigplaneTimeoutError):
-                await radio._send_civ_raw(frame, wait_response=True)
-            await _silence_clock_reset_gap(radio)
+            await _expect_civ_timeout(radio, virtual_clock, frame)
+            await _silence_clock_reset_gap(radio, virtual_clock)
 
-        assert await await_until(
-            lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.conn_state == RadioConnectionState.RECONNECTING,
+            total=2.0,
+            step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+            description="the link to be declared down",
         )
 
     error_lines = [
@@ -814,40 +1036,53 @@ async def test_serial_link_down_detected_when_healthy_flag_stays_stuck_true(
     assert radio.connected is False
     assert radio.radio_ready is False
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_serial_link_down_propagates_to_web_radio_health() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_link_down_propagates_to_web_radio_health(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-1440: honest propagation — radioHealth reflects link-down, not 'connected'."""
     from rigplane.web.runtime_helpers import classify_radio_health
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_min_interval = 0.001
     radio._civ_get_timeout = 0.03
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
 
     frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
     for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD):
-        with pytest.raises(RigplaneTimeoutError):
-            await radio._send_civ_raw(frame, wait_response=True)
-        await _silence_clock_reset_gap(radio)
-    assert await await_until(
-        lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
+        await _expect_civ_timeout(radio, virtual_clock, frame)
+        await _silence_clock_reset_gap(radio, virtual_clock)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.conn_state == RadioConnectionState.RECONNECTING,
+        total=2.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the link to be declared down",
     )
 
     health = classify_radio_health(radio)
     assert health["radioLink"] != "connected"
     assert health["radioLink"] == "reconnecting"
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_serial_link_down_stops_audio_capture() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_link_down_stops_audio_capture(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-1440: audio capture must stop on link-down, same radio same USB."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     usb_audio = _FakeUsbAudioDriver()
     radio = Icom7610SerialRadio(
@@ -856,7 +1091,7 @@ async def test_serial_link_down_stops_audio_capture() -> None:
     radio._civ_min_interval = 0.001
     radio._civ_get_timeout = 0.03
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
 
     received: list[object] = []
     await radio.start_rx(received.append)
@@ -864,20 +1099,26 @@ async def test_serial_link_down_stops_audio_capture() -> None:
 
     frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
     for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD):
-        with pytest.raises(RigplaneTimeoutError):
-            await radio._send_civ_raw(frame, wait_response=True)
-        await _silence_clock_reset_gap(radio)
-    assert await await_until(
-        lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
+        await _expect_civ_timeout(radio, virtual_clock, frame)
+        await _silence_clock_reset_gap(radio, virtual_clock)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.conn_state == RadioConnectionState.RECONNECTING,
+        total=2.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the link to be declared down",
     )
 
     assert usb_audio.rx_running is False
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_silent_link_with_ready_session_declares_link_down(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MOR-2861: a merely-"ready" session with polls outstanding and no parsed
@@ -898,19 +1139,19 @@ async def test_silent_link_with_ready_session_declares_link_down(
 
     # Reconnect attempts fail (device never returns on the same path) so the
     # link-down state does not self-heal mid-assertion.
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.radio_ready is True
 
     tracker = radio._civ_request_tracker
 
-    # Fake clock: jump artificial seconds instead of waiting real ones. Sink
-    # stamps are re-based onto the fake clock so waiter ages and the silence
-    # clock measure the same time.
-    now = {"t": time.monotonic()}
-    radio._civ_silence_time_source = lambda: now["t"]  # type: ignore[attr-defined]
+    # Virtual clock: advance virtual seconds instead of waiting real ones.
+    # Waiter stamps (via the pinned tracker time) and the silence clock
+    # (re-based below) measure the same virtual time.
+    radio._civ_silence_time_source = virtual_clock  # type: ignore[attr-defined]
     window_s = radio._civ_get_timeout
     silence_limit_s = 2.0 * window_s + radio._SERIAL_WATCHDOG_INTERVAL_S
     poll_cadence_s = window_s / 2.0
@@ -919,7 +1160,6 @@ async def test_silent_link_with_ready_session_declares_link_down(
         tracker.register_ack(
             wait=False, response_key=CivRequestKey(command=0x03, sub=None)
         )
-        tracker._ack_waiters[-1].created_monotonic = now["t"]
 
     _dispatch_poll()
     assert tracker.timeout_count == 0
@@ -927,34 +1167,39 @@ async def test_silent_link_with_ready_session_declares_link_down(
     managed_tx = _FakeManagedTxRuntime()
     radio._managed_tx_runtime = managed_tx  # type: ignore[assignment]
 
-    # The silence clock must start while the fake clock still reads t0: the
+    # The silence clock must start while the clock still reads t0: the
     # watchdog needs at least one evidence tick (polls outstanding, rx frozen)
     # BEFORE time advances, otherwise elapsed could never reach the limit.
-    assert await await_until(
+    await _elapse_until(
+        virtual_clock,
         lambda: getattr(radio, "_civ_silence_started_monotonic", None) is not None,
-        timeout=2.0,
-    ), "watchdog never started the silence clock with polls outstanding"
+        total=2.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the watchdog to start the silence clock",
+    )
 
-    started = now["t"]
+    started = virtual_clock()
 
     with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
         # A live poller keeps polling the silent radio; step the clock to
         # just below the limit. Below N the link must NOT be declared down.
-        while now["t"] - started < silence_limit_s - 2.0 * poll_cadence_s:
-            now["t"] += poll_cadence_s
+        while virtual_clock() - started < silence_limit_s - 2.0 * poll_cadence_s:
             _dispatch_poll()
-            await asyncio.sleep(0.02)
+            await virtual_clock.elapse(poll_cadence_s)
         assert radio.conn_state == RadioConnectionState.CONNECTED, (
             "link declared down below the silence limit "
-            f"({now['t'] - started:.1f}s < {silence_limit_s:.1f}s)"
+            f"({virtual_clock() - started:.1f}s < {silence_limit_s:.1f}s)"
         )
 
         # Cross N: silence with continuously fresh polls outstanding.
-        now["t"] = started + silence_limit_s + poll_cadence_s
         _dispatch_poll()
-        assert await await_until(
-            lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
-        ), "silent link with polls outstanding never declared link-down"
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.conn_state == RadioConnectionState.RECONNECTING,
+            total=2.0,
+            step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+            description="the silent link to be declared down",
+        )
 
     error_lines = [
         r
@@ -966,11 +1211,14 @@ async def test_silent_link_with_ready_session_declares_link_down(
     )
     assert managed_tx.ready_calls == [False]
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_polls_answered_within_window_do_not_declare_link_down(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MOR-2861 negative: polls outstanding and answered within one answer
@@ -986,17 +1234,15 @@ async def test_polls_answered_within_window_do_not_declare_link_down(
     """
     import logging
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.radio_ready is True
 
     tracker = radio._civ_request_tracker
-    transport = radio._civ_transport
-
-    now = {"t": time.monotonic()}
-    radio._civ_silence_time_source = lambda: now["t"]  # type: ignore[attr-defined]
+    radio._civ_silence_time_source = virtual_clock  # type: ignore[attr-defined]
     window_s = radio._civ_get_timeout
     silence_limit_s = 2.0 * window_s + radio._SERIAL_WATCHDOG_INTERVAL_S
     cadence_s = window_s / 2.0
@@ -1005,7 +1251,6 @@ async def test_polls_answered_within_window_do_not_declare_link_down(
         token = tracker.register_ack(
             wait=False, response_key=CivRequestKey(command=0x03, sub=None)
         )
-        tracker._ack_waiters[-1].created_monotonic = now["t"]
         return token
 
     with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
@@ -1014,23 +1259,22 @@ async def test_polls_answered_within_window_do_not_declare_link_down(
         # accumulated across cycles would cross the silence limit.
         cycles = int(silence_limit_s / cadence_s) + 2
         for _ in range(cycles):
-            now["t"] += cadence_s
+            await virtual_clock.elapse(cadence_s)
             token = _dispatch_poll()
             # Frozen-rx ticks with the fresh poll outstanding.
-            await asyncio.sleep(0.02)
-            # The radio answers well within the window: a CI-V frame parses.
-            transport.rx_packet_count += 1
+            await virtual_clock.elapse(0.02)
+            # Credit a qualified reply as the serial RX callback does.
+            radio._serial_link_health.record_response()
             # Retire the answered poll only after the next one is in flight.
             if previous is not None:
                 assert tracker.unregister_ack_sink(previous) is True
             previous = token
-            # Ticks with rx advanced: the parsed frame resets the clock.
-            await asyncio.sleep(0.02)
+            # Ticks with response credit: the qualified frame resets the clock.
+            await virtual_clock.elapse(0.02)
         assert tracker.unregister_ack_sink(previous) is True
 
         # The link goes quiet and is held past the silence limit.
-        now["t"] += silence_limit_s + 1.0
-        await asyncio.sleep(radio._SERIAL_WATCHDOG_INTERVAL_S * 10)
+        await virtual_clock.elapse(silence_limit_s + 1.0)
 
         assert radio.conn_state == RadioConnectionState.CONNECTED, (
             "healthy link with polls answered within the window was declared link-down"
@@ -1045,11 +1289,14 @@ async def test_polls_answered_within_window_do_not_declare_link_down(
             "link-down ERROR line(s)"
         )
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_silent_link_clock_clears_when_nothing_is_outstanding(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MOR-2861 negative: a quiet link with nothing outstanding is idle,
@@ -1063,32 +1310,33 @@ async def test_silent_link_clock_clears_when_nothing_is_outstanding(
     """
     import logging
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.radio_ready is True
 
     tracker = radio._civ_request_tracker
-    now = {"t": time.monotonic()}
-    radio._civ_silence_time_source = lambda: now["t"]  # type: ignore[attr-defined]
+    radio._civ_silence_time_source = virtual_clock  # type: ignore[attr-defined]
     silence_limit_s = 2.0 * radio._civ_get_timeout + radio._SERIAL_WATCHDOG_INTERVAL_S
 
     token = tracker.register_ack(
         wait=False, response_key=CivRequestKey(command=0x03, sub=None)
     )
-    tracker._ack_waiters[-1].created_monotonic = now["t"]
-    assert await await_until(
+    await _elapse_until(
+        virtual_clock,
         lambda: getattr(radio, "_civ_silence_started_monotonic", None) is not None,
-        timeout=2.0,
-    ), "watchdog never started the silence clock with a poll outstanding"
+        total=2.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the watchdog to start the silence clock",
+    )
 
     # Nothing outstanding any more: the poll's caller retired its waiter.
     assert tracker.unregister_ack_sink(token) is True
 
     with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
-        now["t"] += silence_limit_s + 5.0
-        await asyncio.sleep(radio._SERIAL_WATCHDOG_INTERVAL_S * 10)
+        await virtual_clock.elapse(silence_limit_s + 5.0)
 
         assert radio.conn_state == RadioConnectionState.CONNECTED, (
             "quiet link with nothing outstanding was declared link-down"
@@ -1102,11 +1350,14 @@ async def test_silent_link_clock_clears_when_nothing_is_outstanding(
             f"quiet healthy link produced {len(error_lines)} link-down ERROR line(s)"
         )
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_lost_keyed_sink_alone_does_not_declare_link_down(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MOR-2861 negative: one lost keyed sink on an otherwise quiet healthy
@@ -1122,30 +1373,31 @@ async def test_lost_keyed_sink_alone_does_not_declare_link_down(
     """
     import logging
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.radio_ready is True
 
     tracker = radio._civ_request_tracker
-    now = {"t": time.monotonic()}
-    radio._civ_silence_time_source = lambda: now["t"]  # type: ignore[attr-defined]
+    radio._civ_silence_time_source = virtual_clock  # type: ignore[attr-defined]
     silence_limit_s = 2.0 * radio._civ_get_timeout + radio._SERIAL_WATCHDOG_INTERVAL_S
 
     tracker.register_ack(wait=False, response_key=CivRequestKey(command=0x03, sub=None))
-    tracker._ack_waiters[-1].created_monotonic = now["t"]
-    assert await await_until(
+    await _elapse_until(
+        virtual_clock,
         lambda: getattr(radio, "_civ_silence_started_monotonic", None) is not None,
-        timeout=2.0,
-    ), "watchdog never started the silence clock with a poll outstanding"
+        total=2.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the watchdog to start the silence clock",
+    )
 
     with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
         # The lone sink is never answered and never re-polled; the clock is
         # held far past the silence limit (and past the old profile-derived
         # limits of the pre-fix code).
-        now["t"] += silence_limit_s + 30.0
-        await asyncio.sleep(radio._SERIAL_WATCHDOG_INTERVAL_S * 10)
+        await virtual_clock.elapse(silence_limit_s + 30.0)
 
         assert radio.conn_state == RadioConnectionState.CONNECTED, (
             "one lost keyed sink on an otherwise quiet healthy link was "
@@ -1160,43 +1412,54 @@ async def test_lost_keyed_sink_alone_does_not_declare_link_down(
             f"lost-sink-only link produced {len(error_lines)} link-down ERROR line(s)"
         )
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_serial_link_down_while_ptt_active_parks_managed_tx_safely() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_link_down_while_ptt_active_parks_managed_tx_safely(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-1440: link-down with a TX-active session must not orphan the key.
 
     Mirrors ``soft_disconnect``'s existing PTT-off teardown discipline: mark
     the managed-TX provider not-ready so any lease held across the gap is
     refused rather than granted onto a dead wire.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_min_interval = 0.001
     radio._civ_get_timeout = 0.03
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
 
     managed_tx = _FakeManagedTxRuntime()
     radio._managed_tx_runtime = managed_tx  # type: ignore[assignment]
 
     frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
     for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD):
-        with pytest.raises(RigplaneTimeoutError):
-            await radio._send_civ_raw(frame, wait_response=True)
-        await _silence_clock_reset_gap(radio)
-    assert await await_until(
-        lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
+        await _expect_civ_timeout(radio, virtual_clock, frame)
+        await _silence_clock_reset_gap(radio, virtual_clock)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.conn_state == RadioConnectionState.RECONNECTING,
+        total=2.0,
+        step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+        description="the link to be declared down",
     )
 
     assert managed_tx.ready_calls == [False]
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_serial_receive_packet_yields_to_event_loop_when_link_drops() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_receive_packet_yields_to_event_loop_when_link_drops(
+    virtual_clock: VirtualClock,
+) -> None:
     """``SerialCivTransport.receive_packet`` must yield to the event loop
     while honoring ``timeout``, even once the underlying link is down.
 
@@ -1225,17 +1488,43 @@ async def test_serial_receive_packet_yields_to_event_loop_when_link_drops() -> N
             await asyncio.sleep(0)
 
     yielder = asyncio.create_task(_yielder())
+    receive_task = asyncio.create_task(transport.receive_packet(timeout=0.05))
+    started = virtual_clock()
     try:
-        started = time.monotonic()
-        with pytest.raises(asyncio.TimeoutError):
-            await transport.receive_packet(timeout=0.05)
-        elapsed = time.monotonic() - started
+        # Let both tasks turn: the receive parks on its (virtual) timeout
+        # while the yielder proves the loop stays unblocked. A return
+        # without suspension would leave the receive already done here.
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert ticks > 0
+        assert not receive_task.done()
+    except BaseException:
+        # Do not leak the parked receive on a failed pin: cancel it here;
+        # the yielder goes in the finally below either way.
+        if not receive_task.done():
+            receive_task.cancel()
+            try:
+                await receive_task
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+        raise
     finally:
+        # The yielder never parks on a timer, so it must go before any
+        # clock advance (it would trip the settle guard).
         yielder.cancel()
         try:
             await yielder
         except asyncio.CancelledError:
             pass
+    # Just below the asserted minimum the receive must still be parked: a
+    # production shortcut like ``sleep(0.001)`` would already be done here
+    # (its 1 ms timer fired inside this advance) and fail this pin.
+    await virtual_clock.elapse(0.039)
+    assert not receive_task.done()
+    await virtual_clock.elapse(0.011)
+    with pytest.raises(asyncio.TimeoutError):
+        await receive_task
+    elapsed = virtual_clock() - started
 
     assert ticks > 0, (
         "receive_packet() returned without ever yielding to the event "
@@ -1255,13 +1544,8 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     survive a transport swap.
 
     Reproduces the verifier's fake-transport probe directly against the
-    detector. Every (re)connect installs a *brand-new* ``SerialCivTransport``
-    whose ``rx_packet_count`` restarts at 0 (``SerialSessionDriver.connect``
-    always constructs a fresh one), while ``_civ_request_tracker.timeout_count``
-    is a lifetime counter that survives the swap untouched. Without
-    re-baselining, a transport that just delivered genuine frames on a
-    healthy, recovered link can still be declared dead from timeout evidence
-    banked against the *old* transport/outage.
+    detector. A replacement transport must not inherit timeout evidence
+    banked against the old transport/outage.
     """
     link = _FakeSerialCivLink()
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
@@ -1270,12 +1554,9 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     old_transport = radio._civ_transport
     threshold = radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD
 
-    # Simulate having already baselined against the OLD (pre-outage)
-    # transport, which delivered enough real traffic to build a
-    # rx_packet_count high-water mark well above what a brand-new transport
-    # starts at.
+    # Simulate baselines left behind by the OLD (pre-outage) transport.
     radio._civ_watchdog_last_transport = old_transport
-    radio._civ_watchdog_last_seen_rx_packets = 50
+    radio._civ_watchdog_last_seen_responses = radio._serial_link_health.response_count
     radio._civ_watchdog_last_seen_timeouts = radio._civ_request_tracker.timeout_count
     radio._civ_consecutive_timeouts = 0
 
@@ -1288,11 +1569,10 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     for _ in range(threshold):
         radio._civ_request_tracker.note_timeout()
 
-    # Reconnect installs a brand-new transport (as SerialSessionDriver.connect()
-    # always does) that has already delivered real, fresh frames on the
-    # recovered link.
+    # Reconnect installs a brand-new transport and credits a genuine reply.
     fresh_transport = SimpleNamespace(rx_packet_count=5)
     radio._civ_transport = fresh_transport  # type: ignore[assignment]
+    radio._serial_link_health.record_response()
 
     crossed = radio._serial_civ_timeout_evidence_crossed_threshold()
 
@@ -1303,7 +1583,10 @@ async def test_serial_civ_watchdog_rebaselines_after_transport_swap_with_banked_
     )
     assert radio._civ_consecutive_timeouts == 0
     assert radio._civ_watchdog_last_transport is fresh_transport
-    assert radio._civ_watchdog_last_seen_rx_packets == 5
+    assert (
+        radio._civ_watchdog_last_seen_responses
+        == radio._serial_link_health.response_count
+    )
     assert (
         radio._civ_watchdog_last_seen_timeouts
         == radio._civ_request_tracker.timeout_count
@@ -1351,7 +1634,10 @@ async def test_serial_soft_reconnect_rebaselines_watchdog_state() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_serial_link_down_settles_after_successful_reconnect_same_node(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MOR-1440 review round 2 (B3 / probe b): off -> on, SAME node, must
@@ -1379,6 +1665,7 @@ async def test_serial_link_down_settles_after_successful_reconnect_same_node(
     """
     import logging
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(fail_connect_calls={2})
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_min_interval = 0.001
@@ -1387,19 +1674,22 @@ async def test_serial_link_down_settles_after_successful_reconnect_same_node(
     radio._SERIAL_WATCHDOG_RETRY_S = 0.1
     threshold = radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.radio_ready is True
 
     frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
 
     with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
         for _ in range(threshold):
-            with pytest.raises(RigplaneTimeoutError):
-                await radio._send_civ_raw(frame, wait_response=True)
-            await _silence_clock_reset_gap(radio)
+            await _expect_civ_timeout(radio, virtual_clock, frame)
+            await _silence_clock_reset_gap(radio, virtual_clock)
 
-        assert await await_until(
-            lambda: radio.conn_state == RadioConnectionState.RECONNECTING, timeout=2.0
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.conn_state == RadioConnectionState.RECONNECTING,
+            total=2.0,
+            step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+            description="the link to be declared down",
         )
 
         # Bank `threshold` timeouts while genuinely RECONNECTING (confirmed
@@ -1408,13 +1698,17 @@ async def test_serial_link_down_settles_after_successful_reconnect_same_node(
         for _ in range(threshold):
             radio._civ_request_tracker.note_timeout()
 
-        assert await await_until(
-            lambda: radio.conn_state == RadioConnectionState.CONNECTED, timeout=2.0
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.conn_state == RadioConnectionState.CONNECTED,
+            total=5.0,
+            step=0.01,
+            description="the watchdog to recover the link",
         )
 
         # A few more watchdog ticks to let the evidence check evaluate the
         # now-idle, recovered link.
-        await asyncio.sleep(radio._SERIAL_WATCHDOG_INTERVAL_S * 10)
+        await virtual_clock.elapse(radio._SERIAL_WATCHDOG_INTERVAL_S * 10)
 
     error_lines = [
         r
@@ -1428,7 +1722,96 @@ async def test_serial_link_down_settles_after_successful_reconnect_same_node(
     assert radio.conn_state == RadioConnectionState.CONNECTED
     assert radio.radio_ready is True
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_serial_link_down_gap_is_a_watchdog_observation_not_a_duration(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MOR-5212: the quiet gap between timed-out commands must be seen by the
+    watchdog, not merely last three ticks.
+
+    The gap keeps the MOR-1440 tests on the consecutive-timeout rule: the tick
+    that consumes a command's timeout delta keeps the silence clock running (a
+    timeout is silence evidence too, ``SerialLinkHealth.observe_poll``) and the
+    next idle tick clears it. A gap measured in real time gets that clearing
+    tick only while the event loop is on time. When the loop stalls so that
+    the delta-consuming tick is the only one inside the gap, the next command
+    is already outstanding when the watchdog looks again, the clock has been
+    running since the previous command's window, and the silence rule
+    declares link-down before three timeouts; the command after that raises
+    ``ConnectionError`` because the recovery reopens the link.
+
+    Forced here: after every delta-consuming tick the watchdog sees nothing
+    for ``_FORCED_STALL_S``, longer than three ticks, so with a timed gap the
+    next command is outstanding at the following tick. The gap that waits for
+    the clock to be cleared absorbs the stall, and link-down is declared once,
+    by three consecutive command timeouts.
+    """
+    import logging
+
+    _pin_time_to_clock(monkeypatch, virtual_clock)
+    link = _FakeSerialCivLink(fail_connect_calls=set(range(2, 100)))
+    radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
+    radio._civ_min_interval = 0.001
+    radio._civ_get_timeout = 0.02
+    radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
+
+    await _connect_driven(radio, virtual_clock)
+    assert radio.radio_ready is True
+
+    tick = radio._SERIAL_WATCHDOG_INTERVAL_S
+    loop = asyncio.get_running_loop()
+    real_check = radio._serial_civ_timeout_evidence_crossed_threshold
+
+    def stalled_check() -> bool:
+        # The watchdog loop reads the interval afresh before every sleep:
+        # delay its next tick without changing the interval seen by the gap
+        # driver. The watchdog schedules its sleep before call_soon runs.
+        delta_pending = (
+            radio._civ_request_tracker.timeout_count
+            > radio._civ_watchdog_last_seen_timeouts
+        )
+        crossed = real_check()
+        if delta_pending and not crossed:
+            radio._SERIAL_WATCHDOG_INTERVAL_S = _FORCED_STALL_S
+            loop.call_soon(setattr, radio, "_SERIAL_WATCHDOG_INTERVAL_S", tick)
+        return crossed
+
+    radio._serial_civ_timeout_evidence_crossed_threshold = stalled_check  # type: ignore[method-assign]
+
+    frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
+    with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
+        for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD):
+            await _expect_civ_timeout(radio, virtual_clock, frame)
+            await _silence_clock_reset_gap(radio, virtual_clock)
+
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.conn_state == RadioConnectionState.RECONNECTING,
+            total=2.0,
+            step=tick,
+            description="the link to be declared down",
+        )
+
+    error_lines = [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.ERROR and "link-down" in r.getMessage()
+    ]
+    assert len(error_lines) == 1, (
+        f"expected exactly one link-down ERROR line, got {len(error_lines)}"
+    )
+    assert "consecutive command timeout" in error_lines[0].getMessage(), (
+        "link-down came from the silence rule, not from three consecutive "
+        f"timeouts: {error_lines[0].getMessage()}"
+    )
+
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
@@ -2054,23 +2437,30 @@ def test_derive_reconnect_glob_table(device: str, expected: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_serial_audio_opus_contract_uses_usb_driver_lifecycle() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_audio_opus_contract_uses_usb_driver_lifecycle(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     usb_audio = _FakeUsbAudioDriver()
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
         civ_link=_FakeSerialCivLink(),
         audio_driver=usb_audio,
     )
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     received: list[bytes] = []
     await radio.start_audio_rx_opus(lambda packet: received.append(packet.data))
     usb_audio.emit_rx_pcm(b"\x01\x02" * 960)
-    await asyncio.sleep(0.05)
+    # Delivery is synchronous on the owner loop (the fake driver invokes the
+    # callback inline); settle loop turns instead of waiting wall time.
+    await virtual_clock.elapse(0.0)
     await radio.start_audio_tx_opus()
     await radio.push_audio_tx_opus(b"\x11\x22" * 960)
     await radio.stop_audio_tx_opus()
     await radio.stop_audio_rx_opus()
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
     assert usb_audio.rx_starts == 1
     assert usb_audio.tx_starts == 1
@@ -2080,7 +2470,12 @@ async def test_serial_audio_opus_contract_uses_usb_driver_lifecycle() -> None:
 
 
 @pytest.mark.asyncio
-async def test_serial_audio_pcm_contract_bridge_compatible() -> None:
+@pytest.mark.timeout(30)
+async def test_serial_audio_pcm_contract_bridge_compatible(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     usb_audio = _FakeUsbAudioDriver()
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
@@ -2088,18 +2483,20 @@ async def test_serial_audio_pcm_contract_bridge_compatible() -> None:
         audio_driver=usb_audio,
         audio_codec=AudioCodec.OPUS_1CH,
     )
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
 
     rx_pcm: list[bytes] = []
     await radio.start_audio_rx_pcm(lambda frame: rx_pcm.append(frame or b""))
     usb_audio.emit_rx_pcm(b"\x21\x43" * 960)
-    await asyncio.sleep(0.05)
+    # Delivery is synchronous on the owner loop (the fake driver invokes the
+    # callback inline); settle loop turns instead of waiting wall time.
+    await virtual_clock.elapse(0.0)
 
     await radio.start_audio_tx_pcm()
     await radio.push_audio_tx_pcm(b"\x10\x20" * 960)
     await radio.stop_audio_tx_pcm()
     await radio.stop_audio_rx_pcm()
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
     assert rx_pcm
     assert rx_pcm[0] == b"\x21\x43" * 960
@@ -2677,12 +3074,17 @@ def _gate_radio(
 
 
 @pytest.mark.asyncio
-async def test_silent_port_holds_the_connect_and_rereads_without_reopen() -> None:
+@pytest.mark.timeout(30)
+async def test_silent_port_holds_the_connect_and_rereads_without_reopen(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Ticket test 1: the owner's case — the port never answers 19 00."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
 
-    await radio.connect()  # returns without raising; the web starts and serves
+    await _connect_driven(radio, virtual_clock)  # returns without raising
 
     assert radio.connected is False
     assert radio.radio_ready is False
@@ -2705,7 +3107,7 @@ async def test_silent_port_holds_the_connect_and_rereads_without_reopen() -> Non
     # Over the compressed backoff window (~1.2 s here; 60 s of the real
     # 1/2/4/8/15 s cadence): the port opener is called exactly once and
     # 19 00 keeps being re-sent on the open link.
-    await asyncio.sleep(1.2)
+    await virtual_clock.elapse(1.2)
     assert link.connect_calls == 1
     assert link.identity_queries >= 4
     assert radio.connected is False
@@ -2713,7 +3115,7 @@ async def test_silent_port_holds_the_connect_and_rereads_without_reopen() -> Non
     assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
 
     # disconnect cancels the re-read and clears the identity.
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
     assert radio.connection_identity is None
 
 
@@ -2750,8 +3152,14 @@ async def test_serial_id_is_compared_only_with_the_selected_profile(
 
 
 @pytest.mark.asyncio
-async def test_radio_answering_later_completes_the_connect(tmp_path) -> None:
+@pytest.mark.timeout(30)
+async def test_radio_answering_later_completes_the_connect(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
     """Ticket test 2: the same link starts answering after a while."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True, answer_after_queries=2)
     radio = _gate_radio(link)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
@@ -2765,12 +3173,18 @@ async def test_radio_answering_later_completes_the_connect(tmp_path) -> None:
 
     radio._arm_managed_tx = _counting_arm  # type: ignore[assignment]
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.connection_identity is not None
     assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
     assert radio.connected is False
 
-    assert await await_until(lambda: radio.connected, timeout=3.0)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.connected,
+        total=3.0,
+        step=0.01,
+        description="the late answer to complete the connect",
+    )
     identity = radio.connection_identity
     assert identity is not None
     assert identity.status is RadioIdentityStatus.UNVERIFIED
@@ -2781,17 +3195,22 @@ async def test_radio_answering_later_completes_the_connect(tmp_path) -> None:
     assert arm_calls == [1]  # TX arms exactly once
     assert radio.radio_ready is True
 
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
     await composition.shutdown(asyncio.Event())
 
 
 @pytest.mark.asyncio
-async def test_answering_radio_connects_as_today() -> None:
+@pytest.mark.timeout(30)
+async def test_answering_radio_connects_as_today(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Ticket test 3: a link that answers at once connects as before."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True)
     radio = _gate_radio(link)
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
 
     assert radio.connected is True
     assert radio.radio_ready is True
@@ -2800,21 +3219,26 @@ async def test_answering_radio_connects_as_today() -> None:
     assert identity.status is RadioIdentityStatus.UNVERIFIED
     assert identity.answered_id == "94"
     assert link.sent_frames[0][4:-1] == b"\x19\x00"  # the gate read went first
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
     assert radio.connection_identity is None
 
 
 @pytest.mark.asyncio
-async def test_soft_reconnect_onto_silent_port_never_latches_or_reopens() -> None:
+@pytest.mark.timeout(30)
+async def test_soft_reconnect_onto_silent_port_never_latches_or_reopens(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Ticket test 4: replug onto a silent port — checking, no_response, no reopen.
 
     The watchdog stays RUNNING: its ``soft_reconnect`` performs the recovery,
     and while that reopen runs its identity gate the identity-phase guard
     (MOR-3071) must keep it from re-entering or reopening a second time.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True)
     radio = _gate_radio(link)
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.connected is True
 
     # The replug: the port comes back identity-silent and not ready; the
@@ -2823,61 +3247,121 @@ async def test_soft_reconnect_onto_silent_port_never_latches_or_reopens() -> Non
     link.ready = False
     link.healthy = False
 
-    assert await await_until(
+    await _elapse_until(
+        virtual_clock,
         lambda: (
             radio.connection_identity is not None
             and radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
         ),
-        timeout=3.0,
+        total=3.0,
+        step=0.01,
+        description="the watchdog to re-gate into a no_response hold",
     )
     assert radio.connected is False
     assert radio.conn_state is not RadioConnectionState.CONNECTED
 
     opens_after_reconnect = link.connect_calls  # the watchdog's one reopen
     assert opens_after_reconnect == 2
-    await asyncio.sleep(0.8)  # compressed re-read window
+    await virtual_clock.elapse(0.8)  # compressed re-read window
     assert link.connect_calls == opens_after_reconnect  # no further reopen
     assert link.identity_queries >= 3  # the gate read plus re-reads
     assert radio.conn_state is not RadioConnectionState.CONNECTED
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_power_on_in_no_response_sends_one_frame_without_reopen() -> None:
-    """Ticket test 5: POWER ON stays available in no_response (MOR-2841)."""
+@pytest.mark.timeout(30)
+async def test_power_on_in_no_response_sends_one_frame_without_reopen(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ticket test 5: POWER ON stays available in no_response (MOR-2841).
+
+    MOR-4964: the one POWER ON write goes out behind the baud-keyed FE
+    wake run in a single write — one write, no ACK wait, no reopen, and
+    nothing else on the wire.
+    """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.connection_identity is not None
     assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
 
     def power_frames() -> list[bytes]:
-        # POWER ON is cmd 0x18 with the 0x01 payload (build: ``18 01``).
-        return [frame for frame in link.sent_frames if frame[4] == 0x18]
+        # POWER ON is cmd 0x18 with the 0x01 payload (build: ``18 01``),
+        # behind the MOR-4964 FE wake run: match on the frame tail.
+        expected_tail = radio._commands.power_on(to_addr=radio._radio_addr)
+        return [frame for frame in link.sent_frames if frame.endswith(expected_tail)]
 
     assert power_frames() == []
-    await radio.set_powerstat(True)
-    assert len(power_frames()) == 1  # exactly one POWER ON frame, no ACK wait
+    # POWER ON reaches the wire through the paced request-tracker path,
+    # so the frame send is driven past the pacing wait like any send.
+    power_on_task = asyncio.create_task(radio.set_powerstat(True))
+    await _drive_task(
+        virtual_clock,
+        power_on_task,
+        total=2.0,
+        step=0.01,
+        description="the POWER ON frame to settle",
+    )
+    await power_on_task
+    assert len(power_frames()) == 1  # exactly one POWER ON write, no ACK wait
+    expected = radio._commands.power_on(to_addr=radio._radio_addr)
+    assert power_frames()[0] == (
+        b"\xfe" * icom_civ_wake_preamble_fe_count(radio._serial_baudrate) + expected
+    )
     assert link.connect_calls == 1  # no reopen
 
     # Everything else stays refused while the connect is held.
     with pytest.raises(ConnectionError):
-        await radio.get_freq()
+        get_freq_task = asyncio.create_task(radio.get_freq())
+        await _drive_task(
+            virtual_clock,
+            get_freq_task,
+            total=2.0,
+            step=0.01,
+            description="the refused read to settle",
+        )
+        await get_freq_task
     with pytest.raises(ConnectionError):
-        await radio.set_powerstat(False)
-    await radio.disconnect()
+        power_off_task = asyncio.create_task(radio.set_powerstat(False))
+        await _drive_task(
+            virtual_clock,
+            power_off_task,
+            total=2.0,
+            step=0.01,
+            description="the refused POWER OFF to settle",
+        )
+        await power_off_task
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_dead_link_during_identity_hold_hands_over_to_recovery() -> None:
+@pytest.mark.timeout(30)
+async def test_dead_link_during_identity_hold_hands_over_to_recovery(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round 2: the link dies while the hold owns it — watchdog recovers."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     identity = radio.connection_identity
     assert identity is not None and identity.status is RadioIdentityStatus.NO_RESPONSE
     assert (reread := radio._serial_identity_reread_task) is not None
+
+    # A clock step can run both the re-read and the next watchdog tick.
+    allow_reopen = asyncio.Event()
+    soft_reconnect = radio.soft_reconnect
+
+    async def reopen_after_handover_check() -> None:
+        await allow_reopen.wait()
+        await soft_reconnect()
+
+    monkeypatch.setattr(radio, "soft_reconnect", reopen_after_handover_check)
 
     # The cable is pulled: writes fail with OSError, the link reports
     # itself not ready while ``connected`` lingers, and the first recovery
@@ -2889,23 +3373,40 @@ async def test_dead_link_during_identity_hold_hands_over_to_recovery() -> None:
 
     # The re-read does not die: it hands the link over and the radio leaves
     # the hold (identity null, RECONNECTING, a last_error sentence).
-    await asyncio.wait_for(reread, timeout=1.0)
+    await _drive_task(
+        virtual_clock,
+        reread,
+        total=1.0,
+        step=0.01,
+        description="the re-read to hand the dead link over",
+    )
     assert reread.exception() is None
     assert radio.connection_identity is None
     assert radio.conn_state is RadioConnectionState.RECONNECTING
     assert radio.last_error and "/dev/ttyUSB0" in radio.last_error
+    allow_reopen.set()
 
     # soft_reconnect reopened the port once the device was back; the
     # identity gate ran again on the new link.
-    assert await await_until(lambda: radio.connected, timeout=3.0)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.connected,
+        total=3.0,
+        step=0.01,
+        description="the watchdog to recover the link",
+    )
     identity = radio.connection_identity
     assert identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
     assert link.connect_calls == 3  # initial open + failed reopen + reopen
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_refused_identity_read_counts_as_no_answer() -> None:
+@pytest.mark.timeout(30)
+async def test_refused_identity_read_counts_as_no_answer(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A refused (NAK) 19 00 read is silence, not a crashed gate (MOR-3297).
 
     ``backends/_icom_serial_base.py: _read_serial_identity_payload``
@@ -2915,6 +3416,7 @@ async def test_refused_identity_read_counts_as_no_answer() -> None:
     catches only ``Exception``), handing the link to the watchdog's
     reopen — where the base behaviour held the refusal as silence.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     nak = build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFA)
@@ -2923,7 +3425,7 @@ async def test_refused_identity_read_counts_as_no_answer() -> None:
     for send_no in range(1, 30):
         link.queue_response_on_send(send_no, nak)
 
-    await radio.connect()  # must not raise: the NAK reads as no answer
+    await _connect_driven(radio, virtual_clock)  # must not raise
 
     assert radio.connected is False
     identity = radio.connection_identity
@@ -2933,14 +3435,22 @@ async def test_refused_identity_read_counts_as_no_answer() -> None:
     assert not reread.done()
 
     # The direct read under a live NAK returns silence, not an exception.
-    assert await radio._read_serial_identity_payload() is None
+    direct_read_task = asyncio.create_task(radio._read_serial_identity_payload())
+    await _drive_task(
+        virtual_clock,
+        direct_read_task,
+        total=2.0,
+        step=0.01,
+        description="the direct identity read to return",
+    )
+    assert await direct_read_task is None
 
     # A few re-read rounds later the hold still owns the link: exactly one
     # port open, no watchdog reopen.
-    await asyncio.sleep(0.3)
+    await virtual_clock.elapse(0.3)
     assert link.connect_calls == 1
     assert not reread.done()
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 # ---------------------------------------------------------------------------
@@ -2952,7 +3462,10 @@ async def test_refused_identity_read_counts_as_no_answer() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_reread_read_error_is_logged_and_leaves_the_hold(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Round 2: an error raised by the re-read is logged, not swallowed.
@@ -2963,35 +3476,49 @@ async def test_reread_read_error_is_logged_and_leaves_the_hold(
     """
     import logging
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
 
     async def _exploding_read() -> bytes | None:
         raise RuntimeError("identity read exploded")
 
     radio._read_serial_identity_payload = _exploding_read  # type: ignore[assignment]
     with caplog.at_level(logging.WARNING, logger="rigplane.backends._icom_serial_base"):
-        assert await await_until(
+        await _elapse_until(
+            virtual_clock,
             lambda: any(
                 "identity re-read" in r.getMessage() and r.exc_info
                 for r in caplog.records
             ),
-            timeout=2.0,
+            total=2.0,
+            step=0.01,
+            description="the re-read error to be logged",
         )
     # The hold was abandoned: no re-read task owns the link anymore.
     assert radio._serial_identity_reread_task is None
     # The RUNNING watchdog recovered by reopening — the gate inside each
     # soft_reconnect raises the same error, so every backoff slot reopens.
-    assert await await_until(lambda: link.connect_calls >= 2, timeout=2.0)
+    await _elapse_until(
+        virtual_clock,
+        lambda: link.connect_calls >= 2,
+        total=2.0,
+        step=0.01,
+        description="the watchdog to reopen the link",
+    )
     identity = radio.connection_identity
     assert identity is None or identity.status is RadioIdentityStatus.CHECKING
     assert radio.conn_state is not RadioConnectionState.CONNECTED
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_reread_command_error_never_latches_and_gates_again() -> None:
+@pytest.mark.timeout(30)
+async def test_reread_command_error_never_latches_and_gates_again(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round 4 (a): a CommandError from the identity read, session ready.
 
     An unexpected exception type from ``_read_serial_identity_payload``
@@ -3000,9 +3527,10 @@ async def test_reread_command_error_never_latches_and_gates_again() -> None:
     The invariant: CONNECTED never latches without an answer, and the
     recovery keeps re-running the identity gate.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
-    await radio.connect()  # held on silence; the re-read owns the link
+    await _connect_driven(radio, virtual_clock)  # held on silence
 
     async def _command_error_read() -> bytes | None:
         raise CommandError("the radio rejected the identity read")
@@ -3012,27 +3540,38 @@ async def test_reread_command_error_never_latches_and_gates_again() -> None:
     # ~1.3 s: the abandon at the first re-read slot, then the watchdog's
     # recovery attempts at the retry backoff (0.5 s, 1.0 s, ...). At no
     # sample may CONNECTED have latched.
-    deadline = asyncio.get_running_loop().time() + 1.3
-    while asyncio.get_running_loop().time() < deadline:
+    deadline = virtual_clock() + 1.3
+    while virtual_clock() < deadline:
         assert radio.conn_state is not RadioConnectionState.CONNECTED
-        await asyncio.sleep(0.02)
+        await virtual_clock.elapse(0.02)
 
     # The gate ran again: each recovery attempt reopens and re-gates.
     # MOR-3078: a gate that crashes mid-read no longer leaves its
     # "checking" behind (the stale-status fix) — the evidence that the
     # gate keeps re-running is the reopen cadence itself, and CONNECTED
     # never latches without an answer.
-    assert await await_until(lambda: link.connect_calls >= 3, timeout=3.0)
-    await radio.disconnect()
+    await _elapse_until(
+        virtual_clock,
+        lambda: link.connect_calls >= 3,
+        total=3.0,
+        step=0.01,
+        description="the watchdog to keep reopening and re-gating",
+    )
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_ready_reconnecting_without_answer_runs_gate_not_latch() -> None:
+@pytest.mark.timeout(30)
+async def test_ready_reconnecting_without_answer_runs_gate_not_latch(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round 4 (c): RECONNECTING, session reads ready, no answer for the
     current link — the watchdog runs the gate, it does not latch."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
-    await radio.connect()  # held on silence
+    await _connect_driven(radio, virtual_clock)  # held on silence
 
     real_read = radio._read_serial_identity_payload
     read_calls = 0
@@ -3057,24 +3596,32 @@ async def test_ready_reconnecting_without_answer_runs_gate_not_latch() -> None:
 
     # The one-shot error abandons the hold; the watchdog must reopen once
     # and re-gate into a fresh no_response hold with a new re-read task.
-    assert await await_until(_re_gated_hold, timeout=3.0)
+    await _elapse_until(
+        virtual_clock,
+        _re_gated_hold,
+        total=3.0,
+        step=0.01,
+        description="the watchdog to reopen and re-gate the hold",
+    )
 
     # Steady state: the new re-read owns the reopened link — no latch
     # and no further reopen.
-    deadline = asyncio.get_running_loop().time() + 0.8
-    while asyncio.get_running_loop().time() < deadline:
+    deadline = virtual_clock() + 0.8
+    while virtual_clock() < deadline:
         assert radio.conn_state is not RadioConnectionState.CONNECTED
         assert link.connect_calls == 2
-        await asyncio.sleep(0.02)
+        await virtual_clock.elapse(0.02)
     identity = radio.connection_identity
     assert identity is not None and identity.status is RadioIdentityStatus.NO_RESPONSE
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_connect_during_hold_with_dead_session_cancels_reread_before_reopen() -> (
-    None
-):
+@pytest.mark.timeout(30)
+async def test_connect_during_hold_with_dead_session_cancels_reread_before_reopen(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round 4 (d): connect() cancels a live re-read before the reopen.
 
     No two readers may ever send ``19 00`` on the new transport. The
@@ -3082,6 +3629,7 @@ async def test_connect_during_hold_with_dead_session_cancels_reread_before_reope
     overlap; the old re-read's backoff slot is aimed inside the new
     gate's (deliberately long) answer window to catch a missing cancel.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     # A long answer window so the new gate's read is still awaiting when
@@ -3104,7 +3652,7 @@ async def test_connect_during_hold_with_dead_session_cancels_reread_before_reope
 
     radio._read_serial_identity_payload = _counting_read  # type: ignore[assignment]
 
-    await radio.connect()  # held on silence; the re-read sleeps 0.1 s
+    await _connect_driven(radio, virtual_clock)  # held on silence
     old_reread = radio._serial_identity_reread_task
     assert old_reread is not None
 
@@ -3116,17 +3664,21 @@ async def test_connect_during_hold_with_dead_session_cancels_reread_before_reope
     link.policy_answer = True
     link.answer_after_queries = 2
 
-    await asyncio.wait_for(radio.connect(), timeout=3.0)
+    await _connect_driven(radio, virtual_clock, total=3.0)
 
     # Give the old backoff slot every chance to fire on the new link.
-    await asyncio.sleep(0.3)
+    await virtual_clock.elapse(0.3)
     assert max_active_reads == 1  # never two readers on the new transport
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_reread_arm_failure_keeps_connected_identity_and_logs(
-    tmp_path, caplog: pytest.LogCaptureFixture
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Round 4 (b): an arm failure after the answer keeps the latch.
 
@@ -3137,6 +3689,7 @@ async def test_reread_arm_failure_keeps_connected_identity_and_logs(
     """
     import logging
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True, answer_after_queries=1)
     radio = _gate_radio(link)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
@@ -3147,12 +3700,16 @@ async def test_reread_arm_failure_keeps_connected_identity_and_logs(
 
     radio._arm_managed_tx = _exploding_arm  # type: ignore[assignment]
 
-    await radio.connect()  # held on silence; the re-read gets the answer
+    await _connect_driven(radio, virtual_clock)  # held on silence
     with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
-        assert await await_until(
-            lambda: radio.conn_state is RadioConnectionState.CONNECTED, timeout=3.0
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.conn_state is RadioConnectionState.CONNECTED,
+            total=3.0,
+            step=0.01,
+            description="the re-read answer to latch the connection",
         )
-        await asyncio.sleep(0.1)  # the arm failure lands right after the latch
+        await virtual_clock.elapse(0.1)  # the arm failure lands after the latch
 
     identity = radio.connection_identity
     assert identity is not None
@@ -3164,7 +3721,7 @@ async def test_reread_arm_failure_keeps_connected_identity_and_logs(
         "managed TX arming failed" in r.getMessage() and r.exc_info
         for r in caplog.records
     )
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
     await composition.shutdown(asyncio.Event())
 
 
@@ -3184,19 +3741,33 @@ class _BrokenWriteLink(_GateSerialLink):
 
 
 @pytest.mark.asyncio
-async def test_gate_write_error_connect_recovers_serves_and_heals(tmp_path) -> None:
+@pytest.mark.timeout(30)
+async def test_gate_write_error_connect_recovers_serves_and_heals(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
     """Round 5 (a): the gate's OSError converts, the CLI session enters,
     the web serves, and the watchdog heals once the fake stops failing."""
     from rigplane.cli import _ManagedTxRadioSession
 
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _BrokenWriteLink()
     link.fail_sends = True
     radio = _gate_radio(link)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
     install_managed_tx_composition(radio, composition)
 
+    connect_task = asyncio.create_task(radio.connect())
+    await _drive_task(
+        virtual_clock,
+        connect_task,
+        total=2.0,
+        step=0.01,
+        description="the failing gate to convert the write error",
+    )
     with pytest.raises(ConnectionError) as exc_info:
-        await radio.connect()
+        await connect_task
     assert isinstance(exc_info.value.__cause__, OSError)
     assert radio.conn_state is RadioConnectionState.DISCONNECTED
 
@@ -3215,27 +3786,46 @@ async def test_gate_write_error_connect_recovers_serves_and_heals(tmp_path) -> N
     assert connection["identity"] is None
 
     link.fail_sends = False
-    assert await await_until(lambda: radio.connected, timeout=3.0)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.connected,
+        total=3.0,
+        step=0.01,
+        description="the watchdog to heal the link",
+    )
     identity = radio.connection_identity
     assert identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
     await composition.shutdown(asyncio.Event())
 
 
 @pytest.mark.asyncio
-async def test_gate_write_error_in_soft_reconnect_keeps_recovering() -> None:
+@pytest.mark.timeout(30)
+async def test_gate_write_error_in_soft_reconnect_keeps_recovering(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round 5 (b): soft_reconnect() converts the same error and keeps
     RECONNECTING — the state the watchdog retries from."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _BrokenWriteLink()
     radio = _gate_radio(link)
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     await radio._stop_civ_data_watchdog()
 
     link.fail_sends = True
     link.ready = False
     link.healthy = False
+    reconnect_task = asyncio.create_task(radio.soft_reconnect())
+    await _drive_task(
+        virtual_clock,
+        reconnect_task,
+        total=2.0,
+        step=0.01,
+        description="the failing soft_reconnect gate to convert the error",
+    )
     with pytest.raises(ConnectionError) as exc_info:
-        await radio.soft_reconnect()
+        await reconnect_task
     assert isinstance(exc_info.value.__cause__, OSError)
     assert radio.conn_state is RadioConnectionState.RECONNECTING
     # MOR-3078: the same crash contract on the reconnect path — no stale
@@ -3244,20 +3834,31 @@ async def test_gate_write_error_in_soft_reconnect_keeps_recovering() -> None:
 
     radio.start_reconnect_recovery()
     link.fail_sends = False
-    assert await await_until(lambda: radio.connected, timeout=3.0)
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.connected,
+        total=3.0,
+        step=0.01,
+        description="the recovery to reconnect the link",
+    )
     identity = radio.connection_identity
     assert identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_connect_guard_agrees_with_watchdog_guard() -> None:
+@pytest.mark.timeout(30)
+async def test_connect_guard_agrees_with_watchdog_guard(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round 5, finding 2: connect() and the watchdog share ONE hold
     predicate — a hold on a connected-but-not-ready link owns nothing,
     so connect() re-gates instead of returning into it."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
-    await radio.connect()  # held on silence; the re-read owns the open link
+    await _connect_driven(radio, virtual_clock)  # held on silence
     radio._SERIAL_IDENTITY_REREAD_BACKOFF_S = (10.0,)
     radio._SERIAL_IDENTITY_REREAD_STEADY_S = 10.0
     assert radio._serial_identity_reread_task is not None
@@ -3267,14 +3868,27 @@ async def test_connect_guard_agrees_with_watchdog_guard() -> None:
     link.ready = False
     link.healthy = False
 
-    await radio.connect()
+    async def connect_and_check() -> None:
+        await radio.connect()
+        # Observe connect's result before the clock can tick the watchdog.
+        assert radio.conn_state is RadioConnectionState.CONNECTED
+        identity = radio.connection_identity
+        assert (
+            identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
+        )
+        assert link.connect_calls == 1  # the open link was reused, not reopened
+        assert radio._serial_identity_reread_task is None
 
-    assert radio.conn_state is RadioConnectionState.CONNECTED
-    identity = radio.connection_identity
-    assert identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
-    assert link.connect_calls == 1  # the open link was reused, not reopened
-    assert radio._serial_identity_reread_task is None
-    await radio.disconnect()
+    connect_task = asyncio.create_task(connect_and_check())
+    await _drive_task(
+        virtual_clock,
+        connect_task,
+        total=5.0,
+        step=0.01,
+        description="the connect to settle",
+    )
+    await connect_task
+    await _disconnect_driven(radio, virtual_clock)
 
 
 # ---------------------------------------------------------------------------
@@ -3285,7 +3899,10 @@ async def test_connect_guard_agrees_with_watchdog_guard() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_soft_reconnect_hold_late_answer_runs_reconnect_tail_once(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
     """MOR-3078 (a): a late answer completes the soft_reconnect, not a bare connect.
@@ -3297,6 +3914,7 @@ async def test_soft_reconnect_hold_late_answer_runs_reconnect_tail_once(
     soft_reconnects that follow return early on the recorded answer and
     must not run it a second time.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True)
     radio = _gate_radio(link)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
@@ -3312,7 +3930,7 @@ async def test_soft_reconnect_hold_late_answer_runs_reconnect_tail_once(
 
     radio.rearm_managed_tx = _counting_rearm  # type: ignore[assignment]
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.connected is True
 
     # The replug: the watchdog soft_reconnects onto the identity-silent
@@ -3320,51 +3938,75 @@ async def test_soft_reconnect_hold_late_answer_runs_reconnect_tail_once(
     link.policy_answer = False
     link.ready = False
     link.healthy = False
-    assert await await_until(
+    await _elapse_until(
+        virtual_clock,
         lambda: (
             radio.connection_identity is not None
             and radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
             and radio._serial_identity_reread_task is not None
         ),
-        timeout=3.0,
+        total=3.0,
+        step=0.01,
+        description="the watchdog to hand the hold to the re-read",
     )
     assert reconnect_calls == []
 
     # The radio comes back: the re-read answer must run the parked re-arm
     # and fire the callback exactly once.
     link.policy_answer = True
-    assert await await_until(lambda: radio.connected, timeout=3.0)
-    await asyncio.sleep(0.3)  # let any duplicate tail land before judging
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.connected,
+        total=3.0,
+        step=0.01,
+        description="the late answer to complete the soft_reconnect",
+    )
+    await virtual_clock.elapse(0.3)  # let any duplicate tail land before judging
     assert reconnect_calls == [1]
     assert rearm_calls == [1]
     identity = radio.connection_identity
     assert identity is not None and identity.status is RadioIdentityStatus.UNVERIFIED
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
     await composition.shutdown(asyncio.Event())
 
 
 @pytest.mark.asyncio
-async def test_initial_connect_hold_late_answer_fires_no_reconnect_callback() -> None:
+@pytest.mark.timeout(30)
+async def test_initial_connect_hold_late_answer_fires_no_reconnect_callback(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-3078 (a), control: an ordinary connect never becomes a reconnect.
 
     A late answer on an INITIAL connect hold completes the connect tail
     (``_arm_managed_tx``, pinned by the MOR-3071 suite) and must not fire
     the reconnect callback.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True, answer_after_queries=1)
     radio = _gate_radio(link)
     reconnect_calls: list[int] = []
     radio.set_reconnect_callback(lambda: reconnect_calls.append(1))
 
-    await radio.connect()  # held on silence; the re-read gets the answer
-    assert await await_until(lambda: radio.connected, timeout=3.0)
-    await asyncio.sleep(0.3)
+    await _connect_driven(radio, virtual_clock)  # held on silence
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.connected,
+        total=3.0,
+        step=0.01,
+        description="the late answer to complete the connect",
+    )
+    await virtual_clock.elapse(0.3)
     assert reconnect_calls == []
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_power_on_in_no_response_requires_ready_owned_hold() -> None:
+@pytest.mark.timeout(30)
+async def test_power_on_in_no_response_requires_ready_owned_hold(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-3078 (b): POWER ON leans on the hold it interrupts.
 
     The ``no_response`` allowance exists so POWER ON stays available while
@@ -3373,6 +4015,7 @@ async def test_power_on_in_no_response_requires_ready_owned_hold() -> None:
     lingers while ``healthy`` drops — the hold owns nothing and POWER ON
     is refused like every other command while the connect is held.
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     # Freeze the re-read so the not-ready flip below cannot race an
@@ -3380,13 +4023,24 @@ async def test_power_on_in_no_response_requires_ready_owned_hold() -> None:
     radio._SERIAL_IDENTITY_REREAD_BACKOFF_S = (60.0,)  # noqa: SLF001
     radio._SERIAL_IDENTITY_REREAD_STEADY_S = 60.0  # noqa: SLF001
 
-    await radio.connect()
+    await _connect_driven(radio, virtual_clock)
     assert radio.connection_identity is not None
     assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
     assert radio._serial_identity_reread_task is not None  # the hold has an owner
 
-    await radio.set_powerstat(True)  # allowed: ready link owned by the hold
-    assert any(frame[4] == 0x18 for frame in link.sent_frames)
+    # Allowed: a ready link owned by the hold. Driven past the pacing wait
+    # like any wire send.
+    power_on_task = asyncio.create_task(radio.set_powerstat(True))
+    await _drive_task(
+        virtual_clock,
+        power_on_task,
+        total=2.0,
+        step=0.01,
+        description="the allowed POWER ON to settle",
+    )
+    await power_on_task
+    expected_tail = radio._commands.power_on(to_addr=radio._radio_addr)
+    assert any(frame.endswith(expected_tail) for frame in link.sent_frames)
 
     # The fake keeps ready/healthy as independent attributes (the real
     # link derives ready from them), so both flip explicitly: connected
@@ -3394,12 +4048,24 @@ async def test_power_on_in_no_response_requires_ready_owned_hold() -> None:
     link.ready = False
     link.healthy = False
     with pytest.raises(ConnectionError):
-        await radio.set_powerstat(True)
-    await radio.disconnect()
+        refused_task = asyncio.create_task(radio.set_powerstat(True))
+        await _drive_task(
+            virtual_clock,
+            refused_task,
+            total=2.0,
+            step=0.01,
+            description="the refused POWER ON to settle",
+        )
+        await refused_task
+    await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_power_on_dead_writer_raises_rigplane_connection_error() -> None:
+@pytest.mark.timeout(30)
+async def test_power_on_dead_writer_raises_rigplane_connection_error(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MOR-3078 (b): a dead writer converts, it does not leak a raw OSError.
 
     The POWER ON frame goes out through the direct request-tracker path;
@@ -3408,18 +4074,27 @@ async def test_power_on_dead_writer_raises_rigplane_connection_error() -> None:
     ConnectionError with the OSError as its cause — the same contract the
     gate itself follows (round 5).
     """
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     radio._SERIAL_IDENTITY_REREAD_BACKOFF_S = (60.0,)  # noqa: SLF001
     radio._SERIAL_IDENTITY_REREAD_STEADY_S = 60.0  # noqa: SLF001
 
-    await radio.connect()  # held on silence; the link is open and ready
+    await _connect_driven(radio, virtual_clock)  # held on silence
     link.fail_sends = True
 
+    dead_write_task = asyncio.create_task(radio.set_powerstat(True))
+    await _drive_task(
+        virtual_clock,
+        dead_write_task,
+        total=2.0,
+        step=0.01,
+        description="the dead-writer POWER ON to convert",
+    )
     with pytest.raises(ConnectionError) as exc_info:
-        await radio.set_powerstat(True)
+        await dead_write_task
     assert isinstance(exc_info.value.__cause__, OSError)
-    await radio.disconnect()
+    await _disconnect_driven(radio, virtual_clock)
 
 
 # ---------------------------------------------------------------------------
@@ -3536,10 +4211,15 @@ async def test_info_connection_identity_keys_are_pinned() -> None:
 
 
 @pytest.mark.asyncio
-async def test_owner_disconnect_during_identity_gate_leaves_no_reread_task() -> None:
+@pytest.mark.timeout(30)
+async def test_owner_disconnect_during_identity_gate_leaves_no_reread_task(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Owner disconnect() while connect() awaits identity read must not
     leave a residual reread task. The gate's epoch check must fail so
     it returns without starting _start_serial_identity_reread."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     radio._civ_get_timeout = 0.5
@@ -3556,11 +4236,24 @@ async def test_owner_disconnect_during_identity_gate_leaves_no_reread_task() -> 
 
     connect_task = asyncio.create_task(radio.connect())
     try:
-        await asyncio.wait_for(in_read.wait(), timeout=5.0)
-        await radio.disconnect()
+        await _elapse_until(
+            virtual_clock,
+            in_read.is_set,
+            total=5.0,
+            step=0.01,
+            description="the gate read to be entered",
+        )
+        await _disconnect_driven(radio, virtual_clock)
     finally:
         gate.set()
-        await asyncio.wait_for(connect_task, timeout=5.0)
+        await _drive_task(
+            virtual_clock,
+            connect_task,
+            total=5.0,
+            step=0.01,
+            description="the abandoned gate to return",
+        )
+        await connect_task
 
     assert radio.conn_state is RadioConnectionState.DISCONNECTED
     assert radio.connection_identity is None
@@ -3570,9 +4263,14 @@ async def test_owner_disconnect_during_identity_gate_leaves_no_reread_task() -> 
 
 
 @pytest.mark.asyncio
-async def test_owner_disconnect_during_identity_gate_with_delayed_payload() -> None:
+@pytest.mark.timeout(30)
+async def test_owner_disconnect_during_identity_gate_with_delayed_payload(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Delayed successful payload after owner disconnect must not
     start reread or latch identity."""
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True)
     radio = _gate_radio(link)
     radio._civ_get_timeout = 0.5
@@ -3589,11 +4287,24 @@ async def test_owner_disconnect_during_identity_gate_with_delayed_payload() -> N
 
     connect_task = asyncio.create_task(radio.connect())
     try:
-        await asyncio.wait_for(in_read.wait(), timeout=5.0)
-        await radio.disconnect()
+        await _elapse_until(
+            virtual_clock,
+            in_read.is_set,
+            total=5.0,
+            step=0.01,
+            description="the gate read to be entered",
+        )
+        await _disconnect_driven(radio, virtual_clock)
     finally:
         gate.set()
-        await asyncio.wait_for(connect_task, timeout=5.0)
+        await _drive_task(
+            virtual_clock,
+            connect_task,
+            total=5.0,
+            step=0.01,
+            description="the abandoned gate to return",
+        )
+        await connect_task
 
     assert radio.conn_state is RadioConnectionState.DISCONNECTED
     assert radio.connection_identity is None
@@ -3603,9 +4314,12 @@ async def test_owner_disconnect_during_identity_gate_with_delayed_payload() -> N
 
 
 @pytest.mark.asyncio
-async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_reread() -> (
-    None
-):
+@pytest.mark.timeout(30)
+async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_reread(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     radio._civ_get_timeout = 0.5
@@ -3622,10 +4336,23 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
 
     soft_reconnect_task = asyncio.create_task(radio.soft_reconnect())
     try:
-        await asyncio.wait_for(in_read.wait(), timeout=5.0)
-        await radio.disconnect()
+        await _elapse_until(
+            virtual_clock,
+            in_read.is_set,
+            total=5.0,
+            step=0.01,
+            description="the gate read to be entered",
+        )
+        await _disconnect_driven(radio, virtual_clock)
         gate.set()
-        await asyncio.wait_for(soft_reconnect_task, timeout=5.0)
+        await _drive_task(
+            virtual_clock,
+            soft_reconnect_task,
+            total=5.0,
+            step=0.01,
+            description="the abandoned gate to return",
+        )
+        await soft_reconnect_task
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -3640,13 +4367,16 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_leaves_no_re
                 await soft_reconnect_task
             except asyncio.CancelledError:
                 pass
-        await radio.disconnect()
+        await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed_valid_payload() -> (
-    None
-):
+@pytest.mark.timeout(30)
+async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed_valid_payload(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True)
     radio = _gate_radio(link)
     radio._civ_get_timeout = 0.5
@@ -3663,10 +4393,23 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
 
     soft_reconnect_task = asyncio.create_task(radio.soft_reconnect())
     try:
-        await asyncio.wait_for(in_read.wait(), timeout=5.0)
-        await radio.disconnect()
+        await _elapse_until(
+            virtual_clock,
+            in_read.is_set,
+            total=5.0,
+            step=0.01,
+            description="the gate read to be entered",
+        )
+        await _disconnect_driven(radio, virtual_clock)
         gate.set()
-        await asyncio.wait_for(soft_reconnect_task, timeout=5.0)
+        await _drive_task(
+            virtual_clock,
+            soft_reconnect_task,
+            total=5.0,
+            step=0.01,
+            description="the abandoned gate to return",
+        )
+        await soft_reconnect_task
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
         assert radio.connection_identity is None
@@ -3681,13 +4424,16 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_delayed
                 await soft_reconnect_task
             except asyncio.CancelledError:
                 pass
-        await radio.disconnect()
+        await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
-async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_read_error() -> (
-    None
-):
+@pytest.mark.timeout(30)
+async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_read_error(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=False)
     radio = _gate_radio(link)
     radio._civ_get_timeout = 0.5
@@ -3704,11 +4450,24 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_re
 
     soft_reconnect_task = asyncio.create_task(radio.soft_reconnect())
     try:
-        await asyncio.wait_for(in_read.wait(), timeout=5.0)
-        await radio.disconnect()
+        await _elapse_until(
+            virtual_clock,
+            in_read.is_set,
+            total=5.0,
+            step=0.01,
+            description="the gate read to be entered",
+        )
+        await _disconnect_driven(radio, virtual_clock)
         gate.set()
+        await _drive_task(
+            virtual_clock,
+            soft_reconnect_task,
+            total=5.0,
+            step=0.01,
+            description="the failing gate to convert the error",
+        )
         with pytest.raises(ConnectionError) as exc_info:
-            await asyncio.wait_for(soft_reconnect_task, timeout=5.0)
+            await soft_reconnect_task
         assert isinstance(exc_info.value.__cause__, OSError)
 
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
@@ -3725,14 +4484,18 @@ async def test_owner_disconnect_during_soft_reconnect_identity_gate_with_late_re
                 await soft_reconnect_task
             except asyncio.CancelledError:
                 pass
-        await radio.disconnect()
+        await _disconnect_driven(radio, virtual_clock)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_startup_gate_releases_at_once_while_identity_is_no_response(
+    virtual_clock: VirtualClock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Behaviour 9: the web startup gate does not wait out the timeouts."""
+    # ``virtual_clock`` pins the loop to virtual time (so the 1.0 s bound
+    # below is virtual too); the gate itself must release with no advance.
     import logging
 
     path = FieldPath.global_("tx_state", "ptt")
@@ -3776,8 +4539,14 @@ async def test_startup_gate_releases_at_once_while_identity_is_no_response(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("reconnect", [False, True])
-async def test_retained_sdk_scope_resumes_after_late_serial_identity(reconnect):
+async def test_retained_sdk_scope_resumes_after_late_serial_identity(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    reconnect: bool,
+) -> None:
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _GateSerialLink(answer_identity=True, model_id=IC_7610_ADDR)
     radio = Icom7610SerialRadio(device="/dev/fake-scope", civ_link=link)
     radio._civ_min_interval = 0.001
@@ -3785,22 +4554,59 @@ async def test_retained_sdk_scope_resumes_after_late_serial_identity(reconnect):
     radio._SERIAL_IDENTITY_REREAD_BACKOFF_S = (0.05,)
     radio._SERIAL_IDENTITY_REREAD_STEADY_S = 0.05
     try:
-        await radio.connect()
-        await radio.enable_scope(policy="fast")
+        await _connect_driven(radio, virtual_clock)
+        # The scope lifecycle reaches the wire through the same paced
+        # request-tracker path, so it is driven like any send.
+        enable_task = asyncio.create_task(radio.enable_scope(policy="fast"))
+        await _drive_task(
+            virtual_clock,
+            enable_task,
+            total=5.0,
+            step=0.01,
+            description="the scope enable to settle",
+        )
+        await enable_task
         if not reconnect:
-            await radio.disconnect()
+            await _disconnect_driven(radio, virtual_clock)
         link.policy_answer = False
         link.scope_state[0x11] = False
         if reconnect:
             link.ready = link.healthy = False
-            await radio.soft_reconnect()
+            reconnect_task = asyncio.create_task(radio.soft_reconnect())
+            await _drive_task(
+                virtual_clock,
+                reconnect_task,
+                total=5.0,
+                step=0.01,
+                description="the soft_reconnect to hold on silence",
+            )
+            await reconnect_task
         else:
-            await radio.connect()
-        assert await await_until(
-            lambda: radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
+            await _connect_driven(radio, virtual_clock)
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE,
+            total=3.0,
+            step=0.01,
+            description="the identity hold to report no_response",
         )
+        assert radio.connection_identity.status is RadioIdentityStatus.NO_RESPONSE
         link.policy_answer = True
-        assert await await_until(lambda: radio.connected)
-        assert await await_until(lambda: link.scope_state[0x11])
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.connected,
+            total=3.0,
+            step=0.01,
+            description="the late answer to reconnect",
+        )
+        assert radio.connected
+        await _elapse_until(
+            virtual_clock,
+            lambda: link.scope_state[0x11],
+            total=3.0,
+            step=0.01,
+            description="the scope session to resume",
+        )
+        assert link.scope_state[0x11]
     finally:
-        await radio.disconnect()
+        await _disconnect_driven(radio, virtual_clock)

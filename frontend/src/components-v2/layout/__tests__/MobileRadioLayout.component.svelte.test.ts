@@ -464,7 +464,7 @@ describe('MobileRadioLayout structure', () => {
       freqRanges: [], modes: ['USB', 'LSB'], filters: ['FIL1', 'FIL2'], stateContractVersion: 1,
       providerGeneration: 1,
       receivers, vfoScheme: receivers === 2 ? 'main_sub' : 'single',
-      capabilities: ['dual_rx', 'filter_width', 'agc', 'nb', 'nr'],
+      capabilities: ['dual_rx', 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr'],
       agcModes: [0, 1, 2],
       agcLabels: { 0: 'OFF', 1: 'FAST', 2: 'SLOW' },
     } as unknown as Capabilities);
@@ -2030,7 +2030,7 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
   it('mounts the managed TOT control only through the TxPanel fallback', () => {
     // MOR-1245: the sheet's TxPanel also suppresses its inline MOD-input
     // warning — the shell's fixed overlay is the one banner on mobile.
-    expect(mobileLayoutSource).toContain('<TxPanel showManagedTotControl={true} suppressModInputTxWarning />');
+    expect(mobileLayoutSource).toMatch(/<TxPanel\s+showManagedTotControl=\{true\}\s+suppressModInputTxWarning\s+scalarHandles=\{instruments.txAuxScalars\}\s+finiteHandles=\{instruments.txAuxInstruments\}\s*\/>/);
     expect(mobileLayoutSource).not.toContain('import ManagedTotControl');
     expect(mobileLayoutSource).not.toContain('<ManagedTotControl');
   });

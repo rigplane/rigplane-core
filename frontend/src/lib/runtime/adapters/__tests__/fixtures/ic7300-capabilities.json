@@ -44,6 +44,7 @@
     "dial_lock",
     "filter_shape",
     "filter_width",
+    "filter_width_readback",
     "ip_plus",
     "meters",
     "monitor",

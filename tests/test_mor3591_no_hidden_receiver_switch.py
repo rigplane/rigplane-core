@@ -43,6 +43,7 @@ from rigplane.core.types import (
 )
 from rigplane.radio import IcomRadio
 from rigplane.runtime.callable_support import unselected_selector_is_sub
+from rigplane.testing.timing import VirtualClock, await_until
 
 from test_radio import MockTransport
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -650,6 +651,12 @@ def _commander_radio(
     from _helpers import observe_selected_receiver
 
     radio = IcomRadio("192.168.1.102", timeout=timeout, model=model)
+    # Selection-at-dispatch is orthogonal to the CI-V pacing gap: disable it
+    # so the queued command reaches check_current(pre_wire=True) on virtual
+    # time alone. Otherwise the wait_response=False write path parks on
+    # asyncio.sleep(remaining) — a positive timer the frozen loop never
+    # advances — and the test hangs on host scheduling (round-2 review P1).
+    radio._civ_min_interval = 0.0
     transport = MockTransport()
     radio._civ_transport = transport
     radio._ctrl_transport = transport
@@ -674,6 +681,7 @@ async def _queued_behind_a_selection_change(
     transport: MockTransport,
     operation: Callable[[IcomRadio], Awaitable[Any]],
     new_selection: int,
+    clock: VirtualClock,
 ) -> asyncio.Task[Any]:
     """Queue ``operation`` behind a raw in-flight read, then let the radio
     report ``new_selection`` before the queued command reaches the wire."""
@@ -681,17 +689,23 @@ async def _queued_behind_a_selection_change(
 
     # A raw 1C 00 read (no receiver admission) occupies the serialized send.
     blocker = asyncio.create_task(radio.send_civ(0x1C, 0x00))
-    async with asyncio.timeout(2):
-        while not transport.sent_packets:
-            await asyncio.sleep(0)
+    await await_until(
+        lambda: transport.sent_packets,
+        description="the blocking read reaching the wire",
+    )
     queued = asyncio.create_task(operation(radio))
-    await asyncio.sleep(0.01)
+    # Settle on virtual time so the queued command is admitted and parked
+    # behind the blocker before the selection changes, instead of sleeping
+    # out a real 10 ms.
+    await clock.elapse(0)
     assert not queued.done()
     _observe_selection(radio, new_selection)  # the radio reports the change
     transport.queue_response(
         wrap_civ_in_udp(build_civ_frame(CONTROLLER_ADDR, 0xA2, 0x1C, 0x00, b"\x00"))
     )
-    await asyncio.wait_for(blocker, 2)
+    # The answer was queued above, so the blocker completes deterministically:
+    # no timeout to raise.
+    await blocker
     return queued
 
 
@@ -700,6 +714,7 @@ class TestSelectionCheckedAtWireDispatch:
     queued plain command before it reaches the wire."""
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
         ("operation", "opcode"),
         [
@@ -710,16 +725,19 @@ class TestSelectionCheckedAtWireDispatch:
         ids=["set_freq", "set_vfo_slot", "set_af_level"],
     )
     async def test_queued_main_write_refused_when_sub_becomes_selected(
-        self, operation: Callable[[IcomRadio], Awaitable[Any]], opcode: int
+        self,
+        virtual_clock: VirtualClock,
+        operation: Callable[[IcomRadio], Awaitable[Any]],
+        opcode: int,
     ) -> None:
         radio, transport = _commander_radio("IC-9700")
         radio._civ_runtime.start_worker()
         try:
             write = await _queued_behind_a_selection_change(
-                radio, transport, operation, new_selection=1
+                radio, transport, operation, new_selection=1, clock=virtual_clock
             )
             with pytest.raises(ReceiverNotSelectedError):
-                await asyncio.wait_for(write, 2)
+                await write
         finally:
             await radio._civ_runtime.stop_worker()
             radio._connected = False
@@ -728,6 +746,7 @@ class TestSelectionCheckedAtWireDispatch:
         assert opcode not in [frame[0] for frame in sent[1:]]
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
         ("operation", "opcode"),
         [
@@ -741,6 +760,7 @@ class TestSelectionCheckedAtWireDispatch:
     )
     async def test_queued_selected_read_refused_when_selection_changes(
         self,
+        virtual_clock: VirtualClock,
         operation: Callable[[IcomRadio, int], Awaitable[Any]],
         opcode: int,
         receiver: int,
@@ -755,9 +775,10 @@ class TestSelectionCheckedAtWireDispatch:
                 transport,
                 lambda r: operation(r, receiver),
                 new_selection=new_selection,
+                clock=virtual_clock,
             )
             with pytest.raises(ReceiverNotSelectedError):
-                await asyncio.wait_for(read, 2)
+                await read
         finally:
             await radio._civ_runtime.stop_worker()
             radio._connected = False
@@ -789,7 +810,11 @@ class TestFailedSelectLeavesSelectionUnknown:
         assert wire.frames == []
 
     @pytest.mark.asyncio
-    async def test_cancelled_select(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_cancelled_select(self, virtual_clock: VirtualClock) -> None:
+        # The clock fixture owns loop time (paired with the timeout watchdog
+        # above); the select handoff is a same-loop event awaited below.
+        _ = virtual_clock
         radio, wire = _radio("IC-9700")
         _observe_selection(radio, 0)
         entered, never = asyncio.Event(), asyncio.Event()
@@ -801,7 +826,7 @@ class TestFailedSelectLeavesSelectionUnknown:
 
         wire.on_select = hang
         task = asyncio.create_task(radio.select_receiver(1))
-        await asyncio.wait_for(entered.wait(), 1)
+        await await_until(entered.is_set, description="the select reaching the wire")
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1192,11 +1217,20 @@ class TestSuccessfulSubWritesThroughPublicApi:
     _NEW_FREQ = 14_250_000
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("protocol", ["http", "ws"])
-    async def test_set_freq_sub_through_api(self, protocol: str) -> None:
+    async def test_set_freq_sub_through_api(
+        self, protocol: str, virtual_clock: VirtualClock
+    ) -> None:
         from test_web_split_writes import _request, _web_peer
 
-        async with _web_peer("IC-7610") as (web, peer, entries, executed, rigctld):
+        async with _web_peer("IC-7610", virtual_clock) as (
+            web,
+            peer,
+            entries,
+            executed,
+            rigctld,
+        ):
             radio = rigctld[0]
             main_before = peer.slots["A"]
             sub_before = peer.slots["B"]
@@ -1208,7 +1242,11 @@ class TestSuccessfulSubWritesThroughPublicApi:
             )
             assert status == (200 if protocol == "http" else None)
             assert result["ok"] is True
-            await asyncio.wait_for(executed.wait(), 2)
+            await await_until(
+                executed.is_set,
+                timeout=2,
+                description="command consumer to execute the SUB frequency write",
+            )
             assert len(entries) == 1
             # Final outcome on the fake radio: SUB moved, MAIN untouched.
             assert peer.slots["A"] == main_before
@@ -1234,12 +1272,21 @@ class TestSuccessfulSubWritesThroughPublicApi:
             assert not [r for r in peer.requests if r[0] == 0x07]
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("protocol", ["http", "ws"])
-    async def test_set_mode_sub_through_api(self, protocol: str) -> None:
+    async def test_set_mode_sub_through_api(
+        self, protocol: str, virtual_clock: VirtualClock
+    ) -> None:
         from test_web_split_writes import _request, _web_peer
         from rigplane.types import Mode
 
-        async with _web_peer("IC-7610") as (web, peer, entries, executed, rigctld):
+        async with _web_peer("IC-7610", virtual_clock) as (
+            web,
+            peer,
+            entries,
+            executed,
+            rigctld,
+        ):
             radio = rigctld[0]
             main_before = peer.slots["A"]
             freq_before, _mode_before, filt_before, data_before = peer.slots["B"]
@@ -1251,7 +1298,11 @@ class TestSuccessfulSubWritesThroughPublicApi:
             )
             assert status == (200 if protocol == "http" else None)
             assert result["ok"] is True
-            await asyncio.wait_for(executed.wait(), 2)
+            await await_until(
+                executed.is_set,
+                timeout=2,
+                description="command consumer to execute the SUB mode write",
+            )
             assert len(entries) == 1
             # Final outcome: SUB mode changed, freq/DATA/filter preserved,
             # MAIN untouched, selection never moved.

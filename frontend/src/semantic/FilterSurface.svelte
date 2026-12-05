@@ -117,7 +117,7 @@
   import type { PoliteControlAnnouncement } from '../primitives/control-feedback/control-feedback-presentation';
   import type { FilterFiniteLayout, FilterInstrumentHandles } from './filter-instruments';
   import type { RadioViewModel } from './radio-view-model';
-  import { disabledReasonText } from './disabled-reason';
+  import { disabledFieldReasonText } from './disabled-reason';
 
   interface Props {
     view: RadioViewModel;
@@ -169,6 +169,13 @@
   let modeFilter = $derived(view.modeFilter);
   let filterPassband = $derived(view.filterPassband);
   let fixedWidth = $derived(modeFilter?.activeFilterConfiguration?.fixed === true);
+  // MOR-5172 review round: the width WRITE gate — a REAL `set_filter_width`
+  // command (`filterWidthControlStructural`), never the read-side
+  // `filterWidth.availability.structural` (true for read-only radios like
+  // the G7250/X6200). The track and the double-click reset render only
+  // when the radio takes a width write; the value cell keeps showing the
+  // honest reading either way.
+  let widthWritable = $derived(modeFilter?.filterWidthControlStructural === true);
 
   /** MOR-2535: the width row's double-click reset target — the factory width
    *  the profile's mode-keyed filter configuration declares for the CURRENT
@@ -198,7 +205,14 @@
       max: modeFilter ? numberOf(modeFilter.filterWidthMax, 9999) : 9999,
       step: 50, defaultValue: filterWidthDefaultHz(), fineStepDivisor: 1,
     };
-    const enabled = field !== undefined && usable(field);
+    // MOR-5172 review round: the write-side `filter_width` tag (surfaced as
+    // `filterWidthControlStructural`) gates the write — `usable(field)`
+    // alone stays true on read-only radios with an observed width, which
+    // enabled the slider and dispatched writes the backend rejects. The
+    // scalar stays non-editable here, so keyboard/wheel/reset gestures
+    // refuse the same way the pointer track does.
+    const enabled = field !== undefined && usable(field)
+      && modeFilter?.filterWidthControlStructural === true;
     const request = (value: number) => onFilterWidthChange?.(value);
     if (filterWidthFeedback !== undefined) {
       return {
@@ -343,7 +357,11 @@
    *  the owner ruling that the target is the RADIO's own default, not a
    *  profile entry. */
   function resetWidthRow(): void {
-    if (fixedWidth) return;
+    // MOR-5172 review round: both reset paths are writes (the lease reset
+    // dispatches the factory default, `onWidthReset` dispatches
+    // `reset_filter_width`), so a radio without `filter_width` takes
+    // neither — the gesture is a no-op there, never a rejected command.
+    if (fixedWidth || modeFilter?.filterWidthControlStructural !== true) return;
     if (onWidthReset !== undefined) {
       onWidthReset();
       return;
@@ -385,7 +403,7 @@
     if (row === 'radio-default') return t('core.filter.width.reason.radioDefault');
     if (row === 'narrow') return t('core.filter.width.reason.narrow');
     if (row === 'not-reported') return t('core.filter.width.reason.notReported');
-    if (row === 'not-observed') return disabledReasonText({ structural: true, operational: false });
+    if (row === 'not-observed') return disabledFieldReasonText(modeFilter?.filterWidth);
     return undefined;
   }
 
@@ -650,15 +668,16 @@
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <span
             class="filter-level-name"
-            title={!fixedWidth && (onWidthReset !== undefined || filterWidthDefaultHz() !== null) ? t('core.filter.width.resetHint') : undefined}
+            title={!fixedWidth && widthWritable && (onWidthReset !== undefined || filterWidthDefaultHz() !== null) ? t('core.filter.width.resetHint') : undefined}
             ondblclick={resetWidthRow}
           >Width</span>
-          {#if !fixedWidth}
+          {#if !fixedWidth && widthWritable}
             <input
               type="range"
               {...feedbackIntegratedRange}
               min={numberOf(modeFilter.filterWidthMin, 50)} max={numberOf(modeFilter.filterWidthMax, 9999)} step={50}
               value={filterWidthView.displayed ?? numberOf(modeFilter.filterWidth, 0)}
+              title={widthReason}
               disabled={!filterWidthView.editable}
               data-command-phase={filterWidthView.phase ?? undefined}
               aria-busy={filterWidthView.evidence === 'command-feedback'
@@ -703,6 +722,8 @@
             id={`${pendingFilterId}-${field}-input`} type="range" {min} {max} {step}
             {...feedbackIntegratedRange}
             value={row.view.draft ?? pendingTarget ?? numberOf(filterPassband[field], min)}
+            title={display?.state === 'stale' && !filterPassband[field].availability.message?.trim()
+              ? undefined : disabledFieldReasonText(filterPassband[field])}
             disabled={!row.view.editable}
             data-command-phase={row.view.phase ?? undefined}
             aria-busy={row.view.busy}
@@ -736,6 +757,7 @@
           aria-pressed={narrowBehavior.confirmed}
           data-pending-status={pendingNarrow !== null ? 'pending' : 'confirmed'}
           aria-describedby={pendingNarrow !== null ? narrowPendingId : undefined}
+          title={disabledFieldReasonText(filterPassband.narrow)}
           disabled={!narrowBehavior.available}
           onclick={() => narrowBehavior.invoke()}
         >NARROW</button>

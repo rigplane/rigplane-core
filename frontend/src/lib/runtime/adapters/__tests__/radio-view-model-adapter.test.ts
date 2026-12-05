@@ -18,6 +18,7 @@ import { fixtureById } from '../../../../../fixtures/catalog';
 import { describe, expect, it } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { FieldStatus, ServerState } from '$lib/types/state';
+import { getLocale, setLocale } from '$lib/i18n';
 import {
   validateRadioViewModel, type RadioViewModel,
 } from '../../../../semantic/radio-view-model';
@@ -37,6 +38,7 @@ import { editState } from '../../../transport/__tests__/support/state-edit';
 import { PROFILES } from './conformance/profiles';
 import { FTX1_STATE_FULLY_UNOBSERVED } from './fixtures/ftx1-profile';
 import strictProjectionGolden from './fixtures/strict-projection.golden.json';
+import stateWireGoldens from '../../../transport/__tests__/fixtures/state-wire-goldens.json';
 
 const DUAL = ['scope', 'audio', 'tx', 'dual_rx'];
 const SINGLE = ['scope', 'audio', 'tx'];
@@ -101,6 +103,38 @@ function observedState(overrides: Partial<ServerState> = {}): ServerState {
 const unobservedState = (): ServerState => ({
   ...observedState(), fieldStatus: {},
 } as ServerState);
+
+describe('MOR-4829 producer explanations', () => {
+  it('carries the exact FTX-1 refusal through the validated model and removes it on recovery', () => {
+    const golden = stateWireGoldens['FTX-1'];
+    const project = (state: unknown) => validateRadioViewModel(toRadioViewModel(
+      state as ServerState, golden.micGainCapabilities as unknown as Capabilities,
+    ));
+    const refused = project(golden.micGainRefused.data);
+    expect(refused.txAux!.micGain.availability).toEqual({ structural: true, operational: false,
+      message: golden.refusedMicGainFieldStatus.message });
+    expect(refused.txAux!.rfPower.availability.message).toBeUndefined();
+    const recovered = project(golden.micGainRecovered.data);
+    expect(recovered.txAux!.micGain.availability.operational).toBe(true);
+    expect(recovered.txAux!.micGain.availability.message).toBeUndefined();
+  });
+
+  it.each(Object.entries(PROFILES))('keeps %s receiver reasons scoped to their existing public paths', (_id, profile) => {
+    const state = structuredClone(profile.state);
+    state.active = 'MAIN';
+    const message = 'The provider refused this receiver noise reduction reading.';
+    state.fieldStatus = { ...state.fieldStatus,
+      'main.nr': { storePath: 'receiver.MAIN.dsp.nr', observed: false, freshness: 'unknown',
+        availability: 'unavailable', message },
+    };
+    const view = toRadioViewModel(state, profile.caps)!;
+    expect(view.dsp!.nrActive.availability.message).toBe(message);
+    expect(view.dsp!.nbActive.availability.message).toBeUndefined();
+    expect(view.receiverIndicators?.find(rx => rx.receiver === 'MAIN')?.nrActive.availability.message).toBe(message);
+    expect(view.receiverIndicators?.find(rx => rx.receiver === 'SUB')?.nrActive.availability.message).toBeUndefined();
+    expect(toRadioViewModel({ ...state, active: 'SUB' }, profile.caps)!.dsp!.nrActive.availability.message).toBeUndefined();
+  });
+});
 
 describe('qualified VFO display observations', () => {
   it.each(['topology-2-main-sub', 'topology-1-single', 'topology-2-ab-shared',
@@ -283,7 +317,7 @@ const INDICATOR_CAPS = caps({
   agcModes: [0, 2],
   agcLabels: { '2': 'SLOW' },
   capabilities: [
-    ...DUAL, 'filter_width', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
+    ...DUAL, 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
     'attenuator_main', 'preamp_main', 'attenuator_sub', 'preamp_sub',
     'rf_gain', 'digisel', 'ip_plus',
   ],
@@ -324,6 +358,43 @@ function indicatorState(overrides: Partial<ServerState> = {}): ServerState {
 }
 
 describe('receiver indicators are structural-receiver addressed (MOR-2299 slice 1)', () => {
+  it('withholds notch mode when toggle values lack readback evidence', () => {
+    const state = indicatorState();
+    const fieldStatus = { ...state.fieldStatus };
+    delete fieldStatus['main.autoNotch'];
+    const view = model(indicatorState({
+      main: { ...state.main!, autoNotch: true, manualNotch: false },
+      fieldStatus,
+    }), INDICATOR_CAPS);
+    expect(view.dsp?.notchMode.reading).toEqual({ status: 'unknown' });
+  });
+
+  it.each([
+    ['en-US', 'Not available in FM on this radio'],
+    ['ru-RU', 'В режиме FM на этом радио недоступно'],
+    ['ja-JP', 'このトランシーバーのFMモードでは使用できません'],
+  ] as const)('keeps notch disabled and localizes its mode condition in %s', (locale, message) => {
+    const previousLocale = getLocale();
+    try {
+      setLocale(locale);
+      const state = indicatorState();
+      const status: FieldStatus = {
+        ...fresh, observed: false, availability: 'unavailable', freshness: 'unknown',
+        unavailableMode: 'FM', message: 'Control is unavailable in FM mode.',
+      };
+      const view = model(indicatorState({
+        main: { ...state.main!, autoNotch: true, manualNotch: false },
+        fieldStatus: { ...state.fieldStatus, 'main.autoNotch': status, 'main.manualNotch': status },
+      }), INDICATOR_CAPS);
+      expect(view.dsp?.notchMode).toEqual({
+        availability: { structural: true, operational: false, message },
+        reading: { status: 'unknown' },
+      });
+    } finally {
+      setLocale(previousLocale);
+    }
+  });
+
   it.each([
     ['1/single', ['MAIN']],
     ['1/ab', ['MAIN']],
@@ -481,7 +552,7 @@ describe('receiver indicators are structural-receiver addressed (MOR-2299 slice 
       agcModes: [0, 2],
       agcLabels: { '2': 'SLOW' },
       capabilities: [
-        ...DUAL, 'filter_width', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
+        ...DUAL, 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
       ],
     });
 
@@ -1553,7 +1624,7 @@ describe('MOR-3630 FM-refused controls are not offered (pinning)', () => {
       pbt_inner: { raw_min: 0, raw_max: 255, raw_center: 128, display_min: -1200, display_max: 1200 },
     },
   });
-  const DSP_TAGS = ['notch', 'agc', 'filter_width', 'pbt', 'filter_shape'];
+  const DSP_TAGS = ['notch', 'agc', 'filter_width', 'filter_width_readback', 'pbt', 'filter_shape'];
   function fmState(mode: 'FM' | 'USB', leaves: Record<string, FieldStatus>): ServerState {
     const state = observedState();
     state.main!.mode = mode;
@@ -1621,7 +1692,7 @@ describe('MOR-2374 shared DATA and filter configuration', () => {
     segments: [{ hzMin: 50, hzMax: 500, stepHz: 50, indexMin: 0 }], table: [50, 100, 500],
   };
   const dataCaps = (extra: Partial<Capabilities> = {}) => caps({
-    capabilities: [...DUAL, 'data_mode', 'filter_width'],
+    capabilities: [...DUAL, 'data_mode', 'filter_width', 'filter_width_readback'],
     modes: ['USB'], filters: ['FIL1', 'FIL2'],
     dataModeCount: 3, filterConfig: { USB: config }, ...extra,
   });
@@ -1682,7 +1753,7 @@ describe('MOR-2374 shared DATA and filter configuration', () => {
     expect(toRadioViewModel(state(), dataCaps({ dataModeLabels: undefined }))!.filterPassband!.dataModeChoices)
       .toEqual([0, 1, 2, 3].map(value => ({ value, label: null })));
     const fp = toRadioViewModel(state(), dataCaps({
-      capabilities: [...DUAL, 'filter_width'],
+      capabilities: [...DUAL, 'filter_width', 'filter_width_readback'],
     }))!.filterPassband!;
     expect(fp.dataModeChoices).toEqual([]);
     expect(fp.dataMode.availability.structural).toBe(false);

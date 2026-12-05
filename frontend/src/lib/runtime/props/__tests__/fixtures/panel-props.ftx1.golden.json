@@ -86,6 +86,7 @@
     "currentFilter": null,
     "filterShape": null,
     "hasFilterShape": false,
+    "hasFilterWidth": true,
     "filterLabels": [],
     "filterWidth": 3000,
     "filterWidthState": null,

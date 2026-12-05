@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from typing import Callable
 
 import numpy as np
@@ -11,6 +10,7 @@ import pytest
 
 from rigplane.scope import ScopeFrame
 from rigplane.sdr import FakeIqSource, IqBlock, IqScopeSink, IqSource, IqSourceFacts
+from rigplane.testing.timing import wait_until
 
 
 def _pump_blocks(**kwargs: object) -> list[IqBlock]:
@@ -126,6 +126,30 @@ def test_block_metadata_and_setters() -> None:
     assert blocks[1].timestamp_s >= blocks[0].timestamp_s
 
 
+def test_slaved_source_with_unknown_center_suppresses_blocks() -> None:
+    facts = IqSourceFacts("slaved", center_offset_hz=8_000)
+    blocks: list[IqBlock] = []
+    source = FakeIqSource(facts=facts, block_size=32, seed=11)
+    source.on_block(blocks.append)
+    source.open()
+
+    # Centre 0 on a slaved source means "frequency unknown" (the
+    # controller records it via set_center_freq(0)); no block may be
+    # published with the bogus 0 Hz centre.
+    source.pump(2)
+    assert blocks == []
+
+    source.set_center_freq(14_082_000)
+    source.pump(2)
+    assert [block.center_freq_hz for block in blocks] == [14_082_000, 14_082_000]
+
+    source.set_center_freq(0)
+    source.pump(1)
+    assert len(blocks) == 2
+
+    source.close()
+
+
 def test_tone_at_configured_offset_is_fft_peak() -> None:
     blocks = _pump_blocks(
         sample_rate_hz=48_000,
@@ -231,15 +255,12 @@ def test_fake_source_can_drive_a_sink() -> None:
 def test_background_thread_delivers_on_reader_thread() -> None:
     blocks: list[IqBlock] = []
     delivery_threads: list[threading.Thread] = []
-    got_three = threading.Event()
     lock = threading.Lock()
 
     def collector(block: IqBlock) -> None:
         with lock:
             blocks.append(block)
             delivery_threads.append(threading.current_thread())
-            if len(blocks) >= 3:
-                got_three.set()
 
     source = FakeIqSource(
         center_freq_hz=14_074_000,
@@ -252,7 +273,10 @@ def test_background_thread_delivers_on_reader_thread() -> None:
     source.open()
 
     try:
-        assert got_three.wait(timeout=5.0), "background reader delivered no blocks"
+        wait_until(
+            lambda: len(blocks) >= 3,
+            description="background reader delivered blocks",
+        )
     finally:
         source.close()
 
@@ -260,7 +284,11 @@ def test_background_thread_delivers_on_reader_thread() -> None:
     assert all(thread is not threading.main_thread() for thread in delivery_threads)
 
     with lock:
+        reader = delivery_threads[0]
         count_after_close = len(blocks)
-    time.sleep(0.02)
+    # close() joins the reader thread, so the count above is final: a
+    # terminated reader cannot deliver further blocks.
+    assert count_after_close >= 3
+    assert not reader.is_alive()
     with lock:
         assert len(blocks) == count_after_close

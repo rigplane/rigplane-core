@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -78,6 +79,16 @@ class ManagedTxCompositionPort(Protocol):
     async def transport_ready(self, identity: object) -> None: ...
 
     async def transport_unavailable(self, identity: object) -> None: ...
+
+    async def release_command_path(
+        self, identity: object, timeout: float, *, eligible: bool
+    ) -> None: ...
+
+    @property
+    def command_path_identity(self) -> object | None: ...
+
+    @property
+    def retiring_command_path(self) -> object | None: ...
 
     def validate_state_store(
         self, store: StateStore, *, transport_pending: bool = False
@@ -154,6 +165,7 @@ class ManagedTxComposition:
         self._unsubscribe: Callable[[], None] | None = None
         self._observation_generation: int | None = None
         self._live_transport_identity: object | None = None
+        self._retirement_deadline: tuple[object, float] | None = None
         self._stale_transport_identities: list[object] = []
         self._active_provider: _ProviderEvent | None = None
         self._events: dict[int, _ProviderEvent] = {}
@@ -171,6 +183,16 @@ class ManagedTxComposition:
     @property
     def local_tx_work_runner(self) -> LocalTxWorkRunner:
         return self._local_tx_work_runner
+
+    @property
+    def command_path_identity(self) -> object | None:
+        return self._live_transport_identity
+
+    @property
+    def retiring_command_path(self) -> object | None:
+        return (
+            self._live_transport_identity if self._authority.provider_retiring else None
+        )
 
     @property
     def legacy_supervisor(self) -> ManagedTxSupervisor:
@@ -237,15 +259,66 @@ class ManagedTxComposition:
         async with self._transition_lock:
             if self._shutdown_task is not None:
                 return
-            if self._live_transport_identity is not identity:
-                return
-            if self._active_provider is not None:
-                submission = await self._authority.submit_force_off()
-                await submission.wait_settlement()
-            self._stale_transport_identities.append(identity)
-            self._live_transport_identity = None
-            self._poison_active()
-            await self._join_transition_locked()
+            await self._release_transport_locked(identity)
+
+    async def _release_transport_locked(self, identity: object) -> None:
+        if self._live_transport_identity is not identity:
+            return
+        if self._active_provider is not None:
+            submission = await self._authority.submit_force_off()
+            await submission.wait_settlement()
+        self._stale_transport_identities.append(identity)
+        self._live_transport_identity = None
+        self._poison_active()
+        await self._join_transition_locked()
+
+    async def release_command_path(
+        self, identity: object, timeout: float, *, eligible: bool
+    ) -> None:
+        if identity is None or self._live_transport_identity is not identity:
+            if (
+                self._live_transport_identity is None
+                and self._authority.snapshot_nowait().state.release_required
+            ):
+                self._authority.note_unconfirmed_retirement()
+            return
+        self._authority.fence_provider_retirement()
+        loop = asyncio.get_running_loop()
+        retirement = self._retirement_deadline
+        if retirement is None or retirement[0] is not identity:
+            retirement = (identity, loop.time() + timeout)
+            self._retirement_deadline = retirement
+
+        async def release() -> None:
+            async with self._transition_lock:
+                shutdown = self._shutdown_task
+                if shutdown is None:
+                    await self._release_transport_locked(identity)
+                    return
+            await asyncio.shield(shutdown)
+
+        try:
+            remaining = retirement[1] - loop.time()
+            if eligible and remaining > 0:
+                await asyncio.wait_for(release(), remaining)
+        except Exception:
+            logger.warning("managed TX command-path retirement failed", exc_info=True)
+        finally:
+            if (
+                self._shutdown_task is None
+                and self._live_transport_identity is identity
+            ):
+                self._stale_transport_identities.append(identity)
+                self._live_transport_identity = None
+                try:
+                    self._poison_active()
+                except Exception:
+                    logger.warning(
+                        "managed TX provider retirement failed", exc_info=True
+                    )
+            if self._authority.snapshot_nowait().state.release_required:
+                self._authority.note_unconfirmed_retirement()
+                logger.warning("unkey unconfirmed; the radio may still be transmitting")
 
     def validate_state_store(
         self, store: StateStore, *, transport_pending: bool = False
@@ -607,6 +680,31 @@ class ManagedTxComposition:
             unsubscribe, self._unsubscribe = self._unsubscribe, None
             if unsubscribe is not None:
                 unsubscribe()
+
+
+@asynccontextmanager
+async def release_managed_tx_before_retirement(
+    radio: object, identity: object = None, *, eligible: bool
+) -> AsyncIterator[None]:
+    composition = getattr(radio, "_managed_tx_composition", None)
+    if identity is None:
+        identity = getattr(composition, "command_path_identity", None)
+    release_command_path = getattr(composition, "release_command_path", None)
+    from rigplane.runtime.radio import _MANAGED_TX_TEARDOWN_TIMEOUT_S
+
+    cancelled = None
+    try:
+        if callable(release_command_path):
+            await release_command_path(
+                identity, _MANAGED_TX_TEARDOWN_TIMEOUT_S, eligible=eligible
+            )
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+    try:
+        yield
+    finally:
+        if cancelled is not None:
+            raise cancelled
 
 
 def install_managed_tx_composition(

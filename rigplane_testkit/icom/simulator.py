@@ -219,6 +219,7 @@ _CONTROLLER_ADDR = 0xE0
 # CI-V command codes
 _CIV_PREAMBLE = b"\xfe\xfe"
 _CIV_TERM = b"\xfd"
+_CMD_FREQ_TRANSCEIVE = 0x00
 _CMD_FREQ_GET = 0x03
 _CMD_FREQ_SET = 0x05
 _CMD_MODE_GET = 0x04
@@ -467,10 +468,11 @@ class MockIcomRadio(AudioPortMixin):
             GET answers the current state, and any other ``1C 00`` payload
             still NAKs.
         ptt_on_session_loss: what the simulated radio does with an active
-            PTT at every session end. ``"release"`` unkeys at that moment;
-            ``"hold"`` keeps PTT on until a client unkeys. The real IC-7610
-            behaviour is UNRECORDED (TX is never actuated on the bench),
-            so tests that depend on it cover both values
+            PTT when a LAN session ends while the radio stays powered on.
+            ``"release"`` unkeys at session end. ``"hold"`` leaves PTT on.
+            A power cycle always unkeys. The real IC-7610 session-loss
+            behaviour is UNRECORDED (TX is never actuated on the bench), so
+            tests that depend on it cover both values
             (``tests/integration/test_tx_under_fault_matrix.py``).
         recorded_answers: optional
             :class:`~rigplane_testkit.icom.replay.RecordedAnswerTable`
@@ -520,6 +522,12 @@ class MockIcomRadio(AudioPortMixin):
             :meth:`_civ_gap_send_round`, and the silent-client repeat in
             :meth:`_civ_gap_loop`). Default ``time.monotonic``; tests pass
             a hand-advanced clock to pin the round rate without wall time.
+            The repeat loop's own tick timer is the event loop's
+            (``asyncio.sleep``), so a test that also lets the loop repeat
+            installs the same clock as the loop's ``loop.time``
+            (``VirtualClock`` from :mod:`rigplane.testing.timing`); a round
+            is due when the clock passes ``last_round_at + spacing``
+            (:meth:`_civ_round_due`).
         dual_receiver: opt-in native MAIN/SUB receiver select (default
             False: ``07 D0``/``D1`` fall through to ``recorded_answers`` or
             the final NAK and no selection state is kept; ``07 D2`` still
@@ -863,7 +871,7 @@ class MockIcomRadio(AudioPortMixin):
         self._ptt_on_session_loss: Literal["hold", "release"] = ptt_on_session_loss
         self._ptt_state: bool = False
         # Every simulated PTT state change as (monotonic time, new state):
-        # wire SETs and the ptt_on_session_loss="release" unkey at session
+        # wire SETs, power-off and ptt_on_session_loss="release" at session
         # end. Wire SETs are additionally recorded in ``ptt_set_writes`` as
         # (monotonic time, on).
         self.ptt_transitions: list[tuple[float, bool]] = []
@@ -1018,7 +1026,8 @@ class MockIcomRadio(AudioPortMixin):
         self._civ_gap_task: asyncio.Task[None] | None = None
         # The retransmit-request pacing reads only this clock; every other
         # ``time.monotonic`` use in the simulator keeps the wall clock, so
-        # the default is behaviour-identical to a hardcoded call.
+        # the default is behaviour-identical to a hardcoded call. The repeat
+        # loop's tick timer itself is the event loop's own (``asyncio.sleep``).
         self.clock: Callable[[], float] = clock if clock is not None else time.monotonic
         # Counters / observability for simulator-fidelity tests
         self.busy_rejects: int = 0  # number of 0xFFFFFFFF rejects sent
@@ -1292,6 +1301,7 @@ class MockIcomRadio(AudioPortMixin):
     ) -> None:
         """Schedule a simulated radio reboot.
 
+        Power-off always releases simulated PTT in both session-loss modes.
         At ``at`` seconds from now the radio "powers off" for ``down_for``
         seconds: it answers nothing on either port, forgets the held session
         (``free_session`` path), drops the CI-V owner, rotates its token and
@@ -1375,6 +1385,8 @@ class MockIcomRadio(AudioPortMixin):
                 )
         else:
             self._begin_dark(down_for, busy_for)
+        if self._stateful_ptt:
+            self._set_simulated_ptt(False, wire_set=False)
         self._release_session("reboot")
         self._civ_owner_addr = None
         self._civ_owner_id = 0
@@ -2466,9 +2478,7 @@ class MockIcomRadio(AudioPortMixin):
                 # (recorded rounds never come closer than 77 ms; row 143
                 # @1.005 draws no round 3 ms after one). The 0.1 s loop
                 # stays as the fallback for a silent client.
-                now = self.clock()
-                last = tracker.last_round_at
-                if last is None or now - last >= _CIV_GAP_ROUND_MIN_SPACING_S:
+                if self._civ_round_due(tracker, _CIV_GAP_ROUND_MIN_SPACING_S):
                     self._civ_gap_send_round(tracker, proto)
             else:
                 # The last missing number arrived ahead of the expected
@@ -2531,6 +2541,25 @@ class MockIcomRadio(AudioPortMixin):
             off += 4
         return bytes(pkt)
 
+    def _civ_round_due(self, tracker: _CivGapState, spacing: float) -> bool:
+        """Whether the tracker's last round is at least ``spacing`` old.
+
+        Judged against the deadline ``last_round_at + spacing`` on the pacing
+        clock (:attr:`clock`), never through the difference
+        ``now - last_round_at``. A repeat tick of :meth:`_civ_gap_loop` fires
+        once the event loop's own time reaches the deadline its timer
+        computed (``loop.time() + spacing``, this same float expression). On
+        a virtual loop ``now`` is exactly that deadline, and the difference
+        taken there rounds below ``spacing`` for whole binades of clock
+        offsets (every uptime of ``2**18..2**20`` and ``2**22..2**24``
+        seconds): the tick after every round then read "not 0.1 s yet" and
+        the loop fell to one round per 0.2 s (MOR-5231). The wall clock
+        never lands on the boundary (a tick fires microseconds late), which
+        is why only the virtual clock showed it.
+        """
+        last = tracker.last_round_at
+        return last is None or self.clock() >= last + spacing
+
     def _civ_gap_send_round(
         self, tracker: _CivGapState, proto: _MockProtocol | None
     ) -> None:
@@ -2557,6 +2586,10 @@ class MockIcomRadio(AudioPortMixin):
 
         A fallback for a silent client: a round goes out only when the
         previous round (packet-triggered or not) is at least 0.1 s old.
+        The tick is a timer on the event loop's own time (``asyncio.sleep``)
+        and the round decision reads the pacing clock (:attr:`clock`)
+        against a deadline (:meth:`_civ_round_due`), the same expression
+        the timer computed: on a virtual loop both are one clock.
         An inherited tracker whose client sent nothing past the inherited
         frontier yet stays silent (MOR-3418 fix1, recorded w50 a).
         Each tick is also the pacing window of an inherited tracker: its
@@ -2593,11 +2626,10 @@ class MockIcomRadio(AudioPortMixin):
                             for num in list(counts):
                                 if num not in tracker.missing:
                                     del counts[num]
-                    if tracker.missing:
-                        now = self.clock()
-                        last = tracker.last_round_at
-                        if last is None or now - last >= _CIV_GAP_RETRANSMIT_PERIOD_S:
-                            self._civ_gap_send_round(tracker, proto)
+                    if tracker.missing and self._civ_round_due(
+                        tracker, _CIV_GAP_RETRANSMIT_PERIOD_S
+                    ):
+                        self._civ_gap_send_round(tracker, proto)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2631,7 +2663,7 @@ class MockIcomRadio(AudioPortMixin):
                 civ = self._civ_frame(
                     to=0x00,
                     frm=self._radio_addr,
-                    cmd=_CMD_FREQ_GET,
+                    cmd=_CMD_FREQ_TRANSCEIVE,
                     data=bcd_encode(self._frequency),
                 )
                 pkt = self._wrap_civ(civ, self._civ_owner_id)

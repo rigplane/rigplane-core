@@ -4,6 +4,8 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
+from rigplane.startup_abort import StartupAbortReason, startup_abort_reason_token
+
 if TYPE_CHECKING:
     from rigplane.radio_protocol import Radio
 
@@ -38,18 +40,21 @@ def _format_error(
     ready: bool,
     control_connected: bool | None,
     timeout: float | None = None,
+    reason: StartupAbortReason,
 ) -> str:
     details = [f"connected={connected}", f"radio_ready={ready}"]
     if control_connected is not None:
         details.append(f"control_connected={control_connected}")
+    token = startup_abort_reason_token(reason)
     if timeout is None:
         return (
             f"{component} aborted: radio is not ready "
-            f"({', '.join(details)}). Refusing to start a half-working server."
+            f"({', '.join(details)}){token}. Refusing to start a half-working server."
         )
     return (
         f"{component} aborted: radio is not fully ready after "
-        f"{timeout:.1f}s ({', '.join(details)}). Refusing to start a half-working server."
+        f"{timeout:.1f}s ({', '.join(details)}){token}"
+        ". Refusing to start a half-working server."
     )
 
 
@@ -73,6 +78,7 @@ def assert_radio_startup_ready(
             connected=connected,
             ready=ready,
             control_connected=control_connected,
+            reason=StartupAbortReason.RADIO_NOT_READY,
         )
     )
 
@@ -105,5 +111,6 @@ async def wait_for_radio_startup_ready(
             ready=ready,
             control_connected=control_connected,
             timeout=timeout,
+            reason=StartupAbortReason.RADIO_NOT_FULLY_READY,
         )
     )

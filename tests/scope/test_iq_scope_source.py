@@ -1,11 +1,11 @@
 import asyncio
-import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from rigplane.sdr import FakeIqSource
+from rigplane.sdr import FakeIqSource, scope_source
 from rigplane.sdr.controller import SdrScopeController, TX_HOLD_S
 from rigplane.sdr.scope_source import IqFftSource
 from rigplane.sdr.types import SdrConfig
@@ -61,6 +61,8 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
         provider.pump(1)
         source.producer.process_pending()
         assert frames[-1].coverage == Coverage(22_064_000, 22_112_000)
+        assert frames[-1].db_floor < 0
+        assert frames[-1].db_per_pixel is not None and frames[-1].db_per_pixel > 0
         assert (
             abs(np.argmax(np.frombuffer(frames[-1].pixels, dtype=np.uint8)) - peak) <= 1
         )
@@ -98,10 +100,7 @@ async def test_controller_initial_tx_freeze_releases_after_hold(virtual_clock):
 # inside time() + _clock_resolution). Production clamps the retry to at
 # least the monotonic resolution so a retry scheduled from an early
 # callback clears that window instead of spinning. Both sides are pinned
-# to a fixed 10 ms here, so the early fire is deterministic and
-# millisecond-scale, independent of host ulps. Starts stay within the
-# magnitudes where a 0.3 s hold is representable (at 2**24 its ulp is
-# 2 s and the controller deadline itself collapses).
+# to a fixed 10 ms here so the early fire is independent of host resolution.
 EARLY_FIRE_RESOLUTION_S = 0.01
 
 
@@ -111,43 +110,37 @@ async def test_early_tx_deadline_callback_waits_without_spinning(
     monkeypatch, clock_offset, start
 ):
     loop = asyncio.get_running_loop()
-    monkeypatch.setattr(loop, "_clock_resolution", EARLY_FIRE_RESOLUTION_S)
-    real_get_clock_info = time.get_clock_info
-
-    def _fixed_monotonic_resolution(name):
-        info = real_get_clock_info(name)
-        if name == "monotonic":
-            return SimpleNamespace(
-                implementation=info.implementation,
-                monotonic=info.monotonic,
-                adjustable=info.adjustable,
-                resolution=EARLY_FIRE_RESOLUTION_S,
-            )
-        return info
-
-    monkeypatch.setattr(time, "get_clock_info", _fixed_monotonic_resolution)
+    clock_info = SimpleNamespace(resolution=EARLY_FIRE_RESOLUTION_S)
+    monkeypatch.setattr(
+        scope_source, "time", SimpleNamespace(get_clock_info=lambda _name: clock_info)
+    )
     clock = VirtualClock(start=start)
     clock.install(loop)
     try:
+        # install() sets its own resolution; uninstall() restores the host's.
+        loop._clock_resolution = EARLY_FIRE_RESOLUTION_S  # type: ignore[attr-defined]
         provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48000)
         source = controlled_source(
             provider, clock, tx_active=True, clock_offset=clock_offset
         )
+        tick = Mock(wraps=source._tick_controller)
+        monkeypatch.setattr(source, "_tick_controller", tick)
         await source.start()
         try:
             source.on_radio_state(None, False)
-            # Park the hold ~4 ms out, inside the 10 ms early-fire window.
+            # Jump (firing no timers) to 4 ms before the hold ends, then
+            # settle so the real loop callback runs: the deadline timer sits
+            # inside the 10 ms early-fire window, so it fires exactly once
+            # here and must leave a retry pending. No sleep, no looser
+            # bound — the margins are unchanged.
             clock.advance(TX_HOLD_S - 0.004)
-            # The deadline timer fires before the hold is over; the early
-            # callback must not release the freeze.
             await clock.elapse(0)
+            tick.assert_called_once_with()
             assert source.tx_frozen
-            # It must leave a retry pending that clears the window, or the
-            # callback spins on the frozen clock.
             assert source._timer is not None
-            assert source._timer.when() >= loop.time() + EARLY_FIRE_RESOLUTION_S
             # The retry itself releases the freeze once the hold is over.
             await clock.elapse(0.02)
+            assert tick.call_count == 2
             assert not source.tx_frozen
             assert source._timer is None
         finally:

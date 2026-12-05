@@ -18,9 +18,13 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# records host and argv of every --run; the reply comes from FAKE_REPLY
+# Records host routing and argv of every --run, then replies with FAKE_REPLY.
 FAKE_MINI_TEST = """#!/usr/bin/env bash
-{ echo "host=$MINI_HOST"; echo "argv=$*"; } >> "$FAKE_LOG/mini-test"
+{
+    echo "host=$MINI_HOST"
+    echo "exclude=${MINI_TEST_AUTO_EXCLUDE:-}"
+    echo "argv=$*"
+} >> "$FAKE_LOG/mini-test"
 printf '%s' "$5" > "$FAKE_LOG/remote-script"
 [ -z "${FAKE_REPLY:-}" ] || echo "$FAKE_REPLY"
 exit "${FAKE_MINI_RC:-0}"
@@ -95,6 +99,7 @@ def sandbox(tmp_path: Path) -> tuple[Path, dict[str, str]]:
             k: v
             for k, v in os.environ.items()
             if not k.startswith(("FAKE_", "LOCAL_CI"))
+            and k not in {"PRE_PUSH_HOST", "MINI_TEST_AUTO_EXCLUDE"}
         },
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAKE_LOG": str(log),
@@ -148,16 +153,15 @@ def _change(repo: Path, rel: str) -> None:
 # ---- orchestration on the laptop: where it runs and what the exit code means -------------------
 
 
-def test_the_orchestrator_runs_the_host_steps_on_the_mac_mini_with_the_merge_base(
-    sandbox,
-) -> None:
+def test_the_orchestrator_uses_auto_and_passes_the_merge_base(sandbox) -> None:
     repo, env = sandbox
     _change(repo, "src/rigplane/audio/bridge.py")
     result = _run(repo, env, "--pre-push", "--base", "origin/main")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OVERALL: PASS" in result.stdout
     log = (Path(env["FAKE_LOG"]) / "mini-test").read_text(encoding="utf-8")
-    assert "host=moroz@192.168.55.152" in log
+    assert "host=auto" in log.splitlines()
+    assert "exclude=moroz@192.168.55.152" in log.splitlines()
     assert "argv=--run -- bash -c" in log
     mb = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"],
@@ -176,6 +180,27 @@ def test_the_test_host_can_be_overridden(sandbox) -> None:
     _change(repo, "src/rigplane/audio/bridge.py")
     _run(repo, {**env, "PRE_PUSH_HOST": "moroz@nsu-ci"}, "--pre-push")
     assert "host=moroz@nsu-ci" in (Path(env["FAKE_LOG"]) / "mini-test").read_text()
+
+
+def test_the_bench_host_requires_an_explicit_override(sandbox) -> None:
+    repo, env = sandbox
+    bench = "moroz@192.168.55.152"
+    caller_excludes = "moroz@ci-one moroz@ci-two"
+    env["MINI_TEST_AUTO_EXCLUDE"] = caller_excludes
+    log_path = Path(env["FAKE_LOG"]) / "mini-test"
+
+    _run(repo, env, "--pre-push")
+    log = log_path.read_text(encoding="utf-8").splitlines()
+    assert f"host={bench}" not in log
+    assert "host=auto" in log
+    assert f"exclude={caller_excludes} {bench}" in log
+
+    _run(repo, {**env, "PRE_PUSH_HOST": bench}, "--pre-push")
+    log = log_path.read_text(encoding="utf-8").splitlines()
+    assert [line for line in log if line.startswith("host=")] == [
+        "host=auto",
+        f"host={bench}",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -347,6 +372,18 @@ def test_prose_only_changes_run_nothing(sandbox) -> None:
     assert "PRE-PUSH-HOST: PASS" in result.stdout
     assert _uv_steps(env) == []
     assert not any(s.startswith(("npm", "npx")) for s in _steps(env))
+
+
+def test_a_tests_only_change_runs_the_ledger_check(sandbox) -> None:
+    # The ledger goes stale when Python tests land (MOR-4890), so the python leg runs
+    # the freshness check even when no src/ file changed.
+    repo, env = sandbox
+    _change(repo, "tests/test_bridge.py")
+    result = _host_run(repo, env)
+    assert "PRE-PUSH-HOST: PASS" in result.stdout, result.stdout + result.stderr
+    assert "uv run python scripts/regen_assertion_free_ledger.py --check" in _uv_steps(
+        env
+    )
 
 
 def test_every_failing_step_is_reported_not_just_the_first(sandbox) -> None:

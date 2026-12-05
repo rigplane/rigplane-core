@@ -1,5 +1,5 @@
 ---
-description: Record how your radio answers into one file you can send for support — read-only, nothing uploaded.
+description: Record how your radio answers into one file you can send for support — read-only by default, nothing uploaded.
 ---
 
 # Radio Probe
@@ -8,7 +8,18 @@ description: Record how your radio answers into one file you can send for suppor
 
 If we ask you to "run the radio probe", this is all it is: a small program asks your radio the same questions RigPlane would ask it, and writes the answers into one file. You then send us that file.
 
-**It only listens. It does not change anything.** It never changes a setting on your radio, never transmits, never starts the antenna tuner and never writes to the radio's memory. It sends nothing over the internet: the file stays on your computer until you decide to email it. Before it saves, it shows you what is in the file and asks you.
+**As normally run, it only listens. It does not change anything.** The
+default run never changes a setting on your radio, never transmits, never
+starts the antenna tuner and never writes to the radio's memory. There is
+one opt-in exception: if — and only if — the person who asked you adds
+`--checks` to the command, the program offers extra checks after the
+read-only part, and each check you agree to changes one or more settings
+for a moment and then puts them back (see "The optional `--checks` write"
+in the Reference below). It asks you first, the answer it expects is no,
+and even those checks never transmit, never start the antenna tuner and
+never write to memory channels. It sends nothing over the internet: the
+file stays on your computer until you decide to email it. Before it
+saves, it shows you what is in the file and asks you.
 
 It takes about a minute.
 
@@ -34,7 +45,7 @@ Is this your radio? [Y/n]
 
    Press **Enter** for yes. (If it finds several radios, it numbers them: type the number of yours. If it finds none, it tells you what to check: the radio is on, the cable is plugged in, the USB driver is installed, RigPlane Pro is closed.)
 
-6. It asks your radio about 40 to 150 questions, one at a time, and shows a counter. Wait until it stops.
+6. It asks your radio its questions, one at a time, and shows a counter. Wait until it stops. The count varies by model (for example 169 for the IC-7300 and 189 for the IC-7610).
 7. Before saving, it shows what will be in the file:
    - the questions and the exact replies of your radio,
    - what the radio says it is (its model code) and the RigPlane version,
@@ -58,7 +69,7 @@ Then follow steps 5 to 8 above.
 ### If something goes wrong
 
 - **"No radio found":** check the radio is on, the USB cable is firmly connected and that RigPlane Pro is closed. If it still finds nothing, tell us your radio model and send us what the window says.
-- **The counter stops for a long time:** press **Ctrl + C**. Nothing is saved and nothing on the radio was changed. Tell us what the window said.
+- **The counter stops for a long time:** press **Ctrl + C**. Nothing is saved. During the read-only part nothing on the radio was changed; if you stop it while an optional `--checks` check is running, the program first tries to put the settings back, and tells you the values if it cannot. Tell us what the window said.
 - **You are worried about something in the file:** do not send it. Tell us and we will look at it together.
 
 ## Reference
@@ -86,7 +97,7 @@ Find the profile name in `rigplane models` - it is the model column
 
 ```bash
 rigplane probe [<profile>] [--port DEVICE] [--baud N] [--address 0xNN] \
-    [--out FILE] [--include-private] [--label TEXT] [--yes]
+    [--out FILE] [--include-private] [--label TEXT] [--yes] [--checks]
 ```
 
 | Option | Meaning |
@@ -97,6 +108,7 @@ rigplane probe [<profile>] [--port DEVICE] [--baud N] [--address 0xNN] \
 | `--include-private` | Also read stored memory contents. Off by default. |
 | `--label TEXT` | A free-text note stored in the file, for example which state the radio was in. |
 | `--yes` | Answer every prompt with yes. Needed when there is no terminal to ask in. |
+| `--checks` | **Writes to the radio.** After the read-only part, offer the profile's optional checks: each one you agree to changes settings for a moment and puts them back. Off by default; see the next section. |
 
 With an explicit `--port` you must also name the profile: a bare
 `--port` stops with exit code 2 and tells you to add the model or drop
@@ -108,8 +120,48 @@ several radios stop with exit code 2 instead of guessing.
 
 Exit codes: `0` done (quitting before saving is also `0`), `2` bad
 usage (unknown profile, unsupported protocol, `--port` without a
-profile, no terminal to choose in), `3` no radio found, the port could
-not be opened, or nothing answered at all.
+profile, no terminal to choose in, `--checks` without a terminal), `3`
+no radio found, the port could not be opened, or nothing answered at
+all, `4` a `--checks` check could not be put back or verified.
+
+### The optional `--checks` write
+
+Without `--checks` the probe is read-only: it sends only read questions
+and writes nothing to the radio. `--checks` is the one mode that writes,
+and it is off unless you pass the flag.
+
+With `--checks`, after the read part the program offers the optional
+checks the radio's profile declares. It asks once for the whole block
+(the expected answer is no), then asks again before each check, showing
+what that check will change and the current values. Each check you agree
+to then:
+
+1. reads and records the original values of the settings it is about to
+   touch (which settings and which test values are part of the check's
+   definition in the profile, and are shown on screen before you agree);
+2. **writes different values for those settings to the radio** and reads
+   back what the radio now reports. The settings a check can write come
+   from a short fixed list in the program — frequency, mode, split, RF
+   power, speech processor, VFO exchange and AF level, depending on the
+   radio's protocol — and a check cannot write anything outside that
+   list; in particular there is no transmit (PTT), tuner or memory write
+   on it;
+3. writes the original values back and reads them again to confirm the
+   radio took them.
+
+So for a short time the radio really is set differently — `--checks` is
+not read-only. The checks never transmit, never start the antenna tuner
+and never write to memory channels, and you must not transmit, turn
+knobs or close the window while a check runs (press Ctrl+C instead; the
+program then tries to put the settings back before it stops). If a
+setting cannot be put back or verified, the program stops, tells you
+the values to set by hand, records the run as `restore_failed` and
+exits with code `4`.
+
+Limits of the mode: `--checks` needs a real terminal (from a script or a
+pipe it stops with exit code `2` before opening the port), it does not
+work on Windows yet, and on a profile that declares no checks it says so
+and runs the read-only probe only.
 
 ### What lands in the file
 
@@ -124,8 +176,9 @@ not be opened, or nothing answered at all.
   plain sentences, and read names appear as human words (`auto notch`);
   the file keeps the exact enum and the profile identifier
   (`get_auto_notch`).
-- How the run ended (`termination`: `completed`, `silence_stop`, or
-  `transport_error`, with the reason in plain words).
+- How the run ended (`termination`: `completed`, `silence_stop`,
+  `transport_error`, `cancelled`, or `restore_failed`, with the reason
+  in plain words; the last two can occur only during `--checks`).
 - What the radio says it is (its identity answer) and whether it
   matches the profile - a mismatch never stops the run.
 - Your radio's settings at that moment: frequency, mode, power, and
@@ -135,7 +188,8 @@ not be opened, or nothing answered at all.
 
 ### What is asked, and what is skipped
 
-A read asks a question; it never changes anything. So reads the
+A read asks a question; it never changes anything. (Only the optional
+`--checks` above write, and they are not reads.) So reads the
 profile marks absent are asked too: "absent" is our belief from a
 manual, and the point of the tool is to test beliefs against the real
 radio. An answer, a refusal, and silence are all information.
@@ -176,7 +230,7 @@ declared read still appears exactly once - asked or skipped.
 
 ### File contract and screen text
 
-- File format: [Probe File Contract](../contracts/probe-file-v1.md).
+- File format: [Probe File Contract](https://github.com/rigplane/rigplane-core/blob/main/docs/contracts/probe-file-v1.md).
 - Screen wording lives in `probe/render.py` (`start_screen`,
   `pre_save_summary`, `closing_line`, and the discovery helpers) and is
   pinned by exact-string tests; every customer-visible string is plain

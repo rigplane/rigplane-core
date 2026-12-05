@@ -5,7 +5,8 @@
  *
  * The rows pin the operator-facing contract the width row and the spectrum
  * chip render from:
- *  - no `filter_width` capability → `unsupported`;
+ *  - no `filter_width_readback` capability (MOR-5172: the width READING is
+ *    unobservable) → `unsupported`;
  *  - NARROW confirmed on while the width leaf is withheld (the declared-
  *    absent discard of MOR-2803) → `narrow`, never a Hz value;
  *  - the `filterWidthRadioDefault` flag confirmed true → `radio-default`
@@ -27,6 +28,8 @@
  * `not-reported`/`not-observed` — never a fabricated Hz.
  */
 import { describe, expect, it } from 'vitest';
+import { getLocale, setLocale } from '$lib/i18n';
+import { getFieldAvailabilityMessage } from '$lib/state/field-status';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { FieldStatus, ReceiverState, ServerState } from '$lib/types/state';
 import { FTX1_CAPABILITIES, FTX1_STATE } from './fixtures/ftx1-profile';
@@ -84,8 +87,11 @@ function state(overrides: {
 }
 
 describe('deriveFilterWidthDisplay truth table (MOR-3677)', () => {
-  it('a radio without the filter_width capability is unsupported', () => {
-    const withoutWidth = FTX1_CAPABILITIES.capabilities.filter((name) => name !== 'filter_width');
+  // MOR-5172: the gate moved to the loader-derived READBACK tag — the FTX-1
+  // keeps its write-side `filter_width` here and still reads unsupported
+  // exactly when no width READING can arrive.
+  it('a radio without the filter_width_readback capability is unsupported', () => {
+    const withoutWidth = FTX1_CAPABILITIES.capabilities.filter((name) => name !== 'filter_width_readback');
     expect(deriveFilterWidthDisplay(state(), caps({ capabilities: withoutWidth }), 'MAIN'))
       .toEqual({ state: 'unsupported' });
   });
@@ -150,6 +156,30 @@ describe('deriveFilterWidthDisplay truth table (MOR-3677)', () => {
       caps({ capabilities: [...FTX1_CAPABILITIES.capabilities, 'narrow'] }),
       'MAIN',
     )).toEqual({ state: 'narrow' });
+  });
+
+  it('lets the localized mode reason take precedence over a confirmed NARROW flag', () => {
+    const previousLocale = getLocale();
+    try {
+      setLocale('ru-RU');
+      const excluded = state({
+        main: { filterWidth: null, narrow: true, filterWidthRadioDefault: false },
+        fieldStatus: {
+          'main.filterWidth': {
+            storePath: 'main.filterWidth', observed: false, freshness: 'unknown',
+            availability: 'unavailable', unavailableMode: 'FM-N',
+            message: 'Control is unavailable in FM-N mode.',
+          },
+        },
+      });
+      const withNarrow = caps({ capabilities: [...FTX1_CAPABILITIES.capabilities, 'narrow'] });
+      expect(deriveFilterWidthDisplay(excluded, withNarrow, 'MAIN'))
+        .toEqual({ state: 'unknown', reason: 'not-observed' });
+      expect(getFieldAvailabilityMessage(excluded, 'main.filterWidth'))
+        .toBe('В режиме FM-N на этом радио недоступно');
+    } finally {
+      setLocale(previousLocale);
+    }
   });
 
   it('NARROW-over-SH: while the width leaf is STILL available with 3000 Hz, the reading stays known (design Q8 one-tick window)', () => {

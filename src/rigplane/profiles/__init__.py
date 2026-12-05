@@ -11,7 +11,8 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Collection
+from types import MappingProxyType
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -34,6 +35,7 @@ from rigplane.commands._codec import (
 from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_transport import RadioTransport
+from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
 from rigplane.core.types import (
@@ -45,6 +47,12 @@ from rigplane.core.types import (
 from rigplane.core.usb_identity import UsbAudioIdentity
 
 __all__ = [
+    "SELECTED_VFO_READ_FALLBACK_PAIRS",
+    "SelectedVfoReadFallback",
+    "PowerOnByCommand",
+    "PowerOnByCommandByTransport",
+    "FilterWidthEncodingByTransport",
+    "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -420,6 +428,16 @@ class CwTextSpec:
 # full display width (the Xiegu G7250, MOR-4436).
 SpanPresetSemantics: TypeAlias = Literal["half_width", "full_width"]
 
+# MOR-5021: ``[power].power_on_by_command`` -- whether a power-on command turns
+# this radio back on over a given transport. ``from_standby``: it does, but
+# only from standby: the radio must still be powered and its control link
+# (USB serial port, LAN server) still alive after power-off; on radios with a
+# "Power OFF Setting (for Remote Control)" menu that menu must be Standby.
+# ``unsupported``: Core cannot turn the radio back on by command. A closed
+# set for profiles; API receivers must treat values they do not know as
+# ``unsupported``.
+PowerOnByCommand: TypeAlias = Literal["from_standby", "unsupported"]
+
 
 @dataclass(frozen=True, slots=True)
 class IqLanSpec:
@@ -470,6 +488,93 @@ class TransportCapabilityGaps:
         return frozenset()
 
 
+@dataclass(frozen=True)
+class PowerOnByCommandByTransport:
+    """``[power].power_on_by_command`` per control transport (MOR-5021).
+
+    The typed contract the loader validates into. A transport the radio does
+    not have, and the transports with no entry (``remote``, ``unknown``),
+    are ``unsupported``.
+    """
+
+    serial: PowerOnByCommand = "unsupported"
+    lan: PowerOnByCommand = "unsupported"
+
+    def for_transport(self, transport: RadioTransport) -> PowerOnByCommand:
+        """The value for *transport* (``unsupported`` for REMOTE/UNKNOWN)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return "unsupported"
+
+
+#: Encodings a ``[filters].encoding_by_transport`` entry may name (MOR-5172).
+#: Both belong to the segmented-index family: the index byte is packed BCD
+#: (``segmented_bcd_index``, the Icom default) or plain binary
+#: (``segmented_binary_index``); the segment tables under
+#: ``[filters.width.*]`` are shared unchanged. ``table_index`` is the Yaesu
+#: CAT family and is not a CI-V transport override.
+VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS: frozenset[str] = frozenset(
+    {"segmented_bcd_index", "segmented_binary_index"}
+)
+
+
+@dataclass(frozen=True)
+class FilterWidthEncodingByTransport:
+    """``[filters].encoding_by_transport`` per control transport (MOR-5172).
+
+    Some firmware answers the same CI-V width-index read with a different
+    byte encoding per link: the Xiegu G7250 V1.0.1 answers 1A 03 with the
+    index in packed BCD over USB serial (0x33 = 33) and in plain binary over
+    LAN (0x21 = 33) — LIVE 2026-11-09 (MOR-4352) and LIVE LAN 2026-12-02
+    (MOR-5172). A field left ``None`` keeps the profile-level
+    ``[filters].encoding`` for that transport; the transports with no entry
+    (``remote``, ``unknown``) always keep it, so existing profiles and
+    backends without a transport identity keep today's behaviour.
+
+    The typed contract the loader validates into — not raw dict keys.
+    """
+
+    serial: str | None = None
+    lan: str | None = None
+
+    def for_transport(self, transport: RadioTransport) -> str | None:
+        """The override for *transport* (``None`` = profile-level encoding)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
+
+
+#: MOR-5004: the only reads ``[vfo.selected_vfo_read_fallback]`` may name,
+#: each with the one plain read it may fall back to: the selected-VFO
+#: frequency read (CI-V 25 00) to the plain frequency read (03), the
+#: selected-VFO mode read (26 00) to the plain mode read (04).
+SELECTED_VFO_READ_FALLBACK_PAIRS: Mapping[str, str] = MappingProxyType(
+    {"get_selected_freq": "get_freq", "get_selected_mode": "get_mode"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedVfoReadFallback:
+    """``[vfo.selected_vfo_read_fallback]``: plain reads a selected-VFO read may use.
+
+    MOR-5004. Some firmware never answers the selected-VFO reads (IC-9700
+    before 1.10: CI-V 25/26). ``reads`` maps each declared selected-VFO
+    getter to the plain getter that may stand in for it, both names in the
+    profile's command map, pairs drawn from
+    :data:`SELECTED_VFO_READ_FALLBACK_PAIRS`. ``firmware_note`` is plain
+    text the start-up abort adds as a hint when that read stays silent
+    (empty: no hint). Whether a fallback answer may bind is decided at run
+    time by ``runtime.selected_read_fallback``, never by this data alone.
+    """
+
+    reads: tuple[tuple[str, str], ...]
+    firmware_note: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class RadioProfile:
     """Runtime radio profile used by command routing and capability checks."""
@@ -480,6 +585,9 @@ class RadioProfile:
     receiver_count: int
     capabilities: frozenset[str]
     cmd29_routes: frozenset[tuple[int, int | None]]
+    radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
+        default=(), kw_only=True
+    )
     vfo_main_code: int | None = None
     vfo_sub_code: int | None = None
     # Explicit split (issue #710):
@@ -577,6 +685,22 @@ class RadioProfile:
     # like every field appended after the positional-contract freeze
     # (tests/test_discovery_probe_baud_order.py).
     power_write_quantum: PowerWriteQuantum | None = field(default=None, kw_only=True)
+    # MOR-5021: ``[power].power_on_by_command`` per transport.
+    # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
+    power_on_by_command: PowerOnByCommandByTransport = field(
+        default_factory=PowerOnByCommandByTransport, kw_only=True
+    )
+    # MOR-5172: ``[filters].encoding_by_transport`` — per-transport overrides
+    # of ``filter_width_encoding`` for the CI-V width-index read; all-``None``
+    # (every profile without the table) keeps the base encoding on every
+    # transport.
+    filter_width_encoding_by_transport: FilterWidthEncodingByTransport = field(
+        default_factory=FilterWidthEncodingByTransport, kw_only=True
+    )
+    # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
+    selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
+        default=None, kw_only=True
+    )
     att_values: tuple[int, ...] | None = None
     att_labels: dict[str, str] | None = None
     pre_values: tuple[int, ...] | None = None
@@ -1009,6 +1133,18 @@ class RadioProfile:
                 return override
         return self.filter_width_first_code
 
+    def filter_width_encoding_for_transport(self, transport: RadioTransport) -> str:
+        """Effective ``[filters].encoding`` for the link in use (MOR-5172).
+
+        A transport entry in ``[filters].encoding_by_transport`` wins over the
+        profile-level ``filter_width_encoding``; everything else — no entry,
+        ``remote``/``unknown`` transports (backends that predate the explicit
+        transport value) — keeps the profile-level encoding, so every profile
+        without the table behaves exactly as before.
+        """
+        override = self.filter_width_encoding_by_transport.for_transport(transport)
+        return override if override is not None else self.filter_width_encoding
+
     def encode_filter_width(
         self, width_hz: int, mode: str | None, *, data_mode: int = 0
     ) -> bytes:
@@ -1044,7 +1180,12 @@ class RadioProfile:
         return bcd_encode_value(payload_value, byte_count=1)
 
     def declared_filter_width(
-        self, mode: str | None, filter_num: int | None, *, data_mode: int = 0
+        self,
+        mode: str | None,
+        filter_num: int | None,
+        *,
+        data_mode: int = 0,
+        allow_mode_default: bool = False,
     ) -> int | None:
         """Profile-declared width of one filter slot in a fixed-width mode.
 
@@ -1057,16 +1198,15 @@ class RadioProfile:
         Returns ``None`` — and the caller must publish nothing rather than
         invent a width — when the mode resolves to no rule, the rule is not
         fixed, ``defaults`` is empty (X6200 AM/FM), or the slot is outside
-        the declared table.
+        the declared table. Audio-scope callers can opt in to adjustable-mode
+        defaults and use the first default when the selected slot is unknown.
         """
-        if filter_num is None or filter_num < 1:
-            return None
         rule = self.resolve_filter_rule(mode, data_mode=data_mode)
-        if rule is None or not rule.fixed:
+        if rule is None or not rule.defaults or not (rule.fixed or allow_mode_default):
             return None
-        if filter_num > len(rule.defaults):
-            return None
-        return rule.defaults[filter_num - 1]
+        if filter_num is not None and 1 <= filter_num <= len(rule.defaults):
+            return rule.defaults[filter_num - 1]
+        return rule.defaults[0] if allow_mode_default else None
 
     def admitted_filter_width(
         self, mode: str | None, width_hz: int, *, narrow: bool = False

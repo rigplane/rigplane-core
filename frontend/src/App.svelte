@@ -10,6 +10,7 @@
   import { provideManagedAppTxHost } from '$lib/runtime/tx-controller/managed-app-host';
   import { managedTxAuthorityKey, ManagedTxAuthorityRefreshGate } from '$lib/runtime/tx-controller/authority-refresh-key';
   import { hasAnyScope } from './lib/stores/capabilities.svelte';
+  import { loadReceiveBandPlanSegments } from './lib/stores/band-plan-region.svelte';
   import { getLayoutMode } from './lib/stores/layout.svelte';
   import { readQaCockpitLayoutOverride } from './lib/stores/qa-cockpit-override';
   import { getAvailableThemes } from './components-v2/theme/theme-switcher';
@@ -323,6 +324,7 @@
       try {
         cleanupBootstrap = await runtime.bootstrap(bootstrapAbort.signal);
         if (!mounted) return cleanupBootstrap();
+        void loadReceiveBandPlanSegments(bootstrapAbort.signal);
         txAuthorityReady = true;
         backendError = null;
       } catch (err) {

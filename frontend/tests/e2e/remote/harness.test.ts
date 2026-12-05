@@ -64,8 +64,8 @@ const everyCase = (filter: (c: Executed) => boolean = () => true): Executed[] =>
     .filter(filter);
 
 describe('NoSkipsReporter: the required matrix, not the filtered suite', () => {
-  it('passes the full matrix (40 cases)', async () => {
-    expect(everyCase()).toHaveLength(40);
+  it('passes the full matrix (52 cases)', async () => {
+    expect(everyCase()).toHaveLength(52);
     expect(await verdict(everyCase())).toBeUndefined();
   });
 

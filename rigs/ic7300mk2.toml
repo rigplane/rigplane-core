@@ -171,6 +171,7 @@ unsolicited_push = [
     "receiver.main.active.freq_mode.mode",
 ]
 polling_only = [
+    "receiver.main.operator_toggles.dcd",
     "receiver.main.active.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.unselected.freq_mode.freq_hz",
@@ -290,6 +291,13 @@ supported_controls = [
     "global.operator_controls.tuner_status",
     "global.tx_state.split",
 ]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget (MOR-4795)"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
 
 # Field-policy shapes are carried from the IC-7300 profile; none are
 # hardware-validated on the MK2. `reason` states the policy, not a measurement.
@@ -484,13 +492,14 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E family, MK2 guide p.4: 01/02/03 programmed & dF, 12/13 fine
-# variants, 22 memory scan, 23 select-memory scan.
+# CI-V 0x0E: IC-7300MK2 CI-V Reference Guide, p.4.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
+labels = { "1" = "Programmed or memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan" }
 
 [scan_resume]
-# MK2 guide p.4: D0 = Scan Resume OFF, D3 = Close&Delay ON -- only these two.
+# CI-V 0x0E: IC-7300MK2 CI-V Reference Guide, p.4 (D3: Close&Delay).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 # Spec p.70: SO-239 x1 (HF/50/70 MHz TX) + SMA x2 (RX-ANT IN/OUT, RX only).
@@ -549,6 +558,12 @@ width_min = 0
 width_max = 255
 
 [power]
+# Power-on by command (MOR-5021): unsupported over USB, as on the IC-7300
+# (same USB device; there two bench power cycles by command passed, but a later
+# power-off by command left Windows unable to enumerate the radio until the
+# cable was replugged). LAN: not verified on a radio, so unsupported until it
+# is.
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 max_watts = 100  # HF/50 MHz SSB/CW/RTTY/FM 0.6-100 W (spec p.70)
 
 # ── Memory channels, write side only (MOR-3644) ───────────────────

@@ -356,6 +356,65 @@ test('L8: a missing microphone gets its own message and never submits a latch', 
   expect(managedPosts()).toBe(0);
 });
 
+for (const [row, failed, fault] of [
+  ['L9', 'audio', 'refused'],
+  ['L10', 'scope', 'refused'],
+  ['L11', 'scope', 'network'],
+] as const) {
+  test(`${row}: ${failed} attach ${fault} shows reconnect and support guidance`, async ({ page }) => {
+    const opened: string[] = [];
+    const closed: string[] = [];
+    await page.exposeFunction('recordMediaAttachSocket', (event: 'open' | 'close', channel: string) => {
+      (event === 'open' ? opened : closed).push(channel);
+    });
+    await page.addInitScript(({ failed, fault }) => {
+      const record = (window as Window & {
+        recordMediaAttachSocket?: (event: 'open' | 'close', channel: string) => Promise<void>;
+      }).recordMediaAttachSocket ?? (() => { throw new Error('Socket observer was not installed'); });
+      const NativeWebSocket = window.WebSocket;
+      window.WebSocket = class extends NativeWebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          const target = new URL(url, location.href);
+          const channel = target.pathname.split('/').at(-1) ?? '';
+          if (channel === failed) {
+            if (fault === 'refused') {
+              // The station's WebSocket handler refuses an ambiguous controller key.
+              protocols = ['rigplane-controller-v1.test-a', 'rigplane-controller-v1.test-b'];
+            } else {
+              // The station serves plain HTTP, so TLS fails before a WS request.
+              target.protocol = 'wss:';
+            }
+          }
+          super(target, protocols);
+          this.addEventListener('open', () => { void record('open', channel); });
+          this.addEventListener('close', () => { void record('close', channel); });
+        }
+      };
+    }, { failed, fault });
+
+    await setStationFrequency(BASELINE_HZ);
+    await openRemoteUi(page);
+    await expectControlLink();
+    await expectReadoutHz(page, BASELINE_HZ);
+    await page.getByTestId('rx-audio-monitor-live').click();
+
+    const accepted = failed === 'audio' ? 'scope' : 'audio';
+    await expect.poll(() => opened).toContain(accepted);
+    await expect.poll(() => closed).toContain(failed);
+    expect(opened).not.toContain(failed);
+    const messages = page.locator('.toast.error .toast-msg').filter({ hasText: /Couldn't connect to station/ });
+    await expect(messages).toHaveText([
+      `Couldn't connect to station ${failed}. Try reconnecting; if it repeats, send a support report from the station.`,
+    ]);
+
+    await setStationFrequency(STATION_HZ);
+    await expectReadoutHz(page, STATION_HZ);
+    expect(opened.filter((channel) => channel === 'ws')).toHaveLength(1);
+    expect(closed).not.toContain('ws');
+  });
+}
+
+
 // The six data-channel labels, their ordering/reliability and which frames
 // each carries come from the committed wire contract's K5 channel set
 // (`data_channels`, producer: rigplane.web.channel_attach.DATA_CHANNELS):

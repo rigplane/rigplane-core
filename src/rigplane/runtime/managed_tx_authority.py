@@ -35,6 +35,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxIntent,
     ManagedTxIntentKind,
     ManagedTxOutcome,
+    ManagedTxRefusalReason,
     ManagedTxState,
     ManagedTxTransition,
     PttDown,
@@ -150,6 +151,11 @@ RETRY_DELAY_S: float = 1.0
 # once the budget expires.
 TX_SUBMISSION_BUDGET_S: float = 0.25
 
+#: What a drained TOT cut leaves in ``ManagedTxState.last_error`` (MOR-4978).
+#: A plain code, not a sentence: the API already serves the field as a string
+#: and the UI already renders a non-null one as the TX fault.
+TOT_EXPIRED_LAST_ERROR = "tot_expired"
+
 
 def _log_release_attempt(settled: ActuationSettled) -> None:
     """Log one settled FORCE_RECEIVE; an UNCERTAIN one also warns (MOR-2860)."""
@@ -198,6 +204,7 @@ class ManagedTxAuthority:
         self._attempt_timeout = attempt_timeout_seconds
         self._retry_delay = retry_delay_seconds
         self._lock = asyncio.Lock()
+        self._provider_retiring = False
         # Serializes an admitted owner-specific TX audio push
         # (``owned_tx_submission``) and the ``before_on`` keying preparation
         # against every Core-client keying transition. Lock order is this
@@ -247,6 +254,7 @@ class ManagedTxAuthority:
             and not (
                 self._closing
                 or self._closed
+                or self._provider_retiring
                 or self._shutdown_requested
                 or self._shutting_down
                 or self._terminated
@@ -410,6 +418,8 @@ class ManagedTxAuthority:
                 async with self._tx_admission_lock:
                     async with self._lock:
                         self._require_ingress_open_locked()
+                        if self._provider_retiring:
+                            raise RuntimeError("managed TX provider is retiring")
                         if controller_ticket is not None:
                             controller_ticket.authority.validate_positive(
                                 controller_ticket
@@ -435,7 +445,9 @@ class ManagedTxAuthority:
                         transition, full_force = self._transition_locked(action, owner)
                         if transition is None:
                             transition = ManagedTxTransition(
-                                self._state, ManagedTxOutcome.REJECTED
+                                self._state,
+                                ManagedTxOutcome.REJECTED,
+                                reason=ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
                             )
                     hook_ran = False
                     if (
@@ -829,7 +841,7 @@ class ManagedTxAuthority:
         if isinstance(operation, AbortOperation):
             operation = ActuationOperation.FORCE_RECEIVE
         if operation is not ActuationOperation.FORCE_RECEIVE:
-            if self._shutdown_requested:
+            if self._shutdown_requested or self._provider_retiring:
                 return False
             ticket = self._controller_effects.get(token)
             if ticket is None and self._controller is not None:
@@ -899,16 +911,21 @@ class ManagedTxAuthority:
 
     async def set_tot_seconds(self, value: object) -> ManagedTxTotConfig:
         transition = None
+        tot_cut = False
         async with self._lock:
             self._require_ingress_open_locked()
             config = self._config_store.set_timeout_seconds(value)
             self._notify_changed_locked()
             deadline = self._tot_deadline_locked(config.timeout_seconds)
             if deadline is not None and deadline <= self._clock():
+                self._note_tot_cut_locked()
                 transition = self._force_off_locked()
+                tot_cut = True
             self._wakeup.wake()
         if transition is not None:
             await self._execute(transition.effects, full_force=True)
+        if tot_cut:
+            await self._stamp_tot_cut()
         return config
 
     async def snapshot(self) -> ManagedTxProjection:
@@ -920,6 +937,20 @@ class ManagedTxAuthority:
         not wait on a stuck authority (MOR-2875); no ``await`` runs between
         its reads."""
         return self._projection_locked()
+
+    def fence_provider_retirement(self) -> None:
+        self._provider_retiring = True
+
+    @property
+    def provider_retiring(self) -> bool:
+        return self._provider_retiring
+
+    def note_unconfirmed_retirement(self) -> None:
+        self._state = replace(
+            self._state,
+            last_error="unkey unconfirmed; the radio may still be transmitting",
+        )
+        self._notify_changed_locked()
 
     def tx_holder_nowait(self) -> str | None:
         """Owner of the held transmitter, read without the lock (MOR-3534).
@@ -1045,6 +1076,7 @@ class ManagedTxAuthority:
                 raise ValueError("provider generation must increase")
             self._generation_high_water = generation
             self._provider_generation = generation
+            self._provider_retiring = False
             if self._release_is_retryable_locked():
                 transition = self._reduce_locked(
                     RetryForceReceive(generation, self._attempt_id_locked())
@@ -1293,7 +1325,9 @@ class ManagedTxAuthority:
         ):
             if owner != self._transmit_owner:
                 return ManagedTxTransition(
-                    self._state, ManagedTxOutcome.REJECTED
+                    self._state,
+                    ManagedTxOutcome.REJECTED,
+                    reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
                 ), False
             return self._reduce_locked(
                 TransmitOn(
@@ -1327,6 +1361,43 @@ class ManagedTxAuthority:
         return self._reduce_locked(
             ForceOff(self._provider_generation, self._attempt_id_locked())
         )
+
+    def _note_tot_cut_locked(self) -> None:
+        """Name the TOT cut about to fire: one WARNING line (MOR-4978).
+
+        Runs under the lock, before the ``ForceOff`` that ends the over, so
+        the cause precedes the release-attempt lines ``_execute`` then logs.
+        """
+        now = self._clock()
+        started = self._state.tx_started_at_monotonic
+        limit = self._config_store.config.timeout_seconds
+        assert started is not None and limit is not None
+        logger.warning(
+            "managed TX TOT expired after %.1fs (limit %.1fs); forcing unkey",
+            now - started,
+            limit,
+        )
+
+    async def _stamp_tot_cut(self) -> None:
+        """Record a drained TOT cut as the last TX reason (MOR-4978).
+
+        ``ForceOff`` carries no cause and an accepted ``FORCE_RECEIVE``
+        clears ``last_error``, so without this the API shows a clean
+        ``force_receive`` with nothing saying the TOT fired. Stamped only
+        onto a still-clean RX state — a key admitted after the release
+        drained is a new over, not this cut — and never over a failed
+        release's own error.
+        """
+        async with self._lock:
+            state = self._state
+            if (
+                state.intent.kind is ManagedTxIntentKind.RX
+                and not state.release_required
+                and state.pending_effect is None
+                and state.last_error is None
+            ):
+                self._state = replace(state, last_error=TOT_EXPIRED_LAST_ERROR)
+                self._notify_changed_locked()
 
     def _reduce_locked(self, event: ManagedTxEvent) -> ManagedTxTransition:
         transition = reduce_managed_tx(self._state, event)
@@ -1436,14 +1507,17 @@ class ManagedTxAuthority:
     async def _process_due(self) -> None:
         transition = None
         full_force = False
+        tot_cut = False
         async with self._lock:
             if self._closing or self._closed or self._terminated:
                 return
             now = self._clock()
             tot_due = self._tot_deadline_locked()
             if tot_due is not None and tot_due <= now:
+                self._note_tot_cut_locked()
                 transition = self._force_off_locked()
                 full_force = True
+                tot_cut = True
             elif self._retry_due is not None and self._retry_due <= now:
                 generation = self._provider_generation
                 self._retry_due = None
@@ -1453,6 +1527,8 @@ class ManagedTxAuthority:
                     )
         if transition is not None:
             await self._execute(transition.effects, full_force=full_force)
+        if tot_cut:
+            await self._stamp_tot_cut()
 
     def _tot_deadline_locked(self, seconds: float | None = None) -> float | None:
         if seconds is None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from importlib import import_module
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,17 +16,24 @@ from rigplane.core.civ import CivRequestKey
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.commander import IcomCommander, Priority
-from rigplane.core.exceptions import ConnectionError
+from rigplane.core.exceptions import ConnectionError, StaleBeforeWireError, TimeoutError
+from rigplane.core.tx_observation import TX_READ_DEADLINE_SECONDS, TxStateReading
 from rigplane.core.types import CivFrame
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxActuator
+from rigplane.runtime.managed_tx_effect_lane import (
+    ManagedTxActuator,
+    ManagedTxEffectLane,
+)
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
     ActuationResult,
+    ManagedTxEffect,
+    ManagedTxActuationRefused,
+    ManagedTxRefusalReason,
     EffectToken,
 )
 from rigplane.runtime.radio import CoreRadio, IcomRadio
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from test_serial_civ_link import _FakeWriter, _cleanup_writes, _make_link
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -76,7 +84,11 @@ async def test_ptt_and_transmit_on_share_one_profile_command_and_immediate_lane(
     None
 ):
     radio = _profile_bound_radio()
-    radio._send_civ_raw = AsyncMock(return_value=None)
+    radio._send_civ_raw = AsyncMock(
+        return_value=CivFrame(
+            to_addr=CONTROLLER_ADDR, from_addr=radio._radio_addr, command=0xFB
+        )
+    )
 
     def current() -> bool:
         return True
@@ -97,9 +109,63 @@ async def test_ptt_and_transmit_on_share_one_profile_command_and_immediate_lane(
     for call in radio._send_civ_raw.await_args_list:
         assert call.kwargs == {
             "priority": Priority.IMMEDIATE,
-            "wait_response": False,
+            "wait_response": True,
+            "reply_timeout": 0.15,
             "is_current": current,
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-705", "IC-7610"])
+@pytest.mark.parametrize(
+    "operation", [ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON]
+)
+@pytest.mark.parametrize(
+    "answer,expected",
+    [
+        (0xFB, ActuationResult.ACCEPTED),
+        (0xFA, ActuationResult.REJECTED),
+        (0x03, ActuationResult.ACCEPTED),
+        (None, ActuationResult.ACCEPTED),
+    ],
+)
+async def test_positive_tx_settles_on_the_radio_answer(
+    model, operation, answer, expected
+):
+    radio = IcomRadio("", model=model)
+    radio._send_civ_raw = AsyncMock(
+        return_value=None
+        if answer is None
+        else CivFrame(
+            to_addr=CONTROLLER_ADDR, from_addr=radio._radio_addr, command=answer
+        ),
+    )
+
+    settled = await ManagedTxEffectLane(radio).settle(
+        ManagedTxEffect(operation, _token()),
+        deadline_monotonic=asyncio.get_running_loop().time() + 1,
+    )
+
+    assert settled is not None
+    assert settled.result is expected
+    if answer == 0xFA:
+        assert settled.rejection_reason is ManagedTxRefusalReason.RADIO_REFUSED
+    else:
+        assert settled.error is None
+        assert settled.refusal_reason is None
+    assert radio._send_civ_raw.await_args.kwargs["wait_response"] is True
+
+
+@pytest.mark.asyncio
+async def test_timeout_outside_the_sent_key_reply_wait_is_not_accepted():
+    from rigplane.core.exceptions import TimeoutError
+
+    radio = _profile_bound_radio()
+    radio._send_civ_raw = AsyncMock(side_effect=TimeoutError("not a reply wait"))
+    with pytest.raises(TimeoutError, match="not a reply wait"):
+        await radio.actuate(
+            _token(), ActuationOperation.PTT_ON, is_current=lambda: True
+        )
 
 
 @pytest.mark.asyncio
@@ -186,25 +252,98 @@ async def _force_receive(radio: IcomRadio) -> ActuationResult:
     )
 
 
+@pytest.mark.parametrize("error", [TimeoutError, StaleBeforeWireError])
+@pytest.mark.parametrize("verified_rx", [False, True])
+async def test_pre_wire_release_failure_still_requires_verified_rx_readback(
+    error, verified_rx
+):
+    radio = _profile_bound_radio()
+    radio._send_civ_raw = AsyncMock(side_effect=error("unavailable before dispatch"))
+    radio.read_transmit_state = AsyncMock(
+        return_value=TxStateReading(
+            value=False if verified_rx else None,
+            verified_readback=verified_rx,
+            failure=None if verified_rx else "read-error",
+        )
+    )
+
+    def current():
+        return True
+
+    assert await radio.actuate(
+        _token(), ActuationOperation.FORCE_RECEIVE, is_current=current
+    ) is (ActuationResult.ACCEPTED if verified_rx else ActuationResult.UNCERTAIN)
+    radio.read_transmit_state.assert_awaited_once_with(
+        priority=Priority.FORCE_RELEASE, is_current=current
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next() -> None:
-    """MOR-2860: FB names no command, so an FB in the second unkey's window
-    may be the first one's late answer; one answer window later an FB counts
-    again."""
+@pytest.mark.timeout(10)
+async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-2860: FB names no command, so an FB in the second unkey's window may be
+    the first one's late answer; one answer window later an FB counts again.
+
+    MOR-5293: every stamp AND every timer that decides this (the unclaimed-answer
+    stamp, the next actuation's start, the ACK waits and the readback deadline)
+    runs on one virtual clock, so a slow loop cannot move the second unkey past
+    the answer window. The past-window product path is MOR-5293's follow-up.
+    """
+    from rigplane.core.civ import PttReplyLedger
+
+    # The legacy shim can replace a parent package's module attribute.
+    for name in (
+        "rigplane.runtime.radio",
+        "rigplane.core.civ",
+        "rigplane.runtime._civ_rx",
+        "rigplane.backends._icom_serial_base",
+    ):
+        module = import_module(name)
+        virtual_clock.scope_to(monkeypatch, module)
+        # Keep sleeps on the same loop clock as wait()/wait_for().
+        monkeypatch.setattr(module, "asyncio", asyncio)
     link = _FakeSerialCivLink(ptt_off_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
-    await radio.connect()
+    radio._civ_runtime._ptt_ledger = PttReplyLedger(
+        clock=virtual_clock, answer_window=radio._civ_get_timeout
+    )
+    unkey = radio._commands.ptt_off(to_addr=radio._radio_addr)
+
+    async def release() -> ActuationResult:
+        task = asyncio.create_task(_force_receive(radio))
+        await virtual_clock.elapse(
+            2 * radio._civ_min_interval
+            + radio._civ_get_timeout
+            + TX_READ_DEADLINE_SECONDS
+        )
+        assert task.done()
+        return task.result()
+
     try:
-        results = [await _force_receive(radio)]
+        connecting = asyncio.create_task(radio.connect())
+        await virtual_clock.elapse(radio._civ_min_interval)
+        assert connecting.done()
+        connecting.result()
+        assert radio.connected
+
+        results = [await release()]
+        assert link.sent_frames.count(unkey) == 1
+        unclaimed = radio._civ_request_tracker.ack_unclaimed_at
+        assert unclaimed is not None
+        assert virtual_clock() - unclaimed <= radio._civ_get_timeout
         link.queue_response_on_send(
             len(link.sent_frames) + 1,
             build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFB),
         )
-        results.append(await _force_receive(radio))
-        await asyncio.sleep(radio._civ_get_timeout)
+        results.append(await release())
+        await virtual_clock.elapse(radio._civ_get_timeout + 0.1)
         link.ptt_off_answer = 0xFB
-        results.append(await _force_receive(radio))
+        results.append(await release())
+        assert link.sent_frames.count(unkey) == 3
     finally:
         await radio.disconnect()
 
@@ -364,19 +503,22 @@ async def test_force_release_overtakes_queued_abort_without_preempting_active() 
 
 
 @pytest.mark.asyncio
-async def test_unsupported_profile_refuses_before_any_io() -> None:
-    radio = IcomRadio("", model="IC-7610")
+@pytest.mark.parametrize("model", ["IC-705", "IC-7610"])
+@pytest.mark.parametrize(
+    "operation", [ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON]
+)
+async def test_unsupported_profile_refuses_before_any_io(model, operation) -> None:
+    radio = IcomRadio("", model=model)
     radio._commands = BoundCommands(
         CommandMap({}),
         {"ptt_on": "test manufacturer command table"},
     )
     radio._send_civ_raw = AsyncMock(side_effect=AssertionError("I/O attempted"))
 
-    result = await radio.actuate(
-        _token(), ActuationOperation.PTT_ON, is_current=lambda: True
-    )
+    with pytest.raises(ManagedTxActuationRefused) as refused:
+        await radio.actuate(_token(), operation, is_current=lambda: True)
 
-    assert result is ActuationResult.REJECTED
+    assert refused.value.reason is ManagedTxRefusalReason.OTHER
     radio._send_civ_raw.assert_not_awaited()
 
 
@@ -444,8 +586,9 @@ async def test_provider_replacement_cannot_retarget_queued_on(
         old_transport.release.set()
         with pytest.raises(ConnectionError):
             await asyncio.wait_for(blocker, 1)
-        with pytest.raises(ConnectionError, match="managed TX attempt is stale"):
+        with pytest.raises(ManagedTxActuationRefused) as refused:
             await asyncio.wait_for(on, 1)
+        assert refused.value.reason is ManagedTxRefusalReason.OTHER
         assert len(old_transport.sent) == 1
         assert replacement.sent == []
     finally:

@@ -47,6 +47,7 @@ from rigplane.tci.frames import (
     unpack_header,
 )
 from rigplane.tci.handler import CommandOutcome
+from rigplane.testing.timing import await_until
 
 pytest.importorskip("eesdr_tci", reason="mini-only dev dependency")
 listener_mod = importlib.import_module("eesdr_tci.listener")
@@ -161,6 +162,11 @@ def make_server(handler: FakeHandler, **kwargs: object) -> object:
         port=0,
         allow=_allow,  # type: ignore[arg-type]
         clock=time.monotonic,
+        # No coalescing hold: this file's contract is delivery (burst,
+        # round trip, fan-out, binary frames, output guard), not the
+        # hold window, so text broadcasts flush on the next loop turn
+        # instead of parking on a real 30 ms timer.
+        coalesce_window=0,
         **kwargs,  # type: ignore[arg-type]
     )
 
@@ -180,34 +186,55 @@ async def close_listener(listener: object) -> None:
 
     ``shutdown()`` cancels the connection task but does not await the
     sender task it orphaned, so sweep up anything still pending (the
-    server is already stopped by the time this runs).
+    server is already stopped by the time this runs). The shutdown
+    itself is bounded by the shared ``await_until``: the listener ends
+    over real loopback I/O, and the bound is for a stuck run, never
+    the expected wait.
     """
     listener.shutdown()  # type: ignore[attr-defined]
+    waiter = asyncio.ensure_future(listener.wait())  # type: ignore[attr-defined]
+    failed: BaseException | None = None
     try:
-        async with asyncio.timeout(5.0):
-            await listener.wait()  # type: ignore[attr-defined]
-    except asyncio.CancelledError:
-        pass
-    except Exception:
-        # The connection task may already have ended with the server's
-        # close reply (ConnectionClosedOK) winning the race against the
-        # shutdown cancel; teardown does not care which won.
-        pass
-    await asyncio.sleep(0)
-    current = asyncio.current_task()
-    stray = [
-        task for task in asyncio.all_tasks() if task is not current and not task.done()
-    ]
-    for task in stray:
-        task.cancel()
-    if stray:
-        await asyncio.gather(*stray, return_exceptions=True)
-
-
-async def wait_until(predicate: object, timeout: float = 5.0) -> None:
-    async with asyncio.timeout(timeout):
-        while not predicate():  # type: ignore[operator]
-            await asyncio.sleep(0.005)
+        await await_until(
+            waiter.done, timeout=5.0, description="eesdr-tci listener shutdown"
+        )
+    except BaseException as exc:
+        # A stuck shutdown (or our own cancellation) must not orphan the
+        # owned waiter: cancel it, observe the outcome, and preserve the
+        # original failure so a stuck run still fails loudly.
+        failed = exc
+        waiter.cancel()
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+    else:
+        try:
+            waiter.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            # The connection task may already have ended with the server's
+            # close reply (ConnectionClosedOK) winning the race against the
+            # shutdown cancel, or with the ValueError the output-guard test
+            # already asserted on; teardown does not care which won.
+            pass
+    finally:
+        await asyncio.sleep(0)
+        current = asyncio.current_task()
+        stray = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not current and not task.done()
+        ]
+        for task in stray:
+            task.cancel()
+        if stray:
+            await asyncio.gather(*stray, return_exceptions=True)
+    if failed is not None:
+        raise failed
 
 
 async def test_connect_burst_and_ready(tcp_available: None) -> None:
@@ -218,7 +245,11 @@ async def test_connect_burst_and_ready(tcp_available: None) -> None:
     try:
         listener = await connect_listener(server.bound_port, observed)  # type: ignore[attr-defined]
         try:
-            await wait_until(lambda: len(observed.params) >= len(EXPECTED_OBSERVED))
+            await await_until(
+                lambda: len(observed.params) >= len(EXPECTED_OBSERVED),
+                timeout=5.0,
+                description="eesdr-tci init burst",
+            )
             assert observed.params == EXPECTED_OBSERVED
         finally:
             await close_listener(listener)
@@ -235,8 +266,10 @@ async def test_command_round_trip(tcp_available: None) -> None:
         listener = await connect_listener(server.bound_port, observed)  # type: ignore[attr-defined]
         try:
             await listener.send("vfo:0,0,14074001;")  # type: ignore[attr-defined]
-            await wait_until(
-                lambda: ("vfo", ("0", "0", "14074001")) in handler.commands
+            await await_until(
+                lambda: ("vfo", ("0", "0", "14074001")) in handler.commands,
+                timeout=5.0,
+                description="server to observe the vfo command",
             )
             assert ("vfo", ("0", "0", "14074001")) in handler.commands
         finally:
@@ -256,17 +289,21 @@ async def test_multi_client_broadcast(tcp_available: None) -> None:
         second = await connect_listener(server.bound_port, second_seen)  # type: ignore[attr-defined]
         try:
             server.broadcast(["vfo:0,0,14074001;"])  # type: ignore[attr-defined]
-            await wait_until(
+            await await_until(
                 lambda: (
                     ("VFO", 0, 0, 14074001) in first_seen.params
                     and ("VFO", 0, 0, 14074001) in second_seen.params
-                )
+                ),
+                timeout=5.0,
+                description="broadcast reaching both listeners",
             )
             assert ("VFO", 0, 0, 14074001) in first_seen.params
             assert ("VFO", 0, 0, 14074001) in second_seen.params
         finally:
-            await close_listener(first)
-            await close_listener(second)
+            try:
+                await close_listener(first)
+            finally:
+                await close_listener(second)
     finally:
         await server.stop()  # type: ignore[attr-defined]
 
@@ -294,13 +331,21 @@ async def test_typed_packets_both_ways(tcp_available: None) -> None:
                 )
             )
             await listener.send(header + payload)  # type: ignore[attr-defined]
-            await wait_until(lambda: len(handler.binaries) > 0)
+            await await_until(
+                lambda: len(handler.binaries) > 0,
+                timeout=5.0,
+                description="server to observe the binary frame",
+            )
             parsed = unpack_header(handler.binaries[0][:HEADER_SIZE])
             assert parsed.stream_type is StreamType.TX_AUDIO
             assert parsed.count == 5
             assert handler.binaries[0][HEADER_SIZE:] == payload
             server.broadcast_binary(header + payload)  # type: ignore[attr-defined]
-            await wait_until(lambda: len(observed.packets) > 0)
+            await await_until(
+                lambda: len(observed.packets) > 0,
+                timeout=5.0,
+                description="listener to observe the binary frame",
+            )
             packet = observed.packets[-1]
             assert packet.rx == 0  # type: ignore[attr-defined]
             assert packet.sample_rate == 48000  # type: ignore[attr-defined]
@@ -330,9 +375,14 @@ async def test_output_guard_unknown_command_kills_listener(tcp_available: None) 
         listener = await connect_listener(server.bound_port, observed)  # type: ignore[attr-defined]
         try:
             server.broadcast(["frobnicate:1;"])  # type: ignore[attr-defined]
+            waiter = asyncio.ensure_future(listener.wait())  # type: ignore[attr-defined]
+            await await_until(
+                waiter.done,
+                timeout=5.0,
+                description="listener task ending on the unknown command",
+            )
             with pytest.raises(ValueError, match="unrecognized"):
-                async with asyncio.timeout(5.0):
-                    await listener.wait()  # type: ignore[attr-defined]
+                waiter.result()
         finally:
             await close_listener(listener)
     finally:

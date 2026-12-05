@@ -17,19 +17,19 @@ is regenerated and the diff reviewed:
 from __future__ import annotations
 
 import importlib.util
-import itertools
 import json
 import subprocess
 import sys
-import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest import mock
 
 import pytest
 
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import discover_rigs
+from rigplane.testing.timing import VirtualClock
+from rigplane.web import runtime_helpers
 from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.runtime_helpers import declared_field_paths
 from rigplane.web.state_schema import StateUpdateEnvelope
@@ -38,9 +38,9 @@ _ROOT = Path(__file__).resolve().parents[2]
 _GENERATOR_PATH = _ROOT / "scripts" / "gen_state_wire_goldens.py"
 _REGEN_COMMAND = "uv run python scripts/gen_state_wire_goldens.py"
 _LIFECYCLE_PREFIXES = ("connection.connection.", "health.health.")
-# Each ``time.monotonic`` call the web server makes advances the fake clock
-# by this much, so any value derived from elapsed monotonic time (the radio
-# health age) grows by whole seconds instead of staying below 1 ms.
+# Each read of the ticking test clock below advances it by this much, so any
+# value derived from elapsed monotonic time (a helper health age) grows by
+# whole seconds instead of staying below 1 ms.
 _MONOTONIC_JUMP_S = 5.0
 
 
@@ -114,6 +114,36 @@ def test_committed_golden_is_current() -> None:
     )
 
 
+def test_ftx1_mic_gain_replay_publishes_refusal_and_recovery() -> None:
+    entry = _GOLDENS["FTX-1"]
+    refused = entry["micGainRefused"]
+    recovered = entry["micGainRecovered"]
+    generation = entry["micGainCapabilities"]["providerGeneration"]
+    for envelope in (refused, recovered):
+        assert StateUpdateEnvelope.model_validate(envelope).type == "full"
+        assert envelope["providerGeneration"] == generation
+        assert envelope["data"]["connection"]["rigConnected"] is True
+
+    before, after = refused["data"], recovered["data"]
+    assert before["main"]["mode"] == "CW-U"
+    assert before["micGain"] is None
+    assert before["fieldStatus"]["micGain"] == {
+        "availability": "unavailable",
+        "freshness": "unknown",
+        "message": (
+            "The radio refused to report mic gain. The control is unavailable "
+            "until the radio answers. The app is still connected."
+        ),
+        "observed": False,
+        "storePath": "global.operator_controls.mic_gain",
+    }
+    assert recovered["stateRevision"] > refused["stateRevision"]
+    assert after["main"]["mode"] == "USB"
+    assert after["micGain"] == 50
+    assert after["fieldStatus"]["micGain"]["availability"] == "available"
+    assert "message" not in after["fieldStatus"]["micGain"]
+
+
 def test_generator_check_reports_no_drift() -> None:
     """``--check`` agrees the committed file is byte-for-byte canonical."""
     result = subprocess.run(
@@ -130,25 +160,36 @@ def test_generator_check_reports_no_drift() -> None:
     )
 
 
-def test_monotonic_progress_does_not_drift_the_render() -> None:
+def test_monotonic_progress_does_not_drift_the_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The render still equals the committed file under a running clock.
 
-    ``WebServer`` derives ``radioHealth.sinceMs`` from the monotonic clock,
-    twice per envelope build (``server.py: _snapshot_for_delivery`` and
-    ``_build_public_state_from_snapshot`` both call ``_build_radio_health``,
-    and the second call sees the same health signature). Advancing the clock
-    several seconds per call therefore turns an unpinned health age into a
-    large ``sinceMs`` while the committed golden says 0.
+    The generator pins the server module itself to its own fixed virtual
+    clock, so this test runs every clock the generator leaves alone — the
+    web helper ages (``connection_liveness_payload`` reads
+    ``runtime_helpers.time.monotonic`` for ``lastFrameAgeMs``, and
+    ``classify_radio_health`` reads it for ``idle_s``) — on one shared
+    ticking :class:`VirtualClock` scoped to that module. Each read advances
+    the clock several seconds, so an unpinned age is huge while the
+    committed golden says 0 (or a fixed verdict). Same assertion as before;
+    the clock is virtual and module-scoped instead of process-global.
     """
     committed = _GENERATOR.GOLDEN_PATH.read_text(encoding="utf-8")
-    clock = itertools.count(time.monotonic(), _MONOTONIC_JUMP_S)
+    clock = VirtualClock(start=_GENERATOR._PINNED_MONOTONIC)
 
-    with mock.patch("rigplane.web.server.time.monotonic", side_effect=clock.__next__):
-        rendered = _GENERATOR.render_goldens()
+    def _ticking_monotonic() -> float:
+        clock.advance(_MONOTONIC_JUMP_S)
+        return clock()
+
+    monkeypatch.setattr(
+        runtime_helpers, "time", SimpleNamespace(monotonic=_ticking_monotonic)
+    )
+    rendered = _GENERATOR.render_goldens()
 
     assert rendered == committed, (
-        "the render varies with the monotonic clock; pin the health age "
-        f"(radioHealth.sinceMs) in the generator: {_REGEN_COMMAND}"
+        "the render varies with the monotonic clock; pin the clock-derived "
+        f"fields in the generator: {_REGEN_COMMAND}"
     )
 
 
@@ -340,6 +381,90 @@ def test_polled_squelch_leaf_stream_rebuilds_what_the_top_level_delta_rebuilds(
     assert apply_delta(baseline["data"], leaf) == apply_delta(
         baseline["data"], top_level
     )
+
+
+# ── MOR-5172: the connected G7250 over LAN ───────────────────────────────
+# The frontend companion
+# `frontend/src/components-v2/wiring/__tests__/semantic-scope-projection.component.test.ts`
+# replays these two documents through the real ws-client into the scope
+# wiring: the read-only width must draw the passband overlay with the
+# known-zero shift. Both documents come from a real radio-backed server
+# (only the CI-V hardware faked at the frame boundary), so a server that
+# stops publishing the width capability or the width observation fails
+# here and in the generator drift check above — never silently.
+
+
+def test_connected_lan_case_exists_only_for_g7250() -> None:
+    with_case = {model for model, entry in _GOLDENS.items() if "connectedLan" in entry}
+    assert with_case == {"G7250"}
+    assert "connectedLanCapabilities" in _GOLDENS["G7250"]
+
+
+def test_connected_lan_envelope_matches_wire_schema() -> None:
+    validated = StateUpdateEnvelope.model_validate(_GOLDENS["G7250"]["connectedLan"])
+    assert validated.type == "full"
+
+
+def test_connected_lan_envelope_and_capabilities_share_one_epoch() -> None:
+    entry = _GOLDENS["G7250"]
+    envelope = entry["connectedLan"]
+    capabilities = entry["connectedLanCapabilities"]
+    assert envelope["stateContractVersion"] == envelope["data"]["stateContractVersion"]
+    assert envelope["providerGeneration"] == envelope["data"]["providerGeneration"]
+    assert envelope["providerGeneration"] == capabilities["providerGeneration"]
+    assert capabilities["model"] == "G7250"
+
+
+def test_connected_lan_capabilities_publish_the_readback_and_scope_tags() -> None:
+    """The width/scope facts exist only because a radio backs the server."""
+    entry = _GOLDENS["G7250"]
+    connected = entry["connectedLanCapabilities"]
+    assert "filter_width_readback" in connected["capabilities"]
+    assert "scope" in connected["capabilities"]
+    assert connected["scope"] is True
+    assert "radio" in connected["scopeSources"]
+    # The no-radio body publishes no tags: these are connected-only facts.
+    assert "filter_width_readback" not in entry["capabilities"]["capabilities"]
+    assert "scope" not in entry["capabilities"]["capabilities"]
+
+
+def test_connected_lan_polled_is_the_next_width_poll() -> None:
+    """The same width reply observed again: newer marker, same 2400 Hz."""
+    entry = _GOLDENS["G7250"]
+    baseline = entry["connectedLan"]
+    polled = entry["connectedLanPolled"]
+    assert StateUpdateEnvelope.model_validate(polled).type == "full"
+    assert polled["data"]["main"]["filterWidth"] == 2400
+    base_status = baseline["data"]["fieldStatus"]["main.filterWidth"]
+    poll_status = polled["data"]["fieldStatus"]["main.filterWidth"]
+    assert poll_status["observed"] is True
+    assert poll_status["lastObservedMonotonic"] > base_status["lastObservedMonotonic"]
+    assert polled["observationSeq"] > baseline["observationSeq"]
+
+
+def test_connected_lan_observes_the_width_scenario() -> None:
+    """Selected freq/mode/filter and the LAN width read, all observed fresh."""
+    data = _GOLDENS["G7250"]["connectedLan"]["data"]
+    main = data["main"]
+    field_status = data["fieldStatus"]
+    assert data["active"] == "MAIN"
+    assert main["freqHz"] == 1_825_000
+    assert main["mode"] == "USB"
+    assert main["filter"] == 2
+    assert main["filterWidth"] == 2400
+    # The G7250 reports no slot letter: the slot stays unobserved, which is
+    # what lets the frontend project the slotless single selection.
+    assert main["activeSlot"] is None
+    assert field_status["main.activeSlot"]["observed"] is False
+    for path in (
+        "active",
+        "main.freqHz",
+        "main.mode",
+        "main.filter",
+        "main.filterWidth",
+    ):
+        assert field_status[path]["observed"] is True, path
+        assert field_status[path]["availability"] == "available", path
 
 
 # ── MOR-4711: the slotted A/B capture scenario ─────────────────────────────

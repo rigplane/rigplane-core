@@ -76,8 +76,11 @@ function fixture(known: boolean) {
   const caps: Capabilities = { ...structuredClone(mockCapabilities), model: 'IC-7300', receivers: 1,
     vfoScheme: 'ab', vfoReadback: 'selected_unselected',
     audioFftAvailable: true,
+    // MOR-5172: the read-side `filter_width_readback` tag is served beside
+    // the write-side `filter_width` (as the real IC-7300 server does).
     capabilities: ['af_level', 'agc', 'attenuator', 'audio', 'band_edge', 'break_in',
       'bsr', 'compressor', 'cw', 'data_mode', 'dial_lock', 'filter_shape', 'filter_width',
+      'filter_width_readback',
       'ip_plus', 'meters', 'monitor', 'nb', 'notch', 'nr', 'pbt', 'power_control',
       'preamp', 'repeater_tone', 'rf_gain', 'rit', 'scan', 'scope', 'speech', 'split',
       'squelch', 'ssb_tx_bw', 'system_settings', 'tsql', 'tuner', 'tuning_step',

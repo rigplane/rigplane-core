@@ -13,29 +13,24 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 env:
-  # rigplane.dev serves one directory per documentation version: 3.0 from
-  # this checkout, 2.11 from its release tag (bump the tag here when a 2.11.x
-  # release changes its docs). The unversioned URLs redirect to the default
-  # version. See scripts/build_versioned_docs.py.
-  DOCS_DEFAULT_VERSION: "3.0"
-  DOCS_2_11_REF: v2.11.1
+  # Use current Markdown with the shipped API for the published docs series.
+  DOCS_CURRENT_VERSION: "3.5"
+  DOCS_API_REF: v3.5.1
 
 jobs:
   build:
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     steps:
       - uses: actions/checkout@v6
 
-      - name: Fetch the 2.11 docs source
-        run: git fetch --no-tags --depth=1 origin tag "$DOCS_2_11_REF"
+      - name: Fetch the released API and archive route sources
+        run: git fetch --no-tags --no-prune-tags --depth=1 origin tag "$DOCS_API_REF" tag v2.11.1
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -55,9 +50,10 @@ jobs:
         run: >-
           uv run --no-sync python scripts/build_versioned_docs.py
           --out site
-          --default "$DOCS_DEFAULT_VERSION"
-          --version 3.0 3.0 .
-          --version 2.11 2.11 "$DOCS_2_11_REF"
+          --default "$DOCS_CURRENT_VERSION"
+          --version "$DOCS_CURRENT_VERSION" "$DOCS_CURRENT_VERSION" .
+          --api-ref "$DOCS_API_REF"
+          --retired 2.11
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
@@ -69,7 +65,10 @@ jobs:
     # inspection, and publishes nothing.
     if: github.ref == 'refs/heads/main'
     needs: build
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light, home]
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -80,7 +79,7 @@ jobs:
 
   indexnow:
     needs: deploy
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5

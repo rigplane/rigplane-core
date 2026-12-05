@@ -4,7 +4,46 @@ from __future__ import annotations
 
 from typing import Final, Literal, NotRequired, TypedDict
 
+from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
+from rigplane.scope.models import NativeViewMode
+
+SCOPE_SUMMARY_PATH: Final = "/api/v1/scope/summary"
+
 WEB_API_CONTRACT_VERSION: Final[int] = 1
+
+AudioRetryRefusalReason = Literal["unsupported", "not_applicable"]
+
+
+class AudioRetryResult(TypedDict):
+    """Result of the structured ``audio_retry`` command."""
+
+    accepted: bool
+    reason: NotRequired[AudioRetryRefusalReason]
+
+
+class ScopePeakPayload(TypedDict):
+    freq_hz: float
+    level_db_over_floor: float
+    width_hz: float
+
+
+class ScopeSummaryPayload(TypedDict):
+    source_id: str
+    receiver: int | None
+    start_hz: float
+    end_hz: float
+    center_hz: float
+    span_hz: float
+    mode: NativeViewMode
+    frames: int
+    age_ms: int
+    level_unit: Literal["relative"]
+    noise_floor: float | None
+    signals_over_6db: int
+    signals_over_12db: int
+    peaks: list[ScopePeakPayload]
+    out_of_range: bool
+    marker: int
 
 
 class HttpEndpoint(TypedDict):
@@ -108,11 +147,12 @@ class AudioCandidatesRecord(TypedDict):
 
 
 class AudioReceiveFailureRecord(TypedDict):
-    """The latest RX-start failure Core retained (schema version 1)."""
+    """A retained RX-start or RX-restoration failure (schema version 1)."""
 
     stage: str
     code: str
     reason: str
+    message: NotRequired[str]
     holder: NotRequired[str]
     candidates: NotRequired[list[AudioDeviceCandidateRecord]]
 
@@ -122,8 +162,10 @@ class AudioReceiveRecord(TypedDict):
     public state payload (pushed on the control WS by MOR-4279).
 
     Produced by ``AudioBroadcaster.rx_start_status`` — the one producer
-    both surfaces share. ``failure`` is ``None`` while the last RX start
-    succeeded (or no attempt was made).
+    both surfaces share. ``failure`` is ``None`` when no RX-start or
+    restoration failure is retained. Exhausted LAN repair uses
+    ``stage=rx_recovery``, ``code=core_rx_restore_failed``, and
+    ``reason=retries_exhausted`` until fresh RX frames resume.
     """
 
     schemaVersion: int
@@ -202,6 +244,20 @@ class ManagedTransmitDocument(TypedDict):
     txObservation: TxObservationRecord
 
 
+class ManagedTransmitCommandReply(TypedDict):
+    """Managed command admission body; rejected replies add ``code``.
+
+    The producer vocabulary is ``ManagedTxRefusalReason``. Receivers must
+    tolerate unknown codes, display a generic refusal, and retain the raw
+    code for support diagnostics. Existing ``result`` values are unchanged.
+    """
+
+    ok: bool
+    operation: Literal["transmit_on", "force_off"]
+    result: Literal["accepted", "pending", "rejected"]
+    code: NotRequired[ManagedTxRefusalReason]
+
+
 STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
     {
         "method": "GET",
@@ -243,6 +299,12 @@ STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
         "method": "GET",
         "path": "/api/v1/capabilities",
         "purpose": "profile-backed capability matrix",
+        "auth": "none",
+    },
+    {
+        "method": "GET",
+        "path": SCOPE_SUMMARY_PATH,
+        "purpose": "compact numeric summary of fresh native scope frames",
         "auth": "none",
     },
     {
@@ -335,6 +397,7 @@ STABLE_WEBSOCKET_ROUTES: Final[tuple[WebSocketRoute, ...]] = (
 )
 
 RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
+    SCOPE_SUMMARY_PATH: {"required": tuple(ScopeSummaryPayload.__annotations__)},
     "/healthz": {"required": ("status", "pid", "version")},
     "/readyz": {"required": ("status", "radioReady")},
     "/api/v1/runtime": {
@@ -412,6 +475,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
         "required": ("ok", "operation", "result"),
         # HTTP 202 pending retains force_off debt until a provider rearms.
         "result_values": ("accepted", "pending", "rejected"),
+        "optional": ("code",),
     },
     "/api/v1/managed-transmit/tot": {
         "required": (

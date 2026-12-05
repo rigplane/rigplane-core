@@ -16,6 +16,7 @@
  * boolean or a default is the failure mode this contract exists to prevent.
  */
 import type { VfoScheme } from '$lib/types/capabilities';
+import type { FieldStatusPublic } from '$lib/types/state';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { isSourcelessPermitUnknown, type FrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import type { MeterSourceIdentity as PrimitiveMeterSourceIdentity } from '../primitives/meters/meter-ballistics.svelte';
@@ -82,6 +83,7 @@ export type BooleanFact =
 export interface Availability {
   structural: boolean;
   operational: boolean;
+  message?: FieldStatusPublic['message'];
 }
 
 export interface VfoViewModel {
@@ -441,6 +443,24 @@ export interface ModeFilterViewModel {
   filterWidthDisplay: FilterWidthDisplay;
   filterWidthMin: ModeFilterField<number>;
   filterWidthMax: ModeFilterField<number>;
+  /**
+   * MOR-5172 review round. `filterWidth.availability.structural` above is a
+   * fact-derivation gate — the loader-derived `filter_width_readback` tag
+   * (readback provable), true for any radio whose width can be READ,
+   * including read-only radios (G7250, X6200). A radio with no `filter_width`
+   * command still gets an honest width READING for consumers of the raw
+   * fact (e.g. the passband overlay). This is a SEPARATE, presentation-only
+   * gate: whether the radio has a REAL `set_filter_width` command of its
+   * own. A read-only radio shows the width with no write controls — never a
+   * live slider commanding a write the backend rejects. `FilterSurface`
+   * gates the width track and the double-click reset on this flag, and ONLY
+   * this flag — never on `filterWidth.availability.structural`, which stays
+   * reserved for consumers of the derived fact itself. A plain boolean, not
+   * a `ModeFilterField`-wrapped, for the same reason `ifShiftControlStructural`
+   * isn't: a structural fact about the radio MODEL, not a live reading that
+   * can itself go stale.
+   */
+  filterWidthControlStructural: boolean;
 }
 
 /**
@@ -1558,8 +1578,12 @@ function validateBooleanFact(value: unknown, path: string): BooleanFact {
 
 function validateAvailability(value: unknown, path: string): Availability {
   const v = record(value, path);
-  exactKeys(v, ['structural', 'operational'], path);
-  return { structural: bool(v.structural, `${path}.structural`), operational: bool(v.operational, `${path}.operational`) };
+  exactKeys(v, ['structural', 'operational', 'message'], path);
+  return {
+    structural: bool(v.structural, `${path}.structural`),
+    operational: bool(v.operational, `${path}.operational`),
+    ...(v.message === undefined ? {} : { message: nullableString(v.message, `${path}.message`) }),
+  };
 }
 
 function validateVfo(value: unknown, path: string): VfoViewModel {
@@ -2110,6 +2134,7 @@ function validateModeFilter(value: unknown, path: string): ModeFilterViewModel {
   exactKeys(v, [
     'currentMode', 'modeChoices', 'currentFilter', 'filterChoices',
     'filterWidth', 'filterWidthDisplay', 'filterWidthMin', 'filterWidthMax', 'activeFilterConfiguration',
+    'filterWidthControlStructural',
   ], path);
   return {
     activeFilterConfiguration: validateFilterConfiguration(v.activeFilterConfiguration, `${path}.activeFilterConfiguration`),
@@ -2121,6 +2146,7 @@ function validateModeFilter(value: unknown, path: string): ModeFilterViewModel {
     filterWidthDisplay: validateFilterWidthDisplay(v.filterWidthDisplay, `${path}.filterWidthDisplay`),
     filterWidthMin: validateTxAuxField(v.filterWidthMin, `${path}.filterWidthMin`, num),
     filterWidthMax: validateTxAuxField(v.filterWidthMax, `${path}.filterWidthMax`, num),
+    filterWidthControlStructural: bool(v.filterWidthControlStructural, `${path}.filterWidthControlStructural`),
   };
 }
 

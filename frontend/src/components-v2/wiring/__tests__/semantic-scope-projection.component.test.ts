@@ -10,8 +10,9 @@ import { createRawSnippet, flushSync, mount, unmount, type Snippet } from 'svelt
 import * as svelteClient from 'svelte/internal/client';
 import { SvelteMap } from 'svelte/reactivity';
 import { createClassComponent } from 'svelte/legacy';
-import type { Capabilities } from '$lib/types/capabilities';
+import { validateCapabilities, type Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
+import goldenFile from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import type { ScopeStream } from '$lib/runtime/scope-stream';
 import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
@@ -134,7 +135,7 @@ function fixture(scheme: 'single' | 'ab' = 'single') {
     fieldStatus: Object.fromEntries(paths.map(path => [path, { storePath: path, observed: true,
       freshness: 'fresh', availability: 'available', lastObservedMonotonic: 10 }])) } as ServerState;
   expect(setCapabilities({ providerGeneration: 1, stateContractVersion: 1, model: 'fixture', scope: true,
-    scopeSource: 'hardware', audio: false, tx: false, capabilities: ['scope', 'filter_width', 'if_shift', 'data_mode'],
+    scopeSource: 'hardware', audio: false, tx: false, capabilities: ['scope', 'filter_width', 'filter_width_readback', 'if_shift', 'data_mode'],
     receivers: 1, vfoScheme: scheme, freqRanges: [], modes: ['USB'], filters: ['FIL1'],
     filterConfig: { USB: { defaults: [2400], minHz: 100, maxHz: 3600, stepHz: 100 } },
     txBands: [], audioConfig: { sampleRate: 48000, channels: 1, codecs: [] }, webrtc: { available: false, enabled: false },
@@ -202,6 +203,14 @@ function clear() {
   }
   const history = target.querySelector<HTMLElement>('.waterfall-history');
   if (history) expect(history.style.visibility).toBe('hidden');
+}
+
+function expectWaiting(canvas: HTMLCanvasElement) {
+  expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
+  expect(target.querySelector('.spectrum-area canvas')).toBe(canvas);
+  expect(target.querySelector<HTMLElement>('.waterfall-history')!.style.visibility).toBe('visible');
+  expect(overlay()).toBeNull();
+  expect(target.querySelector('.passband-resize-zone')).toBeNull();
 }
 
 // MOR-4206: the waterfall paints through the latest-frame pump on rAF, and
@@ -401,7 +410,10 @@ describe('one managed scope owner through the real region and panel', () => {
     toggle(); clear(); wire.frame(); expect(push).toHaveBeenCalledTimes(2);
     toggle(); flushPaint(); expect(push).toHaveBeenCalledTimes(3);
     renew(11); expect(push).toHaveBeenCalledTimes(3);
-    vi.advanceTimersByTime(500); flushSync(); clear();
+    const canvas = target.querySelector<HTMLCanvasElement>('.spectrum-area canvas')!;
+    expect(canvas).not.toBeNull();
+    vi.advanceTimersByTime(500); flushSync(); flushPaint(); expectWaiting(canvas);
+    expect(push).toHaveBeenCalledTimes(3);
     wire.frame(); flushPaint(); expect(push).toHaveBeenCalledTimes(4);
     h.resources.release(shared);
   });
@@ -438,10 +450,14 @@ describe('one managed scope owner through the real region and panel', () => {
   it('hides the passband at 500ms and restores it on the next same-session frame', async () => {
     await render(); expect(overlay()).not.toBeNull();
     const edges = overlay()!.getAttribute('style');
+    const canvas = target.querySelector<HTMLCanvasElement>('.spectrum-area canvas')!;
+    expect(canvas).not.toBeNull();
     vi.advanceTimersByTime(499); flushSync(); expect(overlay()).not.toBeNull();
-    vi.advanceTimersByTime(1); flushSync(); clear(); expect(h.scope.hardwareScopeConnected).toBe(true);
+    vi.advanceTimersByTime(1); flushSync(); expectWaiting(canvas);
+    expect(h.scope.hardwareScopeConnected).toBe(true);
     wire.frame(); expect(overlay()?.getAttribute('style')).toBe(edges);
-    const canvas = target.querySelector('.spectrum-area canvas');
+    expect(target.querySelector('.scope-waiting-dot')).toBeNull();
+    expect(target.querySelector('.spectrum-area canvas')).toBe(canvas);
     wire.frame(1); expect(target.querySelector('.spectrum-area canvas')).toBe(canvas);
   });
   it('retains whole stale geometry and sends frequency-only pan while resize remains denied', async () => {
@@ -742,5 +758,124 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
     flushSync(); await Promise.resolve();
     clear();
     expect(h.resources.snapshot('hardware-scope').demand).toBe(0);
+  });
+});
+
+/**
+ * MOR-5172 review round 2 (P1) — the production scope-passband selection
+ * mapping (`SemanticRadioSurfaces.refreshScopePassband`) is covered end
+ * to end instead of bypassed. Both G7250 documents below are the shared
+ * producer documents (`connectedLan` / `connectedLanCapabilities` in
+ * `$lib/transport/__tests__/fixtures/state-wire-goldens.json`, written by
+ * `scripts/gen_state_wire_goldens.py`): a real `IcomRadio` backed the web
+ * server and its own CI-V receive path ingested the LAN replies, with
+ * only the hardware faked at the frame boundary, so the capabilities
+ * body (`_serve_capabilities` — the `filter_width_readback` and `scope`
+ * tags included) and the state envelope (`build_state_update_envelope` —
+ * the observed frequency, mode, filter and 2400 Hz width included) are
+ * the server's own. Nothing the server must publish is supplied by hand
+ * here. Python producer companion: `tests/web/test_state_wire_goldens.py`
+ * (drift, wire-schema and connected-scenario pins for the same entry).
+ *
+ * The documents replay through the real frontend transport (the
+ * ws-client over a fake socket, the same seam the CTR case above uses)
+ * and the real store → adapter → wiring chain, with only the scope
+ * hardware faked (this file's `ScopeController` harness). The read-only
+ * width must still draw the overlay with the known-zero shift — and with
+ * `vfoReadback: 'selected_unselected'` the same unresolved slot must
+ * never project a known selection.
+ */
+describe('G7250 passband overlay from the connected producer documents (MOR-5172 review round 2)', () => {
+  type GoldenEntry = {
+    connectedLan: { data: unknown };
+    connectedLanPolled: { data: unknown };
+    connectedLanCapabilities: Capabilities;
+  };
+  const entry = (goldenFile as unknown as Record<string, GoldenEntry>)['G7250'];
+  let socket: MockWebSocket | undefined;
+
+  function sendEnvelope(envelope: { data: unknown }): void {
+    socket!.simulateMessage(JSON.stringify({
+      type: 'state_update', data: structuredClone(envelope),
+    }));
+    flushSync();
+    publishAuthority();
+  }
+
+  /** Replay both connected documents through the real ws-client. */
+  function deliverConnected(overrides: Partial<Capabilities> = {}): void {
+    clearCapabilities();
+    resetRadioState();
+    const caps = validateCapabilities({
+      ...structuredClone(entry.connectedLanCapabilities),
+      ...overrides,
+    });
+    expect(setCapabilities(caps)).toBe(true);
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    setRadioReady(true); setRadioHealth(null);
+    controlTransport.connect('ws://station.test/api/v1/ws');
+    socket = instances[0]; socket.simulateOpen();
+    sendEnvelope(entry.connectedLan);
+  }
+
+  function disconnectTransport(): void {
+    controlTransport.disconnect(); resetCommandLifecycle();
+    setRadioReady(false); setRadioHealth(null);
+  }
+
+  function frameOverDial(pixels = [0, 64, 128, 255]): void {
+    wire.connected();
+    // The window is centered on the dial (1 825 000 Hz, the connected
+    // document's frequency), the way a real radio centers its scope.
+    wire.frame(0, pixels,
+      scopeWire({ sourceId: 'radio', viewStartHz: 1_775_000, viewEndHz: 1_875_000 }));
+  }
+
+  it('maps the relative selected slot to single and draws the read-only width with zero shift', async () => {
+    await render();
+    deliverConnected();
+    try {
+      expect(getCapabilities()!.vfoReadback).toBe('none');
+      expect(getCapabilities()!.capabilities).toContain('filter_width_readback');
+      const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+      flushSync(); await Promise.resolve(); flushSync();
+      frameOverDial();
+      // The next width poll (the server's own second envelope): polls keep
+      // arriving in production, and the projection only captures the
+      // translated window once the geometry evidence is newer than the
+      // window move.
+      sendEnvelope(entry.connectedLanPolled);
+      // A fresh sweep over the same window, as the radio keeps sweeping.
+      frameOverDial([0, 64, 128, 192, 255]);
+      const input = project.mock.calls.at(-1)![1];
+      // The production mapping — not a hand-set selection: the slotless
+      // relative shape projects to the single selection.
+      expect(input.selection).toEqual({ receiver: 'MAIN', slot: 'single' });
+      const result = project.mock.results.at(-1)!.value;
+      expect(result.display.state).toBe('current');
+      expect(result.display.tuple.widthHz).toBe(2400);
+      expect(result.display.tuple.shiftHz).toBe(0);
+      expect(result.geometryPaths).toEqual(['main.filterWidth']);
+      expect(overlay()).not.toBeNull();
+    } finally {
+      disconnectTransport();
+    }
+  });
+
+  it('an unresolved selected_unselected slot never projects a known selection', async () => {
+    deliverConnected({ vfoReadback: 'selected_unselected' });
+    try {
+      const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+      await render();
+      frameOverDial();
+      // The same relative shape is a TRANSIENT unknown on a radio that does
+      // report its slot: the mapping yields no selection, never an invented
+      // slot letter, and the overlay stays down.
+      expect(project.mock.calls.at(-1)![1].selection).toBeNull();
+      expect(overlay()).toBeNull();
+    } finally {
+      disconnectTransport();
+    }
   });
 });

@@ -33,6 +33,7 @@ from rigplane.audio.bridge import AudioBridge
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError
 
 from _portaudio_pool_helpers import drain_pool
+from rigplane.testing.timing import VirtualClock, await_until
 
 # The pool lives in usb_driver, so its warnings carry that logger name —
 # the shared pool's voice, whichever consumer submitted the stuck call.
@@ -217,39 +218,155 @@ async def test_playback_start_timeout_keeps_loop_free_and_fails_start(
 @pytest.mark.timeout(10)
 async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
-    """A stuck TX-capture open must fail the bridge start, not the server."""
+    """A stuck TX-capture open must fail the bridge start, not the server.
+
+    On the shared virtual clock (MOR-4946): the old real 0.05 s budget
+    raced other PortAudio worker calls on a busy xdist worker, so a
+    different operation's warning landed first. Here the capture open
+    is proved entered before virtual time crosses its deadline, so the
+    only warning that can fire is its own.
+
+    ``bridge.start()`` does not finish at the capture deadline: the
+    failed start's teardown first waits one more bound for the still
+    blocked capture open to settle (that branch raises without a
+    warning), then stops the healthy playback leg on a worker. Virtual
+    time is therefore driven through those two deadlines only and then
+    held fixed while the healthy stop finishes in real time. The stop
+    is gated and released only after a real delay, so advancing the
+    clock while waiting for it would cross its own virtual deadline
+    and fire a second warning. Every assertion sits inside the ``try``
+    whose ``finally`` releases the blocked workers and drains the
+    pool, so a failed assertion can never leave a parked worker or
+    ticker behind.
+    """
+    from rigplane.audio.usb_driver import bounded_portaudio_pool
+
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
+    entered = threading.Event()
     backend = FakeAudioBackend([_RP_DEVICE])
-    backend.block_rx_open = gate.wait  # blocks a WORKER thread, never the loop
+
+    def _blocked_rx_open() -> None:
+        entered.set()
+        gate.wait()
+
+    backend.block_rx_open = _blocked_rx_open  # blocks a WORKER thread
     bridge = _make_bridge(backend)
+    before = bounded_portaudio_pool.inflight
+    playback_stop_gate = threading.Event()
+    playback_stop_entered = threading.Event()
 
     ticker = _Ticker()
     ticker_task = ticker.start()
+    task = asyncio.create_task(bridge.start())
     try:
-        started = time.monotonic()
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="capture open to reach its gate",
+        )
+        # Gate the healthy playback stop: its worker cannot finish until
+        # released, a delayed completion that must not move virtual time.
+        playback = backend.tx_streams[0]
+        real_playback_stop = playback.stop
+
+        async def _gated_playback_stop() -> None:
+            playback_stop_entered.set()
+            playback_stop_gate.wait()
+            await real_playback_stop()
+
+        monkeypatch.setattr(playback, "stop", _gated_playback_stop)
+
+        started = virtual_clock()
+        # Advance through the two intended deadlines only: the capture
+        # open's bound, then teardown's settle bound for that blocked
+        # open. After that the healthy playback stop is submitted.
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
+        await await_until(
+            playback_stop_entered.is_set,
+            timeout=5.0,
+            description="healthy playback stop to be submitted",
+        )
+        held_at = virtual_clock()
+        # Hold virtual time fixed and await the healthy teardown in real
+        # time. The gated stop is released after a real delay; a wait
+        # that elapsed the clock here would cross the stop's virtual
+        # deadline (held_at + the bound) and log a second warning.
+        release = threading.Timer(0.3, playback_stop_gate.set)
+        release.daemon = True
+        release.start()
+        try:
+            await await_until(
+                task.done,
+                timeout=5.0,
+                description="bridge start to settle",
+            )
+        finally:
+            release.cancel()
+            playback_stop_gate.set()
+        assert task.done(), "bridge start must settle once the stop finishes"
         with pytest.raises(AudioCaptureOpenTimeoutError):
-            await bridge.start()
-        elapsed = time.monotonic() - started
+            await task
+        elapsed = virtual_clock() - started
+        assert virtual_clock() == held_at, (
+            "virtual time must hold while the healthy teardown finishes"
+        )
+        assert playback.stopped_count == 1, (
+            "the healthy playback leg must still stop after the stuck leg"
+        )
+
+        assert ticker.progressed >= 3, (
+            "event loop should keep making progress while the open is stuck"
+        )
+        # Capture bound plus the teardown's settle bound for the blocked
+        # open; no other PortAudio deadline fires (see the warning count).
+        assert elapsed == pytest.approx(2 * _TEST_TIMEOUT_S, abs=0.03), (
+            "bridge start must fail at the virtual bound, not a real-time race"
+        )
+        assert elapsed < 0.5, "bridge start must fail within the bound (plus margin)"
+        assert bridge.bridge_state == BridgeState.IDLE
+
+        warnings = _warnings(caplog)
+        assert len(warnings) == 1, "exactly one actionable warning on timeout"
+        assert "capture open" in warnings[0].getMessage()
     finally:
-        await ticker.stop()
-        await ticker_task
-
-    assert ticker.progressed >= 3, (
-        "event loop should keep making progress while the open is stuck"
-    )
-    assert elapsed < 0.5, "bridge start must fail within the bound (plus margin)"
-    assert bridge.bridge_state == BridgeState.IDLE
-
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1, "exactly one actionable warning on timeout"
-    assert "capture open" in warnings[0].getMessage()
-
-    # Release LAST: the abandoned open's late-handle close logs its own
-    # warning, which must land after the assertions above (mor1438 shape).
-    gate.set()
-    await drain_pool()
+        # Release even on failure: the abandoned open's late-handle close
+        # logs its own warning, which lands after the assertions above
+        # (mor1438 shape) and is drained here, never left parked.
+        gate.set()
+        playback_stop_gate.set()
+        ticker_task.cancel()
+        await asyncio.gather(ticker_task, return_exceptions=True)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        # drain_pool() parks on loop sleeps and a loop timeout, which are
+        # virtual on this loop: drive the clock in slices, polling in real
+        # time between them, until the pool has settled.
+        drain_task = asyncio.create_task(drain_pool())
+        for _ in range(100):
+            if drain_task.done():
+                break
+            await virtual_clock.elapse(0.01)
+            if not drain_task.done():
+                try:
+                    await await_until(
+                        drain_task.done,
+                        timeout=0.05,
+                        description="PortAudio pool to drain",
+                    )
+                except AssertionError:
+                    pass
+        if not drain_task.done():
+            drain_task.cancel()
+            await asyncio.gather(drain_task, return_exceptions=True)
+            raise AssertionError("PortAudio pool did not drain in virtual time")
+        await drain_task
+        assert bounded_portaudio_pool.inflight == before
 
 
 @pytest.mark.timeout(10)

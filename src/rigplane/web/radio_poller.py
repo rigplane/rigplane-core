@@ -35,7 +35,7 @@ import asyncio
 import dataclasses
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from ..exceptions import CommandError
@@ -59,6 +59,7 @@ from ..capabilities import (
     CAP_FILTER_SHAPE,
     CAP_FILTER_WIDTH,
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
+    CAP_FILTER_WIDTH_READBACK,
     CAP_IP_PLUS,
     CAP_MAIN_SUB_TRACKING,
     CAP_NB,
@@ -107,6 +108,7 @@ from ..core.radio_protocol import (
     RelativeVfoFrequencyWritable,
     RelativeVfoReadbackCapable,
 )
+from ..core.radio_transport import RadioTransport, control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder
 from ..core.state_store import FreshnessState, StateSnapshot, StateStore
 from ..core.tx_target import (
@@ -118,6 +120,7 @@ from ..core.tx_target import (
 )
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
+from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
@@ -125,6 +128,7 @@ from ..runtime._state_queries import (
     wire_parts_for_query,
 )
 from ..runtime.managed_tx_ingress import bind_managed_tx
+from ..runtime.selected_read_fallback import SelectedReadFallback
 from ..runtime.managed_tx_state import submission_refused_for_release_debt
 from ..types import AudioCodec
 from ..runtime.tx_interlock import (
@@ -280,6 +284,13 @@ _ACQUISITION_HEALTHY_GRACE_SECONDS: float = 6.0
 # Waiting the whole TTL before even starting the grace is what kept a lost
 # answer's field stale past its TTL.
 _ACQUISITION_ANSWER_WINDOW_SECONDS: float = 0.5
+
+# MOR-4995: while the start-up gate is open, one read gets this wider
+# answer window — a cold radio (USB wake-up, LAN session start) answers
+# its first reads slowly, and the normal 0.5 s window aborted start-up
+# before the radio had a fair chance. Normal polling after start-up
+# keeps ``_ACQUISITION_ANSWER_WINDOW_SECONDS``.
+_STARTUP_GATE_ANSWER_WINDOW_SECONDS: float = 2.0
 
 # MOR-615: per-DATA-group MOD-input source fields (IC-7610 0x1A 05 00
 # 0x91-0x94). Field name == ``get_<name>`` / ``set_<name>`` radio method
@@ -510,10 +521,7 @@ def _positive_tx_refused_for_release_debt(
     still unconfirmed is routine, so it logs one line instead of a
     traceback. Anything else keeps today's traceback.
     """
-    if (
-        not isinstance(exc, CommandError)
-        or str(exc) != "positive TX admission was rejected"
-    ):
+    if not isinstance(exc, CommandError) or str(exc) != POSITIVE_TX_ADMISSION_REJECTED:
         return False
     submission = entry.positive_tx_submission
     return (
@@ -583,6 +591,9 @@ class RadioPoller:
         # Entries are cleared when a request leaves flight (credited or dropped)
         # so the map never leaks.
         self._acquisition_healthy_grace_started: dict[str, float] = {}
+        # MOR-4995: set by the web start-up gate while it waits; gate
+        # reads then use the wider answer window. Cleared when it closes.
+        self._startup_gate_open = False
         self._queue = queue
         self._connection_generation_capture: Callable[[], int | None] = lambda: getattr(
             self._radio, "_civ_epoch", None
@@ -620,19 +631,33 @@ class RadioPoller:
             self._acquisition_executor is None
             and self._acquisition_scheduler is not None
         ):
+            # MOR-4387: the periodic fixed-edge read addresses the slot
+            # of the scope receiver's CURRENT band and the observed edge,
+            # re-resolved per poll against the live store — never the
+            # 01/01 default that published an unrelated slot's bounds.
+            profile_resolve = acquisition_query_resolver_for_profile(
+                self._profile,
+                fixed_edge_slot=lambda: scope_fixed_edge_slot(
+                    self._profile, self._state_store.snapshot()
+                ),
+            )
+            raw_fallback = getattr(radio, "_selected_read_fallback", None)
+            fallback = (
+                raw_fallback if isinstance(raw_fallback, SelectedReadFallback) else None
+            )
+
+            def resolve_query(path: FieldPath) -> AcquisitionQuery | None:
+                # MOR-5004: the radio's fallback owner picks 25 00/26 00 or
+                # the plain 03/04 right before each send.
+                query = profile_resolve(path)
+                if fallback is None:
+                    return query
+                return fallback.query_to_send(path, query)
+
             self._acquisition_executor = civ_acquisition_executor_for_provider(
                 self._acquisition_scheduler.provider,
                 self._send_one_state_query,
-                # MOR-4387: the periodic fixed-edge read addresses the slot
-                # of the scope receiver's CURRENT band and the observed edge,
-                # re-resolved per poll against the live store — never the
-                # 01/01 default that published an unrelated slot's bounds.
-                resolve_query=acquisition_query_resolver_for_profile(
-                    self._profile,
-                    fixed_edge_slot=lambda: scope_fixed_edge_slot(
-                        self._profile, self._state_store.snapshot()
-                    ),
-                ),
+                resolve_query=resolve_query,
                 supports_cmd29=self._profile.supports_cmd29,
             )
         # Set by default — cleared at _run() start, re-set after initial fetch.
@@ -1446,7 +1471,10 @@ class RadioPoller:
                 *(path for path in paths if self._requestable(scheduler, path)),
                 *self._geometry_readback_paths(scheduler, receiver_id),
             )
-        if type(cmd) is SetMode and CAP_FILTER_WIDTH in self._caps:
+        # Read-side gate (MOR-5172): a width reading can be scheduled for any
+        # profile whose width is OBSERVABLE, including read-only widths like
+        # the G7250's — `filter_width` remains the write-side tag.
+        if type(cmd) is SetMode and CAP_FILTER_WIDTH_READBACK in self._caps:
             filter_width = FieldPath.active(
                 _post_write_receiver_id(cmd), "freq_mode", "filter_width"
             )
@@ -1715,6 +1743,7 @@ class RadioPoller:
 
     async def _run(self) -> None:
         _backoff = 0.0
+        _closed_pause = False
         _MAX_BACKOFF = 5.0  # max pause when radio is disconnected
 
         def entries_for_turn() -> Iterator[CommandQueueEntry]:
@@ -1833,14 +1862,49 @@ class RadioPoller:
                             )
                     await asyncio.sleep(self._adaptive_gap())
 
+                # Keep the disconnected log and paced probes even when the
+                # acquisition drain can suppress sends without raising an error.
+                if not self._transport_open_for_acquisition():
+                    _backoff = max(_backoff, 0.5)
+                    if not _closed_pause:
+                        _closed_pause = True
+                        logger.info(
+                            "radio-poller: radio disconnected, backing off %.1fs",
+                            _backoff,
+                        )
+                elif _closed_pause:
+                    _closed_pause = False
+                    # Errors while the transport was closed must not keep an
+                    # open link behind the old readiness-based error backoff.
+                    _backoff = 0.0
+
                 # If disconnected, back off to avoid log spam
                 if _backoff > 0:
-                    await asyncio.sleep(_backoff)
+                    if _closed_pause:
+                        # A timer may fire just before its deadline. One outer
+                        # timeout avoids rearming that same near-zero remainder.
+                        try:
+                            async with asyncio.timeout(_backoff):
+                                while (
+                                    not self._queue.has_commands
+                                    and not self._transport_open_for_acquisition()
+                                ):
+                                    await self._queue.wait(timeout=self._fast_interval)
+                        except TimeoutError:
+                            pass
+                        if (
+                            self._queue.has_commands
+                            or self._transport_open_for_acquisition()
+                        ):
+                            continue
+                    else:
+                        await asyncio.sleep(_backoff)
                     # Still try one query to detect reconnection
                     try:
                         await self._send_query()
                         if (
-                            getattr(self._radio, "connected", False) is not True
+                            not self._transport_open_for_acquisition()
+                            or getattr(self._radio, "connected", False) is not True
                             or getattr(self._radio, "radio_ready", False) is not True
                         ):
                             _backoff = min(_backoff + 0.5, _MAX_BACKOFF)
@@ -1851,6 +1915,8 @@ class RadioPoller:
                         _backoff = min(_backoff + 0.5, _MAX_BACKOFF)
                         continue
                     except Exception:
+                        if _closed_pause:
+                            _backoff = min(_backoff + 0.5, _MAX_BACKOFF)
                         continue
 
                 # 2. Send fast meter query
@@ -2202,7 +2268,11 @@ class RadioPoller:
                     self._on_state_event("freq_changed", {"freq": freq, "receiver": rx})
             case SetMode(mode=mode, filter_width=fw, receiver=rx):
                 self._refuse_unsupported_receiver(rx, operation="set_mode")
-                if CAP_FILTER_WIDTH in self._caps:
+                # Read-side gate (MOR-5172): a mode change can displace the
+                # width the radio reports, so the OBSERVED width facts are
+                # invalidated whenever the width is readable — including
+                # read-only widths. `filter_width` stays the write-side tag.
+                if CAP_FILTER_WIDTH_READBACK in self._caps:
                     self._state_store.discard(
                         (
                             FieldPath.active(str(rx), "freq_mode", "filter_width"),
@@ -3278,6 +3348,20 @@ class RadioPoller:
         self._request_post_write_readback(cmd)
         return None
 
+    def _answer_window_seconds(self, request: AcquisitionRequest) -> float:
+        """The answer window for *request* right now (MOR-4995).
+
+        An explicit ``timeout`` always wins. Otherwise the wider start-up
+        gate window applies while the gate is open, and the normal window
+        after it closes.
+        """
+
+        if request.timeout is not None:
+            return float(request.timeout)
+        if self._startup_gate_open:
+            return _STARTUP_GATE_ANSWER_WINDOW_SECONDS
+        return _ACQUISITION_ANSWER_WINDOW_SECONDS
+
     def _acquisition_request_expired(
         self,
         request: AcquisitionRequest,
@@ -3299,12 +3383,7 @@ class RadioPoller:
         # answer. Waiting the whole TTL before even starting the grace is
         # what kept a lost answer's field stale past its TTL.
         if sent_at > 0.0:
-            window: float = (
-                request.timeout
-                if request.timeout is not None
-                else _ACQUISITION_ANSWER_WINDOW_SECONDS
-            )
-            return bool(now >= sent_at + window)
+            return bool(now >= sent_at + self._answer_window_seconds(request))
         return bool(now >= request.deadline_monotonic)
 
     def _civ_link_healthy(self, *, now: float) -> bool:
@@ -3377,11 +3456,7 @@ class RadioPoller:
         ttl = request.policy.freshness_ttl_seconds
         if ttl is None or cadence is None:
             return _ACQUISITION_HEALTHY_GRACE_SECONDS
-        deadline: float = (
-            request.timeout
-            if request.timeout is not None
-            else _ACQUISITION_ANSWER_WINDOW_SECONDS
-        )
+        deadline: float = self._answer_window_seconds(request)
         bounded: float = (ttl - cadence) / 2.0
         if bounded < deadline:
             return deadline
@@ -3550,6 +3625,23 @@ class RadioPoller:
             pending_request_count=pending_request_count,
         )
 
+    def _transport_open_for_acquisition(self) -> bool:
+        """Apply the closed-control-transport pause only to serial backends."""
+        if control_transport_of(self._radio) is not RadioTransport.SERIAL:
+            return True
+        control = getattr(self._radio, "control_connected", None)
+        if isinstance(control, bool):
+            return control
+        return getattr(self._radio, "connected", True) is not False
+
+    def _dispatchable_acquisition_requests(
+        self, pending: Sequence[AcquisitionRequest]
+    ) -> Sequence[AcquisitionRequest]:
+        """Filter acquisition while a serial control transport is closed."""
+        if not self._transport_open_for_acquisition():
+            return []
+        return pending
+
     def _state_acquisition_drain(self) -> AcquisitionDrain:
         """Return this seat's drain, built on first use.
 
@@ -3571,7 +3663,7 @@ class RadioPoller:
                 store=lambda: self._state_store,
                 in_flight=self._acquisition_in_flight,
                 expired=self._acquisition_request_expired,
-                dispatchable=lambda pending: pending,
+                dispatchable=self._dispatchable_acquisition_requests,
                 report_failure=self._record_acquisition_failure,
                 report_executor_missing=self._report_acquisition_executor_missing,
                 report_executor_error=self._report_acquisition_executor_error,

@@ -320,6 +320,14 @@ list = ["FIL1", "FIL2", "FIL3"]
 # with native filters untouched. DIGI has no entry at all: not observed on
 # the G7250 (read-only audit 2026-11-09).
 encoding = "segmented_bcd_index"
+# LIVE G7250 LAN 2026-12-02 (MOR-5172, firmware V1.0.1): over LAN the 1A 03
+# answer carries the SAME width index in plain binary (0x21 = 33 -> 2900 Hz
+# at FIL1), where USB serial returns it packed BCD (0x33 = 33, LIVE
+# 2026-11-09, rows above). The segment tables are unchanged; only the index
+# byte's encoding differs per link. The SET direction was NOT probed over
+# LAN — the encoder keeps BCD on both transports until live evidence says
+# otherwise.
+encoding_by_transport = { lan = "segmented_binary_index" }
 width_min_hz = 50
 width_max_hz = 9999
 
@@ -591,6 +599,9 @@ max_power_w = 90  # preliminary vendor spec: 90 W ±1 dB on 50 MHz
 # data for the power slider's scale and label only (per-band rows above);
 # nothing on the write path clamps or rescales by it.
 [power]
+# Power-on by command (MOR-5021): no power_on command and global.tx_state.power_on is
+# unsupported.
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
 max_watts = 100
 
 # ── Meter calibration — piecewise-linear lookup, same [meters.<key>] +
