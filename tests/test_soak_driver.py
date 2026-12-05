@@ -27,6 +27,11 @@ radio disconnect/connect, and pins:
   reconnect cycle's stability probe;
 * the report file and its ``verdict`` field survive a stack-teardown
   ``stop()`` that raises;
+* the simulator holds the session through a late control ping like the
+  real IC-7610 (MOR-5229): with the constructor's accelerated 0.5 s hold
+  (one ping period) a ping held for one period let the hold expire and
+  the radio drop a live client — the retired token behind the watchdog
+  reconnect that CI's post probe sampled;
 * a reconnect cycle still running at the run deadline must not wedge
   the run (the periodic loops must always yield);
 * the multi-session TX scenario (MOR-3538): every end mode of the holder
@@ -34,21 +39,27 @@ radio disconnect/connect, and pins:
   criterion fails when a silent holder keeps the transmitter or a session
   outlives its channel — for unkey, cut and half_open alike, and with the
   leases forced old at the close.
+* the deadline completion (MOR-5260): a first TX execution delayed past
+  the window still runs as real events in shutdown and fails on a
+  sabotaged leak; a partial first round drains exactly its remainder and
+  a certified run starts no extra cycles; a stalled controller reply hits
+  the 60 s shutdown bound and records a FAIL; cancelling mid-completion
+  still finishes every driver-owned task.
 * the post-reconnect stability settle (MOR-3575): a transient surplus
   that drains after recovery passes once settled — even across a long
   flat plateau mid-drain, for FDs and task counts alike, and whether or
   not probe/task capture is on — a persistent one still fails after the
   full window, and the settle gives up at its window or on a hung
   sample. The feeds are scripted; the window test drives a controlled
-  monotonic clock so the deadline itself ends the settle (one late
-  settle sample hangs for real and is bounded by the in-task timeout on
-  the remaining window), and the hung-sample test uses a real 50 ms
-  window against a real 30 s hang. The step sleep is clamped to the
-  remaining window, a sample cancelled inside the ``ps`` fallback kills
-  and reaps its child before the cancellation propagates, and the
-  settle's own bound adds no task to the counts it takes: on the live
-  loop a task delta exactly at tolerance must still settle, measured by
-  both count routes with the CI interpreter's task-wrapping
+  monotonic clock so the deadline itself ends the settle, and the
+  hung-sample test parks the late sample on an event against a virtual
+  50 ms window the test advances past, so the in-task timeout on the
+  remaining window ends it deterministically. The step sleep is clamped
+  to the remaining window, a sample cancelled inside the ``ps`` fallback
+  kills and reaps its child before the cancellation propagates, and the
+  settle's own bound adds no task to the counts it takes: on the shared
+  virtual clock a task delta exactly at tolerance must still settle,
+  measured by both count routes with the CI interpreter's task-wrapping
   ``wait_for`` semantics emulated (Python 3.11; 3.12+ await in-task);
  * the probe's own instruments cannot mask a real leak (MOR-3575 round
    2), over a live HTTP probe path with per-route assertions.
@@ -69,10 +80,12 @@ from unittest.mock import Mock
 
 import pytest
 import aiohttp
+from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 from serial_stub import SerialMockRadio
 
+from rigplane.core.transport import PING_PERIOD
 from rigplane.runtime.controller_authority import ControllerAuthority
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebServer
 from scripts.soak import soak_driver
@@ -412,8 +425,10 @@ class _BlockingPsProcess:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.entered = False
 
     async def communicate(self) -> tuple[bytes, None]:
+        self.entered = True
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
@@ -441,7 +456,9 @@ async def test_ps_output_kills_and_reaps_its_child_when_cancelled(
     proc = _BlockingPsProcess()
     monkeypatch.setattr(soak_driver.asyncio, "create_subprocess_exec", _spawn_ps)
     task = asyncio.create_task(soak_driver._ps_output(["-o", "rss="]))
-    await asyncio.sleep(0.01)  # reach the blocking communicate()
+    await await_until(
+        lambda: proc.entered, description="the ps child reaching communicate()"
+    )
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -636,6 +653,172 @@ async def test_soak_report_written_when_a_stop_raises(
     assert report["durationConfiguredS"] == 6.0
 
 
+# One missed control ping: the next one lands a whole ``PING_PERIOD`` late.
+# The simulator constructor's accelerated hold is one ping period, so it
+# cannot survive this stall; the recorded IC-7610 hold is 85 s.
+_LATE_PING_S = 2 * PING_PERIOD
+# How long the radio keeps delaying the client's control datagrams, from
+# the first one it sees after the stall begins: four pings' worth, so the
+# pings are caught whatever the ping phase when the stall begins.
+_STALL_S = _LATE_PING_S
+# Bound for the client's own logout to reach the radio over loopback at the
+# teardown: a stuck run's limit, not the expected wait.
+_RELEASE_BOUND_S = 10.0
+
+
+class _LateControlPings:
+    """Delays the stack's control datagrams at the simulator's door.
+
+    From :meth:`close` the simulator's fault plan holds each control
+    datagram the client sends for ``_LATE_PING_S`` — a ping that lands
+    late on the wire, as it does on a descheduled runner — for the first
+    ``_STALL_S`` of them; then the stream passes through untouched again.
+    The delayed datagrams keep their order, and nothing else about the
+    link changes.
+    """
+
+    def __init__(self) -> None:
+        self.sim: soak_driver.MockIcomRadio | None = None
+        self.closed_at_s: float | None = None
+        self.logins_at_close = 0
+        self.held_at_close = False
+        # Settles with why the recovered session ended next: the client's
+        # own logout at the teardown, or the radio dropping it.
+        self.release: asyncio.Task[str | None] | None = None
+        self.rule = FaultRule(
+            delay_s=_LATE_PING_S, preserve_order=True, duration_s=_STALL_S
+        )
+        self.plan = FaultPlan(control_from_client=self.rule)
+
+    def close(self, sim: soak_driver.MockIcomRadio, *, elapsed_s: float) -> None:
+        self.sim = sim
+        self.closed_at_s = elapsed_s
+        self.logins_at_close = sim.login_count
+        self.held_at_close = sim.session_held
+        # Named with the driver's own prefix so the soak's task probe does
+        # not count the observer as the stack's.
+        self.release = asyncio.create_task(
+            sim.wait_session_released(),
+            name=soak_driver._DRIVER_TASK_PREFIX + "late-ping-release",
+        )
+        # ``_reconnect_cycle`` clears ``sim.fault_plan`` in a ``finally`` as
+        # soon as this connect returns; the plan goes in on the next loop
+        # pass, after that and before the settle that follows it.
+        asyncio.get_running_loop().call_soon(self._install)
+
+    def _install(self) -> None:
+        assert self.sim is not None
+        self.sim.fault_plan = self.plan
+
+    async def await_release(self) -> None:
+        """Let the client's own logout land before the radio goes away."""
+        release = self.release
+        if release is not None and not release.done():
+            await await_until(
+                release.done,
+                _RELEASE_BOUND_S,
+                description="the client's logout to release the session",
+            )
+
+    def stop(self) -> None:
+        """What a run that ended early may leave behind."""
+        if self.release is not None and not self.release.done():
+            self.release.cancel()
+
+
+async def test_soak_keeps_the_session_through_a_late_control_ping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-5229: the soak's simulator holds the session like a real radio.
+
+    ``test_soak_smoke_report_shape_and_incomplete_verdict`` failed on a
+    loaded CI runner (FAIL, not INCOMPLETE): the stack's CI-V data watchdog
+    escalated to a full reconnect mid-window ("control session dead:
+    reject") and the post probe sampled the stack during its own teardown
+    (fds 12 -> 10, tasks 34 -> 25). A reject needs a retired simulator
+    token, and the one client-independent path to it is the dead-session
+    hold expiring. The soak built its simulator with the constructor's
+    accelerated 0.5 s hold — one ``PING_PERIOD`` — so one late control ping
+    let it expire; the real IC-7610 holds a dead client's session for
+    83.4-85.9 s (MOR-3391). MOR-4946 is the same defect in the fixtures.
+
+    Forced order, mid-window right after the forced reconnect recovered:
+    every control datagram the client sends is held at the simulator for
+    ``_LATE_PING_S``, so the next ping refreshes the hold that late. The
+    loop fires its timers in order: with a 0.5 s hold the expiry timer
+    (armed by the last refresh) runs before the stall ends and the radio
+    drops a live, pinging client (RED: the session ends in
+    ``keepalive_timeout``; a one-period hold has no margin anyway, so the
+    forced RED may already fire at the recovery before the stall, when the
+    next ping lands milliseconds behind the expiry). With the recorded
+    hold the late ping re-arms it and nothing happens: the session ends
+    only at the client's own logout, the stack never logs in again, and
+    the stability checks pass.
+    """
+    gate = _LateControlPings()
+    real_connect = soak_driver.SoakDriver._do_connect_until_recovered
+    real_sim_stop = soak_driver.MockIcomRadio.stop
+
+    async def _connect_then_late_ping(
+        self: soak_driver.SoakDriver, deadline_s: float
+    ) -> bool:
+        recovered = await real_connect(self, deadline_s)  # type: ignore[arg-type]
+        if recovered and gate.sim is None:
+            gate.close(self._sim, elapsed_s=self._elapsed())
+        return recovered
+
+    async def _stop_after_release(self: soak_driver.MockIcomRadio) -> None:
+        # The stack disconnects the client and then stops the simulator.
+        # The logout is a datagram the radio handles only when it is
+        # delivered, so let it land before the sockets close.
+        try:
+            await gate.await_release()
+        finally:
+            await real_sim_stop(self)
+
+    monkeypatch.setattr(
+        soak_driver.SoakDriver, "_do_connect_until_recovered", _connect_then_late_ping
+    )
+    monkeypatch.setattr(soak_driver.MockIcomRadio, "stop", _stop_after_release)
+    try:
+        report = await soak_driver.run_soak(_smoke_config())
+    finally:
+        gate.stop()
+    sim = gate.sim
+    assert sim is not None and gate.closed_at_s is not None
+    # Every control datagram in the window is delayed, pings included.
+    assert gate.rule.matched >= 1, "the stall delayed no control datagram"
+    first = report["reconnects"][0]
+    assert first["recovered"]
+    assert first["windowStartS"] <= gate.closed_at_s <= first["windowEndS"], (
+        "the late ping must land inside the reconnect window"
+    )
+    # The window closed and its last delayed datagram landed inside the
+    # run: the first datagram comes within a ping period of the close.
+    stall_end_s = gate.closed_at_s + PING_PERIOD + _STALL_S + _LATE_PING_S
+    assert stall_end_s < report["durationActualS"], (
+        "the stall never ended inside the run"
+    )
+
+    # The radio never dropped the recovered session: it ended at the
+    # client's own logout, and the stack never logged in again on its own.
+    release = gate.release
+    assert release is not None and release.done(), "the session never ended"
+    assert release.result() in sim.CLIENT_END_REASONS, release.result()
+    # An observer that starts on an unheld radio settles with an earlier
+    # release's reason, so the reason above is about this session only
+    # when one was held as the stall began.
+    assert gate.held_at_close, "no session was held when the stall began"
+    assert sim.login_count == gate.logins_at_close
+
+    # So the post probe compared two steady states.
+    assert report["error"] is None
+    for name in ("fdsStability", "tasksStability"):
+        criterion = report["criteria"][name]
+        assert criterion["status"] == "PASS", criterion
+    assert report["verdict"] != "FAIL"
+
+
 # ---------------------------------------------------------------------------
 # MOR-3538: the multi-session TX scenario
 # ---------------------------------------------------------------------------
@@ -731,6 +914,192 @@ async def test_soak_multi_session_tx_fails_when_a_session_outlives_its_channel(
         v.startswith(f"{mode}: ") and "left after the cycle" in v
         for v in tx["violations"]
     ), tx
+
+
+# MOR-5260: finishing the open TX round past the deadline
+# ---------------------------------------------------------------------------
+
+
+def _set_soak_clock_at_readiness(
+    monkeypatch: pytest.MonkeyPatch, clock: VirtualClock
+) -> None:
+    """Control the operated window while socket I/O and TX timers use real time."""
+    real_wait_ready = soak_driver.SoakDriver._wait_ready
+
+    async def wait_ready(self: soak_driver.SoakDriver, timeout_s: float) -> bool:
+        ready = await real_wait_ready(self, timeout_s)
+        if ready:
+            monkeypatch.setattr(self, "_elapsed", clock)
+        return ready
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_wait_ready", wait_ready)
+
+
+@pytest.mark.timeout(90, method="thread")
+async def test_soak_deadline_completion_fails_a_sabotaged_open_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown detects a real session leak when no TX ran in the window."""
+    config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    clock = VirtualClock()
+    _set_soak_clock_at_readiness(monkeypatch, clock)
+    monkeypatch.setattr(ControllerAuthority, "detach", lambda self, ticket: None)
+    monkeypatch.setattr(soak_driver, "_TX_END_MODES", ("unkey",))
+    parked = asyncio.Event()
+    periodic_stopped = asyncio.Event()
+    cycle_starts: list[tuple[float, bool]] = []
+    real_once = soak_driver.SoakDriver._tx_sessions_once
+    real_cycle = soak_driver.SoakDriver._tx_sessions_cycle
+
+    async def gated_once(self: soak_driver.SoakDriver) -> None:
+        if not parked.is_set():
+            parked.set()
+            clock.advance(config.duration_s + 1.0)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                periodic_stopped.set()
+        await real_once(self)
+
+    async def recording_cycle(self: soak_driver.SoakDriver, mode: str) -> list[str]:
+        cycle_starts.append((self._elapsed(), periodic_stopped.is_set()))
+        return await real_cycle(self, mode)
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_once", gated_once)
+    monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_cycle", recording_cycle)
+    report = await asyncio.wait_for(
+        soak_driver.run_soak(config),
+        timeout=90.0,
+    )
+    assert cycle_starts == [(config.duration_s + 1.0, True)]
+    tx = report["criteria"]["txSessions"]
+    assert tx["status"] == "FAIL", tx
+    assert any("left after the cycle" in v for v in tx["violations"]), tx
+    assert report["verdict"] == "FAIL"
+
+
+@pytest.mark.timeout(90, method="thread")
+@pytest.mark.parametrize(
+    "modes", [soak_driver._TX_END_MODES, ("unkey",)], ids=["partial", "certified"]
+)
+async def test_soak_deadline_completion_finishes_a_partial_round_but_leaves_a_certified_run_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    modes: tuple[str, ...],
+) -> None:
+    """Finish exactly the unrun modes after the first cycle closes the window."""
+    config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    clock = VirtualClock()
+    _set_soak_clock_at_readiness(monkeypatch, clock)
+    monkeypatch.setattr(soak_driver, "_TX_END_MODES", modes)
+    cycle_starts: list[tuple[str, float]] = []
+    real_cycle = soak_driver.SoakDriver._tx_sessions_cycle
+
+    async def recording_cycle(self: soak_driver.SoakDriver, mode: str) -> list[str]:
+        started_at = self._elapsed()
+        problems = await real_cycle(self, mode)
+        cycle_starts.append((mode, started_at))
+        if len(cycle_starts) == 1:
+            clock.advance(config.duration_s + 1.0)
+        return problems
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_cycle", recording_cycle)
+    report = await asyncio.wait_for(
+        soak_driver.run_soak(config),
+        timeout=90.0,
+    )
+    tx = report["criteria"]["txSessions"]
+    assert tx["status"] == "PASS", tx
+    assert tx["cycles"] == len(modes), tx
+    assert sorted(mode for mode, _ in cycle_starts) == sorted(modes)
+    assert [elapsed for _, elapsed in cycle_starts] == [0.0] + [
+        config.duration_s + 1.0
+    ] * (len(modes) - 1)
+
+
+@pytest.mark.timeout(10, method="thread")
+async def test_soak_shutdown_completion_is_bounded_and_records_a_failure(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    """A controller that stalls on open yields a FAIL after 60 virtual seconds."""
+    driver = soak_driver.SoakDriver(
+        _smoke_config(tx_sessions_interval_s=100.0),
+        "http://127.0.0.1:1",
+        "127.0.0.1:1",
+        SimpleNamespace(ptt_on=False),
+    )
+    driver._connection_state = "connected"
+    entered = asyncio.Event()
+    stalled = asyncio.Event()
+
+    async def stalling_open(self: soak_driver._TxSessionClient) -> None:
+        entered.set()
+        await stalled.wait()
+
+    async def periodic() -> None:
+        await stalled.wait()
+
+    monkeypatch.setattr(soak_driver._TxSessionClient, "open", stalling_open)
+    periodic_task = asyncio.create_task(periodic())
+    completion = asyncio.create_task(driver._finish_tx_at_shutdown(periodic_task))
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        assert periodic_task.cancelled()
+        await virtual_clock.elapse(59.0)
+        assert not completion.done()
+        await virtual_clock.elapse(2.0)
+        assert completion.done(), "TX completion outlived its shutdown bound"
+        completion.result()
+    finally:
+        completion.cancel()
+        periodic_task.cancel()
+        await asyncio.gather(completion, periodic_task, return_exceptions=True)
+    report = driver._build_report()
+    tx = report["criteria"]["txSessions"]
+    assert tx["status"] == "FAIL" and tx["cycles"] == 0, tx
+    (violation,) = tx["violations"]
+    assert violation.startswith("completion: "), tx
+    assert report["verdict"] == "FAIL"
+
+
+@pytest.mark.timeout(90, method="thread")
+async def test_soak_cancelling_during_deadline_completion_finishes_driver_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling while the shutdown completion awaits a TX cycle must still
+    cancel and gather the background loops: no driver-owned task survives."""
+    config = _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    clock = VirtualClock(start=config.duration_s + 1.0)
+    _set_soak_clock_at_readiness(monkeypatch, clock)
+    live_driver_tasks: set[asyncio.Task[Any]] = set()
+
+    async def gated_cycle(self: soak_driver.SoakDriver, mode: str) -> list[str]:
+        assert self._elapsed() > config.duration_s
+        live_driver_tasks.update(
+            task for task in asyncio.all_tasks() if task.get_name().startswith("soak-")
+        )
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable: the cancellation unwinds the wait")
+
+    monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_cycle", gated_cycle)
+    run_task = asyncio.create_task(soak_driver.run_soak(config))
+    try:
+        await await_until(
+            lambda: bool(live_driver_tasks) or run_task.done(),
+            timeout=30.0,
+            description="shutdown to enter the stalled TX cycle",
+        )
+        assert not run_task.done(), "soak exited before TX completion"
+    finally:
+        run_task.cancel()
+        await asyncio.gather(run_task, return_exceptions=True)
+    assert run_task.cancelled()
+    assert {task.get_name() for task in live_driver_tasks} >= {
+        "soak-ws-state",
+        "soak-ws-audio",
+    }
+    leftover = [task.get_name() for task in live_driver_tasks if not task.done()]
+    assert leftover == []
 
 
 async def test_soak_multi_session_tx_catches_a_leak_whatever_the_age_of_the_leases(
@@ -947,25 +1316,26 @@ async def test_renew_gives_a_session_its_full_lease_whatever_its_age() -> None:
 
     The cycle renews every live lease just before it closes its clients, so a
     session that is not ended by its channel's loss stays a full ``TTL_MS``.
-    Driven on a fake controller clock: a lease aged to within 1.5 s of its end
-    is back at the full ``TTL_MS`` after ``renew``, deterministically.
+    Driven on a virtual clock seeded from the controller's own clock: a lease
+    aged to within 1.5 s of its end is back at the full ``TTL_MS`` after
+    ``renew``, deterministically.
     """
     from rigplane.runtime.controller_authority import ControllerAuthority
 
     stack = await soak_driver._start_simulator_stack(managed_tx=True)
     try:
         controller = stack.web._controller
-        now = [time.monotonic()]
-        controller._clock = lambda: now[0]
+        clock = VirtualClock(start=controller._clock())
+        controller._clock = clock
         client = soak_driver._TxSessionClient(f"http://127.0.0.1:{stack.web_port}")
         await client.open()
         try:
             (session,) = controller._sessions.values()
-            now[0] += (ControllerAuthority.TTL_MS - 1500) / 1000
-            assert session.deadline - now[0] == pytest.approx(1.5)
+            clock.advance((ControllerAuthority.TTL_MS - 1500) / 1000)
+            assert session.deadline - clock() == pytest.approx(1.5)
             await client.renew()
             ttl = ControllerAuthority.TTL_MS / 1000
-            assert session.deadline - now[0] == pytest.approx(ttl)
+            assert session.deadline - clock() == pytest.approx(ttl)
             # A leaked session then outlives the check window by at least one
             # reaper tick, so the reaper cannot end it inside the window: the
             # coincidence of lease end and window end that failed the release
@@ -976,6 +1346,17 @@ async def test_renew_gives_a_session_its_full_lease_whatever_its_age() -> None:
             await client.close()
     finally:
         await stack.aclose()
+
+
+async def _parked() -> None:
+    """A never-completing task that arms no timer.
+
+    Leak and boundary tasks only have to be pending in the task population
+    the stability criteria count; parking them on an event (rather than a
+    long ``asyncio.sleep``) keeps the suite off the real clock.
+    """
+
+    await asyncio.Event().wait()
 
 
 def _process_script(
@@ -1032,10 +1413,12 @@ async def _run_cycle_with_process_script(
     script: Callable[[], dict[str, int]],
     *,
     hang_call: int | None = None,
+    hang_event: asyncio.Event | None = None,
     probe_diagnostics: bool = False,
     task_provenance: bool = False,
     clock: _SettleClock | None = None,
     baseline_settle: bool = False,
+    owned_counts: bool = False,
 ) -> tuple[soak_driver.SoakDriver, list[float]]:
     """One recovered cycle over a scripted feed; records asyncio.sleep delays.
 
@@ -1046,8 +1429,12 @@ async def _run_cycle_with_process_script(
     mode with it off.
 
     ``hang_call`` makes the Nth ``fetch_runtime`` call sleep 30 real
-    seconds (an unbounded sampler hang). ``clock``, when given, is
-    only advanced by every sample and sleep recorded here, driving
+    seconds (an unbounded sampler hang). ``hang_event``, when given,
+    parks that call on an event instead — set when the hang starts, and
+    never released: the caller drives the settle's virtual clock past
+    the window itself, so the in-task timeout on the remaining window
+    is what ends the sample, deterministically. ``clock``, when given,
+    is only advanced by every sample and sleep recorded here, driving
     the settle's deadline arithmetic; installing it as the driver's
     ``time.monotonic`` is the caller's job (see the window and clamp
     tests), because patching the ``time`` module attribute inside the
@@ -1072,7 +1459,11 @@ async def _run_cycle_with_process_script(
         nonlocal calls
         calls += 1
         if hang_call is not None and calls == hang_call:
-            await real_sleep(30.0)
+            if hang_event is not None:
+                hang_event.set()
+                await asyncio.Event().wait()
+            else:
+                await real_sleep(30.0)
         feed = script()
         if clock is not None:
             clock.advance_by_sample()
@@ -1097,11 +1488,21 @@ async def _run_cycle_with_process_script(
 
     real_probe = driver._stability_probe
 
-    async def probe(phase: str = "pre", *, settle_baseline: bool = False) -> Any:
+    async def probe(
+        phase: str = "pre",
+        *,
+        settle_baseline: bool = False,
+        pre: soak_driver.ProcessSample | None = None,
+    ) -> Any:
         return await real_probe(
-            phase, settle_baseline=settle_baseline and baseline_settle
+            phase, settle_baseline=settle_baseline and baseline_settle, pre=pre
         )
 
+    async def drain() -> None:
+        pass
+
+    if owned_counts:
+        driver._runtime_task_adapter = SimpleNamespace(wait_for_transient_work=drain)
     monkeypatch.setattr(driver, "_stability_probe", probe)
     monkeypatch.setattr(sampler, "fetch_runtime", runtime)
     monkeypatch.setattr(sampler, "fetch_connection_status", status)
@@ -1247,30 +1648,35 @@ async def test_stability_settle_clamps_its_step_sleep_to_the_remaining_window(
     assert sleeps[1] < soak_driver._STABILITY_SETTLE_STEP_S
 
 
+@virtual_clock  # type: ignore[untyped-decorator]
 async def test_stability_settle_gives_up_on_a_hung_sample(
-    monkeypatch: pytest.MonkeyPatch,
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A sample past the window ends the settle; the cycle still concludes.
 
-    The 7th runtime call is the settle's first sample; it hangs 30 real
-    seconds against a real 50 ms window, and the in-task timeout on
-    the remaining window cancels it. The outer 10 s bound is the
-    discrimination: without the timeout in _settle_sample the injected
-    hang is unguarded, the bound fires TimeoutError, and this test goes
-    red instead of passing after 30 s.
+    The 7th runtime call is the settle's first sample; it parks on an
+    event (an unbounded sampler hang with no timer of any kind) against
+    a virtual 50 ms window. The test advances the shared virtual clock
+    past the window, which fires the in-task timeout on the remaining
+    window and ends the sample: without the timeout in _settle_sample
+    the parked sample never ends and the virtual-clock watchdog trips
+    instead of this test passing. Nothing here waits out real time.
     """
+    clock.scope_to(monkeypatch, soak_driver)
     monkeypatch.setattr(soak_driver, "_STABILITY_SETTLE_WINDOW_S", 0.05)
     script = _process_script([48, 48, 48, 56, 55, 54, 48, 48, 48])
-    started = time.monotonic()
-    driver, sleeps = await asyncio.wait_for(
+    hung = asyncio.Event()
+    cycle = asyncio.create_task(
         _run_cycle_with_process_script(
             monkeypatch,
             script,
             hang_call=2 * soak_driver._STABILITY_PROBE_COUNT + 1,
-        ),
-        timeout=10.0,
+            hang_event=hung,
+        )
     )
-    assert time.monotonic() - started < 5.0
+    await await_until(hung.is_set, description="the hung settle sample starting")
+    await clock.elapse(soak_driver._STABILITY_SETTLE_WINDOW_S + 0.01)
+    driver, sleeps = await cycle
     (entry,) = driver._reconnects
     assert entry["recovered"] is True
     assert entry["fdsPost"] == 48
@@ -1278,8 +1684,9 @@ async def test_stability_settle_gives_up_on_a_hung_sample(
     assert sleeps == [3.0]
 
 
+@virtual_clock  # type: ignore[untyped-decorator]
 async def test_stability_settle_counts_no_task_of_its_own(
-    monkeypatch: pytest.MonkeyPatch,
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The settle's bound must not add a task to the counts it takes.
 
@@ -1296,7 +1703,8 @@ async def test_stability_settle_counts_no_task_of_its_own(
     delta, the boundary reads as a surplus that never drains, and the
     settle spins to its window; the in-task bound never calls
     ``wait_for``, both routes read exactly the delta, and the settle
-    ends after the initial sample plus three stable readings.
+    reaches validation after the initial sample plus three stable readings,
+    and the validating trio sees the same task population.
     """
     driver = soak_driver.SoakDriver(
         soak_driver.SoakConfig(duration_s=45),
@@ -1333,14 +1741,21 @@ async def test_stability_settle_counts_no_task_of_its_own(
     ) -> Any:
         return await real_wait_for(asyncio.ensure_future(awaiting), timeout)
 
+    # The settle's window, deadlines and step sleeps all run on the shared
+    # virtual clock: each step sleep jumps it by exactly 0.25 s, so the four
+    # readings and the at-tolerance verdict are exact with no real waiting.
+    # No virtual timer has to fire for the settle to conclude (it ends on
+    # the calm streak, inside the window), so nothing is advanced explicitly
+    # — elapsing past the window would end the settle before the streak the
+    # assertions below pin.
+    clock.scope_to(monkeypatch, soak_driver)
     monkeypatch.setattr(
         soak_driver.asyncio, "wait_for", wait_for_wrapping_its_awaitable_in_a_task
     )
     baseline_runtime = len(asyncio.all_tasks())
     baseline_fallback = soak_driver._server_asyncio_task_count()
     extras = [
-        asyncio.create_task(asyncio.sleep(30.0))
-        for _ in range(soak_driver.STABILITY_TOLERANCE)
+        asyncio.create_task(_parked()) for _ in range(soak_driver.STABILITY_TOLERANCE)
     ]
     try:
         pre = soak_driver.ProcessSample(
@@ -1350,7 +1765,7 @@ async def test_stability_settle_counts_no_task_of_its_own(
             asyncio_tasks=baseline_fallback,
             connection="connected",
         )
-        await driver._settle_stability_counts(pre)
+        await driver._stability_probe("post", pre=pre)
     finally:
         for extra in extras:
             extra.cancel()
@@ -1364,9 +1779,12 @@ async def test_stability_settle_counts_no_task_of_its_own(
         count - baseline_runtime == soak_driver.STABILITY_TOLERANCE
         for count in runtime_route_counts
     )
-    assert (
-        len(fallback_route_counts) == 1 + soak_driver._STABILITY_SETTLE_STABLE_READINGS
+    expected_samples = (
+        1
+        + soak_driver._STABILITY_SETTLE_STABLE_READINGS
+        + soak_driver._STABILITY_PROBE_COUNT
     )
+    assert len(fallback_route_counts) == expected_samples
 
 
 async def test_stability_settle_waits_out_a_long_plateau_before_late_decay(
@@ -1538,6 +1956,66 @@ async def test_stability_without_baseline_settle_fails_a_drained_deficit(
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
 
 
+async def test_stability_pre_probe_is_not_lifted_by_the_stacks_own_poll_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre probe reads the resident population, not a poll in flight (MOR-5212).
+
+    The baseline settle ends on a calm streak, and the three probe samples
+    follow within milliseconds. The stack's own periodic work is not paused
+    by the driver: the radio poller's CI-V command in flight, its Python
+    3.11 ``wait_for`` inner task and a second debounced state broadcast
+    were alive in two of the three pre samples of CI run
+    ``test_soak_multi_session_tx_passes_in_every_end_mode_beside_a_reconnect``
+    (tasksPre 38, tasksPost 35, delta -3 against the owned tolerance 2).
+    The same feed with the in-process tolerances: the settle saw the
+    resident 35, so the baseline is 35 however the last three samples read.
+    RED on the old probe: it reported the median of its own three samples.
+    """
+    # settle: 38, 35 (a decrease resets the calm streak), 35, 35, 35;
+    # pre probe: 38, 38, 38; post probe: 35, 35, 35.
+    tasks_values = [38, 35, 35, 35, 35] + [38] * 3 + [35] * 3
+    script = _process_script([48] * 20, tasks_values=tasks_values)
+
+    driver, sleeps = await _run_cycle_with_process_script(
+        monkeypatch, script, baseline_settle=True, owned_counts=True
+    )
+    (entry,) = driver._reconnects
+    assert entry["recovered"] is True
+    assert entry["ownedPopulation"] is True
+    assert entry["tasksPre"] == 35
+    assert entry["tasksPost"] == 35
+    assert _stability_status(entry, "tasks")["status"] == "PASS"
+    assert _stability_status(entry, "fds")["status"] == "PASS"
+    # Baseline settle: four resamples (the drop resets the calm count), then
+    # the post settle's 3 s wait.
+    assert sleeps[:4] == [soak_driver._STABILITY_SETTLE_STEP_S] * 4
+    assert sleeps[4] == 3.0
+
+
+async def test_stability_post_probe_is_not_lifted_by_the_stacks_own_poll_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The post validation trio can catch the same poll work as pre (MOR-5212)."""
+    # Pre settle and trio, initial post trio, then post settle and trio.
+    # Once the last burst drains, the feed holds at the resident count.
+    tasks_values = [35] * 4 + [38] * 6 + [35] * 4 + [38] * 3 + [35] * 4
+    script = _process_script([48] * len(tasks_values), tasks_values=tasks_values)
+    driver, _sleeps = await _run_cycle_with_process_script(
+        monkeypatch,
+        script,
+        baseline_settle=True,
+        owned_counts=True,
+        probe_diagnostics=True,
+    )
+    (entry,) = driver._reconnects
+    assert entry["recovered"] is True
+    assert entry["tasksPre"] == entry["tasksPost"] == 35
+    assert _stability_status(entry, "tasks")["status"] == "PASS"
+    diagnostic = driver._build_report()["probeDiagnostics"]
+    assert diagnostic["phases"]["post"]["median"]["asyncioTasks"] == 38
+
+
 async def test_stability_baseline_settle_is_bounded_by_its_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1563,17 +2041,27 @@ async def test_stability_baseline_settle_is_bounded_by_its_budget(
     assert sleeps[budget] == 3.0
 
 
+@pytest.mark.parametrize(
+    ("pre_tasks", "post_tasks", "owned_counts"),
+    [(30, 40, False), (38, 41, True)],
+    ids=["process-wide", "owned"],
+)
 async def test_stability_baseline_settle_never_hides_a_persistent_surplus(
     monkeypatch: pytest.MonkeyPatch,
+    pre_tasks: int,
+    post_tasks: int,
+    owned_counts: bool,
 ) -> None:
     """A settled baseline still fails a post count that stays above it."""
-    script = _process_script([48] * 40, tasks_values=[30] * 4 + [30] * 3 + [40] * 30)
+    script = _process_script(
+        [48] * 40, tasks_values=[pre_tasks] * 7 + [post_tasks] * 30
+    )
     driver, _sleeps = await _run_cycle_with_process_script(
-        monkeypatch, script, baseline_settle=True
+        monkeypatch, script, baseline_settle=True, owned_counts=owned_counts
     )
     (entry,) = driver._reconnects
-    assert entry["tasksPre"] == 30
-    assert entry["tasksPost"] == 40
+    assert entry["tasksPre"] == pre_tasks
+    assert entry["tasksPost"] == post_tasks
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
 
 
@@ -1624,16 +2112,25 @@ async def test_stability_probe_drains_session_work_and_counts_late_leaks(
             tasks.extend(spike)
         return True
 
-    settle = driver._settle_stability_counts
+    settle = driver._settle_quiesced_counts
+    probe_samples = driver._stability_probe_samples
 
-    async def settle_before_leak(pre: soak_driver.ProcessSample) -> Any:
-        release_spike.set()
-        await asyncio.gather(*spike)
-        result = await settle(pre)
-        # The leak arrives after the settle's final reading, before the re-probe.
-        assert len(adapter.owned_task_population()) == 0
-        tasks.extend(asyncio.create_task(release_leak.wait()) for _ in range(3))
-        return result
+    async def settle_before_leak(
+        phase: str, pre: soak_driver.ProcessSample | None
+    ) -> soak_driver.ProcessSample:
+        if pre is not None:
+            release_spike.set()
+            await asyncio.gather(*spike)
+        return await settle(phase, pre)
+
+    async def probe_with_leak(
+        phase: str, *, retry: bool = False
+    ) -> soak_driver.ProcessSample:
+        if retry:
+            # The leak arrives after the calm streak, at the validating trio.
+            assert len(adapter.owned_task_population()) == 0
+            tasks.extend(asyncio.create_task(release_leak.wait()) for _ in range(3))
+        return await probe_samples(phase, retry=retry)
 
     async def control(action: str) -> None:
         pass
@@ -1650,7 +2147,8 @@ async def test_stability_probe_drains_session_work_and_counts_late_leaks(
     monkeypatch.setattr(driver, "_wait_connection", disconnected)
     monkeypatch.setattr(driver, "_do_connect_until_recovered", connect)
     if late_leak:
-        monkeypatch.setattr(driver, "_settle_stability_counts", settle_before_leak)
+        monkeypatch.setattr(driver, "_settle_quiesced_counts", settle_before_leak)
+        monkeypatch.setattr(driver, "_stability_probe_samples", probe_with_leak)
     else:
         closing = asyncio.create_task(channel())
         web._client_tasks[closing] = "controller-session-test"
@@ -2143,7 +2641,7 @@ async def test_fallback_pre_runtime_post_excludes_slow_probe_close(
         for _ in range(leaked_fds):
             leaks.append(socket.create_connection(live.leak_addr))
         for _ in range(leaked_tasks):
-            leak_tasks.append(asyncio.create_task(asyncio.sleep(3600.0)))
+            leak_tasks.append(asyncio.create_task(_parked()))
         post, routes = await live.probe(2.0)
         assert routes == ("runtime", "runtime")
         verdict = _stability_criteria_for(
@@ -2186,7 +2684,7 @@ async def test_runtime_outage_keeps_one_owned_population_and_verdict() -> None:
         leak_size = soak_driver.IN_PROCESS_TASK_STABILITY_TOLERANCE + 1
         for _ in range(leak_size):
             leaks.append(socket.create_connection(live.leak_addr))
-            leak_tasks.append(asyncio.create_task(asyncio.sleep(3600.0)))
+            leak_tasks.append(asyncio.create_task(_parked()))
         live.serving["up"] = False
         post, routes = await live.probe(4.0)
         assert routes == ("driver", "driver")
@@ -2232,7 +2730,15 @@ async def test_stability_probe_drains_replay_without_hiding_socket_leaks(
                 f"127.0.0.1:{stack.rigctld_port}",
                 stack.sim,
             )
-            driver._t0 = time.monotonic()
+            # Elapsed time and every deadline the driver computes read the
+            # shared virtual clock from here on; the constructor's _t0 of
+            # 0.0 already anchors elapsed time at the clock's start, so no
+            # wall-clock read is needed. The loop stays real: the full
+            # simulator stack (radio pollers, unsolicited CI-V) needs real
+            # timers to make progress, but every timer on this path outlives
+            # the test, so none of them gates an assertion.
+            clock = VirtualClock()
+            clock.scope_to(monkeypatch, soak_driver)
             driver._connection_state = "connected"
             driver._runtime_task_adapter = adapter
             driver._sampler = soak_driver.ProcessMetricsSampler(
@@ -2272,10 +2778,14 @@ async def test_stability_probe_drains_replay_without_hiding_socket_leaks(
                 tasks.append(pre_task)
                 # Without the barrier, retain the replay through the whole pre
                 # trio; with it, release as soon as admission has paused.
-                while not pre_task.done() and not getattr(
-                    driver, "_transient_paused", False
-                ):
-                    await asyncio.sleep(0)
+                # The wait ends when the probe finishes either way, so a
+                # pause that flips back before this resumes cannot wedge it.
+                await await_until(
+                    lambda: (
+                        pre_task.done() or getattr(driver, "_transient_paused", False)
+                    ),
+                    description="the pre probe finishing or pausing admission",
+                )
                 release.set()
                 await replay_done.wait()
                 pre = await pre_task
@@ -2311,7 +2821,14 @@ async def test_stability_probe_defers_new_periodic_actions_until_trio_finishes(
     driver = soak_driver.SoakDriver(
         _smoke_config(), "", "", SimpleNamespace(fault_plan=None)
     )
-    driver._t0 = time.monotonic()
+    # Elapsed time and every deadline the driver computes read the shared
+    # virtual clock from here on; the constructor's _t0 of 0.0 already
+    # anchors elapsed time at the clock's start, so no wall-clock read is
+    # needed. The loop stays real: the live probe stack answers over real
+    # sockets, but every timer on this path (the 40 s quiesce bound, the 5 s
+    # fetch bound) outlives the test, so none of them gates an assertion.
+    clock = VirtualClock()
+    clock.scope_to(monkeypatch, soak_driver)
     driver._sampler = live.sampler
     sampling = asyncio.Event()
     finish = asyncio.Event()
@@ -2355,13 +2872,24 @@ async def test_stability_probe_defers_new_periodic_actions_until_trio_finishes(
 
 
 @pytest.mark.parametrize("interrupt", ["timeout", "cancel"])
+@virtual_clock  # type: ignore[untyped-decorator]
 async def test_stability_drain_is_bounded_and_restores_admission(
-    monkeypatch: pytest.MonkeyPatch, interrupt: str
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, interrupt: str
 ) -> None:
+    """A stuck drain ends the probe without wedging admission.
+
+    Elapsed time and the quiesce deadline read the shared virtual clock
+    (the constructor's _t0 of 0.0 anchors it), and the loop's own timers
+    are virtual too, so the drain bound fires only when this test
+    advances past it. The timeout case therefore cannot miss the pause:
+    admission stays paused until the bound is advanced, so there is no
+    poll loop to lose the race with. The cancel case interrupts only
+    once the probe is observably inside the drain.
+    """
     driver = soak_driver.SoakDriver(
         _smoke_config(), "", "", SimpleNamespace(fault_plan=None)
     )
-    driver._t0 = time.monotonic()
+    clock.scope_to(monkeypatch, soak_driver)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -2377,21 +2905,26 @@ async def test_stability_drain_is_bounded_and_restores_admission(
     traffic = asyncio.create_task(driver._run_periodic("rigctld", 3600, action))
     probe: asyncio.Task[Any] | None = None
     try:
-        async with asyncio.timeout(5.0):
-            await entered.wait()
-            probe = asyncio.create_task(driver._stability_probe())
-            while not driver._transient_paused:
-                await asyncio.sleep(0)
-            if interrupt == "cancel":
-                probe.cancel()
-            expected = (
-                TimeoutError if interrupt == "timeout" else asyncio.CancelledError
+        await await_until(entered.is_set, description="the periodic action parking")
+        probe = asyncio.create_task(driver._stability_probe())
+        if interrupt == "timeout":
+            # Expire the virtual drain bound while admission is paused:
+            # the probe must time out instead of draining.
+            await clock.elapse(soak_driver._TRANSIENT_DRAIN_TIMEOUT_S + 0.01)
+        else:
+            # Interrupt only once the probe is inside the drain, so the
+            # restore assertions below observe a real interruption.
+            await await_until(
+                lambda: driver._transient_paused,
+                description="the probe pausing admission",
             )
-            with pytest.raises(expected):
-                await probe
-            assert not driver._transient_paused
-            assert not driver._transient_condition.locked()
-            assert driver._transient_active == 1
+            probe.cancel()
+        expected = TimeoutError if interrupt == "timeout" else asyncio.CancelledError
+        with pytest.raises(expected):
+            await probe
+        assert not driver._transient_paused
+        assert not driver._transient_condition.locked()
+        assert driver._transient_active == 1
     finally:
         release.set()
         traffic.cancel()

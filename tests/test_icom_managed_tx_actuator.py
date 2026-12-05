@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from importlib import import_module
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,7 +17,7 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.commander import IcomCommander, Priority
 from rigplane.core.exceptions import ConnectionError, StaleBeforeWireError, TimeoutError
-from rigplane.core.tx_observation import TxStateReading
+from rigplane.core.tx_observation import TX_READ_DEADLINE_SECONDS, TxStateReading
 from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_effect_lane import (
     ManagedTxActuator,
@@ -32,7 +33,7 @@ from rigplane.runtime.managed_tx_state import (
     EffectToken,
 )
 from rigplane.runtime.radio import CoreRadio, IcomRadio
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from test_serial_civ_link import _FakeWriter, _cleanup_writes, _make_link
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -278,24 +279,71 @@ async def test_pre_wire_release_failure_still_requires_verified_rx_readback(
 
 
 @pytest.mark.asyncio
-async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next() -> None:
-    """MOR-2860: FB names no command, so an FB in the second unkey's window
-    may be the first one's late answer; one answer window later an FB counts
-    again."""
+@pytest.mark.timeout(10)
+async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-2860: FB names no command, so an FB in the second unkey's window may be
+    the first one's late answer; one answer window later an FB counts again.
+
+    MOR-5293: every stamp AND every timer that decides this (the unclaimed-answer
+    stamp, the next actuation's start, the ACK waits and the readback deadline)
+    runs on one virtual clock, so a slow loop cannot move the second unkey past
+    the answer window. The past-window product path is MOR-5293's follow-up.
+    """
+    from rigplane.core.civ import PttReplyLedger
+
+    # The legacy shim can replace a parent package's module attribute.
+    for name in (
+        "rigplane.runtime.radio",
+        "rigplane.core.civ",
+        "rigplane.runtime._civ_rx",
+        "rigplane.backends._icom_serial_base",
+    ):
+        module = import_module(name)
+        virtual_clock.scope_to(monkeypatch, module)
+        # Keep sleeps on the same loop clock as wait()/wait_for().
+        monkeypatch.setattr(module, "asyncio", asyncio)
     link = _FakeSerialCivLink(ptt_off_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
-    await radio.connect()
+    radio._civ_runtime._ptt_ledger = PttReplyLedger(
+        clock=virtual_clock, answer_window=radio._civ_get_timeout
+    )
+    unkey = radio._commands.ptt_off(to_addr=radio._radio_addr)
+
+    async def release() -> ActuationResult:
+        task = asyncio.create_task(_force_receive(radio))
+        await virtual_clock.elapse(
+            2 * radio._civ_min_interval
+            + radio._civ_get_timeout
+            + TX_READ_DEADLINE_SECONDS
+        )
+        assert task.done()
+        return task.result()
+
     try:
-        results = [await _force_receive(radio)]
+        connecting = asyncio.create_task(radio.connect())
+        await virtual_clock.elapse(radio._civ_min_interval)
+        assert connecting.done()
+        connecting.result()
+        assert radio.connected
+
+        results = [await release()]
+        assert link.sent_frames.count(unkey) == 1
+        unclaimed = radio._civ_request_tracker.ack_unclaimed_at
+        assert unclaimed is not None
+        assert virtual_clock() - unclaimed <= radio._civ_get_timeout
         link.queue_response_on_send(
             len(link.sent_frames) + 1,
             build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFB),
         )
-        results.append(await _force_receive(radio))
-        await asyncio.sleep(radio._civ_get_timeout)
+        results.append(await release())
+        await virtual_clock.elapse(radio._civ_get_timeout + 0.1)
         link.ptt_off_answer = 0xFB
-        results.append(await _force_receive(radio))
+        results.append(await release())
+        assert link.sent_frames.count(unkey) == 3
     finally:
         await radio.disconnect()
 

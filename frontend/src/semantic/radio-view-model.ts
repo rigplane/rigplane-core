@@ -443,6 +443,24 @@ export interface ModeFilterViewModel {
   filterWidthDisplay: FilterWidthDisplay;
   filterWidthMin: ModeFilterField<number>;
   filterWidthMax: ModeFilterField<number>;
+  /**
+   * MOR-5172 review round. `filterWidth.availability.structural` above is a
+   * fact-derivation gate — the loader-derived `filter_width_readback` tag
+   * (readback provable), true for any radio whose width can be READ,
+   * including read-only radios (G7250, X6200). A radio with no `filter_width`
+   * command still gets an honest width READING for consumers of the raw
+   * fact (e.g. the passband overlay). This is a SEPARATE, presentation-only
+   * gate: whether the radio has a REAL `set_filter_width` command of its
+   * own. A read-only radio shows the width with no write controls — never a
+   * live slider commanding a write the backend rejects. `FilterSurface`
+   * gates the width track and the double-click reset on this flag, and ONLY
+   * this flag — never on `filterWidth.availability.structural`, which stays
+   * reserved for consumers of the derived fact itself. A plain boolean, not
+   * a `ModeFilterField`-wrapped, for the same reason `ifShiftControlStructural`
+   * isn't: a structural fact about the radio MODEL, not a live reading that
+   * can itself go stale.
+   */
+  filterWidthControlStructural: boolean;
 }
 
 /**
@@ -2116,6 +2134,7 @@ function validateModeFilter(value: unknown, path: string): ModeFilterViewModel {
   exactKeys(v, [
     'currentMode', 'modeChoices', 'currentFilter', 'filterChoices',
     'filterWidth', 'filterWidthDisplay', 'filterWidthMin', 'filterWidthMax', 'activeFilterConfiguration',
+    'filterWidthControlStructural',
   ], path);
   return {
     activeFilterConfiguration: validateFilterConfiguration(v.activeFilterConfiguration, `${path}.activeFilterConfiguration`),
@@ -2127,6 +2146,7 @@ function validateModeFilter(value: unknown, path: string): ModeFilterViewModel {
     filterWidthDisplay: validateFilterWidthDisplay(v.filterWidthDisplay, `${path}.filterWidthDisplay`),
     filterWidthMin: validateTxAuxField(v.filterWidthMin, `${path}.filterWidthMin`, num),
     filterWidthMax: validateTxAuxField(v.filterWidthMax, `${path}.filterWidthMax`, num),
+    filterWidthControlStructural: bool(v.filterWidthControlStructural, `${path}.filterWidthControlStructural`),
   };
 }
 

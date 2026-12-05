@@ -865,6 +865,18 @@ def _serialize_agc_readback(profile: "RadioProfile") -> dict[str, object] | None
     }
 
 
+def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
+    payload: dict[str, object] = {
+        "scanTypeValues": list(profile.scan_type_values or ()),
+        "scanResumeValues": list(profile.scan_resume_values or ()),
+    }
+    if profile.scan_type_labels is not None:
+        payload["scanTypeLabels"] = profile.scan_type_labels
+    if profile.scan_resume_labels is not None:
+        payload["scanResumeLabels"] = profile.scan_resume_labels
+    return payload
+
+
 def _serialize_scope_ref_range(profile: "RadioProfile") -> dict[str, object]:
     """MOR-3694: publish the profile's declared scope REF adjustable range.
 
@@ -4370,16 +4382,7 @@ class WebServer:
                     ),
                     "agcLabels": profile.agc_labels,
                     "agcReadback": _serialize_agc_readback(profile),
-                    "scanTypeValues": (
-                        list(profile.scan_type_values)
-                        if profile.scan_type_values is not None
-                        else []
-                    ),
-                    "scanResumeValues": (
-                        list(profile.scan_resume_values)
-                        if profile.scan_resume_values is not None
-                        else []
-                    ),
+                    **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels
                     ),
@@ -5241,16 +5244,7 @@ class WebServer:
                     "agcModes": (list(profile.agc_modes) if profile.agc_modes else []),
                     "agcLabels": profile.agc_labels if profile.agc_labels else {},
                     "agcReadback": _serialize_agc_readback(profile),
-                    "scanTypeValues": (
-                        list(profile.scan_type_values)
-                        if profile.scan_type_values is not None
-                        else []
-                    ),
-                    "scanResumeValues": (
-                        list(profile.scan_resume_values)
-                        if profile.scan_resume_values is not None
-                        else []
-                    ),
+                    **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels
                     ),

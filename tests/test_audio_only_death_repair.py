@@ -28,13 +28,12 @@ from typing import Any
 
 import pytest
 
-from _audio_rx_heartbeat import await_rx_heartbeat
+from _audio_rx_heartbeat import advance_rx_silence, await_rx_heartbeat
 from rigplane.audio import AudioPacket, build_audio_packet
 from rigplane.audio.lan_stream import _RX_MIN_DELAY, _RxPlayoutBuffer
 from rigplane.audio.session import (
     AudioSessionEvent,
     AudioSessionState,
-    RX_LIVENESS_TIMEOUT_S,
 )
 from rigplane.core.exceptions import ConnectionError as CoreConnectionError
 from rigplane.runtime._audio_recovery import AudioRecoveryState
@@ -134,7 +133,7 @@ async def _drive_rx_silent(radio: Any, heartbeat: float | None = None) -> float:
     assert heartbeat is not None, "no RX heartbeat to drive silence from"
     started = max(heartbeat, session._rx_armed_at)
     decision = ManualClock(start=started)
-    decision.advance(RX_LIVENESS_TIMEOUT_S)
+    advance_rx_silence(decision)
     async with session._lock:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(session, "_monotonic", decision)
@@ -974,7 +973,7 @@ async def test_two_rx_silent_start_one_repair_task(
                 clock = ManualClock(
                     start=max(heartbeat_before_death, session._rx_armed_at)
                 )
-                clock.advance(RX_LIVENESS_TIMEOUT_S)
+                advance_rx_silence(clock)
                 async with session._lock:
                     with monkeypatch.context() as clock_patch:
                         clock_patch.setattr(session, "_monotonic", clock)
@@ -1161,7 +1160,7 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
                 # nothing new. The decision reuses the live-established
                 # stamp above without waiting on future ingress.
                 decision = ManualClock(start=max(fresh_heartbeat, session._rx_armed_at))
-                decision.advance(RX_LIVENESS_TIMEOUT_S)
+                advance_rx_silence(decision)
                 with monkeypatch.context() as patch:
                     patch.setattr(session, "_monotonic", decision)
                     async with session._lock:
@@ -1343,7 +1342,7 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             heartbeat = bus.last_rx_frame_monotonic
             assert heartbeat is not None, "no RX heartbeat to drive silence from"
             decision = ManualClock(start=max(heartbeat, session._rx_armed_at))
-            decision.advance(RX_LIVENESS_TIMEOUT_S)
+            advance_rx_silence(decision)
             with monkeypatch.context() as patch:
                 patch.setattr(session, "_monotonic", decision)
                 async with session._lock:

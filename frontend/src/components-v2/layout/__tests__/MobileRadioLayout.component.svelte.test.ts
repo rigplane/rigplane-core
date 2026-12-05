@@ -464,7 +464,7 @@ describe('MobileRadioLayout structure', () => {
       freqRanges: [], modes: ['USB', 'LSB'], filters: ['FIL1', 'FIL2'], stateContractVersion: 1,
       providerGeneration: 1,
       receivers, vfoScheme: receivers === 2 ? 'main_sub' : 'single',
-      capabilities: ['dual_rx', 'filter_width', 'agc', 'nb', 'nr'],
+      capabilities: ['dual_rx', 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr'],
       agcModes: [0, 1, 2],
       agcLabels: { 0: 'OFF', 1: 'FAST', 2: 'SLOW' },
     } as unknown as Capabilities);

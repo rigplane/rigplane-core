@@ -68,7 +68,7 @@ permissions:
 
 jobs:
   changes:
-    runs-on: [self-hosted, Linux, ARM64, light]
+    runs-on: [self-hosted, Linux, light]
     outputs:
       frontend: ${{ steps.filter.outputs.frontend || steps.manual.outputs.frontend }}
     steps:

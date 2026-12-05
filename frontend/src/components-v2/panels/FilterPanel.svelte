@@ -114,6 +114,13 @@
   // control, same class as MOR-1494's IF-shift row.
   let hasFilterShape = $derived(p.hasFilterShape ?? false);
   let filterLabels = $derived(p.filterLabels ?? ['FIL1', 'FIL2', 'FIL3']);
+  // MOR-5172 review round: only radios with a REAL `set_filter_width`
+  // command (the write-side `filter_width` tag — read-only radios like the
+  // G7250/X6200 carry the readback tag but not this one) show width WRITE
+  // controls. The BW readout above stays for every radio with a width
+  // reading; the table slider, the settings-modal preset sliders and the
+  // reset paths below gate on this flag.
+  let hasFilterWidth = $derived(p.hasFilterWidth ?? false);
   let filterWidth = $derived(p.filterWidth);
   // MOR-3677: the Hz-less width states name themselves instead of a blank
   // reserved slot — `toFilterProps` gates both leaves on their own field
@@ -343,7 +350,12 @@
       // the control reads the fixed Hz disabled. Pinned by the
       // 'MOR-1679 FTX-1 fixed-width modes are not operable' describe in
       // FilterPanel.ftx1-table5.isolated.test.ts.
-      enabled: !filterConfig?.fixed
+      // MOR-5172 review round: a radio without `filter_width` (read-only
+      // width, e.g. G7250/X6200) commands no width write either — the
+      // feedback's `available` alone stays true there whenever the width
+      // is observed, which enabled this slider and dispatched writes the
+      // backend rejects.
+      enabled: !filterConfig?.fixed && hasFilterWidth
         && filterWidthFeedback.availability === 'available' && tableReadingInRange,
       request: onFilterWidthChange,
     };
@@ -609,7 +621,10 @@
     // MOR-1679: no width write for a fixed-width mode — only the IF-shift
     // reset remains. Pinned by 'the table-branch Reset button resets IF
     // shift but emits no width write' in FilterPanel.ftx1-table5.isolated.test.ts.
-    if (!filterConfig?.fixed) {
+    // MOR-5172 review round: no width write for a radio without
+    // `filter_width` either — the IF-shift reset (a different control)
+    // still runs.
+    if (!filterConfig?.fixed && hasFilterWidth) {
       // MOR-2519: no radio value in shared code — the Reset returns the
       // width to the RADIO's own mode-dependent default through the
       // MOR-2535 radio-default handler (`reset_filter_width`, gated on the
@@ -837,7 +852,7 @@
             {/if}
           </div>
 
-          {#if filterConfig?.fixed}
+          {#if filterConfig?.fixed || !hasFilterWidth}
             <div class="modal-fixed-value">{formatWidthDisplay(draftWidths[index] ?? visibleWidths[index] ?? factoryDefaults[index])}</div>
           {:else if isTableMode}
             <ValueControl
@@ -924,7 +939,7 @@
     </div>
 
     <div class="modal-actions">
-      {#if !filterConfig?.fixed}
+      {#if !filterConfig?.fixed && hasFilterWidth}
         <button
           type="button"
           class="defaults-button v2-control-button"

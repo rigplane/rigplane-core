@@ -1455,7 +1455,19 @@
     }
     const active = canonicalView?.vfos.filter(vfo => vfo.isActive) ?? [];
     const vfo = active.length === 1 ? active[0] : null;
-    const selection = vfo && (vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unslotted')
+    // A 'relative' SELECTED slot maps to 'single' only when the slot concept
+    // genuinely does not apply (MOR-4562 — vfoReadback 'none', e.g. the
+    // G7250, or a legacy payload with no absolute slot evidence): the
+    // receiver-level selected-VFO leaves are the only identity the radio can
+    // ever report, the same rule `inspect` re-derives from the same
+    // (state, caps) via `relativeVfoIdentityUnknown`. With
+    // 'selected_unselected' readback the same view-model shape is a
+    // TRANSIENT unknown — `activeSlot` is merely unobserved on a radio that
+    // does report it — so the selection stays null: an unknown relative
+    // slot is never projected as a known one, never an invented slot letter.
+    const relativeSelectedIsSlotless = runtime.caps?.vfoReadback !== 'selected_unselected';
+    const selection = vfo && (vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unslotted'
+        || (vfo.slot.kind === 'relative' && vfo.slot.role === 'selected' && relativeSelectedIsSlotless))
       ? { receiver: vfo.receiver, slot: vfo.slot.kind === 'slotted' ? vfo.slot.id : 'single' as const } : null;
     const stream = scopeStream;
     const authority = scopeAuthority;

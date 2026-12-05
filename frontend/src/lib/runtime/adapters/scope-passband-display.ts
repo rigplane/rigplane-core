@@ -3,7 +3,7 @@ import type { ServerState } from '$lib/types/state';
 import {
   deriveIfShift, measuredPbtRawToHz, pbtRangeFromCaps,
 } from '$lib/radio/filter-controls';
-import { modeHasTwinPbt, resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
+import { modeHasTwinPbt, relativeVfoIdentityUnknown, resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
 import { flattenBands } from '$lib/radio/band-plan';
 import type { ScopeGeometry } from '$lib/runtime/scope-frame';
 import { qualifyDisplayObservation, qualifyRadioDisplayObservation } from './display-observation';
@@ -127,7 +127,7 @@ function capabilityIdentity(caps: Capabilities): string {
   return identity;
 }
 function computeCapabilityIdentity(caps: Capabilities): string {
-  const tags = ['scope', 'dual_rx', 'filter_width', 'if_shift', 'pbt', 'data_mode'];
+  const tags = ['scope', 'dual_rx', 'filter_width', 'filter_width_readback', 'if_shift', 'pbt', 'data_mode'];
   return JSON.stringify(canonical({
     scheme: caps.vfoScheme, receivers: caps.receivers, readback: caps.vfoReadback,
     tags: tags.filter((tag) => caps.capabilities.includes(tag)),
@@ -179,13 +179,26 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   result.domain = JSON.stringify([state.providerGeneration, selection.receiver]);
   const has = (tag: string) => caps.capabilities.includes(tag);
   const native = has('if_shift');
+  const pbtMechanism = has('pbt');
   const scale = native ? undefined : pbtRangeFromCaps(caps);
   const validScale = scale && scale.rawCenter > 0 && scale.displayMax > 0 && scale.displayMin < scale.displayMax;
-  if (!scope.hardwareScopeAvailable || !has('filter_width') || !caps.filters?.length
-    || (!native && (!has('pbt') || !validScale))) {
+  // MOR-5172: READ vs WRITE separation. `filter_width_readback` (loader-
+  // derived from get_filter_width + a [filters.width] table) proves a width
+  // reading can arrive — a radio like the G7250 reports its passband width
+  // without accepting a width write, and its overlay is just as drawable.
+  // `filter_width` stays the write-side tag and is not consulted here.
+  // Passband shift is a KNOWN zero for a radio with neither `if_shift` nor
+  // `pbt` (it cannot displace the band), exactly the known-zero the audio
+  // scope already assumes (panel-props.ts toAudioSpectrumProps: ifShift 0).
+  // `unsupported` therefore narrows to: no hardware scope, OR width
+  // unobservable, OR shift unknown while a shift mechanism exists (PBT
+  // declared but its scale unusable — never a fabricated zero).
+  if (!scope.hardwareScopeAvailable || !has('filter_width_readback') || !caps.filters?.length
+    || (!native && pbtMechanism && !validScale)) {
     result.unsupported = true; return result;
   }
-  const geometryFields = native ? ['filterWidth', 'ifShift'] : ['filterWidth', 'pbtInner', 'pbtOuter'];
+  const geometryFields = native ? ['filterWidth', 'ifShift']
+    : pbtMechanism ? ['filterWidth', 'pbtInner', 'pbtOuter'] : ['filterWidth'];
   result.geometryPaths = geometryFields.map((leaf) => `${key}.${leaf}`);
   let invalid = false;
   let stale = false;
@@ -224,11 +237,18 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   }
   const width = read(`${key}.filterWidth`, rx.filterWidth ?? undefined);
   const shift = native ? read(`${key}.ifShift`, rx.ifShift) : undefined;
-  const inner = native ? undefined : read(`${key}.pbtInner`, rx.pbtInner);
-  const outer = native ? undefined : read(`${key}.pbtOuter`, rx.pbtOuter);
+  const inner = native || !pbtMechanism ? undefined : read(`${key}.pbtInner`, rx.pbtInner);
+  const outer = native || !pbtMechanism ? undefined : read(`${key}.pbtOuter`, rx.pbtOuter);
   if (topology.structuralCount === 2) read('active', state.active, true);
   const slots = topology.slots[selection.receiver];
-  const slotted = slots !== null;
+  // MOR-5172, same rule the view model applies (MOR-4562): an 'ab' radio
+  // with no slot readback at all (vfoReadback 'none', e.g. the G7250) has no
+  // slot IDENTITY — the receiver-level selected-VFO leaves (CI-V 0x25/0x26)
+  // are its evidence, so the overlay treats it as unslotted instead of
+  // demanding a slot letter the radio can never report. A merely-unobserved
+  // slot on a radio WITH slot readback keeps failing closed, exactly as
+  // before.
+  const slotted = slots !== null && !relativeVfoIdentityUnknown(state, caps, key);
   if (slotted) {
     const slot = read(`${key}.activeSlot`, rx.activeSlot);
     if ((selection.slot !== 'A' && selection.slot !== 'B') || slot !== selection.slot
@@ -276,20 +296,26 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   //   its overlay stay valid (owner ruling 2026-09-17);
   // - no mode declares one (a payload predating the field): PBT may really
   //   be engaged and nothing can convert it, so the reading keeps failing
-  //   closed — never a 50 Hz fallback, never a pretended zero.
-  // In the zero case the strict authority carries no shift reading either
+  //   closed — never a 50 Hz fallback, never a pretended zero;
+  // - the radio declares NO shift mechanism at all (MOR-5172 — neither
+  //   `if_shift` nor `pbt`, e.g. the G7250): the passband cannot be
+  //   displaced, so the shift is the KNOWN zero, the same zero the audio
+  //   scope assumes. This is the one case with no PBT fields at all, so the
+  //   geometry paths above carry the width alone.
+  // In the zero cases the strict authority carries no shift reading either
   // (the view-model PBT fields are non-structural there), so the comparison
   // below pins `strict.ifShiftHz` to null rather than to the tuple's 0 —
   // one fact stated two ways, pinned so the two sides move together.
   const modeConfig = resolveFilterModeConfig(caps, mode, rx.dataMode ?? undefined);
   const pbtStep = modeConfig?.pbtStepHz;
-  const pbtShiftZero = !native && pbtStep === undefined && !modeHasTwinPbt(caps, modeConfig);
+  const shiftKnownZero = !native && (!pbtMechanism
+    || (pbtStep === undefined && !modeHasTwinPbt(caps, modeConfig)));
   const toHz = (raw: number): number | null => (
     width === undefined || pbtStep === undefined ? null : measuredPbtRawToHz(raw, width, pbtStep)
   );
-  const innerHz = !native && validScale && inner !== undefined ? toHz(inner) : null;
-  const outerHz = !native && validScale && outer !== undefined ? toHz(outer) : null;
-  const shiftHz = native ? shift : pbtShiftZero ? 0
+  const innerHz = !native && pbtMechanism && validScale && inner !== undefined ? toHz(inner) : null;
+  const outerHz = !native && pbtMechanism && validScale && outer !== undefined ? toHz(outer) : null;
+  const shiftHz = native ? shift : shiftKnownZero ? 0
     : innerHz !== null && outerHz !== null ? deriveIfShift(innerHz, outerHz) : undefined;
   if (invalid || !positive(frequency) || !positive(width) || !mode || !caps.modes?.some((m) => modeName(m) === mode)
     || !integer(filter) || filter === 0 || !caps.filters.includes(`FIL${filter}`)
@@ -339,9 +365,10 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
       && modeName(strict.mode ?? undefined) === mode && strict.filter === `FIL${filter}`
       && strict.filterWidthHz === width
       // Modes WITH twin PBT keep the exact two-derivation equality. In the
-      // known-zero case the authority structurally has no shift reading, so
-      // null is the expected value there — not a loosening.
-      && (pbtShiftZero ? strict.ifShiftHz === null : strict.ifShiftHz === shiftHz)
+      // known-zero cases (mode without twin PBT; a radio with no shift
+      // mechanism at all, MOR-5172) the authority structurally has no shift
+      // reading, so null is the expected value there — not a loosening.
+      && (shiftKnownZero ? strict.ifShiftHz === null : strict.ifShiftHz === shiftHz)
       && (!has('data_mode') || strict.dataMode === data),
   };
   return result;

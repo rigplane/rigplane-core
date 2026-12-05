@@ -596,7 +596,7 @@ test('workflow keeps main completion/replay triggers, read-only defaults and job
   assert.match(workflow, /branches: \[main\]/u);
   assert.match(workflow, /workflow_dispatch:/u);
   assert.match(workflow, /default: true/u);
-  assert.match(workflow, /runs-on: \[self-hosted, Linux, ARM64, light\]/u);
+  assert.match(workflow, /runs-on: \[self-hosted, Linux, light\]/u);
   assert.match(workflow, /cancel-in-progress: false/u);
   assert.match(workflow, /group: main-red-policy-\$\{\{ github.repository \}\}/u);
   const defaults = workflow.split('\npermissions:\n')[1].split('\nconcurrency:')[0];

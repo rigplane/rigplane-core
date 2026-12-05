@@ -10,7 +10,6 @@ and anyone may still force TX off.
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,22 +33,26 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+import rigplane.core.state_store as state_store_module
 from rigplane.core.state_store import StateStore
 from rigplane.runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
 )
+import rigplane.runtime.managed_tx_authority as managed_tx_authority_module
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
+import rigplane.runtime.managed_tx_effect_lane as managed_tx_effect_lane_module
 from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ManagedTxIntentKind,
     ManagedTxOutcome,
 )
+from rigplane.testing.timing import VirtualClock
 from rigplane.web import server as server_module
 from rigplane.web.handlers.control import ControlHandler
 
@@ -768,14 +771,14 @@ async def test_a_tx_start_is_refused_while_the_radio_sends_a_tx_no_owner_keyed(
         await managed.close()
 
 
-def _radio_reports(store: StateStore, transmitting: bool) -> None:
-    """One PTT readback from the radio, observed now."""
+def _radio_reports(store: StateStore, transmitting: bool, *, now: float) -> None:
+    """One PTT readback from the radio, observed at ``now`` (the shared clock)."""
     store.apply_current(
         Observation(
             path=FieldPath.global_("tx_state", "ptt"),
             value=transmitting,
             source=SourceMetadata(source="poll_response", provider="test"),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=now,
             max_age=60.0,
         )
     )
@@ -783,8 +786,24 @@ def _radio_reports(store: StateStore, transmitting: bool) -> None:
 
 async def test_any_tx_the_radio_reports_after_cores_release_refuses_with_one_code(
     tmp_path: Path,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """MOR-3921: no origin classification; force_off always unkeys (MOR-3561)."""
+    """MOR-3921: no origin classification; force_off always unkeys (MOR-3561).
+
+    One virtual clock drives every clock this path reads: the authority and
+    effect-lane defaults (scoped modules, bound when the composition builds
+    them) and the store freshness clock (scoped ``time`` view — the store
+    module has no ``asyncio`` name, so the public ``scope_to`` cannot target
+    it directly). Each PTT readback is stamped explicitly, and the real time
+    that used to pass between this test's own steps is an explicit advance,
+    so a later poll is strictly newer than the recorded release.
+    """
+    virtual_clock.scope_to(monkeypatch, managed_tx_authority_module)
+    virtual_clock.scope_to(monkeypatch, managed_tx_effect_lane_module)
+    probe = SimpleNamespace(time=None, asyncio=None)
+    virtual_clock.scope_to(monkeypatch, probe)
+    monkeypatch.setattr(state_store_module, "time", probe.time)
     actuator, radio = RecordingActuator(), LegacyRadio()
     composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
@@ -798,13 +817,16 @@ async def test_any_tx_the_radio_reports_after_cores_release_refuses_with_one_cod
         return actuator.operations.count(ActuationOperation.FORCE_RECEIVE)
 
     try:
-        _radio_reports(store, False)
+        _radio_reports(store, False, now=virtual_clock.now)
         assert await authority.ptt_down("websocket-1") is ACCEPTED
-        _radio_reports(store, True)  # the radio reports Core's TX
+        _radio_reports(
+            store, True, now=virtual_clock.now
+        )  # the radio reports Core's TX
         assert await authority.ptt_up("websocket-1") is ACCEPTED  # unkey ACKed
         # A poll after the unkey still reads TX, with no RX in between (a
         # stale poll, or the radio kept Core's TX): no new key, same code.
-        _radio_reports(store, True)
+        virtual_clock.advance(0.5)
+        _radio_reports(store, True, now=virtual_clock.now)
         assert authority.radio_tx_refusal_nowait() == "radio_tx_unowned"
         with pytest.raises(ControllerError, match="radio_tx_unowned"):
             await authority.ptt_down("websocket-2")
@@ -812,9 +834,10 @@ async def test_any_tx_the_radio_reports_after_cores_release_refuses_with_one_cod
         assert await authority.force_off() is ACCEPTED
         assert unkeys() == sent + 1  # the emergency release still unkeys
 
-        _radio_reports(store, False)  # the radio reports RX
+        _radio_reports(store, False, now=virtual_clock.now)  # the radio reports RX
         assert authority.radio_tx_refusal_nowait() is None
-        _radio_reports(store, True)  # then the operator keys at the radio
+        virtual_clock.advance(0.5)
+        _radio_reports(store, True, now=virtual_clock.now)  # then the operator keys
         assert authority.radio_tx_refusal_nowait() == "radio_tx_unowned"
         with pytest.raises(ControllerError, match="radio_tx_unowned"):
             await authority.ptt_down("websocket-2")

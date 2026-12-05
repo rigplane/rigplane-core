@@ -1,7 +1,6 @@
 """Rigctld write-intent coverage for the shared TX interlock policy."""
 
 import logging
-import time
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
@@ -37,6 +36,7 @@ from rigplane.rigctld.contract import (
 from rigplane.rigctld.handler import RigctldHandler, _classify_rigctld_tx_intent
 from rigplane.rigctld.protocol import format_response, parse_line
 from rigplane.runtime import _poller_types as commands, tx_interlock
+from rigplane.testing.timing import VirtualClock
 
 
 def _intent(name: str, **params: object) -> CommandIntent:
@@ -930,29 +930,36 @@ async def test_ptt_poll_leaves_an_absent_canonical_field_absent() -> None:
         store.snapshot().field(_PTT_PATH)
 
 
-def _stale_ptt_store() -> StateStore:
+def _stale_ptt_store(clock: VirtualClock) -> StateStore:
     """Store whose canonical PTT field has actually decayed to STALE.
 
     ``mark_stale_due`` is the store's sole freshness-decay entry point, so a
-    field only stops projecting once it has been driven through it.
+    field only stops projecting once it has been driven through it. Every
+    timestamp comes from the shared virtual clock: the observation is stamped
+    at the clock's now, the clock advances past the 1 s ``max_age``, and the
+    decay is driven with that same virtual now -- nothing reads the real
+    clock.
     """
-    store = StateStore()
+    store = StateStore(freshness_clock=FreshnessClock(start=clock()))
     store.apply(
         Observation(
             path=_PTT_PATH,
             value=False,
             source=SourceMetadata(source="test", provider="tests"),
-            timestamp_monotonic=time.monotonic() - 5.0,
+            timestamp_monotonic=clock(),
             max_age=1.0,
         )
     )
-    store.mark_stale_due()
+    clock.advance(5.0)
+    store.mark_stale_due(now=clock())
     return store
 
 
 @pytest.mark.asyncio
-async def test_ptt_poll_leaves_a_stale_canonical_field_untouched() -> None:
-    store = _stale_ptt_store()
+async def test_ptt_poll_leaves_a_stale_canonical_field_untouched(
+    virtual_clock: VirtualClock,
+) -> None:
+    store = _stale_ptt_store(virtual_clock)
     handler, _radio = _mirror_handler(store)
     before = store.snapshot().field(_PTT_PATH)
     assert before.freshness is not FreshnessState.FRESH

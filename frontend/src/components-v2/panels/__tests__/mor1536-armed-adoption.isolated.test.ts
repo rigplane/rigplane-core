@@ -56,6 +56,7 @@ const mockAgcArmed: { armed: boolean; value: number | null } = { armed: false, v
 
 const mockFilterProps = {
   currentMode: 'USB', currentFilter: 2, filterShape: 0, hasFilterShape: false,
+  hasFilterWidth: true,
   filterLabels: ['FIL1', 'FIL2', 'FIL3'], filterWidth: 2400, filterConfig: null,
   ifShift: 0, hasIfShift: false, hasPbt: false, pbtInner: 0, pbtOuter: 0,
 };

@@ -7,6 +7,8 @@ import { getPassbandEdgesHz } from '../../../../components/spectrum/passband-geo
 import { ingressScopeFrame, toSpectrumAuthority } from '../scope-adapter';
 import { toRadioViewModel } from '../radio-view-model-adapter';
 import { IC7300_CAPABILITIES } from './fixtures/ic7300-profile';
+import { FTX1_CAPABILITIES } from './fixtures/ftx1-profile';
+import { G7250_CAPABILITIES, G7250_STATE } from './fixtures/g7250-profile';
 import { editCaps, editState } from '../../../transport/__tests__/support/state-edit';
 import { EMPTY_SCOPE_PASSBAND_DISPLAY, projectScopePassbandDisplay,
   type ScopePassbandDisplayInput, type ScopePassbandDisplayState } from '../scope-passband-display';
@@ -40,7 +42,7 @@ function fixture(): ScopePassbandDisplayInput {
   const caps = {
     model: 'fixture', scope: true, audio: false, tx: false,
     stateContractVersion: 1, providerGeneration: 1,
-    capabilities: ['scope', 'filter_width', 'if_shift', 'data_mode'],
+    capabilities: ['scope', 'filter_width', 'filter_width_readback', 'if_shift', 'data_mode'],
     receivers: 1, vfoScheme: 'single', freqRanges: [], modes: ['USB', 'LSB', 'AM'], filters: ['FIL1', 'FIL2'],
     // MOR-2497 (post-#3519): the PBT derived path also needs the per-mode
     // lattice step — declared here at the SSB value the pinned literals below
@@ -654,10 +656,36 @@ describe('coherent RF passband display', () => {
     const input = fixture(); const current = project(input); change(input);
     expect(project(input).display.state).toBe('unknown'); expect(project(input, current).display.state).toBe('unknown');
   });
-  it.each(['filter_width', 'if_shift'])('reports absent %s as unsupported', (tag) => {
+  // MOR-5172: the width leg moved to the loader-derived READBACK tag (the
+  // write-side `filter_width` is irrelevant to the overlay), and a radio
+  // with neither `if_shift` nor `pbt` has a KNOWN-zero shift — only the
+  // scope, width-observability and "shift mechanism exists but unknown"
+  // legs keep `unsupported`.
+  it('reports absent filter_width_readback as unsupported', () => {
     const input = fixture(); const current = project(input);
-    editCapabilities(input, (c) => { c.capabilities = c.capabilities.filter((value) => value !== tag); });
+    editCapabilities(input, (c) => { c.capabilities = c.capabilities.filter((value) => value !== 'filter_width_readback'); });
     expect(project(input, current).display.state).toBe('unsupported');
+  });
+  it('G7250 shape (readback width, no if_shift, no pbt): overlay draws with shift 0', () => {
+    const input = fixture();
+    editCapabilities(input, (c) => {
+      c.capabilities = c.capabilities.filter((value) => value !== 'filter_width' && value !== 'if_shift');
+      delete c.controls;
+    });
+    edit(input, (s) => { s.main!.ifShift = null; s.main!.pbtInner = null; s.main!.pbtOuter = null; });
+    const current = project(input);
+    expect(current.display.state).toBe('current');
+    expect(tuple(current).shiftHz).toBe(0);
+    expect(current.geometryPaths).toEqual(['main.filterWidth']);
+  });
+  it('X6200 shape (readback width but no hardware scope): stays unsupported by the scope leg', () => {
+    const input = fixture();
+    editCapabilities(input, (c) => {
+      c.capabilities = c.capabilities.filter((value) => value !== 'filter_width' && value !== 'if_shift' && value !== 'scope');
+      delete c.controls;
+    });
+    edit(input, (s) => { s.main!.ifShift = null; s.main!.pbtInner = null; s.main!.pbtOuter = null; });
+    expect(project(input).display.state).toBe('unsupported');
   });
   // MOR-2497 step 2: the shift is read off the MEASURED lattice, not off the
   // profile's declared +/-1200 Hz span. The expected values are written out as
@@ -1249,5 +1277,76 @@ describe('coherent RF passband display', () => {
     expect(retired.domain).toBe('[1,"SUB"]');
     expect(retired.observations).not.toHaveProperty('main.freqHz');
     renew(input, 2, 3); expect(project(input, retired).display.state).toBe('current');
+  });
+});
+
+describe('MOR-5172 read-only width passband overlay', () => {
+  // The readback tag is loader-derived from `get_filter_width` + a
+  // `[filters.width]` table; the captured IC-7300/FTX-1 fixtures were
+  // amended by hand (documented in their profile headers) so producer and
+  // consumer stay in agreement.
+  it('ships the loader-derived tag on the IC-7300 and FTX-1 fixtures', () => {
+    expect(IC7300_CAPABILITIES.capabilities).toContain('filter_width_readback');
+    expect(FTX1_CAPABILITIES.capabilities).toContain('filter_width_readback');
+  });
+
+  // IC-7610-shaped: dual receiver, native if_shift, writeable width — the
+  // pre-change behavior is pinned for BOTH receivers so the tag move cannot
+  // regress them.
+  it.each(['MAIN', 'SUB'] as const)('IC-7610 shape: %s keeps its overlay', (receiver) => {
+    const input = fixture();
+    editCapabilities(input, (c) => {
+      c.receivers = 2; c.vfoScheme = 'main_sub';
+      c.capabilities = [...c.capabilities, 'dual_rx'];
+    });
+    edit(input, (s) => { s.active = receiver; });
+    input.selection = { receiver, slot: 'single' };
+    receipt(input, 1, { receiver: receiver === 'SUB' ? 1 : 0 });
+    const current = project(input);
+    expect(current.display.state).toBe('current');
+    expect(tuple(current).shiftHz).toBe(0);
+  });
+
+  // The REAL G7250 capture (USB shape: no `scope`, no `filter_width`, width
+  // readback observed at 1700 Hz) plus the facts a LAN-connected G7250 adds
+  // — the `scope` tag/`true` pair and a hardware frame. The overlay must
+  // draw from the read-only width with the known-zero shift, matching what
+  // the audio scope already shows. The capture is 'ab' with
+  // `vfoReadback: 'none'`: the slot identity is structurally unknowable
+  // (MOR-4562), so the wiring maps the relative selected slot to 'single'
+  // and `inspect` treats the receiver as unslotted — the receiver-level
+  // selected-VFO leaves (CI-V 0x25/0x26) are the evidence, never an
+  // invented slot letter.
+  it('G7250 (real capture): the main-scope overlay draws with a read-only width and shift 0', () => {
+    expect(G7250_CAPABILITIES.capabilities).toContain('filter_width_readback');
+    expect(G7250_CAPABILITIES.capabilities).not.toContain('filter_width');
+    expect(G7250_CAPABILITIES.capabilities).not.toContain('if_shift');
+    expect(G7250_CAPABILITIES.capabilities).not.toContain('pbt');
+    const caps = {
+      ...G7250_CAPABILITIES, scope: true,
+      capabilities: [...G7250_CAPABILITIES.capabilities, 'scope'],
+      scopeSources: ['hardware'], scopeDefaultSourceId: 'radio', scopeSource: 'hardware',
+    } as unknown as Capabilities;
+    const state = G7250_STATE;
+    expect(state.main!.filterWidth).toBe(1700);
+    expect(state.fieldStatus!['main.filterWidth'].observed).toBe(true);
+    expect(state.fieldStatus!['main.activeSlot'].observed).not.toBe(true);
+    // The MOR-4562 pin holds: the view model never invents a slot letter —
+    // and the production wiring (`SemanticRadioSurfaces.refreshScopePassband`)
+    // maps exactly this relative-selected shape to the 'single' selection
+    // below.
+    const view = toRadioViewModel(state, caps);
+    const selected = view!.vfos.find((vfo) => vfo.isActive);
+    expect(selected?.slot.kind).toBe('relative');
+    const input: ScopePassbandDisplayInput = { state, caps,
+      selection: { receiver: 'MAIN', slot: 'single' },
+      session: { state: 'connected', epoch: 1 }, frame: null };
+    receipt(input);
+    const current = project(input);
+    expect(current.display.state).not.toBe('unsupported');
+    expect(current.display.state).toBe('current');
+    expect(tuple(current).widthHz).toBe(1700);
+    expect(tuple(current).shiftHz).toBe(0);
+    expect(current.geometryPaths).toEqual(['main.filterWidth']);
   });
 });

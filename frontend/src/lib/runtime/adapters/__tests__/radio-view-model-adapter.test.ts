@@ -317,7 +317,7 @@ const INDICATOR_CAPS = caps({
   agcModes: [0, 2],
   agcLabels: { '2': 'SLOW' },
   capabilities: [
-    ...DUAL, 'filter_width', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
+    ...DUAL, 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
     'attenuator_main', 'preamp_main', 'attenuator_sub', 'preamp_sub',
     'rf_gain', 'digisel', 'ip_plus',
   ],
@@ -552,7 +552,7 @@ describe('receiver indicators are structural-receiver addressed (MOR-2299 slice 
       agcModes: [0, 2],
       agcLabels: { '2': 'SLOW' },
       capabilities: [
-        ...DUAL, 'filter_width', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
+        ...DUAL, 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr', 'notch', 'attenuator', 'preamp',
       ],
     });
 
@@ -1624,7 +1624,7 @@ describe('MOR-3630 FM-refused controls are not offered (pinning)', () => {
       pbt_inner: { raw_min: 0, raw_max: 255, raw_center: 128, display_min: -1200, display_max: 1200 },
     },
   });
-  const DSP_TAGS = ['notch', 'agc', 'filter_width', 'pbt', 'filter_shape'];
+  const DSP_TAGS = ['notch', 'agc', 'filter_width', 'filter_width_readback', 'pbt', 'filter_shape'];
   function fmState(mode: 'FM' | 'USB', leaves: Record<string, FieldStatus>): ServerState {
     const state = observedState();
     state.main!.mode = mode;
@@ -1692,7 +1692,7 @@ describe('MOR-2374 shared DATA and filter configuration', () => {
     segments: [{ hzMin: 50, hzMax: 500, stepHz: 50, indexMin: 0 }], table: [50, 100, 500],
   };
   const dataCaps = (extra: Partial<Capabilities> = {}) => caps({
-    capabilities: [...DUAL, 'data_mode', 'filter_width'],
+    capabilities: [...DUAL, 'data_mode', 'filter_width', 'filter_width_readback'],
     modes: ['USB'], filters: ['FIL1', 'FIL2'],
     dataModeCount: 3, filterConfig: { USB: config }, ...extra,
   });
@@ -1753,7 +1753,7 @@ describe('MOR-2374 shared DATA and filter configuration', () => {
     expect(toRadioViewModel(state(), dataCaps({ dataModeLabels: undefined }))!.filterPassband!.dataModeChoices)
       .toEqual([0, 1, 2, 3].map(value => ({ value, label: null })));
     const fp = toRadioViewModel(state(), dataCaps({
-      capabilities: [...DUAL, 'filter_width'],
+      capabilities: [...DUAL, 'filter_width', 'filter_width_readback'],
     }))!.filterPassband!;
     expect(fp.dataModeChoices).toEqual([]);
     expect(fp.dataMode.availability.structural).toBe(false);

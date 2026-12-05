@@ -1,5 +1,8 @@
 import { writeFile } from 'node:fs/promises';
-import { installSampler, settlePassband, passbandGaps, expectPassbandProbeReady, watchScopeFrames } from './panorama-passband-probe';
+import {
+  checkPassbandWithFailureDump, expectPassbandProbeReady, installSampler, passbandGaps, readPassbandTrace, settlePassband,
+  watchScopeFrames,
+} from './panorama-passband-probe';
 import { createReadStream } from 'node:fs';
 import { expect, test } from '@playwright/test';
 import type { WsCommand } from '../../../src/lib/types/protocol';
@@ -454,8 +457,11 @@ test('IC-7610: preset FIX zoom keeps the negotiated subscription and radio windo
     expect((await scopeWriteReceipts(evidence)).length).toBe(writesBefore);
     await expect(page.getByRole('radio', { name: 'FIX', exact: true }).first()).toBeChecked();
     expect(frames.at(-1)?.view).toEqual([preset.startHz, preset.endHz]);
-    expect(passbandGaps(await page.evaluate(() => window.passbandSamples), fromT,
-      await page.evaluate(() => performance.now())).every(gap => gap.frames <= 1)).toBe(true);
+    const trace = await readPassbandTrace(page);
+    const toT = await page.evaluate(() => performance.now());
+    await checkPassbandWithFailureDump(info, trace, fromT, toT, gaps => {
+      expect(gaps.every(gap => gap.frames <= 1)).toBe(true);
+    });
     expectPanoramaSettled(watch);
   } finally { await server.kill(); }
 });

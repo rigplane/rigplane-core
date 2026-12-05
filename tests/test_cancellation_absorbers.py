@@ -29,6 +29,7 @@ import pytest
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.commands.commander import IcomCommander
 from rigplane.runtime._civ_rx import CivRuntime
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 async def _two_ticks() -> None:
@@ -74,7 +75,9 @@ class _FakeRequestTracker:
 
 
 @pytest.mark.asyncio
-async def test_stop_pump_reraises_its_own_teardown_cancellation() -> None:
+async def test_stop_pump_reraises_its_own_teardown_cancellation(
+    virtual_clock: VirtualClock,
+) -> None:
     """CivRuntime.stop_pump must propagate a cancel aimed at its own task.
 
     Construction: an inner task parks forever and swallows its own
@@ -98,14 +101,17 @@ async def test_stop_pump_reraises_its_own_teardown_cancellation() -> None:
 
     outer.cancel()
 
+    await await_until(outer.done, description="the stopped pump task to settle")
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(asyncio.shield(outer), timeout=0.5)
+        await outer
 
     assert outer.cancelled() is True
 
 
 @pytest.mark.asyncio
-async def test_commander_stop_reraises_its_own_teardown_cancellation() -> None:
+async def test_commander_stop_reraises_its_own_teardown_cancellation(
+    virtual_clock: VirtualClock,
+) -> None:
     """IcomCommander.stop must propagate a cancel aimed at its own task.
 
     Same construction as above, against ``IcomCommander.stop`` directly:
@@ -129,8 +135,9 @@ async def test_commander_stop_reraises_its_own_teardown_cancellation() -> None:
 
     outer.cancel()
 
+    await await_until(outer.done, description="the stopped commander task to settle")
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(asyncio.shield(outer), timeout=0.5)
+        await outer
 
     assert outer.cancelled() is True
 
@@ -138,6 +145,7 @@ async def test_commander_stop_reraises_its_own_teardown_cancellation() -> None:
 @pytest.mark.asyncio
 async def test_stop_civ_data_watchdog_bounds_a_stuck_watchdog_task(
     caplog: pytest.LogCaptureFixture,
+    virtual_clock: VirtualClock,
 ) -> None:
     """Change C (defence in depth): a watchdog task that never finishes must
     not hang teardown forever.
@@ -154,10 +162,12 @@ async def test_stop_civ_data_watchdog_bounds_a_stuck_watchdog_task(
     ``except CancelledError: pass``) and moves on to a second, ordinary
     sleep rather than terminating. On unfixed code (a bare ``await task``)
     this hangs forever, since nothing ever cancels it a second time.
-    ``asyncio.wait`` (not ``asyncio.wait_for``) detects that hang without
-    masking it: cancelling the awaiting coroutine itself would just
-    delegate into a second cancel of the fake watchdog and race the very
-    mechanism under test (same idiom as
+    ``virtual_clock.elapse`` (not ``asyncio.wait``/``wait_for``) drives the
+    bound: the teardown timeout is a virtual-loop timer, so advancing past
+    it fires the ``TimeoutError`` branch while the fake's second sleep stays
+    pending. Awaiting ``stop_task`` under a second timeout would, on expiry,
+    cancel it and delegate a second cancel into the fake watchdog, racing
+    the very mechanism under test (same concern as
     ``tests/test_commander.py: _assert_stop_completes``, PR #2145).
     """
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0")
@@ -177,8 +187,11 @@ async def test_stop_civ_data_watchdog_bounds_a_stuck_watchdog_task(
             logging.ERROR, logger="rigplane.backends._icom_serial_base"
         ):
             stop_task = asyncio.ensure_future(radio._stop_civ_data_watchdog())
-            done, _pending = await asyncio.wait({stop_task}, timeout=0.4)
-            if stop_task not in done:
+            # The 0.05 s teardown bound above is a virtual-loop timer: advancing
+            # the clock past it fires the TimeoutError branch without spending
+            # real time, while the fake's 1000 s sleep stays pending.
+            await virtual_clock.elapse(0.4)
+            if not stop_task.done():
                 pytest.fail(
                     "_stop_civ_data_watchdog() hung: no bound on the "
                     "watchdog-task await"

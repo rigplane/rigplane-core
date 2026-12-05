@@ -560,7 +560,10 @@ function copyFilterConfiguration(
  * once any receiver exists — so "a raw field was observed" carries no
  * evidence here (it would fire for every radio ever built). The only honest
  * signals are the capability-declared mode/filter choice sets and the
- * `filter_width` capability: when none is present there is NO group, never
+ * `filter_width_readback` capability (MOR-5172 — the width READING is
+ * observable; loader-derived from `get_filter_width` + a `[filters.width]`
+ * table, covering read-only widths like the G7250's): when none of the
+ * three signals is present there is NO group, never
  * an all-unknowns placeholder (pinned
  * against `radio-view-model-adapter.test.ts`'s own `modes: [], filters: []`
  * baseline fixtures, which must keep emitting no `modeFilter`).
@@ -579,7 +582,9 @@ function deriveModeFilter(
   const modeChoices = caps.modes ?? [];
   const filterChoices = caps.filters ?? [];
   const hasFilterSelect = filterChoices.length > 0;
-  const hasWidth = hasCap(caps, 'filter_width');
+  // MOR-5172: read-side width facts follow the loader-derived readback tag
+  // (a width READING can arrive), not the write-side `filter_width`.
+  const hasWidth = hasCap(caps, 'filter_width_readback');
   if (modeChoices.length === 0 && !hasFilterSelect && !hasWidth) return undefined;
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
@@ -633,6 +638,11 @@ function deriveModeFilter(
     // width readback simply hadn't arrived yet (false negative).
     filterWidthMin: txAuxField(hasWidth, modeObserved, numOrUndef(widthMin), fieldMessage(state, `${base}mode`)),
     filterWidthMax: txAuxField(hasWidth, modeObserved, numOrUndef(widthMax), fieldMessage(state, `${base}mode`)),
+    // MOR-5172 review round: the write-side presentation gate — a REAL
+    // `set_filter_width` command — follows the write-side `filter_width`
+    // tag, never the readback tag above. Read-only radios (G7250, X6200)
+    // keep the honest width READING while their write controls stay gated.
+    filterWidthControlStructural: hasCap(caps, 'filter_width'),
   };
 }
 
@@ -649,8 +659,9 @@ function deriveModeFilter(
  *    `hasCap(caps, 'data_mode')` (`toModeProps`'s own `hasDataMode` gate),
  *    never "was it observed".
  *  - `filterShape` the FACT is part of the same filter subsystem 4A's
- *    `filterWidth` is, so its structural gate is the SAME `filter_width`
- *    capability that field uses — it is NOT re-gated on the `filter_shape`
+ *    `filterWidth` is, so its structural gate is the SAME
+ *    `filter_width_readback` capability (MOR-5172) that field uses — it is
+ *    NOT re-gated on the `filter_shape`
  *    capability tag. `filterShapeControlStructural` (MOR-1502) is the
  *    separate, presentation-only flag that IS gated on `hasCap(caps,
  *    'filter_shape')` — see its doc comment on `FilterPassbandViewModel`
@@ -686,7 +697,9 @@ function deriveFilterPassband(
   state: ServerState | null, caps: Capabilities | null, activeId: ReceiverId | null,
 ): FilterPassbandViewModel | undefined {
   if (!caps) return undefined;
-  const hasWidth = hasCap(caps, 'filter_width');
+  // MOR-5172: read-side width facts follow the loader-derived readback tag
+  // (a width READING can arrive), not the write-side `filter_width`.
+  const hasWidth = hasCap(caps, 'filter_width_readback');
   const hasPbtCap = hasCap(caps, 'pbt');
   const hasIfShiftCap = hasCap(caps, 'if_shift');
   const hasDataModeCap = hasCap(caps, 'data_mode');
@@ -1116,7 +1129,9 @@ function deriveReceiverIndicators(
   structuralReceivers: readonly ReceiverId[],
   operationalReceivers: readonly ReceiverId[],
 ): readonly ReceiverIndicatorViewModel[] {
-  const hasWidth = hasCap(caps, 'filter_width');
+  // MOR-5172: read-side width facts follow the loader-derived readback tag
+  // (a width READING can arrive), not the write-side `filter_width`.
+  const hasWidth = hasCap(caps, 'filter_width_readback');
   const hasAgc = hasCap(caps, 'agc');
   const hasNb = hasCap(caps, 'nb');
   const hasNr = hasCap(caps, 'nr');

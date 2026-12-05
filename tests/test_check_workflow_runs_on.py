@@ -8,6 +8,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / ".github/scripts/check-workflow-runs-on.py"
@@ -38,6 +39,36 @@ def test_repo_workflows_pass() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_sensitive_workflow_jobs_use_home_and_limit_permissions() -> None:
+    workflows = {}
+    for name in ("docs.yml", "dispatch-downstream.yml"):
+        path = REPO_ROOT / ".github/workflows" / name
+        workflows[name] = yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    def labels(job: dict) -> list:
+        runs_on = job["runs-on"]
+        if isinstance(runs_on, dict):
+            runs_on = runs_on["labels"]
+        return runs_on if isinstance(runs_on, list) else [runs_on]
+
+    docs = workflows["docs.yml"]
+    assert "home" in labels(docs["jobs"]["deploy"])
+    assert "home" in labels(
+        workflows["dispatch-downstream.yml"]["jobs"]["bump-downstream"]
+    )
+    assert docs["jobs"]["deploy"]["permissions"]["pages"] == "write"
+    assert docs["jobs"]["deploy"]["permissions"]["id-token"] == "write"
+
+    for job in docs["jobs"].values():
+        job_labels = labels(job)
+        if "light" in job_labels and "home" not in job_labels:
+            permissions = job.get("permissions", docs.get("permissions"))
+            assert isinstance(permissions, dict)
+            assert all(
+                permissions.get(scope) != "write" for scope in ("pages", "id-token")
+            )
+
+
 def test_rejects_ubuntu_latest(tmp_path: Path) -> None:
     write_workflow(
         tmp_path,
@@ -57,7 +88,7 @@ def test_rejects_ubuntu_latest(tmp_path: Path) -> None:
     assert "ubuntu-latest" in result.stdout or "GitHub-hosted" in result.stdout
 
 
-def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
+def test_rejects_light_pool_without_linux(tmp_path: Path) -> None:
     write_workflow(
         tmp_path,
         "legacy.yml",
@@ -66,7 +97,7 @@ def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
         on: push
         jobs:
           gate:
-            runs-on: [self-hosted, linux, light]
+            runs-on: [self-hosted, light]
             steps:
               - run: echo no
         """,
@@ -76,16 +107,20 @@ def test_rejects_legacy_lowercase_linux_pool(tmp_path: Path) -> None:
     assert "not an approved pool" in result.stdout
 
 
-def test_accepts_approved_light_pool(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "labels",
+    ["Linux, light", "Linux, ARM64, light", "linux, light", "Linux, light, home"],
+)
+def test_accepts_approved_light_pool(tmp_path: Path, labels: str) -> None:
     write_workflow(
         tmp_path,
         "ok.yml",
-        """
+        f"""
         name: ok
         on: push
         jobs:
           gate:
-            runs-on: [self-hosted, Linux, ARM64, light]
+            runs-on: [self-hosted, {labels}]
             steps:
               - run: echo yes
         """,
@@ -99,6 +134,7 @@ def test_accepts_approved_light_pool(tmp_path: Path) -> None:
     [
         "runs-on: [self-hosted, linux, arm64, light]",
         "runs-on: [SELF-HOSTED, LiNuX, ArM64, light]",
+        "runs-on: [SELF-HOSTED, LiNuX, light]",
         "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, arm64, heavy]",
         "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, Linux, ARM64, heavy]",
     ],
@@ -129,6 +165,7 @@ def test_accepts_scheme_pools(tmp_path: Path, runs_on: str) -> None:
         "runs-on:\n  group: rigplane-ci\n"
         "  labels: [self-hosted, linux, arm64, heavy, docker]",
         "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, arm64, light]",
+        "runs-on:\n  group: rigplane-ci\n  labels: [self-hosted, linux, light]",
     ],
 )
 def test_rejects_unverified_scheme_destinations(tmp_path: Path, runs_on: str) -> None:

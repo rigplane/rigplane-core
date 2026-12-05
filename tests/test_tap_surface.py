@@ -35,12 +35,14 @@ def bus():
         start_audio_rx_opus=AsyncMock(),
         stop_audio_rx_opus=AsyncMock(),
     )
-    return AudioBus(radio)
+    return AudioBus(radio, monotonic=ManualClock())
 
 
 class TestRxPcmStage:
     """``rx.pcm`` — passive tap at the AudioBus fan-out."""
 
+    @pytest.mark.timeout(5)
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_tap_observes_frames_without_altering_delivery(self, bus):
         sub = bus.subscribe(name="s1")
         await sub.start()
@@ -50,8 +52,8 @@ class TestRxPcmStage:
         pkt = AudioPacket(ident=0x80, send_seq=1, data=b"abc")
         bus._on_opus_packet(pkt)
         assert seen == [b"abc"]
-        # Passive observer: subscriber delivery and heartbeat are untouched.
-        assert await sub.get(timeout=1.0) is pkt
+        # The bus queues the packet synchronously before feeding the tap.
+        assert sub.get_nowait() is pkt
         assert bus.last_rx_frame_monotonic is not None
 
         bus.taps(STAGE_RX_PCM).unregister(handle)

@@ -527,11 +527,9 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E family: source IC-705 CI-V Reference Guide (A7560-8EX-1,
-# Jul.2020) p.3. Includes 0x13 (fine dF scan, absent from the old
-# code-level VALID_SCAN_TYPES frozenset) and 0x24 ("Mode Select scan"),
-# IC-705-specific -- not in the IC-7610 guide (MOR-2007 ruling 4).
+# CI-V 0x0E: IC-705 CI-V Reference Guide (A7560-8EX-1, Jul.2020), p.3.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23, 0x24]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan", "36" = "Mode select scan" }
 
 [scan_resume]
 # CI-V 0x0E family: source IC-705 CI-V Reference Guide (A7560-8EX-1,
@@ -539,6 +537,7 @@ values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23, 0x24]
 # states) the old code-level VALID_SCAN_RESUME frozenset accepted on every
 # radio (MOR-2007 ruling 4).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 # One antenna connector; no 0x12 antenna-select or 0x16 0x53 RX-antenna row

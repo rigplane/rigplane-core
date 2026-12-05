@@ -4850,3 +4850,77 @@ class TestRadioIdentityFieldTypes:
         path = _write_toml(tmp_path, 'radio = "IC-7300"\n' + rest)
         with pytest.raises(RigLoadError, match=r"\[radio\] must be a table"):
             load_rig(path)
+
+
+class TestFilterWidthReadbackDerivation:
+    """MOR-5172: ``filter_width_readback`` is loader-derived from the facts
+    "``get_filter_width`` is declared" and "a ``[filters.width]`` table
+    exists" — never hand-listed — so read-side width surfaces can follow a
+    width the radio only REPORTS (G7250/X6200) as well as one it also
+    accepts (IC-7300/IC-7610/FTX-1). ``filter_width`` stays the write-side
+    tag.
+    """
+
+    def test_readback_profiles_derive_the_tag(self):
+        for name in (
+            "ic7300",
+            "ic7300mk2",
+            "ic7610",
+            "ic705",
+            "ic905",
+            "ic9700",
+            "ft991a",
+            "ftx1",
+            "g7250",
+            "x6200",
+        ):
+            config = load_rig(RIGS_DIR / f"{name}.toml")
+            assert "filter_width_readback" in config.capabilities, name
+            assert "filter_width_readback" in config.to_profile().capabilities, name
+
+    def test_writeable_width_profiles_keep_the_write_tag_beside_readback(self):
+        for name in ("ic7300", "ic7610", "ftx1"):
+            caps = load_rig(RIGS_DIR / f"{name}.toml").capabilities
+            assert "filter_width" in caps
+            assert "filter_width_readback" in caps
+
+    def test_g7250_and_x6200_carry_readback_without_the_write_tag(self):
+        for name in ("g7250", "x6200"):
+            caps = load_rig(RIGS_DIR / f"{name}.toml").capabilities
+            assert "filter_width" not in caps
+            assert "filter_width_readback" in caps
+
+    def test_profiles_without_read_command_or_width_tables_get_no_tag(self):
+        # TX-500: the ``filter_width`` feature is the FL filter SELECT with
+        # no ``get_filter_width`` command and no ``[filters.width]`` table.
+        # X6100: declares ``get_filter_width`` but no ``[filters.width]``
+        # table.
+        for name in ("tx500", "x6100"):
+            caps = load_rig(RIGS_DIR / f"{name}.toml").capabilities
+            assert "filter_width_readback" not in caps, name
+
+    def test_tag_iff_read_command_plus_width_tables_over_every_shipped_profile(
+        self,
+    ):
+        """The derivation is the contract: no profile may carry the tag
+        without both facts, and no profile with both facts may lack it."""
+        checked = 0
+        for name, config in sorted(discover_rigs(RIGS_DIR).items()):
+            expected = "get_filter_width" in config.commands and bool(
+                config.filter_config
+            )
+            assert ("filter_width_readback" in config.capabilities) == expected, name
+            checked += 1
+        assert checked >= 10
+
+    def test_readback_capability_cannot_be_hand_listed(self, tmp_path):
+        """The tag is loader-derived; TOML cannot advertise it by hand."""
+        source = (RIGS_DIR / "g7250.toml").read_text()
+        mutated = source.replace(
+            "features = [", 'features = ["filter_width_readback", ', 1
+        )
+        assert mutated != source
+        target = tmp_path / "g7250-hand-listed-readback.toml"
+        target.write_text(mutated)
+        with pytest.raises(RigLoadError, match="filter_width_readback.*derived"):
+            load_rig(target)

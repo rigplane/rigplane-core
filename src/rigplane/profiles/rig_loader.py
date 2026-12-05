@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from rigplane.core.capabilities import (
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
+    CAP_FILTER_WIDTH_READBACK,
     KNOWN_CAPABILITIES,
 )
 from rigplane.core.hamlib_modes import HAMLIB_MODE_MASKS
@@ -88,6 +89,7 @@ from rigplane.profiles import (
     MemoryProfile,
     MeterCalibrationPoint,
     ModeEntry,
+    FilterWidthEncodingByTransport,
     PowerOnByCommand,
     PowerOnByCommandByTransport,
     PowerWriteQuantum,
@@ -98,6 +100,7 @@ from rigplane.profiles import (
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
+    VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
 )
 
 logger = logging.getLogger(__name__)
@@ -918,6 +921,11 @@ class RigConfig:
     filter_width_min: int = 50
     filter_width_max: int = 9999
     filter_width_encoding: str = "segmented_bcd_index"
+    # MOR-5172: ``[filters].encoding_by_transport``; see
+    # ``FilterWidthEncodingByTransport``.
+    filter_width_encoding_by_transport: FilterWidthEncodingByTransport = field(
+        default_factory=FilterWidthEncodingByTransport
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -1195,6 +1203,7 @@ class RigConfig:
             filter_width_min=self.filter_width_min,
             filter_width_max=self.filter_width_max,
             filter_width_encoding=self.filter_width_encoding,
+            filter_width_encoding_by_transport=self.filter_width_encoding_by_transport,
             filter_width_first_code=self.filter_width_first_code,
             filter_width_radio_default_code=self.filter_width_radio_default_code,
             filter_config=self.filter_config,
@@ -1885,6 +1894,7 @@ def _parse_enumerated_domain(
     *,
     values_key: str = "values",
     labels_key: str = "labels",
+    require_complete_labels: bool = False,
 ) -> tuple[tuple[int, ...] | None, dict[str, str] | None]:
     """Parse a ``[section] <values_key>/<labels_key>`` enumerated-domain
     declaration, generalizing the ``[agc] modes/labels`` fail-loud pattern
@@ -1893,7 +1903,8 @@ def _parse_enumerated_domain(
     non-integer/empty value lists, orphan label keys, and — the MOR-1522 R1
     (B2) hole class — labels declared without a matching values list, which
     would otherwise load silently as a capability-present control with an
-    empty domain.
+    empty domain. With ``require_complete_labels``, a declared labels table
+    must name every value with a non-empty string.
     """
     if raw_section:
         _reject_unknown_keys(
@@ -1906,7 +1917,12 @@ def _parse_enumerated_domain(
         raise RigLoadError(
             f"{filename}: {section}.{values_key} must be a non-empty list of integers"
         )
-    labels = dict(raw_section[labels_key]) if labels_key in raw_section else None
+    labels = None
+    if labels_key in raw_section:
+        raw_labels = raw_section[labels_key]
+        if require_complete_labels and not isinstance(raw_labels, dict):
+            raise RigLoadError(f"{filename}: {section}.{labels_key} must be a table")
+        labels = dict(raw_labels)
     if labels is not None and values is None:
         raise RigLoadError(
             f"{filename}: {section}.{labels_key} declared without {section}.{values_key}"
@@ -1919,6 +1935,20 @@ def _parse_enumerated_domain(
                 f"{filename}: {section}.{labels_key} key {orphan_labels[0]!r} has no "
                 f"matching entry in {section}.{values_key} {sorted(values)}"
             )
+        if require_complete_labels:
+            missing_labels = sorted(declared - labels.keys())
+            if missing_labels:
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} missing entry for "
+                    f"{values_key} {missing_labels}"
+                )
+            if any(
+                not isinstance(label, str) or not label.strip()
+                for label in labels.values()
+            ):
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} values must be non-empty strings"
+                )
     return values, labels
 
 
@@ -2847,6 +2877,58 @@ def _parse_power_on_by_command(
     return PowerOnByCommandByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_FILTER_WIDTH_ENCODING_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_filter_width_encoding_by_transport(
+    filename: str,
+    filter_section: Any,
+    *,
+    has_lan: bool,
+) -> FilterWidthEncodingByTransport:
+    """Parse ``[filters].encoding_by_transport`` (MOR-5172).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out keeps the profile-level ``[filters].encoding``, and so
+    does the whole table when absent. A closed key and value set
+    (``VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS`` — the segmented-index family;
+    ``table_index`` is Yaesu CAT, not a CI-V transport override): an unknown
+    key or value is a load error. A ``lan`` entry needs
+    ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [filters].encoding_by_transport"
+    raw: Any = {}
+    if isinstance(filter_section, dict):
+        raw = filter_section.get("encoding_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[filters].encoding_by_transport",
+        raw,
+        frozenset(_FILTER_WIDTH_ENCODING_TRANSPORTS),
+    )
+    values: dict[str, str | None] = {}
+    for transport in _FILTER_WIDTH_ENCODING_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if (
+            not isinstance(value, str)
+            or value not in VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS
+        ):
+            raise RigLoadError(
+                f"{key} must be one of "
+                f"{sorted(VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS)}, got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = value
+    return FilterWidthEncodingByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3428,6 +3510,12 @@ def load_rig(path: Path) -> RigConfig:
             "from [filters].radio_default_code and must not be listed in "
             "[capabilities].features"
         )
+    if CAP_FILTER_WIDTH_READBACK in features:
+        raise RigLoadError(
+            f"{filename}: capability {CAP_FILTER_WIDTH_READBACK!r} is derived "
+            "from get_filter_width plus [filters.width] and must not be "
+            "listed in [capabilities].features"
+        )
     rf_sql_control_model = data["capabilities"].get("rf_sql_control_model", "separate")
     if rf_sql_control_model not in VALID_RF_SQL_CONTROL_MODELS:
         raise RigLoadError(
@@ -3569,6 +3657,10 @@ def load_rig(path: Path) -> RigConfig:
     filter_width_min = int(filter_section.get("width_min_hz", 50))
     filter_width_max = int(filter_section.get("width_max_hz", 9999))
     filter_width_encoding = str(filter_section.get("encoding", "segmented_bcd_index"))
+    # MOR-5172: optional per-transport override of that encoding.
+    filter_width_encoding_by_transport = _parse_filter_width_encoding_by_transport(
+        filename, filter_section, has_lan=bool(radio["has_lan"])
+    )
     filter_width_first_code = int(filter_section.get("first_code", 0))
     # MOR-2535: optional ``radio_default_code`` — the writeable code that
     # returns the width to the radio's own mode-dependent default (FTX-1
@@ -4103,10 +4195,16 @@ def load_rig(path: Path) -> RigConfig:
     # generalizing the [agc]-style fail-loud pattern the way break_in/
     # notch/ssb_tx_bw/filter_shape above already did (MOR-1534).
     scan_type_values, scan_type_labels = _parse_enumerated_domain(
-        filename, "[scan_types]", data.get("scan_types", {})
+        filename,
+        "[scan_types]",
+        data.get("scan_types", {}),
+        require_complete_labels=True,
     )
     scan_resume_values, scan_resume_labels = _parse_enumerated_domain(
-        filename, "[scan_resume]", data.get("scan_resume", {})
+        filename,
+        "[scan_resume]",
+        data.get("scan_resume", {}),
+        require_complete_labels=True,
     )
 
     # Parse [data_mode] (optional)
@@ -4492,6 +4590,25 @@ def load_rig(path: Path) -> RigConfig:
             *capability_features,
             CAP_FILTER_WIDTH_RADIO_DEFAULT,
         )
+    # The width-READBACK capability is DERIVED the same way (MOR-5172): the
+    # facts "``get_filter_width`` is declared" and "a ``[filters.width]``
+    # table exists" together mean a width reading can arrive — a radio like
+    # the Xiegu G7250/X6200 reports its passband width (CI-V ``0x1A 0x03``)
+    # without accepting a width WRITE from here, so it carries no
+    # ``filter_width`` feature yet can still be READ. The tag exists exactly
+    # when those two facts hold, never hand-listed in a TOML ``features``
+    # array, so the tag and the readback command cannot drift apart. Every
+    # read-side surface (passband overlay, spectrum authority, width display)
+    # gates on this; ``filter_width`` stays the write-side tag.
+    if (
+        "get_filter_width" in commands
+        and filter_config
+        and CAP_FILTER_WIDTH_READBACK not in capability_features
+    ):
+        capability_features = (
+            *capability_features,
+            CAP_FILTER_WIDTH_READBACK,
+        )
 
     _validate_filter_narrow_variant(
         filename,
@@ -4528,6 +4645,7 @@ def load_rig(path: Path) -> RigConfig:
         filter_width_min=filter_width_min,
         filter_width_max=filter_width_max,
         filter_width_encoding=filter_width_encoding,
+        filter_width_encoding_by_transport=filter_width_encoding_by_transport,
         filter_width_first_code=filter_width_first_code,
         filter_width_radio_default_code=filter_width_radio_default_code,
         filter_config=filter_config,
