@@ -14,7 +14,7 @@ import { REQUIRED_MATRIX } from './tests/e2e/remote/no-skips-reporter';
  * (on the Mac mini, never the laptop):
  *
  *   npm ci && npm run build
- *   npm run test:e2e:remote
+ *   npx playwright test -c ./playwright.remote.config.ts
  */
 const PORT = 18780;
 // One directory per run: workers re-evaluate this config and inherit the

@@ -1015,7 +1015,7 @@ class ApiChannelHandler:
         elif msg_type == ApiMessageType.CANCEL:
             self._on_cancel(request_id)
         else:
-            await self._send_error(request_id, _MALFORMED, "unexpected message type")
+            await self._send_error(request_id, _MALFORMED, "unknown message type")
         return False
 
     async def _on_head(self, request_id: int, payload: bytes) -> None:

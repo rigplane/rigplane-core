@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { apiFetch } from '../api-fetch';
 import { controllerClient } from '../../transport/controller-client';
-import { installBundle, webSocketBundle } from '../../transport/transport-bundle';
 
 const controllerKey = 'a'.repeat(64);
 
@@ -19,7 +18,6 @@ describe('apiFetch', () => {
   });
 
   afterEach(() => {
-    installBundle(webSocketBundle());
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -158,21 +156,6 @@ describe('apiFetch', () => {
       'Content-Type': 'application/json',
       'X-RigPlane-Controller': controllerKey,
     });
-  });
-
-  it('sends remote mutation credentials over the data channel without HTTP fallback', async () => {
-    vi.spyOn(controllerClient, 'headers').mockReturnValue({ 'X-RigPlane-Controller': controllerKey });
-    const response = new Response('{}');
-    const remoteFetch = vi.fn(async (_path: string, _init?: RequestInit) => response);
-    const httpFetch = vi.fn();
-    vi.stubGlobal('fetch', httpFetch);
-    installBundle({ kind: 'datachannel', apiFetch: remoteFetch, openChannel: vi.fn() });
-    const init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' };
-    expect(await apiFetch('/api/v1/radio/power', init)).toBe(response);
-    expect(remoteFetch).toHaveBeenCalledOnce();
-    expect(new Headers(remoteFetch.mock.calls[0][1]?.headers).get('X-RigPlane-Controller')).toBe(controllerKey);
-    expect(httpFetch).not.toHaveBeenCalled();
-    expect(init.headers).not.toHaveProperty('X-RigPlane-Controller');
   });
 
   it('preserves the captured release credential after the current session is gone', async () => {

@@ -31,12 +31,6 @@ from typing import Any
 import pytest
 
 from rigplane.testing.timing import await_until
-from rigplane.web.api_channel import (
-    ApiFrame,
-    ApiMessageType,
-    ApiRequestHead,
-    ApiResponseHead,
-)
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import webrtc_available
 from rigplane.web.transport.webrtc_contract import (
@@ -776,19 +770,19 @@ async def test_api_unknown_type_preserves_in_flight_request() -> None:
     try:
         await client.connect(server.port)
         await client.attach(None)
-        head = ApiRequestHead("GET", "/api/v1/info", {}, {})
-        client.send_raw(ApiFrame(ApiMessageType.REQ_HEAD, 1, head.encode()).encode())
-        client.send_raw(ApiFrame(255, 1, b"future payload").encode())
-        client.send_raw(ApiFrame(ApiMessageType.END, 1).encode())
+        client.send_raw(_frame(_REQ_HEAD, 1, _head("GET", "/api/v1/info")))
+        client.send_raw(_frame(255, 1, b"future payload"))
+        client.send_raw(_frame(_END, 1, b""))
 
         msg_type, payload = await client._next_for(1)
-        assert msg_type == ApiMessageType.RES_HEAD
-        assert ApiResponseHead.parse(payload).status == 200
+        assert msg_type == _RES_HEAD
+        assert json.loads(payload)["status"] == 200
         msg_type, payload = await client._next_for(1)
-        assert msg_type == ApiMessageType.RES_BODY
+        assert msg_type == _RES_BODY
         assert json.loads(payload)["connection"]
-        assert await client._next_for(1) == (ApiMessageType.END, b"")
+        assert await client._next_for(1) == (_END, b"")
         assert (await client.request(2, "GET", "/api/v1/info")).status == 200
+        assert client._queues[1].empty()
     finally:
         await _tear_down(server, client)
 
