@@ -807,6 +807,14 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
     publishAuthority();
   }
 
+  /** Age the given field-status leaves so a fixture reads as stale evidence. */
+  function ageFields(envelope: Envelope, paths: string[]): void {
+    const { fieldStatus } = envelope.data as { fieldStatus: Record<string, Record<string, unknown>> };
+    for (const path of paths) {
+      Object.assign(fieldStatus[path], { freshness: 'stale', availability: 'stale' });
+    }
+  }
+
   /** Replay both connected documents through the real ws-client. */
   function deliverConnected(
     overrides: Partial<Capabilities> = {}, connected: Envelope = entry.connectedLan,
@@ -958,9 +966,7 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
     const aged = structuredClone(entry.connectedLanAbsoluteConfirmedB);
     // Only the slot letter and the two slot frequencies age; the selected
     // readout and the width are polled and stay fresh, as on a live link.
-    for (const path of ['main.activeSlot', 'main.vfoA.freqHz', 'main.vfoB.freqHz']) {
-      Object.assign(aged.data.fieldStatus[path], { freshness: 'stale', availability: 'stale' });
-    }
+    ageFields(aged, ['main.activeSlot', 'main.vfoA.freqHz', 'main.vfoB.freqHz']);
     deliverConnected({}, aged);
     try {
       const marked = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-selected-slot="true"]'));
@@ -977,6 +983,24 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
       sendEnvelope(entry.connectedLanAbsoluteConfirmedBPolled);
       frameOverDial([0, 64, 128, 192, 255]);
       expect(overlay()).not.toBeNull();
+    } finally {
+      disconnectTransport();
+    }
+  });
+
+  it('a fresh acknowledged slot with a stale slot frequency leaves its row unmarked', async () => {
+    await render();
+    const aged = structuredClone(entry.connectedLanAbsoluteConfirmedB);
+    ageFields(aged, ['main.vfoB.freqHz']);
+    deliverConnected({}, aged);
+    try {
+      const marked = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-selected-slot="true"]'));
+      expect(marked).toEqual([]);
+      const rows = Array.from(target.querySelectorAll<HTMLElement>(
+        '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+        + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'))
+        .map((tile) => [tile.dataset.vfoSlot, tile.dataset.vfoActive]);
+      expect(rows).toEqual([['A', 'false'], ['B', 'false']]);
     } finally {
       disconnectTransport();
     }
