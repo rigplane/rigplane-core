@@ -54,6 +54,8 @@
     frequencyText: string;
     active: boolean;
     activeSlot: boolean;
+    /** MOR-5388: the radio acknowledged this slot as selected (a marker only). */
+    selectedSlot?: boolean;
     txTarget: boolean;
     disabled: boolean;
     reason?: string;
@@ -256,6 +258,7 @@
         data-vfo-receiver={choice.receiver === 'sub' ? 'SUB' : 'MAIN'}
         data-vfo-slot={choice.slot} data-vfo-active={choice.active}
         data-vfo-active-slot={choice.activeSlot} data-vfo-tx-target={choice.txTarget}
+        data-vfo-selected-slot={choice.selectedSlot === true}
         disabled={choice.disabled} title={choice.reason}
         aria-describedby={choice.reason ? `${staleId}-choice-${choice.key}` : undefined}
         onclick={() => onSelectSlot?.(choice.key)}
@@ -891,6 +894,10 @@
     cursor: pointer;
   }
 
+  .slot-choice[data-vfo-selected-slot='true'] {
+    border-color: var(--v2-accent-cyan, #00d4ff);
+    color: var(--v2-accent-cyan, #00d4ff);
+  }
   .slot-choice:disabled { opacity: 0.55; cursor: not-allowed; }
   .slot-choice .vfo-role { font-size: 8px; }
   .slot-choice .vfo-freq { font-size: 9px; }

@@ -870,6 +870,7 @@
       <div
         class="vfo-tile"
         class:is-active={vfo.isActive}
+        class:is-selected-slot={vfo.isSelectedSlot === true}
         class:secondary-slot={appearance !== 'semantic' && !vfo.isActiveSlot
           && viewModel.vfos.filter((item) => item.receiver === vfo.receiver).length > 1}
         data-vfo-tile
@@ -877,6 +878,7 @@
         data-vfo-slot={slotKey(vfo.slot)}
         data-vfo-active={vfo.isActive}
         data-vfo-active-slot={vfo.isActiveSlot}
+        data-vfo-selected-slot={vfo.isSelectedSlot === true}
         data-vfo-tx-target={vfo.isTxTarget}
       >
         <span
@@ -1132,6 +1134,7 @@
               slot: slotKey(choice.slot), label: roleLabel(choice),
               frequencyText: formatFrequency(observationValue(choice.display?.frequencyHz, choice.frequencyHz)),
               active: choice.isActive, activeSlot: choice.isActiveSlot, txTarget: choice.isTxTarget,
+              selectedSlot: choice.isSelectedSlot === true,
               disabled: disabled || choice.slot.kind === 'unknown' || choice.slot.kind === 'relative',
               reason: choice.slot.kind === 'relative' ? identityOnlyReasonText() : selectReasonText(choice),
             }]
@@ -1268,6 +1271,8 @@
   /* MOR-1260: style, not colour — forced-colors keeps the shape. The mark is
      an outline drawn INSIDE the tile, so the border keeps its 1px geometry and
      a MAIN↔SUB switch never moves the layout. */
+  .vfo-tile.is-selected-slot { border-color: var(--v2-accent-cyan, #00d4ff); }
+  .vfo-tile.is-selected-slot .vfo-role { color: var(--v2-accent-cyan, #00d4ff); }
   .vfo-tile.is-active { border-color: var(--v2-accent-cyan, #00d4ff); outline-width: 3px; outline-style: double; outline-color: var(--v2-accent-cyan, #00d4ff); outline-offset: -3px; }
   .vfo-role, .vfo-role-measure { font-weight: 700; font-variant-numeric: tabular-nums; }
   .vfo-role { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); min-width: var(--vfo-role-width); white-space: nowrap; }

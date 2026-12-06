@@ -2248,8 +2248,11 @@ function deriveRadioViewModel(
               src: rx?.unselectedVfo ?? null,
             },
             // MOR-5291: observed absolute A/B frequencies stay visible beside the
-            // selected readout; neither is active without a confirmed slot.
-            ...(hasFrequencyOnlySlots(state, caps, key) ? slots.map(slotPosition) : []),
+            // selected readout; neither is active. MOR-5382: each slot shows as
+            // soon as its own frequency is observed.
+            ...(hasFrequencyOnlySlots(state, caps, key)
+              ? slots.filter((id) => seen(state, `${key}.${SLOT_KEY[id]}.freqHz`)).map(slotPosition)
+              : []),
           ]
         : slots.every((id) => rx?.[SLOT_KEY[id]] != null)
           ? slots.map((id) => ({
@@ -2270,6 +2273,13 @@ function deriveRadioViewModel(
       // only on the active one. `activeSlot` is already the gated read above,
       // so an unobserved reading is `null` and BOTH slots fail closed here; an
       // unslotted (or unknown-slot) position is its receiver's only one.
+      // MOR-5388: the provider's acknowledged slot marks its frequency row
+      // while the selected readout still shows that slot's frequency. A marker,
+      // never `isActiveSlot`: the selected readout stays the only authority for
+      // mode, filter and passband.
+      const isSelectedSlot = frequencyOnly === true && slot.kind === 'slotted'
+        && slot.id === activeSlot && seen(state, `${key}.freqHz`)
+        && typeof src?.freqHz === 'number' && src.freqHz === rx?.freqHz;
       const isActiveSlot = frequencyOnly === true ? false
         : slot.kind === 'relative' ? slot.role === 'selected'
         : slot.kind !== 'slotted' || slot.id === activeSlot;
@@ -2292,6 +2302,7 @@ function deriveRadioViewModel(
         isActive: frequencyOnly !== true && activeReceiver.status === 'known'
           && activeReceiver.receiver === receiver && isActiveSlot,
         isActiveSlot,
+        ...(isSelectedSlot ? { isSelectedSlot: true } : {}),
         isTxTarget: txTarget.status === 'known' && txTarget.receiver === receiver
           && sameSlot(txTarget.slot, slot),
         // MOR-4711: a position whose frequency source IS the receiver's

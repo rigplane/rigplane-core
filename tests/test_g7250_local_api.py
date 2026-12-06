@@ -759,7 +759,19 @@ def _load_golden_generator() -> Any:
     return module
 
 
-@pytest.mark.parametrize("case", ["Distinct", "Equal"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "Distinct",
+        "Equal",
+        "OnlyA",
+        "OnlyB",
+        "ConfirmedA",
+        "ConfirmedB",
+        "ConfirmedEqualB",
+        "ConfirmedMismatch",
+    ],
+)
 def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) -> None:
     """The producer side of the frontend rows test.
 
@@ -771,8 +783,12 @@ def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) ->
     frequency, A and B are separate leaves, and no slot is named.
     """
     generator = _load_golden_generator()
-    slot_a, slot_b = generator._G7250_SLOT_CASES[case]
-    replayed = generator._build_connected_g7250_scenario((slot_a, slot_b))
+    confirmed: str | None = None
+    if case in generator._G7250_CONFIRMED_CASES:
+        (slot_a, slot_b), confirmed = generator._G7250_CONFIRMED_CASES[case]
+    else:
+        slot_a, slot_b = generator._G7250_SLOT_CASES[case]
+    replayed = generator._build_connected_g7250_scenario((slot_a, slot_b), confirmed)
     committed = json.loads(generator.GOLDEN_PATH.read_text(encoding="utf-8"))["G7250"]
     for ours, theirs in (
         (replayed["connected"], committed[f"connectedLanAbsolute{case}"]),
@@ -787,7 +803,14 @@ def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) ->
             assert main[slot]["freqHz"] == theirs["data"]["main"][slot]["freqHz"]
         assert main["freqHz"] == generator._CONNECTED_G7250_FREQ_HZ
         assert (main["vfoA"]["freqHz"], main["vfoB"]["freqHz"]) == (slot_a, slot_b)
-        assert main["activeSlot"] is None
+        status = ours["data"]["fieldStatus"]
+        for slot, hz in (("vfoA", slot_a), ("vfoB", slot_b)):
+            observed = status.get(f"main.{slot}.freqHz", {}).get("observed", False)
+            assert observed is (hz is not None), slot
+        # MOR-5388: only an acknowledged select publishes the slot letter.
+        assert main["activeSlot"] == confirmed
+        observed_slot = status.get("main.activeSlot", {}).get("observed", False)
+        assert observed_slot is (confirmed is not None)
 
 
 @pytest.mark.asyncio
@@ -1104,3 +1127,33 @@ async def test_a_slot_settled_across_a_new_civ_generation_is_not_remembered(
             await radio.set_freq(7_123_000)
             assert fake._slot_hz == (7_123_000, _SLOT_B_HZ)
         assert radio._absolute_vfo_slot is None
+
+
+@pytest.mark.asyncio
+async def test_the_selected_slot_is_published_from_the_radios_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-5388 producer: an acknowledged select publishes ``main.activeSlot``;
+    a verified write publishes it with the slot's new frequency, so the slot
+    and the selected readout agree at once; a failed write withdraws it."""
+    async with _station(monkeypatch) as (web, radio, fake, *_rest):
+        host, port = _addr(web)
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        fake.frequency_hz = _SLOT_A_HZ
+        await radio.set_vfo_slot("B")
+        state = await _http_state(host, port)
+        assert state["main"]["activeSlot"] == "B"
+        assert state["fieldStatus"]["main.activeSlot"]["observed"] is True
+
+        await radio.set_freq(14_234_000)
+        state = await _http_state(host, port)
+        assert state["main"]["activeSlot"] == "B"
+        assert state["main"]["vfoB"]["freqHz"] == 14_234_000
+        assert state["fieldStatus"]["main.vfoB.freqHz"]["observed"] is True
+
+        fake._selected = 0
+        fake.frequency_hz = _SLOT_A_HZ
+        with pytest.raises(CommandError, match="selection changed"):
+            await radio.set_freq(14_235_000)
+        state = await _http_state(host, port)
+        assert state["fieldStatus"].get("main.activeSlot", {}).get("observed") is not True
