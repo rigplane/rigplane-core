@@ -485,7 +485,8 @@ describe('remote TX audio admission before managed PTT', () => {
       snapshot: () => ({
         phase: keyed ? 'active' : 'idle', intent: keyed ? 'momentary' : null,
         radioTx: keyed ? 'on' : 'off', txRisk: keyed ? 'confirmed-on' : 'none', fault: null,
-        faultDetail: null, fresh: true, releaseRequired: false,
+        faultDetail: null, fresh: true, everFresh: true, refusedStalePress: false,
+        releaseRequired: false,
         configuredSeconds: 180, remainingMs: null, lastOperation: null,
       }),
       refresh: async () => {}, invalidate: vi.fn(), setTot: async () => {},

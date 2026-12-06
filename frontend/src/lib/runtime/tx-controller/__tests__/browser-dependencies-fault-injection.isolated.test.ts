@@ -6,12 +6,14 @@ import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-
 const state = (fresh = true): ManagedTxState => ({
   phase: 'idle', intent: null, radioTx: fresh ? 'off' : 'unknown',
   txRisk: fresh ? 'none' : 'uncertain', fault: null, faultDetail: null, fresh,
+  everFresh: fresh, refusedStalePress: false,
   releaseRequired: false, configuredSeconds: fresh ? 180 : null,
   remainingMs: null, lastOperation: null,
 });
 const keyed = (intent: 'momentary' | 'latched'): ManagedTxState => ({
   phase: 'active', intent, radioTx: 'on', txRisk: 'confirmed-on', fault: null,
-  faultDetail: null, fresh: true, releaseRequired: true, configuredSeconds: 180,
+  faultDetail: null, fresh: true, everFresh: true, refusedStalePress: false,
+  releaseRequired: true, configuredSeconds: 180,
   remainingMs: 150_000, lastOperation: intent === 'momentary' ? 'ptt_on' : 'transmit_on',
 });
 const h = { start: vi.fn<() => Promise<string | null>>(), stop: vi.fn(),

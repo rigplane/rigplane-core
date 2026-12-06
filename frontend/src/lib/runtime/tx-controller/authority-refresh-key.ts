@@ -68,3 +68,29 @@ export class ManagedTxAuthorityRefreshGate {
     return true;
   }
 }
+
+export interface ManagedTxAuthorityHost {
+  refreshAuthority(providerGeneration: number | null): void;
+}
+
+/**
+ * The exact call App.svelte's authority effect makes: gate the live radio
+ * state and capabilities, then hand the host the current provider
+ * generation — `null` when the radio state is gone (a disconnect cleared
+ * it), which the host must treat as "generation unknown", not "new radio".
+ * Extracted verbatim from the effect so tests drive the same function App
+ * drives; the effect still reads `runtime.state`/`runtime.caps` at the
+ * call site, so its tracking is unchanged.
+ */
+export function refreshManagedTxAuthority(
+  host: ManagedTxAuthorityHost,
+  gate: ManagedTxAuthorityRefreshGate,
+  ready: boolean,
+  state: ServerState | null | undefined,
+  caps: Capabilities | null | undefined,
+): void {
+  const key = managedTxAuthorityKey(state, caps);
+  if (ready && gate.shouldRefresh(key)) {
+    host.refreshAuthority(state?.providerGeneration ?? null);
+  }
+}

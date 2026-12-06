@@ -5,12 +5,21 @@ export type ManagedOperation = 'transmit_on' | 'force_off';
 export type PttOperation = 'ptt_on' | 'ptt_off';
 type Outcome = 'accepted' | 'rejected';
 
+export class LocalTxRefusal extends Error {
+  constructor(
+    readonly operation: 'ptt_on' | 'transmit_on',
+    readonly code: 'authority_unavailable' | 'tx_audio_unavailable',
+    readonly detail?: string,
+  ) { super(code); }
+}
+
 export interface ManagedTxDependencies {
   snapshot(): ManagedTxState;
   refresh(): Promise<void>;
   invalidate(): void;
   sendPtt(operation: PttOperation): Promise<Outcome>;
   submit(operation: ManagedOperation): Promise<Outcome>;
+  /** Handles LocalTxRefusal as well as command/transport failures. */
   onLatchRefusal?(error?: unknown): void;
   /** Persists TOT and owns canonical projection invalidation on failure. */
   setTot(configuredSeconds: number | null): Promise<void>;
@@ -31,13 +40,20 @@ type OnCycle = { pending: true } | { cycle: number } | null;
 /** Gesture/media orchestration around server-owned TX state. */
 export class ManagedTxController {
   #state: ManagedTxState;
+  /** MOR-4934: latched on the first fresh publish, reset only when a new
+   *  authority context begins (`resetForNewAuthority`). Owns the "was it
+   *  ever fresh" fact the surface reads; the pure projection carries none. */
+  #everFresh = false;
+  /** MOR-4934: latched when a press is refused for unavailable authority,
+   *  cleared by the recovering fresh publish or a new authority context. */
+  #refusedStalePress = false;
   #listeners = new Set<(state: ManagedTxState) => void>();
   #generation = 0;
   #flow: 'idle' | 'ptt' | 'transmit' = 'idle';
   #pttAttempted = false;
   #onCycle: OnCycle = null;
   #onCycleSerial = 0;
-  #audioPreparation: Promise<boolean> | null = null;
+  #audioPreparation: Promise<string | null> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
   #offAudioDied: () => void;
@@ -45,7 +61,10 @@ export class ManagedTxController {
   #offAuthorityChanged: () => void;
 
   constructor(private readonly dependencies: ManagedTxDependencies) {
-    this.#state = dependencies.snapshot();
+    const initial = dependencies.snapshot();
+    this.#everFresh = initial.fresh || initial.everFresh;
+    this.#refusedStalePress = initial.refusedStalePress;
+    this.#state = this.#view(initial);
     this.#offAudioDied = dependencies.onAudioDied(() => { void this.forceOff({ automatic: true }); });
     this.#offPresentationTick = dependencies.onPresentationTick?.(() => this.#publish()) ?? (() => {});
     this.#offAuthorityChanged = dependencies.onAuthorityChanged?.(() => { void this.refresh(); })
@@ -74,7 +93,27 @@ export class ManagedTxController {
     }
   }
 
+  /**
+   * The current authority went stale (connection loss, failed read): the
+   * store projection goes stale, but the history stays — a fresh-then-stale
+   * context must keep its fault line, and a refused press must stay visible
+   * until a fresh snapshot supersedes it.
+   */
   invalidate(): void {
+    this.dependencies.invalidate();
+    this.#publish();
+  }
+
+  /**
+   * A genuinely new authority context begins (a different provider
+   * generation, i.e. a different radio): the next context starts at "never
+   * fresh" with no pending refusal, so one radio's history never leaks onto
+   * another. Connection loss, reconnects, and teardown keep calling
+   * `invalidate()` and preserve the history.
+   */
+  resetForNewAuthority(): void {
+    this.#everFresh = false;
+    this.#refusedStalePress = false;
     this.dependencies.invalidate();
     this.#publish();
   }
@@ -104,7 +143,16 @@ export class ManagedTxController {
   }
 
   transmitOn(): void {
-    if (!this.dependencies.snapshot().fresh) return;
+    if (!this.dependencies.snapshot().fresh) {
+      // The press stays visible (no silent failure): besides the toast the
+      // seam already emits, the surface keeps its fault line up until a
+      // fresh snapshot supersedes it — also before the first snapshot.
+      this.#refusedStalePress = true;
+      this.dependencies.onLatchRefusal?.(new LocalTxRefusal('transmit_on', 'authority_unavailable'));
+      this.#publish();
+      void this.refresh();
+      return;
+    }
     const generation = ++this.#generation;
     this.#flow = 'transmit';
     this.#onCycle = { pending: true };
@@ -181,8 +229,9 @@ export class ManagedTxController {
   }
 
   async #sendPttOn(generation: number): Promise<void> {
-    if (!await this.#prepareAudio()) return;
+    const audioError = await this.#prepareAudio();
     if (generation !== this.#generation || this.#flow !== 'ptt') return;
+    if (audioError !== null) { this.#refuseAudio('ptt_on', audioError); return; }
     this.#pttAttempted = true;
     let outcome: Outcome;
     try { outcome = await this.dependencies.sendPtt('ptt_on'); }
@@ -200,8 +249,9 @@ export class ManagedTxController {
   }
 
   async #sendTransmitOn(generation: number): Promise<void> {
-    if (!await this.#prepareAudio()) return;
+    const audioError = await this.#prepareAudio();
     if (generation !== this.#generation || this.#flow !== 'transmit') return;
+    if (audioError !== null) { this.#refuseAudio('transmit_on', audioError); return; }
     if (this.#pttAttempted) {
       let released: Outcome;
       try { released = await this.dependencies.sendPtt('ptt_off'); }
@@ -247,16 +297,23 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  #prepareAudio(): Promise<boolean> {
+  #refuseAudio(operation: 'ptt_on' | 'transmit_on', detail: string): void {
+    this.#onCycle = null;
+    this.#flow = 'idle';
+    this.dependencies.onLatchRefusal?.(new LocalTxRefusal(operation, 'tx_audio_unavailable', detail));
+    this.#publish();
+  }
+
+  #prepareAudio(): Promise<string | null> {
     if (this.#audioPreparation !== null) return this.#audioPreparation;
     this.#audioNeedsCleanup = true;
     const preparation = (async () => {
-      try { return await this.dependencies.startAudio() === null; }
-      catch { return false; /* local media refusal */ }
-    })().then((ready) => {
+      try { return await this.dependencies.startAudio(); }
+      catch { return 'Audio preparation failed.'; }
+    })().then((error) => {
       // A retired preparation cannot consume a newer attempt's cleanup.
-      if (!ready && this.#audioPreparation === preparation) this.#stopAudio();
-      return ready;
+      if (error !== null && this.#audioPreparation === preparation) this.#stopAudio();
+      return error;
     });
     this.#audioPreparation = preparation;
     return preparation;
@@ -269,11 +326,30 @@ export class ManagedTxController {
     this.dependencies.stopLocalAudio(options);
   }
 
+  /**
+   * Overlays the authority memory onto the pure projection. The projection
+   * carries no history (always false there); the `||` lets a producer that
+   * already knows pass its own value through (fakes, harnesses).
+   */
+  #view(next: ManagedTxState): ManagedTxState {
+    const everFresh = next.everFresh || this.#everFresh;
+    const refusedStalePress = next.refusedStalePress || this.#refusedStalePress;
+    return everFresh === next.everFresh && refusedStalePress === next.refusedStalePress
+      ? next
+      : { ...next, everFresh, refusedStalePress };
+  }
+
   /** An equal projection keeps the delivered object and notifies nobody. */
   #publish(): void {
     const next = this.dependencies.snapshot();
-    if (sameManagedTxState(next, this.#state)) return;
-    this.#state = next;
-    for (const listener of this.#listeners) listener(next);
+    if (next.fresh) {
+      // Recovery supersedes the refusal (its toast already recorded it).
+      this.#everFresh = true;
+      this.#refusedStalePress = false;
+    }
+    const view = this.#view(next);
+    if (sameManagedTxState(view, this.#state)) return;
+    this.#state = view;
+    for (const listener of this.#listeners) listener(view);
   }
 }
