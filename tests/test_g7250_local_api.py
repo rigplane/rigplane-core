@@ -52,7 +52,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import json
+import sys
+from pathlib import Path
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import SimpleNamespace
@@ -681,6 +684,50 @@ def test_absolute_slot_queries_are_profile_data(model):
             assert (query.command, query.data) == (0x25, bytes([selector]))
         else:
             assert query is None
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_golden_generator() -> Any:
+    path = _REPO_ROOT / "scripts" / "gen_state_wire_goldens.py"
+    spec = importlib.util.spec_from_file_location("gen_state_wire_goldens", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("case", ["Distinct", "Equal"])
+def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) -> None:
+    """The producer side of the frontend rows test.
+
+    ``semantic-scope-projection.component.test.ts`` renders the committed
+    ``connectedLanAbsolute{Distinct,Equal}`` documents. This replays the same
+    03 and 25 00/01 replies through the radio's real CI-V receive handler and
+    the real public-state builder, and requires the leaves the frontend
+    renders to be exactly what that path publishes: 03 stays the selected
+    frequency, A and B are separate leaves, and no slot is named.
+    """
+    generator = _load_golden_generator()
+    slot_a, slot_b = generator._G7250_SLOT_CASES[case]
+    replayed = generator._build_connected_g7250_scenario((slot_a, slot_b))
+    committed = json.loads(generator.GOLDEN_PATH.read_text(encoding="utf-8"))["G7250"]
+    for ours, theirs in (
+        (replayed["connected"], committed[f"connectedLanAbsolute{case}"]),
+        (replayed["polled"], committed[f"connectedLanAbsolute{case}Polled"]),
+    ):
+        main = ours["data"]["main"]
+        # Whole-document equality is the generator's own pin (it freezes clocks
+        # this replay does not); the leaves the frontend renders must agree.
+        for leaf in ("freqHz", "mode", "filter", "filterWidth", "activeSlot"):
+            assert main[leaf] == theirs["data"]["main"][leaf], leaf
+        for slot in ("vfoA", "vfoB"):
+            assert main[slot]["freqHz"] == theirs["data"]["main"][slot]["freqHz"]
+        assert main["freqHz"] == generator._CONNECTED_G7250_FREQ_HZ
+        assert (main["vfoA"]["freqHz"], main["vfoB"]["freqHz"]) == (slot_a, slot_b)
+        assert main["activeSlot"] is None
 
 
 @pytest.mark.asyncio

@@ -777,6 +777,9 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
  * the server's own. Nothing the server must publish is supplied by hand
  * here. Python producer companion: `tests/web/test_state_wire_goldens.py`
  * (drift, wire-schema and connected-scenario pins for the same entry).
+ * The absolute A/B documents (MOR-5291) are replayed through the real CI-V
+ * handler by `tests/test_g7250_local_api.py::
+ * test_replayed_03_and_25_replies_publish_the_golden_slot_leaves`.
  *
  * The documents replay through the real frontend transport (the
  * ws-client over a fake socket, the same seam the CTR case above uses)
@@ -897,6 +900,30 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
         expect(slots.map((vfo) => vfo.display!.frequencyHz)).toMatchObject([
           { state: 'current', value: a }, { state: 'current', value: b }]);
         expect(slots.map((vfo) => [vfo.isActive, vfo.isActiveSlot])).toEqual([[false, false], [false, false]]);
+        // The mounted rows, not the view model: MAIN A / MAIN B are drawn with their
+        // own frequencies and are neither active nor highlighted, and the single
+        // active tile is the selected readout.
+        const grouped = (hz: number) => [
+          Math.floor(hz / 1_000_000),
+          String(Math.floor((hz % 1_000_000) / 1000)).padStart(3, '0'),
+          String(hz % 1000).padStart(3, '0'),
+        ].join('.');
+        const slotTiles = Array.from(target.querySelectorAll<HTMLElement>(
+          '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+          + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'));
+        expect(slotTiles.map((tile) => [
+          tile.dataset.vfoSlot,
+          tile.querySelector('.vfo-role')?.textContent?.trim(),
+          tile.querySelector('.vfo-freq')?.textContent?.trim(),
+          tile.dataset.vfoActive,
+          tile.dataset.vfoActiveSlot,
+        ])).toEqual([
+          ['A', 'MAIN A', grouped(a), 'false', 'false'],
+          ['B', 'MAIN B', grouped(b), 'false', 'false'],
+        ]);
+        const activeTiles = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-active="true"]'));
+        expect(activeTiles).toHaveLength(1);
+        expect(slotTiles).not.toContain(activeTiles[0]);
         const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
         flushSync(); await Promise.resolve(); flushSync();
         frameOverDial();
