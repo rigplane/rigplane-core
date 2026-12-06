@@ -425,7 +425,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         if parse_ack_nak(resp) is False:
             raise CommandRejectedError(f"Radio rejected MAIN set_frequency({freq_hz})")
 
-    def _absolute_slot_command(self, action: str, slot: str) -> tuple[int, int | None, bytes]:
+    def _absolute_slot_command(
+        self, action: str, slot: str
+    ) -> tuple[int, int | None, bytes]:
         # On an absolute A/B profile selector 00/01 of the 0x25 frequency
         # commands is VFO A/B, so the selected/unselected keys name slots.
         key = f"{action}_{'selected' if slot == 'A' else 'unselected'}_freq"
@@ -441,7 +443,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise CommandError(f"VFO {slot} frequency read was not answered")
         selector, freq = _parse_selected_freq_response(reply)
         if selector != (0 if slot == "A" else 1):
-            raise CommandError(f"VFO {slot} frequency read answered selector {selector}")
+            raise CommandError(
+                f"VFO {slot} frequency read answered selector {selector}"
+            )
         return freq
 
     async def _write_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:

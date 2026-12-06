@@ -663,7 +663,9 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         # MOR-5291: the frequency write goes to the selected slot, which is
         # known only from an acknowledged select (the connect policy's `07 00`).
         await _run(web, entries, executed, "set_vfo", {"vfo": "A"})
-        await _run(web, entries, executed, "set_freq", {"freq": 7_280_000, "receiver": 0})
+        await _run(
+            web, entries, executed, "set_freq", {"freq": 7_280_000, "receiver": 0}
+        )
         assert len(entries) == 2
 
         # FE FE A0 E0 25 00 00 00 28 07 00 FD on the wire. 0x25 carries no
@@ -867,7 +869,11 @@ async def test_set_freq_writes_the_selected_slot_through_the_local_api(
         ("A", (_SLOT_A_HZ, _SLOT_B_HZ), [(0, 14_234_000)]),
         # Both slots hold the selected frequency: A is tried, 03 does not move,
         # so A is restored and B is written.
-        ("B", (_SLOT_B_HZ, _SLOT_B_HZ), [(0, 14_234_000), (0, _SLOT_B_HZ), (1, 14_234_000)]),
+        (
+            "B",
+            (_SLOT_B_HZ, _SLOT_B_HZ),
+            [(0, 14_234_000), (0, _SLOT_B_HZ), (1, 14_234_000)],
+        ),
         ("A", (_SLOT_B_HZ, _SLOT_B_HZ), [(0, 14_234_000)]),
     ],
 )
