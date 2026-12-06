@@ -146,6 +146,9 @@ class _G7250OperatorFake(CivSerialFake):
             400  # write 400+10*round(N*80/255), read round(255*(x-400)/800)
         )
         self._mic_native = 0  # write floor(N*30/255), read floor(x*255/30)
+        # Absolute A/B frequencies the bare `25 00` / `25 01` GETs answer; None
+        # leaves them to the shared fake (every test but the A/B read path).
+        self._slot_hz: tuple[int, int] | None = None
 
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
@@ -191,6 +194,19 @@ class _G7250OperatorFake(CivSerialFake):
                     0x14,
                     sub=parsed.sub,
                     data=data,
+                )
+            if (
+                parsed.command == 0x25
+                and parsed.sub is None
+                and len(parsed.data) == 1
+                and parsed.data[0] in (0, 1)
+                and self._slot_hz is not None
+            ):
+                return build_civ_frame(
+                    CONTROLLER_ADDR,
+                    self._civ_addr,
+                    0x25,
+                    data=bytes(parsed.data) + bcd_encode(self._slot_hz[parsed.data[0]]),
                 )
             # Frequency SET the profile now uses: `25 00` + 5 BCD bytes
             # stores the frequency (the radio applies it and answers FB,
@@ -665,3 +681,43 @@ def test_absolute_slot_queries_are_profile_data(model):
             assert (query.command, query.data) == (0x25, bytes([selector]))
         else:
             assert query is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["distinct", "equal"])
+async def test_absolute_slot_frequencies_are_served_beside_the_selected_one(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Production polling, the real server socket and ``/api/v1/state``.
+
+    Only the radio is faked. 03 answers the selected frequency; the bare
+    ``25 00`` / ``25 01`` GETs answer A and B. "Distinct" puts B on the 03
+    frequency, the match that must not be read as "B is selected"; "equal"
+    puts both slots on it.
+    """
+    async with _station(monkeypatch) as (
+        web,
+        _radio,
+        fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        selected = fake.frequency_hz
+        a, b = (7_100_000, selected) if case == "distinct" else (selected, selected)
+        fake._slot_hz = (a, b)
+        # The profile's cadence enqueues the due polls (03, 25 00, 25 01); one
+        # production dispatch pass sends them.
+        web._state_freshness_service.tick(now=asyncio.get_running_loop().time())
+        await poller._send_query()
+        state = await _wait_served(host, port, ("main", "vfoB", "freqHz"), b)
+        main = state["main"]
+        assert main["freqHz"] == selected
+        assert main["vfoA"]["freqHz"] == a
+        assert main["vfoB"]["freqHz"] == b
+        assert main["activeSlot"] is None
+        assert state["main"].get("unselectedVfo", {}).get("freqHz") is None
+        assert not any(
+            frame.command == 0x25 and len(frame.data) == 6 for frame in fake.commands
+        )

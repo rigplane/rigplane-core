@@ -41,7 +41,7 @@ from rigplane.profiles import RadioProfile, selector_one_is_sub
 
 
 def _absolute_vfo_frequency_readback(profile: RadioProfile) -> bool:
-    """The profile polls both A/B slot frequencies as absolute leaves (CI-V 25 00/01)."""
+    """The profile polls both A/B slot frequencies as separate leaves."""
     acquisition = profile.state_acquisition
     return (
         profile.protocol_type == "civ"
