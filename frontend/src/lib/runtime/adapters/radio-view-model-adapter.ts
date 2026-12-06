@@ -51,7 +51,7 @@ import {
   getFrequencyPermit, isSourcelessPermitUnknown, type FrequencyPermit, type TxPermit,
 } from '$lib/utils/tx-permit';
 import {
-  relativeVfoIdentityUnknown,
+  relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
   resolveFilterModeConfig,
   modeHasTwinPbt,
 } from '$lib/runtime/props/panel-props';
@@ -92,7 +92,11 @@ type Reason = {
 type Readable = {
   freqHz?: number | null; mode?: string | null; filter?: number | null; filterNum?: number | null;
 };
-type Position = { slot: Slot; base: string; filterKey: 'filter' | 'filterNum'; src: Readable | null };
+type Position = {
+  slot: Slot; base: string; filterKey: 'filter' | 'filterNum'; src: Readable | null;
+  /** A slot row that carries only a frequency: never the active VFO and never highlighted. */
+  frequencyOnly?: boolean;
+};
 
 const RECEIVER_KEY = { MAIN: 'main', SUB: 'sub' } as const;
 const SLOT_KEY = { A: 'vfoA', B: 'vfoB' } as const;
@@ -2226,6 +2230,10 @@ function deriveRadioViewModel(
     const activeSlot = seen(state, `${key}.activeSlot`)
       && (rx?.activeSlot === 'A' || rx?.activeSlot === 'B') ? rx.activeSlot : null;
     const relativeIdentityUnknown = relativeVfoIdentityUnknown(state, caps, key);
+    const slotPosition = (id: VfoSlotId): Position => ({
+      slot: { kind: 'slotted', id }, base: `${key}.${SLOT_KEY[id]}.`,
+      filterKey: 'filterNum', src: rx?.[SLOT_KEY[id]] ?? null, frequencyOnly: true,
+    });
     const positions: Position[] = slots === null
       ? [{ slot: { kind: 'unslotted' }, base: `${key}.`, filterKey: 'filter', src: rx }]
       : relativeIdentityUnknown
@@ -2239,6 +2247,9 @@ function deriveRadioViewModel(
               base: `${key}.unselectedVfo.`, filterKey: 'filterNum',
               src: rx?.unselectedVfo ?? null,
             },
+            // MOR-5291: observed absolute A/B frequencies stay visible beside the
+            // selected readout; neither is active without a confirmed slot.
+            ...(hasFrequencyOnlySlots(state, caps, key) ? slots.map(slotPosition) : []),
           ]
         : slots.every((id) => rx?.[SLOT_KEY[id]] != null)
           ? slots.map((id) => ({
@@ -2249,7 +2260,7 @@ function deriveRadioViewModel(
         // unknown slot identity. Synthesising 'A' here is exactly the
         // fabrication MOR-988 §3.2 forbids.
         : [{ slot: { kind: 'unknown' }, base: `${key}.`, filterKey: 'filter', src: rx }];
-    return positions.map(({ slot, base, filterKey, src }) => {
+    return positions.map(({ slot, base, filterKey, src, frequencyOnly }) => {
       const displayObservation = <T extends number | string>(leaf: string, value: T | undefined) =>
         slot.kind === 'unknown' ? { state: 'unknown' as const, reason: 'identity-unresolved' as const }
           : qualifyDisplayObservation({ state, caps, receiver, path: `${base}${leaf}`, structural: true, value });
@@ -2259,7 +2270,8 @@ function deriveRadioViewModel(
       // only on the active one. `activeSlot` is already the gated read above,
       // so an unobserved reading is `null` and BOTH slots fail closed here; an
       // unslotted (or unknown-slot) position is its receiver's only one.
-      const isActiveSlot = slot.kind === 'relative' ? slot.role === 'selected'
+      const isActiveSlot = frequencyOnly === true ? false
+        : slot.kind === 'relative' ? slot.role === 'selected'
         : slot.kind !== 'slotted' || slot.id === activeSlot;
       return {
         receiver,
@@ -2277,8 +2289,8 @@ function deriveRadioViewModel(
         },
         // Unchanged in meaning, restated on the new fact: the radio-wide active
         // VFO IS the active receiver's active slot.
-        isActive: activeReceiver.status === 'known' && activeReceiver.receiver === receiver
-          && isActiveSlot,
+        isActive: frequencyOnly !== true && activeReceiver.status === 'known'
+          && activeReceiver.receiver === receiver && isActiveSlot,
         isActiveSlot,
         isTxTarget: txTarget.status === 'known' && txTarget.receiver === receiver
           && sameSlot(txTarget.slot, slot),

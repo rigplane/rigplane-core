@@ -97,6 +97,9 @@ export function relativeVfoIdentityUnknown(
   receiverKey: 'main' | 'sub' = 'main',
 ): boolean {
   if (!state || !caps || caps.receivers !== 1 || caps.vfoScheme !== 'ab') return false;
+  // MOR-5291: slots that report only a frequency name no VFO's mode or filter,
+  // so a confirmed slot letter does not make the selected readout slotted.
+  if (hasFrequencyOnlySlots(state, caps, receiverKey)) return true;
   if (fieldObserved(state, `${receiverKey}.activeSlot`)) return false;
   if (caps.vfoReadback === 'selected_unselected') return true;
   // `none` (a provider with no A/B readback, e.g. the Xiegu G7250/X6100/X6200
@@ -104,12 +107,55 @@ export function relativeVfoIdentityUnknown(
   // older payload, so the selected VFO's readout is not blanked (MOR-4562).
   if (caps.vfoReadback !== undefined && caps.vfoReadback !== 'none') return false;
 
+  // Slot frequencies alone name no VFO's mode or filter, so they are not slot
+  // identity (MOR-5291): see `absoluteSlotFrequenciesObserved`.
   const hasObservedAbsoluteSlots = (['vfoA', 'vfoB'] as const).every((slotKey) =>
-    (['freqHz', 'mode', 'filterNum', 'dataMode'] as const).some((leaf) =>
+    (['mode', 'filterNum', 'dataMode'] as const).some((leaf) =>
       fieldObserved(state, `${receiverKey}.${slotKey}.${leaf}`),
     ),
   );
   return !hasObservedAbsoluteSlots;
+}
+
+/**
+ * Some slot reports a mode, filter or data mode of its own. Slot frequencies
+ * alone do not, and a width read without a slot tag belongs to no named slot
+ * (MOR-5291), so the passband must not be labelled with one.
+ */
+export function slotCarriesModeOrFilter(
+  state: ServerState | null,
+  receiverKey: 'main' | 'sub' = 'main',
+): boolean {
+  return !!state && (['vfoA', 'vfoB'] as const).some((slotKey) =>
+    (['mode', 'filterNum', 'dataMode'] as const).some((leaf) =>
+      fieldObserved(state, `${receiverKey}.${slotKey}.${leaf}`),
+    ),
+  );
+}
+
+/**
+ * A provider that publishes no relative readback (`none`) and reports slot
+ * frequencies without any slot mode or filter: the slots are frequency rows,
+ * not identity for the selected readout (MOR-5291).
+ */
+export function hasFrequencyOnlySlots(
+  state: ServerState | null,
+  caps: Capabilities | null,
+  receiverKey: 'main' | 'sub' = 'main',
+): boolean {
+  return !!caps && (caps.vfoReadback === undefined || caps.vfoReadback === 'none')
+    && absoluteSlotFrequenciesObserved(state, receiverKey)
+    && !slotCarriesModeOrFilter(state, receiverKey);
+}
+
+/** Both absolute slot frequencies (CI-V 0x25 00/01) are observed on this receiver. */
+export function absoluteSlotFrequenciesObserved(
+  state: ServerState | null,
+  receiverKey: 'main' | 'sub' = 'main',
+): boolean {
+  return !!state && (['vfoA', 'vfoB'] as const).every((slotKey) =>
+    fieldObserved(state, `${receiverKey}.${slotKey}.freqHz`),
+  );
 }
 
 /* ── VFO ─────────────────────────────────────────────────────── */

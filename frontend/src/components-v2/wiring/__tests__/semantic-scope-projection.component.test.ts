@@ -24,6 +24,7 @@ import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import * as passband from '$lib/runtime/adapters/scope-passband-display';
 import { PresentationResourceHost } from '$lib/runtime/resource-host';
 import * as controlTransport from '$lib/transport/ws-client';
+import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { setRadioReady, setRadioHealth } from '$lib/stores/connection.svelte';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
@@ -786,10 +787,15 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
  * never project a known selection.
  */
 describe('G7250 passband overlay from the connected producer documents (MOR-5172 review round 2)', () => {
+  type Envelope = { data: unknown };
   type GoldenEntry = {
-    connectedLan: { data: unknown };
-    connectedLanPolled: { data: unknown };
+    connectedLan: Envelope;
+    connectedLanPolled: Envelope;
     connectedLanCapabilities: Capabilities;
+    connectedLanAbsoluteDistinct: Envelope;
+    connectedLanAbsoluteDistinctPolled: Envelope;
+    connectedLanAbsoluteEqual: Envelope;
+    connectedLanAbsoluteEqualPolled: Envelope;
   };
   const entry = (goldenFile as unknown as Record<string, GoldenEntry>)['G7250'];
   let socket: MockWebSocket | undefined;
@@ -803,7 +809,9 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
   }
 
   /** Replay both connected documents through the real ws-client. */
-  function deliverConnected(overrides: Partial<Capabilities> = {}): void {
+  function deliverConnected(
+    overrides: Partial<Capabilities> = {}, connected: Envelope = entry.connectedLan,
+  ): void {
     clearCapabilities();
     resetRadioState();
     const caps = validateCapabilities({
@@ -816,7 +824,7 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
     setRadioReady(true); setRadioHealth(null);
     controlTransport.connect('ws://station.test/api/v1/ws');
     socket = instances[0]; socket.simulateOpen();
-    sendEnvelope(entry.connectedLan);
+    sendEnvelope(connected);
   }
 
   function disconnectTransport(): void {
@@ -862,6 +870,49 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
       disconnectTransport();
     }
   });
+
+  // MOR-5291: the producer documents carry 0x03 AND the absolute 0x25 00/01 A/B
+  // frequencies with no select-VFO ACK. "Distinct" puts B on the 0x03 frequency
+  // (the unique match that used to be read as "B is selected"); "Equal" puts
+  // both slots on it.
+  it.each([
+    ['Distinct', 7_100_000, 1_825_000],
+    ['Equal', 1_825_000, 1_825_000],
+  ] as const)('%s absolute A/B: 03 stays the main readout, A and B are shown unhighlighted, the 2400 overlay is unchanged',
+    async (name, a, b) => {
+      await render();
+      deliverConnected({}, entry[`connectedLanAbsolute${name}`]);
+      try {
+        const state = radio.current!;
+        expect(state.main.freqHz).toBe(1_825_000);
+        expect(state.main.vfoA?.freqHz).toBe(a);
+        expect(state.main.vfoB?.freqHz).toBe(b);
+        expect(state.main.activeSlot ?? null).toBeNull();
+        const view = toRadioViewModel(state, getCapabilities());
+        const main = view!.vfos.find((vfo) => vfo.slot.kind === 'relative' && vfo.slot.role === 'selected');
+        expect(main!.display!.frequencyHz).toMatchObject({ state: 'current', value: 1_825_000 });
+        expect(main!.isActive).toBe(true);
+        const slots = view!.vfos.filter((vfo) => vfo.slot.kind === 'slotted');
+        expect(slots.map((vfo) => vfo.label)).toEqual(['MAIN A', 'MAIN B']);
+        expect(slots.map((vfo) => vfo.display!.frequencyHz)).toMatchObject([
+          { state: 'current', value: a }, { state: 'current', value: b }]);
+        expect(slots.map((vfo) => [vfo.isActive, vfo.isActiveSlot])).toEqual([[false, false], [false, false]]);
+        const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+        flushSync(); await Promise.resolve(); flushSync();
+        frameOverDial();
+        sendEnvelope(entry[`connectedLanAbsolute${name}Polled`]);
+        frameOverDial([0, 64, 128, 192, 255]);
+        expect(project.mock.calls.at(-1)![1].selection).toEqual({ receiver: 'MAIN', slot: 'single' });
+        const result = project.mock.results.at(-1)!.value;
+        expect(result.display.state).toBe('current');
+        expect(result.display.tuple.widthHz).toBe(2400);
+        expect(result.display.tuple.shiftHz).toBe(0);
+        expect(result.geometryPaths).toEqual(['main.filterWidth']);
+        expect(overlay()).not.toBeNull();
+      } finally {
+        disconnectTransport();
+      }
+    });
 
   it('an unresolved selected_unselected slot never projects a known selection', async () => {
     deliverConnected({ vfoReadback: 'selected_unselected' });
