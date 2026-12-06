@@ -52,8 +52,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import json
+import sys
+from pathlib import Path
 from collections.abc import AsyncIterator
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,8 +70,15 @@ from rigplane.commands import (
     _level_bcd_decode,
     _level_bcd_encode,
     build_civ_frame,
+    parse_civ_frame,
 )
 from rigplane.core import serial_open
+from rigplane.core.radio_state import RadioState
+from rigplane.core.state_store import StateStore
+from rigplane.profiles import get_radio_profile
+from rigplane.runtime._civ_rx import CivRuntime
+from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
+from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
 from rigplane.core.types import bcd_decode, bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -137,6 +149,9 @@ class _G7250OperatorFake(CivSerialFake):
             400  # write 400+10*round(N*80/255), read round(255*(x-400)/800)
         )
         self._mic_native = 0  # write floor(N*30/255), read floor(x*255/30)
+        # Absolute A/B frequencies the bare `25 00` / `25 01` GETs answer; None
+        # leaves them to the shared fake (every test but the A/B read path).
+        self._slot_hz: tuple[int, int] | None = None
 
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
@@ -182,6 +197,19 @@ class _G7250OperatorFake(CivSerialFake):
                     0x14,
                     sub=parsed.sub,
                     data=data,
+                )
+            if (
+                parsed.command == 0x25
+                and parsed.sub is None
+                and len(parsed.data) == 1
+                and parsed.data[0] in (0, 1)
+                and self._slot_hz is not None
+            ):
+                return build_civ_frame(
+                    CONTROLLER_ADDR,
+                    self._civ_addr,
+                    0x25,
+                    data=bytes(parsed.data) + bcd_encode(self._slot_hz[parsed.data[0]]),
                 )
             # Frequency SET the profile now uses: `25 00` + 5 BCD bytes
             # stores the frequency (the radio applies it and answers FB,
@@ -608,3 +636,135 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         await poller._send_query()
         state = await _wait_served(host, port, ("main", "freqHz"), 7_280_000)
         assert state["main"]["freqHz"] == 7_280_000
+
+
+# MOR-5291 read path: 03 is the selected frequency, 25 00/01 are the absolute
+# A/B frequencies. Nothing here names a selected slot.
+_ACTIVE = FieldPath.active("0", "freq_mode", "freq_hz")
+_A, _B = (FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz") for slot in ("A", "B"))
+
+
+def test_decoder_keeps_absolute_slot_frequencies_apart_from_the_selected_one():
+    host = SimpleNamespace(
+        _profile=get_radio_profile("G7250"),
+        _state_store=StateStore(),
+        _radio_state=RadioState(),
+        _radio_addr=_CIV_ADDR,
+    )
+    runtime = CivRuntime(host)
+    for command, data, path, value in (
+        (0x03, bcd_encode(7_100_000), _ACTIVE, 7_100_000),
+        (0x25, b"\x00" + bcd_encode(7_100_000), _A, 7_100_000),
+        (0x25, b"\x01" + bcd_encode(14_200_000), _B, 14_200_000),
+    ):
+        frame = parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, _CIV_ADDR, command, data=data)
+        )
+        (observed,) = runtime._observations_from_frame(frame)
+        assert (observed.path, observed.value) == (path, value)
+
+
+@pytest.mark.parametrize("model", ["G7250", "IC-705", "IC-7300", "IC-7610", "FT-991A"])
+def test_absolute_slot_queries_are_profile_data(model):
+    profile = get_radio_profile(model)
+    assert _absolute_vfo_frequency_readback(profile) is (model == "G7250")
+    if model == "G7250":
+        profile = replace(profile, model="unrelated name")
+        assert _absolute_vfo_frequency_readback(profile)
+    if model not in {"G7250", "IC-705", "IC-7300"}:
+        return
+    resolve = acquisition_query_resolver_for_profile(profile)
+    current = resolve(_ACTIVE)
+    assert current is not None
+    assert current.command == (0x03 if model == "G7250" else 0x25)
+    for path, selector in ((_A, 0), (_B, 1)):
+        query = resolve(path)
+        if model == "G7250":
+            assert query is not None
+            assert (query.command, query.data) == (0x25, bytes([selector]))
+        else:
+            assert query is None
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_golden_generator() -> Any:
+    path = _REPO_ROOT / "scripts" / "gen_state_wire_goldens.py"
+    spec = importlib.util.spec_from_file_location("gen_state_wire_goldens", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("case", ["Distinct", "Equal"])
+def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) -> None:
+    """The producer side of the frontend rows test.
+
+    ``semantic-scope-projection.component.test.ts`` renders the committed
+    ``connectedLanAbsolute{Distinct,Equal}`` documents. This replays the same
+    03 and 25 00/01 replies through the radio's real CI-V receive handler and
+    the real public-state builder, and requires the leaves the frontend
+    renders to be exactly what that path publishes: 03 stays the selected
+    frequency, A and B are separate leaves, and no slot is named.
+    """
+    generator = _load_golden_generator()
+    slot_a, slot_b = generator._G7250_SLOT_CASES[case]
+    replayed = generator._build_connected_g7250_scenario((slot_a, slot_b))
+    committed = json.loads(generator.GOLDEN_PATH.read_text(encoding="utf-8"))["G7250"]
+    for ours, theirs in (
+        (replayed["connected"], committed[f"connectedLanAbsolute{case}"]),
+        (replayed["polled"], committed[f"connectedLanAbsolute{case}Polled"]),
+    ):
+        main = ours["data"]["main"]
+        # Whole-document equality is the generator's own pin (it freezes clocks
+        # this replay does not); the leaves the frontend renders must agree.
+        for leaf in ("freqHz", "mode", "filter", "filterWidth", "activeSlot"):
+            assert main[leaf] == theirs["data"]["main"][leaf], leaf
+        for slot in ("vfoA", "vfoB"):
+            assert main[slot]["freqHz"] == theirs["data"]["main"][slot]["freqHz"]
+        assert main["freqHz"] == generator._CONNECTED_G7250_FREQ_HZ
+        assert (main["vfoA"]["freqHz"], main["vfoB"]["freqHz"]) == (slot_a, slot_b)
+        assert main["activeSlot"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["distinct", "equal"])
+async def test_absolute_slot_frequencies_are_served_beside_the_selected_one(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Production polling, the real server socket and ``/api/v1/state``.
+
+    Only the radio is faked. 03 answers the selected frequency; the bare
+    ``25 00`` / ``25 01`` GETs answer A and B. "Distinct" puts B on the 03
+    frequency, the match that must not be read as "B is selected"; "equal"
+    puts both slots on it.
+    """
+    async with _station(monkeypatch) as (
+        web,
+        _radio,
+        fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        selected = fake.frequency_hz
+        a, b = (7_100_000, selected) if case == "distinct" else (selected, selected)
+        fake._slot_hz = (a, b)
+        # The profile's cadence enqueues the due polls (03, 25 00, 25 01); one
+        # production dispatch pass sends them.
+        web._state_freshness_service.tick(now=asyncio.get_running_loop().time())
+        await poller._send_query()
+        state = await _wait_served(host, port, ("main", "vfoB", "freqHz"), b)
+        main = state["main"]
+        assert main["freqHz"] == selected
+        assert main["vfoA"]["freqHz"] == a
+        assert main["vfoB"]["freqHz"] == b
+        assert main["activeSlot"] is None
+        assert state["main"].get("unselectedVfo", {}).get("freqHz") is None
+        assert not any(
+            frame.command == 0x25 and len(frame.data) == 6 for frame in fake.commands
+        )

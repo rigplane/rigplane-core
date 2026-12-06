@@ -503,7 +503,10 @@ _CONNECTED_G7250_FREQ_HZ = 1_825_000
 _CONNECTED_G7250_WIDTH_INDEX = 28  # LAN binary index -> 2400 Hz (SSB)
 
 
-def _build_connected_g7250_goldens() -> dict[str, Any]:
+def _build_connected_g7250_scenario(
+    slot_frequencies: tuple[int, int] | None,
+) -> dict[str, Any]:
+    """One connected G7250 session, optionally with the 0x25 00/01 A/B replies."""
     radio = IcomRadio(_UNCONNECTED_RADIO_HOST, model="G7250")
     server = WebServer(radio, WebConfig(radio_model="G7250"))
 
@@ -525,6 +528,9 @@ def _build_connected_g7250_goldens() -> dict[str, Any]:
         clock.scope_to(patch, _server_module)
         ingest(0x07, None, bytes([0xD2, 0]))
         ingest(0x03, None, bcd_encode(_CONNECTED_G7250_FREQ_HZ))
+        if slot_frequencies is not None:
+            for selector, frequency in enumerate(slot_frequencies):
+                ingest(0x25, None, bytes([selector]) + bcd_encode(frequency))
         ingest(0x04, None, bytes([1, 2]))  # USB, FIL2
         ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
         connected = _full_envelope(server, pin_observations=False)
@@ -533,10 +539,33 @@ def _build_connected_g7250_goldens() -> dict[str, Any]:
         ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
         polled = _full_envelope(server, pin_observations=False)
     return {
-        "connectedLanCapabilities": _capabilities(server),
-        "connectedLan": connected,
-        "connectedLanPolled": polled,
+        "capabilities": _capabilities(server),
+        "connected": connected,
+        "polled": polled,
     }
+
+
+# MOR-5291: absolute 0x25 A/B frequencies beside 0x03, with no select-VFO ACK.
+# "Distinct" puts B on the 0x03 frequency, the unique match that used to be read
+# as "B is selected"; "equal" puts both slots on it.
+_G7250_SLOT_CASES = {
+    "Distinct": (7_100_000, _CONNECTED_G7250_FREQ_HZ),
+    "Equal": (_CONNECTED_G7250_FREQ_HZ, _CONNECTED_G7250_FREQ_HZ),
+}
+
+
+def _build_connected_g7250_goldens() -> dict[str, Any]:
+    steady = _build_connected_g7250_scenario(None)
+    golden: dict[str, Any] = {
+        "connectedLanCapabilities": steady["capabilities"],
+        "connectedLan": steady["connected"],
+        "connectedLanPolled": steady["polled"],
+    }
+    for name, slots in _G7250_SLOT_CASES.items():
+        case = _build_connected_g7250_scenario(slots)
+        golden[f"connectedLanAbsolute{name}"] = case["connected"]
+        golden[f"connectedLanAbsolute{name}Polled"] = case["polled"]
+    return golden
 
 
 async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:

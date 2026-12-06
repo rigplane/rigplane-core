@@ -191,6 +191,8 @@ meter_coalescing_window_seconds = 0.25
 [state_acquisition.capabilities]
 polling_only = [
     "receiver.main.active.freq_mode.freq_hz",
+    "receiver.main.slot.A.freq_mode.freq_hz",
+    "receiver.main.slot.B.freq_mode.freq_hz",
     "receiver.main.active.freq_mode.mode",
     "receiver.main.operator_controls.att",
     "receiver.main.operator_controls.af_level",

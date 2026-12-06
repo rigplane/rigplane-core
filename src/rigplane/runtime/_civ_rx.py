@@ -107,6 +107,7 @@ from rigplane.core.types import (
 from rigplane.runtime.scope_session import ScopeSession, ScopeSetting
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
+from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
@@ -3149,6 +3150,16 @@ class CivRuntime:
                         )
                     )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
+            if _absolute_vfo_frequency_readback(self._host._profile):
+                return (
+                    self._observation(
+                        FieldPath.vfo_slot(
+                            "0", "B" if frame.data[0] else "A", "freq_mode", "freq_hz"
+                        ),
+                        bcd_decode(frame.data[1:6]),
+                        frame=frame,
+                    ),
+                )
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
@@ -4334,6 +4345,8 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
+            if _absolute_vfo_frequency_readback(self._host._profile):
+                return
             rcvr_byte = frame.data[0]
             if (
                 getattr(self._host._profile, "split_tx_target", "none")
