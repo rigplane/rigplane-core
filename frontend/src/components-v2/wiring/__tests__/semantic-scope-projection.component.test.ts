@@ -949,6 +949,39 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
       }
     });
 
+  // MOR-5388 (coordinator review): the marker is fresh evidence only. The
+  // 'none' profile does not poll the slot letter, so 5 s after the ACK it goes
+  // stale while the stale values still agree. No marker then; the rows, the
+  // readout and the overlay stay.
+  it('a stale acknowledged slot leaves its row unmarked while rows and overlay stay', async () => {
+    await render();
+    const aged = structuredClone(entry.connectedLanAbsoluteConfirmedB);
+    // Only the slot letter and the two slot frequencies age; the selected
+    // readout and the width are polled and stay fresh, as on a live link.
+    for (const path of ['main.activeSlot', 'main.vfoA.freqHz', 'main.vfoB.freqHz']) {
+      Object.assign(aged.data.fieldStatus[path], { freshness: 'stale', availability: 'stale' });
+    }
+    deliverConnected({}, aged);
+    try {
+      const marked = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-selected-slot="true"]'));
+      expect(marked).toEqual([]);
+      const rows = Array.from(target.querySelectorAll<HTMLElement>(
+        '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+        + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'))
+        .map((tile) => [tile.dataset.vfoSlot, tile.dataset.vfoActive, tile.dataset.vfoActiveSlot]);
+      expect(rows).toEqual([['A', 'false', 'false'], ['B', 'false', 'false']]);
+      // The overlay needs no slot evidence, so it still draws over the dial
+      // once a sweep covers the window.
+      frameOverDial();
+      // The producer's next poll of the width, then a fresh sweep.
+      sendEnvelope(entry.connectedLanAbsoluteConfirmedBPolled);
+      frameOverDial([0, 64, 128, 192, 255]);
+      expect(overlay()).not.toBeNull();
+    } finally {
+      disconnectTransport();
+    }
+  });
+
   it('an unresolved selected_unselected slot never projects a known selection', async () => {
     deliverConnected({ vfoReadback: 'selected_unselected' });
     try {

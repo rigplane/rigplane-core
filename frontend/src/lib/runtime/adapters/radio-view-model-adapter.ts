@@ -107,6 +107,14 @@ const SLOT_KEY = { A: 'vfoA', B: 'vfoB' } as const;
  * the same rule `field-status.ts: getFieldAvailability` applies. Only
  * never-observed and structurally missing fields are withheld.
  */
+/** Observed and FRESH right now (MOR-5388): evidence that may not age. */
+function seenFresh(state: ServerState | null, path: string): boolean {
+  const status = state?.fieldStatus?.[path];
+  return status?.observed === true
+    && status.freshness === 'fresh'
+    && status.availability === 'available';
+}
+
 function seen(state: ServerState | null, path: string): boolean {
   const status = state?.fieldStatus?.[path];
   return status?.observed === true
@@ -2277,8 +2285,12 @@ function deriveRadioViewModel(
       // while the selected readout still shows that slot's frequency. A marker,
       // never `isActiveSlot`: the selected readout stays the only authority for
       // mode, filter and passband.
+      // Fresh evidence only: the acknowledged slot, the selected readout and the
+      // slot's own frequency must all be fresh, so the marker clears when any
+      // of them ages out.
       const isSelectedSlot = frequencyOnly === true && slot.kind === 'slotted'
-        && slot.id === activeSlot && seen(state, `${key}.freqHz`)
+        && slot.id === activeSlot && seenFresh(state, `${key}.activeSlot`)
+        && seenFresh(state, `${key}.freqHz`) && seenFresh(state, `${base}freqHz`)
         && typeof src?.freqHz === 'number' && src.freqHz === rx?.freqHz;
       const isActiveSlot = frequencyOnly === true ? false
         : slot.kind === 'relative' ? slot.role === 'selected'
