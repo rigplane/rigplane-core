@@ -2302,7 +2302,7 @@ function deriveRadioViewModel(
         isActive: frequencyOnly !== true && activeReceiver.status === 'known'
           && activeReceiver.receiver === receiver && isActiveSlot,
         isActiveSlot,
-        ...(isSelectedSlot ? { isSelectedSlot: true } : {}),
+        ...(isSelectedSlot ? { isSelectedSlot: true as const } : {}),
         isTxTarget: txTarget.status === 'known' && txTarget.receiver === receiver
           && sameSlot(txTarget.slot, slot),
         // MOR-4711: a position whose frequency source IS the receiver's

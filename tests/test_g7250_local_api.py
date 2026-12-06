@@ -1156,4 +1156,6 @@ async def test_the_selected_slot_is_published_from_the_radios_acknowledgement(
         with pytest.raises(CommandError, match="selection changed"):
             await radio.set_freq(14_235_000)
         state = await _http_state(host, port)
-        assert state["fieldStatus"].get("main.activeSlot", {}).get("observed") is not True
+        assert (
+            state["fieldStatus"].get("main.activeSlot", {}).get("observed") is not True
+        )

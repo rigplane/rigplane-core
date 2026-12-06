@@ -451,9 +451,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             )
         return freq
 
-    async def _write_absolute_slot_frequency(
-        self, slot: str, freq_hz: int
-    ) -> CivFrame:
+    async def _write_absolute_slot_frequency(self, slot: str, freq_hz: int) -> CivFrame:
         opcode, sub, prefix = self._absolute_slot_command("set", slot)
         response = await self.send_civ(
             opcode, sub, data=prefix + bcd_encode(freq_hz), wait_response=True
