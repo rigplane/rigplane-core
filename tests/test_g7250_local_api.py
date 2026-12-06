@@ -1167,7 +1167,9 @@ async def test_the_selected_slot_is_published_from_the_radios_acknowledgement(
             assert state["fieldStatus"][path]["observed"] is True, path
             assert golden["fieldStatus"][path]["observed"] is True, path
 
-        await _run(web, entries, executed, "set_freq", {"freq": 1_826_000, "receiver": 0})
+        await _run(
+            web, entries, executed, "set_freq", {"freq": 1_826_000, "receiver": 0}
+        )
         state = await _http_state(host, port)
         assert state["main"]["activeSlot"] == "B"
         assert state["main"]["vfoB"]["freqHz"] == 1_826_000
@@ -1183,4 +1185,6 @@ async def test_the_selected_slot_is_published_from_the_radios_acknowledgement(
         assert status == 500, result
         assert "selection changed" in result["message"]
         state = await _http_state(host, port)
-        assert state["fieldStatus"].get("main.activeSlot", {}).get("observed") is not True
+        assert (
+            state["fieldStatus"].get("main.activeSlot", {}).get("observed") is not True
+        )
