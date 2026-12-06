@@ -121,7 +121,6 @@ from ..core.tx_target import (
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
 from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
-from ..runtime.callable_support import _absolute_vfo_frequency_readback
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
@@ -3739,10 +3738,7 @@ class RadioPoller:
         elif (
             self._profile.receiver_count != 1
             or self._profile.vfo_scheme != "ab"
-            or (
-                self._profile.vfo_readback != "selected_unselected"
-                and not _absolute_vfo_frequency_readback(self._profile)
-            )
+            or self._profile.vfo_readback != "selected_unselected"
         ):
             reason = "inapplicable_profile"
         else:
