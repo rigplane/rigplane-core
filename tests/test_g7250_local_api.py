@@ -73,7 +73,7 @@ from rigplane.commands import (
     parse_civ_frame,
 )
 from rigplane.core import serial_open
-from rigplane.core.exceptions import CommandError, ConnectionError
+from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_state import RadioState
 from rigplane.core.state_store import StateStore
 from rigplane.profiles import get_radio_profile
@@ -1098,7 +1098,9 @@ async def test_a_slot_settled_across_a_new_civ_generation_is_not_remembered(
                     new_generation()
                 return observed
 
-            monkeypatch.setattr(radio, "_read_selected_frequency", verified_then_retired)
+            monkeypatch.setattr(
+                radio, "_read_selected_frequency", verified_then_retired
+            )
             await radio.set_freq(7_123_000)
             assert fake._slot_hz == (7_123_000, _SLOT_B_HZ)
         assert radio._absolute_vfo_slot is None

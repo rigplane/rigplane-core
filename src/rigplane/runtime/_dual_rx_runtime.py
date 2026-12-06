@@ -563,7 +563,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 await restore
             except Exception:
                 logger.warning(
-                    "VFO %s could not be restored to %d Hz", slot, freq_hz, exc_info=True
+                    "VFO %s could not be restored to %d Hz",
+                    slot,
+                    freq_hz,
+                    exc_info=True,
                 )
             raise
         except Exception:
