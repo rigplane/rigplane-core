@@ -759,7 +759,21 @@ def _load_golden_generator() -> Any:
     return module
 
 
-@pytest.mark.parametrize("case", ["Distinct", "Equal"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "Distinct",
+        "Equal",
+        "OnlyA",
+        "OnlyB",
+        "ConfirmedA",
+        "ConfirmedB",
+        "ConfirmedEqualB",
+        "ConfirmedMismatch",
+        "ConfirmedNoSlots",
+        "ConfirmedOnlyA",
+    ],
+)
 def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) -> None:
     """The producer side of the frontend rows test.
 
@@ -771,8 +785,12 @@ def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) ->
     frequency, A and B are separate leaves, and no slot is named.
     """
     generator = _load_golden_generator()
-    slot_a, slot_b = generator._G7250_SLOT_CASES[case]
-    replayed = generator._build_connected_g7250_scenario((slot_a, slot_b))
+    confirmed: str | None = None
+    if case in generator._G7250_CONFIRMED_CASES:
+        (slot_a, slot_b), confirmed = generator._G7250_CONFIRMED_CASES[case]
+    else:
+        slot_a, slot_b = generator._G7250_SLOT_CASES[case]
+    replayed = generator._build_connected_g7250_scenario((slot_a, slot_b), confirmed)
     committed = json.loads(generator.GOLDEN_PATH.read_text(encoding="utf-8"))["G7250"]
     for ours, theirs in (
         (replayed["connected"], committed[f"connectedLanAbsolute{case}"]),
@@ -787,7 +805,14 @@ def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) ->
             assert main[slot]["freqHz"] == theirs["data"]["main"][slot]["freqHz"]
         assert main["freqHz"] == generator._CONNECTED_G7250_FREQ_HZ
         assert (main["vfoA"]["freqHz"], main["vfoB"]["freqHz"]) == (slot_a, slot_b)
-        assert main["activeSlot"] is None
+        status = ours["data"]["fieldStatus"]
+        for slot, hz in (("vfoA", slot_a), ("vfoB", slot_b)):
+            observed = status.get(f"main.{slot}.freqHz", {}).get("observed", False)
+            assert observed is (hz is not None), slot
+        # MOR-5388: only an acknowledged select publishes the slot letter.
+        assert main["activeSlot"] == confirmed
+        observed_slot = status.get("main.activeSlot", {}).get("observed", False)
+        assert observed_slot is (confirmed is not None)
 
 
 @pytest.mark.asyncio
@@ -1104,3 +1129,62 @@ async def test_a_slot_settled_across_a_new_civ_generation_is_not_remembered(
             await radio.set_freq(7_123_000)
             assert fake._slot_hz == (7_123_000, _SLOT_B_HZ)
         assert radio._absolute_vfo_slot is None
+
+
+@pytest.mark.asyncio
+async def test_the_selected_slot_is_published_from_the_radios_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-5388 producer through the real command API: ``set_vfo`` publishes
+    ``main.activeSlot`` from the radio's ACK, and the served leaves the
+    frontend reads are those of the committed ``connectedLanAbsoluteConfirmedB``
+    document; a verified ``set_freq`` publishes the slot's new frequency with
+    it; a write whose readback contradicts it withdraws the slot."""
+    generator = _load_golden_generator()
+    (slot_a, slot_b), confirmed = generator._G7250_CONFIRMED_CASES["ConfirmedB"]
+    golden = json.loads(generator.GOLDEN_PATH.read_text(encoding="utf-8"))["G7250"][
+        "connectedLanAbsoluteConfirmedB"
+    ]["data"]
+    async with _station(monkeypatch) as (web, _radio, fake, entries, executed, poller):
+        host, port = _addr(web)
+        fake._slot_hz = (slot_a, slot_b)
+        fake.frequency_hz = slot_a
+        # The profile's due polls (03, 25 00, 25 01) first, as on a live
+        # connection, then the select through the command API.
+        web._state_freshness_service.tick(now=asyncio.get_running_loop().time())
+        await poller._send_query()
+        await _wait_served(host, port, ("main", "vfoB", "freqHz"), slot_b)
+        await _run(web, entries, executed, "set_vfo", {"vfo": confirmed})
+        # The next scheduled poll of the selected frequency (03).
+        web._state_freshness_service.tick(now=asyncio.get_running_loop().time() + 60)
+        await poller._send_query()
+        state = await _wait_served(host, port, ("main", "freqHz"), slot_b)
+        for leaf in ("freqHz", "activeSlot"):
+            assert state["main"][leaf] == golden["main"][leaf], leaf
+        for slot in ("vfoA", "vfoB"):
+            assert state["main"][slot]["freqHz"] == golden["main"][slot]["freqHz"]
+        for path in ("main.activeSlot", "main.vfoA.freqHz", "main.vfoB.freqHz"):
+            assert state["fieldStatus"][path]["observed"] is True, path
+            assert golden["fieldStatus"][path]["observed"] is True, path
+
+        await _run(
+            web, entries, executed, "set_freq", {"freq": 1_826_000, "receiver": 0}
+        )
+        state = await _http_state(host, port)
+        assert state["main"]["activeSlot"] == "B"
+        assert state["main"]["vfoB"]["freqHz"] == 1_826_000
+        assert state["fieldStatus"]["main.vfoB.freqHz"]["observed"] is True
+
+        # The radio's selection moved behind our back: the next write fails and
+        # the served slot letter is withdrawn.
+        fake._selected = 0
+        fake.frequency_hz = slot_a
+        status, result = await _request(
+            web, "http", "set_freq", {"freq": 1_827_000, "receiver": 0}
+        )
+        assert status == 500, result
+        assert "selection changed" in result["message"]
+        state = await _http_state(host, port)
+        assert (
+            state["fieldStatus"].get("main.activeSlot", {}).get("observed") is not True
+        )

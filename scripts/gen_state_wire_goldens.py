@@ -504,9 +504,11 @@ _CONNECTED_G7250_WIDTH_INDEX = 28  # LAN binary index -> 2400 Hz (SSB)
 
 
 def _build_connected_g7250_scenario(
-    slot_frequencies: tuple[int, int] | None,
+    slot_frequencies: tuple[int | None, int | None] | None,
+    confirmed_slot: str | None = None,
 ) -> dict[str, Any]:
-    """One connected G7250 session, optionally with the 0x25 00/01 A/B replies."""
+    """One connected G7250 session, optionally with the 0x25 00/01 A/B replies
+    (a None slot never answered) and an acknowledged selected slot."""
     radio = IcomRadio(_UNCONNECTED_RADIO_HOST, model="G7250")
     server = WebServer(radio, WebConfig(radio_model="G7250"))
 
@@ -530,7 +532,17 @@ def _build_connected_g7250_scenario(
         ingest(0x03, None, bcd_encode(_CONNECTED_G7250_FREQ_HZ))
         if slot_frequencies is not None:
             for selector, frequency in enumerate(slot_frequencies):
-                ingest(0x25, None, bytes([selector]) + bcd_encode(frequency))
+                if frequency is not None:
+                    ingest(0x25, None, bytes([selector]) + bcd_encode(frequency))
+        if confirmed_slot is not None:
+            # MOR-5388: the radio's FB to `07 00/01`, published by the runtime's
+            # own selected-slot path.
+            radio._publish_absolute_slot(
+                confirmed_slot,
+                frame=parse_civ_frame(
+                    build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFB)
+                ),
+            )
         ingest(0x04, None, bytes([1, 2]))  # USB, FIL2
         ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
         connected = _full_envelope(server, pin_observations=False)
@@ -548,9 +560,25 @@ def _build_connected_g7250_scenario(
 # MOR-5291: absolute 0x25 A/B frequencies beside 0x03, with no select-VFO ACK.
 # "Distinct" puts B on the 0x03 frequency, the unique match that used to be read
 # as "B is selected"; "equal" puts both slots on it.
-_G7250_SLOT_CASES = {
+_G7250_SLOT_CASES: dict[str, tuple[int | None, int | None]] = {
     "Distinct": (7_100_000, _CONNECTED_G7250_FREQ_HZ),
     "Equal": (_CONNECTED_G7250_FREQ_HZ, _CONNECTED_G7250_FREQ_HZ),
+    # MOR-5382: only one slot has answered so far.
+    "OnlyA": (7_100_000, None),
+    "OnlyB": (None, 7_100_000),
+}
+
+# MOR-5388: an acknowledged selected slot beside the same replies. The marker
+# belongs on the confirmed slot only while 0x03 shows that slot's frequency:
+# "ConfirmedMismatch" confirms A while 0x03 shows B's frequency.
+_G7250_CONFIRMED_CASES: dict[str, tuple[tuple[int | None, int | None], str]] = {
+    "ConfirmedA": ((_CONNECTED_G7250_FREQ_HZ, 7_100_000), "A"),
+    "ConfirmedB": ((7_100_000, _CONNECTED_G7250_FREQ_HZ), "B"),
+    "ConfirmedEqualB": ((_CONNECTED_G7250_FREQ_HZ, _CONNECTED_G7250_FREQ_HZ), "B"),
+    "ConfirmedMismatch": ((7_100_000, _CONNECTED_G7250_FREQ_HZ), "A"),
+    # The acknowledgement arrives before any 0x25 answer, then one slot answers.
+    "ConfirmedNoSlots": ((None, None), "A"),
+    "ConfirmedOnlyA": ((_CONNECTED_G7250_FREQ_HZ, None), "A"),
 }
 
 
@@ -563,6 +591,10 @@ def _build_connected_g7250_goldens() -> dict[str, Any]:
     }
     for name, slots in _G7250_SLOT_CASES.items():
         case = _build_connected_g7250_scenario(slots)
+        golden[f"connectedLanAbsolute{name}"] = case["connected"]
+        golden[f"connectedLanAbsolute{name}Polled"] = case["polled"]
+    for name, (slots, confirmed) in _G7250_CONFIRMED_CASES.items():
+        case = _build_connected_g7250_scenario(slots, confirmed)
         golden[f"connectedLanAbsolute{name}"] = case["connected"]
         golden[f"connectedLanAbsolute{name}Polled"] = case["polled"]
     return golden

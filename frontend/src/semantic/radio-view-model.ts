@@ -122,6 +122,13 @@ export interface VfoViewModel {
    * for a receiver-scoped write to land on instead.
    */
   isActiveSlot: boolean;
+  /**
+   * MOR-5388: a frequency-only slot row (the absolute A/B rows beside the
+   * selected readout) that the provider acknowledged as the selected slot.
+   * A marker only: it is never `isActiveSlot` or `isActive`, so it carries no
+   * mode, filter, passband or write authority. Present only when true.
+   */
+  readonly isSelectedSlot?: true;
   isTxTarget: boolean;
   /**
    * MOR-4711: the band of THIS VFO's own observed frequency — the reading a
@@ -1477,6 +1484,10 @@ function bool(value: unknown, path: string): boolean {
   if (typeof value !== 'boolean') invalid(path, 'a boolean');
   return value;
 }
+function literalTrue(value: unknown, path: string): true {
+  if (value !== true) invalid(path, 'true (absent when false)');
+  return true;
+}
 function nullableNumber(value: unknown, path: string): number | null {
   if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) {
     invalid(path, 'a finite number or null');
@@ -1590,7 +1601,7 @@ function validateVfo(value: unknown, path: string): VfoViewModel {
   const v = record(value, path);
   exactKeys(
     v,
-    ['receiver', 'slot', 'label', 'frequencyHz', 'mode', 'filter', 'isActive', 'isActiveSlot', 'isTxTarget', 'display', 'band'],
+    ['receiver', 'slot', 'label', 'frequencyHz', 'mode', 'filter', 'isActive', 'isActiveSlot', 'isSelectedSlot', 'isTxTarget', 'display', 'band'],
     path,
   );
   return {
@@ -1602,6 +1613,9 @@ function validateVfo(value: unknown, path: string): VfoViewModel {
     filter: nullableString(v.filter, `${path}.filter`),
     isActive: bool(v.isActive, `${path}.isActive`),
     isActiveSlot: bool(v.isActiveSlot, `${path}.isActiveSlot`),
+    ...(v.isSelectedSlot !== undefined
+      ? { isSelectedSlot: literalTrue(v.isSelectedSlot, `${path}.isSelectedSlot`) }
+      : {}),
     isTxTarget: bool(v.isTxTarget, `${path}.isTxTarget`),
     ...(v.display !== undefined ? { display: validateVfoDisplay(v.display, `${path}.display`) } : {}),
     ...(v.band !== undefined ? { band: validateTxAuxField(v.band, `${path}.band`, str) } : {}),
@@ -2554,7 +2568,19 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   //       definition its own receiver's active slot, and a model that says
   //       otherwise contradicts itself about which VFO the radio is on.
   const activeSlotOf = new Set<ReceiverId>();
+  const selectedSlotOf = new Set<ReceiverId>();
   vfos.forEach((vfo, i) => {
+    // MOR-5388: the selected-slot marker never grants authority and names one
+    // slotted row per receiver.
+    if (vfo.isSelectedSlot === true) {
+      if (vfo.slot.kind !== 'slotted' || vfo.isActiveSlot || vfo.isActive) {
+        invalid(`$.vfos[${i}].isSelectedSlot`, 'only on a slotted row that is not the active slot');
+      }
+      if (selectedSlotOf.has(vfo.receiver)) {
+        invalid(`$.vfos[${i}].isSelectedSlot`, `at most one selected-slot marker per receiver (${vfo.receiver})`);
+      }
+      selectedSlotOf.add(vfo.receiver);
+    }
     const matches = txTarget.status === 'known'
       && vfo.receiver === txTarget.receiver && slotEqual(vfo.slot, txTarget.slot);
     if (vfo.isTxTarget && !matches) {
