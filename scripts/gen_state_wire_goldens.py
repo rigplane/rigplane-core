@@ -576,6 +576,9 @@ _G7250_CONFIRMED_CASES: dict[str, tuple[tuple[int | None, int | None], str]] = {
     "ConfirmedB": ((7_100_000, _CONNECTED_G7250_FREQ_HZ), "B"),
     "ConfirmedEqualB": ((_CONNECTED_G7250_FREQ_HZ, _CONNECTED_G7250_FREQ_HZ), "B"),
     "ConfirmedMismatch": ((7_100_000, _CONNECTED_G7250_FREQ_HZ), "A"),
+    # The acknowledgement arrives before any 0x25 answer, then one slot answers.
+    "ConfirmedNoSlots": ((None, None), "A"),
+    "ConfirmedOnlyA": ((_CONNECTED_G7250_FREQ_HZ, None), "A"),
 }
 
 

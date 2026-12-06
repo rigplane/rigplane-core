@@ -886,6 +886,8 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
     ['ConfirmedB', 7_100_000, 1_825_000, 'B'],
     ['ConfirmedEqualB', 1_825_000, 1_825_000, 'B'],
     ['ConfirmedMismatch', 7_100_000, 1_825_000, null],
+    ['ConfirmedNoSlots', null, null, null],
+    ['ConfirmedOnlyA', 1_825_000, null, 'A'],
   ] as const)('%s absolute A/B: 03 stays the main readout, observed slots are shown and never active, the 2400 overlay is unchanged',
     async (name, a, b, marked) => {
       await render();
