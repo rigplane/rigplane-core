@@ -36,7 +36,25 @@ from rigplane.commands import (
     set_rx_antenna_ant1,
     stop_cw,
 )
+from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.profiles import RadioProfile, selector_one_is_sub
+
+
+def _absolute_vfo_frequency_readback(profile: RadioProfile) -> bool:
+    """The profile polls both A/B slot frequencies as absolute leaves (CI-V 25 00/01)."""
+    acquisition = profile.state_acquisition
+    return (
+        profile.protocol_type == "civ"
+        and profile.vfo_scheme == "ab"
+        and acquisition is not None
+        and all(
+            acquisition.capability_for(
+                FieldPath.vfo_slot("main", slot, "freq_mode", "freq_hz")
+            ).can_poll
+            for slot in ("A", "B")
+        )
+    )
+
 
 CommandBuilder: TypeAlias = Callable[..., object]
 

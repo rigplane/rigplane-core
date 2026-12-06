@@ -54,6 +54,8 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,8 +67,15 @@ from rigplane.commands import (
     _level_bcd_decode,
     _level_bcd_encode,
     build_civ_frame,
+    parse_civ_frame,
 )
 from rigplane.core import serial_open
+from rigplane.core.radio_state import RadioState
+from rigplane.core.state_store import StateStore
+from rigplane.profiles import get_radio_profile
+from rigplane.runtime._civ_rx import CivRuntime
+from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
+from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
 from rigplane.core.types import bcd_decode, bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -608,3 +617,51 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         await poller._send_query()
         state = await _wait_served(host, port, ("main", "freqHz"), 7_280_000)
         assert state["main"]["freqHz"] == 7_280_000
+
+
+# MOR-5291 read path: 03 is the selected frequency, 25 00/01 are the absolute
+# A/B frequencies. Nothing here names a selected slot.
+_ACTIVE = FieldPath.active("0", "freq_mode", "freq_hz")
+_A, _B = (FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz") for slot in ("A", "B"))
+
+
+def test_decoder_keeps_absolute_slot_frequencies_apart_from_the_selected_one():
+    host = SimpleNamespace(
+        _profile=get_radio_profile("G7250"),
+        _state_store=StateStore(),
+        _radio_state=RadioState(),
+        _radio_addr=_CIV_ADDR,
+    )
+    runtime = CivRuntime(host)
+    for command, data, path, value in (
+        (0x03, bcd_encode(7_100_000), _ACTIVE, 7_100_000),
+        (0x25, b"\x00" + bcd_encode(7_100_000), _A, 7_100_000),
+        (0x25, b"\x01" + bcd_encode(14_200_000), _B, 14_200_000),
+    ):
+        frame = parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, _CIV_ADDR, command, data=data)
+        )
+        (observed,) = runtime._observations_from_frame(frame)
+        assert (observed.path, observed.value) == (path, value)
+
+
+@pytest.mark.parametrize("model", ["G7250", "IC-705", "IC-7300", "IC-7610", "FT-991A"])
+def test_absolute_slot_queries_are_profile_data(model):
+    profile = get_radio_profile(model)
+    assert _absolute_vfo_frequency_readback(profile) is (model == "G7250")
+    if model == "G7250":
+        profile = replace(profile, model="unrelated name")
+        assert _absolute_vfo_frequency_readback(profile)
+    if model not in {"G7250", "IC-705", "IC-7300"}:
+        return
+    resolve = acquisition_query_resolver_for_profile(profile)
+    current = resolve(_ACTIVE)
+    assert current is not None
+    assert current.command == (0x03 if model == "G7250" else 0x25)
+    for path, selector in ((_A, 0), (_B, 1)):
+        query = resolve(path)
+        if model == "G7250":
+            assert query is not None
+            assert (query.command, query.data) == (0x25, bytes([selector]))
+        else:
+            assert query is None
