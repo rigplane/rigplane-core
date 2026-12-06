@@ -53,6 +53,7 @@ from rigplane.core.exceptions import (
 from rigplane.core.types import Mode, bcd_encode
 from rigplane.profiles import RadioProfile
 from rigplane.runtime.callable_support import (
+    _absolute_vfo_frequency_readback,
     split_tx_routes_unselected_selector,
     unselected_selector_is_sub,
 )
@@ -363,6 +364,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         """A new CI-V generation: selection and its ownership window reset."""
         self._last_vfo = None
         self._selection_known_since = None
+        self._absolute_vfo_slot = None
 
     def _sub_direct_route(self, receiver: int, *command_names: str) -> bool:
         """Whether profile data address SUB directly via the 0x25/0x26 selector.
@@ -413,12 +415,48 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self, freq_hz: int, *, update_cache: bool = True
     ) -> None:
         """Set MAIN receiver frequency with optional cache updates."""
+        if _absolute_vfo_frequency_readback(self._profile):
+            await self._set_absolute_slot_frequency(freq_hz)
+            return
         civ = self._commands.set_freq(
             freq_hz, to_addr=self._radio_addr, receiver=RECEIVER_MAIN
         )
         resp = await self._send_civ_expect(civ, label="set_frequency_main")
         if parse_ack_nak(resp) is False:
             raise CommandRejectedError(f"Radio rejected MAIN set_frequency({freq_hz})")
+
+    async def _set_absolute_slot_frequency(self, freq_hz: int) -> None:
+        """Write the selected VFO on an absolute A/B readback profile (MOR-5291).
+
+        There selector 00/01 of the 0x25 frequency commands addresses VFO A/B,
+        not the selected/unselected VFO, so the write goes to the slot this
+        CI-V generation selected and the radio acknowledged, and the selected
+        frequency (``get_freq``) must then read it back.
+        """
+        slot = self._absolute_vfo_slot
+        if slot is None:
+            raise CommandError("VFO A/B selection is unknown: select VFO A or B first")
+        key = "set_selected_freq" if slot == "A" else "set_unselected_freq"
+        cmd_map = self._profile.command_map
+        if cmd_map is None or not cmd_map.has(key):
+            raise CommandError(f"profile {self._profile.model} declares no {key}")
+        opcode, sub, prefix = decode_wire_tuple(cmd_map.get(key))
+        response = await self.send_civ(
+            opcode, sub, data=prefix + bcd_encode(freq_hz), wait_response=True
+        )
+        ack = None if response is None else parse_ack_nak(response)
+        if ack is False:
+            raise CommandRejectedError(f"Radio rejected VFO {slot} frequency {freq_hz}")
+        if ack is not True:
+            raise CommandError(f"VFO {slot} frequency {freq_hz} was not acknowledged")
+        observed = await self._get_frequency_main(bypass_cache=True)
+        if observed != freq_hz:
+            self._absolute_vfo_slot = None
+            raise CommandError(
+                f"VFO {slot} took {freq_hz} Hz but the selected VFO reads "
+                f"{observed} Hz: the selection changed on the radio, "
+                "select VFO A or B again"
+            )
 
     async def _get_mode_info_main(
         self, *, update_cache: bool = True
@@ -1135,6 +1173,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def _set_vfo_slot_impl(
         self, slot: str, *, receiver: int, confirmed: bool
     ) -> None:
+        # MOR-5291: an absolute A/B profile remembers the selected slot for
+        # frequency writes, so it is only taken from the radio's ACK.
+        absolute = _absolute_vfo_frequency_readback(self._profile)
+        confirmed = confirmed or absolute
         operation = "set_vfo_slot_confirmed" if confirmed else "set_vfo_slot"
 
         self._check_connected()
@@ -1161,9 +1203,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 else self._radio_state.main
             )
             rx_state.active_slot = norm_slot
+            if absolute:
+                self._absolute_vfo_slot = norm_slot
 
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation=operation
         )
         with self._vfo_selection_change():
+            if absolute:
+                self._absolute_vfo_slot = None
             await emit()
