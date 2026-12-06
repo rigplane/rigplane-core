@@ -587,6 +587,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # MOR-5291: on an absolute A/B readback profile, the slot this CI-V
         # generation selected and the radio acknowledged (None: unknown).
         self._absolute_vfo_slot: str | None = None
+        self._absolute_frequency_lock = asyncio.Lock()
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
         self._token_task: asyncio.Task[None] | None = None

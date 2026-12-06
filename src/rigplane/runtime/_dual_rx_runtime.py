@@ -6,9 +6,10 @@ Part of the radio.py decomposition (#505). All methods are accessed via
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -463,6 +464,19 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         # Wire evidence only: a timeout must not fall back to the cached value.
         return await self._get_frequency_main(bypass_cache=True, update_cache=False)
 
+    def _remember_absolute_slot(
+        self, slot: str | None, *, civ_epoch: int, selection_epoch: int | None
+    ) -> None:
+        """Record (or drop) the selected slot unless it was settled since.
+
+        A newer selection (``_vfo_selection_epoch``) or a new CI-V generation
+        (``_civ_epoch``, whose start forgets the slot) is never overwritten.
+        """
+        if self._civ_epoch == civ_epoch and not self._vfo_selection_epoch_moved(
+            selection_epoch
+        ):
+            self._absolute_vfo_slot = slot
+
     async def _set_absolute_slot_frequency(self, freq_hz: int) -> None:
         """Write the selected VFO on an absolute A/B readback profile (MOR-5291).
 
@@ -472,66 +486,91 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         frequency (``get_freq``) names the slot holding it, and when both slots
         hold it, writing A and reading the selected frequency back tells (A is
         restored if it was not the selected one). Every write must then read
-        back as the selected frequency. A selection made meanwhile by another
-        command is never overwritten (``_vfo_selection_epoch``).
+        back as the selected frequency. Frequency writes run one at a time, so
+        a probe never mistakes another write's readback for its own.
         """
-        epoch = self._vfo_selection_epoch
+        async with self._absolute_frequency_lock:
+            civ_epoch = self._civ_epoch
+            epoch = self._vfo_selection_epoch
+            try:
+                slot = await self._route_and_write_absolute_slot(
+                    freq_hz, civ_epoch=civ_epoch, selection_epoch=epoch
+                )
+            except BaseException:
+                self._remember_absolute_slot(
+                    None, civ_epoch=civ_epoch, selection_epoch=epoch
+                )
+                raise
+            if slot is not None:
+                self._remember_absolute_slot(
+                    slot, civ_epoch=civ_epoch, selection_epoch=epoch
+                )
+
+    async def _route_and_write_absolute_slot(
+        self, freq_hz: int, *, civ_epoch: int, selection_epoch: int
+    ) -> str | None:
+        """The written and verified slot; None when nothing names one."""
         slot = self._absolute_vfo_slot
-        try:
-            if slot is None:
-                selected = await self._read_selected_frequency()
-                slot_a = await self._read_absolute_slot_frequency("A")
-                slot_b = await self._read_absolute_slot_frequency("B")
-                if selected not in (slot_a, slot_b):
-                    raise CommandError(
-                        f"the selected frequency {selected} Hz is neither VFO A "
-                        f"({slot_a} Hz) nor VFO B ({slot_b} Hz)"
-                    )
-                if slot_a != slot_b:
-                    slot = "A" if selected == slot_a else "B"
-                elif freq_hz == selected:
-                    return
-                else:
-                    try:
-                        await self._write_absolute_slot_frequency("A", freq_hz)
-                        probed = await self._read_selected_frequency()
-                    except BaseException:
+        if slot is None:
+            selected = await self._read_selected_frequency()
+            slot_a = await self._read_absolute_slot_frequency("A")
+            slot_b = await self._read_absolute_slot_frequency("B")
+            if selected not in (slot_a, slot_b):
+                raise CommandError(
+                    f"the selected frequency {selected} Hz is neither VFO A "
+                    f"({slot_a} Hz) nor VFO B ({slot_b} Hz)"
+                )
+            if slot_a != slot_b:
+                slot = "A" if selected == slot_a else "B"
+            elif freq_hz == selected:
+                return None
+            else:
+                try:
+                    await self._write_absolute_slot_frequency("A", freq_hz)
+                    probed = await self._read_selected_frequency()
+                except BaseException:
+                    # The probe's own failure is the one reported; a failed
+                    # restoration is logged by the helper.
+                    with suppress(Exception):
                         await self._restore_absolute_slot_frequency("A", slot_a)
-                        raise
-                    if probed == freq_hz:
-                        if not self._vfo_selection_epoch_moved(epoch):
-                            self._absolute_vfo_slot = "A"
-                        return
-                    await self._write_absolute_slot_frequency("A", slot_a)
-                    slot = "B"
-            if self._vfo_selection_epoch_moved(epoch):
-                raise CommandError(
-                    "the VFO selection changed during the frequency write"
-                )
-            await self._write_absolute_slot_frequency(slot, freq_hz)
-            observed = await self._read_selected_frequency()
-            if observed != freq_hz:
-                raise CommandError(
-                    f"VFO {slot} took {freq_hz} Hz but the selected VFO reads "
-                    f"{observed} Hz: the VFO selection changed on the radio"
-                )
-        except BaseException:
-            if not self._vfo_selection_epoch_moved(epoch):
-                self._absolute_vfo_slot = None
-            raise
-        if not self._vfo_selection_epoch_moved(epoch):
-            self._absolute_vfo_slot = slot
+                    raise
+                if probed == freq_hz:
+                    return "A"
+                await self._restore_absolute_slot_frequency("A", slot_a)
+                slot = "B"
+        if self._civ_epoch != civ_epoch or self._vfo_selection_epoch_moved(
+            selection_epoch
+        ):
+            raise CommandError("the VFO selection changed during the frequency write")
+        await self._write_absolute_slot_frequency(slot, freq_hz)
+        observed = await self._read_selected_frequency()
+        if observed != freq_hz:
+            raise CommandError(
+                f"VFO {slot} took {freq_hz} Hz but the selected VFO reads "
+                f"{observed} Hz: the VFO selection changed on the radio"
+            )
+        return slot
 
     async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
+        """Put a probed slot back; a cancellation waits for it to finish."""
+        restore = asyncio.ensure_future(
+            self._write_absolute_slot_frequency(slot, freq_hz)
+        )
         try:
-            await self._write_absolute_slot_frequency(slot, freq_hz)
+            await asyncio.shield(restore)
+        except asyncio.CancelledError:
+            try:
+                await restore
+            except Exception:
+                logger.warning(
+                    "VFO %s could not be restored to %d Hz", slot, freq_hz, exc_info=True
+                )
+            raise
         except Exception:
             logger.warning(
-                "VFO %s could not be restored to %d Hz after a failed probe",
-                slot,
-                freq_hz,
-                exc_info=True,
+                "VFO %s could not be restored to %d Hz", slot, freq_hz, exc_info=True
             )
+            raise
 
     async def _get_mode_info_main(
         self, *, update_cache: bool = True
@@ -1279,11 +1318,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             )
             rx_state.active_slot = norm_slot
             if absolute:
-                self._absolute_vfo_slot = norm_slot
+                self._remember_absolute_slot(
+                    norm_slot, civ_epoch=civ_epoch, selection_epoch=None
+                )
 
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation=operation
         )
+        civ_epoch = self._civ_epoch
         with self._vfo_selection_change():
             if absolute:
                 self._absolute_vfo_slot = None

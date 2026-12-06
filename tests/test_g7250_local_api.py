@@ -73,7 +73,7 @@ from rigplane.commands import (
     parse_civ_frame,
 )
 from rigplane.core import serial_open
-from rigplane.core.exceptions import CommandError
+from rigplane.core.exceptions import CommandError, ConnectionError
 from rigplane.core.radio_state import RadioState
 from rigplane.core.state_store import StateStore
 from rigplane.profiles import get_radio_profile
@@ -159,6 +159,8 @@ class _G7250OperatorFake(CivSerialFake):
         # Called after a `25 0x` + BCD write is applied (another client's
         # select landing between a write and its `03` readback).
         self._after_slot_write: Any = None
+        self._after_select: Any = None
+        self._after_frequency_read: Any = None
 
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
@@ -171,7 +173,15 @@ class _G7250OperatorFake(CivSerialFake):
                 self._selected = parsed.data[0]
                 if self._slot_hz is not None:
                     self.frequency_hz = self._slot_hz[self._selected]
+                if self._after_select is not None:
+                    self._after_select()
                 return self._ack()
+            if (
+                parsed.command == 0x03
+                and not parsed.data
+                and self._after_frequency_read is not None
+            ):
+                self._after_frequency_read()
             if (
                 parsed.command == 0x25
                 and parsed.sub is None
@@ -995,3 +1005,100 @@ async def test_a_failed_probe_restores_vfo_a(monkeypatch: pytest.MonkeyPatch) ->
             b"\x00" + bcd_encode(_SLOT_B_HZ),
         ]
         assert fake._slot_hz == (_SLOT_B_HZ, _SLOT_B_HZ)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tunes_do_not_undo_each_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two clients tune at once while both slots hold the selected frequency
+    and no slot is known: the later tune survives on the selected VFO A and
+    VFO B is never touched."""
+    async with _station(monkeypatch) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_B_HZ, _SLOT_B_HZ)
+        fake.frequency_hz = _SLOT_B_HZ
+        results = await asyncio.gather(
+            radio.set_freq(14_234_000),
+            radio.set_freq(14_235_000),
+            return_exceptions=True,
+        )
+        assert results == [None, None]
+        assert fake._slot_hz == (14_235_000, _SLOT_B_HZ)
+        assert fake.frequency_hz == 14_235_000
+        assert not any(write[:1] == b"\x01" for write in _frequency_writes(fake))
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_restoration_still_restores_vfo_a(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B selected, both slots equal: the probe shows A is not selected, and the
+    request is cancelled just as VFO A's restoration starts, before its frame
+    is sent. A still goes back to its frequency and B is not written."""
+    async with _station(monkeypatch) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_B_HZ, _SLOT_B_HZ)
+        fake._selected = 1
+        fake.frequency_hz = _SLOT_B_HZ
+        write = radio._write_absolute_slot_frequency
+        calls: list[tuple[str, int]] = []
+        task: asyncio.Task[None]
+
+        async def cancel_at_the_restoration(slot: str, freq_hz: int) -> None:
+            calls.append((slot, freq_hz))
+            if len(calls) == 2:
+                task.cancel()
+            await write(slot, freq_hz)
+
+        monkeypatch.setattr(
+            radio, "_write_absolute_slot_frequency", cancel_at_the_restoration
+        )
+        task = asyncio.create_task(radio.set_freq(14_234_000))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert calls == [("A", 14_234_000), ("A", _SLOT_B_HZ)]
+        assert fake._slot_hz == (_SLOT_B_HZ, _SLOT_B_HZ)
+        assert not any(write[:1] == b"\x01" for write in _frequency_writes(fake))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["select", "write"])
+async def test_a_slot_settled_across_a_new_civ_generation_is_not_remembered(
+    monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """The radio answers, then a new CI-V generation starts (and forgets the
+    selection) before the caller resumes: the old generation's select ACK or
+    verified write must not bring its slot back."""
+    async with _station(monkeypatch) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        fake.frequency_hz = _SLOT_A_HZ
+
+        def new_generation() -> None:
+            radio._civ_epoch += 1
+            radio._forget_selection()
+
+        if step == "select":
+            expect = radio._send_civ_expect
+
+            async def answered_then_retired(*args: Any, **kwargs: Any) -> Any:
+                response = await expect(*args, **kwargs)
+                new_generation()
+                return response
+
+            monkeypatch.setattr(radio, "_send_civ_expect", answered_then_retired)
+            await radio.set_vfo_slot("A")
+        else:
+            read = radio._read_selected_frequency
+            reads = 0
+
+            async def verified_then_retired() -> int:
+                nonlocal reads
+                reads += 1
+                observed = await read()
+                if _frequency_writes(fake):
+                    new_generation()
+                return observed
+
+            monkeypatch.setattr(radio, "_read_selected_frequency", verified_then_retired)
+            await radio.set_freq(7_123_000)
+            assert fake._slot_hz == (7_123_000, _SLOT_B_HZ)
+        assert radio._absolute_vfo_slot is None
