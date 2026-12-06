@@ -156,6 +156,9 @@ class _G7250OperatorFake(CivSerialFake):
         # The slot `07 00` / `07 01` selected (0 = A, 1 = B). With `_slot_hz`
         # set, `03` answers that slot and `25 0x` + BCD writes slot x only.
         self._selected = 0
+        # Called after a `25 0x` + BCD write is applied (another client's
+        # select landing between a write and its `03` readback).
+        self._after_slot_write: Any = None
 
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
@@ -180,6 +183,8 @@ class _G7250OperatorFake(CivSerialFake):
                 slots[parsed.data[0]] = bcd_decode(parsed.data[1:])
                 self._slot_hz = (slots[0], slots[1])
                 self.frequency_hz = slots[self._selected]
+                if self._after_slot_write is not None:
+                    self._after_slot_write()
                 return self._ack()
             if parsed.command == 0x11:
                 if parsed.data:
@@ -918,3 +923,75 @@ async def test_set_freq_fails_visibly_when_the_radio_selection_moved(
         await radio.set_freq(14_234_000)
         assert _frequency_writes(fake)[-1] == b"\x01" + bcd_encode(14_234_000)
         assert fake._slot_hz == (7_123_000, 14_234_000)
+
+
+@pytest.mark.asyncio
+async def test_set_freq_never_overwrites_a_selection_made_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another client selects B between our write to A and its 03 readback,
+    and B already holds the requested frequency, so 03 agrees. The newer
+    acknowledged B must survive: the next tune goes to B."""
+    async with _station(monkeypatch) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_A_HZ, 7_123_000)
+        await radio.set_vfo_slot("A")
+
+        def other_client_selects_b() -> None:
+            fake._after_slot_write = None
+            with radio._vfo_selection_change():
+                fake._selected = 1
+                fake.frequency_hz = fake._slot_hz[1]
+                radio._absolute_vfo_slot = "B"
+
+        fake._after_slot_write = other_client_selects_b
+        await radio.set_freq(7_123_000)
+        assert radio._absolute_vfo_slot == "B"
+        await radio.set_freq(7_124_000)
+        assert _frequency_writes(fake)[-1] == b"\x01" + bcd_encode(7_124_000)
+        assert fake.frequency_hz == 7_124_000
+
+
+@pytest.mark.asyncio
+async def test_set_freq_does_not_trust_a_cached_frequency_when_03_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A remembered A, the radio switched to B, and the request is A's current
+    frequency: if the 03 readback is lost, a cached 03 would match and report
+    success while the selected B never moved. The command must fail."""
+    async with _station(monkeypatch) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        await radio.set_vfo_slot("A")
+        assert await radio.get_freq(bypass_cache=True) == _SLOT_A_HZ
+        fake._selected = 1
+        fake.frequency_hz = _SLOT_B_HZ
+        fake.lose_next_answer(0x03)
+        with pytest.raises(Exception) as failure:
+            await radio.set_freq(_SLOT_A_HZ)
+        assert not isinstance(failure.value, AssertionError)
+        assert radio._absolute_vfo_slot is None
+        await radio.set_freq(14_234_000)
+        assert _frequency_writes(fake)[-1] == b"\x01" + bcd_encode(14_234_000)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_probe_restores_vfo_a(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both slots on the selected frequency with B selected: the probe write
+    to A is followed by a lost 03. The command fails and A is restored."""
+    async with _station(monkeypatch) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_B_HZ, _SLOT_B_HZ)
+        fake._selected = 1
+        fake.frequency_hz = _SLOT_B_HZ
+
+        def lose_the_probe_readback() -> None:
+            fake._after_slot_write = None
+            fake.lose_next_answer(0x03)
+
+        fake._after_slot_write = lose_the_probe_readback
+        with pytest.raises(Exception) as failure:
+            await radio.set_freq(14_234_000)
+        assert not isinstance(failure.value, AssertionError)
+        assert _frequency_writes(fake) == [
+            b"\x00" + bcd_encode(14_234_000),
+            b"\x00" + bcd_encode(_SLOT_B_HZ),
+        ]
+        assert fake._slot_hz == (_SLOT_B_HZ, _SLOT_B_HZ)
