@@ -51,7 +51,7 @@ icom-lan = "icom_lan._cli_shim:main"
 audio = []
 bridge = []
 scope = [
-    "pillow>=10.0",
+    "Pillow>=13.0.0",
 ]
 dsp = ["scipy>=1.11"]
 # aioice must cancel and settle connectivity checks before closing their sockets.
