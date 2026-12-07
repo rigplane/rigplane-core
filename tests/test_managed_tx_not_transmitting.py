@@ -1,0 +1,396 @@
+"""MOR-5433: the accepted-but-silent key verdict (notice only).
+
+After an accepted key, if within about a second the existing readback
+reports a clearly-receive observation newer than the key — not unknown,
+not stale — while transmit is still requested, the authority records
+``last_error="radio_not_transmitting"`` with one warning log. The verdict
+never unkeys, refuses or blocks anything: the release debt stays intact,
+the release preserves the notice, and the next accepted key clears it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
+from rigplane.core.state_store import FreshnessClock, StateStore
+from rigplane.runtime.managed_tx_authority import (
+    NOT_TRANSMITTING_CHECK_DELAY_S,
+    ManagedTxAuthority,
+)
+from rigplane.runtime.managed_tx_composition import ManagedTxComposition
+from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxActuator
+from rigplane.runtime.managed_tx_fence import TxAbortFence
+from rigplane.runtime.managed_tx_state import (
+    RADIO_NOT_TRANSMITTING_LAST_ERROR,
+    AbortOperation,
+    ActuationResult,
+    ActuationSettled,
+    EffectToken,
+    ManagedTxEffect,
+    ManagedTxIntentKind,
+    ManagedTxOutcome,
+)
+
+
+class FakeClock:
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class FakeWakeup:
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+
+    async def wait_until(self, deadline: float | None) -> None:
+        del deadline
+        await self._event.wait()
+        self._event.clear()
+
+    def wake(self) -> None:
+        self._event.set()
+
+
+class FakeLane:
+    """An actuator lane that accepts every effect at once."""
+
+    def __init__(self) -> None:
+        self.effects: list[ManagedTxEffect] = []
+
+    async def settle(
+        self,
+        effect: ManagedTxEffect,
+        *,
+        deadline_monotonic: float,
+        is_current: Callable[[], bool] | None = None,
+    ) -> ActuationSettled:
+        del deadline_monotonic, is_current
+        self.effects.append(effect)
+        return ActuationSettled(
+            effect.token, effect.operation, ActuationResult.ACCEPTED
+        )
+
+    async def settle_abort(
+        self,
+        token: EffectToken,
+        operation: AbortOperation,
+        *,
+        deadline_monotonic: float,
+        is_current: Callable[[], bool] | None = None,
+    ) -> None:
+        del token, operation, deadline_monotonic, is_current
+        return None
+
+
+class FakeProbe:
+    """One readback register: only the latest observation counts.
+
+    ``observe`` records what the radio reported and when; a radio that
+    reported TX does not simultaneously report RX, and a radio with no
+    observation reports neither — the two legs a real readback has.
+    """
+
+    def __init__(self) -> None:
+        self.at: float | None = None
+        self.tx: bool | None = None
+
+    def observe(self, at: float, *, tx: bool) -> None:
+        self.at = at
+        self.tx = tx
+
+    def radio_tx_since(self, since: float) -> bool:
+        return self.at is not None and self.tx is True and self.at > since
+
+    def radio_rx_since(self, since: float) -> bool:
+        return self.at is not None and self.tx is False and self.at > since
+
+
+class LegacyProbe:
+    """A probe from before MOR-5433: the TX leg only, no RX leg."""
+
+    def radio_tx_since(self, since: float) -> bool:
+        del since
+        return False
+
+
+def _authority(
+    probe: object | None = None,
+) -> tuple[ManagedTxAuthority, FakeClock, FakeLane]:
+    clock = FakeClock()
+    lane = FakeLane()
+    managed = ManagedTxAuthority(
+        lane,
+        FakeConfigStore(),
+        TxAbortFence(),
+        provider_generation=7,
+        clock=clock,
+        wakeup=FakeWakeup(),
+        attempt_timeout_seconds=1.0,
+        retry_delay_seconds=2.0,
+        radio_tx=probe,  # type: ignore[arg-type]
+    )
+    return managed, clock, lane
+
+
+class FakeConfigStore:
+    def __init__(self, seconds: float | None = 10.0) -> None:
+        self._config = ManagedTxTotConfig(seconds)
+
+    @property
+    def config(self) -> ManagedTxTotConfig:
+        return self._config
+
+
+async def _snapshot(managed: ManagedTxAuthority):
+    return await managed.snapshot()
+
+
+# ---------------------------------------------------------------------------
+# The verdict: an accepted key met by a clearly-receive readback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_silent_key_sets_notice_and_keeps_key_held(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The no-transmit case: accepted key, fresh RX, still requested."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        # The check is armed for about a second after the accepted key.
+        assert managed._not_transmitting_due == pytest.approx(
+            100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
+        )
+        probe.observe(100.5, tx=False)
+        clock.now = 101.0
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="rigplane.runtime.managed_tx_authority"
+        ):
+            await managed._process_due()
+        assert len(caplog.records) == 1
+        assert "still reports receive" in caplog.records[0].message
+
+        state = (await _snapshot(managed)).state
+        assert state.last_error == RADIO_NOT_TRANSMITTING_LAST_ERROR
+        # Notice only: the key is still held, the release debt intact.
+        assert state.intent.kind is ManagedTxIntentKind.PTT
+        assert state.release_required
+
+        # A clean release preserves the notice for the support report.
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+        released = (await _snapshot(managed)).state
+        assert released.intent.kind is ManagedTxIntentKind.RX
+        assert not released.release_required
+        assert released.last_error == RADIO_NOT_TRANSMITTING_LAST_ERROR
+
+        # The next accepted key starts a new over and clears the notice.
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        assert (await _snapshot(managed)).state.last_error is None
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_release_before_window_gives_no_verdict() -> None:
+    """A PTT let go before the window is an ordinary release, not a verdict."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(100.5, tx=False)
+        clock.now = 101.0
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error is None
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_late_tx_observation_within_window_gives_no_verdict() -> None:
+    """The radio keyed late (TX newer than the key) contradicts receive."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(100.2, tx=False)
+        probe.observe(100.8, tx=True)
+        clock.now = 101.0
+        await managed._process_due()
+        state = (await _snapshot(managed)).state
+        assert state.last_error is None
+        assert state.intent.kind is ManagedTxIntentKind.PTT
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_normal_transmit_gives_no_false_alarm() -> None:
+    """A radio that went to TX as keyed never trips the notice."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(100.2, tx=True)
+        clock.now = 101.0
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error is None
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_rx_observation_gives_no_verdict() -> None:
+    """An RX observation from before the key proves nothing about the key."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(99.0, tx=False)
+        clock.now = 101.0
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error is None
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_probe_without_rx_leg_gives_no_verdict() -> None:
+    """An unknown TX state (no RX leg at all) stays silent, without crashing."""
+    managed, clock, _ = _authority(LegacyProbe())
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        clock.now = 101.0
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error is None
+    finally:
+        await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_probe_gives_no_verdict() -> None:
+    """No readback at all (radios that report no TX state) stays silent."""
+    managed, clock, _ = _authority(None)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        clock.now = 101.0
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error is None
+    finally:
+        await managed.close()
+
+
+# ---------------------------------------------------------------------------
+# The readback leg across radio families: one shared field, two writers
+# ---------------------------------------------------------------------------
+
+
+class StubActuator:
+    async def actuate(
+        self,
+        token: object,
+        operation: object,
+        *,
+        is_current: Callable[[], bool],
+    ) -> ActuationResult:
+        del token, operation, is_current
+        return ActuationResult.ACCEPTED
+
+
+assert isinstance(StubActuator(), ManagedTxActuator)
+
+
+def _ptt_store(
+    source: str, *, value: bool, at: float, max_age: float | None = 1.0
+) -> tuple[StateStore, FreshnessClock]:
+    """One ``tx_state.ptt`` observation as a backend would write it."""
+    clock = FreshnessClock(start=at)
+    store = StateStore(freshness_clock=clock)
+    store.begin_provider_generation()
+    store.apply(
+        Observation(
+            path=FieldPath.global_("tx_state", "ptt"),
+            value=value,
+            source=SourceMetadata(
+                source=source,
+                provider="test",
+                transport="fake",
+                native_id="test",
+            ),
+            timestamp_monotonic=clock.now(),
+            max_age=max_age,
+        )
+    )
+    return store, clock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    ["civ_unsolicited", "yaesu_poll_response"],
+    ids=["icom-civ", "yaesu-cat"],
+)
+async def test_fresh_rx_readback_reports_receive_for_both_families(
+    tmp_path: Path, source: str
+) -> None:
+    """Icom CI-V and Yaesu CAT RX observations both feed the verdict's leg."""
+    store, _ = _ptt_store(source, value=False, at=10.0)
+    composition = ManagedTxComposition(
+        StubActuator(), config_path=tmp_path / "tx.json"
+    )
+    await composition.bind_state_store(store)
+    try:
+        assert composition.radio_rx_since(9.0) is True
+        assert composition.radio_tx_since(9.0) is False
+    finally:
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    ["civ_unsolicited", "yaesu_poll_response"],
+    ids=["icom-civ", "yaesu-cat"],
+)
+async def test_tx_and_stale_readbacks_report_no_receive_for_both_families(
+    tmp_path: Path, source: str
+) -> None:
+    """TX, stale and missing observations never read as clearly-receive."""
+    composition = ManagedTxComposition(
+        StubActuator(), config_path=tmp_path / "tx.json"
+    )
+    store, _ = _ptt_store(source, value=True, at=10.0)
+    await composition.bind_state_store(store)
+    try:
+        assert composition.radio_rx_since(9.0) is False
+        assert composition.radio_tx_since(9.0) is True
+    finally:
+        await composition.shutdown(asyncio.Event())
+
+    # Age an RX observation past its TTL: it must read as unknown, not RX.
+    stale_store, stale_clock = _ptt_store(source, value=False, at=10.0)
+    stale_clock.advance(1.03)
+    composition2 = ManagedTxComposition(
+        StubActuator(), config_path=tmp_path / "tx2.json"
+    )
+    await composition2.bind_state_store(stale_store)
+    try:
+        assert composition2.radio_rx_since(9.0) is False
+    finally:
+        await composition2.shutdown(asyncio.Event())

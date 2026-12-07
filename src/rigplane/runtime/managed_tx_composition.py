@@ -231,6 +231,26 @@ class ManagedTxComposition:
             return False
         return True
 
+    def radio_rx_since(self, since: float) -> bool:
+        """Whether the radio reported RX in an observation newer than ``since``.
+
+        MOR-5433: the accepted-but-silent verdict's readback leg — the
+        mirror of :meth:`radio_tx_since` over the same validated field and
+        the same clock domain, shared by every backend (Icom CI-V, Yaesu
+        CAT, rigctld all feed ``tx_state.ptt``). Strictly receive: an
+        unknown, stale or missing observation reads ``False``, so a radio
+        that reports no TX state never produces a verdict.
+        """
+        store = self._state_store
+        if store is None:
+            return False
+        snapshot = store.snapshot()
+        if resolve_rf_state(snapshot) is not RfState.RX:
+            return False
+        if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
+            return False
+        return True
+
     def _provider_generation_changed(self, generation: int) -> None:
         self._observation_generation = int(generation)
         identity = self._live_transport_identity

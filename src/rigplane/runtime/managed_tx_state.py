@@ -45,6 +45,15 @@ class ManagedTxActuationRefused(CommandError):
         self.reason = reason
 
 
+#: What an accepted-but-silent key leaves in ``ManagedTxState.last_error``
+#: (MOR-5433): the key command was accepted yet the existing readback kept
+#: reporting receive. A plain code, not a sentence, like ``tot_expired``:
+#: the API already serves the field as a string and the UI already renders
+#: a non-null one as the TX fault. It survives the release that follows so
+#: the notice outlives the over; the next accepted key clears it (``_on``).
+RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
+
+
 class ReleasePlan(StrEnum):
     PTT_RELEASE = "ptt_release"
     FORCE_RELEASE = "force_release"
@@ -331,7 +340,22 @@ def _settle(state: ManagedTxState, event: ActuationSettled) -> ManagedTxTransiti
             ),
         )
     elif event.result is ActuationResult.ACCEPTED:
-        settled = replace(settled, last_error=None)
+        settled = replace(
+            settled,
+            last_error=(
+                # MOR-5433: the accepted-but-silent notice outlives the
+                # over it names — a clean release must not clear it, or
+                # nothing would remain for the support report. A newer
+                # verdict (a rejection, a release error) still wins, and
+                # the next accepted key clears it in ``_on``.
+                state.last_error
+                if (
+                    event.operation is ActuationOperation.FORCE_RECEIVE
+                    and state.last_error == RADIO_NOT_TRANSMITTING_LAST_ERROR
+                )
+                else None
+            ),
+        )
     else:
         settled = replace(
             settled,

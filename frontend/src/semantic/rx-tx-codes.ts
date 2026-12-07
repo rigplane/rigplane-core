@@ -38,4 +38,19 @@ export const COMPLETED_CUT_FAULT = 'tot_expired';
 /** True for a fault that reports a completed cut rather than a blocking fault. */
 export const isCompletedCutFault = (fault: string | null | undefined): boolean =>
   fault === COMPLETED_CUT_FAULT;
+
+/**
+ * MOR-5433 — the accepted-but-silent notice code.
+ *
+ * The key command was accepted yet the readback kept reporting receive.
+ * It is informational like a completed cut (never key-blocking), but it is
+ * not a completed cut: the over produced no RF at all, so it keeps its own
+ * sentence and its own predicate. Surfaces that classify faults
+ * (the key-blocked hint, the recovery note) read this predicate — never a
+ * second `=== 'radio_not_transmitting'` table elsewhere.
+ */
+export const NOT_TRANSMITTING_FAULT = 'radio_not_transmitting';
+/** True for the accepted-but-silent notice rather than a blocking fault. */
+export const isNotTransmittingNotice = (fault: string | null | undefined): boolean =>
+  fault === NOT_TRANSMITTING_FAULT;
 export type FaultReasonCode = (typeof FAULT_REASON_CODES)[number];

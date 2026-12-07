@@ -4945,7 +4945,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def set_tuner_status(self, value: int) -> None:
         """Set the tuner/ATU status (0=off, 1=on, 2=tune).
 
-        Fire-and-forget SET command.
+        Tuner off stays fire-and-forget; anything that can key the
+        transmitter waits for ACK/NAK (MOR-5433) so a radio refusal
+        surfaces as ``CommandRejectedError`` instead of a silent send.
         """
         self._check_connected()
         civ = self._commands.set_tuner_status(value, to_addr=self._radio_addr)
@@ -4954,11 +4956,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return
 
         async def send(is_current: Callable[[], bool]) -> None:
-            await self._send_civ_raw(
+            response = await self._send_civ_raw(
                 civ,
-                wait_response=False,
+                wait_response=True,
                 is_current=is_current,
             )
+            if parse_ack_nak(response) is False:
+                raise CommandRejectedError(
+                    "tuner command was refused by the radio"
+                )
 
         await self._local_tx_work.run(send)
 

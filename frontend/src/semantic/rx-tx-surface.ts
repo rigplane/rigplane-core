@@ -14,7 +14,7 @@ import { t } from '$lib/i18n';
 import { BLOCKED_REASON_KEY } from '$lib/i18n/blocked-reasons';
 import type { DisabledReason, DisabledReasonCode, RadioViewModel, TxTargetViewModel } from './radio-view-model';
 import { isSourcelessPermitUnknown } from '$lib/utils/tx-permit';
-import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, isCompletedCutFault } from './rx-tx-codes';
+import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, NOT_TRANSMITTING_FAULT, isCompletedCutFault, isNotTransmittingNotice } from './rx-tx-codes';
 
 /**
  * The subset of the managed server projection this surface reads. `fault` stays `string | null`
@@ -150,7 +150,7 @@ export const targetUnknownMessage = (reason: TxTargetUnknownReason): string =>
  * `rx-tx-codes.ts` (MOR-2718) so the page guard's scan can import them;
  * re-exported here to keep this module's surface unchanged.
  */
-export { FAULT_REASON_CODES, isCompletedCutFault } from './rx-tx-codes';
+export { FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, isCompletedCutFault, isNotTransmittingNotice } from './rx-tx-codes';
 export type TxIneligibilityReason = (typeof FAULT_REASON_CODES)[number];
 /**
  * Per-leg catalog keys. Same F4 doctrine as `TARGET_REASON_KEY` above: each
@@ -189,6 +189,9 @@ export const faultReasons = (tx: TxAuthoritySnapshot): readonly TxIneligibilityR
 export function faultMessage(tx: TxAuthoritySnapshot): string {
   if (tx.fault === 'radio_refused') {
     return t('core.toast.txRadioRefused');
+  }
+  if (tx.fault === NOT_TRANSMITTING_FAULT) {
+    return t('core.toast.txRadioNotTransmitting');
   }
   if (isCompletedCutFault(tx.fault)) {
     return t('core.toast.txTotExpired');
@@ -253,8 +256,10 @@ export function keyBlockedReasons(
   // `isCompletedCutFault` in `rx-tx-codes.ts`) is an informational
   // completed-cut notice, not a blocking fault: the bench keyed a new
   // over at once while `lastError` still named the cut. It must not
-  // appear in the key-blocked hint.
-  if (!isCompletedCutFault(tx.fault) && (tx.fault !== null || tx.phase === 'failed')) add('tx-fault');
+  // appear in the key-blocked hint. MOR-5433: the accepted-but-silent
+  // notice (`isNotTransmittingNotice`) is the same kind of notice-only
+  // verdict — it must not block the next key either.
+  if (!isCompletedCutFault(tx.fault) && !isNotTransmittingNotice(tx.fault) && (tx.fault !== null || tx.phase === 'failed')) add('tx-fault');
   if (tx.phase !== 'idle' && tx.phase !== 'failed') add('tx-busy');
   /**
    * MOR-1906. `txRisk` used to collapse into `tx-busy`, which renders as "a TX

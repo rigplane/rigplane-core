@@ -146,7 +146,7 @@
   import type {
     VfoOperationCallbacks, VfoOperationProjectionInput,
   } from '../../semantic/vfo-operation-projection';
-  import { faultMessage, isCompletedCutFault, keyBlockedReasons } from '../../semantic/rx-tx-surface';
+  import { faultMessage, isCompletedCutFault, isNotTransmittingNotice, keyBlockedReasons } from '../../semantic/rx-tx-surface';
   import VfoSurface, { type VfoSelection } from '../../semantic/VfoSurface.svelte';
   import SemanticControlPanel from '../layout/SemanticControlPanel.svelte';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
@@ -2338,8 +2338,11 @@
            not pending recovery — the recovery note must not claim otherwise
            once the state is settled back in RX. The narrow layout (which has
            no RX/TX fault line since MOR-2816) then shows the same operator
-           sentence as the TX panel, through `faultMessage`. -->
-      {@const settledCut = isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none'}
+           sentence as the TX panel, through `faultMessage`.
+           MOR-5433: the accepted-but-silent notice is likewise never
+           pending recovery — it reads as its sentence from the moment it
+           fires, whether the key is still held or already released. -->
+      {@const settledCut = (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault)}
       <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
         {#if settledCut}
           <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>

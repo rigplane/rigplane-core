@@ -21,7 +21,7 @@ import rxTxSurfaceSource from '../RxTxSurface.svelte?raw';
 import { topologyFixtures, withAudioOnlyScope, type TopologyFixtureId } from '../fixtures/topologies';
 import type { DisabledReason, RadioViewModel } from '../radio-view-model';
 import {
-  FAULT_REASON_CODES, blockedLabel, faultReasonLabel, keyBlockedReasons, targetUnknownMessage,
+  FAULT_REASON_CODES, blockedLabel, faultMessage, faultReasonLabel, keyBlockedReasons, targetUnknownMessage,
   viewBlockedLabel,
   type KeyBlockedReason, type TxAuthoritySnapshot,
 } from '../rx-tx-surface';
@@ -479,6 +479,33 @@ describe('key intent gating', () => {
       expect(s.reasons()).not.toContain('tx-fault');
       expect(s.root().textContent).not.toContain(t('core.rxTx.blocked.fault'));
     });
+  });
+
+  // MOR-5433: the accepted-but-silent notice is informational like a
+  // completed cut — it never contributes tx-fault to the key-blocked hint —
+  // but it reads as its own sentence, never the raw code, in every locale.
+  // Kill-mutation: drop the `isNotTransmittingNotice` guard in
+  // `keyBlockedReasons`, or the `NOT_TRANSMITTING_FAULT` branch in
+  // `faultMessage`.
+  it.each([
+    ['en-US', 'The radio did not transmit on this frequency.'],
+    ['ru-RU', 'Радио не перешло на передачу на этой частоте.'],
+    ['ja-JP', 'この周波数では無線機が送信しませんでした。'],
+  ] as const)('accepted-but-silent notice reads as its sentence in %s and never blocks the key', (locale, message) => {
+    const previous = getLocale();
+    try {
+      setLocale(locale);
+      const notice = snap({ phase: 'failed', fault: 'radio_not_transmitting', radioTx: 'off', txRisk: 'none' });
+      expect(faultMessage(notice)).toBe(message);
+      expect(faultMessage(notice)).not.toContain('radio_not_transmitting');
+      expect(keyBlockedReasons(topologyFixtures['1/single'], notice)).not.toContain('tx-fault');
+      withSurface(topologyFixtures['1/single'], notice, (s) => {
+        expect(s.reasons()).not.toContain('tx-fault');
+        expect(s.root().textContent).not.toContain(t('core.rxTx.blocked.fault'));
+      });
+    } finally {
+      setLocale(previous);
+    }
   });
 
   // The classification above is per-code, not a blanket amnesty: an

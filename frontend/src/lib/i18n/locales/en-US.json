@@ -247,6 +247,7 @@
   "core.toast.txAuthorityUnavailable": "Transmit control is unavailable. Reconnect and try again.",
   "core.toast.txControllerRefused": "The controller refused this transmission request.",
   "core.toast.txRadioRefused": "The radio refused to transmit.",
+  "core.toast.txRadioNotTransmitting": "The radio did not transmit on this frequency.",
   "core.toast.txTotExpired": "Transmit stopped: the time-out timer was reached.",
   "core.toast.txAudioDeviceLost": "Microphone disconnected — TX audio stopped",
   "core.toast.txAudioEncoderFailed": "TX audio encoder failed — the transmission ended early",

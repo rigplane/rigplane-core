@@ -247,6 +247,7 @@
   "core.toast.txAuthorityUnavailable": "Управление передачей недоступно. Подключитесь заново и повторите попытку.",
   "core.toast.txControllerRefused": "Контроллер отклонил запрос на передачу.",
   "core.toast.txRadioRefused": "Радио отказалось перейти на передачу.",
+  "core.toast.txRadioNotTransmitting": "Радио не перешло на передачу на этой частоте.",
   "core.toast.txTotExpired": "Передача остановлена: сработал таймер ограничения времени.",
   "core.toast.txAudioDeviceLost": "Микрофон отключён — TX-аудио остановлено",
   "core.toast.txAudioEncoderFailed": "Сбой кодировщика TX-аудио — передача прервана",
