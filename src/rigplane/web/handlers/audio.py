@@ -710,7 +710,7 @@ class AudioBroadcaster:
                         ws is not None
                         and previous_failure is not None
                         and self._rx_start_failure is previous_failure
-                        and previous_failure[2] == "audio_library_missing"
+                        and previous_failure[2].reason == "audio_library_missing"
                     ):
                         await self._notify_relay_start_failure(
                             AudioLibraryMissingError(), client=ws
