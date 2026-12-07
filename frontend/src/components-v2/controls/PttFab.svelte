@@ -73,9 +73,6 @@
     <span class="ptt-fab-tx">TX</span>
   {:else if mode === 'held' && claim === 'unconfirmed'}
     <span class="ptt-fab-tx">TX…</span>
-  {:else if mode === 'held' && claim === 'keying'}
-    <Mic size={28} />
-    <span class="ptt-fab-label">KEYING…</span>
   {:else if mode === 'held'}
     <Mic size={28} />
     <span class="ptt-fab-label">PTT</span>
