@@ -275,7 +275,7 @@
   "core.toast.txControllerRefused": "コントローラーが送信要求を拒否しました。",
   "core.toast.txRadioRefused": "無線機が送信を拒否しました。",
   "core.toast.txRadioNotTransmitting": "この周波数では無線機が送信しませんでした。",
-  "core.toast.txStateUnknown": "送信状態が不明です。無線機が応答しません。",
+  "core.toast.txStateUnknown": "TXの状態が不明です。無線機が応答しません。",
   "core.toast.txTotExpired": "送信が停止しました: タイムアウトタイマーが作動しました。",
   "core.toast.txAudioDeviceLost": "マイクが切断されました — TX オーディオを停止しました",
   "core.toast.txAudioEncoderFailed": "TX オーディオのエンコーダーが失敗しました — 送信を中断しました",

@@ -249,8 +249,8 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
 
   it.each([
     ['en-US', 'TX state unknown, radio not answering.'],
-    ['ru-RU', 'Состояние передачи неизвестно, радио не отвечает.'],
-    ['ja-JP', '送信状態が不明です。無線機が応答しません。'],
+    ['ru-RU', 'Состояние TX неизвестно, радио не отвечает.'],
+    ['ja-JP', 'TXの状態が不明です。無線機が応答しません。'],
   ] as const)('the unknown-TX-state notice reads as its sentence in %s — never as TX and never as a refusal', (locale, message) => {
     // Kill-mutation: drop the `tx_state_unknown` branch so the notice falls
     // through to the generic fault/refusal wording, or let it read as TX.

@@ -248,7 +248,7 @@
   "core.toast.txControllerRefused": "Контроллер отклонил запрос на передачу.",
   "core.toast.txRadioRefused": "Радио отказалось перейти на передачу.",
   "core.toast.txRadioNotTransmitting": "Радио не перешло на передачу на этой частоте.",
-  "core.toast.txStateUnknown": "Состояние передачи неизвестно, радио не отвечает.",
+  "core.toast.txStateUnknown": "Состояние TX неизвестно, радио не отвечает.",
   "core.toast.txTotExpired": "Передача остановлена: сработал таймер ограничения времени.",
   "core.toast.txAudioDeviceLost": "Микрофон отключён — TX-аудио остановлено",
   "core.toast.txAudioEncoderFailed": "Сбой кодировщика TX-аудио — передача прервана",
