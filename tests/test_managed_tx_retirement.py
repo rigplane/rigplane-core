@@ -41,7 +41,12 @@ class Path:
         assert is_current is None or is_current()
         parsed = parse_civ_frame(frame)
         if parsed.command == 0x1C and parsed.sub == 0:
-            self.events.append("on" if parsed.data == b"\x01" else "off")
+            # A PTT set is an unkey or a key; the data-less ``1C 00`` is the
+            # TX-state read a release confirms with (MOR-5293), not a write.
+            if parsed.data == b"\x01":
+                self.events.append("on")
+            elif parsed.data:
+                self.events.append("off")
         await asyncio.sleep(0)
 
     async def close(self):
@@ -119,15 +124,39 @@ async def assemble(
         radio._ensure_civ_runtime = lambda: None
         radio._civ_runtime._ensure_civ_runtime = lambda: None
 
+        # The fake radio answers at once: no settle window to wait out.
+        radio._PTT_READBACK_SETTLE_S = 0.0
+
         async def write(frame, wait_response=True, *, is_current=None, **kwargs):
             transport = radio._civ_transport
             assert transport is path
-            await transport.write_civ(frame, is_current=is_current)
-            return (
-                CivFrame(to_addr=0xE0, from_addr=radio._radio_addr, command=0xFB)
-                if wait_response
-                else None
-            )
+            # The real send path accounts every TX-state read in the PTT
+            # reply ledger (MOR-3818) and the receive pump pays it; the
+            # release confirms only on a reply the ledger credits to its
+            # own read, so the fake keeps the same books.
+            parsed = parse_civ_frame(frame)
+            ledger = radio._civ_runtime._ptt_reply_ledger
+            entry = radio._civ_runtime._note_ptt_dispatch(parsed, is_current)
+            try:
+                await transport.write_civ(frame, is_current=is_current)
+            finally:
+                ledger.note_written(entry)
+            if not wait_response:
+                return None
+            if parsed.command == 0x1C and parsed.sub == 0 and not parsed.data:
+                # MOR-5293: a release confirms on the TX-state read. The
+                # data-less ``1C 00`` is that read, and a radio answers it
+                # with its real PTT: RX (the unkey just written was honoured).
+                reply = CivFrame(
+                    to_addr=0xE0,
+                    from_addr=radio._radio_addr,
+                    command=0x1C,
+                    sub=0x00,
+                    data=b"\x00",
+                )
+                ledger.note_reply(reply)
+                return reply
+            return CivFrame(to_addr=0xE0, from_addr=radio._radio_addr, command=0xFB)
 
         radio._civ_runtime._execute_civ_raw = write
     composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")

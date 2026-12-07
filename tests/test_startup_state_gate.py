@@ -4229,7 +4229,7 @@ async def test_silent_link_serves_even_after_the_reconnect_reopens_the_port(
     # Phase A — the stand sequence through the real backend: silent link,
     # link-down fires, and the reconnect REOPENS the silent port.
     _pin_time_to_clock(monkeypatch, virtual_clock)
-    link = _FakeSerialCivLink()  # connect always succeeds; never answers
+    link = _FakeSerialCivLink(ptt_state_answer=None)  # never answers
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
         civ_link=link,
@@ -5599,7 +5599,9 @@ async def test_missing_serial_port_serves_not_connected_instead_of_exiting(
     from test_icom7610_serial_radio import _FakeSerialCivLink, _freq_response_frame
 
     device = str(tmp_path / "cu.usbserial-1420")
-    link = _FakeSerialCivLink(fail_connect=_port_missing_error(device))
+    link = _FakeSerialCivLink(
+        fail_connect=_port_missing_error(device), ptt_state_answer=None
+    )
     radio = _fast_retry_serial_radio(device, link)
 
     with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
@@ -5660,7 +5662,7 @@ async def test_present_but_silent_port_still_serves_not_answering(
 
     from test_icom7610_serial_radio import _FakeSerialCivLink
 
-    link = _FakeSerialCivLink()  # opens fine, answers no read
+    link = _FakeSerialCivLink(ptt_state_answer=None)  # opens fine, answers no read
     radio = _fast_retry_serial_radio("/dev/ttyUSB0", link)
     # The watchdog must not declare link-down on its own before the startup
     # assert on a loaded runner: that would abort startup for a reason this

@@ -1214,6 +1214,14 @@ class CivRuntime:
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
             ConnectionError(f"CI-V generation advanced: {reason}")
         )
+        # MOR-5293: a new session answers none of the old session's reads, so
+        # its replies must not pay their debts (see
+        # ``PttReplyLedger.note_session_boundary``). The replay cache stays:
+        # a UDP packet delivered twice does not expire with the session it
+        # was first seen in, and its duplicate must still be dropped until
+        # the packet's own lifetime ends, or it would pay a new session's
+        # read.
+        self._ptt_reply_ledger.note_session_boundary()
         self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
         if isinstance(session, ScopeSession):
@@ -2232,11 +2240,27 @@ class CivRuntime:
         record_response: Callable[[], None] | None = None,
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
+        stale = generation != self._host._civ_epoch
         if is_directed_ptt_reply(frame, self._host._radio_addr):
-            # Owed-reply accounting is generation-independent (a stale-generation
-            # answer still settles its debt); liveness below is not.
-            self._ptt_reply_ledger.note_reply(frame)
-        if generation != self._host._civ_epoch:
+            # Owed-reply accounting is generation-independent in that a late
+            # answer of a dropped session reaches the ledger too, but only
+            # as an orphan: it is owed nothing there since that session's
+            # boundary (MOR-5293), so it is classified before it can pay an
+            # entry of this session. Liveness below is not generation-
+            # independent.
+            if stale:
+                self._ptt_reply_ledger.note_orphan()
+            if stale or self._ptt_reply_ledger.note_reply(frame) is None:
+                # Nobody owes this reply. Its quarantine closes the ledger for
+                # PTT_REPLY_QUIESCENCE_S and refuses a release readback as
+                # ``not-quiescent`` meanwhile, so its cause is logged: one
+                # line, the reply's key only, no frame content.
+                logger.info(
+                    "civ.ptt_reply.orphan key=%s stale_generation=%s",
+                    request_key_from_frame(frame),
+                    stale,
+                )
+        if stale:
             return
         if frame.from_addr != self._host._radio_addr:
             return

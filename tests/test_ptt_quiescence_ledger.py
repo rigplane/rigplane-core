@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +20,7 @@ from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.icom7610.drivers.serial_session import SerialCivTransport
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.commands.commander import IcomCommander
 from rigplane.core.civ import (
     PTT_REPLY_QUIESCENCE_S,
     PttReplyLedger,
@@ -23,9 +28,27 @@ from rigplane.core.civ import (
     request_key_from_frame,
 )
 from rigplane.core.exceptions import CommandError, TimeoutError
+from rigplane.core.state_store import StateStore
 from rigplane.core.transport import IcomTransport
+from rigplane.core.tx_observation import ObservedPtt
+from rigplane.diagnostics.contributors.radio import RadioContributor
+from rigplane.diagnostics.contributors import radio as radio_reports
 from rigplane.runtime import _civ_rx
+from rigplane.runtime.managed_tx_authority import (
+    ATTEMPT_TIMEOUT_S,
+    RETRY_DELAY_S,
+    SHUTDOWN_RELEASE_ATTEMPTS,
+    ShutdownResult,
+)
+from rigplane.runtime.managed_tx_composition import ManagedTxComposition
+from rigplane.runtime.managed_tx_state import (
+    ActuationOperation,
+    ActuationResult,
+    EffectToken,
+)
 from rigplane.runtime.radio import CoreRadio, IcomRadio
+from rigplane.testing.timing import VirtualClock
+from rigplane.web.managed_tx_view import build_managed_tx_view
 
 from rigplane_testkit.serial import CivSerialFake
 
@@ -457,6 +480,10 @@ async def test_pump_replay_cache(radio, monkeypatch, variant):
 
 @pytest.mark.parametrize("stale", [False, True])
 async def test_reconnect_retains_debt_and_stale_generation_accounting(radio, stale):
+    # The ledger alone: the epoch attribute and the tracker generation are
+    # moved by hand here, below the runtime's own session boundary
+    # (``CivRuntime.advance_generation``), which voids the old session's
+    # debts -- see ``test_generation_advance_starts_a_new_ledger_session``.
     runtime = radio._civ_runtime
     a = runtime._ptt_reply_ledger.note_dispatch(_request())
     runtime._ptt_reply_ledger.note_written(a)
@@ -468,8 +495,12 @@ async def test_reconnect_retains_debt_and_stale_generation_accounting(radio, sta
     )
     radio._civ_request_tracker.mark_sent(0.0, futures=(waiter,))  # MOR-4384
     if stale:
+        # MOR-5293: a reply of the dropped generation is an orphan before it
+        # can pay any entry, so the debt stays owed for a reply this session
+        # owes one to (before: the stale answer settled it).
         await _inject(radio, generation=radio._civ_epoch - 1)
-        assert a.answered_by is not None and not waiter.done()
+        assert a.answered_by is None and not waiter.done()
+        assert runtime._ptt_reply_ledger.orphan_count == 1
     radio._civ_transport = ScriptedLanTransport()
     radio._civ_transport.queue_response(
         wrap_civ_in_udp(civ_transmit_state_reply("rx", 0x98))
@@ -496,6 +527,598 @@ async def test_waiter_completion_charged_to_another_entry(radio):
     assert await earlier is first
     await _inject(radio)
     assert (await reading).failure == "unverifiable-provenance"
+
+
+class _ScriptedWire:
+    """What the radio answers each frame of a release, queued as it is sent.
+
+    The unkey gets its FB unless ``answers`` says otherwise; the TX-state read
+    is answered only from ``answers`` (the fixture's transport is silent).
+    """
+
+    def __init__(self, radio, monkeypatch):
+        transport = radio._civ_transport
+        addr = radio._radio_addr
+        self.transport = transport
+        self.unkey = bytes(radio._commands.ptt_off(to_addr=addr))
+        self.key = bytes(radio._commands.ptt_on(to_addr=addr))
+        self.query = build_civ_frame(addr, CONTROLLER_ADDR, 0x1C, sub=0)
+        self.fb = build_civ_frame(CONTROLLER_ADDR, addr, 0xFB)
+        self.rx = civ_transmit_state_reply("rx", addr)
+        self.tx = civ_transmit_state_reply("tx_cat", addr)
+        self.answers = {self.unkey: [self.fb]}
+        self.seq = 100
+        original = transport.send_tracked
+
+        async def send_tracked(data, *, is_current=None):
+            await original(data, is_current=is_current)
+            for reply in self.answers.get(bytes(data)[0x15:], ()):
+                self.seq += 1
+                transport.queue_response(wrap_civ_in_udp(reply, seq=self.seq))
+
+        monkeypatch.setattr(transport, "send_tracked", send_tracked)
+        radio._commander = IcomCommander(radio._civ_runtime.execute_civ_raw)
+        radio._commander.start()
+
+    def sent(self, since=0):
+        """The CI-V frames on the wire, from the ``since``-th one."""
+        return self.transport.civ_wire()[since:]
+
+    def release_frames(self, since=0):
+        """The PTT writes and TX-state reads on the wire.
+
+        The aborts a full release sends beside them (the CW stop) are left
+        out.
+        """
+        return [
+            frame
+            for frame in self.sent(since)
+            if frame in (self.unkey, self.key, self.query)
+        ]
+
+
+#: One clock step: how far a wait goes past the event it waits for.
+_STEP_S = 0.003
+
+
+async def _settled(clock: VirtualClock, awaitable, *, step=_STEP_S, rounds=600):
+    """Await ``awaitable`` on a virtual clock, advancing it until it is done."""
+    pending = asyncio.ensure_future(awaitable)
+    for _ in range(rounds):
+        await clock.elapse(step)
+        if pending.done():
+            return pending.result()
+    pending.cancel()
+    await asyncio.gather(pending, return_exceptions=True)
+    raise AssertionError(f"still pending at virtual time {clock.now}")
+
+
+async def _release(radio, clock: VirtualClock | None = None):
+    """One release attempt, as the authority's effect lane would make it."""
+    actuation = radio.actuate(
+        EffectToken(7, 3, "ptt-ledger"),
+        ActuationOperation.FORCE_RECEIVE,
+        is_current=lambda: True,
+    )
+    if clock is None:
+        return await asyncio.wait_for(actuation, 2)
+    return await _settled(clock, actuation)
+
+
+def test_session_boundary_leaves_the_old_debt_unpaid_and_closed_until_expiry():
+    now = [0.0]
+    ledger = PttReplyLedger(clock=lambda: now[0], answer_window=2)
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    unwritten = ledger.note_dispatch(_request())
+    now[0] = 1.0
+    ledger.note_session_boundary()
+    assert ledger.owed_count == 0 and not ledger.eligible()
+    # Closed no shorter than the dropped debts' own expiry (1.0 + 4.0).
+    now[0] = 4.9
+    assert not ledger.eligible()
+    now[0] = 5.0
+    assert ledger.eligible()
+    # A late answer to the old session's read is an orphan, never a payment.
+    assert ledger.note_reply(_reply()) is None and lost.answered_by is None
+    assert ledger.orphan_count == 1 and not ledger.eligible()
+    assert unwritten.answered_by is None
+
+
+async def test_generation_advance_starts_a_new_ledger_session(radio, caplog):
+    """MOR-5293: one read lost with a dropped session must not leave every
+    later reply one read behind (the ledger then never turns quiescent)."""
+    caplog.set_level(logging.INFO, logger="rigplane.runtime._civ_rx")
+    runtime = radio._civ_runtime
+    ledger = runtime._ptt_reply_ledger
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    runtime._ptt_reply_packets[b"old-session-packet"] = 0.0
+    epoch = radio._civ_epoch
+    runtime.advance_generation("test")
+    assert radio._civ_epoch == epoch + 1
+    # The replay cache is not a debt: a duplicate packet outlives the session
+    # it was first seen in (test_the_replay_cache_outlives_the_session_boundary).
+    assert list(runtime._ptt_reply_packets) == [b"old-session-packet"]
+    assert ledger.owed_count == 0 and not ledger.eligible()
+    await _inject(radio)
+    assert lost.answered_by is None and ledger.orphan_count == 1
+    # The late answer is not dropped in silence: one line, the reply's key
+    # only, at INFO.
+    orphans = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("civ.ptt_reply.orphan")
+    ]
+    assert [record.levelno for record in orphans] == [logging.INFO]
+    assert [record.getMessage() for record in orphans] == [
+        "civ.ptt_reply.orphan key=%s stale_generation=False"
+        % request_key_from_frame(_reply())
+    ]
+    # The new session's reads pay their own entries.
+    first = ledger.note_dispatch(_request())
+    ledger.note_written(first)
+    assert ledger.note_reply(_reply()) is first
+    second = ledger.note_dispatch(_request())
+    ledger.note_written(second)
+    assert ledger.note_reply(_reply()) is second
+    assert ledger.owed_count == 0
+
+
+@pytest.mark.parametrize(
+    ("moment", "tx_state_read", "expected"),
+    [
+        ("before-unkey", True, ActuationResult.UNCERTAIN),
+        ("in-ack-window", True, ActuationResult.UNCERTAIN),
+        ("in-read-window", True, ActuationResult.UNCERTAIN),
+        ("before-unkey", False, ActuationResult.ACCEPTED),
+        ("in-ack-window", False, ActuationResult.ACCEPTED),
+    ],
+)
+async def test_a_late_answer_of_a_dropped_session_never_cancels_or_replaces_the_unkey(
+    radio, monkeypatch, caplog, moment, tx_state_read, expected
+):
+    """MOR-5293: a read lost with a dropped session is answered late.
+
+    The answer is owed nothing on the new session: it is an orphan, logged
+    and quarantined. Whatever that does to the readback, it neither cancels
+    the current session's unkey nor replaces it or its own answer: the unkey
+    goes out once, unchanged, and its FB is the unkey's.
+    """
+    caplog.set_level(logging.INFO, logger="rigplane.runtime._civ_rx")
+    runtime = radio._civ_runtime
+    now = [0.0]
+    runtime._ptt_ledger = ledger = PttReplyLedger(
+        clock=lambda: now[0], answer_window=radio._civ_get_timeout
+    )
+    if not tx_state_read:
+        radio._profile = replace(
+            radio._profile,
+            command_names=radio._profile.command_names - {"get_transceiver_status"},
+        )
+    wire = _ScriptedWire(radio, monkeypatch)
+    transport, unkey, query = wire.transport, wire.unkey, wire.query
+    late, rx, fb, answers = wire.tx, wire.rx, wire.fb, wire.answers
+
+    async def release() -> ActuationResult:
+        return await _release(radio)
+
+    # The old session: one TX-state read on the wire, never answered.
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    old_epoch = radio._civ_epoch
+    runtime.advance_generation("test")
+    assert ledger.owed_count == 0 and not ledger.eligible()
+    if moment == "before-unkey":
+        # The old receive pump routes one last frame after the boundary,
+        # before the new session's own pump is up.
+        await _inject(radio, "tx_cat", generation=old_epoch)
+    # The new session's receive pump, on the new generation.
+    runtime.start_pump()
+    sent = len(transport.sent_packets)
+
+    if moment == "in-ack-window":
+        # The answer reaches the wire while the unkey waits for its FB.
+        answers[unkey] = [late, fb]
+    elif moment == "in-read-window":
+        # Later than the dropped read's whole lifetime: the new session's
+        # own readback is on the wire by then.
+        now[0] = ledger.lifetime
+        assert ledger.eligible()
+        answers[query] = [late]
+
+    assert await release() is expected
+    # The unkey went out exactly once and unchanged; a refused readback sends
+    # nothing. The late answer settled no ACK waiter: the unkey's FB is its own.
+    assert transport.civ_wire()[sent:] == [unkey] + (
+        [query] if moment == "in-read-window" else []
+    )
+    assert radio._civ_request_tracker.snapshot_stats()["ack_orphans"] == 0
+    assert lost.answered_by is None
+    orphans = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("civ.ptt_reply.orphan")
+    ]
+    if moment == "in-read-window":
+        # Beyond the quarantine the late answer pays the readback's own entry
+        # and reads TX: unconfirmed, never accepted on it.
+        assert orphans == [] and ledger.orphan_count == 0
+    else:
+        # Not dropped in silence: one INFO line, the reply's key only.
+        assert len(orphans) == 1
+        assert [record.levelno for record in orphans] == [logging.INFO]
+        assert orphans[0].getMessage() == (
+            "civ.ptt_reply.orphan key=%s stale_generation=%s"
+            % (request_key_from_frame(parse_civ_frame(late)), moment == "before-unkey")
+        )
+        assert ledger.orphan_count == 1 and not ledger.eligible()
+
+    # Past every quarantine the next attempt confirms RX as usual: the radio
+    # now answers the readback itself, and nothing else arrives.
+    now[0] += ledger.lifetime
+    assert ledger.eligible()
+    answers.clear()
+    answers[unkey] = [fb]
+    if tx_state_read:
+        answers[query] = [rx]
+    sent = len(transport.sent_packets)
+    assert await release() is ActuationResult.ACCEPTED
+    assert transport.civ_wire()[sent:] == ([unkey, query] if tx_state_read else [unkey])
+
+
+@pytest.mark.timeout(10)
+async def test_an_early_orphan_does_not_shorten_the_quarantine(virtual_clock):
+    """MOR-5293 P0-A: an orphan used to overwrite the quarantine deadline.
+
+    A session boundary closes the ledger until each debt it dropped would
+    have expired. An orphan arriving before that has a shorter quarantine of
+    its own and used to move the deadline back, so a release readback could
+    start early.
+    """
+    ledger = PttReplyLedger(clock=virtual_clock, answer_window=2)
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    start = virtual_clock.now
+    await virtual_clock.elapse(1.0)
+    ledger.note_session_boundary()
+    assert ledger.quarantine_until == start + 4.0
+    await virtual_clock.elapse(0.5)
+    assert ledger.note_reply(_reply()) is None and lost.answered_by is None
+    assert ledger.quarantine_until == start + 4.0
+    await virtual_clock.elapse(2.4)
+    assert not ledger.eligible()
+    await virtual_clock.elapse(0.2)
+    assert ledger.eligible()
+    # A plain orphan still quarantines for its own quiescence, no longer.
+    assert ledger.note_reply(_reply()) is None
+    assert ledger.quarantine_until == virtual_clock.now + PTT_REPLY_QUIESCENCE_S
+
+
+@pytest.mark.timeout(20)
+async def test_an_early_orphan_does_not_let_the_release_read_start_early(
+    radio, monkeypatch, virtual_clock
+):
+    """MOR-5293 P0-A, on the release path.
+
+    A session is replaced while its read is unanswered. The old session then
+    answers late (an orphan) and still owes a stale RX answer. The orphan
+    used to shorten the quarantine, so the release readback went out before
+    the dropped read had expired, and the stale RX answer accepted the
+    release while the radio was keyed.
+    """
+    clock = virtual_clock
+    runtime = radio._civ_runtime
+    runtime._ptt_ledger = ledger = PttReplyLedger(clock=clock, answer_window=2)
+    wire = _ScriptedWire(radio, monkeypatch)
+    # The old session: one TX-state read on the wire, never answered.
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    start = clock.now
+    await clock.elapse(1.0)
+    runtime.advance_generation("test")
+    runtime.start_pump()
+    assert ledger.quarantine_until == start + 4.0
+    # The release is refused as not-quiescent: the unkey goes out, no read.
+    assert await _release(radio, clock) is ActuationResult.UNCERTAIN
+    assert wire.sent() == [wire.unkey]
+    # An early orphan: a late answer to the dropped read.
+    await clock.elapse(0.5)
+    await _inject(radio, "tx_cat")
+    assert ledger.quarantine_until == start + 4.0 and ledger.orphan_count == 1
+    # What the old session still owes is a stale RX answer; the radio is keyed.
+    wire.answers[wire.query] = [wire.rx]
+    await clock.elapse(2.4)
+    assert await _release(radio, clock) is ActuationResult.UNCERTAIN
+    assert wire.sent() == [wire.unkey] * 2
+    # Past the quarantine the read goes out and verifies against what the
+    # radio answers now: TX, unconfirmed; RX, accepted.
+    wire.answers[wire.query] = [wire.tx]
+    await clock.elapse(0.2)
+    assert await _release(radio, clock) is ActuationResult.UNCERTAIN
+    assert wire.sent() == [wire.unkey] * 3 + [wire.query]
+    wire.answers[wire.query] = [wire.rx]
+    assert await _release(radio, clock) is ActuationResult.ACCEPTED
+    assert wire.sent() == [wire.unkey] * 3 + [wire.query, wire.unkey, wire.query]
+
+
+@pytest.mark.timeout(10)
+async def test_the_replay_cache_outlives_the_session_boundary(
+    radio, monkeypatch, virtual_clock
+):
+    """MOR-5293 P0-B: ``advance_generation`` used to clear the packet cache.
+
+    A UDP packet the radio sends twice is routed once, then remembered until
+    its own lifetime ends. Clearing that at a session change let the delayed
+    duplicate through on the new session, where it could pay a read owed
+    there.
+    """
+    clock = virtual_clock
+    runtime = radio._civ_runtime
+    monkeypatch.setattr(_civ_rx, "time", SimpleNamespace(monotonic=clock))
+    runtime._ptt_ledger = ledger = PttReplyLedger(clock=clock, answer_window=2)
+    delivered = []
+    monkeypatch.setattr(runtime, "deliver_raw_civ", delivered.append)
+    reply = civ_transmit_state_reply("rx", 0x98)
+    packet = wrap_civ_in_udp(reply, seq=0)
+
+    async def receive():
+        radio._civ_transport.queue_response(packet)
+        await clock.elapse(0)
+
+    runtime.start_pump()
+    await receive()
+    assert delivered == [reply] and len(runtime._ptt_reply_packets) == 1
+    assert ledger.orphan_count == 1  # routed once: nobody owed it
+    # The session is replaced while the packet is still within its lifetime.
+    await clock.elapse(1.0)
+    radio._civ_rx_task.cancel()
+    await asyncio.gather(radio._civ_rx_task, return_exceptions=True)
+    runtime.advance_generation("test")
+    fresh = ledger.note_dispatch(_request())
+    ledger.note_written(fresh)
+    runtime.start_pump()
+    # The delayed duplicate: dropped again, it pays nothing.
+    await receive()
+    assert fresh.answered_by is None and ledger.orphan_count == 1
+    assert delivered == [reply]
+    # Once the duplicate's own lifetime has passed, the same bytes are a new
+    # reply and pay the read owed now.
+    await clock.elapse(3.001)
+    await receive()
+    assert fresh.answered_by == parse_civ_frame(reply)
+    assert delivered == [reply, reply]
+
+
+async def _by(clock, condition, *, step=0.002, rounds=600):
+    """Advance a virtual clock until ``condition()`` holds."""
+    for _ in range(rounds):
+        if condition():
+            return
+        await clock.elapse(step)
+    raise AssertionError(f"not reached by virtual time {clock.now}")
+
+
+@pytest.mark.parametrize("stale_answer", ["rx", "tx_cat"])
+@pytest.mark.timeout(20)
+async def test_a_stale_generation_reply_pays_no_entry_of_the_new_session(
+    radio, monkeypatch, caplog, virtual_clock, stale_answer
+):
+    """MOR-5293 Q4: a reply of the dropped session is an orphan first.
+
+    Owed-reply accounting used to run before the generation check, so a
+    stale-generation reply arriving while the new session owed a read took
+    that read's answer's place: the ledger then turned quiescent with the
+    read still unanswered, and every later reply was one read behind.
+    """
+    caplog.set_level(logging.INFO, logger="rigplane.runtime._civ_rx")
+    clock = virtual_clock
+    runtime = radio._civ_runtime
+    runtime._ptt_ledger = ledger = PttReplyLedger(
+        clock=clock, answer_window=radio._civ_get_timeout
+    )
+    wire = _ScriptedWire(radio, monkeypatch)
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    old_epoch = radio._civ_epoch
+    runtime.advance_generation("test")
+    assert ledger.owed_count == 0 and not ledger.eligible()
+    # Past the dropped read's whole lifetime the new session may read again.
+    await clock.elapse(ledger.lifetime + 0.01)
+    assert ledger.eligible()
+    runtime.start_pump()
+    # The new session's release: the unkey on the wire, its readback owed and
+    # never answered by the radio.
+    wire.answers[wire.query] = []
+    actuation = asyncio.ensure_future(
+        radio.actuate(
+            EffectToken(7, 3, "ptt-ledger"),
+            ActuationOperation.FORCE_RECEIVE,
+            is_current=lambda: True,
+        )
+    )
+    await _by(clock, lambda: wire.sent()[-1:] == [wire.query])
+    (owed,) = ledger._owed
+    assert owed is not lost
+    # The old receive pump routes one last frame: the dropped read's answer.
+    stale = parse_civ_frame(civ_transmit_state_reply(stale_answer, radio._radio_addr))
+    await runtime._route_civ_frame(stale, generation=old_epoch)
+    assert ledger.owed_count == 1 and owed.answered_by is None
+    assert not ledger.eligible()
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("civ.ptt_reply.orphan")
+    ] == [
+        "civ.ptt_reply.orphan key=%s stale_generation=True"
+        % request_key_from_frame(stale)
+    ]
+    # Nothing answers the readback: the release is unconfirmed, never
+    # accepted on the stale reply, and the unkey was neither cancelled nor
+    # replaced.
+    assert await _settled(clock, actuation) is ActuationResult.UNCERTAIN
+    assert wire.sent() == [wire.unkey, wire.query]
+    assert radio._civ_request_tracker.snapshot_stats()["ack_orphans"] == 0
+    assert ledger.owed_count == 1 and owed.answered_by is None
+
+
+#: The retry delay of the authorities built here. Not a multiple of the
+#: receive pump's 0.2 s ``receive_packet`` timeout nor of the clock steps
+#: below: a retry deadline that another timer lands within 1 ns of is fired
+#: by the loop a hair before the authority's clock reaches it, and the
+#: scheduler, finding nothing due, re-arms zero-length timers until the clock
+#: moves, which a frozen virtual clock never does. Real clocks move on.
+_RETRY_S = RETRY_DELAY_S / 2
+
+
+async def _owed_release(clock, authority):
+    """A release the radio never verifies: owed, with its retry armed.
+
+    Returns the virtual time its attempt settled at, to one clock step.
+    """
+    submission = await authority.submit_force_off()
+    assert await _settled(clock, submission.wait_settlement()) is not None
+    state = authority.snapshot_nowait().state
+    assert state.release_required and state.pending_effect is None
+    assert authority._retry_due is not None
+    return clock.now
+
+
+async def _noop(generation):
+    return None
+
+
+async def _close_authority(authority, clock):
+    state = authority.snapshot_nowait().state
+    if state.release_required or state.pending_effect is not None:
+        termination = asyncio.Event()
+        termination.set()
+        # The shutdown's own bound: ``SHUTDOWN_RELEASE_ATTEMPTS`` release
+        # attempts, each up to ``ATTEMPT_TIMEOUT_S`` and a retry delay.
+        await _settled(
+            clock,
+            authority.shutdown(retire_provider=_noop, termination=termination),
+            step=0.03,
+            rounds=int(
+                SHUTDOWN_RELEASE_ATTEMPTS * (ATTEMPT_TIMEOUT_S + _RETRY_S) / 0.03
+            )
+            + 3,
+        )
+    else:
+        await authority.close()
+
+
+def _managed_radio(radio, tmp_path, clock, monkeypatch):
+    """A radio under its production managed-TX composition, on the virtual clock.
+
+    Installed the way :func:`install_managed_tx_composition` installs it on
+    a backend without its own installer. Icom's own installer runs only
+    before a connect, and these radios already read as connected.
+    """
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    monkeypatch.setattr(radio, "_managed_tx_composition", composition, raising=False)
+    monkeypatch.setattr(
+        radio, "_local_tx_work", composition.local_tx_work_runner, raising=False
+    )
+    authority = composition.authority
+    for owner, name, value in (
+        (authority, "_clock", clock),
+        (authority, "_retry_delay", _RETRY_S),
+        (authority._wakeup, "_clock", clock),
+        (authority._lane, "_clock", clock),
+    ):
+        monkeypatch.setattr(owner, name, value)
+    return authority
+
+
+async def _icom_rig(radio, monkeypatch, tmp_path, clock):
+    """An Icom radio on a scripted wire, under a managed composition."""
+    authority = _managed_radio(radio, tmp_path, clock, monkeypatch)
+    runtime = radio._civ_runtime
+    runtime._ptt_ledger = PttReplyLedger(
+        clock=clock, answer_window=radio._civ_get_timeout
+    )
+    wire = _ScriptedWire(radio, monkeypatch)
+    runtime.start_pump()
+    await authority.provider_available(1)
+    return wire, authority
+
+
+@pytest.mark.timeout(30)
+async def test_shutdown_stops_retrying_an_unverified_release_and_reports_it(
+    radio, monkeypatch, tmp_path, caplog, virtual_clock
+):
+    """MOR-5293 Q3: a shutdown never waits forever on an unverified release.
+
+    The retries used to re-arm for as long as the debt stayed, and the
+    shutdown waited for a clean release or for its caller's termination
+    event. A readback that never verifies and a caller that never terminates
+    hung the shutdown. The shutdown now makes ``SHUTDOWN_RELEASE_ATTEMPTS``
+    attempts, reports once that the release was not verified and proceeds;
+    the state keeps the debt, so nothing reads the radio as receiving.
+    """
+    caplog.set_level(logging.INFO, logger="rigplane.runtime.managed_tx_authority")
+    clock = virtual_clock
+    runtime = radio._civ_runtime
+    runtime._ptt_ledger = PttReplyLedger(
+        clock=clock, answer_window=radio._civ_get_timeout
+    )
+    wire = _ScriptedWire(radio, monkeypatch)
+    wire.answers[wire.query] = [wire.rx]  # the connect-time read: receiving
+    runtime.start_pump()
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    radio._managed_tx_composition = composition
+    authority = composition.authority
+    monkeypatch.setattr(authority, "_clock", clock)
+    monkeypatch.setattr(authority._wakeup, "_clock", clock)
+    monkeypatch.setattr(authority, "_retry_delay", _RETRY_S)
+    store = StateStore()
+    store.begin_provider_generation()
+    await composition.transport_ready(radio._civ_transport)
+    await _settled(clock, composition.bind_state_store(store))
+    assert authority.snapshot_nowait().provider_generation == 1
+    # From here the radio reads TX: nothing verifies the release.
+    wire.answers[wire.query] = [wire.tx]
+    submission = await authority.submit_force_off()
+    assert await _settled(clock, submission.wait_settlement()) is not None
+    assert authority.snapshot_nowait().state.release_required
+    # A caller that never sets its termination event.
+    start, before = clock.now, len(wire.sent())
+    shutdown = asyncio.ensure_future(composition.shutdown(asyncio.Event()))
+    bound = SHUTDOWN_RELEASE_ATTEMPTS * (ATTEMPT_TIMEOUT_S + RETRY_DELAY_S)
+    result = await _settled(clock, shutdown, step=0.03, rounds=int(bound / 0.03) + 2)
+    assert result is ShutdownResult.TERMINATED
+    assert clock.now - start < bound
+    # One unkey per attempt, and never a key.
+    assert wire.sent(before).count(wire.unkey) == SHUTDOWN_RELEASE_ATTEMPTS
+    assert wire.key not in wire.sent(before)
+    # Reported once; the radio is not assumed to be receiving.
+    state = authority.snapshot_nowait().state
+    assert state.release_required and state.pending_effect is None
+    assert state.last_error == "unkey unconfirmed; the radio may still be transmitting"
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "rigplane.runtime.managed_tx_authority"
+        and record.levelno == logging.WARNING
+        and "shutdown" in record.getMessage()
+    ] == [
+        "managed_tx.shutdown_unkey: release not verified after 3 attempts; "
+        "the radio may still be transmitting"
+    ]
+    view = build_managed_tx_view(
+        authority.snapshot_nowait(),
+        ObservedPtt.UNKNOWN,
+        sampled_at=datetime.now(UTC),
+    )
+    assert view["managedTransmit"]["releaseRequired"] is True
+    assert view["managedTransmit"]["lastError"] == state.last_error
+    # The support report says the same.
+    RadioContributor().contribute(SimpleNamespace(radio=radio), tmp_path)
+    report = json.loads((tmp_path / "radio.json").read_text())
+    managed = radio_reports.parse_managed_transmit_report(report["managed_transmit"])
+    assert managed["release_required"] is True
+    assert managed["last_error"] == state.last_error
 
 
 @pytest.mark.parametrize("ending", ["written", "cancel", "refuse"])

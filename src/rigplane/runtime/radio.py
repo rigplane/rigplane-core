@@ -4699,30 +4699,69 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             reply = None
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
-        if acknowledged is None or (
+        ambiguous = (
             unclaimed is not None and unclaimed >= started - self._civ_get_timeout
+        )
+        if acknowledged is False and not ambiguous:
+            return ActuationResult.REJECTED
+        if not self._profile.supports_command("get_transceiver_status"):
+            return (
+                ActuationResult.ACCEPTED
+                if acknowledged is True and not ambiguous
+                else ActuationResult.UNCERTAIN
+            )
+        if await self._confirm_release_by_readback(is_current):
+            return ActuationResult.ACCEPTED
+        return ActuationResult.UNCERTAIN
+
+    async def _confirm_release_by_readback(
+        self, is_current: "Callable[[], bool]"
+    ) -> bool:
+        """Whether the radio verified RX after the unkey just written (MOR-5293).
+
+        One read per attempt: the authority owns the attempt bound and retries
+        an unverified release after ``RETRY_DELAY_S``, and an attempt that
+        waits inside here outlives that bound. The read goes out on the path
+        that took the unkey: a deliberate retirement (MOR-4936) releases after
+        the connection state is already torn down, and a release the radio
+        answers there must still confirm. Every unverified outcome is reported
+        at WARNING with the read's failure tag; the caller settles the release
+        UNCERTAIN, never ACCEPTED.
+        """
+        try:
+            reading = await self.read_transmit_state(
+                priority=Priority.FORCE_RELEASE,
+                is_current=is_current,
+                on_retiring_path=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "PTT release readback failed, the unkey is unconfirmed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return False
+        if (
+            reading.verified_readback
+            and reading.value is False
+            and reading.failure is None
         ):
-            if self._profile.supports_command("get_transceiver_status"):
-                try:
-                    reading = await self.read_transmit_state(
-                        priority=Priority.FORCE_RELEASE, is_current=is_current
-                    )
-                    if (
-                        reading.verified_readback
-                        and reading.value is False
-                        and reading.failure is None
-                    ):
-                        return ActuationResult.ACCEPTED
-                except Exception as exc:
-                    logger.debug("PTT release readback failed: %s", type(exc).__name__)
-            return ActuationResult.UNCERTAIN
-        return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
+            return True
+        logger.warning(
+            "PTT release readback did not verify RX, the unkey is unconfirmed: "
+            "failure=%s value=%r verified_readback=%r",
+            reading.failure,
+            reading.value,
+            reading.verified_readback,
+        )
+        return False
 
     async def read_transmit_state(
         self,
         *,
         priority: Priority = Priority.NORMAL,
         is_current: Callable[[], bool] | None = None,
+        on_retiring_path: bool = False,
     ) -> TxStateReading:
         """One solicited CI-V transmit-state observation.
 
@@ -4730,8 +4769,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         only a matching PTT observation supplies a value. Icom provides no
         keying attribution. Wire-level failures return a ``failure`` tag;
         connection preconditions still raise.
+
+        ``on_retiring_path`` reads on the transport that already took a
+        release write (MOR-4936): there the connection state may already be
+        torn down, so the transport, the CI-V epoch and ``is_current`` are
+        the session proof instead of the CONNECTED flag.
         """
-        self._check_connected()
+        if not on_retiring_path:
+            self._check_connected()
         ledger = self._civ_runtime._ptt_reply_ledger
         runtime, epoch, transport = (
             self._civ_runtime,
@@ -4780,7 +4825,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         self._civ_runtime is not runtime
                         or self._civ_epoch != epoch
                         or self._civ_transport is not transport
-                        or not self._connected
+                        or not (on_retiring_path or self._connected)
                         or not context()
                     ):
                         return TxStateReading(value=None, failure="read-error")
