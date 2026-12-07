@@ -11,23 +11,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.2rc1]
+
+First release candidate of 3.6.2: the 3.6.1 release plus the approved main source at 158ce2f0fb.
+
+### Added
+
+- Floating extension panels (Assistant, CW) can be resized with the mouse by the right edge, the bottom edge or the bottom-right corner. The size is kept with the panel position and clamped to the usable minimum and the window, and a panel opens roomier on first use. Touch and narrow layouts are unchanged. (MOR-5354)
+- `/api/v1/info` `audioReceive.failure` of an RX-start failure gains an additive `detail` object: `reason`, the internal reason behind the category (the shared USB pairing rule's own refusal, the device selection or the stream open behind it, or `unclassified`), and `candidates`, what the OS lists for the radio reduced to direction, host API, whether it sits near the radio and a closed name class — no device id, name or path. `candidates` is `null` when no list was taken and `[]` when a list was taken and is empty. The existing fields are unchanged, and so is the `/api/v1/audio` error frame. (MOR-5389)
+
+### Fixed
+
+- Xiegu G7250: selecting VFO B on the radio no longer leaves the VFO A frequency shown as current. The absolute VFO A and VFO B frequencies are read beside the selected one instead of overwriting it, so the selected readout always follows the radio. They appear as separate A and B rows as each one answers, and the selected VFO is marked. A frequency write goes to the selected VFO instead of always to VFO A. (MOR-5291, MOR-5382, MOR-5388)
+- The Xiegu G7250's CI-V 0x25/0x26 selectors are now transport-scoped profile data (`[vfo].readback_by_transport`): over LAN they address VFO A/B as before (MOR-5291), over USB serial they address the selected/unselected VFO, so a tune after selecting VFO B over USB writes `25 00` (the selected VFO, as in v3.6.1) instead of retuning VFO A and failing the readback; the A/B rows are likewise no longer labelled from selected/unselected answers on USB. Each link polls, and web startup waits for, only the VFO readings that link can read (A/B over LAN, the unselected VFO over USB), so neither startup waits 10 s for reads that cannot be answered. Over USB the TX target is served as `unsupported`, as before, because the G7250 profile declares no split read. Only the G7250 declares the new key; every other profile keeps its `[vfo].readback` on every transport. (MOR-5463)
+- The band table no longer refuses ATU TUNE or the CW break-in setting. The transmit ranges in a radio profile are a static, hand-written table with no region, so a wrong table read `TX HERE: denied` on legal frequencies (a Yaesu FTX-1 in the USA: 75 m phone above 3.800 MHz, 40 m phone above 7.200 MHz, four of the five 60 m channels, 70 cm below 430 MHz) and refused those two actions there. The app does not limit transmit; only the radio does. The `TX HERE` row and the band-picker caption now state where the frequency sits against the ranges listed for the radio model (the mobile PTT button looks and reads the same at every frequency), and a radio model that lists no ranges states no verdict at all. An unobserved TX target on a radio that does report one still blocks TUNE and the key hint as before. (MOR-5396)
+- The transmit ranges of the radio profiles now cover the legal US and Region 1 amateur segments (80 m, 40 m, 60 m, 70 cm on the FTX-1 and FT-991A), and the Xiegu G7250, TX-500, X6100 and X6200 gain their missing 60 m row. (MOR-5396)
+- The web UI says what to do for every reason an RX audio stream fails to start, not only when another program holds the radio's audio device. An open that ran out of its time bound, a refused audio format and a radio that is not answering each get their own advice. A failure Core has no category for names its internal reason (the new `detail.reason`) and follows it: a saved device choice that no longer resolves asks to choose the device again, a missing device asks to choose it on the station computer, and anything else asks for a support report. An unknown category or reason gets that same advice instead of the generic line. (MOR-5389)
+- The TX chrome follows the radio's readback, not the key command. A bare `TX` lights only once the readback says the radio transmits; while the accepted key is still waiting for that answer the button and badge read as keying (`MIC…`/`KEYING…`, blank badge with the `keying` session line), never `TX`. A radio whose profile declares no TX-state observation (X6100, TX-500: the new loader-derived `tx_readback` capability tag, carried as `managedTransmit.txReadback`) renders the held key as `TX (not confirmed by the radio)`. A key the readback never answers — neither clearly receive nor clearly transmit about a second after the key — records the notice-only `tx_state_unknown` (`TX state unknown, radio not answering`), the same class as the accepted-but-silent notice: it never unkeys, refuses or blocks anything, survives the release for the support report, and the next accepted key clears it. A still-owed release keeps the previous hollow TX. A radio that reports TX but puts out no power still shows TX. (MOR-5433)
+- Sending CW now reports the real reason when the controller refuses and a typed failure when the send fails, instead of a generic error. (MOR-5402)
+- The radio's scope settings are kept across a short gap in web viewers (a page reload, a layout swap or a brief reconnect): they are restored 5 s after the last viewer leaves instead of at once, so the span you just chose is no longer rewritten. (MOR-5420)
+
+## [3.6.1] — 2026-12-05
+
+### Fixed
+
+- The main spectrum passband overlay now draws on radios whose filter width is readable but not settable (Xiegu G7250; the same shape as the X6200). The overlay used to require the write-side `filter_width` capability plus `if_shift` or `pbt`; it now gates on a new loader-derived `filter_width_readback` capability tag (present exactly when the profile declares `get_filter_width` and a `[filters.width]` table — never hand-listed, like `filter_width_radio_default`) and treats the passband shift as the known zero for a radio with neither `if_shift` nor `pbt` (it cannot displace the band). Every read-side width surface (overlay, spectrum authority, the width row) moved to the readback tag; every write path (`set_filter_width`, the width slider) stays on `filter_width`. (MOR-5172)
+### Known limitations
+
+- Xiegu G7250: after you select VFO B on the radio, RigPlane may still show the VFO A frequency as current. (MOR-5291)
+
+## [3.6.0] — 2026-12-03
+
+Third release candidate of 3.6.0: the code of `v3.6.0rc2` plus one startup fix.
+
+### Fixed
+
+- The first capabilities request after start no longer freezes the server for several seconds: the WebRTC libraries are imported at startup, before any listener opens. A transmit request sent during that freeze could be executed after its client had given up. (MOR-5294)
+
+## [3.6.0rc2] — 2026-12-03
+
+Second release candidate of 3.6.0: the code of `v3.6.0rc1` plus two LAN RX playout fixes cherry-picked from main (#5076 at 2f6ea6bbfb, #5089 at 5518c1de75).
+
+### Fixed
+
+- LAN audio receive keeps delivering after packet loss and reordering instead of going silent while the radio keeps sending. (MOR-5193, #5076)
+- After a loss longer than the receive window parks RX playout, paced live packets re-anchor it instead of being rejected, so audio resumes without waiting for a stream reopen. (MOR-5193, #5089)
+
+## [3.6.0rc1] — 2026-12-02
+
+First release candidate of 3.6.0, cut on release/3.6.x from main at 45187c1dd4.
+
 ### Added
 
 - `GET /api/v1/scope/summary` reports a compact numeric summary of fresh scope frames, with
   frequency coverage, a noise floor, and relative signal peaks. (MOR-5104)
 
 - `GET /api/v1/capabilities` publishes `powerOnByCommand` (`"from_standby"` or `"unsupported"`) for the active connection's transport and `powerOnByCommandByTransport` (`serial`, `lan`): whether a power-on command turns the radio back on, from the new profile key `[power].power_on_by_command`. `from_standby` means only from standby, with the radio still powered and its USB serial port or LAN server still up; on the IC-7610 and IC-9700 power-on by command, over USB as well as LAN, also needs "Power OFF Setting (for Remote Control)" = Standby. IC-7610, IC-905 and IC-9700 report `from_standby` on serial and LAN (from Icom documentation, not bench-proven); IC-705, IC-7300, IC-7300MK2 and every non-Icom profile report `unsupported`. The IC-7300 evidence is mixed: two bench power cycles by command over USB passed, but after a later power-off by command Windows lost USB enumeration of the radio (code 43, "Device Descriptor Request Failed") until the cable was replugged, so power-on by command is not reliable over USB and stays `unsupported`. Unlike `powerOnCommand` (the command exists), this says whether it works. Clients must treat a value they do not know as `unsupported`. (MOR-5021)
-
-- `/api/v1/info` `audioReceive.failure` of an RX-start failure gains an additive `detail` object: `reason`, the internal reason behind the category (the shared USB pairing rule's own refusal, the device selection or the stream open behind it, or `unclassified`), and `candidates`, what the OS lists for the radio reduced to direction, host API, whether it sits near the radio and a closed name class — no device id, name or path. `candidates` is `null` when no list was taken and `[]` when a list was taken and is empty. The existing fields are unchanged, and so is the `/api/v1/audio` error frame. (MOR-5389)
-
-### Fixed
-
-- The Xiegu G7250's CI-V 0x25/0x26 selectors are now transport-scoped profile data (`[vfo].readback_by_transport`): over LAN they address VFO A/B as before (MOR-5291), over USB serial they address the selected/unselected VFO, so a tune after selecting VFO B over USB writes `25 00` (the selected VFO, as in v3.6.1) instead of retuning VFO A and failing the readback; the A/B rows are likewise no longer labelled from selected/unselected answers on USB. Each link polls, and web startup waits for, only the VFO readings that link can read (A/B over LAN, the unselected VFO over USB), so neither startup waits 10 s for reads that cannot be answered. Over USB the TX target is served as `unsupported`, as before, because the G7250 profile declares no split read. Only the G7250 declares the new key; every other profile keeps its `[vfo].readback` on every transport. (MOR-5463)
-- The main spectrum passband overlay now draws on radios whose filter width is readable but not settable (Xiegu G7250; the same shape as the X6200). The overlay used to require the write-side `filter_width` capability plus `if_shift` or `pbt`; it now gates on a new loader-derived `filter_width_readback` capability tag (present exactly when the profile declares `get_filter_width` and a `[filters.width]` table — never hand-listed, like `filter_width_radio_default`) and treats the passband shift as the known zero for a radio with neither `if_shift` nor `pbt` (it cannot displace the band). Every read-side width surface (overlay, spectrum authority, the width row) moved to the readback tag; every write path (`set_filter_width`, the width slider) stays on `filter_width`. (MOR-5172)
-
-- The band table no longer refuses ATU TUNE or the CW break-in setting. The transmit ranges in a radio profile are a static, hand-written table with no region, so a wrong table read `TX HERE: denied` on legal frequencies (a Yaesu FTX-1 in the USA: 75 m phone above 3.800 MHz, 40 m phone above 7.200 MHz, four of the five 60 m channels, 70 cm below 430 MHz) and refused those two actions there. The app does not limit transmit; only the radio does. The `TX HERE` row and the band-picker caption now state where the frequency sits against the ranges listed for the radio model (the mobile PTT button looks and reads the same at every frequency), and a radio model that lists no ranges states no verdict at all. An unobserved TX target on a radio that does report one still blocks TUNE and the key hint as before. (MOR-5396)
-- The web UI says what to do for every reason an RX audio stream fails to start, not only when another program holds the radio's audio device. An open that ran out of its time bound, a refused audio format and a radio that is not answering each get their own advice. A failure Core has no category for names its internal reason (the new `detail.reason`) and follows it: a saved device choice that no longer resolves asks to choose the device again, a missing device asks to choose it on the station computer, and anything else asks for a support report. An unknown category or reason gets that same advice instead of the generic line. (MOR-5389)
-- The TX chrome follows the radio's readback, not the key command. A bare `TX` lights only once the readback says the radio transmits; while the accepted key is still waiting for that answer the button and badge read as keying (`MIC…`/`KEYING…`, blank badge with the `keying` session line), never `TX`. A radio whose profile declares no TX-state observation (X6100, TX-500: the new loader-derived `tx_readback` capability tag, carried as `managedTransmit.txReadback`) renders the held key as `TX (not confirmed by the radio)`. A key the readback never answers — neither clearly receive nor clearly transmit about a second after the key — records the notice-only `tx_state_unknown` (`TX state unknown, radio not answering`), the same class as the accepted-but-silent notice: it never unkeys, refuses or blocks anything, survives the release for the support report, and the next accepted key clears it. A still-owed release keeps the previous hollow TX. A radio that reports TX but puts out no power still shows TX. (MOR-5433)
 
 ## [3.5.1] — 2026-12-01
 
