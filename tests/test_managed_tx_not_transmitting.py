@@ -271,8 +271,17 @@ async def test_normal_transmit_gives_no_false_alarm() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stale_rx_observation_gives_no_verdict() -> None:
-    """An RX observation from before the key proves nothing about the key."""
+async def test_stale_pre_key_rx_never_blames_the_frequency() -> None:
+    """A stale pre-key RX sample is not a silent verdict (round 2 update).
+
+    Round 1 pinned "no verdict" for a pre-key RX sample. Round 2 item 3
+    re-reads the same deadline: a sample older than the key proves nothing
+    about the key — so it must never yield ``radio_not_transmitting`` —
+    but the deadline passed with no fresh answer, which is exactly the
+    unknown-TX-state notice. Same arrange/act as
+    ``test_stale_readback_sets_unknown_notice_not_silent`` below, kept here
+    for the negative half: whatever the verdict is, it is not the silent one.
+    """
     probe = FakeProbe()
     managed, clock, _ = _authority(probe)
     try:
@@ -280,7 +289,12 @@ async def test_stale_rx_observation_gives_no_verdict() -> None:
         probe.observe(99.0, tx=False)
         clock.now = 101.0
         await managed._process_due()
-        assert (await _snapshot(managed)).state.last_error is None
+        assert (await _snapshot(managed)).state.last_error == (
+            TX_STATE_UNKNOWN_LAST_ERROR
+        )
+        assert (await _snapshot(managed)).state.last_error != (
+            RADIO_NOT_TRANSMITTING_LAST_ERROR
+        )
     finally:
         await _idle_close(managed)
 

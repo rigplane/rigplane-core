@@ -15,6 +15,7 @@ type TraceEvent = Readonly<{
 export type ManagedAppTxServerSnapshot = Readonly<{
   intent?: 'rx' | 'ptt' | 'transmit';
   observedPtt?: 'off' | 'on' | 'unknown';
+  txReadback?: 'supported' | 'unsupported';
   releaseRequired?: boolean;
   lastError?: string | null;
   lastActuation?: Readonly<{
@@ -36,6 +37,7 @@ const RX: ManagedAppTxServerSnapshot = Object.freeze({
 const copyInput = (input: ManagedAppTxServerSnapshot): ManagedAppTxServerSnapshot => Object.freeze({
   intent: input.intent ?? 'rx',
   observedPtt: input.observedPtt ?? 'off',
+  txReadback: input.txReadback ?? 'supported',
   releaseRequired: input.releaseRequired ?? false,
   lastError: input.lastError ?? null,
   lastActuation: input.lastActuation ?? null,
@@ -65,7 +67,10 @@ const documentFrom = (input: ManagedAppTxServerSnapshot): ManagedTransmitDocumen
         expiresAt: null,
       },
     },
-    txObservation: { observedPtt: input.observedPtt ?? 'off' },
+    txObservation: {
+      observedPtt: input.observedPtt ?? 'off',
+      txReadback: input.txReadback ?? 'supported',
+    },
   };
   return Object.freeze(document);
 };

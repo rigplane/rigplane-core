@@ -9,7 +9,7 @@ const document = (configuredSeconds: number | null, sampledAt = '2026-09-04T00:0
     lastError: null, lastActuation: null, abortErrors: [],
     tot: { configuredSeconds, active: true, remainingMs: 100, expiresAt: 'x' },
   },
-  txObservation: { observedPtt: 'off' },
+  txObservation: { observedPtt: 'off', txReadback: 'supported' },
 });
 
 describe('managed transmit store', () => {
@@ -22,7 +22,7 @@ describe('managed transmit store', () => {
     store.receiveManagedTransmitSnapshot({
       schemaVersion: 1, sampledAt: '2026-09-03T00:00:00Z',
       managedTransmit: { status: 'unavailable', reason: 'authority_not_composed' },
-      txObservation: { observedPtt: 'unknown' },
+      txObservation: { observedPtt: 'unknown', txReadback: 'supported' },
     });
     expect(store.managedTransmitSnapshot()?.managedTransmit.status).toBe('available');
     store.invalidateManagedTransmit();

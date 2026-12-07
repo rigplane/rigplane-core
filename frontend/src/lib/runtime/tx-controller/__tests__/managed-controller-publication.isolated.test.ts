@@ -52,7 +52,7 @@ const document = (input: DocumentInput = {}): ManagedTransmitDocument => {
         active: remainingMs !== null, remainingMs, expiresAt: null,
       },
     },
-    txObservation: { observedPtt: input.observedPtt ?? 'off' },
+    txObservation: { observedPtt: input.observedPtt ?? 'off', txReadback: 'supported' },
   };
 };
 const PTT_ON: DocumentInput = {
