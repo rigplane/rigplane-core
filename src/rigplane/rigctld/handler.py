@@ -614,6 +614,16 @@ class _RigctldCommandExecutor:
             # does a TX the radio reports while no owner holds TX (MOR-3537).
             # The owner is the connection id the rigctld server minted.
             raise _RigctldCommandFailure(HamlibError.ERJCTED)
+        if (
+            managed
+            and intent.name == "set_func"
+            and str(intent.params["func"]).upper() == "VOX"
+            and bool(intent.params["on"])
+            and isinstance(self.handler._managed_tx_authority, ManagedTxAuthority)
+        ):
+            # MOR-5293: admitted over a release still owed, the start holds
+            # that release's retry. No refusal: transmit is free.
+            self.handler._managed_tx_authority.note_tx_start()
         if managed and intent.name in ("set_split_freq", "set_split_mode"):
             capability = (
                 RelativeVfoFrequencyWritable

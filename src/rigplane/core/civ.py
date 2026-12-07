@@ -102,9 +102,26 @@ class PttReplyLedger:
         if entry is not None:
             entry.answered_by = frame
             return entry
-        self._orphan_count += 1
-        self._quarantine_until = now + self._quiescence
+        self._note_orphan(now)
         return None
+
+    def note_orphan(self) -> None:
+        """Account for a directed reply nobody owes, before it can pay any entry.
+
+        A reply of a dropped CI-V session (the runtime routes it with a stale
+        generation) is one, always (MOR-5293): it answers a read of that
+        session, never one owed now. Paid to a newer read it would take that
+        read's answer's place, leave the ledger quiescent while the read is
+        still unanswered and put every later reply one read behind.
+        """
+        self._note_orphan(self._clock())
+
+    def _note_orphan(self, now: float) -> None:
+        self._orphan_count += 1
+        # An orphan only ever closes the ledger further. A shorter deadline
+        # would reopen it before a debt the session boundary dropped has
+        # expired, and a release readback would start early (MOR-5293).
+        self._quarantine_until = max(self._quarantine_until, now + self._quiescence)
 
     def note_session_boundary(self) -> None:
         """Start a new CI-V session: the old session's unpaid reads stay unpaid.

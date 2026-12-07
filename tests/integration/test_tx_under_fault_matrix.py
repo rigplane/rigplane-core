@@ -62,6 +62,7 @@ from rigplane.runtime._civ_rx import (  # noqa: E402
 from rigplane.runtime.managed_tx_authority import (  # noqa: E402
     ATTEMPT_TIMEOUT_S,
     RETRY_DELAY_S,
+    TX_START_RELEASE_HOLD_S,
 )
 from rigplane.runtime.managed_tx_composition import (  # noqa: E402
     ManagedTxComposition,
@@ -1258,6 +1259,113 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
         await _wait_released(composition)
         assert not sim.ptt_on
     finally:
+        for ws in clients:
+            with contextlib.suppress(Exception):
+                await ws.close()
+        await _tear_down_stack(stack)
+
+
+@pytest.mark.realtime(
+    reason="the fault-matrix stack's real sockets; margins are seconds "
+    "(an 8 s hold against a 1 s retry)"
+)
+async def test_a_tx_start_over_an_owed_release_holds_its_retry_until_the_over_ends(
+    tmp_path: Path,
+) -> None:
+    """MOR-5293 Q1: the retry of an owed release must not cut a new over.
+
+    Transmit stays free while the release is owed: CW text, VOX, TUNE and
+    break-in are admitted from the control seat, VOX from rigctld. From the
+    start the owed release's retry (it writes PTT off) waits; when the over
+    ends the release goes through the readback again, and nothing from the
+    retry path keys.
+    """
+    stack = await _stand_up_stack(
+        tmp_path, loss="hold", tot_seconds=_LINK_FAULT_TOT_S, unsolicited=False
+    )
+    clients: list[_WsKeyClient] = []
+    rig = _RigctldKeyClient("127.0.0.1", stack.rigctld_port)
+    sim = stack.sim
+    honour = sim._set_simulated_ptt  # noqa: SLF001
+    try:
+        web, composition = stack.web, stack.composition
+        authority = composition.authority
+        port = web.port
+        web._controller._clock = _FrozenClock()  # noqa: SLF001
+        status, grant = await _http_json(
+            port, "POST", "/api/v1/controller", {"kind": "pro"}
+        )
+        assert status == 201, grant
+        session = _WsKeyClient("127.0.0.1", port, grant["controller_key"])
+        await session.connect()
+        clients.append(session)
+        await rig.connect()
+        await _wait_ptt_observed(web, _GATE_TIMEOUT_S)
+        assert await session.key("key")
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+
+        # The radio ACKs every de-key write but stays keyed: the release is
+        # owed and its retry is running (see the test above).
+        writes_before = len(sim.ptt_set_writes)
+
+        def acked_but_kept(on: bool, *, wire_set: bool) -> None:
+            if wire_set and not on:
+                sim.ptt_set_writes.append((time.monotonic(), False))
+                return
+            honour(on, wire_set=wire_set)
+
+        sim._set_simulated_ptt = acked_but_kept  # type: ignore[method-assign]  # noqa: SLF001
+        assert (await session.command("unkey", "ptt_off")).get("ok")
+        await _wait_release_owed_and_retrying(
+            web, composition, sim, writes_before=writes_before, started=time.monotonic()
+        )
+        end = time.monotonic() + _GATE_TIMEOUT_S
+        while authority.snapshot_nowait().state.pending_effect is not None:
+            assert time.monotonic() < end, "a release attempt never settled"
+            await asyncio.sleep(0.01)
+
+        # TX starts from every surface while the release is owed: admitted,
+        # none refused by Core.
+        refusals = ("radio_tx_unowned", "controller_tx_unsupported")
+        for name, params in _TX_STARTS:
+            response = await session.command(f"over-{name}", name, params)
+            assert response.get("message") not in refusals, response
+            # The simulator NAKs CW text; the start itself was admitted.
+            assert response.get("ok") is True or name == "send_cw_text", response
+        rig._writer.write(b"U VOX 1\n")
+        await rig._writer.drain()
+        assert await asyncio.wait_for(rig._reader.readline(), 10.0) == b"RPRT 0\n"
+        mark = len(sim.ptt_set_writes)
+        # The retry's own time passes: nothing reaches the PTT line mid-over.
+        assert 2 * RETRY_DELAY_S < TX_START_RELEASE_HOLD_S
+        await asyncio.sleep(2 * RETRY_DELAY_S)
+        assert sim.ptt_set_writes[mark:] == [] and sim.ptt_on
+        assert authority.snapshot_nowait().state.release_required
+        # The over ends (TUNE off): the release runs again, and the ACK the
+        # radio keeps settles nothing; the readback decides.
+        tune_off = await session.command("tune-off", "set_tuner_status", {"value": 0})
+        assert tune_off.get("ok") is True, tune_off
+        end = time.monotonic() + _RELEASE_DEBT_GRACE_S
+        while (
+            len(sim.ptt_set_writes) == mark
+            or authority.snapshot_nowait().state.pending_effect is not None
+        ):
+            assert time.monotonic() < end, (
+                "the release did not run after the over ended"
+            )
+            await asyncio.sleep(0.01)
+        assert sim.ptt_set_writes[mark][1] is False and sim.ptt_on
+        assert authority.snapshot_nowait().state.release_required
+        # The radio honours de-keys again: the next attempt verifies RX.
+        sim._set_simulated_ptt = honour  # type: ignore[method-assign]  # noqa: SLF001
+        await _wait_released(composition)
+        assert not sim.ptt_on
+        # Nothing from the retry path ever keyed.
+        assert [write for write in sim.ptt_set_writes[mark:] if write[1]] == []
+    finally:
+        sim._set_simulated_ptt = honour  # type: ignore[method-assign]  # noqa: SLF001
+        if rig._writer is not None:
+            rig._writer.close()
         for ws in clients:
             with contextlib.suppress(Exception):
                 await ws.close()

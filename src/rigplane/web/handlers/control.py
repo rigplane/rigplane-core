@@ -1939,6 +1939,11 @@ class ControlHandler:
             # keyed it (MOR-3921); nothing keys over it. Checked on admission and again
             # when the command runs, for every owner.
             raise ControllerError(refusal, 409)
+        if starts_tx and isinstance(authority, ManagedTxAuthority):
+            # MOR-5293: admitted over a release still owed (the intent is RX
+            # then, so the owner check below cannot refuse it), the start
+            # holds that release's retry. No refusal: transmit is free.
+            authority.note_tx_start()
         if (
             starts_tx
             and not owner_checked
