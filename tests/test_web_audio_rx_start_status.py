@@ -779,11 +779,49 @@ def test_detail_records_match_the_wire_schema():
         )
 
 
+def test_detail_is_optional_and_never_null_on_both_sides():
+    """``detail`` is optional, not nullable, in the producer contract and in
+    the wire schema: a failure without one omits the key, and the producer
+    never sends ``null`` (MOR-5389).
+
+    Fails on the old code, where the contract refused ``null`` but the schema
+    (and the generated TypeScript with it) accepted ``"detail": null``.
+    """
+    import typing
+
+    from pydantic import ValidationError
+
+    from rigplane.web import api_contract, state_schema
+
+    # The contract. ``__optional_keys__` is empty under ``from __future__
+    # import annotations``, so the marker is read from the evaluated hints.
+    record = api_contract.AudioReceiveFailureRecord
+    marked = typing.get_type_hints(record, include_extras=True)
+    assert typing.get_origin(marked["detail"]) is typing.NotRequired
+    assert typing.get_type_hints(record)["detail"] is (
+        api_contract.AudioStartFailureDetailRecord
+    )
+
+    # The wire schema: an RX-restoration failure has no detail, and the key
+    # being absent is a valid record. ``null`` is not one.
+    restore = {
+        "stage": "rx_recovery",
+        "code": "core_rx_restore_failed",
+        "reason": "retries_exhausted",
+    }
+    parsed = state_schema.AudioReceiveFailurePublic.model_validate(restore)
+    assert "detail" not in parsed.model_fields_set
+    with pytest.raises(ValidationError):
+        state_schema.AudioReceiveFailurePublic.model_validate(
+            {**restore, "detail": None}
+        )
+
+
 def test_generated_typescript_carries_the_detail_record():
     generated = (
         Path(__file__).parents[1] / "frontend" / "src" / "lib" / "types" / "state.ts"
     ).read_text()
-    assert "detail?: AudioStartFailureDetailPublic | null;" in generated
+    assert "detail?: AudioStartFailureDetailPublic;" in generated
     assert "candidates: AudioCandidateSummaryPublic[] | null;" in generated
     assert "nameClass: string;" in generated
 

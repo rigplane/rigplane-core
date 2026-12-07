@@ -420,6 +420,8 @@ export interface AudioReceivePublic {
  *
  * Exhausted LAN repair uses ``stage=rx_recovery``,
  * ``code=core_rx_restore_failed``, ``reason=retries_exhausted``.
+ * Every RX-start failure carries ``detail`` (MOR-5389); a failure without
+ * one omits the key, and it is never ``null``.
  */
 export interface AudioReceiveFailurePublic {
   stage: string;
@@ -428,7 +430,7 @@ export interface AudioReceiveFailurePublic {
   message?: string | null;
   holder?: string | null;
   candidates?: AudioDeviceCandidatePublic[];
-  detail?: AudioStartFailureDetailPublic | null;
+  detail?: AudioStartFailureDetailPublic;
 }
 /**
  * One offered audio device of an RX-start failure record.

@@ -177,7 +177,12 @@ class AudioStartFailureDetailRecord(TypedDict):
 
 
 class AudioReceiveFailureRecord(TypedDict):
-    """A retained RX-start or RX-restoration failure (schema version 1)."""
+    """A retained RX-start or RX-restoration failure (schema version 1).
+
+    Every RX-start failure carries ``detail`` (MOR-5389). A failure without
+    one omits the key: the producer never sends ``detail: null``, so the
+    field is optional, not nullable.
+    """
 
     stage: str
     code: str

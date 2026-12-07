@@ -451,6 +451,8 @@ class AudioReceiveFailurePublic(_Strict):
 
     Exhausted LAN repair uses ``stage=rx_recovery``,
     ``code=core_rx_restore_failed``, ``reason=retries_exhausted``.
+    Every RX-start failure carries ``detail`` (MOR-5389); a failure without
+    one omits the key, and it is never ``null``.
     """
 
     stage: str
@@ -459,7 +461,12 @@ class AudioReceiveFailurePublic(_Strict):
     message: str | None = None
     holder: str | None = None
     candidates: list[AudioDeviceCandidatePublic] = Field(default_factory=list)
-    detail: AudioStartFailureDetailPublic | None = None
+    # Optional without ``None`` in the type, as the producer contract has it
+    # (``api_contract``: ``NotRequired[...]``). pydantic leaves a defaulted
+    # field out of ``required`` and does not validate the default, so the
+    # wire type is the record alone: absent means no detail, and
+    # ``"detail": null`` is refused.
+    detail: AudioStartFailureDetailPublic = Field(default=None)
 
 
 class AudioReceivePublic(_Strict):
