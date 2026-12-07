@@ -1607,6 +1607,19 @@ class ManagedTxAuthority:
                 self._retry_due = self._clock() + self._retry_delay
         else:
             self._retry_due = None
+            if (
+                self._shutting_down
+                and not self._state_is_clean_locked()
+                and self._state.pending_effect is None
+                and not self._pending_settlements_locked()
+            ):
+                # MOR-5293: the shutdown owes a release no retry can ever
+                # revisit (no provider generation, or nothing retryable)
+                # and nothing is still in flight to settle it. The drain
+                # would wait forever: report through the shutdown's own
+                # bound instead, keeping the debt and the unkey already
+                # sent. A shutdown never hangs.
+                self._shutdown_release_exhausted.set()
 
     def _attempt_id_locked(self) -> str:
         self._attempt += 1
