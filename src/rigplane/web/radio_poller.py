@@ -3928,6 +3928,17 @@ class RadioPoller:
         """
         if self._vfo_readback() != "selected_unselected":
             return UnknownTxTarget(reason="unsupported")
+        # MOR-5463: a profile that declares no split read (the G7250 sets
+        # 0x0F but reads none) can never supply the split input, so the
+        # target has no source rather than being not-yet-read.
+        acquisition = self._profile.state_acquisition
+        if (
+            acquisition is not None
+            and not acquisition.capability_for(
+                FieldPath.global_("tx_state", "split")
+            ).can_poll
+        ):
+            return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
         receiver_id = str(receiver)
@@ -4020,8 +4031,9 @@ class RadioPoller:
         # method must not become a second writer for it: only a profile
         # that declares the native ``get_tx_target`` source keeps the
         # early return. Any other radio without the selected_unselected
-        # readback (G7250; Yaesu profiles meet this poller only in tests)
-        # has no tx_target source visible here, so it falls through and
+        # readback (the G7250 over LAN; Yaesu profiles meet this poller only
+        # in tests) or without a split read (the G7250 over USB) has no
+        # tx_target source visible here, so it falls through and
         # publishes ``_compute_tx_target()``'s sticky ``unsupported`` —
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).

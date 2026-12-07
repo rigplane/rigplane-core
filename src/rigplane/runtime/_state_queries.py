@@ -29,7 +29,8 @@ from rigplane.core.acquisition_scheduler import (
 )
 from rigplane.core.civ import CivRequestKey, read_identity_from_frame
 from rigplane.core.radio_transport import RadioTransport
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
+from rigplane.core.state_pipeline_contracts import FieldFamily, FieldPath, VfoSlot
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.profiles import RadioProfile
 
@@ -396,6 +397,66 @@ def acquisition_query_resolver_for_profile(
         return from_getter(getter)
 
     return resolve
+
+
+def _unaddressable_vfo_role_paths(
+    profile: RadioProfile,
+    acquisition: RadioAcquisitionProfile,
+    transport: RadioTransport,
+) -> frozenset[FieldPath]:
+    """Declared VFO-role leaves the transport's 0x25/0x26 meaning cannot read.
+
+    The same rule as :func:`acquisition_query_resolver_for_profile`: an
+    absolute link has no unselected role, a selected/unselected link has
+    no A/B slot read.
+    """
+    absolute = _absolute_vfo_frequency_readback(profile, transport)
+    unaddressable = (
+        frozenset({VfoSlot.UNSELECTED})
+        if absolute
+        else frozenset({VfoSlot.A, VfoSlot.B})
+    )
+    return frozenset(
+        path
+        for path in acquisition.pollable_paths()
+        if path.family is FieldFamily.FREQ_MODE and path.slot in unaddressable
+    )
+
+
+def acquisition_profile_for_transport(
+    profile: RadioProfile, transport: RadioTransport | None
+) -> RadioAcquisitionProfile | None:
+    """The profile's acquisition declaration for one connection (MOR-5463).
+
+    A profile whose ``[vfo].readback_by_transport`` gives 0x25/0x26 a
+    different meaning per link declares the VFO-role leaves of every link
+    (A/B slots for an absolute link, the unselected pair for a
+    selected/unselected one). On a given transport the leaves it cannot
+    read but another transport of the radio can are not declared, so the
+    scheduler neither polls them nor waits for them at startup. A leaf no
+    transport can read stays declared and keeps failing loudly, and an
+    unknown or remote transport keeps the whole declaration.
+    """
+    acquisition = profile.state_acquisition
+    if acquisition is None or transport not in (
+        RadioTransport.SERIAL,
+        RadioTransport.LAN,
+    ):
+        return acquisition
+    others = [
+        other
+        for other in (RadioTransport.SERIAL, RadioTransport.LAN)
+        if other is not transport
+        and (other is not RadioTransport.LAN or profile.has_lan)
+    ]
+    unaddressable = _unaddressable_vfo_role_paths(profile, acquisition, transport)
+    addressable_elsewhere = frozenset(
+        path
+        for other in others
+        for path in unaddressable
+        if path not in _unaddressable_vfo_role_paths(profile, acquisition, other)
+    )
+    return acquisition.without_paths(addressable_elsewhere)
 
 
 def build_state_queries(

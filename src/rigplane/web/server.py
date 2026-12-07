@@ -81,7 +81,7 @@ from ..core.exceptions import (
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
-from ..profiles import MemoryWriteUnverifiedError
+from ..profiles import MemoryWriteUnverifiedError, RadioProfile
 from ..core.state_pipeline_contracts import (
     CommandIntent,
     CommandLifecycleEvent,
@@ -100,6 +100,7 @@ from ..core.tx_observation import (
     project_observed_ptt,
 )
 from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
+from ..runtime._state_queries import acquisition_profile_for_transport
 from ..runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
@@ -242,7 +243,6 @@ from ..radio_protocol import (
 if TYPE_CHECKING:
     from rigplane.audio.bridge import AudioBridge
 
-    from ..profiles import RadioProfile
     from ..radio_protocol import Radio
     from ..runtime.managed_tx_composition import ManagedTxCompositionPort
     from .transport.connection import Connection  # noqa: TID251
@@ -1772,7 +1772,12 @@ class WebServer:
         except Exception:
             logger.debug("state acquisition: failed to resolve profile", exc_info=True)
             return
-        acquisition_profile = getattr(profile, "state_acquisition", None)
+        # MOR-5463: the declaration for this connection's transport.
+        acquisition_profile = (
+            acquisition_profile_for_transport(profile, control_transport_of(radio))
+            if isinstance(profile, RadioProfile)
+            else getattr(profile, "state_acquisition", None)
+        )
         if acquisition_profile is None:
             return
         scheduler = AcquisitionScheduler(

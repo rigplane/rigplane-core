@@ -27,7 +27,10 @@ from rigplane.core.types import bcd_encode
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import RigLoadError, discover_rigs, load_rig
 from rigplane.radio import IcomRadio
-from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
+from rigplane.runtime._state_queries import (
+    acquisition_profile_for_transport,
+    acquisition_query_resolver_for_profile,
+)
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
@@ -232,6 +235,43 @@ def test_g7250_slot_and_unselected_queries_follow_the_transport() -> None:
     unselected_mode = serial(_UNSELECTED_MODE)
     assert unselected_mode is not None
     assert (unselected_mode.command, unselected_mode.data) == (0x26, b"\x01")
+
+
+def test_g7250_declares_only_the_vfo_leaves_its_link_can_read() -> None:
+    """Each link polls (and the startup gate waits for) only its own leaves.
+
+    LIVE G7250 2026-12-07 (MOR-5458): before this, a USB session waited the
+    10 s optional-read deadline for A/B leaves no read could answer, and a
+    LAN session for the unselected pair, and every poll cycle recorded the
+    unresolvable reads as failed.
+    """
+    profile = get_radio_profile("G7250")
+    raw = profile.state_acquisition
+    assert raw is not None
+    declared = set(raw.pollable_paths())
+    slots = {FieldPath.vfo_slot("main", slot, "freq_mode", "freq_hz") for slot in "AB"}
+    unselected = {
+        FieldPath.unselected("main", "freq_mode", name) for name in ("freq_hz", "mode")
+    }
+    assert slots | unselected <= declared
+
+    lan = acquisition_profile_for_transport(profile, RadioTransport.LAN)
+    serial = acquisition_profile_for_transport(profile, RadioTransport.SERIAL)
+    assert lan is not None and serial is not None
+    assert declared - set(lan.pollable_paths()) == unselected
+    assert declared - set(serial.pollable_paths()) == slots
+    for transport in (RadioTransport.UNKNOWN, RadioTransport.REMOTE, None):
+        assert acquisition_profile_for_transport(profile, transport) is raw
+
+
+@pytest.mark.parametrize("model", ["IC-7300", "IC-705", "X6200"])
+def test_single_meaning_profiles_keep_their_whole_declaration(model: str) -> None:
+    profile = get_radio_profile(model)
+    for transport in (RadioTransport.SERIAL, RadioTransport.LAN):
+        assert (
+            acquisition_profile_for_transport(profile, transport)
+            is profile.state_acquisition
+        )
 
 
 def test_ic7300_queries_are_unchanged_on_both_transports() -> None:

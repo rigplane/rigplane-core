@@ -24,15 +24,18 @@ the bench (LIVE 2026-11-10), not by a recorded bench reply.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from rigplane.backends.config import LanBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.cli import _build_backend_config, _build_parser
 from rigplane.commands import CONTROLLER_ADDR, _level_bcd_decode, build_civ_frame
 from rigplane.core import serial_open
-from rigplane_testkit.icom import _level_bcd_encode
+from rigplane_testkit.icom import MockIcomRadio, _level_bcd_encode
 from rigplane_testkit.icom.replay import RecordedAnswerTable
 from rigplane_testkit.serial import CivSerialFake
 from test_discovery import _make_port
@@ -289,16 +292,22 @@ async def test_web_session_serves_the_bench_state_over_http(
 
 
 # ---------------------------------------------------------------------------
-# MOR-5291: only the active 03 is a startup-critical read
+# MOR-5291 / MOR-5463: only the active frequency read is startup-critical
 # ---------------------------------------------------------------------------
+#
+# The 0x25 selectors mean different things per link (LIVE G7250 2026-12-07,
+# MOR-5458): over LAN 25 00/01 read VFO A/B and 03 reads the selected VFO,
+# so the A/B reads are optional extras beside the critical 03; over USB
+# 25 00 reads the selected VFO (the critical read) and 25 01 the unselected
+# one, and no A/B read exists.
 
 
 class _SyntheticUnansweredFake(_G7250BenchFake):
     """SYNTHETIC, not a bench reply: the recorded bench rows above carry no
-    ``25 00`` / ``25 01`` answer and no refused ``03``, so each case models the
-    reply explicitly -- ``nak`` answers FA, ``silence`` answers nothing. The
-    answer window the test compresses to ``_ANSWER_WINDOW_S`` bounds how long
-    silence is waited for; nothing waits a production deadline.
+    refused ``25 00``, so the case models the reply explicitly -- ``nak``
+    answers FA, ``silence`` answers nothing. The answer window the test
+    compresses to ``_ANSWER_WINDOW_S`` bounds how long silence is waited
+    for; nothing waits a production deadline.
     """
 
     def __init__(self, unanswered: set[tuple[int, bytes]], how: str) -> None:
@@ -312,8 +321,40 @@ class _SyntheticUnansweredFake(_G7250BenchFake):
         return super()._answer(parsed, connection, frame)
 
 
+class _SyntheticUnansweredLanSim(MockIcomRadio):
+    """The G7250 wfview-mode LAN personality (the MOR-4436 journey's knobs)
+    with absolute 25/26 selectors (LIVE G7250 LAN 2026-12-07), and the
+    named reads modelled unanswered: ``nak`` answers FA, ``silence``
+    nothing. SYNTHETIC, not a bench reply.
+    """
+
+    def __init__(self, unanswered: set[tuple[int, bytes]], how: str) -> None:
+        super().__init__(
+            radio_addr=0xA0,
+            substream_discovery="ping",
+            write_confirmation="echo",
+            lan_civ_echo=False,
+            ignored_civ_commands={(0x05, None)},
+            vfo_ab=True,
+            absolute_vfo_selectors=True,
+        )
+        self.model_id = b"\xa0"  # recorded 19 00 answer (MOR-4436)
+        self._unanswered = unanswered
+        self._how = how
+
+    def _dispatch_civ(self, cmd: int, payload: bytes, from_addr: int) -> bytes | None:
+        if (cmd, bytes(payload)) in self._unanswered:
+            return (
+                self._civ_nak(from_addr, self._radio_addr)
+                if self._how == "nak"
+                else None
+            )
+        return super()._dispatch_civ(cmd, payload, from_addr)
+
+
 _SLOT_GETS = {(0x25, b"\x00"), (0x25, b"\x01")}
-_ACTIVE_FREQ_GET = {(0x03, b"")}
+_LAN_ACTIVE_FREQ_GET = {(0x03, b"")}
+_USB_ACTIVE_FREQ_GET = {(0x25, b"\x00")}
 
 
 async def _start_session(
@@ -335,9 +376,48 @@ async def _start_session(
     return radio, web
 
 
+@contextlib.asynccontextmanager
+async def _lan_session(sim: MockIcomRadio) -> AsyncIterator[tuple[Any, Any]]:
+    from rigplane.web.server import WebConfig, WebServer
+
+    await sim.start()
+    radio: Any = None
+    web: Any = None
+    try:
+        radio = create_radio(
+            LanBackendConfig(
+                host="127.0.0.1",
+                port=sim.control_port,
+                username="testuser",
+                password="testpass",
+                model="G7250",
+            )
+        )
+        radio._civ_get_timeout = _ANSWER_WINDOW_S
+        web = WebServer(
+            radio,
+            WebConfig(
+                host="127.0.0.1", port=0, discovery=False, await_initial_state=True
+            ),
+        )
+        await asyncio.wait_for(radio.connect(), 30)
+        yield radio, web
+    finally:
+        try:
+            if web is not None:
+                await web.stop()
+        finally:
+            try:
+                if radio is not None:
+                    await radio.disconnect()
+            finally:
+                await sim.stop()
+
+
+@pytest.mark.realtime(reason="real LAN simulator and the production web startup")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["nak", "silence"])
-async def test_unanswered_slot_reads_do_not_prevent_startup(
+async def test_unanswered_lan_slot_reads_do_not_prevent_startup(
     monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
     from rigplane.web import web_startup
@@ -345,27 +425,31 @@ async def test_unanswered_slot_reads_do_not_prevent_startup(
     # Bound the optional-read deadline (production: 10 s) so silence is waited
     # for 0.5 s, not 10 s; the gate logic under test is unchanged.
     monkeypatch.setattr(web_startup, "_STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS", 0.5)
-    radio, web = await _start_session(
-        monkeypatch, _SyntheticUnansweredFake(_SLOT_GETS, how)
-    )
-    try:
+    sim = _SyntheticUnansweredLanSim(_SLOT_GETS, how)
+    async with _lan_session(sim) as (_radio, web):
         await asyncio.wait_for(web.start(), 90)
         state = await _http_state(*_addr(web))
-        assert state["main"]["freqHz"] == 7_138_000
+        assert state["main"]["freqHz"] == sim._frequency  # noqa: SLF001
         assert state["main"]["vfoA"]["freqHz"] is None
         assert state["main"]["vfoB"]["freqHz"] is None
         assert state["fieldStatus"]["main.freqHz"]["observed"] is True
-    finally:
-        await web.stop()
-        await radio.disconnect()
+
+
+@pytest.mark.realtime(reason="real LAN simulator and the production web startup")
+@pytest.mark.asyncio
+async def test_refused_lan_active_frequency_still_prevents_startup() -> None:
+    sim = _SyntheticUnansweredLanSim(_LAN_ACTIVE_FREQ_GET, "nak")
+    async with _lan_session(sim) as (_radio, web):
+        with pytest.raises(RuntimeError, match="web startup aborted"):
+            await asyncio.wait_for(web.start(), 90)
 
 
 @pytest.mark.asyncio
-async def test_refused_active_frequency_still_prevents_startup(
+async def test_refused_usb_selected_frequency_still_prevents_startup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     radio, web = await _start_session(
-        monkeypatch, _SyntheticUnansweredFake(_ACTIVE_FREQ_GET, "nak")
+        monkeypatch, _SyntheticUnansweredFake(_USB_ACTIVE_FREQ_GET, "nak")
     )
     try:
         with pytest.raises(RuntimeError, match="web startup aborted"):
