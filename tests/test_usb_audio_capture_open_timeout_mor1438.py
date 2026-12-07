@@ -255,16 +255,23 @@ async def test_rx_open_recovers_on_next_subscriber(
 
 
 @pytest.mark.timeout(10)
-async def test_normal_rx_open_timing_unaffected() -> None:
+@virtual_clock(inline_threads=False)
+async def test_normal_rx_open_timing_unaffected(clock: VirtualClock) -> None:
     """A well-behaved (non-blocking) open must not pay a meaningful penalty."""
+    _ = clock  # installed but deliberately never advanced (see below)
     driver, _backend = _make_driver()
-    loop = asyncio.get_event_loop()
-    start = loop.time()
-    await driver.start_rx(lambda _frame: None)
-    elapsed = loop.time() - start
+    open_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
+    # Real bound, no clock advance: a well-behaved open must finish without
+    # waiting on any loop timer. If the open parked on a virtual timer, the
+    # clock never moves and this fails instead of proving nothing.
+    await await_until(
+        lambda: open_task.done(),
+        timeout=5.0,
+        description="RX open to complete without any clock advance",
+    )
+    open_task.result()
 
     assert driver.rx_running is True
-    assert elapsed < 0.5
 
 
 @pytest.mark.timeout(10)
@@ -296,15 +303,22 @@ async def test_tx_open_timeout_shares_the_same_treatment(
 
 
 @pytest.mark.timeout(10)
-async def test_normal_tx_open_timing_unaffected() -> None:
+@virtual_clock(inline_threads=False)
+async def test_normal_tx_open_timing_unaffected(clock: VirtualClock) -> None:
+    _ = clock  # installed but deliberately never advanced (see below)
     driver, _backend = _make_driver()
-    loop = asyncio.get_event_loop()
-    start = loop.time()
-    await driver.start_tx()
-    elapsed = loop.time() - start
+    open_task = asyncio.create_task(driver.start_tx())
+    # Real bound, no clock advance: a well-behaved open must finish without
+    # waiting on any loop timer. If the open parked on a virtual timer, the
+    # clock never moves and this fails instead of proving nothing.
+    await await_until(
+        lambda: open_task.done(),
+        timeout=5.0,
+        description="TX open to complete without any clock advance",
+    )
+    open_task.result()
 
     assert driver.tx_running is True
-    assert elapsed < 0.5
 
 
 # 60 s, not the file-wide 10 s: the sequential inner bounds (5 s
@@ -449,7 +463,8 @@ async def test_late_close_runs_off_the_loop_thread(clock: VirtualClock) -> None:
 
 
 @pytest.mark.timeout(10)
-async def test_frame_delivered_after_off_loop_open() -> None:
+@virtual_clock(inline_threads=False)
+async def test_frame_delivered_after_off_loop_open(clock: VirtualClock) -> None:
     """Loop-affinity regression guard (coverage gap closed per review).
 
     The central risk this whole ticket introduces is a loop-affinity bug:
@@ -458,6 +473,7 @@ async def test_frame_delivered_after_off_loop_open() -> None:
     RX silently stops delivering audio even though ``start_rx()`` reports
     success.
     """
+    _ = clock
     driver, backend = _make_driver()
     received: list[bytes] = []
 
