@@ -861,18 +861,6 @@ _TX_STARTS = (
     ("set_break_in", {"mode": 1}),  # MOR-3537: break-in arms CW keying
 )
 
-# What each TX start is refused with while the previous release is still
-# owed (MOR-5293): the authority holds RX and owes the release, so nothing
-# keys over a radio that has not verified RX. PTT names the reason in words;
-# the other starts carry the refusal code.
-_RELEASING_REFUSALS = {
-    "ptt_on": "the previous transmission is still being released",
-    "send_cw_text": "release_in_progress",
-    "set_vox": "release_in_progress",
-    "set_tuner_status": "release_in_progress",
-    "set_break_in": "release_in_progress",
-}
-
 # One browser PCM16 TX frame: the web audio wire header and 480 samples.
 _PCM_TX_FRAME = (
     bytes([MSG_TYPE_AUDIO_TX, AUDIO_CODEC_PCM16])
@@ -1229,7 +1217,7 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
             web, composition, sim, writes_before=writes_before, started=unkeyed_at
         )
         # The next poll reads TX with no RX since Core's unkey: Core's own TX,
-        # not foreign. Nothing keys over it.
+        # not foreign.
         ptt = FieldPath.global_("tx_state", "ptt")
         end = unkeyed_at + _GATE_TIMEOUT_S
         while True:
@@ -1241,14 +1229,25 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
                 break
             assert time.monotonic() < end, "no poll after the unkey read TX"
             await asyncio.sleep(0.05)
-        for name, params in (("ptt_on", {}), *_TX_STARTS):
-            response = await session.command(f"kept-{name}", name, params)
-            assert response.get("ok") is False, response
-            assert response.get("message") == _RELEASING_REFUSALS[name], response
+        # A new key is refused while the release is owed: the authority's own
+        # rule for an owed release, not MOR-3537's radio-TX refusal. That
+        # refusal reads a clean state only and an owed release is not one, so
+        # it stays silent here (adviser ruling 2026-12-07: a release whose
+        # readback never confirms must not lock the user out of transmitting).
+        # Every TX start over a radio-reported TX with nothing owed is still
+        # refused, see
+        # test_a_tx_no_owner_keyed_is_never_keyed_over_and_force_off_unkeys_it.
+        assert composition.authority.radio_tx_refusal_nowait() is None
+        response = await session.command("kept-ptt_on", "ptt_on", {})
+        assert response.get("ok") is False, response
+        assert (
+            response.get("message")
+            == "the previous transmission is still being released"
+        ), response
         assert sim.ptt_on
 
-        # The radio honours de-keys again; force_off is not blocked by any of
-        # those refusals and sends the unkey, and the owed release verifies.
+        # The radio honours de-keys again; force_off is not blocked by that
+        # refusal and sends the unkey, and the owed release verifies.
         sim._set_simulated_ptt = honour  # type: ignore[method-assign]  # noqa: SLF001
         writes = len(sim.ptt_set_writes)
         path = "/api/v1/managed-transmit/command"

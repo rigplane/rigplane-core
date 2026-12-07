@@ -976,16 +976,7 @@ class ManagedTxAuthority:
         Read without the lock, like :meth:`held_by_other`: a TX the radio
         reports while Core holds and owes none, whoever keyed it;
         ``None`` otherwise.
-
-        MOR-5293: also while a release Core could not verify is still owed
-        (RX intent, ``release_required``). Until the radio confirms RX nothing
-        may key over it — CW text, VOX, TUNE and break-in get the same
-        ``release_in_progress`` a key-down gets from the reducer — and the
-        radio-TX probe below cannot stand in: it reads only a clean state.
         """
-        state = self._state
-        if state.intent.kind is ManagedTxIntentKind.RX and state.release_required:
-            return ManagedTxRefusalReason.RELEASE_IN_PROGRESS.value
         return self._radio_tx_refusal_locked()
 
     @contextlib.asynccontextmanager
