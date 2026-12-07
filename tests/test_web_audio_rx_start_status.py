@@ -442,8 +442,7 @@ async def test_open_failure_lists_what_the_os_offers_without_naming_devices():
     """``device_in_use`` carried no offer, so telemetry read ``0 candidates``.
 
     Fails on the old code: ``detail`` did not exist. The offer field stays
-    what it was for a failure that offered nothing — absent — so no client
-    starts offering a device picker on an in-use refusal.
+    what it was for a failure that offered nothing: absent.
     """
     radio = _ListingRadio(
         AudioDeviceBusyError(PRIVATE, device_index=7, holder="wsjtx.exe"),

@@ -1019,9 +1019,10 @@ async def test_absent_serial_port_refusal_carries_its_reason_on_every_radio(
 
     Each radio sits on a serial port the recorded topology does not know.
     The backend, driver, pairing rule, broadcaster and ``/api/v1/info`` stay
-    real; only the OS is faked. ``audioReceive.failure.reason`` is the same
-    coarse ``usb_topology_unavailable`` on all three — what telemetry saw,
-    with nothing behind it. Fails on the old code: ``detail`` did not exist.
+    real; the OS and the radio's control link are faked.
+    ``audioReceive.failure.reason`` is the same coarse
+    ``usb_topology_unavailable`` on all three — what telemetry saw, with
+    nothing behind it. Fails on the old code: ``detail`` did not exist.
     """
     failure = await _retained_failure(make_radio(monkeypatch))
     assert failure["reason"] == "usb_topology_unavailable"
@@ -1039,10 +1040,11 @@ async def test_unknown_device_override_names_itself_and_lists_what_is_left(
 ):
     """MOR-5389 seam test: the saved RX choice names a device that is gone.
 
-    The real IC-7300 backend, driver, pairing rule and broadcaster; only the
-    OS is faked. This refusal is the ``other`` a support event could not
-    split before: it now says the choice is unknown, and lists what the OS
-    still offers for the radio. Fails on the old code: ``detail`` was absent.
+    The real IC-7300 backend, driver, pairing rule and broadcaster; the OS
+    and the CI-V link are faked. This refusal is the ``other`` a support
+    event could not split before: it now says the choice is unknown, and
+    lists what the OS still offers for the radio. Fails on the old code:
+    ``detail`` was absent.
     """
     backend, _ = _inject_windows(monkeypatch, _w1_session())
     monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
