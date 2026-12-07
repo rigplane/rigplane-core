@@ -255,13 +255,13 @@ async def test_rx_open_recovers_on_next_subscriber(
 
 
 @pytest.mark.timeout(10)
-async def test_normal_rx_open_timing_unaffected() -> None:
+@virtual_clock(inline_threads=False)
+async def test_normal_rx_open_timing_unaffected(clock: VirtualClock) -> None:
     """A well-behaved (non-blocking) open must not pay a meaningful penalty."""
     driver, _backend = _make_driver()
-    loop = asyncio.get_event_loop()
-    start = loop.time()
+    start = clock.now
     await driver.start_rx(lambda _frame: None)
-    elapsed = loop.time() - start
+    elapsed = clock.now - start
 
     assert driver.rx_running is True
     assert elapsed < 0.5
@@ -296,12 +296,12 @@ async def test_tx_open_timeout_shares_the_same_treatment(
 
 
 @pytest.mark.timeout(10)
-async def test_normal_tx_open_timing_unaffected() -> None:
+@virtual_clock(inline_threads=False)
+async def test_normal_tx_open_timing_unaffected(clock: VirtualClock) -> None:
     driver, _backend = _make_driver()
-    loop = asyncio.get_event_loop()
-    start = loop.time()
+    start = clock.now
     await driver.start_tx()
-    elapsed = loop.time() - start
+    elapsed = clock.now - start
 
     assert driver.tx_running is True
     assert elapsed < 0.5
@@ -449,7 +449,8 @@ async def test_late_close_runs_off_the_loop_thread(clock: VirtualClock) -> None:
 
 
 @pytest.mark.timeout(10)
-async def test_frame_delivered_after_off_loop_open() -> None:
+@virtual_clock(inline_threads=False)
+async def test_frame_delivered_after_off_loop_open(clock: VirtualClock) -> None:
     """Loop-affinity regression guard (coverage gap closed per review).
 
     The central risk this whole ticket introduces is a loop-affinity bug:
@@ -458,6 +459,7 @@ async def test_frame_delivered_after_off_loop_open() -> None:
     RX silently stops delivering audio even though ``start_rx()`` reports
     success.
     """
+    _ = clock
     driver, backend = _make_driver()
     received: list[bytes] = []
 
