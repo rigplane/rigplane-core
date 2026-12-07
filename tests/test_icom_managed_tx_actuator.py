@@ -320,8 +320,11 @@ async def test_pre_wire_release_failure_still_requires_verified_rx_readback(
     assert await radio.actuate(
         _token(), ActuationOperation.FORCE_RECEIVE, is_current=current
     ) is (ActuationResult.ACCEPTED if verified_rx else ActuationResult.UNCERTAIN)
+    # One confirming read per attempt, at release priority with the attempt's
+    # own currency predicate, on the path that took the unkey: a deliberate
+    # retirement (MOR-4936) releases after the connection state is torn down.
     radio.read_transmit_state.assert_awaited_once_with(
-        priority=Priority.FORCE_RELEASE, is_current=current
+        priority=Priority.FORCE_RELEASE, is_current=current, on_retiring_path=True
     )
 
 
@@ -1029,9 +1032,18 @@ async def test_two_read_release_matrix(
         if answer in ("stale", "re-emitted"):
             assert script["ptt"]() is True
         if blocked and prior != "orphan":
-            assert ledger._owed[0] is a and a.answered_by is None
-            assert await inject() is a.answered_by
-            assert ledger.owed_count == ledger.orphan_count == 0
+            if prior == "generation":
+                # MOR-5293: the session boundary dropped the old session's
+                # debt. The late answer pays nothing: it is an orphan that
+                # quarantines, and the ledger stays closed.
+                assert ledger.owed_count == 0 and a.answered_by is None
+                await inject()
+                assert a.answered_by is None
+                assert ledger.orphan_count == 1 and not ledger.eligible()
+            else:
+                assert ledger._owed[0] is a and a.answered_by is None
+                assert await inject() is a.answered_by
+                assert ledger.owed_count == ledger.orphan_count == 0
         if case == "A7-second-emission":
             await inject()
             assert not runtime._ptt_reply_ledger.eligible()
