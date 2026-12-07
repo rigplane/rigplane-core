@@ -971,6 +971,7 @@ async def test_shutdown_cleanup_failure_keeps_other_sources_releasing(
         await failed_subscription.close()
 
 
+@pytest.mark.usefixtures("no_web_scope_grace")
 @pytest.mark.asyncio
 async def test_reconnect_waiting_behind_last_close_cannot_revive_output(monkeypatch):
     from unittest.mock import AsyncMock

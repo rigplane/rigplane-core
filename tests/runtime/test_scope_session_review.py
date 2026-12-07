@@ -30,6 +30,7 @@ from rigplane_testkit.icom.scope_control import (
 pytestmark = [
     pytest.mark.realtime(reason="real local simulator and WebSocket seams"),
     pytest.mark.timeout(30),
+    pytest.mark.usefixtures("no_web_scope_grace"),
 ]
 
 
@@ -449,11 +450,7 @@ async def test_successive_fixed_sessions_capture_fresh_panel_slot(sdk):
                 assert message.type is aiohttp.WSMsgType.TEXT
                 assert '"error"' not in message.data
                 assert sim.fixed[b"\x06\x01"] == requested
-            assert await await_until(lambda: radio.scope_session().restoring)
-            # The last web viewer waits out the 5 s grace (MOR-5420), which
-            # test_scope_session.py times; here the restore is run at once.
-            await radio.scope_session().flush_pending_restore()
-            assert not radio.scope_session().active
+            assert await await_until(lambda: not radio.scope_session().active)
             assert sim.fixed[b"\x06\x01"] == original
 
 
