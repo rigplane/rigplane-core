@@ -1237,6 +1237,105 @@ class TestPublishedRxCoverage:
                 assert rng.bands == (), (filename, rng.label)
 
 
+class TestTxBandsCoverRegionalAllocations:
+    """MOR-5396: shipped TX band rows must cover the amateur allocations of
+    every ITU region (1-3) wherever the radio has that band.
+
+    The TX table is hardware coverage, not a national band plan (PR A made
+    it informational; the radio decides). Every point below is a legal
+    amateur frequency in at least one ITU region, so a hardware-coverage
+    row for that band must contain it — otherwise a legal frequency reads
+    as outside the table. Bands a profile has no TX row for are skipped
+    (no per-radio branches anywhere: the only conditions are band-row
+    presence and the row's own start edge).
+
+    Segment sources: the ARRL US Amateur Radio Bands chart (FCC Part 97 —
+    75 m phone 3.6-4.0, 40 m phone 7.125-7.3, the five 60 m channels at
+    dial 5330.5/5346.5/5357.0/5373.0/5405.0 kHz per 97.303, 70 cm 420-450,
+    6 m 50-54, 2 m 144-148) and the IARU Region 1 band plans (80 m
+    3.5-3.8, 40 m 7.0-7.2, the WRC-15 60 m segment 5.3515-5.3665, 70 cm
+    430-440, 6 m 50-52, 2 m 144-146). Region 3 national allocations sit
+    inside the same widened edges (e.g. JA 40 m 7.0-7.2, VK 70 cm 420-450),
+    so no Region-3-only point is needed.
+    """
+
+    # Band name -> spot frequencies (Hz) every TX row for that band must
+    # contain. 60 m carries the five US dial channels plus both WRC-15
+    # Region 1 segment edges; the Icom-style wide row is 5.25-5.45 MHz.
+    _REQUIRED_POINTS = {
+        "160m": (1_910_000,),
+        "80m": (3_550_000, 3_750_000, 3_850_000, 3_950_000),
+        "60m": (
+            5_330_500,
+            5_346_500,
+            5_357_000,
+            5_373_000,
+            5_405_000,
+            5_351_500,
+            5_366_500,
+        ),
+        "40m": (7_050_000, 7_150_000, 7_250_000),
+        "30m": (10_125_000,),
+        "20m": (14_200_000,),
+        "17m": (18_120_000,),
+        "15m": (21_200_000,),
+        "12m": (24_940_000,),
+        "10m": (28_500_000,),
+        "6m": (50_150_000, 52_000_000),
+        "2m": (144_200_000, 146_520_000),
+    }
+
+    # 70 cm points every TX row must contain. Rows that reach below 430 MHz
+    # (Region 2 full-allocation hardware) must additionally reach the Region
+    # 2 allocation edge 420 MHz. Rows starting at 430 MHz reflect narrower
+    # vendor hardware — Icom USA 70 cm TX is 430-450 (the IC-9700 Basic
+    # Manual measurement quoted in rigs/ic9700.toml; IC-705/IC-905 follow
+    # the same USA pattern with BSR band code "430") — which MOR-5396 keeps;
+    # the informational table never blocks, the radio decides.
+    _SEVENTY_CM_BASE_POINTS = (430_000_000, 435_000_000, 440_000_000, 450_000_000)
+    _SEVENTY_CM_REGION2_POINTS = (420_000_000, 425_000_000)
+    _SEVENTY_CM_FULL_START_HZ = 430_000_000
+
+    @staticmethod
+    def _tx_bands(profile):
+        """Non-``rx_only`` band rows, mirroring the transmitted ``txBands``
+        payload (``src/rigplane/web/server.py::_serialize_tx_bands``)."""
+        return {
+            band.name: (band.start, band.end)
+            for freq_range in profile.freq_ranges
+            for band in freq_range.bands
+            if not band.rx_only
+        }
+
+    def test_tx_bands_cover_the_regional_allocations(self):
+        tomls = sorted(
+            p for p in RIGS_DIR.glob("*.toml") if not p.name.startswith("_")
+        )
+        assert len(tomls) == 12, "shipped rig count changed; re-run the ruling"
+        for toml_path in tomls:
+            bands = self._tx_bands(load_rig(toml_path).to_profile())
+            for name, points in self._REQUIRED_POINTS.items():
+                if name not in bands:
+                    continue
+                start, end = bands[name]
+                for freq_hz in points:
+                    assert start <= freq_hz <= end, (
+                        f"{toml_path.name} {name}: {freq_hz} Hz reads outside "
+                        f"the TX row [{start}, {end}] (MOR-5396)"
+                    )
+            if "70cm" not in bands:
+                continue
+            start, end = bands["70cm"]
+            required = list(self._SEVENTY_CM_BASE_POINTS)
+            if start < self._SEVENTY_CM_FULL_START_HZ:
+                required.extend(self._SEVENTY_CM_REGION2_POINTS)
+            for freq_hz in required:
+                assert start <= freq_hz <= end, (
+                    f"{toml_path.name} 70cm: {freq_hz} Hz reads outside "
+                    f"the TX row [{start}, {end}] (MOR-5396)"
+                )
+
+
 class TestTxPolicy:
     """[tx_policy] parsing and validation (MOR-1912, ADR row 3a).
 

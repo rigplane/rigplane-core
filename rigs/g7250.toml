@@ -519,6 +519,7 @@ encode_rounding = "ceil"
 # 54 MHz, so the X6200's WFM (88-108) and Air (108-136) ranges are NOT
 # carried over. The named ham bands inside HF are inherited from X6200,
 # not probed on G7250.
+# TX table = hardware coverage; informational, the radio decides (MOR-5396).
 [[freq_ranges.ranges]]
 label = "HF"
 start_hz = 500000
@@ -534,14 +535,20 @@ max_power_w = 100  # preliminary vendor spec
 [[freq_ranges.ranges.bands]]
 name = "80m"
 start_hz = 3500000
-end_hz = 3800000
+end_hz = 4000000
 default_hz = 3600000
 max_power_w = 100  # preliminary vendor spec
 
 [[freq_ranges.ranges.bands]]
+name = "60m"
+start_hz = 5250000
+end_hz = 5450000
+default_hz = 5357000
+
+[[freq_ranges.ranges.bands]]
 name = "40m"
 start_hz = 7000000
-end_hz = 7200000
+end_hz = 7300000
 default_hz = 7100000
 max_power_w = 100  # preliminary vendor spec
 
