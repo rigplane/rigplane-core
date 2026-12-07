@@ -1373,8 +1373,8 @@
     return current && current.frequencyHz !== null ? current : null;
   }
 
-  function readSampleGeometry(element: HTMLElement): SampleGeometry | null {
-    if (scopeGestureBlocked) return null;
+  function readSampleGeometry(element: HTMLElement, heldPan = false): SampleGeometry | null {
+    if (scopeGestureBlocked && !heldPan) return null;
     const { width } = element.getBoundingClientRect();
     if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(startFreq)
       || !Number.isFinite(endFreq) || endFreq <= startFreq
@@ -1432,7 +1432,10 @@
   // identity/geometry the gesture actually depends on.
   function captureFrequencyStillCurrent(capture: GestureCapture, element: HTMLElement): boolean {
     const current = readAuthority();
-    const geometry = readSampleGeometry(element);
+    // MOR-5192: a pan already under way continues through the short frame gap
+    // the panel holds its picture through (MOR-5086). Its maths read only the
+    // values captured at pointerdown.
+    const geometry = readSampleGeometry(element, dragging && scopeWaiting);
     const ownReadback = current !== null && current.frequencyHz !== null
       && isTuningBurstObservation(current.receiver, current.frequencyHz);
     return current?.providerGeneration === capture.authority.providerGeneration
@@ -1745,7 +1748,8 @@
 
   $effect(() => {
     if (!scopeTraceVisible) untrack(clearSample);
-    else if (scopeWaiting) untrack(cancelScopeGestures);
+    // A pan under way survives the wait; a press not yet panned and a resize do not.
+    else if (scopeWaiting) untrack(() => { if (!dragging) cancelScopeGestures(); });
   });
 
   $effect(() => { if (managed) scopeDemandOn = scopeDemanded; });
