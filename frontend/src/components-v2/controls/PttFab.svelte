@@ -60,9 +60,15 @@
   use:holdButton
   aria-label={mode === 'latched' ? 'Release TX lock' : 'Push to talk'}
 >
-  {#if mode === 'latched'}
+  {#if mode === 'latched' && claim === 'on-air'}
     <MicOff size={28} />
     <span class="ptt-fab-label">TX LOCK</span>
+  {:else if mode === 'latched' && claim === 'unconfirmed'}
+    <MicOff size={28} />
+    <span class="ptt-fab-label">TX… LOCK</span>
+  {:else if mode === 'latched'}
+    <MicOff size={28} />
+    <span class="ptt-fab-label">KEYING…</span>
   {:else if mode === 'held' && claim === 'on-air'}
     <span class="ptt-fab-tx">TX</span>
   {:else if mode === 'held' && claim === 'unconfirmed'}

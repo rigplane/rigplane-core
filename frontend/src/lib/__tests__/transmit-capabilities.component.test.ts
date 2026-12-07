@@ -455,17 +455,29 @@ describe('operation variants and composite renderers', () => {
 
   it('portrait FAB shows TX only on the readback claim', async () => {
     const hold = { attach: () => ({ update() {}, destroy() {} }), abort() {}, destroy() {} };
-    component = mount(PttFab, { target, props: { mode: 'held', claim: 'keying', hold } });
-    flushSync();
-    expect(target.querySelector('button')!.textContent).not.toContain('TX');
-    await unmount(component);
-    component = mount(PttFab, { target, props: { mode: 'held', claim: 'unconfirmed', hold } });
-    flushSync();
-    expect(target.querySelector('button')!.textContent).toContain('TX…');
-    await unmount(component);
-    component = mount(PttFab, { target, props: { mode: 'held', claim: 'on-air', hold } });
-    flushSync();
-    expect(target.querySelector('button')!.textContent).toContain('TX');
+    // All claim values, momentary (held) and latched: TX / TX LOCK only
+    // once the readback says on; unconfirmed keeps its mark; every other
+    // claim reads as waiting, never as transmitting (MOR-5433 round 3).
+    const cases = [
+      { mode: 'held', claim: 'on-air', label: 'TX' },
+      { mode: 'held', claim: 'unconfirmed', label: 'TX…' },
+      { mode: 'held', claim: 'keying', label: 'PTT' },
+      { mode: 'held', claim: 'owed', label: 'PTT' },
+      { mode: 'held', claim: 'none', label: 'PTT' },
+      { mode: 'latched', claim: 'on-air', label: 'TX LOCK' },
+      { mode: 'latched', claim: 'unconfirmed', label: 'TX… LOCK' },
+      { mode: 'latched', claim: 'keying', label: 'KEYING…' },
+      { mode: 'latched', claim: 'owed', label: 'KEYING…' },
+      { mode: 'latched', claim: 'none', label: 'KEYING…' },
+    ] as const;
+    for (const { mode, claim, label } of cases) {
+      component = mount(PttFab, { target, props: { mode, claim, hold } });
+      flushSync();
+      const text = target.querySelector('button')!.textContent!.trim();
+      expect(text, `${mode}/${claim}`).toBe(label);
+      if (claim !== 'on-air') expect(text, `${mode}/${claim}`).not.toBe(mode === 'latched' ? 'TX LOCK' : 'TX');
+      await unmount(component);
+    }
   });
 
   it('keeps the phone TX-lock release unmarked', () => {

@@ -2,7 +2,8 @@
 """MOR-5433: the accepted-key verdicts (notice only).
 
 After an accepted key, if within about a second the existing readback
-reports a clearly-receive observation newer than the key — not unknown,
+reports a clearly-receive observation newer than the accepted key
+command — not unknown,
 not stale — while transmit is still requested, the authority records
 ``notice="radio_not_transmitting"`` with one warning log. If the
 readback is neither clearly receive nor clearly transmit at that same
@@ -41,6 +42,7 @@ from rigplane.runtime.managed_tx_state import (
     RADIO_NOT_TRANSMITTING_LAST_ERROR,
     TX_STATE_UNKNOWN_LAST_ERROR,
     AbortOperation,
+    ActuationOperation,
     ActuationResult,
     ActuationSettled,
     EffectToken,
@@ -133,11 +135,38 @@ class LegacyProbe:
         return False
 
 
+class SlowAcceptLane(FakeLane):
+    """A lane whose key command takes virtual time to be accepted."""
+
+    def __init__(self, clock: FakeClock, delay: float = 0.6) -> None:
+        super().__init__()
+        self._clock = clock
+        self._delay = delay
+
+    async def settle(
+        self,
+        effect: ManagedTxEffect,
+        *,
+        deadline_monotonic: float,
+        is_current: Callable[[], bool] | None = None,
+    ) -> ActuationSettled:
+        if effect.operation in (
+            ActuationOperation.PTT_ON,
+            ActuationOperation.TRANSMIT_ON,
+        ):
+            self._clock.now += self._delay
+        return await super().settle(
+            effect, deadline_monotonic=deadline_monotonic, is_current=is_current
+        )
+
+
 def _authority(
     probe: object | None = None,
+    lane: FakeLane | None = None,
+    clock: FakeClock | None = None,
 ) -> tuple[ManagedTxAuthority, FakeClock, FakeLane]:
-    clock = FakeClock()
-    lane = FakeLane()
+    clock = clock if clock is not None else FakeClock()
+    lane = lane if lane is not None else FakeLane()
     managed = ManagedTxAuthority(
         lane,
         FakeConfigStore(),
@@ -463,6 +492,53 @@ async def test_silent_readback_sets_unknown_notice_and_keeps_key_held(
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
         assert (await _snapshot(managed)).state.notice is None
         assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+    finally:
+        await _idle_close(managed)
+
+
+@pytest.mark.asyncio
+async def test_rx_from_before_acceptance_sets_unknown_not_silent() -> None:
+    """RX stamped after the request but before acceptance is stale.
+
+    The virtual clock advances while the key command is in flight: the
+    request is at 100.0, the accepted command at 100.6, and an RX
+    observation at 100.3 (whose PTT TTL can outlive the check delay)
+    must not turn a silent radio into ``radio_not_transmitting``.
+    """
+    probe = FakeProbe()
+    clock = FakeClock()
+    managed, clock, _ = _authority(probe, lane=SlowAcceptLane(clock), clock=clock)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        assert clock.now == pytest.approx(100.6)
+        assert managed._not_transmitting_due == pytest.approx(
+            100.6 + NOT_TRANSMITTING_CHECK_DELAY_S
+        )
+        probe.observe(100.3, tx=False)
+        clock.now = 100.6 + NOT_TRANSMITTING_CHECK_DELAY_S
+        await managed._process_due()
+        state = (await _snapshot(managed)).state
+        assert state.notice == TX_STATE_UNKNOWN_LAST_ERROR
+        assert state.notice != RADIO_NOT_TRANSMITTING_LAST_ERROR
+        assert state.last_error is None
+    finally:
+        await _idle_close(managed)
+
+
+@pytest.mark.asyncio
+async def test_rx_after_acceptance_still_sets_silent_notice() -> None:
+    """RX stamped after the accepted command keeps the silent verdict."""
+    probe = FakeProbe()
+    clock = FakeClock()
+    managed, clock, _ = _authority(probe, lane=SlowAcceptLane(clock), clock=clock)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(100.9, tx=False)
+        clock.now = 100.6 + NOT_TRANSMITTING_CHECK_DELAY_S
+        await managed._process_due()
+        state = (await _snapshot(managed)).state
+        assert state.notice == RADIO_NOT_TRANSMITTING_LAST_ERROR
+        assert state.last_error is None
     finally:
         await _idle_close(managed)
 

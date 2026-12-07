@@ -251,6 +251,10 @@ class ManagedTxAuthority:
         # MOR-5433: one-shot due for the accepted-but-silent verdict, armed
         # when an accepted key settles and read by the existing scheduler.
         self._not_transmitting_due: float | None = None
+        # The accepted key command's clock reading, stamped when the
+        # accepted settlement is processed; readback older than this is
+        # stale for the verdict even when newer than the key request.
+        self._not_transmitting_since: float | None = None
         self._release_drained = asyncio.Event()
         self._release_drained.set()
         self._shutting_down = False
@@ -1438,13 +1442,17 @@ class ManagedTxAuthority:
         scheduler wakes at the due; the existing readback then decides —
         no new polling loop, no new guard.
         """
-        self._not_transmitting_due = self._clock() + NOT_TRANSMITTING_CHECK_DELAY_S
+        self._not_transmitting_since = self._clock()
+        self._not_transmitting_due = (
+            self._not_transmitting_since + NOT_TRANSMITTING_CHECK_DELAY_S
+        )
 
     def _note_not_transmitting_locked(self) -> None:
         """Notice-only verdicts for an accepted key the readback never confirms.
 
         Fires about a second after an accepted key while transmit is still
-        requested. A clearly-receive observation newer than the key records
+        requested. A clearly-receive observation newer than the accepted
+        key command records
         ``radio_not_transmitting``; a readback that is neither clearly
         receive nor clearly transmit — unknown, stale, or the radio stopped
         answering — records ``tx_state_unknown``. Never unknown-from-before
@@ -1459,7 +1467,10 @@ class ManagedTxAuthority:
         unconfirmed from that same profile capability.
         """
         state = self._state
-        started = state.tx_started_at_monotonic
+        # Newer than the ACCEPTED key command, not the key request: an
+        # observation stamped while the command was still in flight (the
+        # PTT TTL can exceed the check delay) proves nothing about the key.
+        started = self._not_transmitting_since
         probe = getattr(self._radio_tx, "radio_rx_since", None)
         supported = getattr(self._radio_tx, "tx_readback_supported", None)
         if callable(supported):
