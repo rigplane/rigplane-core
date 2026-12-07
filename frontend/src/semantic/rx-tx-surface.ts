@@ -240,10 +240,15 @@ export const txSessionState = (tx: TxAuthoritySnapshot): TxSessionState =>
  *
  * - `on-air`: the readback says transmitting — the only state that may
  *   render a bare `TX`.
- * - `keying`: our key is outstanding but the readback has not said on yet —
- *   render the keying wording, never `TX`.
- * - `unconfirmed`: our key is outstanding and the radio declares no TX
- *   readback at all — render the unconfirmed mark, never a bare `TX`.
+ * - `keying`: our key is outstanding but the readback has not said on yet
+ *   and the last observation still positively says receive — render the
+ *   keying wording, never `TX`. This is the initial confirmation wait.
+ * - `unconfirmed`: our key is outstanding and TX is not currently
+ *   confirmed — the radio declares no TX readback at all, or a readback
+ *   that had been observed is lost/expired (`radioTx: 'unknown'` with
+ *   uncertain risk) while the key is still held — render the unconfirmed
+ *   mark, never a bare `TX`. A transmission that was on the air does not
+ *   go dark just because its observation expired.
  * - `owed`: the release is still owed without a confirming RX readback —
  *   the releasing phase, a failed release that still owes the release
  *   (`releaseRequired`), or the same debt seen only as uncertain TX risk.
@@ -293,7 +298,17 @@ export function txClaim(tx: TxAuthoritySnapshot): ManagedTxClaim {
   // still says TX the claim keeps the solid confirmed-TX lamp look.
   if (!intentHeld(tx) && releaseOwed(tx)) return readbackOn(tx) ? 'owed-on-air' : 'owed';
   if (readbackOn(tx)) return 'on-air';
-  if (intentHeld(tx)) return readbackSupported(tx) ? 'keying' : 'unconfirmed';
+  if (intentHeld(tx)) {
+    if (!readbackSupported(tx)) return 'unconfirmed';
+    // The readback was there and is now lost/expired while the key is
+    // still held: no current observation and uncertain risk. Keep at
+    // least the hollow unconfirmed lamp (the pre-feature fail-closed
+    // reading) instead of falling back to dark `keying`. The initial
+    // wait is distinct: its last observation still positively says
+    // receive (`radioTx: 'off'`), so it stays `keying` unchanged.
+    if (tx.radioTx === 'unknown' && tx.txRisk === 'uncertain') return 'unconfirmed';
+    return 'keying';
+  }
   return 'none';
 }
 

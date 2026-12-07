@@ -35,8 +35,9 @@
   // MOR-5433 round 2: the lamp follows the radio's readback, not our
   // command (`txClaim` in `semantic/rx-tx-surface.ts`, the one shared rule).
   // `on-air` alone lights it. `keying` — our key outstanding, readback not
-  // on yet — stays dark: no TX claim. `unconfirmed` (no TX readback declared)
-  // keeps the MOR-2671 hollow lamp plus the unconfirmed sentence. `owed`
+  // on yet, last observation still receive — stays dark: no TX claim.
+  // `unconfirmed` (no TX readback declared, or a held key whose readback
+  // was lost/expired) keeps the MOR-2671 hollow lamp plus the unconfirmed sentence. `owed`
   // (a release still owed) keeps the legacy fail-closed hollow lamp:
   // unkeying and force-off behave exactly as before.
   let claim = $derived(txClaim(txState));

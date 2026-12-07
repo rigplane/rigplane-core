@@ -381,7 +381,14 @@ function meterRfState(tx: MetersTxAuthority): MeterRfState {
   const held = tx.phase === 'key-confirm-pending'
     || tx.phase === 'active'
     || (tx.phase === 'failed' && tx.intent !== null && tx.intent !== undefined);
-  if (held) return tx.txReadback === 'unsupported' ? 'uncertain' : 'unknown';
+  if (held) {
+    // A lost/expired readback while held (`unknown` + uncertain risk)
+    // keeps the hollow uncertain reading, exactly where `txClaim` reads
+    // `unconfirmed`; the initial wait (last observation still receive)
+    // stays `unknown`, where `txClaim` reads `keying`.
+    if (tx.txReadback === 'unsupported') return 'uncertain';
+    return tx.radioTx === 'unknown' && tx.txRisk === 'uncertain' ? 'uncertain' : 'unknown';
+  }
   if (tx.phase === 'releasing' || tx.releaseRequired === true || tx.txRisk === 'uncertain') return 'uncertain';
   return tx.radioTx === 'off' && tx.txRisk === 'none' ? 'receiving' : 'unknown';
 }

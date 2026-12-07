@@ -199,6 +199,13 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
     // The radio declares no TX readback at all: the key renders as unconfirmed, never bare TX.
     ['unconfirmed', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'off', txReadback: 'unsupported' })],
     ['unconfirmed', snap({ phase: 'active', intent: 'latched', radioTx: 'unknown', txReadback: 'unsupported' })],
+    // A readback that said TX and then expired while the key is still
+    // held: no current observation, uncertain risk. At least the hollow
+    // unconfirmed lamp stays — never dark `keying`, never bare TX. The
+    // initial wait above (`radioTx: 'off'`) stays `keying` unchanged.
+    ['unconfirmed', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'unknown', txRisk: 'uncertain' })],
+    ['unconfirmed', snap({ phase: 'active', intent: 'latched', radioTx: 'unknown', txRisk: 'uncertain' })],
+    ['unconfirmed', snap({ phase: 'failed', intent: 'momentary', radioTx: 'unknown', txRisk: 'uncertain' })],
     // A release still owed keeps the legacy fail-closed hollow TX.
     ['owed', snap({ phase: 'releasing', intent: 'momentary', radioTx: 'off' })],
     ['owed', snap({ phase: 'releasing', intent: null, radioTx: 'unknown' })],
