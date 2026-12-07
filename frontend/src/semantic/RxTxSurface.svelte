@@ -116,7 +116,7 @@
   onDestroy(() => { alive = false; pttHold.destroy(); });
   let pressed = $derived(tx.phase !== 'idle' && tx.phase !== 'failed');
   let showTxState = $derived(
-    tx.phase !== 'idle' || rf === 'transmitting' || rf === 'uncertain' || tx.fault !== null,
+    tx.phase !== 'idle' || rf === 'transmitting' || rf === 'uncertain' || tx.fault !== null || tx.notice != null,
   );
   let known = $derived(view.txTarget.status === 'known');
   let receiver = $derived(view.txTarget.status === 'known' ? view.txTarget.receiver : undefined);
@@ -180,9 +180,9 @@
   <!-- MOR-1792: `data-fault` stays the machine channel and gains
        `data-fault-legs` (the authority's own per-leg codes, space separated);
        the TEXT is the operator's sentence, never the bare enum word. -->
-  {#if tx.fault}
+  {#if tx.fault || tx.notice}
     <p
-      class="rx-tx-fault" data-testid="rx-tx-fault" data-fault={tx.fault}
+      class="rx-tx-fault" data-testid="rx-tx-fault" data-fault={tx.fault ?? tx.notice}
       data-fault-legs={tx.faultDetail && tx.faultDetail.length > 0 ? tx.faultDetail.join(' ') : undefined}
     >{faultMessage(tx)}</p>
   {/if}

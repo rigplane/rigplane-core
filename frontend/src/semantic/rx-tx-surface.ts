@@ -31,6 +31,8 @@ export interface TxAuthoritySnapshot {
    *  (older server, hand-built fixture) reads as `supported`. */
   txReadback?: 'supported' | 'unsupported';
   fault: string | null;
+  /** MOR-5433: notice about what the radio answered; never a fault. */
+  notice?: string | null;
   faultDetail?: readonly string[] | null;
   fresh?: boolean;
 }
@@ -196,6 +198,12 @@ export function faultMessage(tx: TxAuthoritySnapshot): string {
     return t('core.toast.txRadioNotTransmitting');
   }
   if (tx.fault === UNKNOWN_TX_STATE_FAULT) {
+    return t('core.toast.txStateUnknown');
+  }
+  if (tx.notice === NOT_TRANSMITTING_FAULT) {
+    return t('core.toast.txRadioNotTransmitting');
+  }
+  if (tx.notice === UNKNOWN_TX_STATE_FAULT) {
     return t('core.toast.txStateUnknown');
   }
   if (isCompletedCutFault(tx.fault)) {

@@ -1106,6 +1106,7 @@
       <PttFab
         mode={pttMode}
         hold={pttHold}
+        claim={pttFabClaim}
       />
     {/if}
   </nav>

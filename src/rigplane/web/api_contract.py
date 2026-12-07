@@ -252,6 +252,7 @@ class ManagedTransmitBlockRecord(TypedDict):
     intent: NotRequired[ManagedTxIntentRecord]
     releaseRequired: NotRequired[bool]
     lastError: NotRequired[str | None]
+    notice: NotRequired[str | None]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]
     abortErrors: NotRequired[list[ManagedTxAbortErrorRecord]]
     tot: NotRequired[ManagedTxTotRecord]

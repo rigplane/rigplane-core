@@ -69,6 +69,16 @@ class RadioTxProbe(Protocol):
         """
         ...
 
+    def tx_readback_supported(self) -> bool:
+        """Whether the profile declares a TX-state readback at all.
+
+        Optional on a probe: absent reads as supported (a probe that can
+        answer the two legs above). A radio whose profile declares no
+        TX-state observation (X6100, TX-500) returns ``False`` here, from
+        the profile capability — never from a model name.
+        """
+        ...
+
 
 # The refusal code for a TX start while the radio reports TX and Core holds
 # and owes none (MOR-3537). One code whoever keyed the radio (MOR-3921).
@@ -1416,6 +1426,7 @@ class ManagedTxAuthority:
                 and not state.release_required
                 and state.pending_effect is None
                 and state.last_error is None
+                and state.notice is None
             ):
                 self._state = replace(state, last_error=TOT_EXPIRED_LAST_ERROR)
                 self._notify_changed_locked()
@@ -1439,19 +1450,33 @@ class ManagedTxAuthority:
         answering — records ``tx_state_unknown``. Never unknown-from-before
         the key, never stale-as-receive: short unknown samples around key
         and release resolve before this one-shot deadline, so they produce
-        no verdict on their own and the line never flickers. Radios with no
-        TX state (no RX leg on the probe) give no verdict. Sets
-        ``last_error`` (the UI fault line and the support report carry it)
-        with one warning log; it never unkeys, refuses or blocks anything.
+        no verdict on their own and the line never flickers. Sets
+        ``notice`` — not ``last_error`` — so no projection can read it as
+        a failed state (the UI notice line and the support report carry
+        it) with one warning log; it never unkeys, refuses or blocks
+        anything. A radio whose profile declares no TX readback gives no
+        verdict at all: the frontend already renders its key as
+        unconfirmed from that same profile capability.
         """
         state = self._state
         started = state.tx_started_at_monotonic
         probe = getattr(self._radio_tx, "radio_rx_since", None)
+        supported = getattr(self._radio_tx, "tx_readback_supported", None)
+        if callable(supported):
+            try:
+                supported = bool(supported())
+            except Exception:
+                logger.debug(
+                    "managed TX readback-capability check failed", exc_info=True
+                )
+                return
         if (
             state.intent.kind is ManagedTxIntentKind.RX
             or started is None
             or state.last_error is not None
+            or state.notice is not None
             or probe is None
+            or supported is False
         ):
             return
         try:
@@ -1460,7 +1485,7 @@ class ManagedTxAuthority:
             logger.debug("managed TX not-transmitting readback failed", exc_info=True)
             return
         if clearly_receive:
-            self._state = replace(state, last_error=RADIO_NOT_TRANSMITTING_LAST_ERROR)
+            self._state = replace(state, notice=RADIO_NOT_TRANSMITTING_LAST_ERROR)
             logger.warning(
                 "managed TX key accepted but the radio still reports receive; "
                 "leaving the key held (notice only)"
@@ -1477,7 +1502,7 @@ class ManagedTxAuthority:
             return
         if clearly_transmit:
             return
-        self._state = replace(state, last_error=TX_STATE_UNKNOWN_LAST_ERROR)
+        self._state = replace(state, notice=TX_STATE_UNKNOWN_LAST_ERROR)
         logger.warning(
             "managed TX key accepted but the radio's TX state is unknown; "
             "leaving the key held (notice only)"

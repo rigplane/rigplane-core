@@ -626,6 +626,37 @@ describe('key intent gating', () => {
     }
   });
 
+  // MOR-5433 review: a notice is not a failed state. After each notice the
+  // key control is enabled, a new key attempt is sent, and the notice
+  // clears on that attempt.
+  it.each(['radio_not_transmitting', 'tx_state_unknown'] as const)(
+    'after %s notice the key is enabled, a new attempt is sent and the notice clears', (code) => {
+      const projected = projectManagedTx({
+        schemaVersion: 1, sampledAt: '2026-09-05T00:00:00Z',
+        managedTransmit: {
+          status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
+          lastError: null, notice: code, lastActuation: null, abortErrors: [],
+          tot: { configuredSeconds: null, active: false, remainingMs: null, expiresAt: null },
+        },
+        txObservation: { observedPtt: 'off' },
+      }, false);
+      expect(projected.phase).toBe('idle');
+      expect(projected.fault).toBeNull();
+      expect(projected.notice).toBe(code);
+      const handlers = inertHandlers();
+      const noticeSnap = snap({ phase: projected.phase, fault: projected.fault, notice: projected.notice });
+      withSurface(topologyFixtures['1/single'], noticeSnap, (s) => {
+        expect(s.key().disabled).toBe(false);
+        expect(target.querySelector('[data-testid="rx-tx-fault"]')).not.toBeNull();
+        s.key().click();
+        expect(handlers.onRequestKey).toHaveBeenCalledTimes(1);
+      }, handlers);
+      withSurface(topologyFixtures['1/single'], snap({}), (s) => {
+        expect(target.querySelector('[data-testid="rx-tx-fault"]')).toBeNull();
+        expect(s.key().disabled).toBe(false);
+      });
+    });
+
   // The classification above is per-code, not a blanket amnesty: an
   // unknown fault still blocks with the generic sentence.
   it('an unknown fault still blocks the key with the generic sentence', () => {

@@ -522,6 +522,7 @@ class ManagedTransmitBlockPublic(_Strict):
     intent: ManagedTxIntentPublic | None = None
     releaseRequired: bool | None = None
     lastError: str | None = None
+    notice: str | None = None
     lastActuation: ManagedTxActuationPublic | None = None
     abortErrors: list[ManagedTxAbortErrorPublic] = Field(default_factory=list)
     tot: ManagedTxTotPublic | None = None

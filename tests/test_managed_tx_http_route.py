@@ -187,6 +187,7 @@ async def test_get_projects_one_authority_snapshot_and_separate_observation() ->
         "intent": {"kind": "transmit"},
         "releaseRequired": True,
         "lastError": None,
+        "notice": None,
         "lastActuation": None,
         "abortErrors": [],
         "tot": {

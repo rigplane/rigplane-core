@@ -2333,7 +2333,7 @@
 
   <!-- Server failure stays visible beside every RX/TX presentation. -->
   {#snippet txFaultRecovery()}
-    {#if txState.phase === 'failed'}
+    {#if txState.phase === 'failed' || txState.notice}
       <!-- MOR-4978 round 4: a drained TOT cut is a completed, clean release,
            not pending recovery — the recovery note must not claim otherwise
            once the state is settled back in RX. The narrow layout (which has
@@ -2343,7 +2343,7 @@
            pending recovery — it reads as its sentence from the moment it
            fires, whether the key is still held or already released.
            Round 2: the unknown-TX-state notice is the same class. -->
-      {@const settledCut = (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
+      {@const settledCut = txState.notice != null || (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
       <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
         {#if settledCut}
           <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>

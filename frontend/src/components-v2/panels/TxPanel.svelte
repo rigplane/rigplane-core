@@ -228,7 +228,7 @@
   // is outstanding, the unconfirmed mark where the radio declares no TX
   // readback. The unkey control below stays ungated whatever the readback.
   let claim = $derived(txClaim(txState));
-  let fault = $derived(txState.fault);
+  let fault = $derived(txState.fault ?? txState.notice ?? null);
   // Only the managed projection may name RX/TX. Stale or uncertain stays unknown.
   let rf = $derived(
     txState.radioTx === 'on' || txState.txRisk === 'confirmed-on'

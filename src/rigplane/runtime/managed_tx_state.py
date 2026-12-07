@@ -45,16 +45,16 @@ class ManagedTxActuationRefused(CommandError):
         self.reason = reason
 
 
-#: What an accepted-but-silent key leaves in ``ManagedTxState.last_error``
+#: What an accepted-but-silent key leaves in ``ManagedTxState.notice``
 #: (MOR-5433): the key command was accepted yet the existing readback kept
-#: reporting receive. A plain code, not a sentence, like ``tot_expired``:
-#: the API already serves the field as a string and the UI already renders
-#: a non-null one as the TX fault. It survives the release that follows so
-#: the notice outlives the over; the next accepted key clears it (``_on``).
+#: reporting receive. A plain code, not a sentence. It is a notice, not
+#: an error: it lives in its own field so no projection can read it as a
+#: failed state, it survives the release that follows so the notice
+#: outlives the over, and the next accepted key clears it (``_on``).
 RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
 
 #: What an accepted key with an unreadable TX state leaves in
-#: ``ManagedTxState.last_error`` (MOR-5433 round 2): the key command was
+#: ``ManagedTxState.notice`` (MOR-5433 round 2): the key command was
 #: accepted yet at the same one-shot deadline the readback was neither
 #: clearly-receive nor clearly-transmit — unknown, stale, or the radio
 #: stopped answering. Same notice-only lifecycle as
@@ -63,9 +63,7 @@ RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
 #: or blocks anything.
 TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
 
-#: Every MOR-5433 notice-only verdict: informational like a completed cut,
-#: never key-blocking (the UI key-blocked hint and the pending-recovery
-#: note skip these; the fault line and the support report carry them).
+#: Every MOR-5433 notice code (kept name for existing importers).
 NOTICE_LAST_ERRORS = frozenset(
     {RADIO_NOT_TRANSMITTING_LAST_ERROR, TX_STATE_UNKNOWN_LAST_ERROR}
 )
@@ -150,6 +148,8 @@ class ManagedTxState:
     current_abort_token: EffectToken | None = None
     last_actuation: ActuationDiagnostic | None = None
     last_error: str | None = None
+    #: MOR-5433 notice about what the radio answered; never an error.
+    notice: str | None = None
     abort_errors: tuple[AbortError, ...] = ()
 
     def __post_init__(self) -> None:
@@ -325,6 +325,7 @@ def _on(
         pending_effect=effect,
         current_abort_token=None,
         last_error=None,
+        notice=None,
     )
     return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
 
@@ -350,23 +351,13 @@ def _settle(state: ManagedTxState, event: ActuationSettled) -> ManagedTxTransiti
                 if event.result is ActuationResult.ACCEPTED
                 else settled.release_plan
             ),
+            # MOR-5433 notices live in ``notice`` and are untouched here:
+            # a clean release must not clear them, and the next accepted
+            # key clears them in ``_on``.
             last_error=(
-                # MOR-5433: the accepted-but-silent and TX-state-unknown
-                # notices outlive the over they name — a clean release
-                # must not clear them, or nothing would remain for the
-                # support report. A newer verdict (a rejection, a release
-                # error) still wins, and the next accepted key clears
-                # them in ``_on``.
-                state.last_error
-                if (
-                    event.result is ActuationResult.ACCEPTED
-                    and state.last_error in NOTICE_LAST_ERRORS
-                )
-                else (
-                    None
-                    if event.result is ActuationResult.ACCEPTED
-                    else event.error or event.result.value
-                )
+                None
+                if event.result is ActuationResult.ACCEPTED
+                else event.error or event.result.value
             ),
         )
     elif event.result is ActuationResult.ACCEPTED:

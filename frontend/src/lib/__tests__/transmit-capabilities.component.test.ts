@@ -453,6 +453,21 @@ describe('operation variants and composite renderers', () => {
     assertCapability(target.querySelector('.repeater-surface button'), TRANSMIT_CAPABILITIES.repeater);
   });
 
+  it('portrait FAB shows TX only on the readback claim', async () => {
+    const hold = { attach: () => ({ update() {}, destroy() {} }), abort() {}, destroy() {} };
+    component = mount(PttFab, { target, props: { mode: 'held', claim: 'keying', hold } });
+    flushSync();
+    expect(target.querySelector('button')!.textContent).not.toContain('TX');
+    await unmount(component);
+    component = mount(PttFab, { target, props: { mode: 'held', claim: 'unconfirmed', hold } });
+    flushSync();
+    expect(target.querySelector('button')!.textContent).toContain('TX…');
+    await unmount(component);
+    component = mount(PttFab, { target, props: { mode: 'held', claim: 'on-air', hold } });
+    flushSync();
+    expect(target.querySelector('button')!.textContent).toContain('TX');
+  });
+
   it('keeps the phone TX-lock release unmarked', () => {
     const hold = { attach: () => ({ update() {}, destroy() {} }), abort() {}, destroy() {} };
     component = mount(PttFab, { target, props: { mode: 'latched', hold } });

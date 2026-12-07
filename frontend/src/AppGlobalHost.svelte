@@ -142,12 +142,12 @@
     </div>
   {/if}
 
-  {#if txState.fault}
+  {#if txState.fault || txState.notice}
     <!-- MOR-4978 round 4: the badge reads the same operator sentence as the
          TX panel (`faultMessage`) — a named cut in its own words, an unknown
          code in the generic fault text — never the bare wire code. `data-fault`
          stays the machine channel for support. -->
-    <div class="global-tx-fault" role="alert" data-testid="global-tx-fault" data-fault={txState.fault}>
+    <div class="global-tx-fault" role="alert" data-testid="global-tx-fault" data-fault={txState.fault ?? txState.notice}>
       {faultMessage(txState)}
     </div>
   {/if}

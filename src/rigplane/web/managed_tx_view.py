@@ -68,6 +68,7 @@ def build_managed_tx_view(
             "intent": _intent_view(state.intent),
             "releaseRequired": state.release_required,
             "lastError": state.last_error,
+            "notice": state.notice,
             "lastActuation": (
                 None
                 if state.last_actuation is None

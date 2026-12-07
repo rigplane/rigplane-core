@@ -84,6 +84,7 @@ def test_ptt_snapshot_serializes_the_authority_state_and_separate_observation() 
             "intent": {"kind": "ptt", "owner": "opaque-owner-token"},
             "releaseRequired": True,
             "lastError": None,
+            "notice": None,
             "lastActuation": None,
             "abortErrors": [],
             "tot": {
@@ -107,6 +108,7 @@ def test_rx_release_debt_is_not_inferred_from_observed_ptt() -> None:
         "intent": {"kind": "rx"},
         "releaseRequired": True,
         "lastError": None,
+        "notice": None,
         "lastActuation": None,
         "abortErrors": [],
         "tot": {
@@ -129,6 +131,7 @@ def test_observation_changes_only_the_diagnostic_block(
         "intent": {"kind": "rx"},
         "releaseRequired": False,
         "lastError": None,
+        "notice": None,
         "lastActuation": None,
         "abortErrors": [],
         "tot": {
@@ -172,6 +175,7 @@ def test_diagnostics_preserve_normalized_values_and_hide_internal_tokens() -> No
         "intent": {"kind": "transmit"},
         "releaseRequired": True,
         "lastError": "provider error text",
+        "notice": None,
         "lastActuation": {
             "operation": "transmit_on",
             "result": "uncertain",

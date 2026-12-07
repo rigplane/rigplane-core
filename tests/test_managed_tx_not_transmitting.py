@@ -4,10 +4,10 @@
 After an accepted key, if within about a second the existing readback
 reports a clearly-receive observation newer than the key — not unknown,
 not stale — while transmit is still requested, the authority records
-``last_error="radio_not_transmitting"`` with one warning log. If the
+``notice="radio_not_transmitting"`` with one warning log. If the
 readback is neither clearly receive nor clearly transmit at that same
 one-shot deadline — unknown, stale, or the radio stopped answering —
-it records ``last_error="tx_state_unknown"`` instead (round 2). Either
+it records ``notice="tx_state_unknown"`` instead (round 2). Either
 verdict never unkeys, refuses or blocks anything: the release debt stays
 intact, the release preserves the notice, and the next accepted key
 clears it.
@@ -201,7 +201,8 @@ async def test_silent_key_sets_notice_and_keeps_key_held(
         assert "still reports receive" in caplog.records[0].message
 
         state = (await _snapshot(managed)).state
-        assert state.last_error == RADIO_NOT_TRANSMITTING_LAST_ERROR
+        assert state.notice == RADIO_NOT_TRANSMITTING_LAST_ERROR
+        assert state.last_error is None
         # Notice only: the key is still held, the release debt intact.
         assert state.intent.kind is ManagedTxIntentKind.PTT
         assert state.release_required
@@ -211,11 +212,12 @@ async def test_silent_key_sets_notice_and_keeps_key_held(
         released = (await _snapshot(managed)).state
         assert released.intent.kind is ManagedTxIntentKind.RX
         assert not released.release_required
-        assert released.last_error == RADIO_NOT_TRANSMITTING_LAST_ERROR
+        assert released.notice == RADIO_NOT_TRANSMITTING_LAST_ERROR
+        assert released.last_error is None
 
         # The next accepted key starts a new over and clears the notice.
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
-        assert (await _snapshot(managed)).state.last_error is None
+        assert (await _snapshot(managed)).state.notice is None
         assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
     finally:
         await _idle_close(managed)
@@ -289,12 +291,11 @@ async def test_stale_pre_key_rx_never_blames_the_frequency() -> None:
         probe.observe(99.0, tx=False)
         clock.now = 101.0
         await managed._process_due()
-        assert (await _snapshot(managed)).state.last_error == (
-            TX_STATE_UNKNOWN_LAST_ERROR
-        )
-        assert (await _snapshot(managed)).state.last_error != (
-            RADIO_NOT_TRANSMITTING_LAST_ERROR
-        )
+        assert (await _snapshot(managed)).state.notice == TX_STATE_UNKNOWN_LAST_ERROR
+        assert (await _snapshot(managed)).state.last_error is None
+        assert (
+            await _snapshot(managed)
+        ).state.notice != RADIO_NOT_TRANSMITTING_LAST_ERROR
     finally:
         await _idle_close(managed)
 
@@ -446,7 +447,8 @@ async def test_silent_readback_sets_unknown_notice_and_keeps_key_held(
         assert "TX state is unknown" in caplog.records[0].message
 
         state = (await _snapshot(managed)).state
-        assert state.last_error == TX_STATE_UNKNOWN_LAST_ERROR
+        assert state.notice == TX_STATE_UNKNOWN_LAST_ERROR
+        assert state.last_error is None
         # Notice only: the key is still held, the release debt intact.
         assert state.intent.kind is ManagedTxIntentKind.PTT
         assert state.release_required
@@ -454,11 +456,12 @@ async def test_silent_readback_sets_unknown_notice_and_keeps_key_held(
         # A clean release preserves the notice for the support report.
         assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
         released = (await _snapshot(managed)).state
-        assert released.last_error == TX_STATE_UNKNOWN_LAST_ERROR
+        assert released.notice == TX_STATE_UNKNOWN_LAST_ERROR
+        assert released.last_error is None
 
         # The next accepted key starts a new over and clears the notice.
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
-        assert (await _snapshot(managed)).state.last_error is None
+        assert (await _snapshot(managed)).state.notice is None
         assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
     finally:
         await _idle_close(managed)
@@ -474,9 +477,8 @@ async def test_stale_readback_sets_unknown_notice_not_silent() -> None:
         probe.observe(99.0, tx=False)
         clock.now = 100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
         await managed._process_due()
-        assert (await _snapshot(managed)).state.last_error == (
-            TX_STATE_UNKNOWN_LAST_ERROR
-        )
+        assert (await _snapshot(managed)).state.notice == TX_STATE_UNKNOWN_LAST_ERROR
+        assert (await _snapshot(managed)).state.last_error is None
     finally:
         await _idle_close(managed)
 
@@ -506,9 +508,9 @@ async def test_unknown_verdict_yields_to_fresh_receive() -> None:
         probe.observe(100.5, tx=False)
         clock.now = 100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
         await managed._process_due()
-        assert (await _snapshot(managed)).state.last_error == (
-            RADIO_NOT_TRANSMITTING_LAST_ERROR
-        )
+        assert (
+            await _snapshot(managed)
+        ).state.notice == RADIO_NOT_TRANSMITTING_LAST_ERROR
     finally:
         await _idle_close(managed)
 
@@ -536,5 +538,58 @@ async def test_stopped_radio_answers_neither_leg_for_both_families(
         clock.advance(1.03)
         assert composition.radio_tx_since(9.0) is False
         assert composition.radio_rx_since(9.0) is False
+    finally:
+        await composition.shutdown(asyncio.Event())
+
+
+class NoReadbackProbe(FakeProbe):
+    """A probe whose profile declares no TX readback (X6100/TX-500 shape)."""
+
+    def tx_readback_supported(self) -> bool:
+        return False
+
+
+@pytest.mark.asyncio
+async def test_no_readback_profile_gives_no_answering_notice() -> None:
+    """No TX readback: no 'radio not answering' notice at all.
+
+    The frontend renders the key as unconfirmed from the same profile
+    capability; the authority must not invent an answering verdict.
+    """
+    probe = NoReadbackProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        clock.now = 100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
+        await managed._process_due()
+        state = (await _snapshot(managed)).state
+        assert state.notice is None
+        assert state.last_error is None
+        assert state.intent.kind is ManagedTxIntentKind.PTT
+    finally:
+        await _idle_close(managed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "profile_file,expected",
+    [("x6100.toml", False), ("tx500.toml", False), ("ic7300.toml", True)],
+)
+async def test_tx_readback_decided_from_profile_capability(
+    profile_file: str, expected: bool
+) -> None:
+    """At least two no-readback profiles and one with readback (MOR-5433)."""
+    from rigplane.core.capabilities import CAP_TX_READBACK
+    from rigplane.profiles.rig_loader import load_rig
+
+    rig = load_rig(Path("rigs") / profile_file)
+    assert (CAP_TX_READBACK in rig.capabilities) is expected
+    composition = ManagedTxComposition(
+        StubActuator(),
+        config_path=Path("/tmp/mor5433-tx.json"),
+        tx_readback_supported=CAP_TX_READBACK in rig.capabilities,
+    )
+    try:
+        assert composition.tx_readback_supported() is expected
     finally:
         await composition.shutdown(asyncio.Event())
