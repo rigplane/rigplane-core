@@ -1,7 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 
 test.use({ actionTimeout: 10_000 });
-test.setTimeout(30_000);
 
 async function open(page: Page, path: string, inset: number) {
   await page.goto(path);
