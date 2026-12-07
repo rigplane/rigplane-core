@@ -10,6 +10,7 @@ from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.profiles import resolve_radio_profile
 from rigplane.core.civ import CivRequestTracker
 from rigplane.core.state_store import StateStore
+from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
@@ -84,6 +85,9 @@ class _IcomActuator(_DelayedWire):
         # holds another write's unclaimed answer (MOR-2860); none here does.
         self._civ_request_tracker = CivRequestTracker()
         self._civ_get_timeout = 2.0
+        # MOR-5293: a release counts only on a verified RX readback, so
+        # ``CoreRadio.actuate`` asks the profile for the TX-state command.
+        self._profile = resolve_radio_profile(model="IC-9700")
 
     async def _send_civ_raw(
         self,
@@ -99,6 +103,19 @@ class _IcomActuator(_DelayedWire):
         if wait_response:
             return CivFrame(to_addr=0xE0, from_addr=self._radio_addr, command=0xFB)
         return None
+
+    async def read_transmit_state(
+        self,
+        *,
+        is_current: Callable[[], bool] | None = None,
+        **_kw: Any,
+    ) -> TxStateReading:
+        # MOR-5293: answer the in-actuation confirming read the way a radio
+        # would — the PTT state this fake last wrote.
+        del is_current, _kw
+        return TxStateReading(
+            value=self.wire[-1] if self.wire else False, verified_readback=True
+        )
 
 
 @pytest.mark.asyncio

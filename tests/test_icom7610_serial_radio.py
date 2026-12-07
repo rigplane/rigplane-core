@@ -318,6 +318,7 @@ class _FakeSerialCivLink:
         ptt_off_answer: int | None = 0xFB,
         answer_identity: bool = True,
         model_id: int = 0x98,
+        ptt_state_answer: int | None = None,
     ) -> None:
         self._fail_connect = fail_connect
         self._fail_connect_calls = set(fail_connect_calls or set())
@@ -333,6 +334,12 @@ class _FakeSerialCivLink:
         self.device_history: list[str] = []
         self.lifecycle_events = lifecycle_events
         self.ptt_off_answer = ptt_off_answer
+        # MOR-5293: a release counts only on a verified RX readback, so
+        # ``CoreRadio.actuate`` follows the unkey with the ``1C 00`` TX-state
+        # read. ``ptt_state_answer`` (0x00 RX, 0x01 TX) makes the fake answer
+        # that read like a radio would; the default, ``None``, answers nothing,
+        # for tests that need the read to go unanswered.
+        self.ptt_state_answer = ptt_state_answer
         # MOR-3071: every serial connect now gates CONNECTED on the
         # profile's identity read (19 00), so by default the fake answers
         # it like a real radio would; tests that need an identity-silent
@@ -431,6 +438,23 @@ class _FakeSerialCivLink:
                         )
                     )
                 )
+            return
+        # MOR-5293: the ``1C 00`` TX-state read that follows the unkey.
+        if payload[4:-1] == b"\x1c\x00" and self.ptt_state_answer is not None:
+            self._responses.put_nowait(
+                bytes(
+                    (
+                        0xFE,
+                        0xFE,
+                        payload[3],
+                        payload[2],
+                        0x1C,
+                        0x00,
+                        self.ptt_state_answer,
+                        0xFD,
+                    )
+                )
+            )
             return
         # ``CoreRadio.actuate`` waits for the answer to the ``1C 00 00`` unkey
         # and distrusts it while another write's answer may be unclaimed
