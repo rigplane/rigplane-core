@@ -65,6 +65,9 @@ class _DelayedWire:
 
 class _IcomActuator(_DelayedWire):
     actuate = CoreRadio.actuate
+    # MOR-5293: ``actuate`` confirms a release through this method, which
+    # asks the fake's own ``read_transmit_state`` below.
+    _confirm_release_by_readback = CoreRadio._confirm_release_by_readback
     ICOM_PTT_ON_ACK_TIMEOUT_S = CoreRadio.ICOM_PTT_ON_ACK_TIMEOUT_S
 
     def __init__(self) -> None:
