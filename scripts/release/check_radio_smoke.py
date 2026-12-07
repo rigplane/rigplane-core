@@ -12,8 +12,10 @@ validate: schema 1, matching ``kind``, ``core_version`` equal to the tag
 version, ``git_sha`` equal to the tagged commit, ``verdict == "PASS"``, a
 parseable non-future ``generated_at`` — plus, for the TX fragment, all five
 sequences PASS with no stuck TX, no release debt and the radio back in RX,
-and for the RX fragment a non-empty all-PASS ``radios`` map. Every violation
-prints one line to stderr; the exit status is non-zero if any exist.
+and for the RX fragment a non-empty all-PASS ``radios`` map plus a
+delivered-frame count on every listed ``audio_rows`` entry (MOR-5313).
+Every violation prints one line to stderr; the exit status is non-zero
+if any exist.
 
 Stdlib only; needs Python >= 3.11 (tomllib). In CI it runs through
 ``uv run --no-project python`` on the matrix interpreter because the
@@ -110,17 +112,48 @@ def _validate_tx(payload: dict[str, Any]) -> list[str]:
     return violations
 
 
+def _validate_rx_audio(payload: dict[str, Any]) -> list[str]:
+    """MOR-5313: every claimed RX audio row carries a delivered-frame count."""
+    if "audio_rows" not in payload:
+        return []
+    audio = payload["audio_rows"]
+    if not isinstance(audio, dict):
+        return [f"audio_rows must be an object, got {audio!r}"]
+    violations = []
+    for name in sorted(audio):
+        entry = audio[name]
+        if not isinstance(entry, dict):
+            violations.append(f'audio_rows["{name}"] must be an object, got {entry!r}')
+            continue
+        verdict = entry.get("verdict")
+        if verdict not in ("PASS", "FAIL", "NA"):
+            violations.append(
+                f'audio_rows["{name}"].verdict must be "PASS", "FAIL" or "NA", got {verdict!r}'
+            )
+        frames = entry.get("frames_received")
+        if isinstance(frames, bool) or not isinstance(frames, int) or frames < 0:
+            violations.append(
+                f'audio_rows["{name}"].frames_received must be an integer >= 0, got {frames!r}'
+            )
+        elif verdict == "PASS" and frames < 1:
+            violations.append(
+                f'audio_rows["{name}"] claims "PASS" with {frames} delivered frames'
+            )
+    return violations
+
+
 def _validate_rx(payload: dict[str, Any]) -> list[str]:
     radios = payload.get("radios")
     if not isinstance(radios, dict):
         return [f"radios must be an object, got {radios!r}"]
     if not radios:
         return ["radios must list at least one radio, got an empty map"]
-    return [
+    violations = [
         f'radios["{name}"] must be "PASS", got {verdict!r}'
         for name, verdict in sorted(radios.items())
         if verdict != "PASS"
     ]
+    return violations + _validate_rx_audio(payload)
 
 
 def _validate(

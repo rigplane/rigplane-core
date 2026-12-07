@@ -174,11 +174,14 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // `quick` aggregator on the light pool. classify sits on the light pool. The
 // halves run on build pools (MOR-4214), not on the 2 GiB gate pool.
 // MOR-4373: each half additionally has a sharded matrix tier —
-// `quick-python-tests (1)`..`(7)` beside quick-python and
-// `quick-frontend-e2e (visual|guards|journey-N)` beside quick-frontend
+// `quick-python-tests (1)`..`(6)` (MOR-5314) beside quick-python and
+// `quick-frontend-e2e (visual|journey-N)` beside quick-frontend
 // (MOR-4685: the journey leg is itself QUICK_JOURNEY_SHARDS
-// `playwright --shard=i/n` legs). A
-// matrix job whose job-level `if` is false collapses to exactly ONE entry
+// `playwright --shard=i/n` legs). MOR-5174: the python tier also carries
+// shard 1 once on each interpreter the release validate uses, as the
+// `quick-python-tests (1-py3.12)` and `(1-py3.13)` legs of the same matrix
+// (the version is inside the one matrix key, preserving plain shard names).
+// A matrix job whose job-level `if` is false collapses to exactly ONE entry
 // named after the job id (verified on Pro's skipped pytest matrix), so each
 // tier's topology is valid either as its full leg set or as that single
 // skipped entry. The frontend tier is required exactly by the frontend route
@@ -186,7 +189,7 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // suite tier, because the base core route also covers unknown roots whose
 // runs legitimately skip it — the aggregator's own selection check is what
 // fails a skipped selected tier there.
-// Owner direction 2026-11-20: quick-frontend, the guards/journey e2e legs
+// Owner direction 2026-11-20: quick-frontend, the journey e2e legs
 // and the python halves request the arch-neutral build set, so any build
 // runner (ARM64 or X64) may serve them. A job's `labels` field is the
 // REQUESTED runs-on set, not the runner's architecture, so the rules below
@@ -212,9 +215,10 @@ const PYTHON_TEST_LEGS = Object.freeze([
   'quick-python-tests (4)',
   'quick-python-tests (5)',
   'quick-python-tests (6)',
-  'quick-python-tests (7)',
+  'quick-python-tests (1-py3.12)',
+  'quick-python-tests (1-py3.13)',
 ]);
-const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (guards)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
+const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
 // Neutral or ARM64 build request (the pre-2026-11-20 frontend shape) is
 // valid; an X64 request on a frontend worker is not.
@@ -240,11 +244,12 @@ function tierShape(jobs, legs, bareName) {
   };
 }
 function evaluateJobTopology(run, jobs, routes, draft) {
+  const shadowUpload = jobs.find((job) => job.name === 'shadow-mapped-upload');
   const singleNames = ['classify', 'quick-frontend', 'quick-python', 'quick'];
   const singles = singleNames.map((name) => jobs.filter((job) => job.name === name));
   const pythonTests = tierShape(jobs, PYTHON_TEST_LEGS, 'quick-python-tests');
   const frontendE2e = tierShape(jobs, FRONTEND_E2E_LEGS, 'quick-frontend-e2e');
-  const expectedCount = singleNames.length + (pythonTests.ranInFull ? PYTHON_TEST_LEGS.length : 1) + (frontendE2e.ranInFull ? FRONTEND_E2E_LEGS.length : 1);
+  const expectedCount = singleNames.length + (pythonTests.ranInFull ? PYTHON_TEST_LEGS.length : 1) + (frontendE2e.ranInFull ? FRONTEND_E2E_LEGS.length : 1) + Number(Boolean(shadowUpload));
   const topologyMatches = singles.every((found) => found.length === 1) && (pythonTests.ranInFull || pythonTests.skipped) && (frontendE2e.ranInFull || frontendE2e.skipped) && jobs.length === expectedCount && jobs.every((job) => job.run_attempt === run.run_attempt && job.status === 'completed');
   const [classify, frontend, python, quick] = singles.map((found) => found[0]);
   const workers = [[frontend, frontendWorkerPool], [python, pythonWorkerPool], ...pythonTests.legs.map((job) => [job, pythonWorkerPool]), ...frontendE2e.legs.map((job) => [job, job.name === 'quick-frontend-e2e (visual)' ? visualLegPool : frontendWorkerPool])];
@@ -256,9 +261,9 @@ function evaluateJobTopology(run, jobs, routes, draft) {
   const quickWasSubstantive = ranOnRunner(quick) && (!frontendRequired || (ranOnRunner(frontend) && frontendE2e.legs.every((job) => ranOnRunner(job)))) && (!pythonRequired || ranOnRunner(python));
   const labelsMatch = hasLabels(quick, LIGHT_LABELS) && workersBound;
   const routeConcordance = topologyMatches && classifyMatches && labelsMatch && routes.docs === false && draft === false && quickWasSubstantive;
-  // A draft pull request runs only classify: quick.yml skips every worker and the aggregator by its draft condition.
+  // A draft pull request can classify and upload the shadow report while the workers and aggregator are skipped.
   // That is the expected draft shape, observed as pending (as the lifecycle leg does), not a skipped-substantive failure.
-  const draftShape = draft === true && run.conclusion === 'success' && topologyMatches && classifyMatches && jobs.every((job) => job.name === 'classify' || job.conclusion === 'skipped');
+  const draftShape = draft === true && run.conclusion === 'success' && topologyMatches && classifyMatches && jobs.every((job) => job.name === 'classify' || job === shadowUpload || job.conclusion === 'skipped');
   if (draftShape) { return {ok: false, pending: true, code: 'draft', routeConcordance: false};
   }
   if (run.conclusion === 'success' && skippedWork) { return {ok: false, code: 'skipped_substantive', routeConcordance: false};

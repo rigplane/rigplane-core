@@ -60,10 +60,13 @@ the earlier rules only; it does not implement these two additions.
 
 The trusted base classifier predicts whether substantive `quick` must run. Workflow-level success with that job skipped
 is unknown/failure. The legacy run has six job groups: `classify`, the build-tier halves `quick-frontend` and `quick-python`,
-each half's sharded matrix tier (`quick-frontend-e2e (visual|guards|journey-1..3)` and `quick-python-tests (1)`–`(7)`, MOR-4373; the journey
-legs are the MOR-4685 `--shard=i/n` split),
-and the `quick` aggregator on the light pool. Each tier appears either as its full leg set (each leg once, on its half's
-build pool) or as the single skipped entry a job-level-skipped matrix collapses to. A base `frontend` route requires
+each half's sharded matrix tier (`quick-frontend-e2e (visual|journey-1..3)` and `quick-python-tests`, MOR-4373),
+and the `quick` aggregator on the light pool. Each tier appears either as its full leg set (each leg once, on its assigned
+pool) or as the single skipped entry a job-level-skipped matrix collapses to. The journey legs use the MOR-4685
+`--shard=i/n` split. The Python tier runs six duration-balanced shards as `quick-python-tests (1)`–`(6)` on Python 3.11
+(MOR-5314) and runs shard 1 of the same partition on the release validate interpreters as
+`quick-python-tests (1-py3.12)` and `(1-py3.13)` (MOR-5174).
+A base `frontend` route requires
 `quick-frontend` and its e2e legs to have run, and a base `ci` route requires `quick-python`; a base `core` route pins
 neither, because it also covers unknown roots that select no half and no tier (the suite tier runs only on the classifier's
 core route, which the aggregator's own check enforces). Stale head/base, fork, cancellation, changed control, incomplete pagination, ambiguous association,

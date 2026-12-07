@@ -524,7 +524,8 @@ Additional optional fields:
 
 | Field            | Type   | Required | Description                                      |
 |------------------|--------|----------|--------------------------------------------------|
-| `encoding`       | string | no       | `"segmented_bcd_index"` (default, Icom BCD index), `"raw_byte_index"` (raw byte index), or `"table_index"` (Yaesu) |
+| `encoding`       | string | no       | `"segmented_bcd_index"` (default, Icom BCD index), `"segmented_binary_index"` (segmented index, plain-binary byte), `"raw_byte_index"` (raw byte index), or `"table_index"` (Yaesu) |
+| `encoding_by_transport` | table | no | Per-transport override of `encoding` for the width-index read, keyed by control transport (`serial`, `lan`); values limited to the segmented family (`"segmented_bcd_index"`, `"segmented_binary_index"`). A transport left out keeps `encoding`. MOR-5172: the Xiegu G7250 answers 1A 03 BCD over USB serial and plain binary over LAN. |
 | `first_code`     | int    | no       | First wire code carrying a width value (default `0`). Codes below it carry no Hz value (e.g. the FTX-1 code-00 "(Default)"). The loader reads it as `filter_width_first_code` (`rig_loader.py: load_rig`, first_code default 0; `radio_default_code` must sit below it) and Yaesu width lookups index the per-mode table as `code - first_code`. |
 | `radio_default_code` | int | no     | Writeable code returning the width to the radio's own mode-dependent default. Must sit below `first_code`. Read side (MOR-3677): a width answer equal to this code carries no Hz value; the Yaesu read reports it as a null width plus the `filter_width_radio_default` observation flag. |
 | `width_min_hz`   | int    | no       | Minimum IF filter width in Hz                    |

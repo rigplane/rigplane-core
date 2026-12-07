@@ -122,6 +122,13 @@ export interface VfoViewModel {
    * for a receiver-scoped write to land on instead.
    */
   isActiveSlot: boolean;
+  /**
+   * MOR-5388: a frequency-only slot row (the absolute A/B rows beside the
+   * selected readout) that the provider acknowledged as the selected slot.
+   * A marker only: it is never `isActiveSlot` or `isActive`, so it carries no
+   * mode, filter, passband or write authority. Present only when true.
+   */
+  readonly isSelectedSlot?: true;
   isTxTarget: boolean;
   /**
    * MOR-4711: the band of THIS VFO's own observed frequency — the reading a
@@ -443,6 +450,24 @@ export interface ModeFilterViewModel {
   filterWidthDisplay: FilterWidthDisplay;
   filterWidthMin: ModeFilterField<number>;
   filterWidthMax: ModeFilterField<number>;
+  /**
+   * MOR-5172 review round. `filterWidth.availability.structural` above is a
+   * fact-derivation gate — the loader-derived `filter_width_readback` tag
+   * (readback provable), true for any radio whose width can be READ,
+   * including read-only radios (G7250, X6200). A radio with no `filter_width`
+   * command still gets an honest width READING for consumers of the raw
+   * fact (e.g. the passband overlay). This is a SEPARATE, presentation-only
+   * gate: whether the radio has a REAL `set_filter_width` command of its
+   * own. A read-only radio shows the width with no write controls — never a
+   * live slider commanding a write the backend rejects. `FilterSurface`
+   * gates the width track and the double-click reset on this flag, and ONLY
+   * this flag — never on `filterWidth.availability.structural`, which stays
+   * reserved for consumers of the derived fact itself. A plain boolean, not
+   * a `ModeFilterField`-wrapped, for the same reason `ifShiftControlStructural`
+   * isn't: a structural fact about the radio MODEL, not a live reading that
+   * can itself go stale.
+   */
+  filterWidthControlStructural: boolean;
 }
 
 /**
@@ -1459,6 +1484,10 @@ function bool(value: unknown, path: string): boolean {
   if (typeof value !== 'boolean') invalid(path, 'a boolean');
   return value;
 }
+function literalTrue(value: unknown, path: string): true {
+  if (value !== true) invalid(path, 'true (absent when false)');
+  return true;
+}
 function nullableNumber(value: unknown, path: string): number | null {
   if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) {
     invalid(path, 'a finite number or null');
@@ -1572,7 +1601,7 @@ function validateVfo(value: unknown, path: string): VfoViewModel {
   const v = record(value, path);
   exactKeys(
     v,
-    ['receiver', 'slot', 'label', 'frequencyHz', 'mode', 'filter', 'isActive', 'isActiveSlot', 'isTxTarget', 'display', 'band'],
+    ['receiver', 'slot', 'label', 'frequencyHz', 'mode', 'filter', 'isActive', 'isActiveSlot', 'isSelectedSlot', 'isTxTarget', 'display', 'band'],
     path,
   );
   return {
@@ -1584,6 +1613,9 @@ function validateVfo(value: unknown, path: string): VfoViewModel {
     filter: nullableString(v.filter, `${path}.filter`),
     isActive: bool(v.isActive, `${path}.isActive`),
     isActiveSlot: bool(v.isActiveSlot, `${path}.isActiveSlot`),
+    ...(v.isSelectedSlot !== undefined
+      ? { isSelectedSlot: literalTrue(v.isSelectedSlot, `${path}.isSelectedSlot`) }
+      : {}),
     isTxTarget: bool(v.isTxTarget, `${path}.isTxTarget`),
     ...(v.display !== undefined ? { display: validateVfoDisplay(v.display, `${path}.display`) } : {}),
     ...(v.band !== undefined ? { band: validateTxAuxField(v.band, `${path}.band`, str) } : {}),
@@ -2116,6 +2148,7 @@ function validateModeFilter(value: unknown, path: string): ModeFilterViewModel {
   exactKeys(v, [
     'currentMode', 'modeChoices', 'currentFilter', 'filterChoices',
     'filterWidth', 'filterWidthDisplay', 'filterWidthMin', 'filterWidthMax', 'activeFilterConfiguration',
+    'filterWidthControlStructural',
   ], path);
   return {
     activeFilterConfiguration: validateFilterConfiguration(v.activeFilterConfiguration, `${path}.activeFilterConfiguration`),
@@ -2127,6 +2160,7 @@ function validateModeFilter(value: unknown, path: string): ModeFilterViewModel {
     filterWidthDisplay: validateFilterWidthDisplay(v.filterWidthDisplay, `${path}.filterWidthDisplay`),
     filterWidthMin: validateTxAuxField(v.filterWidthMin, `${path}.filterWidthMin`, num),
     filterWidthMax: validateTxAuxField(v.filterWidthMax, `${path}.filterWidthMax`, num),
+    filterWidthControlStructural: bool(v.filterWidthControlStructural, `${path}.filterWidthControlStructural`),
   };
 }
 
@@ -2534,7 +2568,19 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   //       definition its own receiver's active slot, and a model that says
   //       otherwise contradicts itself about which VFO the radio is on.
   const activeSlotOf = new Set<ReceiverId>();
+  const selectedSlotOf = new Set<ReceiverId>();
   vfos.forEach((vfo, i) => {
+    // MOR-5388: the selected-slot marker never grants authority and names one
+    // slotted row per receiver.
+    if (vfo.isSelectedSlot === true) {
+      if (vfo.slot.kind !== 'slotted' || vfo.isActiveSlot || vfo.isActive) {
+        invalid(`$.vfos[${i}].isSelectedSlot`, 'only on a slotted row that is not the active slot');
+      }
+      if (selectedSlotOf.has(vfo.receiver)) {
+        invalid(`$.vfos[${i}].isSelectedSlot`, `at most one selected-slot marker per receiver (${vfo.receiver})`);
+      }
+      selectedSlotOf.add(vfo.receiver);
+    }
     const matches = txTarget.status === 'known'
       && vfo.receiver === txTarget.receiver && slotEqual(vfo.slot, txTarget.slot);
     if (vfo.isTxTarget && !matches) {

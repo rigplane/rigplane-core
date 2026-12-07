@@ -33,6 +33,7 @@ const FROZEN: Record<string, readonly string[]> = {
   validateModeFilter: [
     'currentMode', 'modeChoices', 'currentFilter', 'filterChoices', 'filterWidth',
     'filterWidthDisplay', 'filterWidthMin', 'filterWidthMax', 'activeFilterConfiguration',
+    'filterWidthControlStructural',
   ],
   validateFilterPassband: [
     'filterShape', 'filterShapeControlStructural', 'ifShift', 'ifShiftControlStructural',

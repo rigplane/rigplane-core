@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from .managed_tx_composition import release_managed_tx_before_retirement
 import logging
 import os
 import socket as _socket
@@ -207,6 +208,7 @@ from rigplane.core.radio_protocol import (
     RadioIdentity,
     RadioIdentityStatus,
 )
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_observation import (
@@ -582,6 +584,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._receiver_select_inflight: int = 0
         self._selection_known_since: float | None = None
         self._vfo_selection_epoch: int = 1
+        # MOR-5291: on an absolute A/B readback profile, the slot this CI-V
+        # generation selected and the radio acknowledged (None: unknown).
+        self._absolute_vfo_slot: str | None = None
+        self._absolute_frequency_lock = asyncio.Lock()
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
         self._token_task: asyncio.Task[None] | None = None
@@ -1381,10 +1387,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         composition = self._managed_tx_composition
         if composition is not None:
-            async with self._managed_tx_arm_lock:
-                transport = self._civ_transport
-                if transport is not None:
-                    await composition.transport_unavailable(transport)
             return
         runtime = self._managed_tx_runtime
         if runtime is None:
@@ -2077,24 +2079,30 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             repair_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await repair_task
-        await self._shutdown_managed_tx()
-        # Owner teardown stops the resident loops explicitly: during
-        # RECONNECTING after a failed attempt the lifecycle is already
-        # released and unclaimed, so the lifecycle disconnect below is a
-        # no-op and the CONNECTED-gated control-phase teardown never runs —
-        # without this the loop would log back in after the user left.
-        self._owner_stop_epoch += 1
-        self._control_phase._stop_watchdog()
-        self._control_phase._stop_reconnect()
-        if self._conn_state is RadioConnectionState.RECONNECTING:
-            # Make conn_state read DISCONNECTED when the lifecycle
-            # teardown below has nothing to release.
-            self._conn_state = RadioConnectionState.DISCONNECTED
-        await self._session_lifecycle.disconnect()
-        if self._conn_state == RadioConnectionState.CONNECTED:
-            await self._control_phase.disconnect()
-        self._connection_identity = None
-        self._civ_runtime._notify_change("connection_facts_changed", {})
+        transport = self._civ_transport
+        async with release_managed_tx_before_retirement(
+            self,
+            transport,
+            eligible=getattr(transport, "_udp_transport", None) is not None,
+        ):
+            await self._shutdown_managed_tx()
+            # Owner teardown stops the resident loops explicitly: during
+            # RECONNECTING after a failed attempt the lifecycle is already
+            # released and unclaimed, so the lifecycle disconnect below is a
+            # no-op and the CONNECTED-gated control-phase teardown never runs —
+            # without this the loop would log back in after the user left.
+            self._owner_stop_epoch += 1
+            self._control_phase._stop_watchdog()
+            self._control_phase._stop_reconnect()
+            if self._conn_state is RadioConnectionState.RECONNECTING:
+                # Make conn_state read DISCONNECTED when the lifecycle
+                # teardown below has nothing to release.
+                self._conn_state = RadioConnectionState.DISCONNECTED
+            await self._session_lifecycle.disconnect()
+            if self._conn_state == RadioConnectionState.CONNECTED:
+                await self._control_phase.disconnect()
+            self._connection_identity = None
+            self._civ_runtime._notify_change("connection_facts_changed", {})
 
     async def soft_disconnect(self) -> None:
         """Disconnect CI-V and audio but keep control transport alive.
@@ -2113,56 +2121,69 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._connection_identity = None
             self._civ_runtime._notify_change("connection_facts_changed", {})
             return
-        await self._park_managed_tx()
-        self._conn_state = RadioConnectionState.DISCONNECTING
-        self._civ_runtime.advance_generation("soft_disconnect")
+        transport = self._civ_transport
+        async with release_managed_tx_before_retirement(
+            self,
+            transport,
+            eligible=getattr(transport, "_udp_transport", None) is not None,
+        ):
+            if self._managed_tx_composition is None:
+                await self._park_managed_tx()
+            self._conn_state = RadioConnectionState.DISCONNECTING
+            self._civ_runtime.advance_generation("soft_disconnect")
 
-        # Stop audio
-        await self._stop_audio_watchdog()
-        if self._audio_stream is not None:
-            await self._audio_stream.stop_rx()
-            await self._audio_stream.stop_tx()
-            self._audio_stream = None
-        self._pcm_tx_fmt = None
-        self._pcm_rx_user_callback = None
-        self._opus_rx_user_callback = None
-        audio_t = self._audio_transport
-        if audio_t is not None:
-            try:
-                await self._send_audio_open_close(open_stream=False)
-            except Exception:
-                logger.debug("soft_disconnect: audio open/close failed", exc_info=True)
-            # A queued ensure's entry teardown can empty the slot during the
-            # awaits above: disconnect the local, record its numbering, and
-            # clear the slot only if it still holds this transport.
-            await audio_t.disconnect()
-            self._audio_resume_seq = audio_t.send_seq
-            if self._audio_transport is audio_t:
-                self._audio_transport = None
+            # Stop audio
+            await self._stop_audio_watchdog()
+            if self._audio_stream is not None:
+                await self._audio_stream.stop_rx()
+                await self._audio_stream.stop_tx()
+                self._audio_stream = None
+            self._pcm_tx_fmt = None
+            self._pcm_rx_user_callback = None
+            self._opus_rx_user_callback = None
+            audio_t = self._audio_transport
+            if audio_t is not None:
+                try:
+                    await self._send_audio_open_close(open_stream=False)
+                except Exception:
+                    logger.debug(
+                        "soft_disconnect: audio open/close failed", exc_info=True
+                    )
+                # A queued ensure's entry teardown can empty the slot during the
+                # awaits above: disconnect the local, record its numbering, and
+                # clear the slot only if it still holds this transport.
+                await audio_t.disconnect()
+                self._audio_resume_seq = audio_t.send_seq
+                if self._audio_transport is audio_t:
+                    self._audio_transport = None
 
-        # Stop CI-V
-        if self._civ_transport:
-            try:
-                await self._send_open_close(open_stream=False)
-            except Exception:
-                logger.debug("soft_disconnect: civ open/close failed", exc_info=True)
-            await self._civ_runtime.stop_data_watchdog()
-            await self._civ_runtime.stop_worker()
-            await self._civ_runtime.stop_pump()
-            await self._civ_transport.disconnect()
-            self._civ_resume_seq = self._civ_transport.send_seq
-            self._civ_transport = None
+            # Stop CI-V
+            if self._civ_transport:
+                try:
+                    await self._send_open_close(open_stream=False)
+                except Exception:
+                    logger.debug(
+                        "soft_disconnect: civ open/close failed", exc_info=True
+                    )
+                await self._civ_runtime.stop_data_watchdog()
+                await self._civ_runtime.stop_worker()
+                await self._civ_runtime.stop_pump()
+                await self._civ_transport.disconnect()
+                self._civ_resume_seq = self._civ_transport.send_seq
+                self._civ_transport = None
 
-        # Teardown has finished; retire its identity.
-        self._connection_identity = None
+            # Teardown has finished; retire its identity.
+            self._connection_identity = None
 
-        self._conn_state = RadioConnectionState.DISCONNECTED
-        self._civ_stream_ready = False
-        self._civ_recovering = False
-        self._civ_runtime._notify_change("connection_facts_changed", {})
-        logger.info(
-            "Soft disconnect from %s:%d (control kept alive)", self._host, self._port
-        )
+            self._conn_state = RadioConnectionState.DISCONNECTED
+            self._civ_stream_ready = False
+            self._civ_recovering = False
+            self._civ_runtime._notify_change("connection_facts_changed", {})
+            logger.info(
+                "Soft disconnect from %s:%d (control kept alive)",
+                self._host,
+                self._port,
+            )
 
     async def _force_cleanup_civ(self) -> None:
         """Unconditionally tear down CI-V transport regardless of state.
@@ -3113,7 +3134,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"sub 0x{0 if resp.sub is None else resp.sub:02x}"
             )
 
-        if self._profile.filter_width_encoding == "raw_byte_index":
+        # MOR-5172: the index byte's encoding is per-transport profile data
+        # (``[filters].encoding_by_transport``) — e.g. the G7250 answers 1A 03
+        # with the index in packed BCD over USB serial and in plain binary
+        # over LAN (LIVE 2026-12-02).
+        encoding = self._profile.filter_width_encoding_for_transport(
+            control_transport_of(self)
+        )
+        if encoding in {"raw_byte_index", "segmented_binary_index"}:
             if not resp.data:
                 raise ValueError("Filter-width response payload too short")
             value = resp.data[0]

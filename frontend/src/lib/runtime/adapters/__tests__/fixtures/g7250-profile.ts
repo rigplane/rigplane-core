@@ -14,6 +14,12 @@
  * `main.vfoA.*` / `main.vfoB.*` are never observed, and the screen showed no
  * frequency, mode or filter. Not registered in `conformance/profiles.ts` on
  * purpose (that registry carries the provenance sidecar guard).
+ *
+ * MOR-5172: the loader-derived `filter_width_readback` tag was appended to
+ * the capabilities list by hand — the capture predates the tag, but every
+ * G7250 server at HEAD emits it (the profile declares `get_filter_width`
+ * plus `[filters.width]` tables), so producer and consumer stay in
+ * agreement. The capture's `scope`-less USB shape is otherwise untouched.
  */
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';

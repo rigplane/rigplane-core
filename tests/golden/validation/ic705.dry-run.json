@@ -113,6 +113,11 @@
       "declaration": "supported"
     },
     {
+      "check_id": "filter_width_readback.presence",
+      "status": "pass",
+      "declaration": "unsupported_pending_evidence"
+    },
+    {
       "check_id": "freq.reverse_sync",
       "status": "skip",
       "declaration": "supported"

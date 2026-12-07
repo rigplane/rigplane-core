@@ -203,19 +203,25 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const light = ['self-hosted', 'Linux', 'light'];
   const ran = (name, labels, runner) => ({name, status: 'completed', conclusion: 'success', run_attempt: 2, runner_name: runner, labels});
   const skipped = (name, labels) => ({name, status: 'completed', conclusion: 'skipped', run_attempt: 2, runner_name: null, labels});
-  // MOR-4373: a core-only run. quick-python-tests runs in full (seven legs on
-  // the X64 build pool); the frontend tier is job-level skipped, which
+  // MOR-4373: a core-only run. quick-python-tests runs in full on the X64
+  // build pool; the frontend tier is job-level skipped, which
   // collapses each matrix to exactly one bare entry named after the job id.
+  // MOR-5174: shard 1 also runs once on each interpreter the release
+  // validate uses, as two further legs of the same matrix.
   const valid = [
     ran('classify', light, 'mm-light-core-1'),
     skipped('quick-frontend', frontendPool),
     skipped('quick-frontend-e2e', frontendPool),
     ran('quick-python', pythonPool, 'nsu-build-core-1'),
-    ...[1, 2, 3, 4, 5, 6, 7].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
+    ...[1, 2, 3, 4, 5, 6].map((index) => ran(`quick-python-tests (${index})`, pythonPool, `nsu-build-core-${index}`)),
+    ...['3.12', '3.13'].map((version) => ran(`quick-python-tests (1-py${version})`, pythonPool, `nsu-build-core-py${version}`)),
     ran('quick', light, 'mm-light-core-1'),
   ];
   const ok = {ok: true, code: 'terminal_match', routeConcordance: true};
   assert.deepEqual(observer.evaluateJobTopology(run, valid, routes, false), ok);
+  const upload = {...ran('shadow-mapped-upload', light, 'mm-light-core-2'), conclusion: 'failure'};
+  assert.deepEqual(observer.evaluateJobTopology(run, [...valid, upload], routes, false), ok);
+  assert.equal(observer.evaluateJobTopology(run, [...valid, upload, upload], routes, false).code, 'route_mismatch');
   // A frontend run selects quick-frontend AND its e2e matrix in full
   // (MOR-4685: the journey leg is itself three --shard legs).
   const both = structuredClone(valid);
@@ -224,7 +230,6 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const visualPool = ['self-hosted', 'Linux', 'ARM64', 'queue-arm64'];
   both[2] = ran('quick-frontend-e2e (visual)', visualPool, 'mini-server-queue-core-1');
   both.splice(3, 0,
-    ran('quick-frontend-e2e (guards)', frontendPool, 'mini-server-build-core-2'),
     ran('quick-frontend-e2e (journey-1)', frontendPool, 'mini-server-build-core-3'),
     ran('quick-frontend-e2e (journey-2)', frontendPool, 'mini-server-build-core-4'),
     ran('quick-frontend-e2e (journey-3)', frontendPool, 'mini-server-build-core-5'));
@@ -306,6 +311,16 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   // (a shape GitHub never produces) are all topology failures.
   const missingLeg = valid.filter((job) => job.name !== 'quick-python-tests (3)');
   assert.equal(observer.evaluateJobTopology(run, missingLeg, routes, false).code, 'route_mismatch');
+  // MOR-5174: a release-interpreter leg missing from the python tier is
+  // exactly as incomplete as a missing plain shard, and a failed one is a
+  // terminal failure like any other leg. Only the leg fails: the run and the
+  // aggregator stay successful, so the verdict has to come from the
+  // observer's own worker check rather than from `run.conclusion`.
+  const missingReleasePythonLeg = valid.filter((job) => job.name !== 'quick-python-tests (1-py3.13)');
+  assert.equal(observer.evaluateJobTopology(run, missingReleasePythonLeg, routes, false).code, 'route_mismatch');
+  const failedReleasePythonLeg = structuredClone(valid);
+  failedReleasePythonLeg.find((job) => job.name === 'quick-python-tests (1-py3.13)').conclusion = 'failure';
+  assert.equal(observer.evaluateJobTopology(run, failedReleasePythonLeg, routes, false).code, 'terminal_failure');
   // MOR-4685: the journey tier is three shard legs, so a frontend run
   // missing ONE journey shard is exactly as incomplete as a missing python
   // shard leg.
@@ -319,11 +334,13 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   assert.equal(observer.evaluateJobTopology(run, gateLeg, routes, false).code, 'route_mismatch');
   const bareAmongLegs = [...valid, skipped('quick-python-tests', pythonPool)];
   assert.equal(observer.evaluateJobTopology(run, bareAmongLegs, routes, false).code, 'route_mismatch');
+  // The same isolation for a plain shard and for a half: the run and the
+  // aggregator stay successful and only the worker fails.
   const failedLeg = structuredClone(valid); failedLeg[5].conclusion = 'failure';
-  assert.equal(observer.evaluateJobTopology({...run, conclusion: 'failure'}, failedLeg, routes, false).code, 'terminal_failure');
+  assert.equal(observer.evaluateJobTopology(run, failedLeg, routes, false).code, 'terminal_failure');
   assert.equal(observer.evaluateJobTopology({...run, conclusion: 'cancelled'}, valid, routes, false).code, 'terminal_failure');
   const failedWorker = structuredClone(valid); failedWorker[3].conclusion = 'failure';
-  assert.equal(observer.evaluateJobTopology({...run, conclusion: 'failure'}, failedWorker, routes, false).code, 'terminal_failure');
+  assert.equal(observer.evaluateJobTopology(run, failedWorker, routes, false).code, 'terminal_failure');
   assert.equal(observer.evaluateJobTopology(run, valid, {...routes, docs: true}, false).code, 'route_mismatch');
 });
 
@@ -343,7 +360,8 @@ test('draft legacy quick (classify only, everything else skipped) is observed as
     skipped('quick-python-tests', pythonPool),
     skipped('quick', light),
   ];
-  assert.deepEqual(observer.evaluateJobTopology(run, draftJobs, routes, true), {ok: false, pending: true, code: 'draft', routeConcordance: false});
+  const upload = {...draftJobs[0], name: 'shadow-mapped-upload'};
+  assert.deepEqual(observer.evaluateJobTopology(run, [...draftJobs, upload], routes, true), {ok: false, pending: true, code: 'draft', routeConcordance: false});
   // The same shape on a ready pull request is still a skipped-substantive failure.
   assert.equal(observer.evaluateJobTopology(run, draftJobs, routes, false).code, 'skipped_substantive');
   // A draft run that did not succeed, or whose classify did not succeed, is not the draft shape.

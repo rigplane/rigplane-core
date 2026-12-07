@@ -59,6 +59,7 @@ from ..capabilities import (
     CAP_FILTER_SHAPE,
     CAP_FILTER_WIDTH,
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
+    CAP_FILTER_WIDTH_READBACK,
     CAP_IP_PLUS,
     CAP_MAIN_SUB_TRACKING,
     CAP_NB,
@@ -1470,7 +1471,10 @@ class RadioPoller:
                 *(path for path in paths if self._requestable(scheduler, path)),
                 *self._geometry_readback_paths(scheduler, receiver_id),
             )
-        if type(cmd) is SetMode and CAP_FILTER_WIDTH in self._caps:
+        # Read-side gate (MOR-5172): a width reading can be scheduled for any
+        # profile whose width is OBSERVABLE, including read-only widths like
+        # the G7250's — `filter_width` remains the write-side tag.
+        if type(cmd) is SetMode and CAP_FILTER_WIDTH_READBACK in self._caps:
             filter_width = FieldPath.active(
                 _post_write_receiver_id(cmd), "freq_mode", "filter_width"
             )
@@ -2264,7 +2268,11 @@ class RadioPoller:
                     self._on_state_event("freq_changed", {"freq": freq, "receiver": rx})
             case SetMode(mode=mode, filter_width=fw, receiver=rx):
                 self._refuse_unsupported_receiver(rx, operation="set_mode")
-                if CAP_FILTER_WIDTH in self._caps:
+                # Read-side gate (MOR-5172): a mode change can displace the
+                # width the radio reports, so the OBSERVED width facts are
+                # invalidated whenever the width is readable — including
+                # read-only widths. `filter_width` stays the write-side tag.
+                if CAP_FILTER_WIDTH_READBACK in self._caps:
                     self._state_store.discard(
                         (
                             FieldPath.active(str(rx), "freq_mode", "filter_width"),

@@ -289,6 +289,93 @@ async def test_web_session_serves_the_bench_state_over_http(
 
 
 # ---------------------------------------------------------------------------
+# MOR-5291: only the active 03 is a startup-critical read
+# ---------------------------------------------------------------------------
+
+
+class _SyntheticUnansweredFake(_G7250BenchFake):
+    """SYNTHETIC, not a bench reply: the recorded bench rows above carry no
+    ``25 00`` / ``25 01`` answer and no refused ``03``, so each case models the
+    reply explicitly -- ``nak`` answers FA, ``silence`` answers nothing. The
+    answer window the test compresses to ``_ANSWER_WINDOW_S`` bounds how long
+    silence is waited for; nothing waits a production deadline.
+    """
+
+    def __init__(self, unanswered: set[tuple[int, bytes]], how: str) -> None:
+        super().__init__()
+        self._unanswered = unanswered
+        self._how = how
+
+    def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
+        if (parsed.command, bytes(parsed.data)) in self._unanswered:
+            return self._nak() if self._how == "nak" else None
+        return super()._answer(parsed, connection, frame)
+
+
+_SLOT_GETS = {(0x25, b"\x00"), (0x25, b"\x01")}
+_ACTIVE_FREQ_GET = {(0x03, b"")}
+
+
+async def _start_session(
+    monkeypatch: pytest.MonkeyPatch, fake: CivSerialFake
+) -> tuple[Any, Any]:
+    from rigplane.web.server import WebConfig, WebServer
+
+    _mount(monkeypatch, fake, [])
+    args = _build_parser().parse_args(
+        ["--model", "G7250", "--serial-port", _DEVICE, "status"]
+    )
+    radio = create_radio(await _build_backend_config(args))
+    radio._civ_get_timeout = _ANSWER_WINDOW_S
+    radio._enumerate_serial_ports_fn = lambda: []
+    web = WebServer(
+        radio, WebConfig(host="127.0.0.1", port=0, await_initial_state=True)
+    )
+    await asyncio.wait_for(radio.connect(), 30)
+    return radio, web
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["nak", "silence"])
+async def test_unanswered_slot_reads_do_not_prevent_startup(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    from rigplane.web import web_startup
+
+    # Bound the optional-read deadline (production: 10 s) so silence is waited
+    # for 0.5 s, not 10 s; the gate logic under test is unchanged.
+    monkeypatch.setattr(web_startup, "_STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS", 0.5)
+    radio, web = await _start_session(
+        monkeypatch, _SyntheticUnansweredFake(_SLOT_GETS, how)
+    )
+    try:
+        await asyncio.wait_for(web.start(), 90)
+        state = await _http_state(*_addr(web))
+        assert state["main"]["freqHz"] == 7_138_000
+        assert state["main"]["vfoA"]["freqHz"] is None
+        assert state["main"]["vfoB"]["freqHz"] is None
+        assert state["fieldStatus"]["main.freqHz"]["observed"] is True
+    finally:
+        await web.stop()
+        await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_refused_active_frequency_still_prevents_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, web = await _start_session(
+        monkeypatch, _SyntheticUnansweredFake(_ACTIVE_FREQ_GET, "nak")
+    )
+    try:
+        with pytest.raises(RuntimeError, match="web startup aborted"):
+            await asyncio.wait_for(web.start(), 90)
+    finally:
+        await web.stop()
+        await radio.disconnect()
+
+
+# ---------------------------------------------------------------------------
 # NB / NR: a 00 reply reads False through the real API (review blocker 2)
 # ---------------------------------------------------------------------------
 

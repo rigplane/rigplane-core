@@ -91,7 +91,7 @@ describe('modeFilter evidence gate (MOR-1280, N3)', () => {
 
 describe('modeFilter per-field derivation (MOR-1280)', () => {
   const fullCaps = caps({
-    capabilities: ['scope', 'audio', 'tx', 'filter_width'],
+    capabilities: ['scope', 'audio', 'tx', 'filter_width', 'filter_width_readback'],
     modes: ['USB', 'LSB', 'CW'], filters: ['FIL1', 'FIL2', 'FIL3'],
   });
 
@@ -203,7 +203,7 @@ describe('filterWidthMin/Max parity with the real resolveFilterModeConfig (MOR-1
     RTTY: { defaults: [300], fixed: false, minHz: 50, maxHz: 900 },
   };
   const parityCaps = caps({
-    capabilities: ['scope', 'audio', 'tx', 'filter_width'],
+    capabilities: ['scope', 'audio', 'tx', 'filter_width', 'filter_width_readback'],
     modes: ['USB', 'LSB', 'CW', 'CW-R', 'RTTY', 'RTTY-R', 'FM'],
     filters: ['FIL1'],
     filterConfig,
@@ -265,7 +265,7 @@ describe('filterWidthMin/Max observation gate (MOR-1280, F2)', () => {
   // probe below — the whole point is that a mode-independent fallback is
   // still knowable the instant the mode is observed, with no filterConfig at all.
   const fullCaps = caps({
-    capabilities: ['scope', 'audio', 'tx', 'filter_width'],
+    capabilities: ['scope', 'audio', 'tx', 'filter_width', 'filter_width_readback'],
     modes: ['USB', 'LSB', 'CW'], filters: ['FIL1', 'FIL2', 'FIL3'],
     filterWidthMin: 50, filterWidthMax: 9999,
   });
@@ -305,5 +305,42 @@ describe('filterWidthMin/Max observation gate (MOR-1280, F2)', () => {
     // its OWN observation, unaffected by this fix.
     expect(view.modeFilter!.filterWidthMin.reading.status).toBe('known');
     expect(view.modeFilter!.filterWidthMax.reading.status).toBe('known');
+  });
+});
+
+describe('modeFilter width write-presentation gate (MOR-5172 review round)', () => {
+  // The read-only radio shape (G7250/X6200 per rigs/g7250.toml and
+  // rigs/x6200.toml: `get_filter_width` + `[filters.width]` tables derive
+  // the `filter_width_readback` tag, no `filter_width` feature): the width
+  // READING stays structurally available while the write-presentation gate
+  // stays closed.
+  const readOnlyCaps = caps({
+    capabilities: ['scope', 'audio', 'tx', 'filter_width_readback'],
+    modes: ['USB'], filters: ['FIL1', 'FIL2', 'FIL3'],
+  });
+
+  function observedWidthState(width: number): ServerState {
+    return bareState({
+      main: { ...bareState().main, mode: 'USB', filter: 1, filterWidth: width },
+      fieldStatus: { ...bareState().fieldStatus, 'main.filterWidth': fresh },
+    });
+  }
+
+  it('keeps the width reading available but closes the write gate on a read-only profile', () => {
+    const view = model(observedWidthState(1700), readOnlyCaps);
+    expect(view.modeFilter!.filterWidth.availability.structural).toBe(true);
+    expect(view.modeFilter!.filterWidth.reading).toEqual({ status: 'known', value: 1700 });
+    expect(view.modeFilter!.filterWidthControlStructural).toBe(false);
+  });
+
+  it('opens the write gate on a writable profile with an observed width', () => {
+    const writableCaps = caps({
+      capabilities: ['scope', 'audio', 'tx', 'filter_width', 'filter_width_readback'],
+      modes: ['USB'], filters: ['FIL1', 'FIL2', 'FIL3'],
+    });
+    const view = model(observedWidthState(2400), writableCaps);
+    expect(view.modeFilter!.filterWidth.availability.structural).toBe(true);
+    expect(view.modeFilter!.filterWidth.reading).toEqual({ status: 'known', value: 2400 });
+    expect(view.modeFilter!.filterWidthControlStructural).toBe(true);
   });
 });

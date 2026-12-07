@@ -14,7 +14,10 @@ import — visibly, not silently.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -232,6 +235,47 @@ def test_validate_reuses_a_passed_full_matrix_only_after_the_receipts_gate() -> 
     assert any(
         step.get("name") == "Wheel version equals the release tag" for step in build
     )
+
+
+def test_quick_python_tests_matrix_cannot_be_narrowed_or_shadowed() -> None:
+    """MOR-5174: the resolver step is the only source of SHARD and UV_PYTHON."""
+    workflow = yaml.safe_load(QUICK.read_text())
+    job = workflow["jobs"]["quick-python-tests"]
+    # `include`/`exclude` would add or drop a leg outside the literal list.
+    assert set(job["strategy"]["matrix"]) == {"shard"}
+    # A `SHARD` or `UV_PYTHON` declared in a workflow-, job- or step-level
+    # `env:` competes with the resolver's GITHUB_ENV write (a step-level
+    # `SHARD: "2"` wins over it: every leg would run shard 2).
+    envs = [workflow.get("env", {}), job.get("env", {})]
+    envs += [step.get("env", {}) for step in job["steps"]]
+    assert not [name for env in envs for name in env if name in ("SHARD", "UV_PYTHON")]
+
+
+def test_quick_python_tests_release_legs_exist_and_resolve(tmp_path: Path) -> None:
+    """MOR-5174: one `1-py<V>` leg per validate interpreter, decoded by the resolver."""
+    workflow = yaml.safe_load(QUICK.read_text())
+    job = workflow["jobs"]["quick-python-tests"]
+    shards = list(range(1, int(workflow["env"]["QUICK_PYTHON_SHARDS"]) + 1))
+    interpreters = _parsed()["jobs"]["validate"]["strategy"]["matrix"]["python-version"]
+    legs = [f"1-py{version}" for version in interpreters]
+    assert job["strategy"]["matrix"]["shard"] == [*shards, *legs]
+    name = "Resolve the shard and the interpreter"
+    resolve = next(step for step in job["steps"] if step.get("name") == name)
+    env_file = tmp_path / "env"
+    cases = [(str(shard), shard, "3.11") for shard in shards]
+    cases.extend((f"1-py{version}", 1, version) for version in interpreters)
+    for leg, shard, version in cases:
+        env_file.write_text("")
+        script = resolve["run"].replace("${{ matrix.shard }}", shlex.quote(leg))
+        subprocess.run(
+            ["bash", "-e", "-c", script],
+            env={**os.environ, "GITHUB_ENV": str(env_file)},
+            check=True,
+        )
+        assert env_file.read_text().splitlines() == [
+            f"SHARD={shard}",
+            f"UV_PYTHON={version}",
+        ]
 
 
 def _reuse_script() -> str:

@@ -77,10 +77,11 @@ concurrency:
 env:
   # MOR-4373: one constant per sharded matrix tier. The matrix lists further
   # down are literal; the pins in .github/scripts/quick-path-filters.test.py
-  # tie each list to its constant, and the quick-v2 observer pins the leg
-  # names they produce.
-  QUICK_PYTHON_SHARDS: "7"
-  QUICK_FRONTEND_E2E_LEGS: "visual guards journey-1 journey-2 journey-3"
+  # tie the plain Python shards and frontend legs to their constants. The
+  # release-interpreter legs use the same Python shard count. The quick-v2
+  # observer pins the leg names.
+  QUICK_PYTHON_SHARDS: "6"
+  QUICK_FRONTEND_E2E_LEGS: "visual journey-1 journey-2 journey-3"
   # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
   # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
   # tests after 22m32s). Every journey-N leg shifts all journey server ports
@@ -99,6 +100,7 @@ jobs:
       docs: ${{ steps.paths.outputs.docs }}
       web: ${{ steps.paths.outputs.web }}
       reuse: ${{ steps.reuse.outputs.reuse }}
+      shadow_report: ${{ steps.shadow-mapped.outputs.report }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -121,6 +123,21 @@ jobs:
           --repo .
           --base "$QUICK_BASE_SHA"
           --head "$QUICK_HEAD_SHA"
+
+      - name: Record mapped-test shadow (MOR-5324)
+        id: shadow-mapped
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          QUICK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          report=$(timeout 20s python3 -B .github/scripts/shadow_mapped_tests.py \
+            --repo . --base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA" \
+            --event "$GITHUB_EVENT_NAME" \
+            --summary-file "$GITHUB_STEP_SUMMARY")
+          printf 'report=%s\n' "$report" >> "$GITHUB_OUTPUT"
 
       # MOR-3878: the first entry of a merge group is its pull request on the
       # current main. When that tree is byte-identical to the tree of the PR
@@ -148,6 +165,27 @@ jobs:
         run: |
           python3 trusted/.github/scripts/queue-tree-reuse.py --check quick \
             || echo "reuse=false" >> "$GITHUB_OUTPUT"
+
+  shadow-mapped-upload:
+    needs: classify
+    if: github.event_name == 'pull_request'
+    continue-on-error: true
+    runs-on: [self-hosted, Linux, light]
+    timeout-minutes: 3
+    steps:
+      - name: Write mapped-test shadow
+        env:
+          SHADOW_REPORT: ${{ needs.classify.outputs.shadow_report }}
+        run: printf '%s\n' "$SHADOW_REPORT" > "$RUNNER_TEMP/shadow-mapped-tests.json"
+
+      - name: Upload mapped-test shadow
+        if: needs.classify.outputs.shadow_report != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: shadow-mapped-tests
+          path: ${{ runner.temp }}/shadow-mapped-tests.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The frontend and Python halves run as parallel jobs on separate build
   # runners (MOR-3875). In series a core+frontend run took ~28-30 minutes and
@@ -281,15 +319,15 @@ jobs:
   # parallel matrix legs on the same build pool. Every leg repeats its own
   # npm ci + build + browser provisioning: the groups that serve pages need
   # frontend/dist (the i18n preview, the FTX-1 RIT and journey fake servers),
-  # and there is no artifact hand-off between jobs. The guards and journey
-  # legs additionally install uv + Python 3.11 + `uv sync --all-extras`
+  # and there is no artifact hand-off between jobs. All legs also install
+  # uv + Python 3.11 + `uv sync --all-extras`
   # because their Playwright configs start Python web servers through
   # `uv run`. Deliberately no `name:` template: GitHub names the legs
   # `quick-frontend-e2e (<leg>)`, and a job-level skip collapses the matrix
   # to ONE entry named `quick-frontend-e2e` (verified for Pro's skipped
   # pytest matrix); the quick-v2 observer accepts both shapes. The leg ports
   # are pairwise distinct so parallel legs on one CI host (MOR-2830) cannot
-  # collide: visual 4173/5199, guards 5599/5601/18765, journey (MOR-4685)
+  # collide: visual 4173/5199/5599/5601/18765, journey (MOR-4685)
   # every port shifted by (shard - 1) * 4000 from the 18766..22346 base
   # range (webServers 18766/18767 and the per-spec fakes alike).
   quick-frontend-e2e:
@@ -306,7 +344,7 @@ jobs:
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false) &&
       needs.classify.outputs.frontend == 'true'
-    # The guards and journey legs request the arch-neutral build set (owner
+    # The journey legs request the arch-neutral build set (owner
     # direction 2026-11-20: any runner takes any test; both build pools carry
     # self-hosted,Linux,build). The visual leg alone keeps an architecture
     # pin: its pixel comparisons (i18n visual smoke, fixture-harness capture)
@@ -320,11 +358,11 @@ jobs:
     # the visual leg waited 19 minutes while the queue-arm64 slots sat idle
     # (CiJobQueuedTooLong, 2026-11-25). No arch-neutral job carries
     # queue-arm64, so the leg always finds an ARM64 slot there.
-    # Guards and journey legs: merge groups request the reserved queue lane
+    # Journey legs: merge groups request the reserved queue lane
     # [self-hosted, Linux, queue]; pull-request runs keep the build pool.
     # runs-on-allowlist: matrix- and event-conditional pool — visual
     # [self-hosted, Linux, ARM64, queue-arm64] (arm64 pixel baselines);
-    # guards/journey: merge_group [self-hosted, Linux, queue], other events
+    # journey: merge_group [self-hosted, Linux, queue], other events
     # [self-hosted, Linux, build].
     runs-on: ${{ matrix.group == 'visual' && fromJSON('["self-hosted", "Linux", "ARM64", "queue-arm64"]') || (github.event_name == 'merge_group' && fromJSON('["self-hosted", "Linux", "queue"]') || fromJSON('["self-hosted", "Linux", "build"]')) }}
     # stopgap (MOR-4685): lower back to 25 when the journey shards (#4768, #4773) are merged
@@ -335,7 +373,8 @@ jobs:
         # Pinned equal to env.QUICK_FRONTEND_E2E_LEGS by
         # quick-path-filters.test.py; the journey-N suffixes are pinned to
         # env.QUICK_JOURNEY_SHARDS by the same test.
-        group: [visual, guards, journey-1, journey-2, journey-3]
+        # CI audit MOR-5301: fold guards into visual, saving ~350 runner-min/day.
+        group: [visual, journey-1, journey-2, journey-3]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
@@ -353,7 +392,6 @@ jobs:
           fetch-depth: 2
 
       - name: Install uv
-        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         uses: astral-sh/setup-uv@v8.1.0
         with:
           enable-cache: true
@@ -362,11 +400,9 @@ jobs:
             uv.lock
 
       - name: Set up Python 3.11
-        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         run: uv python install 3.11
 
       - name: Install dependencies
-        if: matrix.group == 'guards' || startsWith(matrix.group, 'journey')
         # --all-extras, same rationale as quick-python-tests: the fake web
         # servers import the full rigplane package set.
         run: uv sync --all-extras
@@ -436,7 +472,7 @@ jobs:
       # frontend path filter as the rest of this job. Runs after the browser
       # provisioning step so the already-provisioned Chromium serves it too.
       - name: Frontend placeholder-guard page scan (MOR-2677)
-        if: matrix.group == 'guards'
+        if: matrix.group == 'visual'
         working-directory: frontend
         run: npm run test:e2e:placeholder-guard
 
@@ -445,7 +481,7 @@ jobs:
       # already-provisioned Chromium as the placeholder-guard scan above; the
       # unrelated harness-reach matrix in the same directory stays unwired.
       - name: Frontend page-chrome inset geometry (MOR-3845)
-        if: matrix.group == 'guards'
+        if: matrix.group == 'visual'
         working-directory: frontend
         run: npm run test:e2e:chrome-top-inset
 
@@ -454,7 +490,7 @@ jobs:
       # Playwright config starts through `uv run`. Serves the frontend/dist
       # built above. Blocking.
       - name: Frontend FTX-1 RIT fake-server E2E
-        if: matrix.group == 'guards'
+        if: matrix.group == 'visual'
         working-directory: frontend
         continue-on-error: false
         env:
@@ -462,7 +498,7 @@ jobs:
         run: npx playwright test --project ftx1-rit
 
       - name: Upload FTX-1 RIT E2E report on failure
-        if: failure() && matrix.group == 'guards'
+        if: failure() && matrix.group == 'visual'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
@@ -633,7 +669,7 @@ jobs:
         # would fail collection on a clean runner before this contract runs.
         run: >-
           uv run --no-project --with pytest --with 'pyyaml>=6'
-          pytest --noconftest tests/test_workflow_hidden_artifacts.py
+          pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_shadow_mapped_tests.py
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
@@ -693,14 +729,17 @@ jobs:
           uv run pytest tests/web tests/test_web_*.py -n auto --maxprocesses 4
           --tb=short --timeout=300 --timeout-method=thread
 
-  # The heavy pytest tier of quick-python (MOR-4373), sharded over the crc32
-  # partition in .github/scripts/pytest_shard.py (loaded with -p pytest_shard,
-  # the same PYTHONPATH the worker diagnostics ride). Only the core route
+  # The heavy pytest tier of quick-python uses the duration-balanced
+  # partition (MOR-5314) in .github/scripts/pytest_shard.py (loaded with
+  # -p pytest_shard, the same PYTHONPATH as worker diagnostics). Only the core route
   # selects it: a ci-only change still runs quick-python's control tests but
   # not the suite, and the web subset stays in quick-python. Deliberately no
-  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(7)`,
+  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(6)`,
   # and a job-level skip collapses the matrix to ONE entry named
-  # `quick-python-tests`; the quick-v2 observer accepts both shapes.
+  # `quick-python-tests`; the quick-v2 observer accepts both shapes. MOR-5174:
+  # the matrix also carries one fixed shard on each interpreter the release
+  # validate uses (3.12, 3.13), as the `quick-python-tests (1-py3.12)` and
+  # `(1-py3.13)` legs.
   quick-python-tests:
     needs: classify
     if: >-
@@ -726,18 +765,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pinned equal to env.QUICK_PYTHON_SHARDS by
-        # quick-path-filters.test.py.
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        # quick-path-filters.test.py pins the plain shards to QUICK_PYTHON_SHARDS.
+        # test_publish_workflow_contract.py pins the extra legs to the
+        # publish.yml validate matrix. Encoding the version in the shard label
+        # preserves the plain leg names the quick-v2 observer expects.
+        shard: [1, 2, 3, 4, 5, 6, "1-py3.12", "1-py3.13"]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
     env:
-      # Pin uv to the project's minimum Python. Without this, `uv run`
-      # satisfies requires-python=">=3.11" with the newest interpreter on
-      # the runner (3.13), so the "Python 3.11" job silently tested 3.13
-      # (MOR-590).
-      UV_PYTHON: "3.11"
       DBUS_SESSION_BUS_ADDRESS: 'disabled:'
       FC_FONTATIONS: '1'
       VK_ICD_FILENAMES: ''
@@ -748,6 +784,24 @@ jobs:
           # Architecture debt guards compare HEAD with the reachable PR base.
           fetch-depth: 2
 
+      # MOR-590: uv must be pinned to an explicit interpreter. Unpinned, `uv
+      # sync` and `uv run` satisfy requires-python=">=3.11" with the newest
+      # interpreter on the runner (3.13), so a leg silently tests the wrong
+      # version. A plain shard is the suite on the project's minimum, 3.11;
+      # a `1-py3.12` / `1-py3.13` leg is shard 1 on that interpreter, using
+      # the same QUICK_PYTHON_SHARDS partition (MOR-5174). This step sets
+      # both values for every leg. tests/test_publish_workflow_contract.py
+      # prevents SHARD and UV_PYTHON overrides.
+      - name: Resolve the shard and the interpreter
+        run: |
+          leg="${{ matrix.shard }}"
+          case "$leg" in
+            *-py*) SHARD="${leg%%-*}"; UV_PYTHON="${leg##*-py}" ;;
+            *) SHARD="$leg"; UV_PYTHON=3.11 ;;
+          esac
+          echo "SHARD=$SHARD" >> "$GITHUB_ENV"
+          echo "UV_PYTHON=$UV_PYTHON" >> "$GITHUB_ENV"
+
       - name: Install uv
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true' || needs.classify.outputs.ci == 'true'
         uses: astral-sh/setup-uv@v8.1.0
@@ -757,9 +811,9 @@ jobs:
             pyproject.toml
             uv.lock
 
-      - name: Set up Python 3.11
+      - name: Set up Python
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true'
-        run: uv python install 3.11
+        run: uv python install "$UV_PYTHON"
 
       - name: Install dependencies
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true'
@@ -782,7 +836,6 @@ jobs:
           # MOR-4924: the durable failures file, next to the tee'd terminal
           # summary and the junit XML below; the upload step ships all three.
           RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt
-          SHARD: ${{ matrix.shard }}
         run: |
           # Without pipefail the pipe's exit status is tee's (always 0), so
           # pytest failures were swallowed and the step reported success.

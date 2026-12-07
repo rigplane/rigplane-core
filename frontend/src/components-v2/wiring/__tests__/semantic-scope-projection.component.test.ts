@@ -10,8 +10,9 @@ import { createRawSnippet, flushSync, mount, unmount, type Snippet } from 'svelt
 import * as svelteClient from 'svelte/internal/client';
 import { SvelteMap } from 'svelte/reactivity';
 import { createClassComponent } from 'svelte/legacy';
-import type { Capabilities } from '$lib/types/capabilities';
+import { validateCapabilities, type Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
+import goldenFile from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import type { ScopeStream } from '$lib/runtime/scope-stream';
 import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
@@ -23,6 +24,7 @@ import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import * as passband from '$lib/runtime/adapters/scope-passband-display';
 import { PresentationResourceHost } from '$lib/runtime/resource-host';
 import * as controlTransport from '$lib/transport/ws-client';
+import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { setRadioReady, setRadioHealth } from '$lib/stores/connection.svelte';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
@@ -134,7 +136,7 @@ function fixture(scheme: 'single' | 'ab' = 'single') {
     fieldStatus: Object.fromEntries(paths.map(path => [path, { storePath: path, observed: true,
       freshness: 'fresh', availability: 'available', lastObservedMonotonic: 10 }])) } as ServerState;
   expect(setCapabilities({ providerGeneration: 1, stateContractVersion: 1, model: 'fixture', scope: true,
-    scopeSource: 'hardware', audio: false, tx: false, capabilities: ['scope', 'filter_width', 'if_shift', 'data_mode'],
+    scopeSource: 'hardware', audio: false, tx: false, capabilities: ['scope', 'filter_width', 'filter_width_readback', 'if_shift', 'data_mode'],
     receivers: 1, vfoScheme: scheme, freqRanges: [], modes: ['USB'], filters: ['FIL1'],
     filterConfig: { USB: { defaults: [2400], minHz: 100, maxHz: 3600, stepHz: 100 } },
     txBands: [], audioConfig: { sampleRate: 48000, channels: 1, codecs: [] }, webrtc: { available: false, enabled: false },
@@ -757,5 +759,266 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
     flushSync(); await Promise.resolve();
     clear();
     expect(h.resources.snapshot('hardware-scope').demand).toBe(0);
+  });
+});
+
+/**
+ * MOR-5172 review round 2 (P1) — the production scope-passband selection
+ * mapping (`SemanticRadioSurfaces.refreshScopePassband`) is covered end
+ * to end instead of bypassed. Both G7250 documents below are the shared
+ * producer documents (`connectedLan` / `connectedLanCapabilities` in
+ * `$lib/transport/__tests__/fixtures/state-wire-goldens.json`, written by
+ * `scripts/gen_state_wire_goldens.py`): a real `IcomRadio` backed the web
+ * server and its own CI-V receive path ingested the LAN replies, with
+ * only the hardware faked at the frame boundary, so the capabilities
+ * body (`_serve_capabilities` — the `filter_width_readback` and `scope`
+ * tags included) and the state envelope (`build_state_update_envelope` —
+ * the observed frequency, mode, filter and 2400 Hz width included) are
+ * the server's own. Nothing the server must publish is supplied by hand
+ * here. Python producer companion: `tests/web/test_state_wire_goldens.py`
+ * (drift, wire-schema and connected-scenario pins for the same entry).
+ * The absolute A/B documents (MOR-5291) are replayed through the real CI-V
+ * handler by `tests/test_g7250_local_api.py::
+ * test_replayed_03_and_25_replies_publish_the_golden_slot_leaves`.
+ *
+ * The documents replay through the real frontend transport (the
+ * ws-client over a fake socket, the same seam the CTR case above uses)
+ * and the real store → adapter → wiring chain, with only the scope
+ * hardware faked (this file's `ScopeController` harness). The read-only
+ * width must still draw the overlay with the known-zero shift — and with
+ * `vfoReadback: 'selected_unselected'` the same unresolved slot must
+ * never project a known selection.
+ */
+describe('G7250 passband overlay from the connected producer documents (MOR-5172 review round 2)', () => {
+  type Envelope = { data: unknown };
+  type GoldenEntry = {
+    connectedLan: Envelope;
+    connectedLanPolled: Envelope;
+    connectedLanCapabilities: Capabilities;
+  } & Record<`connectedLanAbsolute${string}`, Envelope>;
+  const entry = (goldenFile as unknown as Record<string, GoldenEntry>)['G7250'];
+  let socket: MockWebSocket | undefined;
+
+  function sendEnvelope(envelope: { data: unknown }): void {
+    socket!.simulateMessage(JSON.stringify({
+      type: 'state_update', data: structuredClone(envelope),
+    }));
+    flushSync();
+    publishAuthority();
+  }
+
+  /** Age the given field-status leaves so a fixture reads as stale evidence. */
+  function ageFields(envelope: Envelope, paths: string[]): void {
+    const { fieldStatus } = envelope.data as { fieldStatus: Record<string, Record<string, unknown>> };
+    for (const path of paths) {
+      Object.assign(fieldStatus[path], { freshness: 'stale', availability: 'stale' });
+    }
+  }
+
+  /** Replay both connected documents through the real ws-client. */
+  function deliverConnected(
+    overrides: Partial<Capabilities> = {}, connected: Envelope = entry.connectedLan,
+  ): void {
+    clearCapabilities();
+    resetRadioState();
+    const caps = validateCapabilities({
+      ...structuredClone(entry.connectedLanCapabilities),
+      ...overrides,
+    });
+    expect(setCapabilities(caps)).toBe(true);
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    setRadioReady(true); setRadioHealth(null);
+    controlTransport.connect('ws://station.test/api/v1/ws');
+    socket = instances[0]; socket.simulateOpen();
+    sendEnvelope(connected);
+  }
+
+  function disconnectTransport(): void {
+    controlTransport.disconnect(); resetCommandLifecycle();
+    setRadioReady(false); setRadioHealth(null);
+  }
+
+  function frameOverDial(pixels = [0, 64, 128, 255]): void {
+    wire.connected();
+    // The window is centered on the dial (1 825 000 Hz, the connected
+    // document's frequency), the way a real radio centers its scope.
+    wire.frame(0, pixels,
+      scopeWire({ sourceId: 'radio', viewStartHz: 1_775_000, viewEndHz: 1_875_000 }));
+  }
+
+  it('maps the relative selected slot to single and draws the read-only width with zero shift', async () => {
+    await render();
+    deliverConnected();
+    try {
+      expect(getCapabilities()!.vfoReadback).toBe('none');
+      expect(getCapabilities()!.capabilities).toContain('filter_width_readback');
+      const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+      flushSync(); await Promise.resolve(); flushSync();
+      frameOverDial();
+      // The next width poll (the server's own second envelope): polls keep
+      // arriving in production, and the projection only captures the
+      // translated window once the geometry evidence is newer than the
+      // window move.
+      sendEnvelope(entry.connectedLanPolled);
+      // A fresh sweep over the same window, as the radio keeps sweeping.
+      frameOverDial([0, 64, 128, 192, 255]);
+      const input = project.mock.calls.at(-1)![1];
+      // The production mapping — not a hand-set selection: the slotless
+      // relative shape projects to the single selection.
+      expect(input.selection).toEqual({ receiver: 'MAIN', slot: 'single' });
+      const result = project.mock.results.at(-1)!.value;
+      expect(result.display.state).toBe('current');
+      expect(result.display.tuple.widthHz).toBe(2400);
+      expect(result.display.tuple.shiftHz).toBe(0);
+      expect(result.geometryPaths).toEqual(['main.filterWidth']);
+      expect(overlay()).not.toBeNull();
+    } finally {
+      disconnectTransport();
+    }
+  });
+
+  // MOR-5291: the producer documents carry 0x03 AND the absolute 0x25 00/01 A/B
+  // frequencies with no select-VFO ACK. "Distinct" puts B on the 0x03 frequency
+  // (the unique match that used to be read as "B is selected"); "Equal" puts
+  // both slots on it. MOR-5382: "OnlyA" / "OnlyB" have one slot answered, and
+  // that row shows at once. MOR-5388: "Confirmed*" add the radio's acknowledged
+  // slot, marked on its row while 0x03 shows its frequency ("ConfirmedMismatch"
+  // confirms A while 0x03 shows B's frequency: no marker).
+  it.each([
+    ['Distinct', 7_100_000, 1_825_000, null],
+    ['Equal', 1_825_000, 1_825_000, null],
+    ['OnlyA', 7_100_000, null, null],
+    ['OnlyB', null, 7_100_000, null],
+    ['ConfirmedA', 1_825_000, 7_100_000, 'A'],
+    ['ConfirmedB', 7_100_000, 1_825_000, 'B'],
+    ['ConfirmedEqualB', 1_825_000, 1_825_000, 'B'],
+    ['ConfirmedMismatch', 7_100_000, 1_825_000, null],
+    ['ConfirmedNoSlots', null, null, null],
+    ['ConfirmedOnlyA', 1_825_000, null, 'A'],
+  ] as const)('%s absolute A/B: 03 stays the main readout, observed slots are shown and never active, the 2400 overlay is unchanged',
+    async (name, a, b, marked) => {
+      await render();
+      deliverConnected({}, entry[`connectedLanAbsolute${name}`]);
+      try {
+        const state = radio.current!;
+        expect(state.main.freqHz).toBe(1_825_000);
+        expect(state.main.vfoA?.freqHz ?? null).toBe(a);
+        expect(state.main.vfoB?.freqHz ?? null).toBe(b);
+        const shown = ([['A', a], ['B', b]] as const).filter(([, hz]) => hz !== null) as
+          ReadonlyArray<readonly ['A' | 'B', number]>;
+        const view = toRadioViewModel(state, getCapabilities());
+        const main = view!.vfos.find((vfo) => vfo.slot.kind === 'relative' && vfo.slot.role === 'selected');
+        expect(main!.display!.frequencyHz).toMatchObject({ state: 'current', value: 1_825_000 });
+        expect(main!.isActive).toBe(true);
+        const slots = view!.vfos.filter((vfo) => vfo.slot.kind === 'slotted');
+        expect(slots.map((vfo) => vfo.label)).toEqual(shown.map(([id]) => `MAIN ${id}`));
+        expect(slots.map((vfo) => vfo.display!.frequencyHz)).toMatchObject(
+          shown.map(([, hz]) => ({ state: 'current', value: hz })));
+        expect(slots.map((vfo) => [vfo.isActive, vfo.isActiveSlot, vfo.isSelectedSlot === true]))
+          .toEqual(shown.map(([id]) => [false, false, id === marked]));
+        // The mounted rows, not the view model: MAIN A / MAIN B are drawn with their
+        // own frequencies and are neither active nor highlighted, and the single
+        // active tile is the selected readout.
+        const grouped = (hz: number) => [
+          Math.floor(hz / 1_000_000),
+          String(Math.floor((hz % 1_000_000) / 1000)).padStart(3, '0'),
+          String(hz % 1000).padStart(3, '0'),
+        ].join('.');
+        const slotTiles = Array.from(target.querySelectorAll<HTMLElement>(
+          '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+          + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'));
+        expect(slotTiles.map((tile) => [
+          tile.dataset.vfoSlot,
+          tile.querySelector('.vfo-role')?.textContent?.trim(),
+          tile.querySelector('.vfo-freq')?.textContent?.trim(),
+          tile.dataset.vfoActive,
+          tile.dataset.vfoActiveSlot,
+          tile.dataset.vfoSelectedSlot,
+        ])).toEqual(shown.map(([id, hz]) => [
+          id, `MAIN ${id}`, grouped(hz), 'false', 'false', String(id === marked)]));
+        const activeTiles = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-active="true"]'));
+        expect(activeTiles).toHaveLength(1);
+        expect(slotTiles).not.toContain(activeTiles[0]);
+        const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+        flushSync(); await Promise.resolve(); flushSync();
+        frameOverDial();
+        sendEnvelope(entry[`connectedLanAbsolute${name}Polled`]);
+        frameOverDial([0, 64, 128, 192, 255]);
+        expect(project.mock.calls.at(-1)![1].selection).toEqual({ receiver: 'MAIN', slot: 'single' });
+        const result = project.mock.results.at(-1)!.value;
+        expect(result.display.state).toBe('current');
+        expect(result.display.tuple.widthHz).toBe(2400);
+        expect(result.display.tuple.shiftHz).toBe(0);
+        expect(result.geometryPaths).toEqual(['main.filterWidth']);
+        expect(overlay()).not.toBeNull();
+      } finally {
+        disconnectTransport();
+      }
+    });
+
+  // MOR-5388 (coordinator review): the marker is fresh evidence only. The
+  // 'none' profile does not poll the slot letter, so 5 s after the ACK it goes
+  // stale while the stale values still agree. No marker then; the rows, the
+  // readout and the overlay stay.
+  it('a stale acknowledged slot leaves its row unmarked while rows and overlay stay', async () => {
+    await render();
+    const aged = structuredClone(entry.connectedLanAbsoluteConfirmedB);
+    // Only the slot letter and the two slot frequencies age; the selected
+    // readout and the width are polled and stay fresh, as on a live link.
+    ageFields(aged, ['main.activeSlot', 'main.vfoA.freqHz', 'main.vfoB.freqHz']);
+    deliverConnected({}, aged);
+    try {
+      const marked = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-selected-slot="true"]'));
+      expect(marked).toEqual([]);
+      const rows = Array.from(target.querySelectorAll<HTMLElement>(
+        '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+        + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'))
+        .map((tile) => [tile.dataset.vfoSlot, tile.dataset.vfoActive, tile.dataset.vfoActiveSlot]);
+      expect(rows).toEqual([['A', 'false', 'false'], ['B', 'false', 'false']]);
+      // The overlay needs no slot evidence, so it still draws over the dial
+      // once a sweep covers the window.
+      frameOverDial();
+      // The producer's next poll of the width, then a fresh sweep.
+      sendEnvelope(entry.connectedLanAbsoluteConfirmedBPolled);
+      frameOverDial([0, 64, 128, 192, 255]);
+      expect(overlay()).not.toBeNull();
+    } finally {
+      disconnectTransport();
+    }
+  });
+
+  it('a fresh acknowledged slot with a stale slot frequency leaves its row unmarked', async () => {
+    await render();
+    const aged = structuredClone(entry.connectedLanAbsoluteConfirmedB);
+    ageFields(aged, ['main.vfoB.freqHz']);
+    deliverConnected({}, aged);
+    try {
+      const marked = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-selected-slot="true"]'));
+      expect(marked).toEqual([]);
+      const rows = Array.from(target.querySelectorAll<HTMLElement>(
+        '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+        + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'))
+        .map((tile) => [tile.dataset.vfoSlot, tile.dataset.vfoActive]);
+      expect(rows).toEqual([['A', 'false'], ['B', 'false']]);
+    } finally {
+      disconnectTransport();
+    }
+  });
+
+  it('an unresolved selected_unselected slot never projects a known selection', async () => {
+    deliverConnected({ vfoReadback: 'selected_unselected' });
+    try {
+      const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+      await render();
+      frameOverDial();
+      // The same relative shape is a TRANSIENT unknown on a radio that does
+      // report its slot: the mapping yields no selection, never an invented
+      // slot letter, and the overlay stays down.
+      expect(project.mock.calls.at(-1)![1].selection).toBeNull();
+      expect(overlay()).toBeNull();
+    } finally {
+      disconnectTransport();
+    }
   });
 });

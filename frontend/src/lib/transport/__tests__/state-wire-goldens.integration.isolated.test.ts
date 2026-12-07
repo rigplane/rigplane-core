@@ -172,7 +172,12 @@ describe('state wire goldens → real client chain', () => {
     expect(selected[0].display!.mode.state).toBe('current');
     // The producers' allObserved set declares no filter_num for these profiles;
     // the real G7250 capture (mor4562-no-readback-readout.test.ts) asserts the filter.
-    expect(viewModel!.vfos.some((vfo) => vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unknown')).toBe(false);
+    expect(viewModel!.vfos.some((vfo) => vfo.slot.kind === 'unknown')).toBe(false);
+    // MOR-5291: G7250 polls the absolute A/B frequencies, which stay visible as
+    // separately labelled rows that are never the selected readout or highlighted.
+    const slotted = viewModel!.vfos.filter((vfo) => vfo.slot.kind === 'slotted');
+    expect(slotted.map((vfo) => [vfo.label, vfo.isActive, vfo.isActiveSlot]))
+      .toEqual(model === 'G7250' ? [['MAIN A', false, false], ['MAIN B', false, false]] : []);
   });
 
   // ─── MOR-4434: narrow/wide control on a producer-paired envelope ─────

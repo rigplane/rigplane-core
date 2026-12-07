@@ -51,7 +51,7 @@ import {
   getFrequencyPermit, isSourcelessPermitUnknown, type FrequencyPermit, type TxPermit,
 } from '$lib/utils/tx-permit';
 import {
-  relativeVfoIdentityUnknown,
+  relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
   resolveFilterModeConfig,
   modeHasTwinPbt,
 } from '$lib/runtime/props/panel-props';
@@ -92,7 +92,11 @@ type Reason = {
 type Readable = {
   freqHz?: number | null; mode?: string | null; filter?: number | null; filterNum?: number | null;
 };
-type Position = { slot: Slot; base: string; filterKey: 'filter' | 'filterNum'; src: Readable | null };
+type Position = {
+  slot: Slot; base: string; filterKey: 'filter' | 'filterNum'; src: Readable | null;
+  /** A slot row that carries only a frequency: never the active VFO and never highlighted. */
+  frequencyOnly?: boolean;
+};
 
 const RECEIVER_KEY = { MAIN: 'main', SUB: 'sub' } as const;
 const SLOT_KEY = { A: 'vfoA', B: 'vfoB' } as const;
@@ -103,6 +107,14 @@ const SLOT_KEY = { A: 'vfoA', B: 'vfoB' } as const;
  * the same rule `field-status.ts: getFieldAvailability` applies. Only
  * never-observed and structurally missing fields are withheld.
  */
+/** Observed and FRESH right now (MOR-5388): evidence that may not age. */
+function seenFresh(state: ServerState | null, path: string): boolean {
+  const status = state?.fieldStatus?.[path];
+  return status?.observed === true
+    && status.freshness === 'fresh'
+    && status.availability === 'available';
+}
+
 function seen(state: ServerState | null, path: string): boolean {
   const status = state?.fieldStatus?.[path];
   return status?.observed === true
@@ -560,7 +572,10 @@ function copyFilterConfiguration(
  * once any receiver exists — so "a raw field was observed" carries no
  * evidence here (it would fire for every radio ever built). The only honest
  * signals are the capability-declared mode/filter choice sets and the
- * `filter_width` capability: when none is present there is NO group, never
+ * `filter_width_readback` capability (MOR-5172 — the width READING is
+ * observable; loader-derived from `get_filter_width` + a `[filters.width]`
+ * table, covering read-only widths like the G7250's): when none of the
+ * three signals is present there is NO group, never
  * an all-unknowns placeholder (pinned
  * against `radio-view-model-adapter.test.ts`'s own `modes: [], filters: []`
  * baseline fixtures, which must keep emitting no `modeFilter`).
@@ -579,7 +594,9 @@ function deriveModeFilter(
   const modeChoices = caps.modes ?? [];
   const filterChoices = caps.filters ?? [];
   const hasFilterSelect = filterChoices.length > 0;
-  const hasWidth = hasCap(caps, 'filter_width');
+  // MOR-5172: read-side width facts follow the loader-derived readback tag
+  // (a width READING can arrive), not the write-side `filter_width`.
+  const hasWidth = hasCap(caps, 'filter_width_readback');
   if (modeChoices.length === 0 && !hasFilterSelect && !hasWidth) return undefined;
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
@@ -633,6 +650,11 @@ function deriveModeFilter(
     // width readback simply hadn't arrived yet (false negative).
     filterWidthMin: txAuxField(hasWidth, modeObserved, numOrUndef(widthMin), fieldMessage(state, `${base}mode`)),
     filterWidthMax: txAuxField(hasWidth, modeObserved, numOrUndef(widthMax), fieldMessage(state, `${base}mode`)),
+    // MOR-5172 review round: the write-side presentation gate — a REAL
+    // `set_filter_width` command — follows the write-side `filter_width`
+    // tag, never the readback tag above. Read-only radios (G7250, X6200)
+    // keep the honest width READING while their write controls stay gated.
+    filterWidthControlStructural: hasCap(caps, 'filter_width'),
   };
 }
 
@@ -649,8 +671,9 @@ function deriveModeFilter(
  *    `hasCap(caps, 'data_mode')` (`toModeProps`'s own `hasDataMode` gate),
  *    never "was it observed".
  *  - `filterShape` the FACT is part of the same filter subsystem 4A's
- *    `filterWidth` is, so its structural gate is the SAME `filter_width`
- *    capability that field uses — it is NOT re-gated on the `filter_shape`
+ *    `filterWidth` is, so its structural gate is the SAME
+ *    `filter_width_readback` capability (MOR-5172) that field uses — it is
+ *    NOT re-gated on the `filter_shape`
  *    capability tag. `filterShapeControlStructural` (MOR-1502) is the
  *    separate, presentation-only flag that IS gated on `hasCap(caps,
  *    'filter_shape')` — see its doc comment on `FilterPassbandViewModel`
@@ -686,7 +709,9 @@ function deriveFilterPassband(
   state: ServerState | null, caps: Capabilities | null, activeId: ReceiverId | null,
 ): FilterPassbandViewModel | undefined {
   if (!caps) return undefined;
-  const hasWidth = hasCap(caps, 'filter_width');
+  // MOR-5172: read-side width facts follow the loader-derived readback tag
+  // (a width READING can arrive), not the write-side `filter_width`.
+  const hasWidth = hasCap(caps, 'filter_width_readback');
   const hasPbtCap = hasCap(caps, 'pbt');
   const hasIfShiftCap = hasCap(caps, 'if_shift');
   const hasDataModeCap = hasCap(caps, 'data_mode');
@@ -1116,7 +1141,9 @@ function deriveReceiverIndicators(
   structuralReceivers: readonly ReceiverId[],
   operationalReceivers: readonly ReceiverId[],
 ): readonly ReceiverIndicatorViewModel[] {
-  const hasWidth = hasCap(caps, 'filter_width');
+  // MOR-5172: read-side width facts follow the loader-derived readback tag
+  // (a width READING can arrive), not the write-side `filter_width`.
+  const hasWidth = hasCap(caps, 'filter_width_readback');
   const hasAgc = hasCap(caps, 'agc');
   const hasNb = hasCap(caps, 'nb');
   const hasNr = hasCap(caps, 'nr');
@@ -2211,6 +2238,10 @@ function deriveRadioViewModel(
     const activeSlot = seen(state, `${key}.activeSlot`)
       && (rx?.activeSlot === 'A' || rx?.activeSlot === 'B') ? rx.activeSlot : null;
     const relativeIdentityUnknown = relativeVfoIdentityUnknown(state, caps, key);
+    const slotPosition = (id: VfoSlotId): Position => ({
+      slot: { kind: 'slotted', id }, base: `${key}.${SLOT_KEY[id]}.`,
+      filterKey: 'filterNum', src: rx?.[SLOT_KEY[id]] ?? null, frequencyOnly: true,
+    });
     const positions: Position[] = slots === null
       ? [{ slot: { kind: 'unslotted' }, base: `${key}.`, filterKey: 'filter', src: rx }]
       : relativeIdentityUnknown
@@ -2224,6 +2255,12 @@ function deriveRadioViewModel(
               base: `${key}.unselectedVfo.`, filterKey: 'filterNum',
               src: rx?.unselectedVfo ?? null,
             },
+            // MOR-5291: observed absolute A/B frequencies stay visible beside the
+            // selected readout; neither is active. MOR-5382: each slot shows as
+            // soon as its own frequency is observed.
+            ...(hasFrequencyOnlySlots(state, caps, key)
+              ? slots.filter((id) => seen(state, `${key}.${SLOT_KEY[id]}.freqHz`)).map(slotPosition)
+              : []),
           ]
         : slots.every((id) => rx?.[SLOT_KEY[id]] != null)
           ? slots.map((id) => ({
@@ -2234,7 +2271,7 @@ function deriveRadioViewModel(
         // unknown slot identity. Synthesising 'A' here is exactly the
         // fabrication MOR-988 §3.2 forbids.
         : [{ slot: { kind: 'unknown' }, base: `${key}.`, filterKey: 'filter', src: rx }];
-    return positions.map(({ slot, base, filterKey, src }) => {
+    return positions.map(({ slot, base, filterKey, src, frequencyOnly }) => {
       const displayObservation = <T extends number | string>(leaf: string, value: T | undefined) =>
         slot.kind === 'unknown' ? { state: 'unknown' as const, reason: 'identity-unresolved' as const }
           : qualifyDisplayObservation({ state, caps, receiver, path: `${base}${leaf}`, structural: true, value });
@@ -2244,7 +2281,19 @@ function deriveRadioViewModel(
       // only on the active one. `activeSlot` is already the gated read above,
       // so an unobserved reading is `null` and BOTH slots fail closed here; an
       // unslotted (or unknown-slot) position is its receiver's only one.
-      const isActiveSlot = slot.kind === 'relative' ? slot.role === 'selected'
+      // MOR-5388: the provider's acknowledged slot marks its frequency row
+      // while the selected readout still shows that slot's frequency. A marker,
+      // never `isActiveSlot`: the selected readout stays the only authority for
+      // mode, filter and passband.
+      // Fresh evidence only: the acknowledged slot, the selected readout and the
+      // slot's own frequency must all be fresh, so the marker clears when any
+      // of them ages out.
+      const isSelectedSlot = frequencyOnly === true && slot.kind === 'slotted'
+        && slot.id === activeSlot && seenFresh(state, `${key}.activeSlot`)
+        && seenFresh(state, `${key}.freqHz`) && seenFresh(state, `${base}freqHz`)
+        && typeof src?.freqHz === 'number' && src.freqHz === rx?.freqHz;
+      const isActiveSlot = frequencyOnly === true ? false
+        : slot.kind === 'relative' ? slot.role === 'selected'
         : slot.kind !== 'slotted' || slot.id === activeSlot;
       return {
         receiver,
@@ -2262,9 +2311,10 @@ function deriveRadioViewModel(
         },
         // Unchanged in meaning, restated on the new fact: the radio-wide active
         // VFO IS the active receiver's active slot.
-        isActive: activeReceiver.status === 'known' && activeReceiver.receiver === receiver
-          && isActiveSlot,
+        isActive: frequencyOnly !== true && activeReceiver.status === 'known'
+          && activeReceiver.receiver === receiver && isActiveSlot,
         isActiveSlot,
+        ...(isSelectedSlot ? { isSelectedSlot: true as const } : {}),
         isTxTarget: txTarget.status === 'known' && txTarget.receiver === receiver
           && sameSlot(txTarget.slot, slot),
         // MOR-4711: a position whose frequency source IS the receiver's

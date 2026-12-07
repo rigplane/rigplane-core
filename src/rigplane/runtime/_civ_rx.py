@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
+from .managed_tx_composition import release_managed_tx_before_retirement
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -70,6 +71,7 @@ from rigplane.core.exceptions import (
     TimeoutError,
 )
 from rigplane.core.transport import IcomTransport
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
 from rigplane.core.tx_safety import ProviderPttObservation, RadioTx
 from rigplane.core.tx_target import (
@@ -105,6 +107,7 @@ from rigplane.core.types import (
 from rigplane.runtime.scope_session import ScopeSession, ScopeSetting
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
+from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
@@ -1961,7 +1964,13 @@ class CivRuntime:
                 pending = self._pending_replacement
                 if pending is not None and pending[0] is asyncio.current_task():
                     self._pending_replacement = None
-            await self._host._force_cleanup_civ()
+            transport = self._host._civ_transport
+            async with release_managed_tx_before_retirement(
+                self._host,
+                transport,
+                eligible=getattr(transport, "_udp_transport", None) is not None,
+            ):
+                await self._host._force_cleanup_civ()
             self._recovery_cleaned_task = asyncio.current_task()
             if escalate:
                 if full_reconnect_reason is not None:
@@ -3141,6 +3150,16 @@ class CivRuntime:
                         )
                     )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
+            if _absolute_vfo_frequency_readback(self._host._profile):
+                return (
+                    self._observation(
+                        FieldPath.vfo_slot(
+                            "0", "B" if frame.data[0] else "A", "freq_mode", "freq_hz"
+                        ),
+                        bcd_decode(frame.data[1:6]),
+                        frame=frame,
+                    ),
+                )
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
@@ -3822,7 +3841,9 @@ class CivRuntime:
         """Decode a 0x1A/0x03 filter-width frame to Hz.
 
         Profile-dependent: ``segmented_bcd_index`` BCD-decodes the response
-        byte, while ``raw_byte_index`` uses the first data byte directly. The
+        byte, while ``segmented_binary_index`` and ``raw_byte_index`` use the
+        first data byte directly. The encoding may be overridden per
+        transport by ``[filters].encoding_by_transport`` (MOR-5172). The
         resulting index is mapped to Hz via the mode/data-mode filter rule.
         Shared by ``_observations_from_frame`` and ``_handle_1a`` (MOR-437).
         """
@@ -3830,14 +3851,24 @@ class CivRuntime:
         from rigplane.commands import _bcd_decode_value, filter_index_to_hz
 
         profile = getattr(self._host, "_profile", None)
-        encoding = getattr(profile, "filter_width_encoding", None)
-        if encoding == "raw_byte_index":
+        if profile is not None:
+            # MOR-5172: the index byte's encoding is per-transport profile
+            # data (``[filters].encoding_by_transport``) — e.g. the G7250
+            # answers 1A 03 with the index in packed BCD over USB serial and
+            # in plain binary over LAN (LIVE 2026-12-02).
+            encoding = profile.filter_width_encoding_for_transport(
+                control_transport_of(self._host)
+            )
+        else:
+            encoding = None
+        if encoding in {"raw_byte_index", "segmented_binary_index"}:
             filter_index = frame.data[0]
         else:
             filter_index = _bcd_decode_value(frame.data)
         rx = self._resolve_filter_width_receiver(frame)
         if profile is not None and encoding in {
             "segmented_bcd_index",
+            "segmented_binary_index",
             "raw_byte_index",
         }:
             rule = profile.resolve_filter_rule(
@@ -4314,6 +4345,8 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
+            if _absolute_vfo_frequency_readback(self._host._profile):
+                return
             rcvr_byte = frame.data[0]
             if (
                 getattr(self._host._profile, "split_tx_target", "none")
@@ -4836,7 +4869,15 @@ class CivRuntime:
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
-        if self._host._civ_transport is None or not self._host._connected:
+        transport = self._host._civ_transport
+        composition = getattr(self._host, "_managed_tx_composition", None)
+        retiring_release = (
+            transport is not None
+            and getattr(composition, "retiring_command_path", None) is transport
+            and priority in (Priority.FORCE_RELEASE, Priority.ABORT)
+            and is_current is not None
+        )
+        if transport is None or (not self._host._connected and not retiring_release):
             command_map = self._host._profile.command_map
             body = unwrap_receiver_prefix(civ_frame[4:-1])
             cw_start = (

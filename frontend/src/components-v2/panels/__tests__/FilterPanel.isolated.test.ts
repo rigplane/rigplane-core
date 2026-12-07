@@ -13,6 +13,7 @@ const mockProps = {
   currentFilter: 2,
   filterShape: 0,
   hasFilterShape: true,
+  hasFilterWidth: true,
   filterLabels: ['FIL1', 'FIL2', 'FIL3'],
   filterWidth: 2400,
   filterWidthMin: 50,
@@ -255,6 +256,7 @@ beforeEach(() => {
     currentFilter: 2,
     filterShape: 0,
     hasFilterShape: true,
+  hasFilterWidth: true,
     filterLabels: ['FIL1', 'FIL2', 'FIL3'],
     filterWidth: 2400,
     filterWidthMin: 50,
@@ -1850,5 +1852,29 @@ describe('FilterPanel — no placeholder for unread widths and offsets (MOR-2667
     expect(rule!).toContain('min-inline-size: 7ch');
     expect(rule!).toContain('tabular-nums');
     expect(panelSource).toMatch(/\.modal-fixed-value:empty::before \{ content: '\\200b'; \}/);
+  });
+});
+
+describe('MOR-5172 read-only width: settings modal without write controls', () => {
+  it('shows preset values as text with no sliders and no Restore Defaults on a read-only profile', () => {
+    const t = mountPanel({ hasFilterWidth: false });
+    // The non-table BW readout keeps showing the confirmed width, formatted
+    // the same way as on a writable profile (2400 Hz renders as 2.4kHz).
+    expect(t.querySelector('[data-confirmed-width]')?.textContent).toBe('2.4kHz');
+
+    const gear = t.querySelector('.settings-button') as HTMLButtonElement;
+    gear.click();
+    flushSync();
+
+    const modal = document.querySelector('.filter-modal');
+    expect(modal).not.toBeNull();
+    // Preset rows render the fixed-value text, never sliders — keyboard,
+    // wheel and pointer writes have no target.
+    expect(modal?.querySelectorAll<HTMLElement>('[role="slider"]').length).toBe(0);
+    expect(modal?.querySelectorAll('.modal-fixed-value').length).toBeGreaterThan(0);
+    const buttons = Array.from(document.querySelectorAll('button'));
+    expect(buttons.some((el) => el.textContent?.trim() === 'Restore Defaults')).toBe(false);
+    expect(mockHandlers.onFilterPresetChange).not.toHaveBeenCalled();
+    expect(mockHandlers.onFilterDefaults).not.toHaveBeenCalled();
   });
 });

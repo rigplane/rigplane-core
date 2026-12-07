@@ -305,6 +305,24 @@ def test_a_narrowed_dispatch_view_claims_the_queued_request() -> None:
     assert scheduler.claim_is_current(view, claimant=seat, provider_generation=0)
 
 
+@pytest.mark.parametrize("name", ["freq_hz", "mode"])
+def test_only_the_active_freq_mode_pair_is_startup_critical(name: str) -> None:
+    """MOR-5291: A/B slot leaves and unselected readings are optional.
+
+    The live tuning pair is the ACTIVE (or slotless) frequency and mode; a
+    refused or unanswered slot or unselected read must not abort web startup.
+    """
+    from rigplane.core.state_pipeline_contracts import startup_critical_path
+
+    assert startup_critical_path(FieldPath.active("0", "freq_mode", name))
+    assert startup_critical_path(FieldPath.receiver("0", "freq_mode", name))
+    assert not startup_critical_path(FieldPath.unselected("0", "freq_mode", name))
+    for slot in ("A", "B"):
+        assert not startup_critical_path(
+            FieldPath.vfo_slot("0", slot, "freq_mode", name)
+        )
+
+
 def test_refused_path_leaves_the_startup_set_unless_safety_critical() -> None:
     """MOR-4456: only a refused freq/mode read still blocks the startup set.
 

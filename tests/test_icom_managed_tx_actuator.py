@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import replace
+from importlib import import_module
 from unittest.mock import AsyncMock
 
 import pytest
@@ -336,11 +337,16 @@ async def test_late_write_fb_requires_verified_rx(
     scenario: str,
     verified_rx: bool,
 ) -> None:
-    from rigplane.backends import _icom_serial_base
-    from rigplane.core import civ as civ_module
-    from rigplane.runtime import _civ_rx, radio as radio_module
+    from rigplane.core.civ import PttReplyLedger
 
-    for module in (radio_module, civ_module, _civ_rx, _icom_serial_base):
+    # The legacy shim can replace a parent package's module attribute.
+    for name in (
+        "rigplane.runtime.radio",
+        "rigplane.core.civ",
+        "rigplane.runtime._civ_rx",
+        "rigplane.backends._icom_serial_base",
+    ):
+        module = import_module(name)
         virtual_clock.scope_to(monkeypatch, module)
         # Keep sleeps on the same loop clock as wait()/wait_for().
         monkeypatch.setattr(module, "asyncio", asyncio)
@@ -349,9 +355,7 @@ async def test_late_write_fb_requires_verified_rx(
     runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
     radio._civ_get_timeout = 0.5
     window = radio._civ_get_timeout
-    runtime._ptt_ledger = civ_module.PttReplyLedger(
-        clock=virtual_clock, answer_window=window
-    )
+    runtime._ptt_ledger = PttReplyLedger(clock=virtual_clock, answer_window=window)
     addr = radio._radio_addr
     unkey = radio._commands.ptt_off(to_addr=addr)
     query = build_civ_frame(addr, CONTROLLER_ADDR, 0x1C, sub=0)
