@@ -497,6 +497,40 @@ describe('AppGlobalHost — authoritative TX source', () => {
     }
   });
 
+  // MOR-5457 producer-to-render: the server closes the control socket
+  // while it reconnects the radio after an uncertain release. The last
+  // claim must stay visible — at least hollow — through that gap, and
+  // clear only once the new generation's state verifies RX.
+  it('keeps at least the hollow lamp through a reconnect while a release is owed, clearing on verified RX', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()?.getAttribute('data-tx')).toBe('on');
+      txHarness.emitStale();
+      flushSync();
+      expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
+      expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(true);
+      txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+      flushSync();
+      expect(txEl()).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('shows no lamp through a reconnect while plain RX', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()).toBeNull();
+      txHarness.emitStale();
+      flushSync();
+      expect(txEl()).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
   it('keeps the solid lamp while a failed release is still owed and the readback says TX', () => {
     txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
     const instance = mountAt(AppGlobalHost);

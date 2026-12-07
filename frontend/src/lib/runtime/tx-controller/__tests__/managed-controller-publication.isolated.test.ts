@@ -13,6 +13,7 @@ import {
 import { createManagedBrowserDependencies } from '../browser-dependencies';
 import { ManagedTxController } from '../managed-controller';
 import { projectManagedTx, type ManagedTxState } from '../managed-state';
+import { txClaim } from '../../../../semantic/rx-tx-surface';
 
 vi.mock('$lib/transport/ws-client', () => ({
   sendCommand: () => true,
@@ -227,6 +228,41 @@ describe('managed TX presentation tick with the real browser ticker and store (M
     tick(12);
 
     expect(seen.map((state) => state.remainingMs)).toEqual([750, 500, 250, 0]);
+  });
+
+  // MOR-5457 producer-to-claim: the server document is the producer; this
+  // stack (real store, real browser dependencies, real controller) is the
+  // path it travels to the one shared claim every surface renders. When
+  // the server closes the control socket while it reconnects the radio
+  // after an uncertain release, the session loss invalidates the store —
+  // the owed claim must survive, unverified and hollow, until a fresh
+  // document from the new generation verifies RX.
+  it('keeps the owed claim through a reconnect until the new generation verifies RX', () => {
+    const { controller } = start();
+    receive({ observedPtt: 'on', releaseRequired: true });
+    tick(1);
+    expect(controller.snapshot()).toMatchObject({ fresh: true, radioTx: 'on', releaseRequired: true });
+    expect(txClaim(controller.snapshot())).toBe('owed-on-air');
+
+    controller.invalidate();
+    expect(controller.snapshot()).toMatchObject({ fresh: false, radioTx: 'unknown', releaseRequired: true });
+    expect(txClaim(controller.snapshot())).toBe('owed');
+
+    receive({ observedPtt: 'off', releaseRequired: false });
+    tick(1);
+    expect(controller.snapshot()).toMatchObject({ fresh: true, radioTx: 'off', releaseRequired: false });
+    expect(txClaim(controller.snapshot())).toBe('none');
+  });
+
+  it('shows no claim through a reconnect while plain RX', () => {
+    const { controller } = start();
+    receive({});
+    tick(1);
+    expect(txClaim(controller.snapshot())).toBe('none');
+
+    controller.invalidate();
+    expect(controller.snapshot()).toMatchObject({ fresh: false, radioTx: 'unknown', releaseRequired: false });
+    expect(txClaim(controller.snapshot())).toBe('none');
   });
 
   it('a countdown the server clears publishes once more, then ticks stop', () => {

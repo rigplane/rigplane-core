@@ -1858,6 +1858,37 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
+  // MOR-5457 producer-to-render: the control socket drops while the
+  // server reconnects the radio mid-release. The portrait UNKEY rides
+  // the same retained claim — it stays offered through the gap, still
+  // only ever releases, and PTT returns only on verified RX.
+  it('portrait keeps UNKEY through a reconnect while a release is owed, until RX is verified', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).not.toBeNull();
+    tx.emitStale();
+    flushSync();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    expect(unkey.disabled).toBe(false);
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('.ptt-fab')).not.toBeNull();
+  });
+
+  it('portrait shows no UNKEY through a reconnect while plain RX', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    const t = mountMobile();
+    tx.emitStale();
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('.ptt-fab')).not.toBeNull();
+  });
+
   it('portrait returns to PTT once RX is verified after an owed release', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
     const t = mountMobile();
