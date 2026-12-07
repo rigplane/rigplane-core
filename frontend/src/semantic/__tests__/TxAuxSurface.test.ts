@@ -338,7 +338,8 @@ describe('VOX arming obeys the two-level gate (safety note ii)', () => {
 
 // ── 4. ATU TUNE — safety note (i), a transmit-causing action ───────────────
 
-/** Every way the server projection (or the permit) reports a blocked key intent. */
+/** Every way the server projection reports a blocked key intent. (The band
+ *  table is not one of them any more — MOR-5396.) */
 const BLOCKING: readonly (readonly [string, Partial<TxAuthoritySnapshot>])[] = [
   ['a fault is latched', { fault: 'on-timeout' }],
   ['a lease is in progress', { phase: 'key-confirm-pending' }],
@@ -371,14 +372,31 @@ describe('ATU TUNE is gated by the server TX projection, exactly like the key in
     });
   });
 
-  // The view-model half of the same predicate: an unknown TX target or a
-  // denied/unknown permit blocks TUNE just as it blocks the key.
-  it.each(['1/ab', '2/ab_shared'] as const)('disables TUNE on %s, whose permit is not allowed', (id) => {
-    const view = withTxAux(topologyFixtures[id]);
+  // The view-model half of the same predicate: an unknown TX target with a
+  // source still blocks TUNE (`1/ab`). MOR-5396: the band table does not.
+  it('disables TUNE on 1/ab, whose TX target is unknown', () => {
+    const view = withTxAux(topologyFixtures['1/ab']);
     withSurface(view, snap(), (s) => {
       expect(s.tune()!.disabled).toBe(true);
       expect(s.tuneReasons()).toEqual([...keyBlockedReasons(view, snap())]);
     });
+  });
+
+  // MOR-5396 (owner, 2026-12-07: the app does not limit transmit, only the
+  // radio does): `2/ab_shared` denies the permit — its TX target sits outside
+  // the listed ranges — and TUNE stays offered and live. MUTATION KILLED: a
+  // permit clause back in `keyBlockedReasons`, or a local one in the host.
+  it('offers TUNE and emits its intent on 2/ab_shared, whose permit is denied', () => {
+    const onAtuTune = vi.fn();
+    const view = withTxAux(topologyFixtures['2/ab_shared']);
+    expect(view.txPermit.status).toBe('denied');
+    withSurface(view, snap(), (s) => {
+      expect(s.tune()!.disabled).toBe(false);
+      expect(s.tuneReasons()).toEqual([]);
+      s.tune()!.click();
+      flushSync();
+      expect(onAtuTune).toHaveBeenCalledOnce();
+    }, { onAtuTune });
   });
 
   // MUTATION KILLED: relying on `disabled` alone. A programmatic click (or a

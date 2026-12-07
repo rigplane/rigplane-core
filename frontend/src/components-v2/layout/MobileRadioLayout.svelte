@@ -466,8 +466,18 @@
     latched ? 'latched' : owned ? 'held' : 'idle'
   );
 
-  // ── TX color (depends only on canonical managed RF state) ──
+  // ── TX indicator color: the information channel (managed RF state, then
+  // where the frequency sits against the listed ranges) ──
   let txPermit = $derived(getTxPermit(mainVfo.freq, caps?.txBands));
+  // MOR-5396: the band table is information, never a limit (the owner, 2026-12-07:
+  // the app does not limit transmit, only the radio does). The PTT button
+  // carries no permit styling at all — the same look inside, outside and
+  // without listed ranges. A radio model that lists no TX ranges gives
+  // nothing to compare the frequency with, so the indicator then carries no
+  // permit wording either — instead of the "denied" an absent table
+  // collapses to. The indicator dot and its title stay the information
+  // channel; they are not transmit controls.
+  let txRangesListed = $derived(caps?.txBands != null);
   let txIndicatorColor = $derived(
     managedTxRf === 'on' ? 'var(--v2-accent-red, #ef4444)' :
     managedTxRf === 'unknown' ? 'var(--v2-accent-yellow, #facc15)' :
@@ -646,9 +656,8 @@
             class="m-ls-ptt"
             {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
             class:m-ptt-held={owned}
-            class:m-ls-ptt-dim={txPermit === 'denied' && pttMode === 'idle'}
             use:pttButton
-            title={txPermit === 'denied' ? t('core.mobile.tx.notAllowedFreq') : t('core.mobile.tx.pushToTalk')}
+            title={t('core.mobile.tx.pushToTalk')}
           >
             {pttMode === 'held' ? 'TX' : 'PTT'}
           </button>
@@ -709,8 +718,8 @@
     <div class="m-vfo-row">
       <!-- MOR-2705: while the TX state is not known the indicator carries
            NO status title — never a placeholder word. Known states keep
-           their catalog titles. -->
-      <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}" title={managedTxRf === 'unknown' ? undefined : txPermit === 'allowed' ? t('core.mobile.tx.allowed') : t('core.mobile.tx.notAllowedBand')}></span>
+           their catalog titles; MOR-5396: no listed ranges, no title either. -->
+      <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}" title={managedTxRf === 'unknown' || !txRangesListed ? undefined : txPermit === 'allowed' ? t('core.mobile.tx.allowed') : t('core.mobile.tx.notAllowedBand')}></span>
       <div class="m-vfo-freq" bind:this={vfoFreqElement}>
         <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
       </div>
@@ -1091,7 +1100,6 @@
     {#if txCapable}
       <PttFab
         mode={pttMode}
-        txPermit={txPermit}
         hold={pttHold}
       />
     {/if}
@@ -1459,14 +1467,6 @@
     background: var(--v2-accent-red, #ef4444);
     color: #fff;
     box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
-  }
-
-  /* TX-permit denied (#843): dim border + text so the operator sees at a
-     glance that the current frequency is out-of-band before pressing. */
-  .m-ls-ptt.m-ls-ptt-dim {
-    border-color: rgba(239, 68, 68, 0.35);
-    background: rgba(239, 68, 68, 0.04);
-    color: rgba(239, 68, 68, 0.5);
   }
 
   .m-ls-step-picker {

@@ -1575,13 +1575,17 @@ requests with the same message:
 | Backend cannot send CW text (external rigctld) | `radio does not support this command` | `409` `unsupported_command` | `unsupported_command` | `Error: <message>`, exit 1 |
 | Ended by a CW stop before it was sent (Yaesu CAT only) | `CW text send to <model> was cancelled by a CW stop` | `409` `command_cancelled` | `command_cancelled` | `Error: <message>`, exit 1 |
 | Ended by a transmit abort before it was sent | `CW text send to <model> was cancelled by a transmit abort` | `409` `command_cancelled` | `command_cancelled` | not reached (see below) |
+| Read-only mode enabled | `read-only mode: send_cw_text rejected` | `403` `read_only` | `command_failed` | `Error: <message>`, exit 1 |
+| Controller / TX authority refusal (remote-only session, another TX owner, radio already transmitting, controller not ready) | `<refusal code>` (`controller_tx_unsupported`, `radio_tx_unowned`, `controller_busy`, `controller_not_ready`, ...) | refusal's own status (`403`, `409`, `503`) `<refusal code>` | `command_failed` | not reached |
+| Unexpected failure | `<reason>` (radio-control HTTP responses redact credentials/tokens; file paths are shown as-is) | `500` `command_failed` | `command_failed` | `Error: <message>`, exit 1 |
 
 Clients only display these values.
 
 The last two rows are sends that were accepted but still pending when a
 stop or a transmit abort arrived; the HTTP rows apply to
 `POST /api/v1/radio/cw/send` and to `send_cw_text` on
-`POST /api/v1/commands` (there in its `ok: false` envelope).
+`POST /api/v1/commands` (there in its `ok: false` envelope, with the raw
+reason text: the generic commands path does not redact).
 
 - CW stop (`POST /api/v1/radio/cw/stop`, WebSocket `stop_cw_text`): on a
   Yaesu CAT radio it ends every send admitted before it, including one

@@ -39,8 +39,9 @@ function caps(overrides: Partial<Capabilities> = {}): Capabilities {
 }
 
 /** A radio whose TX permit is positively `allowed`: 14.195 MHz inside a
- *  declared 20 m TX band, with an observed TX target. Break-in is only
- *  UNGATED under such a permit, so every non-safety pin below uses it. */
+ *  declared 20 m TX band, with an observed TX target. The permit no longer
+ *  gates break-in (MOR-5396), but every non-permit pin below still uses this
+ *  in-band shape so its readings are unambiguous. */
 function cwCaps(tags: readonly string[] = ['cw', 'break_in', 'apf', 'twin_peak']): Capabilities {
   return caps({
     capabilities: ['tx', ...tags],
@@ -363,11 +364,20 @@ describe('cwKeyer APF/TPF mode mutex (MOR-1296)', () => {
 });
 
 /**
- * SAFETY CONSTRAINT 2 — the break-in TX gate consumes the model's ONE
- * `txPermit`. There is no second permit and no `state.ptt` read (R9).
+ * MOR-5396 (owner, 2026-12-07: the app does not limit transmit, only the
+ * radio does) — break-in is an ORDINARY SETTING in the adapter: the CW group
+ * is never disabled by the model's `txPermit`. Until then
+ * `deriveCwKeyerReasons` recorded a `cwKeyer.breakIn` reason under every
+ * non-`'allowed'` permit (MOR-1296's "break-in TX gate"). The permit itself is
+ * still derived and still stated at the model level; R9 is unchanged: there
+ * is no second permit and no `state.ptt` read.
  */
-describe('cwKeyer break-in TX gate (MOR-1296)', () => {
+describe('cwKeyer break-in is not gated on txPermit (MOR-5396)', () => {
   const inBand = cwCaps();
+  const outsideTable = (): ServerState => bareState({
+    main: { ...bareState().main, freqHz: 14400000 },
+    txTarget: { status: 'known', receiver: 'MAIN', slot: null, frequencyHz: 14400000 },
+  } as Partial<ServerState>);
 
   it('leaves break-in ungated under a positively allowed txPermit', () => {
     const view = model(bareState(), inBand);
@@ -375,56 +385,47 @@ describe('cwKeyer break-in TX gate (MOR-1296)', () => {
     expect(reasonFields(view)).not.toContain('cwKeyer.breakIn');
   });
 
-  it('disables break-in out of band, with the same out-of-band code the model-level permit uses', () => {
-    const state = bareState({
-      main: { ...bareState().main, freqHz: 14400000 },
-      txTarget: { status: 'known', receiver: 'MAIN', slot: null, frequencyHz: 14400000 },
-    } as Partial<ServerState>);
-    const view = model(state, inBand);
+  // The model still STATES the permit — information, never a disable.
+  it('states a denied permit and records no break-in disable out of the listed ranges', () => {
+    const view = model(outsideTable(), inBand);
     expect(view.txPermit.status).toBe('denied');
-    expect(view.disabledReasons).toContainEqual({ field: 'cwKeyer.breakIn', code: 'out-of-band' });
+    expect(view.disabledReasons).toContainEqual({ field: 'txPermit', code: 'out-of-band' });
+    expect(reasonFields(view)).not.toContain('cwKeyer.breakIn');
   });
 
-  it('disables break-in when the TX target is unobserved (fail-closed, not fail-open)', () => {
+  it('records no break-in disable when the TX target is unobserved', () => {
     const state = bareState({
       txTarget: { status: 'unknown', reason: 'not-observed' },
       fieldStatus: { ...bareState().fieldStatus, txTarget: stale },
     } as Partial<ServerState>);
     const view = model(state, inBand);
     expect(view.txPermit.status).toBe('unknown');
-    expect(view.disabledReasons).toContainEqual({ field: 'cwKeyer.breakIn', code: 'tx-target-unknown' });
+    expect(reasonFields(view)).not.toContain('cwKeyer.breakIn');
   });
 
-  it('disables break-in when the radio declares no TX ranges at all', () => {
+  it('records no break-in disable when the radio declares no TX ranges at all', () => {
     const unconfigured = caps({
       capabilities: ['tx', 'cw', 'break_in'], txBands: null,
     } as unknown as Partial<Capabilities>);
     const view = model(bareState(), unconfigured);
     expect(view.txPermit).toEqual({ status: 'unknown', reason: 'ranges-unconfigured' });
-    expect(view.disabledReasons)
-      .toContainEqual({ field: 'cwKeyer.breakIn', code: 'capability-unavailable' });
+    expect(reasonFields(view)).not.toContain('cwKeyer.breakIn');
   });
 
   it('emits no break-in gate for a radio without the break_in capability — nothing to key with', () => {
-    const state = bareState({
-      main: { ...bareState().main, freqHz: 14400000 },
-      txTarget: { status: 'known', receiver: 'MAIN', slot: null, frequencyHz: 14400000 },
-    } as Partial<ServerState>);
-    const view = model(state, cwCaps(['cw']));
+    const view = model(outsideTable(), cwCaps(['cw']));
     expect(view.txPermit.status).toBe('denied');
     expect(reasonFields(view)).not.toContain('cwKeyer.breakIn');
   });
 
-  it('gates on the permit even while the radio reports ptt=false and break-in reads off (R9)', () => {
+  it('reads neither the permit nor ptt while the radio reports ptt=false and break-in reads off (R9)', () => {
     const state = bareState({
       ptt: false, breakIn: 0,
-      main: { ...bareState().main, freqHz: 14400000 },
-      txTarget: { status: 'known', receiver: 'MAIN', slot: null, frequencyHz: 14400000 },
       fieldStatus: { ...bareState().fieldStatus, breakIn: fresh },
     } as Partial<ServerState>);
     const view = model(state, inBand);
     expect(view.cwKeyer!.breakIn.reading).toEqual({ status: 'known', value: 'off' });
-    expect(reasonFields(view)).toContain('cwKeyer.breakIn');
+    expect(reasonFields(view)).not.toContain('cwKeyer.breakIn');
   });
 });
 

@@ -19,14 +19,17 @@ const DEFAULT_PERMIT_STATUS_KEY: Record<'allowed' | 'denied', string> = {
 
 /** MOR-2684: every status word the permit caption can render across the
  *  bundled catalogs — en-US, ru-RU, and ja-JP each define the pair (MOR-2717
- *  translated the ja-JP pair).
+ *  translated the ja-JP pair). MOR-5396 reworded the pair from a permission
+ *  ("allowed" / "denied") to information about the ranges listed for the
+ *  radio model ("listed" / "not listed"); the words stay short because this
+ *  slot sits under every band key.
  *  The caption's status slot is reserved at the widest of these, MEASURED
  *  in the caption's own font: the caption inherits the ambient font, which
  *  is not monospace, so a `ch` reservation would not be exact. Pinned
  *  against catalog drift by the MOR-2684 coverage test in
  *  `BandSurface.test.ts`. */
 export const PERMIT_STATUS_TEXTS: readonly string[] = [
-  'allowed', 'denied', 'разрешён', 'запрещён', '許可', '禁止',
+  'listed', 'not listed', 'в списке', 'вне списка', '掲載範囲内', '掲載範囲外',
 ];
 
 export const defaultPermitLabel = (choice: BandChoice): string => {

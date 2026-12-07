@@ -13,7 +13,6 @@
 import { t } from '$lib/i18n';
 import { BLOCKED_REASON_KEY } from '$lib/i18n/blocked-reasons';
 import type { DisabledReason, DisabledReasonCode, RadioViewModel, TxTargetViewModel } from './radio-view-model';
-import { isSourcelessPermitUnknown } from '$lib/utils/tx-permit';
 import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, isCompletedCutFault } from './rx-tx-codes';
 
 /**
@@ -233,19 +232,22 @@ export function keyBlockedReasons(
   // shape) projects `unsupported`, and an
   // unresolvable target must not block transmit-adjacent controls: there is
   // no source that a wait could resolve. Any other unknown reason (a source
-  // exists but is unobserved, stale, or contradictory) still blocks, as does
-  // an unconfigured band table.
+  // exists but is unobserved, stale, or contradictory) still blocks.
   // No source (`unsupported`) is a target fact, permit-independent: the
   // target line stays suppressed for sourceless radios whatever the permit.
-  // The permit line uses the shared narrow decision below.
+  // MOR-5396 (owner, 2026-12-07: «мы по идее не ограничиваем передачу.
+  // Только само радио» — the app does not limit transmit, only the radio
+  // does): the band table is INFORMATION and never blocks.
+  // `txPermit` comes from a static, hand-written table per radio model that
+  // carries no region, so a wrong guess must not refuse TUNE or any other
+  // transmit-side action. Whatever the permit reads (denied, unconfigured
+  // table, unknown target), no `tx-permit-*` reason is added here. The two
+  // codes stay in the vocabulary because it is typed over
+  // `KEY_BLOCKED_REASON_CODES`; the fact itself is still stated by the band
+  // readout (`BandSurface.svelte`).
   const targetUnsupported =
     view.txTarget.status === 'unknown' && view.txTarget.reason === 'unsupported';
   if (view.txTarget.status !== 'known' && !targetUnsupported) add('tx-target-unknown');
-  if (view.txPermit.status === 'denied') add('tx-permit-denied');
-  if (view.txPermit.status === 'unknown'
-    && !isSourcelessPermitUnknown(view.txTarget, view.txPermit)) {
-    add('tx-permit-unknown');
-  }
   // MOR-1906. A 'failed' phase is a FAULT, not a session — and it blocks on the
   // phase itself, not on `fault` being non-null, so the verdict cannot go
   // missing should a future state ever reach 'failed' without a code.

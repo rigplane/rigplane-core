@@ -18,7 +18,7 @@
 import type { VfoScheme } from '$lib/types/capabilities';
 import type { FieldStatusPublic } from '$lib/types/state';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
-import { isSourcelessPermitUnknown, type FrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
+import type { FrequencyPermit, TxPermit } from '$lib/utils/tx-permit';
 import type { MeterSourceIdentity as PrimitiveMeterSourceIdentity } from '../primitives/meters/meter-ballistics.svelte';
 import { invalid, record, exactKeys, str } from './validator-primitives';
 
@@ -1024,19 +1024,14 @@ export type BreakInMode = 'off' | 'semi' | 'full';
  * the radio; that is pinned by `__tests__/cw-keyer-purity.isolated.test.ts`, not merely
  * asserted here.
  *
- * NO SECOND PERMIT. This group states no TX permission of its own. "May
- * arming break-in cause the transmitter to key" is answered by the model's
- * ONE existing `RadioViewModel.txPermit` (produced by `deriveTxCapabilities`,
- * the same derivation the App TX authority uses — safety invariant R9: TX
- * truth never comes from `radioState.ptt`), surfaced for this family through
- * the existing `disabledReasons` home with `field: 'cwKeyer.breakIn'` — the
- * MOR-1293 ruling that a cross-field disable is a `disabledReasons` entry, not
- * a bespoke boolean, applied to the safety-critical case. A second permit
- * field here — or any re-derivation of `getFrequencyPermit` in the CW path —
- * is the forbidden defect, and `validateRadioViewModel` enforces the
- * fail-closed half structurally: a model that carries a structurally-available
- * `breakIn` while `txPermit` is anything other than `'allowed'` is REJECTED
- * unless it also records that disabled reason.
+ * NO SECOND PERMIT. This group states no TX permission of its own, and since
+ * MOR-5396 it reads none either: the band table (`RadioViewModel.txPermit`)
+ * is information that never disables a control. Arming break-in is an
+ * ordinary setting, gated only by its own reading and availability like
+ * every other field here. A permit field in this group — or any
+ * re-derivation of `getFrequencyPermit` in the CW path — remains the
+ * forbidden defect (safety invariant R9: TX truth never comes from
+ * `radioState.ptt`).
  *
  * THE APF/TPF MUTEX (MOR-479 lineage, MOR-1293 precedent). `toCwProps`
  * (`lib/runtime/props/panel-props.ts`) disables APF outside CW/CW-R and TPF
@@ -2633,25 +2628,6 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   }
 
   const disabledReasons = v.disabledReasons.map((r, i) => validateDisabledReason(r, `$.disabledReasons[${i}]`));
-  // SAFETY, MOR-1296 — the fail-closed half of "no second permit", enforced
-  // structurally rather than left to the adapter. Break-in keys the
-  // transmitter, so a model that presents a structurally-available break-in
-  // fact while the model's ONE `txPermit` is anything other than 'allowed'
-  // must ALSO record that the affordance is disabled. Same shape as the
-  // `band` invariant above (MOR-1294): a producer cannot ship the permissive
-  // half of a TX-adjacent pair while silently dropping the restrictive half.
-  // MOR-4433 exception, exactly the adapter's (`deriveCwKeyerReasons`)
-  // narrow case via the shared `isSourcelessPermitUnknown`: a sourceless
-  // target (`txTarget` `unsupported` — the sourceless class: G7250 and
-  // the sourceless-Yaesu shape) has no source a wait could resolve, so
-  // the unknown permit FOR that reason does not disable break-in and
-  // no entry is required for it. Any other non-allowed permit —
-  // sourced-but-unobserved target, unconfigured bands, denied — still does.
-  if (cwKeyer !== undefined && cwKeyer.breakIn.availability.structural
-    && txPermit.status !== 'allowed' && !isSourcelessPermitUnknown(txTarget, txPermit)
-    && !disabledReasons.some((r) => r.field === 'cwKeyer.breakIn')) {
-    invalid('$.disabledReasons', "a 'cwKeyer.breakIn' entry whenever txPermit is not 'allowed' (fail-open otherwise)");
-  }
 
   return {
     topologyId: str(v.topologyId, '$.topologyId'),

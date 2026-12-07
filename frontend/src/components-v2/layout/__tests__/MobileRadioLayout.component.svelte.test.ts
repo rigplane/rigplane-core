@@ -447,10 +447,85 @@ describe('MobileRadioLayout structure', () => {
     expect(indicator.getAttribute('title')).toBeNull();
   });
 
+  // MOR-5396: the title is information about the ranges listed for the radio
+  // model, so the caps must list some for a known state to have one.
   it('keeps its catalog title for a known TX state (MOR-2705)', () => {
+    const previous = getCapabilities();
+    vi.mocked(getCapabilities).mockReturnValue({
+      ...previous, txBands: [{ name: '20m', start: 14000000, end: 14350000 }],
+    } as Capabilities);
+    try {
+      const indicator = mountMobile().querySelector<HTMLElement>('.m-tx-indicator')!;
+      expect(indicator.dataset.rf).toBe('off');
+      expect(indicator.getAttribute('title')).toBe('Inside the TX ranges listed for this radio model');
+    } finally {
+      vi.mocked(getCapabilities).mockReturnValue(previous);
+    }
+  });
+
+  // MOR-5396: a radio model that lists no TX ranges gives nothing to compare
+  // the frequency with, so the indicator carries no permit title at all —
+  // never an "outside the listed ranges" wording for an absent table.
+  it('carries no title when the radio model lists no TX ranges (MOR-5396)', () => {
     const indicator = mountMobile().querySelector<HTMLElement>('.m-tx-indicator')!;
     expect(indicator.dataset.rf).toBe('off');
-    expect(indicator.getAttribute('title')).toBe('TX allowed');
+    expect(indicator.getAttribute('title')).toBeNull();
+  });
+
+  // MOR-5396 follow-up: the mobile PTT button never looks denied. The listed
+  // TX ranges are information, never a limit, so the portrait FAB and the
+  // landscape strip button render the same classes and attributes inside the
+  // listed ranges, outside them, and when the radio model lists no ranges at
+  // all (the table the real permit check collapses to denied). The indicator
+  // dot and the TX HERE row stay the information channel; the button is not.
+  describe('mobile PTT looks the same whatever the listed TX ranges say (MOR-5396)', () => {
+    const attrsOf = (el: Element): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const name of el.getAttributeNames().sort()) out[name] = el.getAttribute(name) ?? '';
+      return out;
+    };
+
+    type PermitCase = readonly ['inside' | 'outside' | 'unknown', 'allowed' | 'denied', { name: string; start: number; end: number }[] | undefined];
+    const PERMIT_CASES: readonly PermitCase[] = [
+      ['inside', 'allowed', [{ name: '20m', start: 14000000, end: 14350000 }]],
+      ['outside', 'denied', [{ name: '20m', start: 14000000, end: 14350000 }]],
+      ['unknown', 'denied', undefined],
+    ] as const;
+
+    function snapshotPtt(selector: '.ptt-fab' | '.m-ls-ptt', landscape: boolean): Record<string, Record<string, string>> {
+      const out: Record<string, Record<string, string>> = {};
+      for (const [name, permit, txBands] of PERMIT_CASES) {
+        const previous = getCapabilities();
+        vi.mocked(getTxPermit).mockReturnValue(permit);
+        vi.mocked(getCapabilities).mockReturnValue({ ...previous, txBands } as Capabilities);
+        try {
+          const t = landscape ? mountLandscape() : (setViewport(false), mountMobile());
+          // The removed mechanism must not come back under another name: no
+          // permit-driven dim or denied class on any transmit control.
+          expect(t.querySelector('.m-ls-ptt-dim, .ptt-fab-permit-denied')).toBeNull();
+          const button = t.querySelector(selector)!;
+          expect(button, `PTT button missing for the ${name} case`).not.toBeNull();
+          out[name] = attrsOf(button);
+        } finally {
+          vi.mocked(getCapabilities).mockReturnValue(previous);
+        }
+      }
+      return out;
+    }
+
+    it('renders the same portrait FAB classes and attributes in all three cases', () => {
+      const snapshots = snapshotPtt('.ptt-fab', false);
+      expect(snapshots['outside']).toEqual(snapshots['inside']);
+      expect(snapshots['unknown']).toEqual(snapshots['inside']);
+      expect(Object.keys(snapshots['inside']).length).toBeGreaterThan(0);
+    });
+
+    it('renders the same landscape strip button classes and attributes in all three cases', () => {
+      const snapshots = snapshotPtt('.m-ls-ptt', true);
+      expect(snapshots['outside']).toEqual(snapshots['inside']);
+      expect(snapshots['unknown']).toEqual(snapshots['inside']);
+      expect(Object.keys(snapshots['inside']).length).toBeGreaterThan(0);
+    });
   });
 
   it('renders settings button', () => {
