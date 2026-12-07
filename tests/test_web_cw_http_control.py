@@ -292,9 +292,7 @@ async def test_http_cw_stop_surfaces_controller_error_and_typed_500(
 @pytest.mark.asyncio
 async def test_http_commands_cw_send_surfaces_controller_error() -> None:
     radio = _cw_radio()
-    radio.send_cw_text = AsyncMock(
-        side_effect=ControllerError("radio_tx_unowned", 409)
-    )
+    radio.send_cw_text = AsyncMock(side_effect=ControllerError("radio_tx_unowned", 409))
     srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     payload = json.dumps({"name": "send_cw_text", "params": {"text": "CQ"}}).encode()
     writer = _FakeWriter()
