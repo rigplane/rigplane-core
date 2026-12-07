@@ -48,7 +48,10 @@ from ...runtime._connection_state import RadioConnectionState
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
 from ...runtime.managed_tx_fence import TxAbortFence
-from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
+from ...runtime.managed_tx_composition import (
+    note_tx_start_dispatched,
+    release_managed_tx_before_retirement,
+)
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -3656,6 +3659,9 @@ class YaesuCatRadio:
                 f"Break-in mode must be one of {sorted(break_in_modes or ())} "
                 f"for {self._config.model!r}, got {mode_int}"
             )
+        if mode_int != 0:
+            # MOR-5293: break-in arms CW keying, so enabling it starts a TX.
+            await note_tx_start_dispatched(self, "set_break_in")
         await self._write("set_break_in", state=str(mode_int))
 
     async def read_cw_spot(self) -> bool:
@@ -4111,6 +4117,9 @@ class YaesuCatRadio:
 
     async def set_vox(self, state: bool) -> None:
         """Set VOX state."""
+        if state:
+            # MOR-5293: VOX arms keying, so enabling it starts a TX.
+            await note_tx_start_dispatched(self, "set_vox")
         await self._write("set_vox", state="1" if state else "0")
 
     async def read_lock(self) -> bool:
@@ -4413,6 +4422,9 @@ class YaesuCatRadio:
         """
         if type(value) is not int or value not in (0, 1, 2):
             raise ValueError("Tuner value must be 0, 1, or 2")
+        if value == 2:
+            # MOR-5293: a tune cycle keys the transmitter; ON (1) and OFF (0) do not.
+            await note_tx_start_dispatched(self, "set_tuner_status")
 
         async def write(fence_current: Callable[[], bool]) -> None:
             try:
@@ -4472,6 +4484,7 @@ class YaesuCatRadio:
             raise ValueError("CW text is empty")
         if any(ch == ";" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
             raise ValueError("CW text cannot contain ';' or control characters")
+        await note_tx_start_dispatched(self, "send_cw_text")
         msg_type = self._cw_text_memory_type_code()
         channel = str(spec.memory_channel)
         generation = self._cw_text_generation

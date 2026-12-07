@@ -682,6 +682,20 @@ class ManagedTxComposition:
                 unsubscribe()
 
 
+async def note_tx_start_dispatched(radio: object, start: str) -> None:
+    """A TX start no managed owner holds is dispatched to ``radio`` (MOR-5293).
+
+    Called where its write goes out, after the method's own admission: the
+    one place every entry point (WebSocket, REST, rigctld, CLI) passes, so a
+    refused start never reaches it. The release still owed is cancelled
+    (:meth:`ManagedTxAuthority.cancel_owed_release`). Transmit stays free.
+    """
+    composition = getattr(radio, "_managed_tx_composition", None)
+    authority = getattr(composition, "authority", None)
+    if isinstance(authority, ManagedTxAuthority):
+        await authority.cancel_owed_release(start)
+
+
 @asynccontextmanager
 async def release_managed_tx_before_retirement(
     radio: object, identity: object = None, *, eligible: bool

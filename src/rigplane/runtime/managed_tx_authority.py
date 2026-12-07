@@ -10,11 +10,7 @@ from enum import StrEnum
 from functools import partial
 from typing import Any, Protocol
 
-from rigplane.core.command_dispatch import (
-    CommandDescriptor,
-    DescriptorTxPolicy,
-    command_descriptor,
-)
+from rigplane.core.command_dispatch import DescriptorTxPolicy, command_descriptor
 from rigplane.core.state_pipeline_contracts import CommandIntent
 from rigplane.runtime.controller_authority import (
     ControllerAuthority,
@@ -44,6 +40,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxTransition,
     PttDown,
     PttUp,
+    ReleasePlan,
     RetryForceReceive,
     TransmitOn,
     reduce_managed_tx,
@@ -149,14 +146,6 @@ _ProviderRetirement = Callable[[int], Awaitable[None]]
 ATTEMPT_TIMEOUT_S: float = 3.0
 RETRY_DELAY_S: float = 1.0
 
-#: How long the retry of an owed release waits after a TX start no owner
-#: holds was admitted over it (MOR-5293). The retry writes PTT off; sent
-#: during that over it would cut it. Two release cadences: longer than an
-#: antenna tuner cycle or a short CW message, short enough that a PTT the
-#: radio kept closed is not left keyed for long. Bounded on purpose: nothing
-#: tells the authority when a CW keying or a VOX over ends.
-TX_START_RELEASE_HOLD_S: float = 2 * (ATTEMPT_TIMEOUT_S + RETRY_DELAY_S)
-
 #: Release attempts one shutdown makes before it stops retrying a release the
 #: radio never verified (MOR-5293). Past it the shutdown reports the release
 #: as not verified and proceeds; the state keeps the debt, so nothing reads
@@ -193,29 +182,6 @@ def _log_release_attempt(settled: ActuationSettled) -> None:
             attempt,
             settled.error or settled.result.value,
         )
-
-
-def _unowned_tx_write(
-    intent: CommandIntent, descriptor: CommandDescriptor | None
-) -> bool | None:
-    """Whether a write admitted in RX starts (``True``) or ends (``False``) a TX
-    no managed owner holds; ``None`` when it is neither.
-
-    The tuner writes :meth:`ManagedTxAuthority.admit_managed_write` refuses
-    while an owner holds TX are the starts; the one it admits then is the
-    end.
-    """
-    if descriptor is not None:
-        if descriptor.tx_policy is not DescriptorTxPolicy.TUNER_CONTROL:
-            return None
-        value = intent.params.get("value")
-        if type(value) is not int:
-            return None
-        return True if value in (1, 2) else False if value == 0 else None
-    if intent.name == "set_func" and intent.params.get("func") == "TUNER":
-        on = intent.params.get("on")
-        return True if on is True else False if on is False else None
-    return None
 
 
 class ManagedTxAuthority:
@@ -265,9 +231,6 @@ class ManagedTxAuthority:
         )
         self._attempt = 0
         self._retry_due: float | None = None
-        # MOR-5293: the clock reading until which a TX start admitted over an
-        # owed release holds that release's retry (``None``: no hold).
-        self._tx_start_hold_until: float | None = None
         # MOR-5293: release attempts made since the shutdown began.
         self._shutdown_attempts = 0
         self._shutdown_release_exhausted = asyncio.Event()
@@ -864,14 +827,6 @@ class ManagedTxAuthority:
         async with self._lock:
             managed_tx = self._state.intent.kind is not ManagedTxIntentKind.RX
             if not managed_tx:
-                # MOR-5293: transmit stays free while a release is owed, but a
-                # TX start admitted over it holds that release's retry, and
-                # the write that ends the over lets the retry run again.
-                unowned_tx = _unowned_tx_write(intent, descriptor)
-                if unowned_tx is True:
-                    self._note_tx_start()
-                elif unowned_tx is False:
-                    self._note_tx_end_locked()
                 return True
             if descriptor is not None:
                 if descriptor.tx_policy is DescriptorTxPolicy.ANTENNA_SWITCH:
@@ -884,42 +839,67 @@ class ManagedTxAuthority:
                 return intent.params.get("on") is False
             return True
 
-    def note_tx_start(self) -> None:
-        """A TX start no managed owner holds was admitted while a release was
-        still owed (MOR-5293).
+    async def cancel_owed_release(self, start: str) -> None:
+        """A TX start no managed owner holds is dispatched over a release
+        still owed (MOR-5293): that release is cancelled.
 
-        For a start that does not pass through :meth:`admit_managed_write`:
-        CW text, VOX, break-in. Nothing is refused: transmit is free. The
-        owed release's retry writes PTT off, and sent during the new over it
-        would cut it, so that retry waits ``TX_START_RELEASE_HOLD_S``; the
-        over's own release then goes through the same readback verification
-        as any other. Without an owed release this changes nothing.
+        Called where the start's write goes out, after every refusal of it;
+        transmit stays free. The retry of an owed release writes PTT off and
+        would cut the new over. Dropped, never postponed: no timer, because
+        nothing tells the authority when a CW keying or a VOX over ends. The
+        over that follows is a TX the radio reports with nothing owed
+        (MOR-3537); the next release goes through the readback as any other.
         """
-        self._note_tx_start()
+        async with self._lock:
+            self._cancel_owed_release_locked(start)
 
-    def _note_tx_start(self) -> None:
-        if not self._state.release_required or self._shutting_down:
+    def _cancel_owed_release_locked(self, start: str) -> None:
+        state = self._state
+        if (
+            self._shutting_down
+            or state.intent.kind is not ManagedTxIntentKind.RX
+            or not state.release_required
+        ):
             return
-        self._tx_start_hold_until = self._clock() + TX_START_RELEASE_HOLD_S
-        # The pending retry waits for the hold. An attempt in flight re-arms
-        # the retry no sooner when it settles unverified.
-        self._retry_due = self._tx_start_hold_until
-        self._wakeup.wake()
-        logger.info(
-            "managed TX release retry held for %.0fs: a TX start was admitted "
-            "over the owed release",
-            TX_START_RELEASE_HOLD_S,
+        # In flight: a retry of the old debt (it owes the debt, not the abort
+        # token), a first unkey or an explicit force_receive, or nothing. A
+        # retry may not have written its PTT off yet and one landing after the
+        # start would cut the new over, so the effect epoch moves past it:
+        # the ON epoch that invalidates an old release on a new key. A first
+        # unkey or an explicit force_receive keeps its epoch, it must still
+        # reach the wire. Either way its settlement is stale and re-arms
+        # nothing.
+        pending = state.pending_effect
+        if pending is None:
+            in_flight = "none"
+        elif (
+            state.release_plan is ReleasePlan.FORCE_RELEASE
+            and state.current_abort_token != pending.token
+        ):
+            in_flight = "retry"
+        else:
+            in_flight = "unkey"
+        epoch = state.effect_epoch + (1 if in_flight != "unkey" else 0)
+        self._state = replace(
+            state,
+            release_plan=None,
+            last_error=None,
+            pending_effect=None,
+            effect_epoch=epoch,
         )
-
-    def _note_tx_end_locked(self) -> None:
-        """The over a TX start began has ended: the owed release's retry runs
-        again after ``retry_delay_seconds``."""
-        if self._tx_start_hold_until is None:
-            return
-        self._tx_start_hold_until = None
+        self._latest_on_epoch = epoch
         self._retry_due = None
-        self._refresh_retry_locked()
+        self._idle_since = self._clock()
+        self._release_drained.set()
+        self._notify_changed_locked()
         self._wakeup.wake()
+        logger.warning(
+            "managed_tx.release_cancelled: start=%s error=%s in_flight=%s; "
+            "a TX start dispatched over the owed release cancels its retry",
+            start,
+            state.last_error,
+            in_flight,
+        )
 
     def is_effect_current(
         self, token: EffectToken, operation: ActuationOperation | AbortOperation
@@ -1468,9 +1448,6 @@ class ManagedTxAuthority:
 
     def _force_off_locked(self) -> ManagedTxTransition:
         self._retry_due = None
-        # An explicit release (force_off, TOT, shutdown) never waits for the
-        # hold a TX start put on the owed release's retry.
-        self._tx_start_hold_until = None
         self._pending_abort_cleanup.append(self._abort_fence.force_off())
         return self._reduce_locked(
             ForceOff(self._provider_generation, self._attempt_id_locked())
@@ -1689,15 +1666,10 @@ class ManagedTxAuthority:
                 self._retry_due = None
                 self._shutdown_release_exhausted.set()
                 return
-            now = self._clock()
-            hold = self._tx_start_hold_until
-            if hold is not None and hold <= now:
-                self._tx_start_hold_until = hold = None
             if self._retry_due is None:
-                self._retry_due = max(now + self._retry_delay, hold or now)
+                self._retry_due = self._clock() + self._retry_delay
         else:
             self._retry_due = None
-            self._tx_start_hold_until = None
 
     def _attempt_id_locked(self) -> str:
         self._attempt += 1
