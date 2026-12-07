@@ -188,6 +188,7 @@ async def test_get_projects_one_authority_snapshot_and_separate_observation() ->
         "releaseRequired": True,
         "lastError": None,
         "notice": None,
+        "txReadback": "unsupported",
         "lastActuation": None,
         "abortErrors": [],
         "tot": {
