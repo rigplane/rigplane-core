@@ -34,7 +34,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import BandSurface, {
   activeReceiverUnconfirmedReason, reasonLabel, unnamedReason, unresolvedReason,
-  defaultPermitLabel, mhz,
+  defaultPermitLabel, mhz, txHereLabel, txRangesListed,
 } from '../BandSurface.svelte';
 import {
   defaultPermitPrefix, defaultPermitStatus, PERMIT_STATUS_TEXTS,
@@ -214,7 +214,7 @@ describe('currentBandTx is the live-frequency answer (carry-forwards 1 + 2)', ()
       .find((c) => c.name === '20m') as BandChoice;
     expect(current.defaultHzTxPermit.status).toBe('allowed');
     const r = render(view);
-    expect(r.text('tx-value')).toBe('denied');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.denied'));
     expect(r.el('tx')!.dataset.tx).toBe('denied');
     r.dispose();
   });
@@ -222,18 +222,18 @@ describe('currentBandTx is the live-frequency answer (carry-forwards 1 + 2)', ()
   // Kills: collapsing the branch the other way (allowed rendered as denied).
   it('renders allowed when the live fact allows, on the same choice set', () => {
     const r = render(withB({ currentBand: knownBand('20m'), currentBandTx: 'allowed' }));
-    expect(r.text('tx-value')).toBe('allowed');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.allowed'));
     expect(r.el('tx')!.dataset.tx).toBe('allowed');
     r.dispose();
   });
 
   // Kills: dropping the whole TX readout while the band itself is unknown —
-  // "no answer" must never be how a denial is presented.
-  it('still states the denial while the current band is unreadable', () => {
+  // "no answer" must never be how a verdict is presented.
+  it('still states the verdict while the current band is unreadable', () => {
     const r = render(withB({ currentBand: unreadBand(), currentBandTx: 'denied' }));
     expect(r.text('current-value')).toBe('');
     expect(r.text('current-value')).not.toBe('—');
-    expect(r.text('tx-value')).toBe('denied');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.denied'));
     r.dispose();
   });
 
@@ -285,7 +285,7 @@ describe('the TX-target permit caveat (fix-round F1)', () => {
       txPermit: DENIED,
       disabledReasons: [{ field: 'txPermit', code: 'out-of-band' }] as readonly DisabledReason[],
     });
-    expect(r.text('tx-value')).toBe('allowed');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.allowed'));
     expect(r.el('tx-caveat')).not.toBeNull();
     expect(r.text('tx-caveat')).toContain(reasonLabel('out-of-band'));
     r.dispose();
@@ -302,7 +302,7 @@ describe('the TX-target permit caveat (fix-round F1)', () => {
       txPermit: { status: 'unknown', reason: 'tx-target-unknown' },
       disabledReasons: [{ field: 'txPermit', code: 'tx-target-unknown' }] as readonly DisabledReason[],
     });
-    expect(r.text('tx-value')).toBe('allowed');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.allowed'));
     expect(r.el('tx-caveat')).not.toBeNull();
     expect(r.text('tx-caveat')).toContain(reasonLabel('tx-target-unknown'));
     r.dispose();
@@ -313,7 +313,7 @@ describe('the TX-target permit caveat (fix-round F1)', () => {
   it('renders no caveat when both the band answer and the TX-target permit are allowed', () => {
     const view = withB({ currentBand: knownBand('20m'), currentBandTx: 'allowed' });
     const r = render({ ...view, txPermit: ALLOWED, disabledReasons: [] });
-    expect(r.text('tx-value')).toBe('allowed');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.allowed'));
     expect(r.el('tx-caveat')).toBeNull();
     r.dispose();
   });
@@ -408,6 +408,79 @@ describe('MOR-1448 — every TX readiness reason resolves to operator-legible co
   });
 });
 
+/* ── MOR-5396: the readout is information about the listed ranges, never a
+   permission (owner, 2026-12-07: the app does not limit transmit, only the
+   radio does; a wrong band-plan guess must never read as a refusal) ────── */
+
+describe('MOR-5396 — the TX readout is information, never a permission', () => {
+  /** Every catalog wording the band table can draw — this surface's row and
+   *  caption, the mobile PTT titles and the key-hint sentence. */
+  const WORDING_KEYS = [
+    'core.band.tx.reason.outOfBand',
+    'core.band.tx.reason.rangesNotConfigured',
+    'core.band.tx.reason.unnamed',
+    'core.band.tx.caveat.denied',
+    'core.band.tx.caveat.unknown',
+    'core.band.tx.defaultPermit.status.allowed',
+    'core.band.tx.defaultPermit.status.denied',
+    'core.band.tx.here.status.allowed',
+    'core.band.tx.here.status.denied',
+    'core.mobile.tx.allowed',
+    'core.mobile.tx.notAllowedFreq',
+    'core.mobile.tx.notAllowedBand',
+    'core.rxTx.blocked.permitUnknown',
+  ] as const;
+  /** What a refusal sounded like before MOR-5396, per catalog. None of it
+   *  may come back. */
+  const REFUSAL_PHRASES = {
+    'en-US': ['not allowed', 'not permitted', 'denied', 'permission', 'tune the transmitting VFO'],
+    'ru-RU': ['запрещ', 'не разреш', 'разрешённый диапазон'],
+    'ja-JP': ['禁止', '不許可', 'TX できません', '許可されていません', '許可を確認'],
+  } as const;
+  const catalog = (locale: string): Record<string, string> =>
+    JSON.parse(readFileSync(`src/lib/i18n/locales/${locale}.json`, 'utf8'));
+
+  it.each(Object.keys(REFUSAL_PHRASES))('no %s wording tells the operator they may not transmit', (locale) => {
+    const strings = catalog(locale);
+    for (const key of WORDING_KEYS) {
+      expect(strings[key], key).toBeTruthy();
+      for (const phrase of REFUSAL_PHRASES[locale as keyof typeof REFUSAL_PHRASES]) {
+        expect(strings[key], `${key} still says "${phrase}"`).not.toContain(phrase);
+      }
+    }
+  });
+
+  it('leaves the decision to the radio in every catalog', () => {
+    const outOfBand = (locale: string): string => catalog(locale)['core.band.tx.reason.outOfBand'];
+    expect(outOfBand('en-US')).toContain('the radio decides whether it transmits');
+    expect(outOfBand('ru-RU')).toContain('решает само радио');
+    expect(outOfBand('ja-JP')).toContain('無線機が決めます');
+  });
+
+  // Kills: the row printing the adapter's raw `allowed` / `denied` word, as
+  // it did before MOR-5396 ("TX HERE: denied" — support ticket #158).
+  it('reads the live value through the here.status catalog keys, never the raw adapter word', () => {
+    expect(txHereLabel('allowed')).toBe(t('core.band.tx.here.status.allowed'));
+    expect(txHereLabel('denied')).toBe(t('core.band.tx.here.status.denied'));
+    for (const raw of ['allowed', 'denied']) {
+      expect(txHereLabel('allowed')).not.toContain(raw);
+      expect(txHereLabel('denied')).not.toContain(raw);
+    }
+  });
+
+  // Rule (6): "no table" is read off the model's own permit, nothing else.
+  it('txRangesListed reads "no table" off the model permit alone', () => {
+    expect(txRangesListed(base())).toBe(true);
+    expect(txRangesListed({ ...base(), txPermit: DENIED })).toBe(true);
+    expect(txRangesListed({
+      ...base(), txPermit: { status: 'unknown', reason: 'tx-target-unknown' },
+    })).toBe(true);
+    expect(txRangesListed({
+      ...base(), txPermit: { status: 'unknown', reason: 'ranges-unconfigured' },
+    })).toBe(false);
+  });
+});
+
 /* ── MOR-1474: the two remaining hardcoded-English strips (the point-sample
    permit label and the frequency-entry gating reasons) routed through the
    i18n catalog. Unlike the MOR-1448 caveat, `defaultHzTxPermit.status` here
@@ -465,14 +538,15 @@ describe('MOR-2684 — the permit caption keeps one width across its states', ()
   const DENIED_CHOICE = choice({ status: 'denied', reason: 'outside-configured-ranges' });
   const UNREAD_CHOICE = choice({ status: 'unknown', reason: 'ranges-unconfigured' });
 
-  // The known texts stay EXACTLY as they were before the split — pinned
-  // literally, spaces included, so the reserved-slot refactor cannot change
-  // what the operator reads.
-  it('renders the known allowed and denied captions literally, spaces included', () => {
+  // The known texts are pinned literally, spaces included, so the
+  // reserved-slot refactor cannot change what the operator reads. MOR-5396
+  // reworded the two status words from a permission ("allowed" / "denied") to
+  // information about the ranges listed for the radio model.
+  it('renders the known listed and not-listed captions literally, spaces included', () => {
     const view = withB({});
     const r = render(view);
-    expect(r.el('choice-permit-20m')!.textContent).toBe('TX at 14.195 MHz: allowed');
-    expect(r.el('choice-permit-MW')!.textContent).toBe('TX at 1.000 MHz: denied');
+    expect(r.el('choice-permit-20m')!.textContent).toBe('TX at 14.195 MHz: listed');
+    expect(r.el('choice-permit-MW')!.textContent).toBe('TX at 1.000 MHz: not listed');
     r.dispose();
   });
 
@@ -498,8 +572,8 @@ describe('MOR-2684 — the permit caption keeps one width across its states', ()
     expect(defaultPermitPrefix(ALLOWED_CHOICE)).toBe('TX at 14.074 MHz: ');
     expect(defaultPermitPrefix(DENIED_CHOICE)).toBe('TX at 14.074 MHz: ');
     expect(defaultPermitPrefix(UNREAD_CHOICE)).toBe('TX at 14.074 MHz: ');
-    expect(defaultPermitStatus(ALLOWED_CHOICE)).toBe('allowed');
-    expect(defaultPermitStatus(DENIED_CHOICE)).toBe('denied');
+    expect(defaultPermitStatus(ALLOWED_CHOICE)).toBe('listed');
+    expect(defaultPermitStatus(DENIED_CHOICE)).toBe('not listed');
     expect(defaultPermitStatus(UNREAD_CHOICE)).toBe('');
     // The catalog keeps the known label exactly the unread sentence plus
     // ' ' plus the status word, so the prefix text node keeps ONE width.
@@ -539,14 +613,32 @@ describe('MOR-2684 — an unnamed denial reason draws no dash and keeps a name',
     expect(reasonLabel('toString')).toBe('');
   });
 
-  // Red on the old code: this state rendered '—' as the visible reason.
-  it('keeps the reason element empty with an accessible catalog sentence when no code explains the denial', () => {
+  // MOR-5396 (rule 6): with NO table for the radio model there is nothing to
+  // compare the frequency with, so the readout states no verdict at all —
+  // an empty value slot, no reason line, no caveat. (Before: this state
+  // printed "denied" over an empty reason element.)
+  it('states no verdict at all when the radio model lists no transmit ranges', () => {
     const view = withB({ currentBand: knownBand('20m'), currentBandTx: 'denied' });
     const r = render({
       ...view,
       txPermit: { status: 'unknown', reason: 'ranges-unconfigured' },
-      disabledReasons: [],
+      disabledReasons: [{ field: 'txPermit', code: 'capability-unavailable' }],
     });
+    expect(r.text('tx-value')).toBe('');
+    expect(r.text('tx-value')).not.toBe('—');
+    expect(r.el('tx-reason')).toBeNull();
+    expect(r.el('tx-caveat')).toBeNull();
+    // The machine channel still carries the adapter's own collapsed value.
+    expect(r.el('tx')!.dataset.tx).toBe('denied');
+    r.dispose();
+  });
+
+  // With a table and no recorded reason, the reason element keeps its empty
+  // visible text and its accessible catalog sentence (red on the old code:
+  // this state rendered '—' as the visible reason).
+  it('keeps the reason element empty with an accessible catalog sentence when no code explains the verdict', () => {
+    const view = withB({ currentBand: knownBand('20m'), currentBandTx: 'denied' });
+    const r = render({ ...view, txPermit: DENIED, disabledReasons: [] });
     expect(r.text('tx-reason')).toBe('');
     expect(r.el('tx-reason')!.getAttribute('aria-label'))
       .toBe(t('core.band.tx.reason.unnamed'));
@@ -591,7 +683,7 @@ describe('the denial signal is the field value itself (carry-forward 3)', () => 
   it('states a denial with an EMPTY disabledReasons list', () => {
     const view = withB({ currentBand: knownBand('20m'), currentBandTx: 'denied' });
     const r = render({ ...view, txPermit: ALLOWED, disabledReasons: [] });
-    expect(r.text('tx-value')).toBe('denied');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.denied'));
     expect(r.text('tx-reason')).toBe(unresolvedReason());
     r.dispose();
   });
@@ -732,7 +824,15 @@ describe('defaultHzTxPermit is never presented as band-wide permission (carry-fo
       const label = r.text(`choice-permit-${choice.name}`)!;
       expect(label).toContain(mhz(choice.defaultHz));
       expect(label).toBe(defaultPermitLabel(choice));
-      expect(label).toContain(choice.defaultHzTxPermit.status);
+      // MOR-5396: the caption states information in the catalog's words —
+      // the adapter's raw `allowed`/`denied`/`unknown` value never prints.
+      expect(label).not.toContain(choice.defaultHzTxPermit.status);
+      expect(label).toBe(choice.defaultHzTxPermit.status === 'unknown'
+        ? t('core.band.tx.defaultPermit.unread', { frequency: mhz(choice.defaultHz) })
+        : t('core.band.tx.defaultPermit.label', {
+          frequency: mhz(choice.defaultHz),
+          status: t(`core.band.tx.defaultPermit.status.${choice.defaultHzTxPermit.status}`),
+        }));
     }
     r.dispose();
   });
@@ -744,7 +844,7 @@ describe('defaultHzTxPermit is never presented as band-wide permission (carry-fo
     const r = render(withB({ currentBand: knownBand('20m'), currentBandTx: 'allowed' }));
     expect(r.el('choice-MW')!.dataset.defaultPermit).toBe('denied');
     expect(r.el('choice-20m')!.dataset.defaultPermit).toBe('allowed');
-    expect(r.text('tx-value')).toBe('allowed');
+    expect(r.text('tx-value')).toBe(t('core.band.tx.here.status.allowed'));
     r.dispose();
   });
 

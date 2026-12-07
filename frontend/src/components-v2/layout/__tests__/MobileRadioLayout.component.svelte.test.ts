@@ -447,10 +447,29 @@ describe('MobileRadioLayout structure', () => {
     expect(indicator.getAttribute('title')).toBeNull();
   });
 
+  // MOR-5396: the title is information about the ranges listed for the radio
+  // model, so the caps must list some for a known state to have one.
   it('keeps its catalog title for a known TX state (MOR-2705)', () => {
+    const previous = getCapabilities();
+    vi.mocked(getCapabilities).mockReturnValue({
+      ...previous, txBands: [{ name: '20m', start: 14000000, end: 14350000 }],
+    } as Capabilities);
+    try {
+      const indicator = mountMobile().querySelector<HTMLElement>('.m-tx-indicator')!;
+      expect(indicator.dataset.rf).toBe('off');
+      expect(indicator.getAttribute('title')).toBe('Inside the TX ranges listed for this radio model');
+    } finally {
+      vi.mocked(getCapabilities).mockReturnValue(previous);
+    }
+  });
+
+  // MOR-5396: a radio model that lists no TX ranges gives nothing to compare
+  // the frequency with, so the indicator carries no permit title at all —
+  // never an "outside the listed ranges" wording for an absent table.
+  it('carries no title when the radio model lists no TX ranges (MOR-5396)', () => {
     const indicator = mountMobile().querySelector<HTMLElement>('.m-tx-indicator')!;
     expect(indicator.dataset.rf).toBe('off');
-    expect(indicator.getAttribute('title')).toBe('TX allowed');
+    expect(indicator.getAttribute('title')).toBeNull();
   });
 
   it('renders settings button', () => {
