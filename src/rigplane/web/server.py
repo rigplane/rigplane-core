@@ -34,7 +34,6 @@ import math
 import mimetypes
 import os
 import pathlib
-import re
 import signal as _signal
 import sys
 import threading
@@ -571,25 +570,16 @@ def _command_error_code(exc: BaseException) -> str:
     return "command_failed"
 
 
-_ERROR_PATH_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s\"'(\[=:]))"
-    r"(?:/(?:Users|home|tmp|var|etc|opt|usr|dev|private|Library|Applications|srv|run|mnt|media|Volumes)(?:/[^\s\"',;:\])]+)+"
-    r"|[A-Za-z]:\\(?:[^\s\"',;:\])\\]+\\?)+)"
-)
-_ERROR_SECRET_KV_RE = re.compile(
-    r"\b(token|secret|password|passwd|pwd|api[_-]?key|apikey)\s*[=:]\s*[^\s\"',;\])}&]+",
-    re.IGNORECASE,
-)
-
-
 def _sanitize_error_message(exc: BaseException) -> str:
-    """Return a plain-text failure reason without secrets or filesystem paths."""
+    """Return a plain-text failure reason with credentials/tokens redacted.
+
+    File paths are shown as-is: this text goes to the user's own clients,
+    so a path is not a leak.
+    """
     text = str(exc).strip()
     if not text:
         return type(exc).__name__
     text = redact_tokens(redact_credentials(text))
-    text = _ERROR_SECRET_KV_RE.sub(r"\1=<REDACTED>", text)
-    text = _ERROR_PATH_RE.sub("<path>", text)
     return text or type(exc).__name__
 
 
@@ -5745,17 +5735,22 @@ class WebServer:
         self,
         writer: asyncio.StreamWriter,
         exc: ControllerError,
+        *,
+        include_ok: bool = False,
     ) -> None:
         """Send a ControllerError refusal using its own HTTP status and code."""
         try:
             reason = HTTPStatus(exc.status).phrase
         except ValueError:
             reason = "Error"
+        body: dict[str, Any] = {"error": exc.code, "message": str(exc) or exc.code}
+        if include_ok:
+            body = {"ok": False, **body}
         await self._send_json(
             writer,
             exc.status,
             reason,
-            {"error": exc.code, "message": str(exc) or exc.code},
+            body,
         )
 
     async def _read_json_object(
@@ -6578,7 +6573,7 @@ class WebServer:
             )
             return
         except ControllerError as exc:
-            await self._send_controller_error(writer, exc)
+            await self._send_controller_error(writer, exc, include_ok=True)
             return
         except PermissionError as exc:
             await self._send_json(

@@ -188,9 +188,7 @@ async def test_http_cw_send_unexpected_failure_returns_typed_500_and_logs_traceb
 ) -> None:
     radio = _cw_radio()
     radio.send_cw_text = AsyncMock(
-        side_effect=OSError(
-            "cannot open /Users/moroz/secret.key with token=mysecret123456"
-        )
+        side_effect=OSError("cannot open /tmp/cw.data: password=hunter2")
     )
     srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     payload = json.dumps({"text": "CQ"}).encode()
@@ -208,11 +206,10 @@ async def test_http_cw_send_unexpected_failure_returns_typed_500_and_logs_traceb
     assert writer.response_status == 500
     body = writer.response_body
     assert body["error"] == "command_failed"
-    assert "/Users/moroz" not in body["message"]
-    assert "secret.key" not in body["message"]
-    assert "mysecret123456" not in body["message"]
-    assert "<path>" in body["message"]
-    assert "<REDACTED>" in body["message"]
+    # A file path shown to the user's own clients is not a leak.
+    assert "/tmp/cw.data" in body["message"]
+    assert "hunter2" not in body["message"]
+    assert "password=<REDACTED>" in body["message"]
     assert any(
         rec.levelno == logging.ERROR and rec.exc_info is not None
         for rec in caplog.records
@@ -241,8 +238,7 @@ async def test_http_cw_send_unexpected_runtime_error_returns_typed_500_and_logs_
     assert writer.response_status == 500
     body = writer.response_body
     assert body["error"] == "command_failed"
-    assert "/tmp/cw.lock" not in body["message"]
-    assert "<path>" in body["message"]
+    assert body["message"] == "boom at /tmp/cw.lock"
     assert any(
         rec.levelno == logging.ERROR and rec.exc_info is not None
         for rec in caplog.records
@@ -313,6 +309,7 @@ async def test_http_commands_cw_send_surfaces_controller_error() -> None:
 
     assert writer.response_status == 409
     assert writer.response_body == {
+        "ok": False,
         "error": "radio_tx_unowned",
         "message": "radio_tx_unowned",
     }
