@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +27,11 @@ from rigplane.core.civ import (
 from rigplane.core.exceptions import CommandError, TimeoutError
 from rigplane.core.transport import IcomTransport
 from rigplane.runtime import _civ_rx
+from rigplane.runtime.managed_tx_state import (
+    ActuationOperation,
+    ActuationResult,
+    EffectToken,
+)
 from rigplane.runtime.radio import CoreRadio, IcomRadio
 
 from rigplane_testkit.serial import CivSerialFake
@@ -522,9 +529,10 @@ def test_session_boundary_leaves_the_old_debt_unpaid_and_closed_until_expiry():
     assert unwritten.answered_by is None
 
 
-async def test_generation_advance_starts_a_new_ledger_session(radio):
+async def test_generation_advance_starts_a_new_ledger_session(radio, caplog):
     """MOR-5293: one read lost with a dropped session must not leave every
     later reply one read behind (the ledger then never turns quiescent)."""
+    caplog.set_level(logging.INFO, logger="rigplane.runtime._civ_rx")
     runtime = radio._civ_runtime
     ledger = runtime._ptt_reply_ledger
     lost = ledger.note_dispatch(_request())
@@ -537,6 +545,18 @@ async def test_generation_advance_starts_a_new_ledger_session(radio):
     assert ledger.owed_count == 0 and not ledger.eligible()
     await _inject(radio)
     assert lost.answered_by is None and ledger.orphan_count == 1
+    # The late answer is not dropped in silence: one line, the reply's key
+    # only, at INFO.
+    orphans = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("civ.ptt_reply.orphan")
+    ]
+    assert [record.levelno for record in orphans] == [logging.INFO]
+    assert [record.getMessage() for record in orphans] == [
+        "civ.ptt_reply.orphan key=%s stale_generation=False"
+        % request_key_from_frame(_reply())
+    ]
     # The new session's reads pay their own entries.
     first = ledger.note_dispatch(_request())
     ledger.note_written(first)
@@ -545,6 +565,133 @@ async def test_generation_advance_starts_a_new_ledger_session(radio):
     ledger.note_written(second)
     assert ledger.note_reply(_reply()) is second
     assert ledger.owed_count == 0
+
+
+@pytest.mark.parametrize(
+    ("moment", "tx_state_read", "expected"),
+    [
+        ("before-unkey", True, ActuationResult.UNCERTAIN),
+        ("in-ack-window", True, ActuationResult.UNCERTAIN),
+        ("in-read-window", True, ActuationResult.UNCERTAIN),
+        ("before-unkey", False, ActuationResult.ACCEPTED),
+        ("in-ack-window", False, ActuationResult.ACCEPTED),
+    ],
+)
+async def test_a_late_answer_of_a_dropped_session_never_cancels_or_replaces_the_unkey(
+    radio, monkeypatch, caplog, moment, tx_state_read, expected
+):
+    """MOR-5293: a read lost with a dropped session is answered late.
+
+    The answer is owed nothing on the new session: it is an orphan, logged
+    and quarantined. Whatever that does to the readback, it neither cancels
+    the current session's unkey nor replaces it or its own answer: the unkey
+    goes out once, unchanged, and its FB is the unkey's.
+    """
+    from rigplane.commands.commander import IcomCommander
+
+    caplog.set_level(logging.INFO, logger="rigplane.runtime._civ_rx")
+    runtime = radio._civ_runtime
+    now = [0.0]
+    runtime._ptt_ledger = ledger = PttReplyLedger(
+        clock=lambda: now[0], answer_window=radio._civ_get_timeout
+    )
+    if not tx_state_read:
+        radio._profile = replace(
+            radio._profile,
+            command_names=radio._profile.command_names - {"get_transceiver_status"},
+        )
+    transport = radio._civ_transport
+    addr = radio._radio_addr
+    unkey = bytes(radio._commands.ptt_off(to_addr=addr))
+    query = build_civ_frame(addr, CONTROLLER_ADDR, 0x1C, sub=0)
+    late = civ_transmit_state_reply("tx_cat", addr)
+    rx = civ_transmit_state_reply("rx", addr)
+    fb = build_civ_frame(CONTROLLER_ADDR, addr, 0xFB)
+    # What the wire delivers once a frame is sent.
+    answers: dict[bytes, list[bytes]] = {unkey: [fb]}
+    seq = [100]
+    original_send = transport.send_tracked
+
+    async def send_tracked(data, *, is_current=None):
+        await original_send(data, is_current=is_current)
+        for reply in answers.get(bytes(data)[0x15:], ()):
+            seq[0] += 1
+            transport.queue_response(wrap_civ_in_udp(reply, seq=seq[0]))
+
+    monkeypatch.setattr(transport, "send_tracked", send_tracked)
+    radio._commander = IcomCommander(runtime.execute_civ_raw)
+    radio._commander.start()
+
+    async def release() -> ActuationResult:
+        actuation = radio.actuate(
+            EffectToken(7, 3, "ptt-ledger"),
+            ActuationOperation.FORCE_RECEIVE,
+            is_current=lambda: True,
+        )
+        return await asyncio.wait_for(actuation, 2)
+
+    # The old session: one TX-state read on the wire, never answered.
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    old_epoch = radio._civ_epoch
+    runtime.advance_generation("test")
+    assert ledger.owed_count == 0 and not ledger.eligible()
+    if moment == "before-unkey":
+        # The old receive pump routes one last frame after the boundary,
+        # before the new session's own pump is up.
+        await _inject(radio, "tx_cat", generation=old_epoch)
+    # The new session's receive pump, on the new generation.
+    runtime.start_pump()
+    sent = len(transport.sent_packets)
+
+    if moment == "in-ack-window":
+        # The answer reaches the wire while the unkey waits for its FB.
+        answers[unkey] = [late, fb]
+    elif moment == "in-read-window":
+        # Later than the dropped read's whole lifetime: the new session's
+        # own readback is on the wire by then.
+        now[0] = ledger.lifetime
+        assert ledger.eligible()
+        answers[query] = [late]
+
+    assert await release() is expected
+    # The unkey went out exactly once and unchanged; a refused readback sends
+    # nothing. The late answer settled no ACK waiter: the unkey's FB is its own.
+    assert transport.civ_wire()[sent:] == [unkey] + (
+        [query] if moment == "in-read-window" else []
+    )
+    assert radio._civ_request_tracker.snapshot_stats()["ack_orphans"] == 0
+    assert lost.answered_by is None
+    orphans = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("civ.ptt_reply.orphan")
+    ]
+    if moment == "in-read-window":
+        # Beyond the quarantine the late answer pays the readback's own entry
+        # and reads TX: unconfirmed, never accepted on it.
+        assert orphans == [] and ledger.orphan_count == 0
+    else:
+        # Not dropped in silence: one INFO line, the reply's key only.
+        assert len(orphans) == 1
+        assert [record.levelno for record in orphans] == [logging.INFO]
+        assert orphans[0].getMessage() == (
+            "civ.ptt_reply.orphan key=%s stale_generation=%s"
+            % (request_key_from_frame(parse_civ_frame(late)), moment == "before-unkey")
+        )
+        assert ledger.orphan_count == 1 and not ledger.eligible()
+
+    # Past every quarantine the next attempt confirms RX as usual: the radio
+    # now answers the readback itself, and nothing else arrives.
+    now[0] += ledger.lifetime
+    assert ledger.eligible()
+    answers.clear()
+    answers[unkey] = [fb]
+    if tx_state_read:
+        answers[query] = [rx]
+    sent = len(transport.sent_packets)
+    assert await release() is ActuationResult.ACCEPTED
+    assert transport.civ_wire()[sent:] == ([unkey, query] if tx_state_read else [unkey])
 
 
 @pytest.mark.parametrize("ending", ["written", "cancel", "refuse"])

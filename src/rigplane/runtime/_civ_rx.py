@@ -2240,9 +2240,20 @@ class CivRuntime:
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
         if is_directed_ptt_reply(frame, self._host._radio_addr):
-            # Owed-reply accounting is generation-independent (a stale-generation
-            # answer still settles its debt); liveness below is not.
-            self._ptt_reply_ledger.note_reply(frame)
+            # Owed-reply accounting is generation-independent: a late answer
+            # of a dropped session reaches the ledger too. It is owed nothing
+            # there since that session's boundary (MOR-5293), so it is an
+            # orphan that quarantines like any other. Liveness below is not.
+            if self._ptt_reply_ledger.note_reply(frame) is None:
+                # Nobody owes this reply. Its quarantine closes the ledger for
+                # PTT_REPLY_QUIESCENCE_S and refuses a release readback as
+                # ``not-quiescent`` meanwhile, so its cause is logged: one
+                # line, the reply's key only, no frame content.
+                logger.info(
+                    "civ.ptt_reply.orphan key=%s stale_generation=%s",
+                    request_key_from_frame(frame),
+                    generation != self._host._civ_epoch,
+                )
         if generation != self._host._civ_epoch:
             return
         if frame.from_addr != self._host._radio_addr:
