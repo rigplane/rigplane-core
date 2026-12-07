@@ -4382,6 +4382,11 @@ class WebServer:
                     "filterWidthMax": profile.filter_width_max,
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
+                    # MOR-5463: the published readback stays the profile-level
+                    # value; per-transport 0x25 semantics are resolved
+                    # server-side against the live backend, and the slot /
+                    # unselected leaves in the state payload carry the
+                    # transport's own meaning.
                     "vfoReadback": profile.vfo_readback,
                     "hasLan": profile.has_lan,
                     "attValues": (
@@ -5232,6 +5237,7 @@ class WebServer:
                     },
                     "cwText": _serialize_cw_text(profile, self._radio),
                     "vfoScheme": profile.vfo_scheme,
+                    # MOR-5463: profile-level value, as above.
                     "vfoReadback": profile.vfo_readback,
                     "freqRanges": freq_ranges,
                     **(

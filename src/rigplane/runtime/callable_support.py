@@ -36,14 +36,40 @@ from rigplane.commands import (
     set_rx_antenna_ant1,
     stop_cw,
 )
+from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.profiles import RadioProfile, selector_one_is_sub
 
 
-def _absolute_vfo_frequency_readback(profile: RadioProfile) -> bool:
-    """The profile polls both A/B slot frequencies as separate leaves."""
+def _vfo_readback_for_transport(
+    profile: RadioProfile, transport: RadioTransport | None
+) -> str:
+    """Effective VFO readback semantics for one connection (MOR-5463).
+
+    The ONE shared resolution every 0x25/0x26 consumer uses: a profile's
+    ``[vfo].readback_by_transport`` entry for the connection's transport
+    wins; ``None``/``UNKNOWN``/``REMOTE`` (a backend that declares no
+    transport) keeps the profile-level ``vfo_readback`` — exactly the
+    pre-MOR-5463 behaviour for every profile without the table.
+    """
+    if transport is None:
+        return profile.vfo_readback
+    return profile.vfo_readback_for_transport(transport)
+
+
+def _absolute_vfo_frequency_readback(
+    profile: RadioProfile, transport: RadioTransport | None = None
+) -> bool:
+    """The profile polls both A/B slot frequencies as separate leaves.
+
+    With a transport, the transport-scoped readback must also be
+    ``absolute`` (MOR-5463): on a link whose 0x25 selectors mean
+    selected/unselected the same polled leaves are NOT slot frequencies.
+    Without one (profile-only callers, backends with no declared
+    transport) the polled-leaves derivation alone decides, as before.
+    """
     acquisition = profile.state_acquisition
-    return (
+    if not (
         profile.protocol_type == "civ"
         and profile.vfo_scheme == "ab"
         and acquisition is not None
@@ -53,7 +79,14 @@ def _absolute_vfo_frequency_readback(profile: RadioProfile) -> bool:
             ).can_poll
             for slot in ("A", "B")
         )
-    )
+    ):
+        return False
+    if transport is None or transport in (
+        RadioTransport.UNKNOWN,
+        RadioTransport.REMOTE,
+    ):
+        return True
+    return _vfo_readback_for_transport(profile, transport) == "absolute"
 
 
 CommandBuilder: TypeAlias = Callable[..., object]
@@ -261,6 +294,7 @@ def _relation_supported(
     relation: SupportRelation,
     profile: RadioProfile,
     relation_names: set[str],
+    transport: RadioTransport | None = None,
 ) -> bool:
     """Evaluate one relation against only profile and builder facts."""
     if isinstance(relation, BuilderAllOf):
@@ -288,7 +322,7 @@ def _relation_supported(
         return (
             profile.receiver_count == 1
             and profile.vfo_scheme == "ab"
-            and profile.vfo_readback == "selected_unselected"
+            and _vfo_readback_for_transport(profile, transport) == "selected_unselected"
             and all(
                 command_map.has(name) and profile.supports_command(name)
                 for name in relation.commands
@@ -297,8 +331,16 @@ def _relation_supported(
     return bool(profile.protocol_type == relation.protocol)
 
 
-def supports_callable(profile: RadioProfile, operation: str) -> bool:
-    """Return support from explicit profile facts or one registered relation."""
+def supports_callable(
+    profile: RadioProfile,
+    operation: str,
+    transport: RadioTransport | None = None,
+) -> bool:
+    """Return support from explicit profile facts or one registered relation.
+
+    *transport* is the connection's transport when the caller has a live
+    radio (MOR-5463); without it the profile-level facts decide, as before.
+    """
     if operation in profile.absent_command_names:
         return False
     # MOR-3678: typed CW text needs the profile's cw_text, not just send_cw.
@@ -309,7 +351,9 @@ def supports_callable(profile: RadioProfile, operation: str) -> bool:
     relation = CALLABLE_RELATIONS.get(operation)
     if relation is None:
         return False
-    return _relation_supported(relation, profile, set(CALLABLE_RELATIONS))
+    return _relation_supported(
+        relation, profile, set(CALLABLE_RELATIONS), transport=transport
+    )
 
 
 def supports_explicit_callable(

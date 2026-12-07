@@ -615,7 +615,7 @@ class RadioPoller:
         self._fast_interval: float = (
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
-        if self._profile.vfo_readback == "selected_unselected":
+        if self._vfo_readback() == "selected_unselected":
             retention_age, coherence_window = self._relative_vfo_retention_policy()
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
@@ -640,6 +640,7 @@ class RadioPoller:
                 fixed_edge_slot=lambda: scope_fixed_edge_slot(
                     self._profile, self._state_store.snapshot()
                 ),
+                transport=control_transport_of(self._radio),
             )
             raw_fallback = getattr(radio, "_selected_read_fallback", None)
             fallback = (
@@ -675,6 +676,16 @@ class RadioPoller:
         self._mod_input_data_modes: tuple[int, int] | None = None
         self._deferred_tx_lane = DeferredTxCommandLane()
         self._deferred_tx_entry: CommandQueueEntry | None = None
+
+    def _vfo_readback(self) -> str:
+        """Effective VFO readback for this connection (MOR-5463).
+
+        Resolved through the profile's transport-scoped data against the
+        backend actually in use — never from ``has_lan``.
+        """
+        return self._profile.vfo_readback_for_transport(
+            control_transport_of(self._radio)
+        )
 
     def _provider_generation(self) -> int:
         # Annotated local, not cast(): whole-tree `mypy src/` sees
@@ -2741,7 +2752,7 @@ class RadioPoller:
                     self._refuse_unsupported_receiver(
                         receiver, operation="select_vfo_slot"
                     )
-                    if self._profile.vfo_readback == "selected_unselected":
+                    if self._vfo_readback() == "selected_unselected":
                         await self._select_and_bind_vfo_slot(
                             slot,
                             receiver=receiver,
@@ -3743,7 +3754,7 @@ class RadioPoller:
         elif (
             self._profile.receiver_count != 1
             or self._profile.vfo_scheme != "ab"
-            or self._profile.vfo_readback != "selected_unselected"
+            or self._vfo_readback() != "selected_unselected"
         ):
             reason = "inapplicable_profile"
         else:
@@ -3849,7 +3860,7 @@ class RadioPoller:
                 FieldPath.unselected(receiver_id, "freq_mode", name)
                 for name in self._relative_vfo_fields()
             )
-            if self._profile.vfo_readback == "selected_unselected":
+            if self._vfo_readback() == "selected_unselected":
                 paths.extend(
                     FieldPath.active(receiver_id, "freq_mode", name)
                     for name in self._relative_vfo_fields()
@@ -3911,7 +3922,7 @@ class RadioPoller:
         reply through the CI-V observation path instead, so this derivation
         never runs — and must never write — for them.
         """
-        if self._profile.vfo_readback != "selected_unselected":
+        if self._vfo_readback() != "selected_unselected":
             return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
@@ -4011,7 +4022,7 @@ class RadioPoller:
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).
         if (
-            self._profile.vfo_readback != "selected_unselected"
+            self._vfo_readback() != "selected_unselected"
             and self._profile.supports_command("get_tx_target")
         ):
             return

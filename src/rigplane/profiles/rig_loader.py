@@ -101,6 +101,8 @@ from rigplane.profiles import (
     TransportCapabilityGaps,
     TxPolicy,
     VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
+    VfoReadback,
+    VfoReadbackByTransport,
 )
 
 logger = logging.getLogger(__name__)
@@ -926,6 +928,10 @@ class RigConfig:
     filter_width_encoding_by_transport: FilterWidthEncodingByTransport = field(
         default_factory=FilterWidthEncodingByTransport
     )
+    # MOR-5463: ``[vfo].readback_by_transport``; see ``VfoReadbackByTransport``.
+    vfo_readback_by_transport: VfoReadbackByTransport = field(
+        default_factory=VfoReadbackByTransport
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -1174,6 +1180,7 @@ class RigConfig:
             equal_main_sub_code=equal_main_sub,
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
+            vfo_readback_by_transport=self.vfo_readback_by_transport,
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
             tx_func=self.tx_func,
@@ -2929,6 +2936,51 @@ def _parse_filter_width_encoding_by_transport(
     return FilterWidthEncodingByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_VFO_READBACK_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_vfo_readback_by_transport(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    has_lan: bool,
+) -> VfoReadbackByTransport:
+    """Parse ``[vfo].readback_by_transport`` (MOR-5463).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out keeps the profile-level ``[vfo].readback``, and so
+    does the whole table when absent. A closed key and value set
+    (``VALID_VFO_READBACK``, the same set ``[vfo].readback`` accepts): an
+    unknown key or value is a load error, exactly as for the base key. A
+    ``lan`` entry needs ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [vfo].readback_by_transport"
+    raw: Any = vfo.get("readback_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[vfo].readback_by_transport",
+        raw,
+        frozenset(_VFO_READBACK_TRANSPORTS),
+    )
+    values: dict[str, VfoReadback | None] = {}
+    for transport in _VFO_READBACK_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if not isinstance(value, str) or value not in VALID_VFO_READBACK:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_VFO_READBACK)}, got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = cast(VfoReadback, value)
+    return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3584,6 +3636,9 @@ def load_rig(path: Path) -> RigConfig:
             f"{filename}: [vfo].readback must be one of "
             f"{sorted(VALID_VFO_READBACK)}, got {vfo_readback!r}"
         )
+    vfo_readback_by_transport = _parse_vfo_readback_by_transport(
+        filename, vfo, has_lan=bool(radio["has_lan"])
+    )
     tx_receiver_rule = vfo.get("tx_receiver_rule", "none")
     if tx_receiver_rule not in VALID_TX_RECEIVER_RULES:
         raise RigLoadError(
@@ -4656,6 +4711,7 @@ def load_rig(path: Path) -> RigConfig:
         selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
+        vfo_readback_by_transport=vfo_readback_by_transport,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,

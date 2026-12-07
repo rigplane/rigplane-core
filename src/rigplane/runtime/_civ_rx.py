@@ -107,7 +107,10 @@ from rigplane.core.types import (
 from rigplane.runtime.scope_session import ScopeSession, ScopeSetting
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
-from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
+from rigplane.runtime.callable_support import (
+    _absolute_vfo_frequency_readback,
+    _vfo_readback_for_transport,
+)
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
@@ -2704,8 +2707,7 @@ class CivRuntime:
 
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
-            and getattr(self._host._profile, "vfo_readback", "none")
-            == "selected_unselected"
+            and self._vfo_readback() == "selected_unselected"
         ):
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,
@@ -2971,7 +2973,9 @@ class CivRuntime:
             tracker.restore_refused_reads(refused)
             return
         profile = self._host._profile
-        resolve = acquisition_query_resolver_for_profile(profile)
+        resolve = acquisition_query_resolver_for_profile(
+            profile, transport=control_transport_of(self._host)
+        )
         # MOR-4063: a scope read goes out under the receiver selected at
         # DISPATCH time, and the operator can flip that selection before the
         # refusal lands. The refusal identity carries the dispatched
@@ -3105,8 +3109,7 @@ class CivRuntime:
 
         if (
             frame.command in (0x25, 0x26)
-            and getattr(self._host._profile, "vfo_readback", "none")
-            == "selected_unselected"
+            and self._vfo_readback() == "selected_unselected"
             and getattr(self._host, "_relative_vfo_observations_suspended", False)
             is True
         ):
@@ -3174,7 +3177,7 @@ class CivRuntime:
                         )
                     )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
-            if _absolute_vfo_frequency_readback(self._host._profile):
+            if self._absolute_vfo_readback():
                 return (
                     self._observation(
                         FieldPath.vfo_slot(
@@ -3187,8 +3190,7 @@ class CivRuntime:
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
-                getattr(self._host._profile, "vfo_readback", "none")
-                == "selected_unselected"
+                self._vfo_readback() == "selected_unselected"
                 and self._host._profile.receiver_count == 1
             )
             path = (
@@ -3209,8 +3211,7 @@ class CivRuntime:
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
-                getattr(self._host._profile, "vfo_readback", "none")
-                == "selected_unselected"
+                self._vfo_readback() == "selected_unselected"
                 and self._host._profile.receiver_count == 1
             )
 
@@ -3775,6 +3776,22 @@ class CivRuntime:
         fallback = getattr(self._host, "_selected_read_fallback", None)
         return fallback if isinstance(fallback, SelectedReadFallback) else None
 
+    def _vfo_readback(self) -> str:
+        """Effective 0x25/0x26 semantics for this connection (MOR-5463)."""
+        profile = getattr(self._host, "_profile", None)
+        if profile is None:
+            return "none"
+        return _vfo_readback_for_transport(profile, control_transport_of(self._host))
+
+    def _absolute_vfo_readback(self) -> bool:
+        """Whether 0x25 answers are absolute A/B slots on this connection."""
+        profile = getattr(self._host, "_profile", None)
+        if profile is None:
+            return False
+        return _absolute_vfo_frequency_readback(
+            profile, control_transport_of(self._host)
+        )
+
     def _receiver_context(self, frame: CivFrame) -> tuple[str, str]:
         """Return receiver id and name for a frame."""
 
@@ -3838,7 +3855,10 @@ class CivRuntime:
             return active
         profile = self._host._profile
         if not _relative_vfo_routing_available(
-            profile, profile.command_map, ("get_selected_freq", "get_unselected_freq")
+            profile,
+            profile.command_map,
+            ("get_selected_freq", "get_unselected_freq"),
+            transport=control_transport_of(self._host),
         ):
             return active
         acquisition = profile.state_acquisition
@@ -4369,7 +4389,7 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
-            if _absolute_vfo_frequency_readback(self._host._profile):
+            if self._absolute_vfo_readback():
                 return
             rcvr_byte = frame.data[0]
             if (

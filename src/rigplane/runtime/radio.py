@@ -426,7 +426,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
         """Return support derived from this radio's profile and call graph."""
-        supported = supports_callable(self._profile, command)
+        supported = supports_callable(
+            self._profile, command, transport=control_transport_of(self)
+        )
         if receiver is None:
             return supported
         if (

@@ -28,6 +28,7 @@ from rigplane.core.acquisition_scheduler import (
     resolve_available_when,
 )
 from rigplane.core.civ import CivRequestKey, read_identity_from_frame
+from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.profiles import RadioProfile
@@ -261,6 +262,7 @@ def acquisition_query_resolver_for_profile(
     profile: RadioProfile,
     *,
     fixed_edge_slot: Callable[[], tuple[int, int] | None] | None = None,
+    transport: RadioTransport | None = None,
 ) -> AcquisitionQueryResolver:
     """Bind getters; senders supply the live fixed-edge slot.
 
@@ -284,7 +286,19 @@ def acquisition_query_resolver_for_profile(
 
     def resolve_freq_mode(path: FieldPath, receiver: int) -> AcquisitionQuery | None:
         slot = None if path.slot is None else path.slot.value
-        if _absolute_vfo_frequency_readback(profile) and path.name == "freq_hz":
+        # MOR-5463: on an absolute link the unselected role does not exist —
+        # 0x25/0x26 selectors there address A/B, so an unselected read must
+        # never go out (its answer would be a slot's, or the selected
+        # VFO's, data under the wrong name).
+        if (
+            _absolute_vfo_frequency_readback(profile, transport)
+            and slot == "unselected"
+        ):
+            return None
+        if (
+            _absolute_vfo_frequency_readback(profile, transport)
+            and path.name == "freq_hz"
+        ):
             if slot in {"active", None}:
                 return from_getter("get_freq")
             if slot in {"A", "B"}:
@@ -388,6 +402,7 @@ def build_state_queries(
     profile: RadioProfile,
     *,
     snapshot: StateSnapshot | None = None,
+    transport: RadioTransport | None = None,
 ) -> list[AcquisitionQuery]:
     """Build the profile-declared list of CI-V state queries.
 
@@ -429,10 +444,13 @@ def build_state_queries(
             if availability.get(path) is not False
         ),
         fixed_edge_slot=lambda: slot,
+        transport=transport,
     )
 
 
-def availability_source_queries(profile: RadioProfile) -> list[AcquisitionQuery]:
+def availability_source_queries(
+    profile: RadioProfile, *, transport: RadioTransport | None = None
+) -> list[AcquisitionQuery]:
     """Build the reads of the fields that ``available_when`` clauses read.
 
     MOR-3630: :func:`build_state_queries` filters on the caller's snapshot, so
@@ -452,6 +470,7 @@ def availability_source_queries(profile: RadioProfile) -> list[AcquisitionQuery]
             for policy in acquisition.field_policies.values()
             for clause in policy.available_when
         ),
+        transport=transport,
     )
 
 
@@ -460,11 +479,12 @@ def _civ_queries(
     paths: Iterable[FieldPath],
     *,
     fixed_edge_slot: Callable[[], tuple[int, int] | None] | None = None,
+    transport: RadioTransport | None = None,
 ) -> list[AcquisitionQuery]:
     """Resolve ``paths`` to wire queries: de-duplicated, cmd29-checked, ordered."""
 
     resolve = acquisition_query_resolver_for_profile(
-        profile, fixed_edge_slot=fixed_edge_slot
+        profile, fixed_edge_slot=fixed_edge_slot, transport=transport
     )
     queries: list[AcquisitionQuery] = []
     seen: set[AcquisitionQuery] = set()
