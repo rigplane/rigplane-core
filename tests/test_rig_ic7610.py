@@ -89,6 +89,10 @@ class TestProfileParity:
                 "filter_shape",
                 # TX
                 "tx",
+                # MOR-5433: loader-derived TX-readback tag (PTT observation
+                # declared in [state_acquisition.capabilities]); never
+                # hand-listed.
+                "tx_readback",
                 "split",
                 "vox",
                 "compressor",
@@ -133,8 +137,8 @@ class TestProfileParity:
             }
         )
         assert profile.capabilities - {"speech"} == expected - {"speech"}
-        # A0: the current 49-member topology plus the sole permitted future
-        # addition must be the exact static 50-member contract.
+        # A0: the current 50-member topology plus the sole permitted future
+        # addition must be the exact static 51-member contract.
         assert profile.capabilities | {"speech"} == expected
 
     def test_capabilities_count(self, profile):
@@ -142,8 +146,9 @@ class TestProfileParity:
         # MOR-678: added mod_input_routing (46 → 47).
         # MOR-1544: added digisel_shift (47 → 48).
         # MOR-5172: loader-derived filter_width_readback (48 → 49).
-        # MOR-1655: speech is the only allowed transition (49 → 50).
-        assert len(profile.capabilities) == 49 + ("speech" in profile.capabilities)
+        # MOR-5433: loader-derived tx_readback (49 → 50).
+        # MOR-1655: speech is the only allowed transition (50 → 51).
+        assert len(profile.capabilities) == 50 + ("speech" in profile.capabilities)
 
     def test_rf_sql_control_model_combined(self, profile):
         """MOR-2467: the IC-7610 front panel wires RF gain and squelch as one
