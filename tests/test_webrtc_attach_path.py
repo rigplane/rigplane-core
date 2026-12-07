@@ -688,6 +688,21 @@ async def _wait_air(stack: _Stack) -> None:
         await asyncio.sleep(0)
 
 
+async def _wait_release_settled(stack: _Stack) -> None:
+    """Wait until the authority has settled the last release.
+
+    MOR-5293: a release counts only on a verified RX readback, so it settles
+    after the simulator already reads RX. Until then a new key is refused
+    with ``release_in_progress`` and a rigctl re-attach with ``rigctl_busy``.
+    """
+
+    def settled() -> bool:
+        state = stack.composition.authority.snapshot_nowait().state
+        return not state.release_required and state.pending_effect is None
+
+    await await_until(settled, timeout=5.0, description="release settled")
+
+
 # ---------------------------------------------------------------------------
 # Attach-frame parser: typed, ValueError on bad input.
 # ---------------------------------------------------------------------------
@@ -932,6 +947,7 @@ async def test_control_ptt_release_and_link_drop_unkey_simulator(
         await await_until(
             lambda: stack.sim.ptt_on is False, timeout=5.0, description="sim unkeyed"
         )
+        await _wait_release_settled(stack)
         keyed = await dc.command("key-2", "ptt_on")
         assert keyed.get("ok") is True, keyed
         await await_until(
@@ -1022,6 +1038,7 @@ async def test_webrtc_ptt_three_second_hold_delivers_audio_and_link_loss_release
         await await_until(lambda: not stack.sim.ptt_on, timeout=5, description="RX")
         state = (await stack.composition.authority.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX
+        await _wait_release_settled(stack)
 
         await peer.heartbeat()
         assert (await peer.command("key-2", "ptt_on"))["ok"] is True
@@ -2428,6 +2445,7 @@ async def test_rigctl_framing_closes_only_cat_and_releases_its_hold(
         await await_until(
             lambda: not stack.sim.ptt_on, timeout=3, description="CAT-loss RX"
         )
+        await _wait_release_settled(stack)
         await peer.heartbeat()
         replacement = _DcRigctlClient(peer)
         assert await replacement.attach(key) == ChannelAttachedAck("rigctl")

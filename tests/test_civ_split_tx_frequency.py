@@ -150,7 +150,14 @@ async def _session(
         if server is not None:
             await server.stop()
         await radio.disconnect()
-        await composition.shutdown(asyncio.Event())
+        # Disconnecting retires the provider, so an owed release the
+        # readback never verified (MOR-5293) is unconfirmable from here:
+        # by the #4521 P0 contract only termination ends that shutdown.
+        # Terminate like the production blanket cancellation instead of
+        # awaiting a drain no one can settle (hung two CI workers).
+        termination = asyncio.Event()
+        termination.set()
+        await composition.shutdown(termination)
 
 
 def _at(document: dict[str, Any], path: list[str]) -> Any:

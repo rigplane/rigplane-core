@@ -84,13 +84,18 @@
   import {
     DEFAULT_LOCAL_EXTENSION_DOCK_MODE,
     clampLocalExtensionPosition,
+    clampLocalExtensionSize,
+    defaultLocalExtensionSize,
     getLocalExtensionDockMode,
     getLocalExtensionPosition,
+    getLocalExtensionSize,
     loadLocalExtensionDockLayout,
     saveLocalExtensionDockLayout,
     setLocalExtensionDockMode,
     setLocalExtensionPosition,
+    setLocalExtensionSize,
     type LocalExtensionFloatingPosition,
+    type LocalExtensionFloatingSize,
     type LocalExtensionDockMode,
     type LocalExtensionDockLayoutState,
   } from './dock-layout';
@@ -101,6 +106,7 @@
   let hostElement = $state<HTMLElement | undefined>();
   let viewport = $state({ width: 0, height: 0 });
   let dragPosition = $state<(LocalExtensionFloatingPosition & { id: string }) | null>(null);
+  let dragSize = $state<(LocalExtensionFloatingSize & { id: string }) | null>(null);
   let frontOrder = $state<string[]>([]);
   let dragSession: {
     id: string;
@@ -108,6 +114,14 @@
     startX: number;
     startY: number;
     origin: LocalExtensionFloatingPosition;
+  } | null = null;
+  let resizeSession: {
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origin: LocalExtensionFloatingSize;
+    edge: 'e' | 's' | 'se';
   } | null = null;
   /** Below this width the host lays panels out as a full-width sheet; free placement is off. */
   const FREE_PLACEMENT_MIN_WIDTH = 761;
@@ -219,24 +233,48 @@
     return () => observer.disconnect();
   });
 
+  /** Current floating size: live resize, stored size, else the window-based default. */
+  function sizeFor(id: string): LocalExtensionFloatingSize | undefined {
+    if (modeFor(id) !== 'floating' || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
+      return undefined;
+    }
+    if (dragSize?.id === id) {
+      return clampLocalExtensionSize(dragSize, viewport);
+    }
+    const stored = getLocalExtensionSize(dockLayout, id);
+    if (stored) {
+      return clampLocalExtensionSize(stored, viewport);
+    }
+    return defaultLocalExtensionSize(viewport, registrations.get(id)?.preferredSize);
+  }
+
   /** Where a floating panel sits when the user has moved it; undefined = default stack. */
   function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
     if (modeFor(id) !== 'floating' || viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
       return undefined;
     }
+    const panelWidth = sizeFor(id)?.width;
     if (dragPosition?.id === id) {
-      return clampLocalExtensionPosition(dragPosition, viewport);
+      return clampLocalExtensionPosition(dragPosition, viewport, panelWidth);
     }
     const stored = getLocalExtensionPosition(dockLayout, id);
-    return stored ? clampLocalExtensionPosition(stored, viewport) : undefined;
+    return stored ? clampLocalExtensionPosition(stored, viewport, panelWidth) : undefined;
   }
 
   function panelStyle(id: string): string | undefined {
     const position = freePositionFor(id);
-    if (!position) {
+    const size = sizeFor(id);
+    if (!position && !size) {
       return undefined;
     }
-    return `--lx-x:${position.x}px;--lx-y:${position.y}px;z-index:${frontOrder.indexOf(id) + 2}`;
+    let style = '';
+    if (position) {
+      style += `--lx-x:${position.x}px;--lx-y:${position.y}px;z-index:${frontOrder.indexOf(id) + 2};`;
+    }
+    if (size) {
+      style += `--lx-w:${size.width}px;--lx-h:${size.height}px;`;
+    }
+    return style;
   }
 
   function bringToFront(id: string): void {
@@ -279,6 +317,7 @@
         y: dragSession.origin.y + event.clientY - dragSession.startY,
       },
       viewport,
+      sizeFor(dragSession.id)?.width,
     );
     dragPosition = { id: dragSession.id, ...next };
   }
@@ -297,8 +336,8 @@
     if (!dragSession || event.pointerId !== dragSession.pointerId) {
       return;
     }
-    const position = dragPosition && clampLocalExtensionPosition(dragPosition, viewport);
     const id = dragSession.id;
+    const position = dragPosition && clampLocalExtensionPosition(dragPosition, viewport, sizeFor(id)?.width);
     dragSession = null;
     dragPosition = null;
     (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
@@ -315,6 +354,77 @@
         if (dragSession?.id === id) {
           dragSession = null;
           dragPosition = null;
+        }
+      },
+    };
+  }
+
+  function onResizePointerDown(event: PointerEvent, id: string, edge: 'e' | 's' | 'se'): void {
+    // One pointer owns a resize; a second pointer cannot take it over.
+    if (resizeSession || dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
+      return;
+    }
+    measureViewport();
+    if (viewport.width < FREE_PLACEMENT_MIN_WIDTH) {
+      return;
+    }
+    event.stopPropagation();
+    const origin = sizeFor(id) ?? defaultLocalExtensionSize(viewport, registrations.get(id)?.preferredSize);
+    resizeSession = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, origin, edge };
+    (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+    event.preventDefault();
+  }
+
+  function onResizePointerMove(event: PointerEvent): void {
+    if (!resizeSession || event.pointerId !== resizeSession.pointerId) {
+      return;
+    }
+    const dx = event.clientX - resizeSession.startX;
+    const dy = event.clientY - resizeSession.startY;
+    dragSize = {
+      id: resizeSession.id,
+      ...clampLocalExtensionSize(
+        {
+          width: resizeSession.origin.width + (resizeSession.edge === 's' ? 0 : dx),
+          height: resizeSession.origin.height + (resizeSession.edge === 'e' ? 0 : dy),
+        },
+        viewport,
+      ),
+    };
+  }
+
+  /** Drop an unfinished resize without saving (lost capture, cancel, handle removed). */
+  function cancelResizeDrag(event?: PointerEvent): void {
+    if (!resizeSession || (event && event.pointerId !== resizeSession.pointerId)) {
+      return;
+    }
+    resizeSession = null;
+    dragSize = null;
+  }
+
+  /** Save only on the owning pointer's own release. */
+  function endResizeDrag(event: PointerEvent): void {
+    if (!resizeSession || event.pointerId !== resizeSession.pointerId) {
+      return;
+    }
+    const size = dragSize && clampLocalExtensionSize(dragSize, viewport);
+    const id = resizeSession.id;
+    resizeSession = null;
+    dragSize = null;
+    (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+    if (size) {
+      dockLayout = setLocalExtensionSize(dockLayout, id, size);
+      saveLocalExtensionDockLayout(dockLayout);
+    }
+  }
+
+  /** Svelte action: a handle removed mid-resize (dock, collapse, unmount) ends it. */
+  function trackResizeHandle(_node: HTMLElement, id: string) {
+    return {
+      destroy() {
+        if (resizeSession?.id === id) {
+          resizeSession = null;
+          dragSize = null;
         }
       },
     };
@@ -418,6 +528,7 @@
               class="local-extension-panel"
               class:local-extension-panel--collapsed={currentMode === 'collapsed'}
               class:local-extension-panel--free={freePositionFor(extension.id) !== undefined}
+              class:local-extension-panel--sized={sizeFor(extension.id) !== undefined}
               data-local-extension-mount={extension.mount}
               data-local-extension-dock-mode={currentMode}
               style={panelStyle(extension.id)}
@@ -503,6 +614,45 @@
                 class:local-extension-content--collapsed={currentMode === 'collapsed'}
                 data-local-extension-container={extension.id}
               ></div>
+              {#if currentMode === 'floating'}
+                <!-- Mouse resize; keyboard and touch users keep the dock buttons, narrow sheets hide these. -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class="local-extension-resize local-extension-resize--e"
+                  data-local-extension-resize="e"
+                  aria-hidden="true"
+                  onpointerdown={(event) => onResizePointerDown(event, extension.id, 'e')}
+                  onpointermove={onResizePointerMove}
+                  onpointerup={endResizeDrag}
+                  onpointercancel={cancelResizeDrag}
+                  onlostpointercapture={cancelResizeDrag}
+                  use:trackResizeHandle={extension.id}
+                ></div>
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class="local-extension-resize local-extension-resize--s"
+                  data-local-extension-resize="s"
+                  aria-hidden="true"
+                  onpointerdown={(event) => onResizePointerDown(event, extension.id, 's')}
+                  onpointermove={onResizePointerMove}
+                  onpointerup={endResizeDrag}
+                  onpointercancel={cancelResizeDrag}
+                  onlostpointercapture={cancelResizeDrag}
+                  use:trackResizeHandle={extension.id}
+                ></div>
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class="local-extension-resize local-extension-resize--se"
+                  data-local-extension-resize="se"
+                  aria-hidden="true"
+                  onpointerdown={(event) => onResizePointerDown(event, extension.id, 'se')}
+                  onpointermove={onResizePointerMove}
+                  onpointerup={endResizeDrag}
+                  onpointercancel={cancelResizeDrag}
+                  onlostpointercapture={cancelResizeDrag}
+                  use:trackResizeHandle={extension.id}
+                ></div>
+              {/if}
             </section>
           {/each}
         </div>
@@ -531,10 +681,15 @@
     right: 12px;
     bottom: 12px;
     flex-direction: column;
-    width: min(420px, calc(100vw - 24px));
+    width: auto;
+    max-width: calc(100vw - 24px);
     max-height: calc(100dvh - var(--rp-chrome-top, 0px) - 24px);
     overflow-y: auto;
     pointer-events: auto;
+  }
+
+  .local-extension-stack--floating .local-extension-panel {
+    width: min(420px, calc(100vw - 24px));
   }
 
   .local-extension-stack--dock-right,
@@ -570,6 +725,7 @@
   }
 
   .local-extension-panel {
+    position: relative;
     display: flex;
     min-height: min(220px, calc(100dvh - var(--rp-chrome-top, 0px) - 24px));
     max-height: min(560px, calc(100dvh - var(--rp-chrome-top, 0px) - 24px));
@@ -581,6 +737,45 @@
     background: var(--v2-bg-card, var(--panel));
     box-shadow: var(--v2-shadow-md, 0 12px 30px rgba(0, 0, 0, 0.35));
     pointer-events: auto;
+  }
+
+  /* A floating panel with a host size (first-open default, preference or user resize). */
+  .local-extension-stack--floating .local-extension-panel--sized {
+    width: var(--lx-w);
+    max-width: calc(100vw - 24px);
+    height: var(--lx-h);
+    max-height: calc(100dvh - var(--rp-chrome-top, 0px) - 24px);
+    flex: none;
+  }
+
+  .local-extension-resize {
+    position: absolute;
+    z-index: 3;
+    touch-action: none;
+  }
+
+  .local-extension-resize--e {
+    top: 0;
+    right: -4px;
+    width: 8px;
+    height: 100%;
+    cursor: ew-resize;
+  }
+
+  .local-extension-resize--s {
+    bottom: -4px;
+    left: 0;
+    width: 100%;
+    height: 8px;
+    cursor: ns-resize;
+  }
+
+  .local-extension-resize--se {
+    right: -5px;
+    bottom: -5px;
+    width: 14px;
+    height: 14px;
+    cursor: nwse-resize;
   }
 
   .local-extension-stack--dock-right .local-extension-panel,
@@ -695,11 +890,12 @@
 
   @media (min-width: 761px) {
     /* Moved by the user (MOR-5015): placed inside the host area, below the app chrome. */
-    .local-extension-panel--free {
+    .local-extension-stack--floating .local-extension-panel--free {
       position: fixed;
       top: calc(var(--rp-chrome-top, 0px) + var(--lx-y, 0px));
       left: var(--lx-x, 0px);
-      width: min(420px, calc(100vw - 24px));
+      width: var(--lx-w, min(420px, calc(100vw - 24px)));
+      max-width: calc(100vw - 24px);
       flex: none;
     }
   }
@@ -730,6 +926,15 @@
       min-width: 0;
       min-height: min(180px, 52dvh, calc(100dvh - var(--rp-chrome-top, 0px) - 16px));
       max-height: min(52dvh, 420px, calc(100dvh - var(--rp-chrome-top, 0px) - 16px));
+    }
+
+    .local-extension-stack--floating .local-extension-panel {
+      width: auto;
+    }
+
+    /* Touch and narrow layouts keep the sheet behavior: no mouse resize. */
+    .local-extension-resize {
+      display: none;
     }
   }
 </style>

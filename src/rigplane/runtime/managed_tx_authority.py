@@ -167,6 +167,16 @@ _ProviderRetirement = Callable[[int], Awaitable[None]]
 ATTEMPT_TIMEOUT_S: float = 3.0
 RETRY_DELAY_S: float = 1.0
 
+#: Release attempts one shutdown makes before it stops retrying a release the
+#: radio never verified (MOR-5293). Past it the shutdown reports the release
+#: as not verified and proceeds; the state keeps the debt, so nothing reads
+#: the radio as receiving. One attempt is bounded by ``ATTEMPT_TIMEOUT_S``
+#: and the retry waits ``RETRY_DELAY_S``, so a shutdown that verifies
+#: nothing is bounded by
+#: ``SHUTDOWN_RELEASE_ATTEMPTS * (ATTEMPT_TIMEOUT_S + RETRY_DELAY_S)``
+#: whatever its caller's termination event does.
+SHUTDOWN_RELEASE_ATTEMPTS: int = 3
+
 # Upper bound for one admitted owner-specific TX audio push
 # (``owned_tx_submission``). A stuck push must never hold the
 # keying-exclusion lock, so the caller's body is cancelled (TimeoutError)
@@ -255,6 +265,9 @@ class ManagedTxAuthority:
         # accepted settlement is processed; readback older than this is
         # stale for the verdict even when newer than the key request.
         self._not_transmitting_since: float | None = None
+        # MOR-5293: release attempts made since the shutdown began.
+        self._shutdown_attempts = 0
+        self._shutdown_release_exhausted = asyncio.Event()
         self._release_drained = asyncio.Event()
         self._release_drained.set()
         self._shutting_down = False
@@ -1180,10 +1193,21 @@ class ManagedTxAuthority:
                     scheduler = self._scheduler_task
                 await self._stop_scheduler(scheduler)
                 await self._cancel_abort_cleanup()
-                logger.warning(
-                    "managed TX shutdown: terminated before an accepted "
-                    "force_receive drained the release"
-                )
+                if self._shutdown_release_exhausted.is_set():
+                    # MOR-5293: the shutdown's own bound, not its caller's
+                    # termination. Reported once; the state keeps the debt
+                    # and names it, so nothing reads the radio as receiving.
+                    self.note_unconfirmed_retirement()
+                    logger.warning(
+                        "managed_tx.shutdown_unkey: release not verified after "
+                        "%d attempts; the radio may still be transmitting",
+                        self._shutdown_attempts,
+                    )
+                else:
+                    logger.warning(
+                        "managed TX shutdown: terminated before an accepted "
+                        "force_receive drained the release"
+                    )
                 return ShutdownResult.TERMINATED
 
             async with self._lock:
@@ -1219,9 +1243,10 @@ class ManagedTxAuthority:
                 return True
         drained = asyncio.create_task(self._wait_for_clean_release())
         terminated = asyncio.create_task(termination.wait())
+        exhausted = asyncio.create_task(self._shutdown_release_exhausted.wait())
         try:
             done, _ = await asyncio.wait(
-                (drained, terminated), return_when=asyncio.FIRST_COMPLETED
+                (drained, terminated, exhausted), return_when=asyncio.FIRST_COMPLETED
             )
             async with self._lock:
                 if self._terminated:
@@ -1232,15 +1257,18 @@ class ManagedTxAuthority:
                     and not self._pending_settlements_locked()
                 ):
                     return True
-                if terminated in done:
+                if terminated in done or exhausted in done:
+                    # The caller's termination, or the shutdown's own bound
+                    # on an unverified release (MOR-5293): no further effect
+                    # of this authority reaches the radio.
                     self._terminated = True
                     return False
                 raise RuntimeError("managed TX drain signalled before clean RX state")
         finally:
-            for waiter in (drained, terminated):
+            for waiter in (drained, terminated, exhausted):
                 if not waiter.done():
                     waiter.cancel()
-            await asyncio.gather(drained, terminated, return_exceptions=True)
+            await asyncio.gather(drained, terminated, exhausted, return_exceptions=True)
 
     async def _wait_for_clean_release(self) -> None:
         while True:
@@ -1565,6 +1593,11 @@ class ManagedTxAuthority:
                         )
                         for operation in (AbortOperation.STOP_CW,)
                     ]
+                if (
+                    self._shutting_down
+                    and effect.operation is ActuationOperation.FORCE_RECEIVE
+                ):
+                    self._shutdown_attempts += 1
                 if settled := await self._lane.settle(
                     effect,
                     deadline_monotonic=deadline,
@@ -1693,6 +1726,16 @@ class ManagedTxAuthority:
             self._provider_generation is not None
             and self._release_is_retryable_locked()
         ):
+            if (
+                self._shutting_down
+                and self._shutdown_attempts >= SHUTDOWN_RELEASE_ATTEMPTS
+            ):
+                # MOR-5293: the shutdown tried its release often enough. Its
+                # drain reports the failure instead of retrying until the
+                # caller terminates it.
+                self._retry_due = None
+                self._shutdown_release_exhausted.set()
+                return
             if self._retry_due is None:
                 self._retry_due = self._clock() + self._retry_delay
         else:
