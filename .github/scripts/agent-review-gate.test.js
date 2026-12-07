@@ -37,7 +37,10 @@ const CODEX_COMMENT_PREDICATE =
 const OPEN_PR_PREDICATE = "(github.event.pull_request.state || github.event.issue.state || 'open') == 'open'";
 const GATE_PREDICATE = `${OPEN_PR_PREDICATE} && (github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || github.event_name == 'workflow_dispatch' || (${ISSUE_COMMENT_PREDICATE}) || (${CODEX_COMMENT_PREDICATE}))`;
 const V2_PREDICATE =
-  `${OPEN_PR_PREDICATE} && (github.event_name == 'pull_request_target' && (github.event.action != 'edited' || github.event.changes.base) || (${ISSUE_COMMENT_PREDICATE}))`;
+  // The pull_request_target leg was removed 2026-12-07 (GitHub blocks the
+  // event by default in public repositories without an applicable Actions
+  // event policy); v2 observes the issue_comment leg only.
+  `${OPEN_PR_PREDICATE} && (${ISSUE_COMMENT_PREDICATE})`;
 
 function directive(result, sha = HEAD) {
   return `Agent Review: ${result} ${sha}`;

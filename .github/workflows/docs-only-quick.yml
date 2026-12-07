@@ -1,7 +1,7 @@
 name: Docs-only quick status
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
 
@@ -19,8 +19,13 @@ jobs:
   publish-docs-only-quick-status:
     # Keep the protected `quick` context green for an exact docs-only review
     # head without allocating a build runner or checking out code.
-    # pull_request_target keeps the workflow and token policy base-controlled;
-    # this job uses API metadata only and never executes pull-request contents.
+    # The trigger runs the head's workflow file, so this job uses API
+    # metadata only and never executes pull-request contents; the
+    # classification predicate is read from the base revision below.
+    # Same-repo heads get a write token. A fork head gets a read-only
+    # token, so the status call would fail: skip those runs instead of
+    # ending in a confusing red.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, light]
     timeout-minutes: 2
     steps:
