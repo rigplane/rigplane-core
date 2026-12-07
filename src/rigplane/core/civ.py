@@ -871,19 +871,38 @@ class CivRequestTracker:
         an echo and this returns False. An echo names its write: it is
         settled through ``_claim`` like any directed answer (MOR-4384).
         """
+        winner = self._write_echo_winner(frame, generation=generation)
+        if winner is None:
+            return False
+        ack = CivFrame(to_addr=frame.to_addr, from_addr=frame.from_addr, command=0xFB)
+        return self._claim(
+            winner, CivEvent(type=CivEventType.ACK, frame=ack), ordered_ingress
+        )
+
+    def is_write_echo(self, frame: CivFrame, *, generation: int | None = None) -> bool:
+        """Whether :meth:`resolve_write_echo` would claim *frame* as an echo.
+
+        Non-mutating peek with the same decision, for callers that must
+        classify the frame before they may let it claim its write.
+        """
+        return self._write_echo_winner(frame, generation=generation) is not None
+
+    def _write_echo_winner(
+        self, frame: CivFrame, *, generation: int | None = None
+    ) -> _AckWaiter | None:
         if generation is not None and generation != self._generation:
-            return False
+            return None
         if frame.command in (0xFB, 0xFA):
-            return False
+            return None
         if frame.to_addr == _BROADCAST_ADDR:
-            return False
+            return None
         for pending in self._response_waiters:
             if (
                 pending.generation == self._generation
                 and pending.sent_monotonic is not None
                 and self._matches(pending.key, frame)
             ):
-                return False
+                return None
         for waiter in self._ack_waiters:
             if (
                 waiter.generation == self._generation
@@ -891,8 +910,8 @@ class CivRequestTracker:
                 and waiter.response_key is not None
                 and self._matches(waiter.response_key, frame)
             ):
-                return False
-        winner = self._oldest_sent(
+                return None
+        return self._oldest_sent(
             w
             for w in self._ack_waiters
             if w.generation == self._generation
@@ -902,12 +921,6 @@ class CivRequestTracker:
             and frame.sub == identity.sub
             and frame.receiver == identity.receiver
             and frame.data == identity.data_prefix
-        )
-        if winner is None:
-            return False
-        ack = CivFrame(to_addr=frame.to_addr, from_addr=frame.from_addr, command=0xFB)
-        return self._claim(
-            winner, CivEvent(type=CivEventType.ACK, frame=ack), ordered_ingress
         )
 
     def fail_all(self, exc: Exception) -> None:

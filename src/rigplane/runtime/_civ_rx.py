@@ -2241,7 +2241,26 @@ class CivRuntime:
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
         stale = generation != self._host._civ_epoch
-        if is_directed_ptt_reply(frame, self._host._radio_addr):
+        # A directed 1C 00 frame the tracker claims as the echo of a sent
+        # write (MOR-5467) is that write's answer, not a TX-state read's:
+        # the echo and a read answer carry the same bytes, so the request
+        # ledger tells them apart -- a sent write waiter whose identity the
+        # frame matches exactly, with no sent read waiter or read sink it
+        # also matches (a pending read wins in the tracker, so its answer
+        # is never taken for an echo). The echo claims its write below and
+        # must not pay or orphan the PTT ledger: counted as an orphan it
+        # quarantined the ledger, the release readback then refused to
+        # start as not-quiescent, and the verifier never got its own read.
+        # A frame no write claims keeps the orphan rule, so a late or lost
+        # read's answer still cannot be mistaken for a later read's.
+        is_write_echo = (
+            not stale
+            and is_directed_ptt_reply(frame, self._host._radio_addr)
+            and self._host._civ_request_tracker.is_write_echo(
+                frame, generation=generation
+            )
+        )
+        if is_directed_ptt_reply(frame, self._host._radio_addr) and not is_write_echo:
             # Owed-reply accounting is generation-independent in that a late
             # answer of a dropped session reaches the ledger too, but only
             # as an orphan: it is owed nothing there since that session's

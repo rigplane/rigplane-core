@@ -665,6 +665,60 @@ async def test_generation_advance_starts_a_new_ledger_session(radio, caplog):
     assert ledger.owed_count == 0
 
 
+@pytest.mark.parametrize("echoing", [True, False], ids=["echoing", "non-echoing"])
+async def test_release_confirms_on_its_own_readback_not_on_the_write_echo(
+    radio, monkeypatch, echoing
+):
+    """MOR-5467: an echoing radio answers the unkey with the write's own
+    ``1C 00`` frame, byte-identical to a TX-state read answer.
+
+    The echo claims the write through the request tracker; it pays and
+    orphans nothing in the PTT ledger, so the release readback goes out
+    and confirms on the radio's own answer to it. A non-echoing radio
+    (plain FB) confirms the same way.
+    """
+    wire = _ScriptedWire(radio, monkeypatch)
+    wire.answers[wire.unkey] = [wire.rx if echoing else wire.fb]
+    wire.answers[wire.query] = [wire.rx]
+    radio._civ_runtime.start_pump()
+    assert await _release(radio) is ActuationResult.ACCEPTED
+    assert wire.sent() == [wire.unkey, wire.query]
+    ledger = radio._civ_runtime._ptt_reply_ledger
+    assert ledger.orphan_count == 0 and ledger.eligible()
+
+
+async def test_echoing_release_without_a_read_answer_stays_unconfirmed(
+    radio, monkeypatch
+):
+    """MOR-5467: the write echo alone never settles a release.
+
+    The radio echoes the unkey but never answers the readback read: the
+    read still goes out (the echo did not quarantine it), and the release
+    stays unconfirmed.
+    """
+    wire = _ScriptedWire(radio, monkeypatch)
+    wire.answers[wire.unkey] = [wire.rx]
+    wire.answers[wire.query] = []
+    radio._civ_runtime.start_pump()
+    assert await _release(radio) is ActuationResult.UNCERTAIN
+    assert wire.sent() == [wire.unkey, wire.query]
+    assert radio._civ_runtime._ptt_reply_ledger.orphan_count == 0
+
+
+async def test_echoing_release_with_a_tx_read_answer_stays_unconfirmed(
+    radio, monkeypatch
+):
+    """MOR-5467: after the write echo, a read answer saying TX (``01``)
+    does not confirm the release."""
+    wire = _ScriptedWire(radio, monkeypatch)
+    wire.answers[wire.unkey] = [wire.rx]
+    wire.answers[wire.query] = [wire.tx]
+    radio._civ_runtime.start_pump()
+    assert await _release(radio) is ActuationResult.UNCERTAIN
+    assert wire.sent() == [wire.unkey, wire.query]
+    assert radio._civ_runtime._ptt_reply_ledger.orphan_count == 0
+
+
 @pytest.mark.parametrize(
     ("moment", "tx_state_read", "expected"),
     [
