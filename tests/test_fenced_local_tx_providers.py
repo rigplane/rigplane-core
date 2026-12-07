@@ -14,6 +14,7 @@ import pytest
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.backends.yaesu_cat.transport import CatTransportError
 from rigplane.commands.commander import Priority
+from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.core.types import CivFrame
 from rigplane.profiles import CwTextSendCancelledError
@@ -421,6 +422,52 @@ async def test_icom_managed_empty_cw_stop_and_tuner_off_remain_direct(
         "priority": Priority.IMMEDIATE
     }
     assert radio._send_civ_raw.await_args_list[1].kwargs == {"wait_response": False}
+    await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
+async def test_icom_atu_on_without_ack_does_not_delay_following_ptt(
+    tmp_path,
+) -> None:
+    # MOR-5433: ATU ON is fire-and-forget. A lost ACK must not hold the
+    # serialized CI-V path and delay or drop a following PTT.
+    radio = _icom_radio()
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    install_managed_tx_composition(radio, composition)
+    sent: list[tuple[bytes, object]] = []
+
+    async def send_raw(frame: bytes, **kwargs: object) -> None:
+        sent.append((frame, kwargs.get("wait_response")))
+        if kwargs.get("wait_response"):
+            await asyncio.Event().wait()  # the ACK never arrives
+        return None
+
+    radio._send_civ_raw = send_raw
+    await asyncio.wait_for(radio.set_tuner_status(1), timeout=2)
+    await asyncio.wait_for(radio.set_ptt(True), timeout=2)
+
+    assert [wait for _frame, wait in sent] == [False, False]
+    await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
+async def test_icom_tune_refusal_is_still_reported(tmp_path) -> None:
+    radio = _icom_radio()
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    install_managed_tx_composition(radio, composition)
+    sent: list[object] = []
+
+    async def send_raw(frame: bytes, **kwargs: object) -> CivFrame:
+        del frame
+        sent.append(kwargs.get("wait_response"))
+        return CivFrame(to_addr=0xE0, from_addr=0x94, command=0xFA)
+
+    radio._send_civ_raw = send_raw
+    await radio.set_tuner_status(1)  # fire-and-forget: a NAK is not awaited
+    with pytest.raises(CommandRejectedError, match="tuner command was refused"):
+        await radio.set_tuner_status(2)
+
+    assert sent == [False, True]
     await composition.shutdown(asyncio.Event())
 
 
