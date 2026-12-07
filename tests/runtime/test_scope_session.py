@@ -35,7 +35,12 @@ class Writer:
 
 async def test_one_enable_exact_restore_once():
     writer = Writer()
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     await session.set_demand(ScopeDemand(2, 2))
@@ -76,7 +81,11 @@ async def test_pause_only_output_resume_once_and_release_restores(virtual_clock)
     writer = Writer()
     writer.state = ScopeState(True, False)
     session = ScopeSession(
-        writer.read, writer.write, writer.read_fixed, clock=virtual_clock
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        clock=virtual_clock,
+        disable_grace_seconds=0,
     )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(2, 2))
@@ -94,7 +103,12 @@ async def test_pause_only_output_resume_once_and_release_restores(virtual_clock)
 
 async def test_view_and_touched_fixed_slot_restored():
     writer = Writer()
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     fixed = ScopeFixedEdge(7, 1, 14050000, 14150000)
@@ -154,7 +168,7 @@ async def test_shared_demand_ack_restore_and_pause(transport):
     async def write(name, value, receiver):
         writes.append((name, value, receiver))
 
-    session = ScopeSession(read, write)
+    session = ScopeSession(read, write, disable_grace_seconds=0)
     await session.set_ready(True)
     await session.set_ready(False)
     await session.set_demand(ScopeDemand(1, 1))
@@ -217,7 +231,7 @@ async def test_reconnect_retains_original_capture():
         nonlocal current
         current = replace(current, **{name: value})
 
-    session = ScopeSession(read, write)
+    session = ScopeSession(read, write, disable_grace_seconds=0)
     await session.set_ready(True)
     await session.set_demand(ScopeDemand(1, 1))
     await session.invalidate()
@@ -229,7 +243,9 @@ async def test_reconnect_retains_original_capture():
 
 async def test_sdk_demand_survives_web_pause_and_last_owner_restores():
     writer = Writer()
-    session = ScopeSession(writer.read, writer.write, ready=True)
+    session = ScopeSession(
+        writer.read, writer.write, ready=True, disable_grace_seconds=0
+    )
     await session.set_demand(ScopeDemand(1, 1), owner="sdk")
     await session.set_demand(ScopeDemand(3, 0))
     assert session.enabled
@@ -257,7 +273,7 @@ async def test_lost_output_ack_still_restores_the_uncertain_write():
         if name == "output_on" and value:
             raise RuntimeError("lost ack")
 
-    session = ScopeSession(read, write, ready=True)
+    session = ScopeSession(read, write, ready=True, disable_grace_seconds=0)
     with pytest.raises(RuntimeError, match="lost ack"):
         await session.set_demand(ScopeDemand(1, 1))
     assert not session.enabled
@@ -268,7 +284,9 @@ async def test_lost_output_ack_still_restores_the_uncertain_write():
 
 async def test_initial_paused_demand_never_enables_panel_and_keeps_hub_count():
     writer = Writer()
-    session = ScopeSession(writer.read, writer.write, ready=True)
+    session = ScopeSession(
+        writer.read, writer.write, ready=True, disable_grace_seconds=0
+    )
     await session.set_demand(ScopeDemand(3, 0))
     assert writer.writes == []
     generation = session.generation
@@ -304,7 +322,11 @@ async def test_invalid_view_write_does_not_poison_the_next_request():
 async def test_restore_only_writes_view_settings_the_session_changed():
     writer = Writer()
     session = ScopeSession(
-        writer.read, writer.write, ready=True, spans=(2500, 5000, 10000, 25000)
+        writer.read,
+        writer.write,
+        ready=True,
+        spans=(2500, 5000, 10000, 25000),
+        disable_grace_seconds=0,
     )
     await session.set_output(True)
     await session.set_center(14100000, 25000, 0)
@@ -341,9 +363,16 @@ async def test_last_release_before_readiness_discards_the_pending_view():
 async def test_restored_output_without_subscribers_has_no_menu_verdict(virtual_clock):
     writer = Writer()
     writer.state = ScopeState(True, True)
-    session = ScopeSession(writer.read, writer.write, ready=True, clock=virtual_clock)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        ready=True,
+        clock=virtual_clock,
+        disable_grace_seconds=0,
+    )
     await session.set_output(True)
     await session.set_output(False)
+    assert not session.restoring
     virtual_clock.advance(60)
     assert session.observed.output_on is True
     assert session.health(civ_flowing=True).hidden is None
@@ -372,7 +401,11 @@ async def test_restore_keeps_the_actual_view_observation_instead_of_cached_defau
         return writer.state
 
     session = ScopeSession(
-        read_flags, writer.write, read_receiver=read_receiver, ready=True
+        read_flags,
+        writer.write,
+        read_receiver=read_receiver,
+        ready=True,
+        disable_grace_seconds=0,
     )
     await session.set_output(True)
     await session.configure(mode=1)
@@ -385,11 +418,18 @@ async def test_restore_keeps_the_actual_view_observation_instead_of_cached_defau
 async def test_matching_fixed_slot_is_not_programmed_or_restored_again():
     writer = Writer()
     writer.state = ScopeState(False, False, 1, 2, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed, ready=True)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        ready=True,
+        disable_grace_seconds=0,
+    )
     await session.set_output(True)
     await session.set_fixed(ScopeFixedEdge(6, 1, 14000000, 14350000), 0)
     assert writer.views == []
     await session.set_output(False)
+    assert not session.restoring
     assert writer.views == []
 
 
@@ -419,7 +459,12 @@ async def test_external_span_releases_snapshot_retired_by_fix_configure():
     never restores the stale span."""
     writer = Writer()
     writer.state = ScopeState(True, True, 0, 3, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     await session.configure(span=4)
@@ -440,7 +485,12 @@ async def test_external_edge_releases_snapshot_retired_by_center_configure():
     supersedes Core's last applied edge releases it."""
     writer = Writer()
     writer.state = ScopeState(True, True, 0, 3, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     fixed = ScopeFixedEdge(6, 1, 14050000, 14150000)
@@ -469,7 +519,9 @@ async def test_external_rewrite_releases_slot_retired_for_other_receiver():
             raise CommandRejectedError("refused")
         await writer.write(name, value, receiver)
 
-    session = ScopeSession(writer.read, write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read, write, writer.read_fixed, disable_grace_seconds=0
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     slot_value = ScopeFixedEdge(6, 1, 14050000, 14150000)
@@ -503,7 +555,9 @@ async def test_ambiguous_span_write_keeps_snapshot_despite_later_observation():
             raise TimeoutError("no ack")
         await writer.write(name, value, receiver)
 
-    session = ScopeSession(writer.read, write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read, write, writer.read_fixed, disable_grace_seconds=0
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     with pytest.raises(TimeoutError, match="no ack"):
@@ -573,7 +627,12 @@ async def test_lost_span_ack_restore_writes_despite_stale_cache():
     instead of reporting a clean restore while the radio keeps the
     unacknowledged value."""
     writer = _LosingAckSpanWriter()
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     with pytest.raises(TimeoutError, match="ack lost"):
@@ -628,7 +687,12 @@ async def test_external_fixed_rewrite_releases_slot_after_center_retires_it():
     nothing for it."""
     writer = Writer()
     writer.state = ScopeState(True, True, 0, 3, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     requested = ScopeFixedEdge(6, 1, 14050000, 14150000)
@@ -660,7 +724,9 @@ async def test_in_flight_write_blocks_external_release_until_it_lands():
             await release.wait()
         await writer.write(name, value, receiver)
 
-    session = ScopeSession(writer.read, write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read, write, writer.read_fixed, disable_grace_seconds=0
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     task = asyncio.create_task(session.configure(span=4))
@@ -716,7 +782,12 @@ async def test_reconnect_unchanged_mode_keeps_restore():
     must not read as an external change."""
     writer = Writer()
     writer.state = ScopeState(True, True, 2, 3, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     await session.configure(receiver=0, mode=0)
@@ -735,7 +806,12 @@ async def test_reconnect_unchanged_edge_and_fixed_edge_keep_restore():
     after a connection loss keep restore ownership, same as span/mode."""
     writer = Writer()
     writer.state = ScopeState(True, True, 0, 3, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     await session.configure(receiver=0, edge=2)
@@ -752,7 +828,10 @@ async def test_reconnect_unchanged_edge_and_fixed_edge_keep_restore():
     fixed = ScopeFixedEdge(6, 1, 14_050_000, 14_150_000)
     captured = ScopeFixedEdge(6, 1, 14_000_000, 14_350_000)
     fixed_session = ScopeSession(
-        fixed_writer.read, fixed_writer.write, fixed_writer.read_fixed
+        fixed_writer.read,
+        fixed_writer.write,
+        fixed_writer.read_fixed,
+        disable_grace_seconds=0,
     )
     await fixed_session.set_inputs(ready=True, tx=False)
     await fixed_session.set_demand(ScopeDemand(1, 1))
@@ -771,7 +850,12 @@ async def test_reconnect_unchanged_dual_keeps_restore():
     connection loss keeps restore ownership under the radio-global key."""
     writer = Writer()
     writer.state = ScopeState(True, True, 0, 3, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        disable_grace_seconds=0,
+    )
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(1, 1))
     await session.configure(receiver=0, dual=True)
@@ -782,3 +866,95 @@ async def test_reconnect_unchanged_dual_keeps_restore():
     await session.set_inputs(ready=True, tx=False)
     await session.set_demand(ScopeDemand(0, 0))
     assert ("dual", False, 0) in writer.views
+
+
+# ── MOR-5420: the last web viewer leaves only for a moment (phone
+# rotation, quick reconnect). The restore waits out the web grace; a
+# subscriber that returns within it cancels it with no radio write.
+# The default session below IS the web wiring (grace 5, owner web).
+
+
+async def test_web_gap_and_return_writes_nothing(virtual_clock):
+    """A viewer that returns inside the web grace cancels the restore."""
+    writer = Writer()
+    session = ScopeSession(
+        writer.read, writer.write, writer.read_fixed, clock=virtual_clock
+    )
+    await session.set_inputs(ready=True, tx=False)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.configure(span=4)
+    assert writer.views == [("span", 4, 0)]
+    await session.set_demand(ScopeDemand(0, 0))
+    assert session.restoring
+    await virtual_clock.elapse(4.9)
+    await session.set_demand(ScopeDemand(1, 1))
+    assert not session.restoring
+    await virtual_clock.elapse(10)
+    assert writer.views == [("span", 4, 0)]
+
+
+async def test_web_release_restores_after_the_grace(virtual_clock):
+    """No return: the restore runs once the web grace expires."""
+    writer = Writer()
+    session = ScopeSession(
+        writer.read, writer.write, writer.read_fixed, clock=virtual_clock
+    )
+    await session.set_inputs(ready=True, tx=False)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.configure(span=4)
+    await session.set_demand(ScopeDemand(0, 0))
+    assert session.restoring
+    await virtual_clock.elapse(4.9)
+    assert writer.views == [("span", 4, 0)]
+    await virtual_clock.elapse(0.2)
+    assert ("span", 2, 0) in writer.views
+    assert not session.restoring
+
+
+async def test_sdk_release_restores_immediately():
+    """SDK demand never waits out the web grace (MOR-5420)."""
+    writer = Writer()
+    session = ScopeSession(writer.read, writer.write, writer.read_fixed)
+    await session.set_inputs(ready=True, tx=False)
+    await session.set_demand(ScopeDemand(1, 1), owner="sdk")
+    await session.configure(span=4)
+    await session.set_demand(ScopeDemand(0, 0), owner="sdk")
+    assert ("span", 2, 0) in writer.views
+    assert not session.restoring
+
+
+async def test_sdk_release_flushes_a_pending_web_grace(virtual_clock):
+    """An SDK release while a web grace pends restores at once."""
+    writer = Writer()
+    session = ScopeSession(
+        writer.read, writer.write, writer.read_fixed, clock=virtual_clock
+    )
+    await session.set_inputs(ready=True, tx=False)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.configure(span=4)
+    await session.set_demand(ScopeDemand(0, 0))
+    assert session.restoring
+    assert writer.views == [("span", 4, 0)]
+    await session.set_demand(ScopeDemand(0, 0), owner="sdk")
+    assert ("span", 2, 0) in writer.views
+    assert not session.restoring
+
+
+async def test_shutdown_flush_restores_a_pending_grace(virtual_clock):
+    """Server stop runs a pending restore at once."""
+    writer = Writer()
+    session = ScopeSession(
+        writer.read, writer.write, writer.read_fixed, clock=virtual_clock
+    )
+    await session.set_inputs(ready=True, tx=False)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.configure(span=4)
+    await session.set_demand(ScopeDemand(0, 0))
+    assert session.restoring
+    await session.flush_pending_restore()
+    assert ("span", 2, 0) in writer.views
+    assert not session.restoring
+    assert not session.active
+    writes = list(writer.views)
+    await session.flush_pending_restore()
+    assert writer.views == writes

@@ -2026,10 +2026,15 @@ class RadioPoller:
         return _active if isinstance(_active, str) else "MAIN"
 
     async def restore_scope_after_shutdown(self) -> None:
-        """Release web scope demand after the final TX safety drain."""
+        """Release web scope demand after the final TX safety drain.
+
+        A web grace may still be pending (MOR-5420): it is flushed at
+        once here, before the radio link goes away with the caller.
+        """
         session = self._radio.scope_session()
         await session.set_demand(ScopeDemand(0, 0))
         await session.set_inputs(ready=True, tx=False)
+        await session.flush_pending_restore()
         if session.restoring:
             raise CommandError("scope restore did not settle")
 

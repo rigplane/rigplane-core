@@ -19,6 +19,7 @@ pytest_plugins = [
 
 import struct  # noqa: E402
 from collections.abc import AsyncGenerator, Iterator  # noqa: E402
+from functools import partialmethod  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
@@ -26,6 +27,7 @@ import pytest  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: TID251, E402
 from rigplane.core.transport import PING_PERIOD  # noqa: E402
 from rigplane.types import HEADER_SIZE, PacketType  # noqa: E402
+from rigplane.runtime.scope_session import ScopeSession  # noqa: TID251, E402
 
 from _helpers import observe_selected_receiver  # noqa: E402
 from _perf_helpers import fast_connect  # noqa: E402
@@ -384,3 +386,17 @@ def _no_real_gui_opener(
     monkeypatch.setattr(_probe, "open_result_folder", calls.append)
     yield calls
     _assert_no_gui_opener_calls(calls)
+
+
+@pytest.fixture
+def no_web_scope_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For rows about WHAT is restored after the last web viewer leaves, not when.
+
+    The 5 s web grace itself (MOR-5420) is covered on the virtual clock in
+    tests/runtime/test_scope_session.py.
+    """
+    monkeypatch.setattr(
+        ScopeSession,
+        "__init__",
+        partialmethod(ScopeSession.__init__, disable_grace_seconds=0),
+    )

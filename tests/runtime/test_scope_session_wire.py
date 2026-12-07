@@ -2,6 +2,7 @@ import pytest
 from rigplane_testkit.leaked_radio_guard import fake_connected
 
 
+@pytest.mark.usefixtures("no_web_scope_grace")
 @pytest.mark.realtime(reason="local simulator and real server websocket integration")
 @pytest.mark.timeout(30)
 async def test_server_simulator_pause_resume_release_counts_scope_writes(monkeypatch):
