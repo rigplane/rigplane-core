@@ -22,6 +22,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
+from rigplane.runtime.local_tx_work import LocalTxWorkRunner
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -426,14 +427,11 @@ async def test_icom_managed_empty_cw_stop_and_tuner_off_remain_direct(
 
 
 @pytest.mark.asyncio
-async def test_icom_atu_on_without_ack_does_not_delay_following_ptt(
-    tmp_path,
-) -> None:
+async def test_icom_atu_on_without_ack_does_not_delay_following_ptt() -> None:
     # MOR-5433: ATU ON is fire-and-forget. A lost ACK must not hold the
     # serialized CI-V path and delay or drop a following PTT.
     radio = _icom_radio()
-    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
-    install_managed_tx_composition(radio, composition)
+    radio._local_tx_work = LocalTxWorkRunner(TxAbortFence())
     sent: list[tuple[bytes, object]] = []
 
     async def send_raw(frame: bytes, **kwargs: object) -> None:
@@ -447,7 +445,6 @@ async def test_icom_atu_on_without_ack_does_not_delay_following_ptt(
     await asyncio.wait_for(radio.set_ptt(True), timeout=2)
 
     assert [wait for _frame, wait in sent] == [False, False]
-    await composition.shutdown(asyncio.Event())
 
 
 @pytest.mark.asyncio
