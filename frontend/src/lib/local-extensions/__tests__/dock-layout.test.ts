@@ -4,8 +4,12 @@ import {
   LOCAL_EXTENSION_DOCK_LAYOUT_LEGACY_STORAGE_KEY,
   LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY,
   clampLocalExtensionPosition,
+  clampLocalExtensionSize,
+  defaultLocalExtensionSize,
   getLocalExtensionPosition,
+  getLocalExtensionSize,
   setLocalExtensionPosition,
+  setLocalExtensionSize,
   getLocalExtensionDockMode,
   loadLocalExtensionDockLayout,
   normalizeLocalExtensionDockLayout,
@@ -156,5 +160,68 @@ describe('clampLocalExtensionPosition', () => {
 
   it('handles a viewport narrower than the panel', () => {
     expect(clampLocalExtensionPosition({ x: 200, y: 10 }, { width: 300, height: 700 })).toEqual({ x: 0, y: 10 });
+  });
+
+  it('accounts for a resized (wider) panel when clamping horizontally', () => {
+    expect(clampLocalExtensionPosition({ x: 700, y: 60 }, viewport, 560)).toEqual({ x: 440, y: 60 });
+  });
+});
+
+describe('local extension panel size (MOR-5354)', () => {
+  const viewport = { width: 1440, height: 900 };
+
+  it('persists a resized size next to the position and keeps both across mode changes', () => {
+    let state = setLocalExtensionPosition(loadLocalExtensionDockLayout(null), 'meter', { x: 10, y: 20 });
+    state = setLocalExtensionSize(state, 'meter', { width: 500.4, height: 400.6 });
+    expect(getLocalExtensionSize(state, 'meter')).toEqual({ width: 500, height: 401 });
+    expect(getLocalExtensionPosition(state, 'meter')).toEqual({ x: 10, y: 20 });
+
+    const docked = setLocalExtensionDockMode(state, 'meter', 'dock-right');
+    expect(getLocalExtensionSize(docked, 'meter')).toEqual({ width: 500, height: 401 });
+
+    const cleared = setLocalExtensionSize(docked, 'meter', null);
+    expect(getLocalExtensionSize(cleared, 'meter')).toBeUndefined();
+    expect(getLocalExtensionPosition(cleared, 'meter')).toEqual({ x: 10, y: 20 });
+  });
+
+  it('drops invalid sizes and keeps the mode', () => {
+    expect(normalizeLocalExtensionDockLayout({
+      version: 2,
+      extensions: {
+        a: { mode: 'floating', size: { width: 'wide', height: 100 } },
+        b: { mode: 'floating', size: { width: Number.NaN, height: 100 } },
+        c: { mode: 'floating', size: { width: -50, height: 100 } },
+        d: { mode: 'floating', size: 'large' },
+      },
+    }).extensions).toEqual({
+      a: { mode: 'floating' },
+      b: { mode: 'floating' },
+      c: { mode: 'floating' },
+      d: { mode: 'floating' },
+    });
+  });
+
+  it('clamps a size to the usable minimum and the host area', () => {
+    expect(clampLocalExtensionSize({ width: 560, height: 600 }, viewport)).toEqual({ width: 560, height: 600 });
+    expect(clampLocalExtensionSize({ width: 10, height: 10 }, viewport)).toEqual({ width: 320, height: 260 });
+    expect(clampLocalExtensionSize({ width: 5000, height: 5000 }, viewport))
+      .toEqual({ width: 1416, height: 876 });
+    expect(clampLocalExtensionSize({ width: 5000, height: 5000 }, { width: 400, height: 300 }))
+      .toEqual({ width: 376, height: 276 });
+  });
+
+  it('defaults to a roomy first-open size based on the available window', () => {
+    expect(defaultLocalExtensionSize(viewport)).toEqual({ width: 560, height: 600 });
+    expect(defaultLocalExtensionSize({ width: 800, height: 600 })).toEqual({ width: 560, height: 576 });
+    expect(defaultLocalExtensionSize({ width: 400, height: 300 })).toEqual({ width: 376, height: 276 });
+  });
+
+  it('honors a declared preferred size when it fits, clamping it when it does not', () => {
+    expect(defaultLocalExtensionSize(viewport, { width: 700, height: 500 }))
+      .toEqual({ width: 700, height: 500 });
+    expect(defaultLocalExtensionSize(viewport, { width: 5000, height: 5000 }))
+      .toEqual({ width: 1416, height: 876 });
+    expect(defaultLocalExtensionSize(viewport, { width: -10, height: 0 }))
+      .toEqual({ width: 560, height: 600 });
   });
 });
