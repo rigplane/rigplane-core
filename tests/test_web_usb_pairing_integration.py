@@ -27,6 +27,7 @@ from test_usb_pairing_macos import (
     _synthetic_macos,
 )
 from test_usb_pairing_linux import LINUX_ID, LINUX_NAME, LINUX_PORT, _inject_linux
+from test_web_auth_compare_digest import _MemoryWriter
 from test_web_server import (
     _close_ws,
     _http_get,
@@ -55,6 +56,89 @@ from rigplane.ws import WS_OP_BINARY, WS_OP_TEXT
 
 W1_RX_ID = r"MME|SWD\MMDEVAPI\{0.0.1.00000000}.{963D478C-4D8C-412E-A32C-387169AFB3A0}"
 W1_TX_ID = r"MME|SWD\MMDEVAPI\{0.0.0.00000000}.{9082644E-6A88-4638-B416-E1788AAC0FDF}"
+
+# MOR-5389: ``detail.candidates`` describes each listed device with one of
+# these name classes and nothing else — no stable id, no device name, no path.
+_NAME_CLASSES = frozenset(
+    {
+        "usb_audio_codec",
+        "usb_audio",
+        "icom",
+        "yaesu",
+        "kenwood",
+        "c_media",
+        "cmedia",
+        "ftdi",
+        "other",
+    }
+)
+
+# What the driver lists for the W1 radio while the exclusive-preferred mode
+# prefers WASAPI: the radio's codec first, then the virtual cables.
+_W1_WASAPI_LISTED = [
+    {
+        "direction": "render",
+        "hostApi": "Windows WASAPI",
+        "nearRadio": True,
+        "nameClass": "usb_audio_codec",
+    },
+    {
+        "direction": "capture",
+        "hostApi": "Windows WASAPI",
+        "nearRadio": True,
+        "nameClass": "usb_audio_codec",
+    },
+    {
+        "direction": "render",
+        "hostApi": "Windows WASAPI",
+        "nearRadio": False,
+        "nameClass": "other",
+    },
+    {
+        "direction": "render",
+        "hostApi": "Windows WASAPI",
+        "nearRadio": False,
+        "nameClass": "other",
+    },
+    {
+        "direction": "capture",
+        "hostApi": "Windows WASAPI",
+        "nearRadio": False,
+        "nameClass": "other",
+    },
+    {
+        "direction": "capture",
+        "hostApi": "Windows WASAPI",
+        "nearRadio": False,
+        "nameClass": "other",
+    },
+]
+
+
+def _summaries_align(failure):
+    """``detail.candidates`` is the offer reduced to direction, host API,
+    nearness and a name class: the offer's order, and nothing else in it."""
+    offered = failure["candidates"]
+    summaries = failure["detail"]["candidates"]
+    assert [
+        (summary["direction"], summary["hostApi"], summary["nearRadio"])
+        for summary in summaries
+    ] == [
+        (candidate["direction"], candidate["hostApi"], candidate["nearRadio"])
+        for candidate in offered
+    ], summaries
+    assert all(
+        set(summary) == {"direction", "hostApi", "nearRadio", "nameClass"}
+        for summary in summaries
+    ), summaries
+    assert {summary["nameClass"] for summary in summaries} <= _NAME_CLASSES
+    published = json.dumps(failure["detail"])
+    for summary, candidate in zip(summaries, offered, strict=True):
+        if "usb audio codec" in candidate["displayName"].lower():
+            assert summary["nameClass"] == "usb_audio_codec", summary
+        assert candidate["stableId"] not in published
+        assert candidate["displayName"] not in published
+    return True
 
 
 @pytest.mark.parametrize("refusal", ["timeout", "unmatched-names"])
@@ -250,7 +334,9 @@ async def test_w1_owner_browser_audio_start_replays_windows_usb_pairing(
             assert audio_receive["schemaVersion"] == 1
             failure = audio_receive["failure"]
             assert {
-                key: value for key, value in failure.items() if key != "candidates"
+                key: value
+                for key, value in failure.items()
+                if key not in {"candidates", "detail"}
             } == {
                 "stage": "rx_start",
                 "code": "core_rx_start_failed",
@@ -282,6 +368,11 @@ async def test_w1_owner_browser_audio_start_replays_windows_usb_pairing(
                 }
                 for candidate in candidates
             )
+            # MOR-5389: the category hides which rule refused; the detail
+            # names it and summarizes the same offer, a codec still
+            # recognized as one.
+            assert failure["detail"]["reason"] == "codec_identity_mismatch"
+            assert _summaries_align(failure)
             assert any(message["type"] == "error" for message in messages)
             assert radio.audio_session.rx_demand == 0
             assert not (
@@ -605,7 +696,24 @@ async def test_w1_exclusive_preferred_in_use_refusal_reaches_ws_client(
             "code": "core_rx_start_failed",
             "reason": reason,
             **({"holder": holder} if holder else {}),
+            # MOR-5389: an open failure carries no offer, so the OS is asked
+            # what it lists. The radio's codec is there — held, not gone.
+            "detail": {"reason": reason, "candidates": _W1_WASAPI_LISTED},
         }
+        # That list is the on-demand listing of GET /api/v1/audio/candidates,
+        # reduced: no stable id and no device name travels with it.
+        on_demand = await server._audio_broadcaster.audio_candidates()
+        assert on_demand is not None and on_demand["source"] == "usb_topology"
+        assert failure["detail"]["candidates"] == [
+            {
+                "direction": candidate["direction"],
+                "hostApi": candidate["hostApi"],
+                "nearRadio": candidate["nearRadio"],
+                "nameClass": "usb_audio_codec" if candidate["nearRadio"] else "other",
+            }
+            for candidate in on_demand["candidates"]
+        ]
+        assert "candidates" not in failure
         assert radio.audio_session.rx_demand == 0
     finally:
         try:
@@ -838,3 +946,125 @@ async def test_macos_same_named_codec_pair_browser_audio_start_uses_own_records(
                 await server.stop()
             finally:
                 await radio.disconnect()
+
+
+def _ic7300_on_an_absent_port(monkeypatch):
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    return Ic7300SerialRadio(
+        device="COM42",
+        profile=get_radio_profile("IC-7300"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        civ_link=_FakeSerialCivLink(model_id=0x94),
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+
+
+def _ic7610_on_an_absent_port(monkeypatch):
+    from rigplane import IC_7610_ADDR
+
+    backend, _ = _inject_windows(monkeypatch, _w3_padded_session())
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    return Icom7610SerialRadio(
+        device="COM42",
+        profile=get_radio_profile("IC-7610"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        civ_link=_FakeSerialCivLink(model_id=IC_7610_ADDR),
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+
+
+def _ftx1_on_an_absent_port(monkeypatch):
+    backend, _ = _inject_macos(monkeypatch, _macos_session())
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    radio = YaesuCatRadio(device="/dev/cu.usbserial-absent")
+    radio._transport = FakeCatTransport(["ID0840"])
+    return radio
+
+
+async def _retained_failure(radio):
+    """Start RX once, and read the retained ``audioReceive`` failure back."""
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    try:
+        await radio.connect()
+        await server._audio_broadcaster.ensure_relay()
+        writer = _MemoryWriter()
+        await server._handle_http(writer, "GET", "/api/v1/info", {})
+        assert writer.buffer.startswith(b"HTTP/1.1 200 ")
+        failure = json.loads(writer.buffer.split(b"\r\n\r\n", 1)[1])["audioReceive"][
+            "failure"
+        ]
+        assert radio.audio_session.rx_demand == 0
+        return failure
+    finally:
+        try:
+            await server.stop()
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.parametrize(
+    "make_radio,host_api",
+    [
+        (_ic7300_on_an_absent_port, "MME"),
+        (_ic7610_on_an_absent_port, "MME"),
+        (_ftx1_on_an_absent_port, "Core Audio"),
+    ],
+    ids=["ic7300-windows", "ic7610-windows", "ftx1-macos"],
+)
+async def test_absent_serial_port_refusal_carries_its_reason_on_every_radio(
+    monkeypatch, make_radio, host_api
+):
+    """MOR-5389 seam test: three radios, one shared path, no per-radio branch.
+
+    Each radio sits on a serial port the recorded topology does not know.
+    The backend, driver, pairing rule, broadcaster and ``/api/v1/info`` stay
+    real; the OS and the radio's control link are faked.
+    ``audioReceive.failure.reason`` is the same coarse
+    ``usb_topology_unavailable`` on all three — what telemetry saw, with
+    nothing behind it. Fails on the old code: ``detail`` did not exist.
+    """
+    failure = await _retained_failure(make_radio(monkeypatch))
+    assert failure["reason"] == "usb_topology_unavailable"
+    assert failure["detail"]["reason"] == "serial_not_found"
+    assert _summaries_align(failure)
+    summaries = failure["detail"]["candidates"]
+    assert {summary["direction"] for summary in summaries} == {"capture", "render"}
+    # One host API's list, and nothing ranked near a radio that was not found.
+    assert {summary["hostApi"] for summary in summaries} == {host_api}
+    assert not any(summary["nearRadio"] for summary in summaries)
+
+
+async def test_unknown_device_override_names_itself_and_lists_what_is_left(
+    monkeypatch,
+):
+    """MOR-5389 seam test: the saved RX choice names a device that is gone.
+
+    The real IC-7300 backend, driver, pairing rule and broadcaster; the OS
+    and the CI-V link are faked. This refusal is the ``other`` a support
+    event could not split before: it now says the choice is unknown, and
+    lists what the OS still offers for the radio. Fails on the old code:
+    ``detail`` was absent.
+    """
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    radio = Ic7300SerialRadio(
+        device="COM3",
+        profile=get_radio_profile("IC-7300"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        rx_device="MME|name:Gone",
+        civ_link=_FakeSerialCivLink(model_id=0x94),
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+    failure = await _retained_failure(radio)
+    assert failure["reason"] == "other"
+    assert failure["detail"]["reason"] == "override_not_found"
+    # Nothing was offered for explicit choice; the listing is the detail's.
+    assert "candidates" not in failure
+    summaries = failure["detail"]["candidates"]
+    assert {(summary["direction"], summary["nearRadio"]) for summary in summaries} >= {
+        ("capture", True),
+        ("render", True),
+    }
+    published = json.dumps(failure["detail"])
+    assert "USB Audio CODEC" not in published
