@@ -8,7 +8,6 @@ import math
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import get_args
-from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -36,7 +35,7 @@ from rigplane.core.exceptions import StaleBeforeWireError
 from rigplane.core.radio_protocol import AudioRetryCapable
 from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
 from rigplane.core.types import CivFrame
-from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, TxStateReading
+from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime.controller_authority import ControllerTicket
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
@@ -1369,14 +1368,6 @@ async def test_ptt_does_not_wait_for_blocked_audio_ensure(
 
     monkeypatch.setattr(radio, "_ensure_audio_transport", blocked_ensure)
     monkeypatch.setattr(radio, "_send_civ_raw", send)
-    # MOR-5293: a release counts only on a verified RX readback. The wire
-    # above answers every write with FB and never the TX-state read, so the
-    # release would stay uncertain; answer that read as verified RX.
-    monkeypatch.setattr(
-        radio,
-        "read_transmit_state",
-        AsyncMock(return_value=TxStateReading(value=False, verified_readback=True)),
-    )
     monkeypatch.setattr(radio._civ_runtime, "write_managed_ptt", legacy_send)
     authority = ManagedTxAuthority(
         ManagedTxEffectLane(radio, clock=clock),

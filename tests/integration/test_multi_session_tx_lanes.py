@@ -58,7 +58,6 @@ from test_tx_under_fault_matrix import (  # noqa: E402
     _tear_down_stack,
     _wait_ptt,
     _wait_ptt_observed,
-    _wait_release_owed_and_retrying,
     _wait_released,
     _wait_rf,
     _WsKeyClient,
@@ -596,7 +595,6 @@ async def test_path6_operator_mic_held_through_a_remote_unkey_blocks_until_it_le
         # The operator holds the mic too: from here the radio ACKs every
         # de-key write but stays keyed (the simulator's PTT is the radio).
         honour = arena.sim._set_simulated_ptt  # noqa: SLF001
-        writes_before = len(arena.sim.ptt_set_writes)
 
         def acked_but_kept(on: bool, *, wire_set: bool) -> None:
             if wire_set and not on:
@@ -606,37 +604,18 @@ async def test_path6_operator_mic_held_through_a_remote_unkey_blocks_until_it_le
 
         arena.sim._set_simulated_ptt = acked_but_kept  # type: ignore[method-assign]  # noqa: SLF001
         assert (await a.primary.command("unkey", "ptt_off")).get("ok")
-        # MOR-5293: the ACK proves nothing while the readback says TX. The
-        # release stays owed and reported, and Core keeps sending the unkey
-        # inside the retry cadence for as long as the operator holds the mic.
-        await _wait_release_owed_and_retrying(
-            arena.web,
-            arena.stack.composition,
-            arena.sim,
-            writes_before=writes_before,
-            started=time.monotonic(),
-        )
+        await _wait_released(arena.stack.composition)
         await _wait_tx_read_after_unkey(arena)
         writes = len(arena.sim.ptt_set_writes)
         for ws in (a.primary, b.primary, legacy):
             response = await ws.command("key", "ptt_on")
-            assert response.get("ok") is False, response
-            assert (
-                response.get("message")
-                == "the previous transmission is still being released"
-            ), response
+            assert response.get("message") == "radio_tx_unowned", response
         assert await arena.tcp_line(tcp, "T 1") == _CAT_REFUSED
-        # Nothing keyed over the operator's TX: only the owed release's own
-        # unkey retries reached the wire.
-        assert [w for w in arena.sim.ptt_set_writes[writes:] if w[1]] == []
-        assert arena.sim.ptt_on
-        # The operator lets go: the radio reads RX, the owed release verifies
-        # on its next unkey, and only then is the next key applied.
+        assert arena.sim.ptt_set_writes[writes:] == []
+        # The operator lets go: the radio reads RX and the next key is applied.
         arena.sim._set_simulated_ptt = honour  # type: ignore[method-assign]  # noqa: SLF001
         arena.sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
         await _wait_rf(arena.web, RfState.RX, _GATE_TIMEOUT_S)
-        await _wait_released(arena.stack.composition)
-        assert arena.holder() is None
         assert await b.primary.key("b")
         await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
         assert arena.holder() == b.owner

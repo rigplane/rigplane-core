@@ -109,10 +109,6 @@ class _QuietAbortCivLink(_FakeSerialCivLink):
     delivers first. Leaving ``17 FF`` (stop CW) and ``1C 01 00`` (tuner
     off) unanswered lets the unkey settle deterministically on its own
     answer while every write is still recorded on the wire sink.
-
-    MOR-5293: the release counts only on a verified RX readback, so the
-    link also answers the ``1C 00`` TX-state read that follows the unkey,
-    with RX, the way a radio would.
     """
 
     _UNANSWERED = frozenset({b"\x17\xff", b"\x1c\x01\x00"})
@@ -134,7 +130,7 @@ class _QuietAbortCivLink(_FakeSerialCivLink):
 async def _icom_lifecycle_exit(
     tmp_path: Path, route: str, observed: int | None
 ) -> tuple[Icom7610SerialRadio, list[bytes], StateStore]:
-    link = _QuietAbortCivLink(ptt_state_answer=0x00)
+    link = _QuietAbortCivLink()
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
     await radio.connect()
