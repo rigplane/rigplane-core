@@ -53,6 +53,9 @@ const allowed = Object.freeze({
   tx: Object.freeze({ phase: 'idle', radioTx: 'off', txRisk: 'none', fault: null }) as Parameters<typeof keyBlockedReasons>[1],
 });
 
+// MOR-5396: the band table is no longer a TUNE blocker. `denied` and
+// `unknown` permits used to be rows here; they moved to `permitCases` below,
+// where the TUNE key must fire.
 const blockedCases: readonly Readonly<{
   name: string;
   expected: KeyBlockedReason;
@@ -60,8 +63,6 @@ const blockedCases: readonly Readonly<{
   tx: Parameters<typeof keyBlockedReasons>[1];
 }>[] = [
   { name: 'unknown target', expected: 'tx-target-unknown', view: { ...allowed.view, txTarget: { status: 'unknown' } } as typeof allowed.view, tx: allowed.tx },
-  { name: 'denied permit', expected: 'tx-permit-denied', view: { ...allowed.view, txPermit: { status: 'denied' } } as typeof allowed.view, tx: allowed.tx },
-  { name: 'unknown permit', expected: 'tx-permit-unknown', view: { ...allowed.view, txPermit: { status: 'unknown' } } as typeof allowed.view, tx: allowed.tx },
   { name: 'fault', expected: 'tx-fault', view: allowed.view, tx: { ...allowed.tx, fault: 'fault' } as typeof allowed.tx },
   { name: 'non-idle phase', expected: 'tx-busy', view: allowed.view, tx: { ...allowed.tx, phase: 'key-confirm-pending' } as typeof allowed.tx },
   // MOR-1906: RF doubt is not a lease. Both rows still block the TUNE carrier
@@ -163,6 +164,25 @@ describe('VfoControlPanel authority boundary', () => {
     button('TUNE').click();
     expect(bindings.read).toHaveBeenCalledOnce();
     expect(bindings.tx.onAtuTune).not.toHaveBeenCalled();
+  });
+
+  /* MOR-5396 (owner, 2026-12-07: the app does not limit transmit, only the
+   * radio does). A band table that does not cover the TX frequency is
+   * information and must not refuse the ATU TUNE carrier: both former permit
+   * rows now emit exactly one TUNE callback on an idle radio. Pinned through
+   * the real key, so a handler that re-grew a permit check dies here — and
+   * `keyBlockedReasons` returning [] rules out any OTHER silent refusal. */
+  it.each([
+    ['denied', { status: 'denied' }],
+    ['unknown', { status: 'unknown' }],
+  ] as const)('emits exactly one TUNE callback under a %s permit (MOR-5396)', (_name, txPermit) => {
+    const view = { ...allowed.view, txPermit } as typeof allowed.view;
+    mountPanel();
+    expect(keyBlockedReasons(view, allowed.tx)).toEqual([]);
+    bindings.read.mockReturnValue({ view, tx: allowed.tx });
+    button('TUNE').click();
+    expect(bindings.read).toHaveBeenCalledOnce();
+    expect(bindings.tx.onAtuTune).toHaveBeenCalledOnce();
   });
 
   /* MOR-2729 — the LCD break-in key cycles exactly the profile's published

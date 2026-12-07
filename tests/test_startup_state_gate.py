@@ -680,9 +680,12 @@ async def test_civ_startup_binds_only_after_the_predicate_is_satisfied() -> None
         patch("rigplane.web.web_startup.RadioPoller", return_value=fake_poller),
     ):
         start = asyncio.create_task(server.start())
-        await asyncio.sleep(0.05)
+        await await_until(
+            lambda: scheduler.prime_limits,
+            timeout=30.0,
+            description="startup sweep to prime",
+        )
         assert binds == [], "listener bound before the predicate was satisfied"
-        assert scheduler.prime_limits, "startup sweep never primed"
 
         server.command_state_store.apply(_observation(FREQ, 14_074_000, at=1.0))
         await start
