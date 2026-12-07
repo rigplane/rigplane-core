@@ -2241,45 +2241,29 @@ class CivRuntime:
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
         stale = generation != self._host._civ_epoch
-        # A directed 1C 00 frame the tracker claims as the echo of a sent
-        # write (MOR-5467) is that write's answer, not a TX-state read's:
-        # the echo and a read answer carry the same bytes, so the request
-        # ledger tells them apart -- a sent write waiter whose identity the
-        # frame matches exactly, with no sent read waiter or read sink it
-        # also matches (a pending read wins in the tracker, so its answer
-        # is never taken for an echo). The echo claims its write below and
-        # must not pay or orphan the PTT ledger: counted as an orphan it
-        # quarantined the ledger, the release readback then refused to
-        # start as not-quiescent, and the verifier never got its own read.
-        # A frame no write claims keeps the orphan rule, so a late or lost
-        # read's answer still cannot be mistaken for a later read's.
-        is_write_echo = (
-            not stale
-            and is_directed_ptt_reply(frame, self._host._radio_addr)
-            and self._host._civ_request_tracker.is_write_echo(
-                frame, generation=generation
+        ptt_reply = is_directed_ptt_reply(frame, self._host._radio_addr)
+
+        def log_ptt_orphan() -> None:
+            # Nobody owes this reply. Its quarantine closes the ledger for
+            # PTT_REPLY_QUIESCENCE_S and refuses a release readback as
+            # ``not-quiescent`` meanwhile, so its cause is logged: one line,
+            # the reply's key only, no frame content.
+            logger.info(
+                "civ.ptt_reply.orphan key=%s stale_generation=%s",
+                request_key_from_frame(frame),
+                stale,
             )
-        )
-        if is_directed_ptt_reply(frame, self._host._radio_addr) and not is_write_echo:
-            # Owed-reply accounting is generation-independent in that a late
-            # answer of a dropped session reaches the ledger too, but only
-            # as an orphan: it is owed nothing there since that session's
-            # boundary (MOR-5293), so it is classified before it can pay an
-            # entry of this session. Liveness below is not generation-
-            # independent.
-            if stale:
-                self._ptt_reply_ledger.note_orphan()
-            if stale or self._ptt_reply_ledger.note_reply(frame) is None:
-                # Nobody owes this reply. Its quarantine closes the ledger for
-                # PTT_REPLY_QUIESCENCE_S and refuses a release readback as
-                # ``not-quiescent`` meanwhile, so its cause is logged: one
-                # line, the reply's key only, no frame content.
-                logger.info(
-                    "civ.ptt_reply.orphan key=%s stale_generation=%s",
-                    request_key_from_frame(frame),
-                    stale,
-                )
+
         if stale:
+            if ptt_reply:
+                # Owed-reply accounting is generation-independent in that a
+                # late answer of a dropped session reaches the ledger too, but
+                # only as an orphan: it is owed nothing there since that
+                # session's boundary (MOR-5293), so it is classified before it
+                # can pay an entry of this session. Liveness below is not
+                # generation-independent.
+                self._ptt_reply_ledger.note_orphan()
+                log_ptt_orphan()
             return
         if frame.from_addr != self._host._radio_addr:
             return
@@ -2329,11 +2313,29 @@ class CivRuntime:
             answer_window=self._host._civ_get_timeout
         )
         transport = self._host._civ_transport
-        if not is_ack_or_nak and self._host._civ_request_tracker.resolve_write_echo(
-            frame,
-            generation=generation,
-            ordered_ingress=transport is not None and transport.ordered_ingress is True,
+        # MOR-5467: a write echo and a TX-state read answer carry the same
+        # bytes. A read the ledger still owes is paid first, and its answer
+        # never claims a write as an echo. Only a reply nobody owes may; it
+        # is then exempt from the orphan rule only when the tracker actually
+        # claimed it and no expired debt's late answer can still arrive.
+        owed = ptt_reply and self._ptt_reply_ledger.pay_owed(frame) is not None
+        write_echo = (
+            not is_ack_or_nak
+            and not owed
+            and self._host._civ_request_tracker.resolve_write_echo(
+                frame,
+                generation=generation,
+                ordered_ingress=transport is not None
+                and transport.ordered_ingress is True,
+            )
+        )
+        if (
+            ptt_reply
+            and not owed
+            and self._ptt_reply_ledger.note_unowed_reply(write_echo=write_echo)
         ):
+            log_ptt_orphan()
+        if write_echo:
             logger.debug(
                 "civ-rx: write confirmed by echo cmd=0x%02X sub=0x%02X",
                 frame.command,

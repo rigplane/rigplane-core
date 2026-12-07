@@ -142,14 +142,14 @@ async def test_serial_reply_during_drain(radio_cls, model, monkeypatch):
         await radio.connect()
         assert radio.connected
         ledger = radio._civ_runtime._ptt_reply_ledger
-        note_reply = ledger.note_reply
+        pay_owed = ledger.pay_owed
 
         def account_reply(frame):
-            entry = note_reply(frame)
+            entry = pay_owed(frame)
             received.set()
             return entry
 
-        monkeypatch.setattr(ledger, "note_reply", account_reply)
+        monkeypatch.setattr(ledger, "pay_owed", account_reply)
         release.clear()
         task = asyncio.create_task(radio.read_transmit_state())
         await asyncio.wait_for(entered.wait(), 1)
@@ -717,6 +717,81 @@ async def test_echoing_release_with_a_tx_read_answer_stays_unconfirmed(
     assert await _release(radio) is ActuationResult.UNCERTAIN
     assert wire.sent() == [wire.unkey, wire.query]
     assert radio._civ_runtime._ptt_reply_ledger.orphan_count == 0
+
+
+def test_a_write_echo_is_an_orphan_while_a_lapsed_answer_can_arrive():
+    """MOR-5467: an expired or dropped debt's answer can still arrive and
+    carries the write echo's bytes, so one echo after it stays an orphan."""
+    now = [0.0]
+    ledger = PttReplyLedger(clock=lambda: now[0], answer_window=2)
+    assert ledger.note_unowed_reply(write_echo=True) is False
+    assert ledger.orphan_count == 0 and ledger.eligible()
+    ledger.note_written(ledger.note_dispatch(_request()))
+    now[0] = 4.001
+    assert ledger.pay_owed(_reply()) is None
+    assert ledger.note_unowed_reply(write_echo=True) is True
+    assert ledger.orphan_count == 1 and not ledger.eligible()
+    assert ledger.note_unowed_reply(write_echo=True) is False
+    ledger.note_written(ledger.note_dispatch(_request()))
+    ledger.note_session_boundary()
+    assert ledger.note_unowed_reply(write_echo=True) is True
+    assert ledger.note_unowed_reply(write_echo=True) is False
+    assert ledger.orphan_count == 2
+
+
+async def test_an_expired_reads_late_answer_is_not_taken_for_the_unkey_echo(
+    radio, monkeypatch
+):
+    """MOR-5467 review: a TX-state read's debt expired, then its RX answer
+    arrives while the unkey waits. It may be the unkey's echo or that late
+    answer; if it were the answer, the real echo would arrive during the
+    readback and pay it although the radio never answered the read. The
+    frame stays an orphan, so the readback is refused and the release is
+    unconfirmed. Once that quarantine passes, the echoing radio confirms."""
+    runtime = radio._civ_runtime
+    now = [0.0]
+    runtime._ptt_ledger = ledger = PttReplyLedger(
+        clock=lambda: now[0], answer_window=radio._civ_get_timeout
+    )
+    ledger.note_written(ledger.note_dispatch(_request()))
+    now[0] = ledger.lifetime + 0.001
+    wire = _ScriptedWire(radio, monkeypatch)
+    # The late answer reaches us while the unkey waits; the unkey's own
+    # echo, byte-identical, only while the readback would be pending.
+    wire.answers[wire.unkey] = [wire.rx]
+    wire.answers[wire.query] = [wire.rx]
+    runtime.start_pump()
+    assert await _release(radio) is ActuationResult.UNCERTAIN
+    assert wire.sent() == [wire.unkey]
+    assert ledger.orphan_count == 1 and not ledger.eligible()
+    # Past the quarantine, with nothing late left to arrive.
+    now[0] += ledger.lifetime
+    wire.answers[wire.query] = [wire.rx]
+    assert await _release(radio) is ActuationResult.ACCEPTED
+    assert wire.sent() == [wire.unkey, wire.unkey, wire.query]
+    assert ledger.orphan_count == 1 and ledger.eligible()
+
+
+@pytest.mark.parametrize("echoing", [True, False], ids=["echoing", "non-echoing"])
+async def test_an_owed_reads_late_answer_pays_its_debt_not_the_unkey(
+    radio, monkeypatch, echoing
+):
+    """MOR-5467 review: a TX-state read is still owed (its waiter is gone)
+    when its RX answer arrives during the unkey. The answer pays that debt
+    and never claims the unkey as its echo, so the readback goes out and
+    confirms on the radio's own answer, echoing radio or not."""
+    runtime = radio._civ_runtime
+    ledger = runtime._ptt_reply_ledger
+    owed = ledger.note_dispatch(_request())
+    ledger.note_written(owed)
+    wire = _ScriptedWire(radio, monkeypatch)
+    wire.answers[wire.unkey] = [wire.rx, wire.rx if echoing else wire.fb]
+    wire.answers[wire.query] = [wire.rx]
+    runtime.start_pump()
+    assert await _release(radio) is ActuationResult.ACCEPTED
+    assert wire.sent() == [wire.unkey, wire.query]
+    assert owed.answered_by == _reply()
+    assert ledger.orphan_count == 0 and ledger.eligible()
 
 
 @pytest.mark.parametrize(

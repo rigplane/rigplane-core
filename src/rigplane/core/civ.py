@@ -68,14 +68,18 @@ class PttReplyLedger:
         self._owed: deque[OwedReplyEntry] = deque()
         self._orphan_count = 0
         self._quarantine_until = 0.0
+        # Debts that expired unpaid: their answers can still arrive (MOR-5467).
+        self._lapsed = 0
 
     def _expire(self, now: float) -> None:
-        self._owed = deque(
+        kept = deque(
             entry
             for entry in self._owed
             if entry.dispatched_at is None
             or now <= entry.dispatched_at + self._lifetime
         )
+        self._lapsed += len(self._owed) - len(kept)
+        self._owed = kept
 
     def note_dispatch(self, frame: CivFrame) -> OwedReplyEntry | None:
         now = self._clock()
@@ -95,15 +99,36 @@ class PttReplyLedger:
 
     def note_reply(self, frame: CivFrame) -> OwedReplyEntry | None:
         """Account for a reply already classified by the runtime's D1 gate."""
-        now = self._clock()
-        self._expire(now)
+        entry = self.pay_owed(frame)
+        if entry is None:
+            self.note_unowed_reply(write_echo=False)
+        return entry
+
+    def pay_owed(self, frame: CivFrame) -> OwedReplyEntry | None:
+        """Pay the oldest owed read with *frame*; None when nothing is owed."""
+        self._expire(self._clock())
         # A reply can arrive while the sender is still awaiting serial drain.
         entry = self._owed.popleft() if self._owed else None
         if entry is not None:
             entry.answered_by = frame
-            return entry
+        return entry
+
+    def note_unowed_reply(self, *, write_echo: bool) -> bool:
+        """Account for a reply :meth:`pay_owed` found nobody owed.
+
+        It is an orphan (returns True) unless the request tracker claimed it
+        as the echo of a sent write and no expired debt's late answer can
+        still arrive (MOR-5467). A write echo and a read answer carry the
+        same bytes: while such an answer can arrive, the frame may be it,
+        and the radio's real echo could then pay the next read. Kept an
+        orphan, it quarantines, and that read is refused instead.
+        """
+        now = self._clock()
+        self._expire(now)
+        if write_echo and not self._lapsed:
+            return False
         self._note_orphan(now)
-        return None
+        return True
 
     def note_orphan(self) -> None:
         """Account for a directed reply nobody owes, before it can pay any entry.
@@ -118,6 +143,8 @@ class PttReplyLedger:
 
     def _note_orphan(self, now: float) -> None:
         self._orphan_count += 1
+        # Most likely the late answer of an expired or dropped debt.
+        self._lapsed = max(0, self._lapsed - 1)
         # An orphan only ever closes the ledger further. A shorter deadline
         # would reopen it before a debt the session boundary dropped has
         # expired, and a release readback would start early (MOR-5293).
@@ -142,6 +169,7 @@ class PttReplyLedger:
             self._quarantine_until = max(
                 self._quarantine_until, written + self._lifetime
             )
+        self._lapsed += len(self._owed)
         self._owed.clear()
 
     def eligible(self) -> bool:
@@ -871,38 +899,19 @@ class CivRequestTracker:
         an echo and this returns False. An echo names its write: it is
         settled through ``_claim`` like any directed answer (MOR-4384).
         """
-        winner = self._write_echo_winner(frame, generation=generation)
-        if winner is None:
-            return False
-        ack = CivFrame(to_addr=frame.to_addr, from_addr=frame.from_addr, command=0xFB)
-        return self._claim(
-            winner, CivEvent(type=CivEventType.ACK, frame=ack), ordered_ingress
-        )
-
-    def is_write_echo(self, frame: CivFrame, *, generation: int | None = None) -> bool:
-        """Whether :meth:`resolve_write_echo` would claim *frame* as an echo.
-
-        Non-mutating peek with the same decision, for callers that must
-        classify the frame before they may let it claim its write.
-        """
-        return self._write_echo_winner(frame, generation=generation) is not None
-
-    def _write_echo_winner(
-        self, frame: CivFrame, *, generation: int | None = None
-    ) -> _AckWaiter | None:
         if generation is not None and generation != self._generation:
-            return None
+            return False
         if frame.command in (0xFB, 0xFA):
-            return None
+            return False
         if frame.to_addr == _BROADCAST_ADDR:
-            return None
+            return False
         for pending in self._response_waiters:
             if (
                 pending.generation == self._generation
                 and pending.sent_monotonic is not None
                 and self._matches(pending.key, frame)
             ):
-                return None
+                return False
         for waiter in self._ack_waiters:
             if (
                 waiter.generation == self._generation
@@ -910,8 +919,8 @@ class CivRequestTracker:
                 and waiter.response_key is not None
                 and self._matches(waiter.response_key, frame)
             ):
-                return None
-        return self._oldest_sent(
+                return False
+        winner = self._oldest_sent(
             w
             for w in self._ack_waiters
             if w.generation == self._generation
@@ -921,6 +930,12 @@ class CivRequestTracker:
             and frame.sub == identity.sub
             and frame.receiver == identity.receiver
             and frame.data == identity.data_prefix
+        )
+        if winner is None:
+            return False
+        ack = CivFrame(to_addr=frame.to_addr, from_addr=frame.from_addr, command=0xFB)
+        return self._claim(
+            winner, CivEvent(type=CivEventType.ACK, frame=ack), ordered_ingress
         )
 
     def fail_all(self, exc: Exception) -> None:
