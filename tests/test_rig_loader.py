@@ -1335,6 +1335,50 @@ class TestTxBandsCoverRegionalAllocations:
                     f"the TX row [{start}, {end}] (MOR-5396)"
                 )
 
+    def test_every_tx_capable_profile_declares_tx_bands(self):
+        """MOR-5396: a profile with the ``tx`` capability publishes a
+        non-empty ``txBands`` table (at least one non-``rx_only`` band row).
+
+        ``tx`` in ``profile.capabilities`` is the loader's own transmit
+        signal (the same fact the UI and the web handler gate on). A
+        TX-capable profile with no TX row would advertise transmit
+        permission nowhere while claiming to transmit.
+        """
+        checked = 0
+        for toml_path in sorted(
+            p for p in RIGS_DIR.glob("*.toml") if not p.name.startswith("_")
+        ):
+            profile = load_rig(toml_path).to_profile()
+            if "tx" not in profile.capabilities:
+                continue
+            assert self._tx_bands(profile), (
+                f"{toml_path.name}: declares the tx capability but no "
+                "non-rx_only band row, so the txBands table is empty (MOR-5396)"
+            )
+            checked += 1
+        assert checked >= 1, "no TX-capable profile found; the loop is vacuous"
+
+    _SIXTY_METRE_ROWS_ADDED = ("g7250.toml", "tx500.toml", "x6100.toml", "x6200.toml")
+
+    def test_sixty_metre_rows_added_by_mor5396_are_present(self):
+        """MOR-5396: the 60 m rows this PR added stay declared.
+
+        The coverage test above skips bands a profile has no TX row for,
+        so deleting one of these rows stays green there; this pin fails
+        instead. Each row must also keep covering every required 60 m
+        point, so narrowing one below a legal frequency fails too.
+        """
+        points = self._REQUIRED_POINTS["60m"]
+        for name in self._SIXTY_METRE_ROWS_ADDED:
+            bands = self._tx_bands(load_rig(RIGS_DIR / name).to_profile())
+            assert "60m" in bands, f"{name}: the MOR-5396 60 m TX row is missing"
+            start, end = bands["60m"]
+            for freq_hz in points:
+                assert start <= freq_hz <= end, (
+                    f"{name} 60m: {freq_hz} Hz reads outside "
+                    f"the TX row [{start}, {end}] (MOR-5396)"
+                )
+
 
 class TestTxPolicy:
     """[tx_policy] parsing and validation (MOR-1912, ADR row 3a).
