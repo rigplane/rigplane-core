@@ -861,6 +861,18 @@ _TX_STARTS = (
     ("set_break_in", {"mode": 1}),  # MOR-3537: break-in arms CW keying
 )
 
+# What each TX start is refused with while the previous release is still
+# owed (MOR-5293): the authority holds RX and owes the release, so nothing
+# keys over a radio that has not verified RX. PTT names the reason in words;
+# the other starts carry the refusal code.
+_RELEASING_REFUSALS = {
+    "ptt_on": "the previous transmission is still being released",
+    "send_cw_text": "release_in_progress",
+    "set_vox": "release_in_progress",
+    "set_tuner_status": "release_in_progress",
+    "set_break_in": "release_in_progress",
+}
+
 # One browser PCM16 TX frame: the web audio wire header and 480 samples.
 _PCM_TX_FRAME = (
     bytes([MSG_TYPE_AUDIO_TX, AUDIO_CODEC_PCM16])
@@ -1050,6 +1062,51 @@ async def _wait_released(composition: ManagedTxComposition) -> None:
         await asyncio.sleep(0.1)
 
 
+async def _wait_release_owed_and_retrying(
+    web: WebServer,
+    composition: ManagedTxComposition,
+    sim: MockIcomRadio,
+    *,
+    writes_before: int,
+    started: float,
+) -> None:
+    """The radio ACKs the unkey but stays keyed (MOR-5293 rule).
+
+    An ACK the radio does not act on confirms nothing. While the readback
+    says TX: the release stays owed and its unconfirmed outcome is reported
+    (the authority's ``last_error`` and the published managed-TX document),
+    and Core keeps sending the unkey inside the retry cadence — the one
+    written after ``writes_before`` plus at least two retries.
+    """
+    due = started + 2 * RETRY_DELAY_S + ATTEMPT_TIMEOUT_S
+    while True:
+        state = (await composition.authority.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.RX, state
+        assert state.release_required, (
+            f"release accepted while the radio reads TX: {state}"
+        )
+        # Reported once an attempt has settled; while one is still in flight
+        # there is no outcome to report yet.
+        assert state.pending_effect is not None or state.last_error is not None, (
+            f"unconfirmed release not reported: {state}"
+        )
+        assert sim.ptt_on, "the radio let go; this scenario needs it keyed"
+        unkeys = [write for write in sim.ptt_set_writes[writes_before:] if not write[1]]
+        if len(unkeys) >= 3:
+            break
+        assert time.monotonic() < due, (
+            f"unkey retries stopped while the radio stayed keyed: {unkeys}"
+        )
+        await asyncio.sleep(0.05)
+    state = (await composition.authority.snapshot()).state
+    assert state.last_error is not None, f"unconfirmed release not reported: {state}"
+    status, document = await _http_json(web.port, "GET", "/api/v1/managed-transmit")
+    assert status == 200, document
+    managed = document["managedTransmit"]
+    assert managed["releaseRequired"] is True, document
+    assert managed["lastError"], document
+
+
 async def test_a_tx_no_owner_keyed_is_never_keyed_over_and_force_off_unkeys_it(
     tmp_path: Path,
 ) -> None:
@@ -1137,7 +1194,7 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
     )
     clients: list[_WsKeyClient] = []
     try:
-        sim, web = stack.sim, stack.web
+        sim, web, composition = stack.sim, stack.web, stack.composition
         port = web.port
         # A frozen controller clock: the session never expires mid-test.
         web._controller._clock = _FrozenClock()  # noqa: SLF001
@@ -1154,6 +1211,7 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
 
         # From here the radio ACKs every de-key write but stays keyed.
         honour = sim._set_simulated_ptt  # noqa: SLF001
+        writes_before = len(sim.ptt_set_writes)
 
         def acked_but_kept(on: bool, *, wire_set: bool) -> None:
             if wire_set and not on:
@@ -1163,17 +1221,22 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
 
         sim._set_simulated_ptt = acked_but_kept  # type: ignore[method-assign]  # noqa: SLF001
         assert (await session.command("unkey", "ptt_off")).get("ok")
-        await _wait_released(stack.composition)
-        released_at = time.monotonic()
+        unkeyed_at = time.monotonic()
+        # MOR-5293: the ACK proves nothing while the readback says TX. The
+        # release stays owed and reported, and Core keeps sending the unkey
+        # inside the retry cadence for as long as the radio stays keyed.
+        await _wait_release_owed_and_retrying(
+            web, composition, sim, writes_before=writes_before, started=unkeyed_at
+        )
         # The next poll reads TX with no RX since Core's unkey: Core's own TX,
         # not foreign. Nothing keys over it.
         ptt = FieldPath.global_("tx_state", "ptt")
-        end = released_at + _GATE_TIMEOUT_S
+        end = unkeyed_at + _GATE_TIMEOUT_S
         while True:
             snapshot = web.command_state_store.snapshot()
             if (
                 resolve_rf_state(snapshot) is RfState.TX
-                and snapshot.field(ptt).last_observed_monotonic > released_at
+                and snapshot.field(ptt).last_observed_monotonic > unkeyed_at
             ):
                 break
             assert time.monotonic() < end, "no poll after the unkey read TX"
@@ -1181,11 +1244,11 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
         for name, params in (("ptt_on", {}), *_TX_STARTS):
             response = await session.command(f"kept-{name}", name, params)
             assert response.get("ok") is False, response
-            assert response.get("message") == "radio_tx_unowned", response
+            assert response.get("message") == _RELEASING_REFUSALS[name], response
         assert sim.ptt_on
 
         # The radio honours de-keys again; force_off is not blocked by any of
-        # those refusals and sends the unkey.
+        # those refusals and sends the unkey, and the owed release verifies.
         sim._set_simulated_ptt = honour  # type: ignore[method-assign]  # noqa: SLF001
         writes = len(sim.ptt_set_writes)
         path = "/api/v1/managed-transmit/command"
@@ -1193,6 +1256,8 @@ async def test_core_tx_the_radio_kept_after_an_acked_unkey_still_gets_unkeyed(
         assert off[0] == 202, off
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
         assert sim.ptt_set_writes[writes][1] is False
+        await _wait_released(composition)
+        assert not sim.ptt_on
     finally:
         for ws in clients:
             with contextlib.suppress(Exception):

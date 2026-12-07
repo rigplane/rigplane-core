@@ -457,6 +457,10 @@ async def test_pump_replay_cache(radio, monkeypatch, variant):
 
 @pytest.mark.parametrize("stale", [False, True])
 async def test_reconnect_retains_debt_and_stale_generation_accounting(radio, stale):
+    # The ledger alone: the epoch attribute and the tracker generation are
+    # moved by hand here, below the runtime's own session boundary
+    # (``CivRuntime.advance_generation``), which voids the old session's
+    # debts -- see ``test_generation_advance_starts_a_new_ledger_session``.
     runtime = radio._civ_runtime
     a = runtime._ptt_reply_ledger.note_dispatch(_request())
     runtime._ptt_reply_ledger.note_written(a)
@@ -496,6 +500,51 @@ async def test_waiter_completion_charged_to_another_entry(radio):
     assert await earlier is first
     await _inject(radio)
     assert (await reading).failure == "unverifiable-provenance"
+
+
+def test_session_boundary_leaves_the_old_debt_unpaid_and_closed_until_expiry():
+    now = [0.0]
+    ledger = PttReplyLedger(clock=lambda: now[0], answer_window=2)
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    unwritten = ledger.note_dispatch(_request())
+    now[0] = 1.0
+    ledger.note_session_boundary()
+    assert ledger.owed_count == 0 and not ledger.eligible()
+    # Closed no shorter than the dropped debts' own expiry (1.0 + 4.0).
+    now[0] = 4.9
+    assert not ledger.eligible()
+    now[0] = 5.0
+    assert ledger.eligible()
+    # A late answer to the old session's read is an orphan, never a payment.
+    assert ledger.note_reply(_reply()) is None and lost.answered_by is None
+    assert ledger.orphan_count == 1 and not ledger.eligible()
+    assert unwritten.answered_by is None
+
+
+async def test_generation_advance_starts_a_new_ledger_session(radio):
+    """MOR-5293: one read lost with a dropped session must not leave every
+    later reply one read behind (the ledger then never turns quiescent)."""
+    runtime = radio._civ_runtime
+    ledger = runtime._ptt_reply_ledger
+    lost = ledger.note_dispatch(_request())
+    ledger.note_written(lost)
+    runtime._ptt_reply_packets[b"old-session-packet"] = 0.0
+    epoch = radio._civ_epoch
+    runtime.advance_generation("test")
+    assert radio._civ_epoch == epoch + 1
+    assert runtime._ptt_reply_packets == {}
+    assert ledger.owed_count == 0 and not ledger.eligible()
+    await _inject(radio)
+    assert lost.answered_by is None and ledger.orphan_count == 1
+    # The new session's reads pay their own entries.
+    first = ledger.note_dispatch(_request())
+    ledger.note_written(first)
+    assert ledger.note_reply(_reply()) is first
+    second = ledger.note_dispatch(_request())
+    ledger.note_written(second)
+    assert ledger.note_reply(_reply()) is second
+    assert ledger.owed_count == 0
 
 
 @pytest.mark.parametrize("ending", ["written", "cancel", "refuse"])
