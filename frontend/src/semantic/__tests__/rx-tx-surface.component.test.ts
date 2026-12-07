@@ -209,6 +209,11 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
     ['owed', snap({ phase: 'failed', intent: null, radioTx: 'unknown', txRisk: 'uncertain', releaseRequired: true, fault: 'release failed' })],
     ['owed', snap({ phase: 'failed', intent: null, radioTx: 'off', releaseRequired: true, fault: 'release failed' })],
     ['owed', snap({ phase: 'idle', intent: null, radioTx: 'unknown', txRisk: 'uncertain' })],
+    // An owed release whose readback still says TX: UNKEY is still owed,
+    // but the lamp keeps the solid confirmed-TX look (never hollow, never
+    // an idle PTT claim). A held key (intent not RX) stays 'on-air' above.
+    ['owed-on-air', snap({ phase: 'failed', intent: null, radioTx: 'on', txRisk: 'confirmed-on', releaseRequired: true, fault: 'release failed' })],
+    ['owed-on-air', snap({ phase: 'releasing', intent: null, radioTx: 'on', txRisk: 'confirmed-on', releaseRequired: true })],
     // No intent outstanding: the chrome follows rfState() as before.
     ['none', snap({ phase: 'idle', intent: null, radioTx: 'off' })],
     ['none', snap({ phase: 'idle', intent: null, radioTx: 'unknown' })],

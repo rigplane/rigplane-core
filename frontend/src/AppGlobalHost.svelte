@@ -41,7 +41,7 @@
   // unkeying and force-off behave exactly as before.
   let claim = $derived(txClaim(txState));
   let txIndication = $derived(
-    claim === 'on-air' ? 'on' : claim === 'unconfirmed' || claim === 'owed' ? 'uncertain' : null,
+    claim === 'on-air' || claim === 'owed-on-air' ? 'on' : claim === 'unconfirmed' || claim === 'owed' ? 'uncertain' : null,
   );
 
   // MOR-1240: while powered off, the overlay's top edge follows the

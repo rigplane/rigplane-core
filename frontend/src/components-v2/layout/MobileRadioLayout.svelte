@@ -1103,7 +1103,7 @@
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
     {#if txCapable}
-      {#if pttFabClaim === 'owed'}
+      {#if pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
         <!-- MOR-5456 (round 4): the same ONE claim that keeps the
              possible-TX lamp lit — while a release is owed/unconfirmed
              the portrait control offers UNKEY through the existing

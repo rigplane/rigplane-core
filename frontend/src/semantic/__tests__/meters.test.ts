@@ -349,6 +349,9 @@ describe('meters RF state is the server TX projection vocabulary, verbatim (R9)'
     // Readback on: confirmed, exactly where `txClaim` reads `on-air`.
     ['key-confirm-pending', 'momentary', 'on', 'none', 'supported', 'transmitting', 'on-air'],
     ['active', 'latched', 'on', 'confirmed-on', 'unsupported', 'transmitting', 'on-air'],
+    // Owed release, readback still TX: meters stay confirmed, exactly
+    // where `txClaim` reads `owed-on-air` (solid lamp, UNKEY control).
+    ['releasing', null, 'on', 'confirmed-on', 'supported', 'transmitting', 'owed-on-air'],
   ] as const)(
     'a held key reads %s through the adapter for phase=%s intent=%s radioTx=%s txReadback=%s (claim %s)',
     (phase, intent, radioTx, txRisk, txReadback, rf, claim) => {

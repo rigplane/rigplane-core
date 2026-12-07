@@ -104,7 +104,7 @@
   // relevant even before the readback confirms.
   let txLampClaim = $derived(txClaim(txState));
   let managedTxClaimed = $derived(
-    txLampClaim === 'on-air' || txLampClaim === 'unconfirmed' || txLampClaim === 'owed',
+    txLampClaim === 'on-air' || txLampClaim === 'unconfirmed' || txLampClaim === 'owed' || txLampClaim === 'owed-on-air',
   );
 
   // MOR-1409 A14: `panel-props`' honesty-hardened projections default an

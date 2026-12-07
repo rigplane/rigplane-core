@@ -251,12 +251,17 @@ export const txSessionState = (tx: TxAuthoritySnapshot): TxSessionState =>
  *   stays lit on every surface until RX is verified, and the portrait
  *   control offers UNKEY instead of PTT (MOR-5456). This ONE claim drives
  *   both; no surface re-derives the debt.
+ * - `owed-on-air`: the same owed release, but the readback still says TX.
+ *   The portrait control still offers UNKEY (never an idle PTT while the
+ *   transmitter is reported keyed), while the possible-TX lamp keeps the
+ *   solid confirmed-TX look; the hollow `owed` look returns only once the
+ *   readback stops saying TX, and PTT returns once RX is verified.
  * - `none`: no intent outstanding — chrome follows `rfState()` as before.
  *
  * One shared mechanism for every radio and every surface; no per-model
  * branches anywhere.
  */
-export type ManagedTxClaim = 'on-air' | 'keying' | 'unconfirmed' | 'owed' | 'none';
+export type ManagedTxClaim = 'on-air' | 'keying' | 'unconfirmed' | 'owed' | 'owed-on-air' | 'none';
 
 /** Whether managed intent is still held (the key window, fault included). */
 const intentHeld = (tx: TxAuthoritySnapshot): boolean =>
@@ -268,14 +273,27 @@ const intentHeld = (tx: TxAuthoritySnapshot): boolean =>
 const readbackSupported = (tx: TxAuthoritySnapshot): boolean =>
   tx.txReadback !== 'unsupported';
 
+/** Whether a release is still owed (round 4 spellings of the one debt). */
+const releaseOwed = (tx: TxAuthoritySnapshot): boolean =>
+  tx.phase === 'releasing' || tx.releaseRequired === true || tx.txRisk === 'uncertain';
+
+/** Whether the readback says the radio is transmitting. */
+const readbackOn = (tx: TxAuthoritySnapshot): boolean =>
+  tx.radioTx === 'on' || tx.txRisk === 'confirmed-on';
+
 export function txClaim(tx: TxAuthoritySnapshot): ManagedTxClaim {
-  if (tx.radioTx === 'on' || tx.txRisk === 'confirmed-on') return 'on-air';
+  // An owed release outranks the readback for the CONTROL: whatever the
+  // readback says, the portrait offers UNKEY, never an idle PTT while a
+  // release is still owed. A held key (intent not RX) is not owed, so a
+  // normal transmit keeps its normal TX/PTT controls. Round 4: a failed
+  // release projects as phase 'failed' with no intent, which used to fall
+  // through to 'none' and darken the possible-TX lamp that the pre-feature
+  // code kept lit for uncertain risk. The debt is owed until RX is
+  // verified, in every projection spelling of it; while the readback
+  // still says TX the claim keeps the solid confirmed-TX lamp look.
+  if (!intentHeld(tx) && releaseOwed(tx)) return readbackOn(tx) ? 'owed-on-air' : 'owed';
+  if (readbackOn(tx)) return 'on-air';
   if (intentHeld(tx)) return readbackSupported(tx) ? 'keying' : 'unconfirmed';
-  // Round 4: a failed release projects as phase 'failed' with no intent,
-  // which used to fall through to 'none' and darken the possible-TX lamp
-  // that the pre-feature code kept lit for uncertain risk. The debt is
-  // owed until RX is verified, in every projection spelling of it.
-  if (tx.phase === 'releasing' || tx.releaseRequired === true || tx.txRisk === 'uncertain') return 'owed';
   return 'none';
 }
 

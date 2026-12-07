@@ -1836,6 +1836,47 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
+  it('portrait offers UNKEY after a failed release while the readback still says TX', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    expect(unkey.textContent).toContain('UNKEY');
+    expect(unkey.disabled).toBe(false);
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  it('portrait offers UNKEY after a failed release while the readback says RX, until RX is verified', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  it('portrait returns to PTT once RX is verified after an owed release', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).not.toBeNull();
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('.ptt-fab')).not.toBeNull();
+  });
+
+  it('portrait keeps the normal TX controls for a normal held transmit, not UNKEY', () => {
+    tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
+    const t = mountMobile();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    const fab = t.querySelector('.ptt-fab')!;
+    expect(fab).not.toBeNull();
+    expect(fab.textContent).toContain('TX LOCK');
+  });
+
   it('portrait offers UNKEY while the release is in flight (releasing)', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true });
     const t = mountMobile();

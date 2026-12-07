@@ -470,6 +470,14 @@ describe('AppGlobalHost — authoritative TX source', () => {
     unmount(instance);
   });
 
+  it('keeps the solid lamp while a failed release is still owed and the readback says TX', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    expect(txEl()?.getAttribute('data-tx')).toBe('on');
+    expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(false);
+    unmount(instance);
+  });
+
   // MOR-2671: the confirmed lamp stays filled and named by its text alone.
   it('draws the confirmed TX lamp filled, with no unconfirmed accessible name', () => {
     txHarness.emitServerSnapshot({ observedPtt: 'on' });
