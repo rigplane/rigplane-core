@@ -132,6 +132,14 @@ test('MOR-4524 quick v2 observer runs on workflow_run only and publisher skips s
 
 test('MOR-4524 docs-only quick cancels superseded per-PR status runs', () => {
   const workflow = readWorkflow(WORKFLOWS.docsOnlyQuick);
+  assert.match(workflow, /\n {2}pull_request:\n {4}branches: \[main\]/u);
+  assert.doesNotMatch(workflow, /\n {2}pull_request_target:\n/u);
+  const publish = jobBlock(workflow, 'publish-docs-only-quick-status');
+  assert.equal(
+    scalarAfter(publish, 'if'),
+    'github.event.pull_request.head.repo.full_name == github.repository',
+    'fork heads (read-only token) must skip instead of failing the status call',
+  );
   const concurrency = concurrencySection(workflow);
   assert.ok(
     concurrency.includes(DOCS_ONLY_CONCURRENCY_GROUP),

@@ -950,8 +950,15 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             with self.subTest(test_read_negation=path):
                 self.assertEqual(quick.count(f'      - "!{path}"'), 1)
 
-        self.assertIn("pull_request_target:", docs_quick)
-        self.assertNotIn("\n  pull_request:\n", docs_quick)
+        self.assertIn("\n  pull_request:\n", docs_quick)
+        self.assertNotIn("pull_request_target:", docs_quick)
+        # A fork head gets a read-only token, so the status call would
+        # fail: the job skips fork heads instead of ending red.
+        self.assertIn(
+            "if: github.event.pull_request.head.repo.full_name"
+            " == github.repository",
+            docs_quick,
+        )
         self.assertIn("contents: read", docs_quick)
         self.assertIn("ref: baseSha", docs_quick)
         self.assertNotIn("github.workflow_sha", docs_quick)
@@ -1180,7 +1187,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             with self.subTest(workflow=path.name):
                 self.assertIn(release_pr, path.read_text(encoding="utf-8"))
 
-        # The heavy and trusted-token workflows stay main-only. visual.yml is
+        # The heavy workflows stay main-only. visual.yml is
         # a self-hosted ARM64 pixel-diff build job; docs-only-quick.yml
         # publishes the required `quick` context, which no unprotected
         # release branch requires; the two v2 observers are never required
@@ -1188,7 +1195,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # gate needs them to finish on a release PR.
         for path, trigger in (
             (VISUAL_YML, "\n  pull_request:\n"),
-            (DOCS_QUICK_YML, "\n  pull_request_target:\n"),
+            (DOCS_QUICK_YML, "\n  pull_request:\n"),
         ):
             text = path.read_text(encoding="utf-8")
             with self.subTest(workflow=path.name, main_only=True):
