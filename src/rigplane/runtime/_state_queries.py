@@ -306,6 +306,15 @@ def acquisition_query_resolver_for_profile(
                 return from_getter(
                     "get_selected_freq" if slot == "A" else "get_unselected_freq"
                 )
+        # On an absolute link the 0x26 selectors are not the selected/
+        # unselected pair (LIVE G7250 LAN 2026-12-07: 26 01 answers the
+        # selected VFO), so the selected mode is read with 04.
+        if (
+            _absolute_vfo_frequency_readback(profile, transport)
+            and path.name in {"mode", "filter_num"}
+            and slot in {"active", None}
+        ):
+            return from_getter("get_mode")
         if slot in {"A", "B"} or (slot == "unselected" and receiver != 0):
             return None
         selected = receiver == 0 and slot != "unselected"

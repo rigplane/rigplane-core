@@ -459,6 +459,78 @@ async def test_refused_usb_selected_frequency_still_prevents_startup(
         await radio.disconnect()
 
 
+@pytest.mark.asyncio
+async def test_silent_usb_unselected_mode_read_does_not_prevent_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """USB: 25 00, 26 00 and 25 01 answer, 26 01 stays silent.
+
+    The selected pair is published on its own; the unanswered unselected
+    mode must not withhold it from the startup gate.
+    """
+    from rigplane.web import web_startup
+
+    monkeypatch.setattr(web_startup, "_STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS", 0.5)
+    radio, web = await _start_session(
+        monkeypatch, _SyntheticUnansweredFake({(0x26, b"\x01")}, "silence")
+    )
+    try:
+        await asyncio.wait_for(web.start(), 30)
+        state = await _http_state(*_addr(web))
+        assert state["main"]["freqHz"] == 7_138_000
+        assert state["main"]["mode"] == "LSB"
+        assert state["fieldStatus"]["main.freqHz"]["observed"] is True
+        assert state["fieldStatus"]["main.mode"]["observed"] is True
+    finally:
+        await web.stop()
+        await radio.disconnect()
+
+
+class _SyntheticStartsOnBFake(_G7250BenchFake):
+    """SYNTHETIC: the radio starts on VFO B (14.200 USB; A is the bench
+    7.138 LSB), and once the connect-time ``07 00`` is ACKed the named
+    read goes unanswered.
+    """
+
+    def __init__(self, lost: tuple[int, bytes]) -> None:
+        super().__init__()
+        self._lost = lost
+        self._a_acked = False
+        self._selected_slot = 1
+        self._frequency_hz, self._mode = 14_200_000, 0x01
+        self._unselected_frequency_hz, self._unselected_mode = 7_138_000, 0x00
+
+    def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
+        if self._a_acked and (parsed.command, bytes(parsed.data)) == self._lost:
+            return None
+        reply = super()._answer(parsed, connection, frame)
+        if parsed.command == 0x07 and bytes(parsed.data) == b"\x00":
+            self._a_acked = True
+        return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [(0x25, b"\x00"), (0x26, b"\x00")])
+async def test_lost_readback_after_connect_select_does_not_serve_vfo_b(
+    monkeypatch: pytest.MonkeyPatch, lost: tuple[int, bytes]
+) -> None:
+    """USB, start on B: the connect-time selection of A is ACKed, then A's
+    frequency or mode reply is lost. B's readings must not be served as
+    the selected VFO's once A is selected.
+    """
+    fake = _SyntheticStartsOnBFake(lost)
+    radio, web = await _start_session(monkeypatch, fake)
+    try:
+        await asyncio.wait_for(web.start(), 30)
+        assert fake._a_acked  # noqa: SLF001
+        state = await _http_state(*_addr(web))
+        assert state["main"]["freqHz"] in (None, 7_138_000)
+        assert state["main"]["mode"] in (None, "LSB")
+    finally:
+        await web.stop()
+        await radio.disconnect()
+
+
 # ---------------------------------------------------------------------------
 # NB / NR: a 00 reply reads False through the real API (review blocker 2)
 # ---------------------------------------------------------------------------

@@ -221,6 +221,14 @@ def test_g7250_slot_and_unselected_queries_follow_the_transport() -> None:
         assert query is not None
         assert (query.command, query.data) == (0x25, bytes([selector]))
     assert lan(_ACTIVE) is not None and lan(_ACTIVE).command == 0x03
+    # LAN 26 01 answers the selected VFO (LIVE 2026-12-07), so 0x26 is no
+    # selected/unselected pair there: the selected mode is read with 04.
+    lan_mode = lan(FieldPath.active("0", "freq_mode", "mode"))
+    assert lan_mode is not None
+    assert (lan_mode.command, lan_mode.data) == (0x04, b"")
+    serial_mode = serial(FieldPath.active("0", "freq_mode", "mode"))
+    assert serial_mode is not None
+    assert (serial_mode.command, serial_mode.data) == (0x26, b"\x00")
     assert lan(_UNSELECTED_FREQ) is None
     assert lan(_UNSELECTED_MODE) is None
     # Serial: no slot reads; selected is 25 00, unselected is 25 01/26 01.

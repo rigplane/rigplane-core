@@ -4126,6 +4126,12 @@ class RadioPoller:
             ):
                 return
 
+            # MOR-5463: the ACK makes every pre-selection tuning reading
+            # describe the other VFO; drop them so a lost readback leaves
+            # them unread (and re-polled), never served as the new VFO's.
+            self._state_store.reset_relative_vfo_retention(
+                generation=provider_generation
+            )
             self._discard_vfo_identity(receiver)
             selection_confirmed = True
             apply(FieldPath.active_slot(str(receiver)), slot)
@@ -4134,31 +4140,23 @@ class RadioPoller:
 
             if not isinstance(self._radio, RelativeVfoReadbackCapable):
                 raise CommandError("provider lacks relative VFO readback")
-            selected = await self._radio.read_relative_vfo(selected=True)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
-            unselected = await self._radio.read_relative_vfo(selected=False)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
             receiver_id = str(receiver)
-            for state, relative_slot in (
-                (selected, "selected"),
-                (unselected, "unselected"),
-            ):
+            # The selected readback is published before the unselected one is
+            # read, so an unanswered unselected read cannot withhold it.
+            for selected in (True, False):
+                state = await self._radio.read_relative_vfo(selected=selected)
+                if (
+                    generation != self._vfo_binding_generation
+                    or provider_generation != self._provider_generation()
+                ):
+                    return
                 for name in self._relative_vfo_fields():
-                    value = getattr(state, name)
-                    relative_path = (
+                    apply(
                         FieldPath.active(receiver_id, "freq_mode", name)
-                        if relative_slot == "selected"
-                        else FieldPath.unselected(receiver_id, "freq_mode", name)
+                        if selected
+                        else FieldPath.unselected(receiver_id, "freq_mode", name),
+                        getattr(state, name),
                     )
-                    apply(relative_path, value)
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )

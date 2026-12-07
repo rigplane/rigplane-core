@@ -536,10 +536,11 @@ class StateStore:
     ) -> None:
         """Enable generation-scoped retention for Selected/Unselected tuples.
 
-        A complete frequency+mode base is required before relative fields enter
-        the canonical store. After that bootstrap, each same-generation leaf is
-        authoritative immediately; a complete coherent mandatory refresh is
-        required only to advance the common finite expiry deadline.
+        A coherent selected frequency+mode pair is required before relative
+        fields enter the canonical store; unselected leaves read with it join
+        it. After that bootstrap, each same-generation leaf is authoritative
+        immediately; a coherent selected-pair refresh advances the common
+        finite expiry deadline for the leaves read since the previous one.
         """
 
         if generation < 0 or max_age <= 0 or coherence_window <= 0:
@@ -654,14 +655,18 @@ class StateStore:
             ):
                 retention.pending[observation.path] = observation
 
-        timestamps = (
+        # MOR-5463: the selected pair alone completes a tuple; an unselected
+        # read the radio leaves unanswered must not withhold it.
+        selected_required = tuple(
+            path for path in retention.required_paths if path.slot is VfoSlot.ACTIVE
+        )
+        required_times = tuple(
             retention.pending[path].timestamp_monotonic
-            for path in retention.required_paths
+            for path in selected_required
             if path in retention.pending
         )
-        required_times = tuple(timestamps)
         complete = (
-            len(required_times) == len(retention.required_paths)
+            len(required_times) == len(selected_required)
             and max(required_times) - min(required_times) <= retention.coherence_window
         )
         if retention.expires_at is None:
@@ -700,7 +705,9 @@ class StateStore:
             if not complete:
                 return self._merge_changesets(changesets)
             retention.expires_at = max(required_times) + retention.max_age
-            for path in retention.paths:
+            # Only leaves read since the last complete refresh are extended;
+            # an unselected leaf the radio stopped answering ages out alone.
+            for path in retention.pending:
                 entry = self._entries.get(path)
                 if entry is not None:
                     entry.max_age = retention.expires_at - entry.last_observed_monotonic
