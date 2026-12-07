@@ -127,6 +127,11 @@ _LINK_FAULT_TOT_S = 30.0
 # startup reads) under runner load — the same allowance
 # tests/testkit/test_reconnect_storm.py (_RECOVERY_S) uses.
 _ONE_RECOVERY_ROUND_S = 10.0
+# How long the wait for that recovery may take before the cell counts as hung.
+# Recovery is a real event chain and its duration is not part of the TX-safety
+# contract (PTT is timed from the recovery event); a loaded runner outlasted the
+# 14.5 s sum above while still recovering (MOR-5432).
+_RECOVERY_HANG_GUARD_S = 30.0
 
 # Detection + recovery + release budget per fault family.
 _KEY_DEADLINE_S = ATTEMPT_TIMEOUT_S + RETRY_DELAY_S + 2.0
@@ -634,7 +639,9 @@ async def test_tx_under_fault_matrix(
             # ``connected`` alone stays true across a soft recovery round,
             # so it is not recovery evidence), then (1) the simulator's
             # PTT is 0 within one release cadence of that event.
-            recovered = await _wait_recovered(sim, radio, old_token, budget)
+            recovered = await _wait_recovered(
+                sim, radio, old_token, max(budget, _RECOVERY_HANG_GUARD_S)
+            )
             cell.note(f"recovered in {recovered:.2f}s after fault")
             ptt0_elapsed = await _wait_ptt(sim, False, _LEASE_BUDGET_S)
             cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after recovery")
