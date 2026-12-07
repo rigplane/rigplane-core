@@ -1184,18 +1184,26 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # a self-hosted ARM64 pixel-diff build job; docs-only-quick.yml
         # publishes the required `quick` context, which no unprotected
         # release branch requires; the two v2 observers are never required
-        # checks (docs/internals/base-controlled-required-gates.md: their
-        # observation domain is live main), so no gate needs them to finish
-        # on a release PR.
+        # checks (docs/internals/base-controlled-required-gates.md), so no
+        # gate needs them to finish on a release PR.
         for path, trigger in (
             (VISUAL_YML, "\n  pull_request:\n"),
             (DOCS_QUICK_YML, "\n  pull_request_target:\n"),
-            (QUICK_V2_YML, "\n  pull_request_target:\n"),
-            (GATE_V2_YML, "\n  pull_request_target:\n"),
         ):
             text = path.read_text(encoding="utf-8")
             with self.subTest(workflow=path.name, main_only=True):
                 self.assertIn(f"{trigger}    branches: [main]\n", text)
+                self.assertNotIn("release/**", text)
+        # The two v2 observers lost their pull_request_target trigger on
+        # 2026-12-07 (GitHub blocks the event by default in public
+        # repositories without an applicable Actions event policy). They stay
+        # off release PRs by event type instead of a branches filter:
+        # neither uses pull_request nor pull_request_target.
+        for path in (QUICK_V2_YML, GATE_V2_YML):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name, no_pr_triggers=True):
+                self.assertNotIn("\n  pull_request:\n", text)
+                self.assertNotIn("\n  pull_request_target:\n", text)
                 self.assertNotIn("release/**", text)
 
         # The required review gate has no branch filter at all, so it already

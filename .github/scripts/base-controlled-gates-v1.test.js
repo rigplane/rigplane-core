@@ -11,11 +11,8 @@ const readTarget = (relative) => fs.readFileSync(path.join(TARGET_ROOT, relative
 
 function topologyErrors({quick, review, migration}) {
   const errors = [];
-  if (!quick.includes('\n  pull_request_target:\n') || !quick.includes('\n  workflow_run:\n') || quick.includes('\n  pull_request:\n')) {
-    errors.push('quick observer must use hosted lifecycle and workflow-run events');
-  }
-  for (const event of ['opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft', 'edited']) {
-    if (!quick.includes(event)) errors.push(`quick observer is missing lifecycle event ${event}`);
+  if (quick.includes('\n  pull_request_target:\n') || !quick.includes('\n  workflow_run:\n') || quick.includes('\n  pull_request:\n')) {
+    errors.push('quick observer must use workflow-run events only (pull_request_target is platform-blocked)');
   }
   for (const required of [
     'workflows: ["Tests (quick)"]', 'types: [completed]', 'permissions: {}', 'actions: read',
@@ -40,7 +37,7 @@ function topologyErrors({quick, review, migration}) {
   ]) {
     if (quick.includes(forbidden)) errors.push(`quick observer contains forbidden surface: ${forbidden}`);
   }
-  if (!review.includes('\n  pull_request_target:\n') || review.includes('\n  pull_request:\n') || !review.includes("context: 'Agent Review Gate v2 observe'")) {
+  if (review.includes('\n  pull_request_target:\n') || review.includes('\n  pull_request:\n') || !review.includes("context: 'Agent Review Gate v2 observe'")) {
     errors.push('review observation contract changed unexpectedly');
   }
   for (const required of [
@@ -137,40 +134,21 @@ test('quick v2 topology is light-runner, metadata-only, and separately published
 });
 test('workflow-run observation admits feature heads targeting main', () => assert.doesNotMatch(sources().quick, /\n  workflow_run:\n(?: {4}.*\n)* {4}branches:/u));
 
-test('quick v2 job conditions skip closed pull requests and publish after observe failure', () => {
+test('quick v2 job conditions admit workflow runs and publish after observe failure', () => {
   const quick = sources().quick;
-  const openTarget = {
-    event_name: 'pull_request_target',
-    pull_request: {number: 4635, state: 'open'},
-    action: 'synchronize',
-  };
-  const closedTarget = {
-    event_name: 'pull_request_target',
-    pull_request: {number: 4635, state: 'closed'},
-    action: 'edited',
-  };
   const workflowRun = {
     event_name: 'workflow_run',
     workflow_run: {id: 99, run_attempt: 1, event: 'pull_request'},
   };
-  for (const [name, event] of [
-    ['open pull_request_target', openTarget],
-    ['workflow_run', workflowRun],
-  ]) {
-    const admitted = quickV2JobAdmission(quick, event);
-    assert.equal(admitted.observeAdmitted, true, name);
-    assert.equal(admitted.observeResult, 'success', name);
-    assert.equal(admitted.publishAdmitted, true, name);
-  }
-  const closed = quickV2JobAdmission(quick, closedTarget);
-  assert.equal(closed.observeAdmitted, false);
-  assert.equal(closed.observeResult, 'skipped');
-  assert.equal(closed.publishAdmitted, false);
-  const failedObserve = quickV2JobAdmission(quick, openTarget, 'failure');
+  const admitted = quickV2JobAdmission(quick, workflowRun);
+  assert.equal(admitted.observeAdmitted, true, 'workflow_run');
+  assert.equal(admitted.observeResult, 'success', 'workflow_run');
+  assert.equal(admitted.publishAdmitted, true, 'workflow_run');
+  const failedObserve = quickV2JobAdmission(quick, workflowRun, 'failure');
   assert.equal(failedObserve.observeAdmitted, true);
   assert.equal(failedObserve.observeResult, 'failure');
   assert.equal(failedObserve.publishAdmitted, true);
-  const cancelledObserve = quickV2JobAdmission(quick, openTarget, 'cancelled');
+  const cancelledObserve = quickV2JobAdmission(quick, workflowRun, 'cancelled');
   assert.equal(cancelledObserve.publishAdmitted, true);
 });
 

@@ -23,8 +23,10 @@ identity. Context plus app ID does not prove which workflow made the decision. T
 non-authoritative role explicit; no protection-switch command targets them.
 
 The quick v2 workflow is metadata-only and runs its two jobs on the self-hosted light pool. It never checks out or executes pull-request
-or fork code and never reads a candidate artifact, log, or cache. Its `pull_request_target` path initializes opened,
-reopened, synchronized, ready, draft, and base-edited pull requests; title- and body-only edits are no-ops. Its
+or fork code and never reads a candidate artifact, log, or cache. Since 2026-12-07 its only trigger is the
+`workflow_run` completion of the canonical legacy `Tests (quick)` workflow: the `pull_request_target` path was removed
+after GitHub started blocking the event by default in public repositories without an applicable Actions event policy
+on 2026-12-02 (every such run ended in `startup_failure` before any job started). Its
 `workflow_run` path consumes completed runs from the canonical legacy `Tests (quick)` workflow and ignores main pushes. A completed release-target run (base `release/**`, MOR-4647) is out of domain: the leg skips green and publishes nothing, before the main-only binding assessment.
 
 The read-only producer and status publisher independently run `.github/scripts/quick-v2-metadata-policy-v1.js: assess`.

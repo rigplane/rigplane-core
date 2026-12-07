@@ -82,11 +82,12 @@ test('MOR-4524 agent review gate keeps trigger legs and guards closed PRs on job
   assert.match(concurrencySection(workflow), /cancel-in-progress: true/u);
 });
 
-test('MOR-4524 agent review gate v2 guards closed PRs on edited and issue_comment legs', () => {
+test('MOR-4524 agent review gate v2 guards closed PRs on the issue_comment leg', () => {
   const workflow = readWorkflow(WORKFLOWS.gateV2);
-  assert.match(
+  assert.doesNotMatch(
     workflow,
-    /pull_request_target:\n {4}branches: \[main\]\n {4}types: \[opened, reopened, synchronize, ready_for_review, converted_to_draft, edited\]/u,
+    /\n {2}pull_request_target:\n/u,
+    'pull_request_target was removed 2026-12-07 (platform-blocked in public repositories)',
   );
   assert.match(workflow, /issue_comment:\n {4}types: \[created, edited, deleted\]/u);
 
@@ -100,12 +101,17 @@ test('MOR-4524 agent review gate v2 guards closed PRs on edited and issue_commen
   assert.match(concurrencySection(workflow), /cancel-in-progress: false/u);
 });
 
-test('MOR-4524 quick v2 observer skips closed PRs and publisher skips skipped observe', () => {
+test('MOR-4524 quick v2 observer runs on workflow_run only and publisher skips skipped observe', () => {
   const workflow = readWorkflow(WORKFLOWS.quickV2);
+  assert.doesNotMatch(
+    workflow,
+    /\n {2}pull_request_target:\n/u,
+    'pull_request_target was removed 2026-12-07 (platform-blocked in public repositories)',
+  );
   assert.match(
     workflow,
-    /pull_request_target:\n {4}branches: \[main\]\n {4}types: \[opened, reopened, synchronize, ready_for_review, converted_to_draft, edited\]/u,
-    'edited lifecycle trigger',
+    /workflow_run:\n {4}workflows: \["Tests \(quick\)"\]\n {4}types: \[completed\]/u,
+    'workflow_run trigger on legacy quick completion',
   );
 
   const observe = jobBlock(workflow, 'observe');
