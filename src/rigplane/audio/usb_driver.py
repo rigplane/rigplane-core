@@ -30,6 +30,7 @@ from ._portaudio_enum import PortAudioEnumeration, WASAPI_HOST_API
 from ._usb_pairing import (
     AudioCandidate,
     AudioCandidateList,
+    RefusalReason,
     candidate_stable_id,
     candidates_for_serial_port,
     same_endpoint_records,
@@ -216,17 +217,9 @@ AudioStartFailureReason = Literal[
 ]
 
 AudioStartFailureDetailReason = Literal[
-    # The shared USB pairing rule refused (every ``_usb_pairing.RefusalReason``).
-    "unavailable",
-    "serial_not_found",
-    "topology_incomplete",
-    "containment_unproven",
-    "serial_ambiguous",
-    "no_codec",
-    "codec_ambiguous",
-    "codec_identity_mismatch",
-    "contested",
-    "endpoint_names",
+    # The shared USB pairing rule's own refusal, defined once in
+    # ``_usb_pairing.RefusalReason``.
+    RefusalReason,
     # Device selection around the rule.
     "override_ambiguous",
     "override_not_found",

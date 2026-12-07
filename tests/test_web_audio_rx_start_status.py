@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 from pathlib import Path
@@ -623,6 +624,40 @@ async def test_pairing_refusal_names_its_rule_in_the_detail(station, refusal):
         "detail": {"reason": refusal, "candidates": [_SUMMARIES[0]]},
     }
     assert "private" not in json.dumps(failure).lower()
+
+
+def test_published_detail_reasons_are_the_pairing_rule_reasons_plus_the_rest():
+    """The rule's refusal set is defined once, in ``RefusalReason``.
+
+    ``typing.get_args`` of the detail type holds every ``typing.get_args`` of
+    the rule's own, so a refusal added to the rule is published without a
+    second edit. Fails on the old code, which wrote the rule's ten reasons
+    out again in the detail type: a refusal added to the rule alone never
+    reached the published set.
+    """
+    published = get_args(AudioStartFailureDetailReason)
+    assert set(get_args(RefusalReason)) <= set(published)
+    assert len(published) == len(set(published))
+    # Because the detail is built from the rule's type, not copied from it:
+    # its definition names ``RefusalReason`` and writes out none of its
+    # values. A composed ``Literal`` equals the flat one at run time, so
+    # only the source shows which one this is.
+    source = Path(__file__).parents[1] / "src" / "rigplane" / "audio" / "usb_driver.py"
+    (definition,) = [
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.Assign)
+        and [getattr(target, "id", None) for target in node.targets]
+        == ["AudioStartFailureDetailReason"]
+    ]
+    members = definition.value.slice.elts
+    assert "RefusalReason" in {
+        member.id for member in members if isinstance(member, ast.Name)
+    }
+    written_out = {
+        member.value for member in members if isinstance(member, ast.Constant)
+    }
+    assert not written_out & set(get_args(RefusalReason))
 
 
 def _device(index=1, *, outputs=1) -> UsbAudioDevice:
