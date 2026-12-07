@@ -106,6 +106,27 @@ class PttReplyLedger:
         self._quarantine_until = now + self._quiescence
         return None
 
+    def note_session_boundary(self) -> None:
+        """Start a new CI-V session: the old session's unpaid reads stay unpaid.
+
+        A reply on the new session answers a read of the new session. Letting
+        it pay an older debt moves that debt onto the read just answered, and
+        so on for every later reply: a link polled more often than
+        ``lifetime`` stays one read owed forever and never turns quiescent
+        (MOR-5293: every release readback after a recovered session was
+        refused as ``not-quiescent``). The old debts are dropped here, and a
+        late answer to one is an orphan that quarantines like any other. The
+        ledger stays closed until each dropped debt would have expired, so no
+        read starts sooner than it would have while the debt was still owed.
+        """
+        now = self._clock()
+        for entry in self._owed:
+            written = entry.dispatched_at if entry.dispatched_at is not None else now
+            self._quarantine_until = max(
+                self._quarantine_until, written + self._lifetime
+            )
+        self._owed.clear()
+
     def eligible(self) -> bool:
         now = self._clock()
         self._expire(now)

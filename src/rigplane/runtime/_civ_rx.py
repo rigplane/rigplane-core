@@ -1214,6 +1214,13 @@ class CivRuntime:
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
             ConnectionError(f"CI-V generation advanced: {reason}")
         )
+        # MOR-5293: a new session answers none of the old session's reads.
+        # Its replies must not pay their debts (see
+        # ``PttReplyLedger.note_session_boundary``), and a packet identical to
+        # one the old session sent (a radio that restarts its sequence
+        # numbers) is a new reply, not a replay.
+        self._ptt_reply_ledger.note_session_boundary()
+        self._ptt_reply_packets.clear()
         self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
         if isinstance(session, ScopeSession):
