@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The main spectrum passband overlay now draws on radios whose filter width is readable but not settable (Xiegu G7250; the same shape as the X6200). The overlay used to require the write-side `filter_width` capability plus `if_shift` or `pbt`; it now gates on a new loader-derived `filter_width_readback` capability tag (present exactly when the profile declares `get_filter_width` and a `[filters.width]` table — never hand-listed, like `filter_width_radio_default`) and treats the passband shift as the known zero for a radio with neither `if_shift` nor `pbt` (it cannot displace the band). Every read-side width surface (overlay, spectrum authority, the width row) moved to the readback tag; every write path (`set_filter_width`, the width slider) stays on `filter_width`. (MOR-5172)
 
+- The web UI says what to do for every reason an RX audio stream fails to start, not only when another program holds the radio's audio device. An open that ran out of its time bound, a refused audio format and a radio that is not answering each get their own advice. A failure Core has no category for names its internal reason (the new `detail.reason`) and follows it: a saved device choice that no longer resolves asks to choose the device again, a missing device asks to choose it on the station computer, and anything else asks for a support report. An unknown category or reason gets that same advice instead of the generic line. (MOR-5389)
+
 ## [3.5.1] — 2026-12-01
 
 A stabilization release on release/3.5.x: v3.5.0 plus three fixes cherry-picked from main (#5034, #5040, #5042), nothing else.

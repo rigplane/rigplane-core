@@ -1,4 +1,5 @@
 import type { ScopeGranted } from '../runtime/scope-view';
+import type { AudioReceivePublic } from './state';
 
 // WebSocket protocol types
 
@@ -74,6 +75,8 @@ export interface InfoResponse {
   revision: number;
   updatedAt: string;
   uptime: number;
+  /** MOR-5389: the retained RX-start or RX-restoration failure record. */
+  audioReceive?: AudioReceivePublic | null;
 }
 
 // Command type constants
