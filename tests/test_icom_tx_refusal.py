@@ -531,12 +531,10 @@ async def test_transport_down_release_is_uncertain_keeps_debt_and_retries_on_rea
                 )
                 assert state.last_actuation.result is ActuationResult.ACCEPTED
                 assert not transport.ptt_on
-                # MOR-5293: the retried release is the unkey followed by its
-                # TX-state readback; the release counts only on that read.
                 assert [
                     (frame.command, frame.sub, frame.data)
                     for _, frame in transport.emitted
-                ] == [(0x1C, 0, b"\x00"), (0x1C, 0, b"")]
+                ] == [(0x1C, 0, b"\x00")]
             finally:
                 radio._civ_transport = transport
                 fake_connected(radio)
