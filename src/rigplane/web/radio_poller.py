@@ -683,9 +683,13 @@ class RadioPoller:
         Resolved through the profile's transport-scoped data against the
         backend actually in use — never from ``has_lan``.
         """
-        return self._profile.vfo_readback_for_transport(
+        # Annotated local: the isolated `mypy --strict src/rigplane/web` run
+        # resolves `RadioProfile` (global `follow_imports = "skip"`) to `Any`;
+        # see `_provider_generation` below.
+        readback: str = self._profile.vfo_readback_for_transport(
             control_transport_of(self._radio)
         )
+        return readback
 
     def _provider_generation(self) -> int:
         # Annotated local, not cast(): whole-tree `mypy src/` sees
