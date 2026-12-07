@@ -18,6 +18,8 @@ import type { ControllerRole } from '../transport/message-transport';
 import type { MessageTransport } from '../transport/message-transport';
 import { canReconnectChannel, currentBundle } from '../transport/transport-bundle';
 import { getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
+import { apiFetch } from '$lib/api/api-fetch';
+import type { InfoResponse } from '$lib/types/protocol';
 
 export type AudioFocus = RxAudioFocus;
 
@@ -71,12 +73,70 @@ const SERVER_RX_DEVICE_REASONS = new Set([
 // MOR-4030 case C: another program holds the radio's codec exclusively, so
 // neither the exclusive open nor the shared fallback could start RX.
 const SERVER_RX_DEVICE_IN_USE = 'device_in_use';
-// P22: Windows refused the open with E_ACCESSDENIED — another program
-// holds the endpoint or the microphone privacy toggle blocks it.
-const SERVER_RX_ACCESS_DENIED = 'device_access_denied';
+
+/** One RX-start refusal's operator advice: the English fallback text and the
+ *  toast code that resolves the localized sentence (`core.toast.<code>`). */
+interface RxFailureAdvice {
+  readonly text: string;
+  readonly code: string;
+}
+
+const STATION_DEVICE_NEEDED: RxFailureAdvice = {
+  text: 'The radio\'s audio devices could not be paired automatically. The station\'s audio device has to be chosen on the station computer — whoever runs the station can do it in its audio device settings.',
+  code: 'rxAudioStationDeviceNeeded',
+};
+
+// MOR-5389: the publishable RX-start failure categories whose advice is one
+// plain sentence. `device_access_denied` (P22): Windows refused the open with
+// E_ACCESSDENIED — another program holds the endpoint, or the microphone
+// privacy toggle blocks it.
+const SERVER_RX_FAILURE_ADVICE: ReadonlyMap<string, RxFailureAdvice> = new Map([
+  ['device_access_denied', {
+    text: 'Another program is using the radio\'s audio device, or Windows privacy settings block access to it. Close the other program or allow microphone access, then reconnect.',
+    code: 'rxAudioAccessDenied',
+  }],
+  ['open_timeout', {
+    text: 'The radio\'s audio device did not answer in time. Unplug the USB cable and plug it back in, or restart the radio, then turn the audio on again.',
+    code: 'rxAudioOpenTimeout',
+  }],
+  ['format', {
+    text: 'The radio\'s audio device does not accept the audio format RigPlane asked for. Choose another audio device or sample rate for the radio, then turn the audio on again.',
+    code: 'rxAudioFormatUnsupported',
+  }],
+  ['radio_not_connected', {
+    text: 'The radio is not answering, so its audio could not start. Check that the radio is on and its cable is connected, then turn the audio on again.',
+    code: 'rxAudioRadioNotConnected',
+  }],
+]);
+
+// MOR-5389: an `other` refusal says only that Core has no category for the
+// failure; the reason behind it is the retained record's `detail.reason`
+// (src/rigplane/audio/usb_driver.py: classify_audio_start_failure), which
+// tells these reasons apart for the operator. Any other reason, or none,
+// gets the support-report advice with the reason attached.
+const SERVER_RX_OTHER_ADVICE: ReadonlyMap<string, RxFailureAdvice> = new Map([
+  ['override_not_found', {
+    text: 'The audio device chosen for the radio was not found. Choose it again in the audio device settings on the station computer, then turn the audio on again.',
+    code: 'rxAudioDeviceChoiceStale',
+  }],
+  ['no_rx_device', STATION_DEVICE_NEEDED],
+  ['no_tx_device', STATION_DEVICE_NEEDED],
+  ['topology_mismatch', STATION_DEVICE_NEEDED],
+]);
+const SUPPORT_REPORT: RxFailureAdvice = {
+  text: 'Radio audio could not start. If it repeats, send a support report from the station.',
+  code: 'rxAudioStartFailedOther',
+};
 // The server names the holding program by its executable FILE name only. Show
 // it only when it still looks like one (no path, no control characters, short).
 const HOLDER_PROGRAM_NAME = /^[^\\/\u0000-\u001f\u007f]{1,64}$/;
+// A published internal reason is a closed snake_case vocabulary. Anything
+// else is not shown: the advice never carries a device name, a path or a
+// serial number.
+const RX_FAILURE_DETAIL_REASON = /^[a-z][a-z0-9_]{0,31}$/;
+// MOR-5389: how long the read behind an unclassified refusal may take before
+// the advice is shown without its reason.
+const RX_FAILURE_DETAIL_READ_MS = 5_000;
 // Typed capture-failure code → toast reason code. English failure text is
 // never matched: the code classifies, the `reason` is display-only.
 const TX_FAILURE_TOAST_CODES: Readonly<Record<TxCaptureFailureCode, string>> = {
@@ -152,6 +212,33 @@ function preferredRxCodec(): 'opus' | 'pcm16' {
  *  every USB pairing refusal shows the one neutral toast below, correct for
  *  a remote reader and for whoever runs the station alike. */
 
+/** MOR-5389: the internal reason behind an RX-start refusal's category.
+ *
+ * The refusal frame carries the category only (MOR-3823), so the reason is
+ * read from the retained `audioReceive.failure.detail` record. The server
+ * records the failure before it answers the `audio_start`, so a read after
+ * the frame shows that failure or a newer one. `null` when no reason can be
+ * shown: the record is another failure's, or the read failed or ran out of
+ * its time bound.
+ */
+async function readRxStartFailureDetailReason(category: string): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RX_FAILURE_DETAIL_READ_MS);
+  try {
+    const response = await apiFetch('/api/v1/info', { signal: controller.signal, redirect: 'error' });
+    if (!response.ok) return null;
+    const info = (await response.json()) as InfoResponse | null;
+    const failure = info?.audioReceive?.failure;
+    const reason = failure?.detail?.reason;
+    if (failure?.code !== 'core_rx_start_failed' || failure.reason !== category) return null;
+    return typeof reason === 'string' && RX_FAILURE_DETAIL_REASON.test(reason) ? reason : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 class AudioManager {
   private ws: MessageTransport | null = null;
   private readonly rxDiagnosticEnabled = import.meta.env.VITE_RX_AUDIO_DIAGNOSTIC === '1';
@@ -189,6 +276,10 @@ class AudioManager {
   private txControllerEpoch = 0;
   // MOR-4591: true from a PTT press until stopTx (or a failed start).
   private rxHeldForTx = false;
+  // MOR-5389: bumped by every RX attempt and every explicit stop. The advice
+  // for an unclassified refusal waits for one read; an attempt that is no
+  // longer the current one says nothing — the new one reports itself.
+  private rxStartGeneration = 0;
   private txAdmission: {
     promise: Promise<string | null>;
     resolve: (error: string | null) => void;
@@ -277,6 +368,7 @@ class AudioManager {
     if (this.controller?.remote() && !this.controller.ready()) return;
     if (this._rxEnabled) return;
     this._rxEnabled = true;
+    this.rxStartGeneration += 1;
     setRxEnabled(true);
     // MOR-3753: a new attempt supersedes a latched refusal; a fresh refusal
     // below re-latches it.
@@ -308,7 +400,10 @@ class AudioManager {
     // no-op stop after a refusal already cleared the demand. Automatic
     // cleanup passes { automatic: true } and preserves the latch; it never
     // sets one.
-    if (!options?.automatic) setRxError(false);
+    if (!options?.automatic) {
+      setRxError(false);
+      this.rxStartGeneration += 1;
+    }
     if (!this._rxEnabled) return;
     this._rxEnabled = false;
     setRxEnabled(false);
@@ -742,11 +837,7 @@ class AudioManager {
         // client-side signal proves the reader sits there (see above), so
         // every client gets the same neutral toast: no flags, no paths.
         if (typeof msg.reason === 'string' && SERVER_RX_DEVICE_REASONS.has(msg.reason)) {
-          this._operatorNotifier?.(
-            'error',
-            'The radio\'s audio devices could not be paired automatically. The station\'s audio device has to be chosen on the station computer — whoever runs the station can do it in its audio device settings.',
-            'rxAudioStationDeviceNeeded',
-          );
+          this._operatorNotifier?.('error', STATION_DEVICE_NEEDED.text, STATION_DEVICE_NEEDED.code);
         } else if (msg.reason === SERVER_RX_DEVICE_IN_USE) {
           const holder = (msg as { holder?: unknown }).holder;
           if (typeof holder === 'string' && HOLDER_PROGRAM_NAME.test(holder)) {
@@ -768,14 +859,17 @@ class AudioManager {
           this._operatorNotifier?.(
             'error', reason, 'rxAudioStartFailed', { reason },
           );
-        } else if (msg.reason === SERVER_RX_ACCESS_DENIED) {
-          this._operatorNotifier?.(
-            'error',
-            'Another program is using the radio\'s audio device, or Windows privacy settings block access to it. Close the other program or allow microphone access, then reconnect.',
-            'rxAudioAccessDenied',
-          );
         } else {
-          this._operatorNotifier?.('error', 'Radio audio capture could not start.', 'rxAudioStartFailed');
+          // MOR-5389: every category says what happened and what to try.
+          // `other`, a category this client does not know, or a frame without
+          // one gets the unclassified advice, which reads the reason first.
+          const category = typeof msg.reason === 'string' ? msg.reason : undefined;
+          const advice = category === undefined ? undefined : SERVER_RX_FAILURE_ADVICE.get(category);
+          if (advice !== undefined) {
+            this._operatorNotifier?.('error', advice.text, advice.code);
+          } else {
+            void this._notifyUnclassifiedRxStartFailure(category);
+          }
         }
       }
       return;
@@ -812,6 +906,27 @@ class AudioManager {
     const admission = this.txAdmission;
     this.txAdmission = null;
     admission?.resolve(null);
+  }
+
+  /** MOR-5389: the advice for an RX start failure that has none of its own:
+   *  `other`, an unknown category, or a frame without one. The internal
+   *  reason behind it names a device choice to make again or a device to
+   *  choose on the station; for anything else the operator is asked for a
+   *  support report, and the toast names the reason so it can be quoted. */
+  private async _notifyUnclassifiedRxStartFailure(category: string | undefined): Promise<void> {
+    if (this._operatorNotifier === null) return;
+    const generation = this.rxStartGeneration;
+    const reason = category === undefined ? null : await readRxStartFailureDetailReason(category);
+    // The operator retried or stopped RX while the record was read.
+    if (generation !== this.rxStartGeneration) return;
+    const advice = reason === null ? undefined : SERVER_RX_OTHER_ADVICE.get(reason);
+    this._operatorNotifier?.(
+      'error',
+      advice?.text ?? SUPPORT_REPORT.text,
+      advice?.code ?? SUPPORT_REPORT.code,
+      // The reason follows the advice, so the operator can quote it.
+      ...(advice === undefined && reason !== null ? [{ reason }] : []),
+    );
   }
 
   /** Surface a startTx failure to the operator. Operator-initiated
