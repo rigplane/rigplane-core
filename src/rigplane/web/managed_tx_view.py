@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from math import floor
-from typing import assert_never
+from typing import Literal, assert_never
 
 from rigplane.core.tx_observation import ObservedPtt
 from rigplane.runtime.managed_tx_authority import ManagedTxProjection
@@ -42,7 +42,9 @@ def build_managed_tx_view(
     # snapshot. The readback capability therefore travels inside
     # `managedTransmit`, whose validator tolerates extra keys.
     observation: TxObservationRecord = {"observedPtt": observed_ptt.value}
-    tx_readback = "supported" if tx_readback_supported else "unsupported"
+    tx_readback: Literal["supported", "unsupported"] = (
+        "supported" if tx_readback_supported else "unsupported"
+    )
     if projection is None:
         return {
             "schemaVersion": 1,

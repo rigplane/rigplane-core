@@ -14,7 +14,6 @@ import pytest
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.backends.yaesu_cat.transport import CatTransportError
 from rigplane.commands.commander import Priority
-from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.core.types import CivFrame
 from rigplane.profiles import CwTextSendCancelledError
@@ -22,7 +21,6 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
-from rigplane.runtime.local_tx_work import LocalTxWorkRunner
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -427,44 +425,30 @@ async def test_icom_managed_empty_cw_stop_and_tuner_off_remain_direct(
 
 
 @pytest.mark.asyncio
-async def test_icom_atu_on_without_ack_does_not_delay_following_ptt() -> None:
-    # MOR-5433: ATU ON is fire-and-forget. A lost ACK must not hold the
-    # serialized CI-V path and delay or drop a following PTT.
-    radio = _icom_radio()
-    radio._local_tx_work = LocalTxWorkRunner(TxAbortFence())
-    sent: list[tuple[bytes, object]] = []
-
-    async def send_raw(frame: bytes, **kwargs: object) -> None:
-        sent.append((frame, kwargs.get("wait_response")))
-        if kwargs.get("wait_response"):
-            await asyncio.Event().wait()  # the ACK never arrives
-        return None
-
-    radio._send_civ_raw = send_raw
-    await asyncio.wait_for(radio.set_tuner_status(1), timeout=2)
-    await asyncio.wait_for(radio.set_ptt(True), timeout=2)
-
-    assert [wait for _frame, wait in sent] == [False, False]
-
-
-@pytest.mark.asyncio
-async def test_icom_tune_refusal_is_still_reported(tmp_path: Path) -> None:
+async def test_icom_tune_in_receive_gives_no_not_transmitting_notice(
+    tmp_path,
+) -> None:
+    # MOR-5433 check: a TUNE request the radio does not act on (it stays
+    # in receive) does NOT fire the readback-based "radio did not
+    # transmit" notice. That notice is armed only when a managed
+    # PTT/TRANSMIT key settles as ACCEPTED in
+    # ManagedTxAuthority._execute; TUNE goes through CoreRadio's
+    # fire-and-forget set_tuner_status and creates no managed TX intent,
+    # so nothing is armed and no verdict can fire. No new mechanism.
     radio = _icom_radio()
     composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
     install_managed_tx_composition(radio, composition)
-    sent: list[object] = []
+    radio._send_civ_raw = AsyncMock(return_value=_ack())
 
-    async def send_raw(frame: bytes, **kwargs: object) -> CivFrame:
-        del frame
-        sent.append(kwargs.get("wait_response"))
-        return CivFrame(to_addr=0xE0, from_addr=0x94, command=0xFA)
+    await radio.set_tuner_status(2)
 
-    radio._send_civ_raw = send_raw
-    await radio.set_tuner_status(1)  # fire-and-forget: a NAK is not awaited
-    with pytest.raises(CommandRejectedError, match="tuner command was refused"):
-        await radio.set_tuner_status(2)
-
-    assert sent == [False, True]
+    assert radio._send_civ_raw.await_args.kwargs["wait_response"] is False
+    authority = composition.authority
+    assert authority._not_transmitting_due is None
+    await authority._process_due()
+    state = (await authority.snapshot()).state
+    assert state.notice is None
+    assert state.last_error is None
     await composition.shutdown(asyncio.Event())
 
 
