@@ -47,6 +47,7 @@ export function projectManagedTx(
   document: ManagedTransmitDocument | null,
   stale: boolean,
   remainingMs: number | null = null,
+  retainedClaim = false,
 ): ManagedTxState {
   if (document === null || document.managedTransmit.status !== 'available') return UNKNOWN;
   const managed = document.managedTransmit;
@@ -59,19 +60,27 @@ export function projectManagedTx(
   // therefore keeps the hollow lamp and the UNKEY control through the
   // reconnect instead of going dark while the radio may still be
   // transmitting. Plain verified RX keeps risk `none`, so no lamp
-  // appears. `fresh` stays false: nothing here may key, and the retained
-  // claim clears as soon as a fresh document verifies RX (or re-states
-  // the debt) — the next fresh projection replaces it wholesale.
+  // appears. The retained claim is claim-only: it carries no intent and
+  // no held phase, so it can never route a gesture or hide a PTT control
+  // (a new press after recovery behaves exactly as on a plain stale
+  // snapshot), and it is never rendered as confirmed TX.
+  // A fresh document from a new generation that has not yet observed RX
+  // (`observedPtt: 'unknown'`, no debt of its own) likewise keeps the
+  // retained claim as uncertain risk — with its own idle phase and no
+  // intent — until positive RX evidence (`observedPtt: 'off'` with no
+  // release owed) arrives; the caller owns that retention flag.
+  const owed = managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
   const radioTx = stale ? 'unknown' : observedPtt;
-  const intent: ManagedTxIntent = managed.intent.kind === 'transmit'
-    ? 'latched'
-    : managed.intent.kind === 'ptt' ? 'momentary' : null;
+  const intent: ManagedTxIntent = stale ? null
+    : managed.intent.kind === 'transmit'
+      ? 'latched'
+      : managed.intent.kind === 'ptt' ? 'momentary' : null;
   const txRisk = stale
-    ? managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on'
-      ? 'uncertain' : 'none'
+    ? owed ? 'uncertain' : 'none'
     : radioTx === 'on'
       ? 'confirmed-on'
-      : managed.releaseRequired || managed.intent.kind !== 'rx' ? 'uncertain' : 'none';
+      : managed.releaseRequired || managed.intent.kind !== 'rx' ? 'uncertain'
+        : retainedClaim && observedPtt !== 'off' ? 'uncertain' : 'none';
   // A notice is not a failed state: older servers carried the MOR-5433
   // notices in `lastError`, so those codes read as `notice` here too —
   // the one place that classification happens.
@@ -79,7 +88,8 @@ export function projectManagedTx(
   const notice = managed.notice ?? (managed.lastError !== null && noticeCodes.includes(managed.lastError) ? managed.lastError : null);
   const fault = notice !== null && managed.lastError === notice ? null : managed.lastError;
   let phase: ManagedTxPhase;
-  if (fault !== null) phase = 'failed';
+  if (stale) phase = fault !== null ? 'failed' : owed ? 'releasing' : 'idle';
+  else if (fault !== null) phase = 'failed';
   else if (managed.intent.kind === 'rx' && managed.releaseRequired) phase = 'releasing';
   else if (managed.intent.kind === 'rx') phase = 'idle';
   else phase = radioTx === 'on' ? 'active' : 'key-confirm-pending';

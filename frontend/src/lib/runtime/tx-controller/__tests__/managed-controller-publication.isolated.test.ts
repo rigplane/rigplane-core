@@ -265,6 +265,52 @@ describe('managed TX presentation tick with the real browser ticker and store (M
     expect(txClaim(controller.snapshot())).toBe('none');
   });
 
+  // MOR-5457 (review): the retained claim is claim-only — a stale latched
+  // intent must not survive into gesture routing, and a fresh document
+  // that has not yet observed RX must not clear the warning.
+  it('keeps a latched claim claim-only through the gap and until positive RX evidence', () => {
+    const { controller } = start();
+    receive({ intent: { kind: 'transmit' }, observedPtt: 'on', releaseRequired: true });
+    tick(1);
+    expect(controller.snapshot()).toMatchObject({ fresh: true, intent: 'latched', radioTx: 'on' });
+
+    controller.invalidate();
+    expect(controller.snapshot()).toMatchObject({
+      fresh: false, intent: null, radioTx: 'unknown', txRisk: 'uncertain',
+    });
+    expect(txClaim(controller.snapshot())).toBe('owed');
+
+    // New generation, first observation still pending: warning stays,
+    // with the fresh document's own idle phase and no intent.
+    receive({ observedPtt: 'unknown', releaseRequired: false });
+    tick(1);
+    expect(controller.snapshot()).toMatchObject({
+      fresh: true, intent: null, phase: 'idle', radioTx: 'unknown', txRisk: 'uncertain',
+    });
+    expect(txClaim(controller.snapshot())).toBe('owed');
+
+    receive({ observedPtt: 'off', releaseRequired: false });
+    tick(1);
+    expect(txClaim(controller.snapshot())).toBe('none');
+  });
+
+  it('clearClaim drops the retained claim until a fresh document arrives', () => {
+    const { controller } = start();
+    receive({ observedPtt: 'on', releaseRequired: true });
+    tick(1);
+    controller.invalidate();
+    expect(txClaim(controller.snapshot())).toBe('owed');
+
+    controller.clearClaim();
+    expect(controller.snapshot()).toMatchObject({ fresh: false, radioTx: 'unknown', txRisk: 'none' });
+    expect(txClaim(controller.snapshot())).toBe('none');
+
+    receive({ observedPtt: 'off', releaseRequired: false });
+    tick(1);
+    expect(controller.snapshot()).toMatchObject({ fresh: true, radioTx: 'off' });
+    expect(txClaim(controller.snapshot())).toBe('none');
+  });
+
   it('a countdown the server clears publishes once more, then ticks stop', () => {
     const { seen } = start();
     receive({ ...PTT_ON, remainingMs: 5000 });
