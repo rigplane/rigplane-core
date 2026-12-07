@@ -48,15 +48,30 @@ export function projectManagedTx(
   stale: boolean,
   remainingMs: number | null = null,
 ): ManagedTxState {
-  if (document === null || stale || document.managedTransmit.status !== 'available') return UNKNOWN;
+  if (document === null || document.managedTransmit.status !== 'available') return UNKNOWN;
   const managed = document.managedTransmit;
-  const radioTx = document.txObservation.observedPtt;
+  const observedPtt = document.txObservation.observedPtt;
+  // MOR-5457: a stale document is the LAST server truth, not no truth.
+  // The control socket is gone (the server closes it while it reconnects
+  // the radio after an uncertain release), so the observation is no
+  // longer verified: `radioTx` reads `unknown` and a held or owed TX
+  // reads as uncertain risk. The claim (`txClaim`, the one shared rule)
+  // therefore keeps the hollow lamp and the UNKEY control through the
+  // reconnect instead of going dark while the radio may still be
+  // transmitting. Plain verified RX keeps risk `none`, so no lamp
+  // appears. `fresh` stays false: nothing here may key, and the retained
+  // claim clears as soon as a fresh document verifies RX (or re-states
+  // the debt) — the next fresh projection replaces it wholesale.
+  const radioTx = stale ? 'unknown' : observedPtt;
   const intent: ManagedTxIntent = managed.intent.kind === 'transmit'
     ? 'latched'
     : managed.intent.kind === 'ptt' ? 'momentary' : null;
-  const txRisk = radioTx === 'on'
-    ? 'confirmed-on'
-    : managed.releaseRequired || managed.intent.kind !== 'rx' ? 'uncertain' : 'none';
+  const txRisk = stale
+    ? managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on'
+      ? 'uncertain' : 'none'
+    : radioTx === 'on'
+      ? 'confirmed-on'
+      : managed.releaseRequired || managed.intent.kind !== 'rx' ? 'uncertain' : 'none';
   // A notice is not a failed state: older servers carried the MOR-5433
   // notices in `lastError`, so those codes read as `notice` here too —
   // the one place that classification happens.
@@ -71,10 +86,10 @@ export function projectManagedTx(
   return Object.freeze({
     phase, intent, radioTx, txRisk,
     txReadback: managed.txReadback ?? 'supported',
-    fault, notice, faultDetail: null, fresh: true,
+    fault, notice, faultDetail: null, fresh: !stale,
     releaseRequired: managed.releaseRequired,
     configuredSeconds: managed.tot.configuredSeconds,
-    remainingMs,
+    remainingMs: stale ? null : remainingMs,
     lastOperation: managed.lastActuation?.operation ?? null,
   });
 }
