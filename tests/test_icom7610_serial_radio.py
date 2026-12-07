@@ -318,7 +318,7 @@ class _FakeSerialCivLink:
         ptt_off_answer: int | None = 0xFB,
         answer_identity: bool = True,
         model_id: int = 0x98,
-        ptt_state_answer: int | None = None,
+        ptt_state_answer: int | None = 0x00,
     ) -> None:
         self._fail_connect = fail_connect
         self._fail_connect_calls = set(fail_connect_calls or set())
@@ -336,9 +336,12 @@ class _FakeSerialCivLink:
         self.ptt_off_answer = ptt_off_answer
         # MOR-5293: a release counts only on a verified RX readback, so
         # ``CoreRadio.actuate`` follows the unkey with the ``1C 00`` TX-state
-        # read. ``ptt_state_answer`` (0x00 RX, 0x01 TX) makes the fake answer
-        # that read like a radio would; the default, ``None``, answers nothing,
-        # for tests that need the read to go unanswered.
+        # read. ``ptt_state_answer`` (0x00 RX, 0x01 TX) is what the fake
+        # answers that read with. A radio always answers it, so the default
+        # is RX; ``None`` leaves the read unanswered, for the tests that
+        # need an unverified readback. Left unanswered by default, every
+        # mounted composition owed its idle release forever (the readback
+        # timed out on each retry) and ``shutdown`` never drained.
         self.ptt_state_answer = ptt_state_answer
         # MOR-3071: every serial connect now gates CONNECTED on the
         # profile's identity read (19 00), so by default the fake answers
@@ -3061,6 +3064,19 @@ class _GateSerialLink(_FakeSerialCivLink):
                         data=bytes((self.model_id,)),
                     )
                 )
+            return
+        # MOR-5293: the ``1C 00`` TX-state read that follows the unkey; a
+        # radio always answers it (RX by default, like the parent fake).
+        if payload[4:-1] == b"\x1c\x00" and self.ptt_state_answer is not None:
+            self.queue_response(
+                build_civ_frame(
+                    CONTROLLER_ADDR,
+                    payload[2],
+                    0x1C,
+                    sub=0x00,
+                    data=bytes((self.ptt_state_answer,)),
+                )
+            )
             return
         answer = {
             b"\x1c\x00\x01": 0xFB,

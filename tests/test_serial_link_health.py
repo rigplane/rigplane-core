@@ -759,6 +759,7 @@ async def test_usable_serial_stream_admits_release_and_recovery_after_failure(
     cable = _Cable(personality)
     if operation == "force-receive":
         cable.peer.ptt_off_answer = None
+        cable.peer.ptt_state_answer = None
     if personality == "icom":
         link = SerialCivLink(
             device="COM3",

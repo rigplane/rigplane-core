@@ -228,7 +228,8 @@ async def test_release_and_abort_operations_use_profile_bytes_at_strict_priority
 async def test_force_receive_requires_rx_readback(
     answer: int | None, rx_readback: bool, expected: ActuationResult
 ) -> None:
-    link = _FakeSerialCivLink(ptt_off_answer=answer)
+    # MOR-5293: this test scripts the TX-state answer itself.
+    link = _FakeSerialCivLink(ptt_off_answer=answer, ptt_state_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
     await radio.connect()
@@ -350,7 +351,8 @@ async def test_late_write_fb_requires_verified_rx(
         virtual_clock.scope_to(monkeypatch, module)
         # Keep sleeps on the same loop clock as wait()/wait_for().
         monkeypatch.setattr(module, "asyncio", asyncio)
-    link = _FakeSerialCivLink(ptt_off_answer=None)
+    # MOR-5293: this test scripts the TX-state answer itself.
+    link = _FakeSerialCivLink(ptt_off_answer=None, ptt_state_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
     radio._civ_get_timeout = 0.5
@@ -439,7 +441,8 @@ async def test_late_write_fb_requires_verified_rx(
 async def test_an_unkey_after_a_dropped_write_sink_stays_uncertain() -> None:
     """MOR-2860: a fire-and-forget write still unanswered when the unkey starts
     loses its sink, so an FB in the unkey's window may be that write's."""
-    link = _FakeSerialCivLink()
+    # MOR-5293: this test scripts the TX-state answer itself.
+    link = _FakeSerialCivLink(ptt_state_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
     await radio.connect()
@@ -494,7 +497,8 @@ async def test_a_refused_unkey_after_a_lost_write_fb_is_never_accepted_blind() -
     B "succeeded" on somebody else's answer. The release must not be
     ACCEPTED without the PTT readback.
     """
-    link = _FakeSerialCivLink(ptt_off_answer=0xFA)
+    # MOR-5293: this test scripts the TX-state answer itself.
+    link = _FakeSerialCivLink(ptt_off_answer=0xFA, ptt_state_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
     await radio.connect()
