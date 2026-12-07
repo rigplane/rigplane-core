@@ -34,7 +34,7 @@ import type {
   BandChoice, BandField, BandViewModel, RitXitViewModel, AntennaViewModel, ScanViewModel,
   BreakInMode, CwKeyerViewModel, ScopeControlsViewModel,
   ScopeDisplayViewModel, ScopeSourceKind, ScopeHealthState,
-  ReceiverIndicatorViewModel, TxTargetViewModel,
+  ReceiverIndicatorViewModel,
   RadioWideIndicatorsViewModel, DualActionBlockViewModel,
   RepeaterViewModel, RepeaterReceiverViewModel, RepeaterShift,
   DisplayObservation,
@@ -47,9 +47,7 @@ import { getFieldAvailabilityMessage, isFieldAvailable, isFieldFreshlyObserved }
 import { modInputStateKey } from '$lib/radio/mod-input';
 import { flattenBands, findActiveBand, receiverInRepeaterBand } from '$lib/radio/band-plan';
 import { shiftFromDirection } from '$lib/radio/repeater-transitions';
-import {
-  getFrequencyPermit, isSourcelessPermitUnknown, type FrequencyPermit, type TxPermit,
-} from '$lib/utils/tx-permit';
+import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import {
   relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
   resolveFilterModeConfig,
@@ -1676,8 +1674,8 @@ const breakInMode = (v: unknown): BreakInMode | undefined =>
  * enumeration (sidetone LEVEL is `txAux.monitorLevel`, current MODE is
  * `modeFilter.currentMode`, keyer TYPE has no state field at all) and the
  * "no second permit" rule. This function emits READINGS ONLY; every disable —
- * the APF/TPF mode mutex and the break-in TX gate alike — is produced by
- * `deriveCwKeyerReasons` below, which consumes facts, never raw state.
+ * the APF/TPF mode mutex — is produced by `deriveCwKeyerReasons` below,
+ * which consumes facts, never raw state.
  *
  * Evidence gate (N3): `hasCap(caps, 'cw')`, the shipped panel's own single
  * gate (`LeftSidebar.svelte`/`RightSidebar.svelte` render the CW panel only
@@ -1744,26 +1742,19 @@ function deriveCwKeyer(state: ServerState | null, caps: Capabilities | null): Cw
  * fail-closed, matching what v2's `?? 'USB'` fallback happens to produce
  * while resting on a fabricated value this contract refuses to invent.
  *
- * THE BREAK-IN TX GATE (safety constraint 2, "no second permit"): break-in
- * keys the transmitter, so its affordance is gated on the model's ONE
- * `txPermit` — the value already computed by `deriveTxCapabilities` and
- * passed in here, NOT a second `getFrequencyPermit` call and NOT `state.ptt`
- * (invariant R9). The reason CODES mirror the model-level `txPermit` entries
- * `toRadioViewModel` already emits, so there is one vocabulary for one
- * permit. Anything other than a positively `'allowed'` permit — denied,
- * ranges-unconfigured, tx-target-unknown — disables break-in, EXCEPT the
- * permit unknown that follows from a sourceless target (MOR-4433:
- * `txTarget` `unsupported` — the sourceless class (G7250 and the
- * sourceless-Yaesu shape) — has no source a wait
- * could resolve, so blocking break-in on it prohibits transmit with no
- * condition to wait out). The unknown permit still disables break-in while
- * a source exists (not-observed/stale/contradiction) and while no band table
- * is configured; that fail-closed pairing is additionally enforced by
- * `validateRadioViewModel`.
+ * BREAK-IN IS AN ORDINARY SETTING (MOR-5396). Break-in KEYS the transmitter,
+ * but arming it is an ordinary radio setting, gated only by its own reading
+ * and availability like every other control in this group. It used to be
+ * disabled whenever the model's `txPermit` was not `'allowed'`. The owner
+ * ruled on 2026-12-07 that the app does not limit transmit — only the radio
+ * does — so the static band table is information and never disables
+ * break-in: `txPermit` is a hand-written table per radio model with no
+ * region, and a wrong guess must not prohibit the setting. There is still
+ * no second permit: this function reads no frequency, no `txBands` and no
+ * `state.ptt` (invariant R9).
  */
 function deriveCwKeyerReasons(
   cwKeyer: CwKeyerViewModel | undefined, modeFilter: ModeFilterViewModel | undefined,
-  txPermit: FrequencyPermit, txTarget: TxTargetViewModel,
 ): Reason[] {
   if (!cwKeyer) return [];
   const modeReading = modeFilter?.currentMode.reading;
@@ -1774,17 +1765,6 @@ function deriveCwKeyerReasons(
   }
   if (cwKeyer.twinPeak.availability.structural && mode !== 'RTTY' && mode !== 'RTTY-R') {
     reasons.push({ field: 'cwKeyer.twinPeak', code: 'mutually-exclusive-control' });
-  }
-  // MOR-4433: the permit unknown that follows from a SOURCED target still
-  // disables break-in; only the unknown that follows from NO source does not
-  // — the shared `isSourcelessPermitUnknown` decision, no local copy.
-  if (cwKeyer.breakIn.availability.structural && txPermit.status !== 'allowed'
-    && !isSourcelessPermitUnknown(txTarget, txPermit)) {
-    reasons.push({
-      field: 'cwKeyer.breakIn',
-      code: txPermit.status === 'denied' ? 'out-of-band'
-        : txPermit.reason === 'ranges-unconfigured' ? 'capability-unavailable' : 'tx-target-unknown',
-    });
   }
   return reasons;
 }
@@ -2438,7 +2418,7 @@ function deriveRadioViewModel(
       disabledReasons.push({ field: 'rfFrontEnd.preamp', code: 'receiver-lacks-control' });
     }
   }
-  disabledReasons.push(...deriveCwKeyerReasons(cwKeyer, modeFilter, txPermit, txTarget));
+  disabledReasons.push(...deriveCwKeyerReasons(cwKeyer, modeFilter));
 
   return {
     topologyId: `${topology.structuralCount}/${topology.scheme}`,

@@ -2738,8 +2738,9 @@
     `__tests__/semantic-cw-keyer-wiring.component.test.ts`.
 
     It takes NO authority snapshot and no key intent: break-in is a SETTING,
-    gated inside the surface on the model's one `txPermit`, and the key/unkey
-    authority stays the single `<RxTxSurface>` above (decomposition R9).
+    gated inside the surface on its own reading alone (MOR-5396 — the band
+    table is information and never disables it), and the key/unkey authority
+    stays the single `<RxTxSurface>` above (decomposition R9).
   -->
   {#snippet cwKeyerSurface(showKeyerSpeed = true, showPitchHz = true, standard = false)}
     {#if view?.cwKeyer}

@@ -428,18 +428,37 @@ describe('key intent gating', () => {
     }, { onRequestKey, onRequestUnkey: vi.fn() });
   });
 
+  // MOR-5396 (owner, 2026-12-07: the app does not limit transmit, only the
+  // radio does): the band table is information. The key never gated on the
+  // permit; now the surface no longer NAMES it as a key-blocked reason either,
+  // so nothing here reads as a refusal. (The fact itself is still stated by
+  // the model's own `txPermit` entry as a sentence — pinned over real
+  // profiles in `radio-view-model-adapter.test.ts`.)
   it.each([
     ['1/ab', 'tx-permit-unknown'],
     ['2/ab_shared', 'tx-permit-denied'],
-  ] as const)('%s: a non-allowed permit remains advisory and names the reason (%s)', (id, reason) => {
+  ] as const)('%s: a non-allowed permit blocks nothing and is no longer named as a block (%s)', (id, gone) => {
     const onRequestKey = vi.fn();
     withSurface(topologyFixtures[id], IDLE_RX, (s) => {
       expect(s.key().disabled).toBe(false);
-      expect(s.reasons()).toContain(reason);
+      expect(s.reasons()).not.toContain(gone);
       s.key().click();
       flushSync();
       expect(onRequestKey).toHaveBeenCalledTimes(1);
     }, { onRequestKey, onRequestUnkey: vi.fn() });
+  });
+
+  // Kills: the shared predicate growing a permit clause back for one status
+  // only. `keyBlockedReasons` is what ATU TUNE reads on both skins.
+  it.each([
+    ['denied', '2/ab_shared'], ['unknown', '1/ab'],
+  ] as const)('keyBlockedReasons never returns a %s permit reason, on any TX snapshot', (status, id) => {
+    for (const tx of [IDLE_RX, snap({ radioTx: 'unknown' }), snap({ fault: 'x' })]) {
+      const reasons = keyBlockedReasons(topologyFixtures[id], tx);
+      expect(topologyFixtures[id].txPermit.status).toBe(status);
+      expect(reasons).not.toContain('tx-permit-denied');
+      expect(reasons).not.toContain('tx-permit-unknown');
+    }
   });
 
   it.each(IDS)('%s: audio-only scope does not change the key gate (scope is not a TX fact)', (id) => {
@@ -963,9 +982,11 @@ describe('MOR-2231 — TX controls carry the shared control-button vocabulary', 
 });
 
 describe('MOR-1474 — every key-blocked reason resolves to operator-legible copy', () => {
+  // MOR-5396: the two `tx-permit-*` codes stay in the VOCABULARY (the
+  // mapping below) but the shared predicate can no longer return them, so
+  // they are not in the "can return" set.
   const ALL_CODES: readonly KeyBlockedReason[] = [
-    'tx-target-unknown', 'tx-permit-denied', 'tx-permit-unknown',
-    'tx-fault', 'tx-busy', 'radio-transmitting', 'rf-state-unknown',
+    'tx-target-unknown', 'tx-fault', 'tx-busy', 'radio-transmitting', 'rf-state-unknown',
   ];
 
   it.each([

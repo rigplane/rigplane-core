@@ -8,10 +8,13 @@
  *       correction remains a non-TX setting intent, while exactly one
  *       `<RxTxSurface>` stays the authority
  *       (MOR-1262 decomposition R9);
- *   (b) break-in enabled under a permit that is not positively `'allowed'` —
- *       `denied` AND `unknown`, each pinned independently, on the widget AND
- *       in the handler (a `.click()` on a disabled button is a no-op, so the
- *       `disabled` assertion alone is vacuous — MOR-1304 F3);
+ *   (b) break-in gated on the band table again. Until MOR-5396 the surface
+ *       disabled every choice whenever the model's `txPermit` was not
+ *       positively `'allowed'` (`denied` AND `unknown`). The owner ruled on
+ *       2026-12-07 that the app does not limit transmit — only the radio
+ *       does — so break-in is an ordinary setting, gated only by its own
+ *       reading and availability. Both former permit statuses are pinned
+ *       independently, on the widget AND in the handler (MOR-1304 F3);
  *   (c) a second permit derivation appearing in the CW path (MOR-1296 §2);
  *   (d) the `twinPeak` mutex rendered without naming RTTY, leaving the
  *       operator a permanently-disabled control in a block they read as "CW"
@@ -31,8 +34,8 @@ import { flushSync, mount, unmount } from 'svelte';
 // @ts-expect-error -- Svelte does not publish types for its reactive test harness.
 import { proxy } from 'svelte/internal/client';
 import {
-  APF_CHOICES, BREAK_IN_REASON_KEY, CW_LEVELS, MUTEX_LABEL, POSTURE_LABEL,
-  breakInBlockedLabel, breakInPosture, textOf, type CwLevelField,
+  APF_CHOICES, CW_LEVELS, MUTEX_LABEL, POSTURE_LABEL,
+  breakInPosture, textOf, type CwLevelField,
 } from '../CwKeyerSurface.svelte';
 /** The legacy trio, pinned locally so the surface's own export space stays
  *  free of hard-coded choices (MOR-2729). */
@@ -47,7 +50,7 @@ import { topologyFixtures, withCwKeyer, withModeFilter, withTxAux } from '../fix
 import type {
   Availability, BreakInMode, CwKeyerField, CwKeyerViewModel, DisabledReason, RadioViewModel,
 } from '../radio-view-model';
-import { t, setLocale, getLocale } from '$lib/i18n';
+import { setLocale, getLocale } from '$lib/i18n';
 import type {
   ControlFeedbackPresentationInput, PresentationPhase,
 } from '../../primitives/control-feedback/control-feedback-presentation';
@@ -301,9 +304,11 @@ describe('the CW-keyer surface is NOT a key path (decomposition R9)', () => {
     // contract can.
     // MOR-4829: disabled-reason resolves availability metadata to tooltip text.
     // Its only runtime dependency is i18n; it introduces no command path.
+    // MOR-5396: `$lib/utils/tx-permit` LEFT the closure — the surface reads no
+    // permit at all any more, so nothing from the permit utility is imported.
     expect([...new Set(specifiers)]).toEqual([
       '$lib/i18n', './CwKeyerInstrumentHost.svelte', '$lib/types/capabilities',
-      './radio-view-model', '$lib/utils/tx-permit',
+      './radio-view-model',
       './pressed-of', '../primitives/reading-text', './disabled-reason', '$lib/transmit-capabilities', 'svelte',
       '../primitives/control-feedback/control-feedback-presentation',
       '../primitives/scalar/committed-scalar.svelte',
@@ -369,24 +374,19 @@ describe('the CW-keyer surface is NOT a key path (decomposition R9)', () => {
   });
 
   // Kills: (a) a key path, (c) a second permit derivation. Neither the key
-  // vocabulary nor the permit machinery may appear anywhere in this file —
-  // with exactly ONE exception (MOR-4433): the shared `isSourcelessPermitUnknown`
-  // predicate READ from `$lib/utils/tx-permit` (pinned below). A
-  // `getFrequencyPermit` call, a band-plan lookup, or any other import from
-  // the permit utility would be a second derivation and still fails here.
-  it('never mentions keying, PTT, the TX controller or a permit derivation', () => {
+  // vocabulary nor the permit machinery may appear anywhere in this file.
+  // MOR-5396: the file no longer reads a permit AT ALL — `txPermit` itself is
+  // forbidden here, not only its derivation. A `getFrequencyPermit` call, a
+  // band-plan lookup, or any import from the permit utility would be a second
+  // derivation and still fails here.
+  it('never mentions keying, PTT, the TX controller or a permit', () => {
     for (const forbidden of [
       'ptt', 'Ptt', 'PTT', 'requestKey', 'onRequestKey', 'onRequestUnkey', 'tx-controller',
       'TxAuthoritySnapshot', 'keyBlockedReasons', 'getFrequencyPermit', 'txBands', 'sendCommand',
-      '$lib/transport',
+      '$lib/transport', '$lib/utils/tx-permit', 'txPermit', 'isSourcelessPermitUnknown',
     ]) {
       expect(CODE).not.toContain(forbidden);
     }
-    // The single allowed `$lib/utils/tx-permit` import (see the specifier
-    // allow-list above) is the shared `isSourcelessPermitUnknown` predicate —
-    // a second permit derivation would have to name `getFrequencyPermit`,
-    // `txBands`, or another import, each of which fails above or in the list.
-    expect(CODE).toContain('isSourcelessPermitUnknown');
   });
 
   // Kills: the surface growing an authority prop or a key intent. The props
@@ -747,104 +747,88 @@ describe('Break-in Delay separates draft, submitted target and confirmed truth',
   });
 });
 
-/* ── (b) the break-in permit gate, fail-closed ─────────────────── */
+/* ── (b) break-in is an ordinary setting: never gated on the band table ── */
 
-describe('break-in obeys the ONE txPermit and fails closed', () => {
+/**
+ * MOR-5396 (owner, 2026-12-07: the app does not limit transmit, only the
+ * radio does). The model still carries `txPermit` — `2/ab_shared` reads
+ * `denied`, `1/ab` reads `unknown` — and the surface ignores it: every
+ * break-in choice stays enabled and its handler stays live, exactly as under
+ * `1/single`'s `allowed`. The ONLY gate is the field's own reading and
+ * availability (pinned further down).
+ */
+describe('break-in is an ordinary setting — gated only by its own reading, never by txPermit (MOR-5396)', () => {
+  const PERMIT_CASES = [
+    ['allowed', '1/single'],
+    ['denied', '2/ab_shared'],
+    ['unknown', '1/ab'],
+  ] as const;
+
   it('enables the break-in choices under a positively allowed permit', () => {
     const r = render(base());
     for (const [label] of BREAK_IN_CHOICES) {
       expect(r.el(`break-in-${label}`)!.hasAttribute('disabled')).toBe(false);
     }
-    expect(r.el('break-in')!.dataset.permitted).toBe('true');
     expect(r.el('break-in-blocked')).toBeNull();
     r.dispose();
   });
 
-  // Kills: enabling break-in under a DENIED permit. `2/ab_shared`'s permit is
-  // `denied`; `withCwKeyer` records the matching reason, as the validator
-  // requires.
-  it.each(BREAK_IN_CHOICES)('disables the %s choice under a denied permit', (label) => {
-    const r = render(withCwKeyer(topologyFixtures['2/ab_shared']));
-    expect(r.el(`break-in-${label}`)!.hasAttribute('disabled')).toBe(true);
+  // The fixtures really do carry the non-allowed permits this block is about
+  // — otherwise "enabled" below would prove nothing.
+  it.each(PERMIT_CASES)('fixture %s really reads that permit', (status, key) => {
+    expect(withCwKeyer(topologyFixtures[key]).txPermit.status).toBe(status);
+  });
+
+  // Kills: the permit gate coming back for ONE status only. `unknown` is not
+  // `denied`, and a `status === 'denied'` gate would pass the denied case
+  // while failing the unknown one.
+  it.each([
+    ['denied', '2/ab_shared'], ['unknown', '1/ab'],
+  ] as const)('keeps every break-in choice enabled under a %s permit', (_status, key) => {
+    const r = render(withCwKeyer(topologyFixtures[key]));
+    expect(r.el('break-in')!.hasAttribute('data-permitted')).toBe(false);
+    expect(r.el('break-in-blocked')).toBeNull();
+    for (const [label] of BREAK_IN_CHOICES) {
+      expect(r.el(`break-in-${label}`)!.hasAttribute('disabled')).toBe(false);
+      expect(r.el(`break-in-${label}`)!.getAttribute('aria-describedby')).toContain('-posture');
+    }
     r.dispose();
   });
 
   /**
-   * Kills: enabling break-in under an UNKNOWN permit — the deliberate
-   * over-disable of MOR-1296 O2, and the single most likely "fix" a future
-   * reader would apply. Pinned INDEPENDENTLY of the denied case: `unknown` is
-   * not `denied`, and a `status === 'denied'` gate would pass the test above
-   * while failing this one.
-   */
-  it.each(BREAK_IN_CHOICES)('disables the %s choice under an UNKNOWN permit', (label) => {
-    const r = render(withCwKeyer(topologyFixtures['1/ab']));
-    expect(r.el(`break-in-${label}`)!.hasAttribute('disabled')).toBe(true);
-    r.dispose();
-  });
-
-  /**
-   * The handler half, for BOTH non-allowed permits, dispatched as a real
-   * bubbling click rather than `.click()`. Kills: dropping the `permitAllowed`
-   * conjunct from `setBreakIn` — which the `disabled` assertions above cannot
-   * see, because jsdom fires nothing on a disabled button (MOR-1304 F3).
+   * The handler half, for BOTH former non-allowed permits. The old gate
+   * dropped the click in `setBreakIn`, which the `disabled` assertions above
+   * cannot see (MOR-1304 F3); here the click MUST reach the intent.
    */
   it.each([
     ['denied', '2/ab_shared'], ['unknown', '1/ab'],
-  ] as const)('emits no break-in intent under a %s permit, even bypassing disabled', (_s, key) => {
+  ] as const)('emits the break-in intent for every choice under a %s permit', (_status, key) => {
     const onBreakInMode = vi.fn();
     const r = render(withCwKeyer(topologyFixtures[key]), { onBreakInMode });
-    for (const [label] of BREAK_IN_CHOICES) press(r.el(`break-in-${label}`)!);
+    for (const [label, mode] of BREAK_IN_CHOICES) {
+      press(r.el(`break-in-${label}`)!);
+      flushSync();
+      expect(onBreakInMode).toHaveBeenLastCalledWith(mode);
+    }
+    expect(onBreakInMode).toHaveBeenCalledTimes(BREAK_IN_CHOICES.length);
+    r.dispose();
+  });
+
+  // Kills: break-in still keyed to the model's `disabledReasons` — a stale
+  // `cwKeyer.breakIn` entry (no producer emits one since MOR-5396) must not
+  // disable the setting or draw a blocked sentence.
+  it('ignores a stale cwKeyer.breakIn disabled reason and renders no blocked sentence', () => {
+    const onBreakInMode = vi.fn();
+    const stale = withReasons(base(), { field: 'cwKeyer.breakIn', code: 'out-of-band' });
+    const r = render(stale, { onBreakInMode });
+    for (const [label] of BREAK_IN_CHOICES) {
+      expect(r.el(`break-in-${label}`)!.hasAttribute('disabled')).toBe(false);
+    }
+    expect(r.el('break-in-blocked')).toBeNull();
+    press(r.el('break-in-full')!);
     flushSync();
-    expect(onBreakInMode).not.toHaveBeenCalled();
+    expect(onBreakInMode).toHaveBeenCalledExactlyOnceWith(2);
     r.dispose();
-  });
-
-  // Kills: swallowing the recorded reason and leaving a dead control with no
-  // cause. The validator guarantees the entry exists (MOR-1296 §3), so the
-  // surface only has to render it — and it must render the RIGHT one.
-  it.each([
-    ['2/ab_shared', 'out-of-band'], ['1/ab', 'tx-target-unknown'],
-  ] as const)('renders the recorded reason for %s', (key, code) => {
-    const view = withCwKeyer(topologyFixtures[key]);
-    const r = render({
-      ...view,
-      disabledReasons: view.disabledReasons.map(
-        (reason) => (reason.field === 'cwKeyer.breakIn' ? { field: reason.field, code } : reason),
-      ),
-    });
-    const blocked = r.el('break-in-blocked')!;
-    expect(blocked).not.toBeNull();
-    expect(blocked.dataset.reason).toBe(code);
-    expect(blocked.textContent!.trim()).toBe(breakInBlockedLabel(code));
-    r.dispose();
-  });
-
-  // Kills: a label map that drifts from the three codes the adapter can emit
-  // for this field (`deriveCwKeyerReasons`).
-  it('has a label for each of the three codes the CW break-in gate can record', () => {
-    expect(Object.keys(BREAK_IN_REASON_KEY).sort())
-      .toEqual(['capability-unavailable', 'out-of-band', 'tx-target-unknown']);
-  });
-
-  /* ── MOR-1474: operator-legible wording, reusing the MOR-1448 per-status
-     catalog keys for the SAME `txPermit`-sourced fact this field's
-     `deriveCwKeyerReasons` reads. ──────────────────────────────────────── */
-  describe('MOR-1474 — break-in block reason resolves through the shared TX-reason catalog', () => {
-    it.each([
-      ['out-of-band', 'core.band.tx.reason.outOfBand'],
-      ['capability-unavailable', 'core.band.tx.reason.rangesNotConfigured'],
-      ['tx-target-unknown', 'core.band.tx.reason.targetUnknown'],
-    ] as const)('composes code %s through core.cwKeyer.breakIn.blocked with reason key %s', (code, key) => {
-      expect(breakInBlockedLabel(code)).toBe(
-        t('core.cwKeyer.breakIn.blocked', { reason: t(key) }),
-      );
-    });
-
-    it('never leaks the raw disabledReasonCode into the rendered text', () => {
-      for (const code of ['out-of-band', 'capability-unavailable', 'tx-target-unknown'] as const) {
-        expect(breakInBlockedLabel(code)).not.toContain(code);
-      }
-    });
   });
 
   // Kills: a radio with no break-in capability growing the control anyway.
@@ -889,7 +873,7 @@ describe('break-in obeys the ONE txPermit and fails closed', () => {
     r.dispose();
   });
 
-  it.each(BREAK_IN_CHOICES)('emits the absolute %s intent when permitted', (label, mode) => {
+  it.each(BREAK_IN_CHOICES)('emits the absolute %s intent when its own reading allows', (label, mode) => {
     const onBreakInMode = vi.fn();
     const r = render(base(), { onBreakInMode });
     press(r.el(`break-in-${label}`)!);
@@ -1047,10 +1031,8 @@ describe('break-in obeys the ONE txPermit and fails closed', () => {
 /* ── (e) armed-vs-off is a rendered distinction, unknown fails closed ── */
 
 describe('break-in POSTURE distinguishes armed from off, and unknown from both', () => {
-  // The explicit MOR-1296 open-question-5 decision, made here: "armed but not
-  // permitted" reads differently from "off and not permitted", because the
-  // radio's own paddle can still key an armed keyer while this UI refuses to
-  // change the setting.
+  // "armed" reads differently from "off": the radio's own paddle keys an
+  // armed keyer, so the posture line must say which of the two is set.
   it.each([
     ['off', 'off'], ['semi', 'armed'], ['full', 'armed'],
   ] as const)('reads a %s break-in as posture %s', (value, posture) => {
@@ -1147,9 +1129,10 @@ describe('break-in POSTURE distinguishes armed from off, and unknown from both',
     expect(clipping).toEqual(['.sr-only']);
   });
 
-  // The two "not permitted" states are visibly different, which is the whole
-  // point of the decision above.
-  it('renders armed-and-not-permitted differently from off-and-not-permitted', () => {
+  // The two postures are visibly different — also under a permit the
+  // surface no longer reads: `2/ab_shared` denies it and the posture line
+  // still says exactly what the key will do.
+  it('renders armed differently from off, under a denied permit too', () => {
     const denied = withCwKeyer(topologyFixtures['2/ab_shared']);
     const armed = render(withCw({ breakIn: known<BreakInMode>('semi') }, denied));
     const armedText = armed.el('break-in')!.textContent;
@@ -1157,6 +1140,9 @@ describe('break-in POSTURE distinguishes armed from off, and unknown from both',
     const idle = render(withCw({ breakIn: known<BreakInMode>('off') }, denied));
     expect(idle.el('break-in')!.textContent).not.toBe(armedText);
     expect(armedText).toContain('ARMED');
+    // MOR-5396: no permit sentence is drawn any more, only the posture.
+    expect(armedText).toContain(POSTURE_LABEL.armed);
+    expect(armedText).not.toContain('permitted');
     idle.dispose();
   });
 });
@@ -1235,13 +1221,13 @@ describe('every sentence gets its own line, and the keys keep their gap', () => 
    *  read back, a reading beside its keys, not a sentence. */
   const SENTENCES = [
     ['posture', '[data-testid="cw-keyer-break-in"] .cw-keyer-row'],
-    ['break-in-blocked', '[data-testid="cw-keyer-break-in"] .cw-keyer-row'],
     ['apf-mutex', '[data-testid="cw-keyer-apf"]'],
     ['twin-peak-mutex', '[data-testid="cw-keyer-twin-peak"]'],
   ] as const;
 
-  /** One view carrying all four at once: `2/ab_shared` denies the permit and
-   *  records the break-in reason, and both mutex reasons are added on top. */
+  /** One view carrying all three at once: the posture line and both mutex
+   *  reasons added on top. (MOR-5396 removed the fourth sentence — the
+   *  break-in "not permitted" line — together with the permit gate.) */
   const everySentence = (): RadioViewModel => withReasons(
     withCwKeyer(topologyFixtures['2/ab_shared']),
     { field: 'cwKeyer.apf', code: 'mutually-exclusive-control' },
@@ -1250,7 +1236,7 @@ describe('every sentence gets its own line, and the keys keep their gap', () => 
 
   // Kills: any sentence left inside `.cw-keyer-row`, where it can only
   // stretch the row or wrap between the keys.
-  it('renders all four sentences, none of them inside a keys row', () => {
+  it('renders all three sentences, none of them inside a keys row', () => {
     const r = render(everySentence());
     const rows = [...target.querySelectorAll<HTMLElement>('.cw-keyer-row')];
     expect(rows.length).toBeGreaterThan(0);
