@@ -259,9 +259,17 @@ class ManagedTransmitBlockRecord(TypedDict):
 
 class TxObservationRecord(TypedDict):
     """The ``txObservation`` block: the canonical observed-PTT evidence,
-    independent of the managed authority (``core.tx_observation``)."""
+    independent of the managed authority (``core.tx_observation``).
+
+    ``txReadback`` is the profile-declared capability (``tx_readback`` tag,
+    derived in ``profiles.rig_loader`` from ``[state_acquisition]``): whether
+    a TX-state reading can arrive at all. A radio without it reads
+    ``observedPtt: "unknown"`` forever, and every TX surface must render its
+    key as unconfirmed rather than "TX".
+    """
 
     observedPtt: Literal["on", "off", "unknown"]
+    txReadback: Literal["supported", "unsupported"]
 
 
 class ManagedTransmitDocument(TypedDict):

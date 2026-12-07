@@ -146,7 +146,7 @@
   import type {
     VfoOperationCallbacks, VfoOperationProjectionInput,
   } from '../../semantic/vfo-operation-projection';
-  import { faultMessage, isCompletedCutFault, isNotTransmittingNotice, keyBlockedReasons } from '../../semantic/rx-tx-surface';
+  import { faultMessage, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice, keyBlockedReasons } from '../../semantic/rx-tx-surface';
   import VfoSurface, { type VfoSelection } from '../../semantic/VfoSurface.svelte';
   import SemanticControlPanel from '../layout/SemanticControlPanel.svelte';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
@@ -2341,8 +2341,9 @@
            sentence as the TX panel, through `faultMessage`.
            MOR-5433: the accepted-but-silent notice is likewise never
            pending recovery — it reads as its sentence from the moment it
-           fires, whether the key is still held or already released. -->
-      {@const settledCut = (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault)}
+           fires, whether the key is still held or already released.
+           Round 2: the unknown-TX-state notice is the same class. -->
+      {@const settledCut = (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
       <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
         {#if settledCut}
           <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>

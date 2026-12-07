@@ -14,7 +14,7 @@ import { t } from '$lib/i18n';
 import { BLOCKED_REASON_KEY } from '$lib/i18n/blocked-reasons';
 import type { DisabledReason, DisabledReasonCode, RadioViewModel, TxTargetViewModel } from './radio-view-model';
 import { isSourcelessPermitUnknown } from '$lib/utils/tx-permit';
-import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, NOT_TRANSMITTING_FAULT, isCompletedCutFault, isNotTransmittingNotice } from './rx-tx-codes';
+import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice } from './rx-tx-codes';
 
 /**
  * The subset of the managed server projection this surface reads. `fault` stays `string | null`
@@ -28,6 +28,9 @@ export interface TxAuthoritySnapshot {
   intent: 'momentary' | 'latched' | null;
   radioTx: 'off' | 'on' | 'unknown';
   txRisk: 'none' | 'uncertain' | 'confirmed-on';
+  /** MOR-5433 round 2: the profile-declared TX-readback capability. Absent
+   *  (older server, hand-built fixture) reads as `supported`. */
+  txReadback?: 'supported' | 'unsupported';
   fault: string | null;
   faultDetail?: readonly string[] | null;
   fresh?: boolean;
@@ -150,7 +153,7 @@ export const targetUnknownMessage = (reason: TxTargetUnknownReason): string =>
  * `rx-tx-codes.ts` (MOR-2718) so the page guard's scan can import them;
  * re-exported here to keep this module's surface unchanged.
  */
-export { FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, isCompletedCutFault, isNotTransmittingNotice } from './rx-tx-codes';
+export { FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice } from './rx-tx-codes';
 export type TxIneligibilityReason = (typeof FAULT_REASON_CODES)[number];
 /**
  * Per-leg catalog keys. Same F4 doctrine as `TARGET_REASON_KEY` above: each
@@ -193,6 +196,9 @@ export function faultMessage(tx: TxAuthoritySnapshot): string {
   if (tx.fault === NOT_TRANSMITTING_FAULT) {
     return t('core.toast.txRadioNotTransmitting');
   }
+  if (tx.fault === UNKNOWN_TX_STATE_FAULT) {
+    return t('core.toast.txStateUnknown');
+  }
   if (isCompletedCutFault(tx.fault)) {
     return t('core.toast.txTotExpired');
   }
@@ -216,6 +222,46 @@ export function rfState(tx: TxAuthoritySnapshot): RfState {
 /** An unrecognised phase reads as 'pending' — never as 'idle' ("nothing is happening"). */
 export const txSessionState = (tx: TxAuthoritySnapshot): TxSessionState =>
   SESSION_BY_PHASE[tx.phase] ?? 'pending';
+
+/**
+ * MOR-5433 round 2 — the ONE rule every TX chrome reads: the indicator
+ * follows the radio's readback, not our command.
+ *
+ * - `on-air`: the readback says transmitting — the only state that may
+ *   render a bare `TX`.
+ * - `keying`: our key is outstanding but the readback has not said on yet —
+ *   render the keying wording, never `TX`.
+ * - `unconfirmed`: our key is outstanding and the radio declares no TX
+ *   readback at all — render the unconfirmed mark, never a bare `TX`.
+ * - `owed`: the release is still owed (releasing) without a confirming
+ *   readback — the legacy fail-closed hollow TX, unchanged: unkeying and
+ *   force-off behave exactly as before.
+ * - `none`: no intent outstanding — chrome follows `rfState()` as before.
+ *
+ * One shared mechanism for every radio and every surface; no per-model
+ * branches anywhere.
+ */
+export type ManagedTxClaim = 'on-air' | 'keying' | 'unconfirmed' | 'owed' | 'none';
+
+/** Whether managed intent is still held (the key window, fault included). */
+const intentHeld = (tx: TxAuthoritySnapshot): boolean =>
+  tx.phase === 'key-confirm-pending'
+  || tx.phase === 'active'
+  || (tx.phase === 'failed' && tx.intent !== null);
+
+/** Whether the radio declares a TX-state readback (absent reads as yes). */
+const readbackSupported = (tx: TxAuthoritySnapshot): boolean =>
+  tx.txReadback !== 'unsupported';
+
+export function txClaim(tx: TxAuthoritySnapshot): ManagedTxClaim {
+  if (tx.radioTx === 'on' || tx.txRisk === 'confirmed-on') return 'on-air';
+  if (intentHeld(tx)) return readbackSupported(tx) ? 'keying' : 'unconfirmed';
+  if (tx.phase === 'releasing') return 'owed';
+  return 'none';
+}
+
+/** The short unconfirmed-TX mark for text slots: the ticket's own wording. */
+export const unconfirmedTxLabel = (): string => t('core.rxTx.rf.unconfirmedTx');
 
 /**
  * Reasons remain visible for operator context; the server performs admission
@@ -258,8 +304,9 @@ export function keyBlockedReasons(
   // over at once while `lastError` still named the cut. It must not
   // appear in the key-blocked hint. MOR-5433: the accepted-but-silent
   // notice (`isNotTransmittingNotice`) is the same kind of notice-only
-  // verdict — it must not block the next key either.
-  if (!isCompletedCutFault(tx.fault) && !isNotTransmittingNotice(tx.fault) && (tx.fault !== null || tx.phase === 'failed')) add('tx-fault');
+  // verdict — it must not block the next key either. Round 2: the
+  // unknown-TX-state notice (`isUnknownTxStateNotice`) is the same class.
+  if (!isCompletedCutFault(tx.fault) && !isNotTransmittingNotice(tx.fault) && !isUnknownTxStateNotice(tx.fault) && (tx.fault !== null || tx.phase === 'failed')) add('tx-fault');
   if (tx.phase !== 'idle' && tx.phase !== 'failed') add('tx-busy');
   /**
    * MOR-1906. `txRisk` used to collapse into `tx-busy`, which renders as "a TX

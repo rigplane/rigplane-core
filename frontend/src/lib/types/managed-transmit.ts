@@ -15,7 +15,11 @@ export function managedTxRefusalToastCode(code: string): string {
 }
 
 export type ManagedTransmitIntent = { kind: 'rx' } | { kind: 'transmit' } | { kind: 'ptt'; owner: string };
-export type ManagedTransmitDocument = Readonly<{ schemaVersion: 1; sampledAt: string; managedTransmit: { status: 'available'; intent: ManagedTransmitIntent; releaseRequired: boolean; lastError: string | null; lastActuation: { operation: 'ptt_on' | 'transmit_on' | 'force_receive'; result: 'accepted' | 'rejected' | 'uncertain'; attemptId: string } | null; abortErrors: readonly { operation: 'stop_cw' | 'stop_tune'; error: string }[]; tot: { configuredSeconds: number | null; active: boolean; remainingMs: number | null; expiresAt: string | null } } | { status: 'unavailable'; reason: 'authority_not_composed' }; txObservation: { observedPtt: 'on' | 'off' | 'unknown' } }>;
+/** MOR-5433 round 2: the profile-declared TX-readback capability, from
+ *  `txObservation.txReadback`. A radio without it never reports TX state,
+ *  so its key renders as unconfirmed, never as bare "TX". */
+export type TxReadbackSupport = 'supported' | 'unsupported';
+export type ManagedTransmitDocument = Readonly<{ schemaVersion: 1; sampledAt: string; managedTransmit: { status: 'available'; intent: ManagedTransmitIntent; releaseRequired: boolean; lastError: string | null; lastActuation: { operation: 'ptt_on' | 'transmit_on' | 'force_receive'; result: 'accepted' | 'rejected' | 'uncertain'; attemptId: string } | null; abortErrors: readonly { operation: 'stop_cw' | 'stop_tune'; error: string }[]; tot: { configuredSeconds: number | null; active: boolean; remainingMs: number | null; expiresAt: string | null } } | { status: 'unavailable'; reason: 'authority_not_composed' }; txObservation: { observedPtt: 'on' | 'off' | 'unknown'; txReadback: TxReadbackSupport } }>;
 
 const record = (value: unknown, path: string): Record<string, unknown> => { if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`Invalid managed transmit payload at ${path}`); return value as Record<string, unknown>; };
 const exact = (value: Record<string, unknown>, keys: readonly string[], path: string) => { if (Object.keys(value).some((key) => !keys.includes(key)) || keys.some((key) => !(key in value))) throw new TypeError(`Invalid managed transmit payload at ${path}`); };
@@ -30,7 +34,13 @@ const finite = (v: unknown, p: string) => { if (typeof v !== 'number' || !Number
 
 export function validateManagedTransmitDocument(value: unknown): ManagedTransmitDocument {
   const root = record(value, '$'); exact(root, ['schemaVersion', 'sampledAt', 'managedTransmit', 'txObservation'], '$'); if (root.schemaVersion !== 1) throw new TypeError('Invalid managed transmit payload at $.schemaVersion'); string(root.sampledAt, '$.sampledAt');
-  const observation = record(root.txObservation, '$.txObservation'); exact(observation, ['observedPtt'], '$.txObservation'); if (!['on', 'off', 'unknown'].includes(string(observation.observedPtt, '$.txObservation.observedPtt'))) throw new TypeError('Invalid managed transmit payload at $.txObservation.observedPtt');
+  const observation = record(root.txObservation, '$.txObservation'); required(observation, ['observedPtt'], '$.txObservation'); if (!['on', 'off', 'unknown'].includes(string(observation.observedPtt, '$.txObservation.observedPtt'))) throw new TypeError('Invalid managed transmit payload at $.txObservation.observedPtt');
+  // MOR-5433 round 2 (receivers tolerate the unknown): an older server
+  // predates `txReadback` — absent reads as `supported`, the previous
+  // behaviour, never as a failure of the whole snapshot. Present but
+  // malformed still rejects.
+  if (observation.txReadback === undefined) observation.txReadback = 'supported';
+  else if (!['supported', 'unsupported'].includes(string(observation.txReadback, '$.txObservation.txReadback'))) throw new TypeError('Invalid managed transmit payload at $.txObservation.txReadback');
   const managed = record(root.managedTransmit, '$.managedTransmit');
   if (managed.status === 'unavailable') { required(managed, ['status', 'reason'], '$.managedTransmit'); if (managed.reason !== 'authority_not_composed') throw new TypeError('Invalid managed transmit payload at $.managedTransmit.reason'); return value as ManagedTransmitDocument; }
   required(managed, ['status', 'intent', 'releaseRequired', 'lastError', 'lastActuation', 'abortErrors', 'tot'], '$.managedTransmit'); if (managed.status !== 'available' || typeof managed.releaseRequired !== 'boolean' || !(managed.lastError === null || typeof managed.lastError === 'string')) throw new TypeError('Invalid managed transmit payload at $.managedTransmit');

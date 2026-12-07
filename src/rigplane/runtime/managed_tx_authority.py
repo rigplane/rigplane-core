@@ -41,6 +41,7 @@ from rigplane.runtime.managed_tx_state import (
     PttDown,
     PttUp,
     RADIO_NOT_TRANSMITTING_LAST_ERROR,
+    TX_STATE_UNKNOWN_LAST_ERROR,
     RetryForceReceive,
     TransmitOn,
     reduce_managed_tx,
@@ -1429,12 +1430,17 @@ class ManagedTxAuthority:
         self._not_transmitting_due = self._clock() + NOT_TRANSMITTING_CHECK_DELAY_S
 
     def _note_not_transmitting_locked(self) -> None:
-        """Notice-only verdict: the key was accepted but the radio reads RX.
+        """Notice-only verdicts for an accepted key the readback never confirms.
 
         Fires about a second after an accepted key while transmit is still
-        requested and the readback reports a clearly-receive observation
-        newer than the key — never unknown, never stale, never from before
-        the key. Radios with no TX state give no verdict. Sets
+        requested. A clearly-receive observation newer than the key records
+        ``radio_not_transmitting``; a readback that is neither clearly
+        receive nor clearly transmit — unknown, stale, or the radio stopped
+        answering — records ``tx_state_unknown``. Never unknown-from-before
+        the key, never stale-as-receive: short unknown samples around key
+        and release resolve before this one-shot deadline, so they produce
+        no verdict on their own and the line never flickers. Radios with no
+        TX state (no RX leg on the probe) give no verdict. Sets
         ``last_error`` (the UI fault line and the support report carry it)
         with one warning log; it never unkeys, refuses or blocks anything.
         """
@@ -1453,11 +1459,25 @@ class ManagedTxAuthority:
         except Exception:
             logger.debug("managed TX not-transmitting readback failed", exc_info=True)
             return
-        if not clearly_receive:
+        if clearly_receive:
+            self._state = replace(state, last_error=RADIO_NOT_TRANSMITTING_LAST_ERROR)
+            logger.warning(
+                "managed TX key accepted but the radio still reports receive; "
+                "leaving the key held (notice only)"
+            )
+            self._notify_changed_locked()
             return
-        self._state = replace(state, last_error=RADIO_NOT_TRANSMITTING_LAST_ERROR)
+        tx_probe = getattr(self._radio_tx, "radio_tx_since", None)
+        try:
+            clearly_transmit = bool(tx_probe(started)) if tx_probe is not None else False
+        except Exception:
+            logger.debug("managed TX not-transmitting readback failed", exc_info=True)
+            return
+        if clearly_transmit:
+            return
+        self._state = replace(state, last_error=TX_STATE_UNKNOWN_LAST_ERROR)
         logger.warning(
-            "managed TX key accepted but the radio still reports receive; "
+            "managed TX key accepted but the radio's TX state is unknown; "
             "leaving the key held (notice only)"
         )
         self._notify_changed_locked()

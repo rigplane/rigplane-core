@@ -20,8 +20,8 @@
   import type { RadioViewModel } from './radio-view-model';
   import {
     RF_LABEL, RF_MARK, SESSION_LABEL, blockedLabel, faultMessage, keyBlockedReasons, nextSurfaceId,
-    rfState, rfUnconfirmedLabel, targetUnknownMessage, txDisabledReasons, txSessionState,
-    viewBlockedLabel,
+    rfState, rfUnconfirmedLabel, targetUnknownMessage, txClaim, txDisabledReasons, txSessionState,
+    unconfirmedTxLabel, viewBlockedLabel,
     type RfState, type TxAuthoritySnapshot,
   } from './rx-tx-surface';
 
@@ -54,6 +54,23 @@
 
   const blockedId = nextSurfaceId();
   let rf = $derived(rfState(tx));
+  // MOR-5433 round 2: the label follows the readback, not the command.
+  // `keying` blanks it (the session line beside it already says keying);
+  // `unconfirmed` shows the unconfirmed mark with the hollow treatment.
+  let claim = $derived(txClaim(tx));
+  let badgeRf: RfState = $derived(
+    claim === 'keying' ? 'receiving' : claim === 'unconfirmed' ? 'uncertain' : rf,
+  );
+  let rfText = $derived(
+    claim === 'keying'
+      ? ''
+      : claim === 'unconfirmed'
+        ? unconfirmedTxLabel()
+        : standard && rf === 'receiving' ? 'RX' : RF_LABEL[rf],
+  );
+  let rfSentence = $derived(
+    badgeRf === 'uncertain' ? rfUnconfirmedLabel(badgeRf) : null,
+  );
   let session = $derived(txSessionState(tx));
   let blocked = $derived(keyBlockedReasons(view, tx));
   let visibleBlocked = $derived(blocked.filter((code) => code !== 'rf-state-unknown'));
@@ -150,12 +167,12 @@
     role="status" data-testid="rx-tx-state" hidden={!standard && !showTxState}
     data-rf={rf} data-session={session} data-intent={tx.intent ?? undefined}
   >
-    <span class="rx-tx-mark" data-testid="rx-tx-rf-mark" aria-hidden="true">{RF_MARK[rf]}</span>
+    <span class="rx-tx-mark" data-testid="rx-tx-rf-mark" aria-hidden="true">{RF_MARK[badgeRf]}</span>
     <span
       class="rx-tx-label v2-status-indicator" data-testid="rx-tx-rf-label"
-      data-color={RF_BADGE[rf].color} data-active={RF_BADGE[rf].active}
-      aria-label={rfUnconfirmedLabel(rf) ?? undefined}
-    >{standard && rf === 'receiving' ? 'RX' : RF_LABEL[rf]}</span>
+      data-color={RF_BADGE[badgeRf].color} data-active={RF_BADGE[badgeRf].active}
+      aria-label={rfSentence ?? undefined}
+    >{rfText}</span>
     {#if session !== 'idle'}<span class="rx-tx-session">{SESSION_LABEL[session]}</span>{/if}
     {#if tx.intent}<span class="rx-tx-intent">· {tx.intent}</span>{/if}
   </p>

@@ -10,7 +10,11 @@ from rigplane.core.tx_observation import ObservedPtt
 from rigplane.runtime.managed_tx_authority import ManagedTxProjection
 from rigplane.runtime.managed_tx_state import ManagedTxIntent, ManagedTxIntentKind
 
-from .api_contract import ManagedTransmitDocument, ManagedTxIntentRecord  # noqa: TID251
+from .api_contract import (  # noqa: TID251
+    ManagedTransmitDocument,
+    ManagedTxIntentRecord,
+    TxObservationRecord,
+)
 
 __all__ = ["build_managed_tx_view"]
 
@@ -20,15 +24,22 @@ def build_managed_tx_view(
     observed_ptt: ObservedPtt,
     *,
     sampled_at: datetime,
+    tx_readback_supported: bool = True,
 ) -> ManagedTransmitDocument:
     """Serialize one authority snapshot and independent observed PTT evidence.
 
     THE producer of the managed-transmit document record (MOR-4279): the
     HTTP endpoint and the control-WS ``managed_transmit_changed`` event
-    serialize this same typed record.
+    serialize this same typed record. ``tx_readback_supported`` is the
+    profile-declared ``tx_readback`` capability: whether a TX-state reading
+    can arrive at all (MOR-5433 round 2).
     """
 
     sampled_at_text = _utc_milliseconds(sampled_at)
+    observation: TxObservationRecord = {
+        "observedPtt": observed_ptt.value,
+        "txReadback": "supported" if tx_readback_supported else "unsupported",
+    }
     if projection is None:
         return {
             "schemaVersion": 1,
@@ -37,7 +48,7 @@ def build_managed_tx_view(
                 "status": "unavailable",
                 "reason": "authority_not_composed",
             },
-            "txObservation": {"observedPtt": observed_ptt.value},
+            "txObservation": observation,
         }
 
     state = projection.state
@@ -83,7 +94,7 @@ def build_managed_tx_view(
                 ),
             },
         },
-        "txObservation": {"observedPtt": observed_ptt.value},
+        "txObservation": observation,
     }
 
 

@@ -1,4 +1,4 @@
-import type { ManagedTransmitDocument } from '$lib/types/managed-transmit';
+import type { ManagedTransmitDocument, TxReadbackSupport } from '$lib/types/managed-transmit';
 
 export type ManagedTxPhase = 'idle' | 'key-confirm-pending' | 'active' | 'releasing' | 'failed';
 export type ManagedTxIntent = 'momentary' | 'latched' | null;
@@ -9,6 +9,10 @@ export interface ManagedTxState {
   intent: ManagedTxIntent;
   radioTx: 'off' | 'on' | 'unknown';
   txRisk: 'none' | 'uncertain' | 'confirmed-on';
+  /** MOR-5433 round 2: the profile-declared TX-readback capability. Absent
+   *  (older server, hand-built fixture) reads as `supported`, the previous
+   *  behaviour. */
+  txReadback?: TxReadbackSupport;
   fault: string | null;
   faultDetail: null;
   fresh: boolean;
@@ -20,6 +24,7 @@ export interface ManagedTxState {
 
 const UNKNOWN: ManagedTxState = Object.freeze({
   phase: 'idle', intent: null, radioTx: 'unknown', txRisk: 'none',
+  txReadback: 'supported',
   fault: null, faultDetail: null,
   fresh: false, releaseRequired: false, configuredSeconds: null,
   remainingMs: null, lastOperation: null,
@@ -27,7 +32,7 @@ const UNKNOWN: ManagedTxState = Object.freeze({
 
 // `satisfies` fails type-checking when this map misses or adds a `ManagedTxState` field.
 const MANAGED_TX_FIELDS = Object.keys({
-  phase: true, intent: true, radioTx: true, txRisk: true, fault: true, faultDetail: true,
+  phase: true, intent: true, radioTx: true, txRisk: true, txReadback: true, fault: true, faultDetail: true,
   fresh: true, releaseRequired: true, configuredSeconds: true, remainingMs: true,
   lastOperation: true,
 } satisfies Record<keyof ManagedTxState, true>) as ReadonlyArray<keyof ManagedTxState>;
@@ -57,6 +62,7 @@ export function projectManagedTx(
   else phase = radioTx === 'on' ? 'active' : 'key-confirm-pending';
   return Object.freeze({
     phase, intent, radioTx, txRisk,
+    txReadback: document.txObservation.txReadback ?? 'supported',
     fault: managed.lastError, faultDetail: null, fresh: true,
     releaseRequired: managed.releaseRequired,
     configuredSeconds: managed.tot.configuredSeconds,

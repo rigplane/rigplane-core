@@ -530,9 +530,12 @@ class ManagedTransmitBlockPublic(_Strict):
 class TxObservationPublic(_Strict):
     """The ``txObservation`` block: canonical observed-PTT evidence
     (``core.tx_observation.ObservedPtt``), independent of the managed
-    authority."""
+    authority. ``txReadback`` is the profile-declared ``tx_readback``
+    capability (MOR-5433 round 2): whether a TX-state reading can arrive
+    at all."""
 
     observedPtt: Literal["on", "off", "unknown"]
+    txReadback: Literal["supported", "unsupported"]
 
 
 class ManagedTransmitDocumentPublic(_Strict):

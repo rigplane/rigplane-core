@@ -53,6 +53,23 @@ class ManagedTxActuationRefused(CommandError):
 #: the notice outlives the over; the next accepted key clears it (``_on``).
 RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
 
+#: What an accepted key with an unreadable TX state leaves in
+#: ``ManagedTxState.last_error`` (MOR-5433 round 2): the key command was
+#: accepted yet at the same one-shot deadline the readback was neither
+#: clearly-receive nor clearly-transmit — unknown, stale, or the radio
+#: stopped answering. Same notice-only lifecycle as
+#: ``RADIO_NOT_TRANSMITTING_LAST_ERROR``: it survives the release that
+#: follows, the next accepted key clears it, and it never refuses, unkeys,
+#: or blocks anything.
+TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
+
+#: Every MOR-5433 notice-only verdict: informational like a completed cut,
+#: never key-blocking (the UI key-blocked hint and the pending-recovery
+#: note skip these; the fault line and the support report carry them).
+NOTICE_LAST_ERRORS = frozenset(
+    {RADIO_NOT_TRANSMITTING_LAST_ERROR, TX_STATE_UNKNOWN_LAST_ERROR}
+)
+
 
 class ReleasePlan(StrEnum):
     PTT_RELEASE = "ptt_release"
@@ -334,15 +351,16 @@ def _settle(state: ManagedTxState, event: ActuationSettled) -> ManagedTxTransiti
                 else settled.release_plan
             ),
             last_error=(
-                # MOR-5433: the accepted-but-silent notice outlives the
-                # over it names — a clean release must not clear it, or
-                # nothing would remain for the support report. A newer
-                # verdict (a rejection, a release error) still wins, and
-                # the next accepted key clears it in ``_on``.
+                # MOR-5433: the accepted-but-silent and TX-state-unknown
+                # notices outlive the over they name — a clean release
+                # must not clear them, or nothing would remain for the
+                # support report. A newer verdict (a rejection, a release
+                # error) still wins, and the next accepted key clears
+                # them in ``_on``.
                 state.last_error
                 if (
                     event.result is ActuationResult.ACCEPTED
-                    and state.last_error == RADIO_NOT_TRANSMITTING_LAST_ERROR
+                    and state.last_error in NOTICE_LAST_ERRORS
                 )
                 else (
                     None

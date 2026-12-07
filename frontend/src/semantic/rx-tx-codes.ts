@@ -53,4 +53,20 @@ export const NOT_TRANSMITTING_FAULT = 'radio_not_transmitting';
 /** True for the accepted-but-silent notice rather than a blocking fault. */
 export const isNotTransmittingNotice = (fault: string | null | undefined): boolean =>
   fault === NOT_TRANSMITTING_FAULT;
+
+/**
+ * MOR-5433 round 2 — the accepted-key-with-unknown-TX-state notice code.
+ *
+ * The key command was accepted yet at the same one-shot deadline the
+ * readback was neither clearly receive nor clearly transmit (unknown,
+ * stale, or the radio stopped answering). Same informational class as the
+ * accepted-but-silent notice: never key-blocking, never a refusal — the
+ * fault line and the support report carry it. Surfaces that classify
+ * faults read this predicate — never a second `=== 'tx_state_unknown'`
+ * table elsewhere.
+ */
+export const UNKNOWN_TX_STATE_FAULT = 'tx_state_unknown';
+/** True for the unknown-TX-state notice rather than a blocking fault. */
+export const isUnknownTxStateNotice = (fault: string | null | undefined): boolean =>
+  fault === UNKNOWN_TX_STATE_FAULT;
 export type FaultReasonCode = (typeof FAULT_REASON_CODES)[number];

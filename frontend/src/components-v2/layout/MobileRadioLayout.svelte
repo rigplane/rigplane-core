@@ -35,6 +35,7 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import SemanticRadioSurfaces from '../wiring/SemanticRadioSurfaces.svelte';
   import type { VfoFactKind } from '../../semantic/VfoIndicatorRow.svelte';
+  import { txClaim } from '../../semantic/rx-tx-surface';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import type { InstrumentComposition } from '../wiring/instrument-composition';
   import MobileChipBar from './mobile-chip-bar.svelte';
@@ -465,6 +466,10 @@
   let pttMode: 'idle' | 'held' | 'latched' = $derived(
     latched ? 'latched' : owned ? 'held' : 'idle'
   );
+  // MOR-5433 round 2: the FAB follows the readback, not the command — `TX`
+  // only once the readback says on, the unconfirmed mark where the radio
+  // declares no TX readback.
+  let pttFabClaim = $derived(txClaim(txState));
 
   // ── TX color (depends only on canonical managed RF state) ──
   let txPermit = $derived(getTxPermit(mainVfo.freq, caps?.txBands));
@@ -650,7 +655,7 @@
             use:pttButton
             title={txPermit === 'denied' ? t('core.mobile.tx.notAllowedFreq') : t('core.mobile.tx.pushToTalk')}
           >
-            {pttMode === 'held' ? 'TX' : 'PTT'}
+            {pttMode === 'held' && pttFabClaim === 'on-air' ? 'TX' : pttMode === 'held' && pttFabClaim === 'unconfirmed' ? 'TX…' : 'PTT'}
           </button>
         {/if}
       {/if}

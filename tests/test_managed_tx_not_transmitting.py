@@ -1,12 +1,16 @@
 # mypy: disable-error-code=untyped-decorator
-"""MOR-5433: the accepted-but-silent key verdict (notice only).
+"""MOR-5433: the accepted-key verdicts (notice only).
 
 After an accepted key, if within about a second the existing readback
 reports a clearly-receive observation newer than the key — not unknown,
 not stale — while transmit is still requested, the authority records
-``last_error="radio_not_transmitting"`` with one warning log. The verdict
-never unkeys, refuses or blocks anything: the release debt stays intact,
-the release preserves the notice, and the next accepted key clears it.
+``last_error="radio_not_transmitting"`` with one warning log. If the
+readback is neither clearly receive nor clearly transmit at that same
+one-shot deadline — unknown, stale, or the radio stopped answering —
+it records ``last_error="tx_state_unknown"`` instead (round 2). Either
+verdict never unkeys, refuses or blocks anything: the release debt stays
+intact, the release preserves the notice, and the next accepted key
+clears it.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from rigplane.runtime.managed_tx_effect_lane import ManagedTxActuator
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     RADIO_NOT_TRANSMITTING_LAST_ERROR,
+    TX_STATE_UNKNOWN_LAST_ERROR,
     AbortOperation,
     ActuationResult,
     ActuationSettled,
@@ -401,3 +406,121 @@ async def test_tx_and_stale_readbacks_report_no_receive_for_both_families(
         assert composition2.radio_rx_since(9.0) is False
     finally:
         await composition2.shutdown(asyncio.Event())
+
+
+# ---------------------------------------------------------------------------
+# Round 2, item 3: the readback answers neither RX nor TX at the deadline
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_silent_readback_sets_unknown_notice_and_keeps_key_held(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No observation at all: the radio never answered the key."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        clock.now = 100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="rigplane.runtime.managed_tx_authority"
+        ):
+            await managed._process_due()
+        assert len(caplog.records) == 1
+        assert "TX state is unknown" in caplog.records[0].message
+
+        state = (await _snapshot(managed)).state
+        assert state.last_error == TX_STATE_UNKNOWN_LAST_ERROR
+        # Notice only: the key is still held, the release debt intact.
+        assert state.intent.kind is ManagedTxIntentKind.PTT
+        assert state.release_required
+
+        # A clean release preserves the notice for the support report.
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+        released = (await _snapshot(managed)).state
+        assert released.last_error == TX_STATE_UNKNOWN_LAST_ERROR
+
+        # The next accepted key starts a new over and clears the notice.
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        assert (await _snapshot(managed)).state.last_error is None
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+    finally:
+        await _idle_close(managed)
+
+
+@pytest.mark.asyncio
+async def test_stale_readback_sets_unknown_notice_not_silent() -> None:
+    """An observation older than the key is not evidence either way."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(99.0, tx=False)
+        clock.now = 100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error == (
+            TX_STATE_UNKNOWN_LAST_ERROR
+        )
+    finally:
+        await _idle_close(managed)
+
+
+@pytest.mark.asyncio
+async def test_fresh_tx_readback_gives_no_unknown_verdict() -> None:
+    """A radio that went to TX as keyed never trips the unknown notice."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(100.2, tx=True)
+        clock.now = 100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error is None
+    finally:
+        await _idle_close(managed)
+
+
+@pytest.mark.asyncio
+async def test_unknown_verdict_yields_to_fresh_receive() -> None:
+    """A fresh RX observation records the silent verdict, never unknown."""
+    probe = FakeProbe()
+    managed, clock, _ = _authority(probe)
+    try:
+        assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+        probe.observe(100.5, tx=False)
+        clock.now = 100.0 + NOT_TRANSMITTING_CHECK_DELAY_S
+        await managed._process_due()
+        assert (await _snapshot(managed)).state.last_error == (
+            RADIO_NOT_TRANSMITTING_LAST_ERROR
+        )
+    finally:
+        await _idle_close(managed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    ["civ_unsolicited", "yaesu_poll_response"],
+    ids=["icom-civ", "yaesu-cat"],
+)
+async def test_stopped_radio_answers_neither_leg_for_both_families(
+    tmp_path: Path, source: str
+) -> None:
+    """A radio that stopped answering reads as neither RX nor TX (item 3).
+
+    The stale observation no longer feeds either verdict leg, so the
+    one-shot deadline records the unknown notice instead of staying
+    silent or — worse — blaming the frequency.
+    """
+    store, clock = _ptt_store(source, value=True, at=10.0)
+    composition = ManagedTxComposition(StubActuator(), config_path=tmp_path / "tx.json")
+    await composition.bind_state_store(store)
+    try:
+        assert composition.radio_tx_since(9.0) is True
+        clock.advance(1.03)
+        assert composition.radio_tx_since(9.0) is False
+        assert composition.radio_rx_since(9.0) is False
+    finally:
+        await composition.shutdown(asyncio.Event())

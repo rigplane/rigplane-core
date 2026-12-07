@@ -93,7 +93,7 @@ def test_ptt_snapshot_serializes_the_authority_state_and_separate_observation() 
                 "expiresAt": "2026-09-04T12:35:39.289Z",
             },
         },
-        "txObservation": {"observedPtt": "unknown"},
+        "txObservation": {"observedPtt": "unknown", "txReadback": "supported"},
     }
 
 
@@ -138,7 +138,10 @@ def test_observation_changes_only_the_diagnostic_block(
             "expiresAt": None,
         },
     }
-    assert view["txObservation"] == {"observedPtt": observed_ptt.value}
+    assert view["txObservation"] == {
+        "observedPtt": observed_ptt.value,
+        "txReadback": "supported",
+    }
 
 
 def test_diagnostics_preserve_normalized_values_and_hide_internal_tokens() -> None:
@@ -310,7 +313,10 @@ async def test_managed_tx_invalidation_fans_out_coalesced_to_control_queues() ->
             "status": "unavailable",
             "reason": "authority_not_composed",
         }
-        assert document["txObservation"] == {"observedPtt": "unknown"}
+        assert document["txObservation"] == {
+            "observedPtt": "unknown",
+            "txReadback": "unsupported",
+        }
     assert delivered_first[0]["data"] == delivered_second[0]["data"]
 
 
@@ -438,7 +444,10 @@ async def test_broadcast_announces_off_to_unknown_with_public_ptt_unchanged() ->
 
     events = _managed_tx_events(queue)
     assert len(events) == 1
-    assert events[0]["data"]["txObservation"] == {"observedPtt": "unknown"}
+    assert events[0]["data"]["txObservation"] == {
+        "observedPtt": "unknown",
+        "txReadback": "unsupported",
+    }
 
 
 async def test_broadcast_announces_off_to_on() -> None:
@@ -454,7 +463,10 @@ async def test_broadcast_announces_off_to_on() -> None:
 
     events = _managed_tx_events(queue)
     assert len(events) == 1
-    assert events[0]["data"]["txObservation"] == {"observedPtt": "on"}
+    assert events[0]["data"]["txObservation"] == {
+        "observedPtt": "on",
+        "txReadback": "unsupported",
+    }
 
 
 class _GateRadio:
