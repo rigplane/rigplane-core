@@ -363,9 +363,16 @@ async def test_last_release_before_readiness_discards_the_pending_view():
 async def test_restored_output_without_subscribers_has_no_menu_verdict(virtual_clock):
     writer = Writer()
     writer.state = ScopeState(True, True)
-    session = ScopeSession(writer.read, writer.write, ready=True, clock=virtual_clock)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        ready=True,
+        clock=virtual_clock,
+        disable_grace_seconds=0,
+    )
     await session.set_output(True)
     await session.set_output(False)
+    assert not session.restoring
     virtual_clock.advance(60)
     assert session.observed.output_on is True
     assert session.health(civ_flowing=True).hidden is None
@@ -411,11 +418,18 @@ async def test_restore_keeps_the_actual_view_observation_instead_of_cached_defau
 async def test_matching_fixed_slot_is_not_programmed_or_restored_again():
     writer = Writer()
     writer.state = ScopeState(False, False, 1, 2, 1)
-    session = ScopeSession(writer.read, writer.write, writer.read_fixed, ready=True)
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        ready=True,
+        disable_grace_seconds=0,
+    )
     await session.set_output(True)
     await session.set_fixed(ScopeFixedEdge(6, 1, 14000000, 14350000), 0)
     assert writer.views == []
     await session.set_output(False)
+    assert not session.restoring
     assert writer.views == []
 
 
