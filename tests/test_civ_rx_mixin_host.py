@@ -40,7 +40,6 @@ class _FakeCivHost:
     def __init__(self) -> None:
         self._civ_request_tracker = _DummyTracker()
         self._civ_epoch = self._civ_request_tracker.generation
-        self._civ_get_timeout = 2.0
         self._civ_transport = object()
         self._state_store = StateStore()
         self._scope_assembler = _DummyScopeAssembler()

@@ -102,47 +102,9 @@ class PttReplyLedger:
         if entry is not None:
             entry.answered_by = frame
             return entry
-        self._note_orphan(now)
-        return None
-
-    def note_orphan(self) -> None:
-        """Account for a directed reply nobody owes, before it can pay any entry.
-
-        A reply of a dropped CI-V session (the runtime routes it with a stale
-        generation) is one, always (MOR-5293): it answers a read of that
-        session, never one owed now. Paid to a newer read it would take that
-        read's answer's place, leave the ledger quiescent while the read is
-        still unanswered and put every later reply one read behind.
-        """
-        self._note_orphan(self._clock())
-
-    def _note_orphan(self, now: float) -> None:
         self._orphan_count += 1
-        # An orphan only ever closes the ledger further. A shorter deadline
-        # would reopen it before a debt the session boundary dropped has
-        # expired, and a release readback would start early (MOR-5293).
-        self._quarantine_until = max(self._quarantine_until, now + self._quiescence)
-
-    def note_session_boundary(self) -> None:
-        """Start a new CI-V session: the old session's unpaid reads stay unpaid.
-
-        A reply on the new session answers a read of the new session. Letting
-        it pay an older debt moves that debt onto the read just answered, and
-        so on for every later reply: a link polled more often than
-        ``lifetime`` stays one read owed forever and never turns quiescent
-        (MOR-5293: every release readback after a recovered session was
-        refused as ``not-quiescent``). The old debts are dropped here, and a
-        late answer to one is an orphan that quarantines like any other. The
-        ledger stays closed until each dropped debt would have expired, so no
-        read starts sooner than it would have while the debt was still owed.
-        """
-        now = self._clock()
-        for entry in self._owed:
-            written = entry.dispatched_at if entry.dispatched_at is not None else now
-            self._quarantine_until = max(
-                self._quarantine_until, written + self._lifetime
-            )
-        self._owed.clear()
+        self._quarantine_until = now + self._quiescence
+        return None
 
     def eligible(self) -> bool:
         now = self._clock()
