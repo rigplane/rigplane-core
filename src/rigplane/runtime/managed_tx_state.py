@@ -334,15 +334,6 @@ def _settle(state: ManagedTxState, event: ActuationSettled) -> ManagedTxTransiti
                 else settled.release_plan
             ),
             last_error=(
-                None
-                if event.result is ActuationResult.ACCEPTED
-                else event.error or event.result.value
-            ),
-        )
-    elif event.result is ActuationResult.ACCEPTED:
-        settled = replace(
-            settled,
-            last_error=(
                 # MOR-5433: the accepted-but-silent notice outlives the
                 # over it names — a clean release must not clear it, or
                 # nothing would remain for the support report. A newer
@@ -350,12 +341,18 @@ def _settle(state: ManagedTxState, event: ActuationSettled) -> ManagedTxTransiti
                 # the next accepted key clears it in ``_on``.
                 state.last_error
                 if (
-                    event.operation is ActuationOperation.FORCE_RECEIVE
+                    event.result is ActuationResult.ACCEPTED
                     and state.last_error == RADIO_NOT_TRANSMITTING_LAST_ERROR
                 )
-                else None
+                else (
+                    None
+                    if event.result is ActuationResult.ACCEPTED
+                    else event.error or event.result.value
+                )
             ),
         )
+    elif event.result is ActuationResult.ACCEPTED:
+        settled = replace(settled, last_error=None)
     else:
         settled = replace(
             settled,

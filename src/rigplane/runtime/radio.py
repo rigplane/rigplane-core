@@ -4962,9 +4962,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 is_current=is_current,
             )
             if parse_ack_nak(response) is False:
-                raise CommandRejectedError(
-                    "tuner command was refused by the radio"
-                )
+                raise CommandRejectedError("tuner command was refused by the radio")
 
         await self._local_tx_work.run(send)
 

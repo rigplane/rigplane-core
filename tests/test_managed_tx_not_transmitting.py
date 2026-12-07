@@ -1,3 +1,4 @@
+# mypy: disable-error-code=untyped-decorator
 """MOR-5433: the accepted-but-silent key verdict (notice only).
 
 After an accepted key, if within about a second the existing readback
@@ -26,6 +27,7 @@ from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.runtime.managed_tx_authority import (
     NOT_TRANSMITTING_CHECK_DELAY_S,
     ManagedTxAuthority,
+    ManagedTxProjection,
 )
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
@@ -154,8 +156,15 @@ class FakeConfigStore:
         return self._config
 
 
-async def _snapshot(managed: ManagedTxAuthority):
+async def _snapshot(managed: ManagedTxAuthority) -> ManagedTxProjection:
     return await managed.snapshot()
+
+
+async def _idle_close(managed: ManagedTxAuthority) -> None:
+    """Unkey a held over, if any, then dispose the authority cleanly."""
+    if (await managed.snapshot()).state.intent.kind is not ManagedTxIntentKind.RX:
+        await managed.ptt_up("owner")
+    await managed.close()
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +211,9 @@ async def test_silent_key_sets_notice_and_keeps_key_held(
         # The next accepted key starts a new over and clears the notice.
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
         assert (await _snapshot(managed)).state.last_error is None
+        assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
     finally:
-        await managed.close()
+        await _idle_close(managed)
 
 
 @pytest.mark.asyncio
@@ -219,7 +229,7 @@ async def test_release_before_window_gives_no_verdict() -> None:
         await managed._process_due()
         assert (await _snapshot(managed)).state.last_error is None
     finally:
-        await managed.close()
+        await _idle_close(managed)
 
 
 @pytest.mark.asyncio
@@ -237,7 +247,7 @@ async def test_late_tx_observation_within_window_gives_no_verdict() -> None:
         assert state.last_error is None
         assert state.intent.kind is ManagedTxIntentKind.PTT
     finally:
-        await managed.close()
+        await _idle_close(managed)
 
 
 @pytest.mark.asyncio
@@ -252,7 +262,7 @@ async def test_normal_transmit_gives_no_false_alarm() -> None:
         await managed._process_due()
         assert (await _snapshot(managed)).state.last_error is None
     finally:
-        await managed.close()
+        await _idle_close(managed)
 
 
 @pytest.mark.asyncio
@@ -267,7 +277,7 @@ async def test_stale_rx_observation_gives_no_verdict() -> None:
         await managed._process_due()
         assert (await _snapshot(managed)).state.last_error is None
     finally:
-        await managed.close()
+        await _idle_close(managed)
 
 
 @pytest.mark.asyncio
@@ -280,7 +290,7 @@ async def test_probe_without_rx_leg_gives_no_verdict() -> None:
         await managed._process_due()
         assert (await _snapshot(managed)).state.last_error is None
     finally:
-        await managed.close()
+        await _idle_close(managed)
 
 
 @pytest.mark.asyncio
@@ -293,7 +303,7 @@ async def test_missing_probe_gives_no_verdict() -> None:
         await managed._process_due()
         assert (await _snapshot(managed)).state.last_error is None
     finally:
-        await managed.close()
+        await _idle_close(managed)
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +332,8 @@ def _ptt_store(
     """One ``tx_state.ptt`` observation as a backend would write it."""
     clock = FreshnessClock(start=at)
     store = StateStore(freshness_clock=clock)
-    store.begin_provider_generation()
+    # Note: no begin_provider_generation — the observation carries the
+    # store's initial generation, like every other unit-level fixture.
     store.apply(
         Observation(
             path=FieldPath.global_("tx_state", "ptt"),
@@ -351,9 +362,7 @@ async def test_fresh_rx_readback_reports_receive_for_both_families(
 ) -> None:
     """Icom CI-V and Yaesu CAT RX observations both feed the verdict's leg."""
     store, _ = _ptt_store(source, value=False, at=10.0)
-    composition = ManagedTxComposition(
-        StubActuator(), config_path=tmp_path / "tx.json"
-    )
+    composition = ManagedTxComposition(StubActuator(), config_path=tmp_path / "tx.json")
     await composition.bind_state_store(store)
     try:
         assert composition.radio_rx_since(9.0) is True
@@ -372,9 +381,7 @@ async def test_tx_and_stale_readbacks_report_no_receive_for_both_families(
     tmp_path: Path, source: str
 ) -> None:
     """TX, stale and missing observations never read as clearly-receive."""
-    composition = ManagedTxComposition(
-        StubActuator(), config_path=tmp_path / "tx.json"
-    )
+    composition = ManagedTxComposition(StubActuator(), config_path=tmp_path / "tx.json")
     store, _ = _ptt_store(source, value=True, at=10.0)
     await composition.bind_state_store(store)
     try:

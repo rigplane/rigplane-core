@@ -1451,9 +1451,7 @@ class ManagedTxAuthority:
         try:
             clearly_receive = bool(probe(started))
         except Exception:
-            logger.debug(
-                "managed TX not-transmitting readback failed", exc_info=True
-            )
+            logger.debug("managed TX not-transmitting readback failed", exc_info=True)
             return
         if not clearly_receive:
             return
