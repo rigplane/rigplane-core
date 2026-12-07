@@ -263,7 +263,12 @@ async def test_release_before_window_gives_no_verdict() -> None:
         probe.observe(100.5, tx=False)
         clock.now = 101.0
         await managed._process_due()
-        assert (await _snapshot(managed)).state.last_error is None
+        # The verdict writes `notice`, not `last_error` (round 4): assert
+        # the field that can actually be set, or this test passes even
+        # when a verdict wrongly fires after an ordinary release.
+        state = (await _snapshot(managed)).state
+        assert state.notice is None
+        assert state.last_error is None
     finally:
         await _idle_close(managed)
 

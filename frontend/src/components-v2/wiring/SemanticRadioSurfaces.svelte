@@ -2342,8 +2342,11 @@
            MOR-5433: the accepted-but-silent notice is likewise never
            pending recovery — it reads as its sentence from the moment it
            fires, whether the key is still held or already released.
-           Round 2: the unknown-TX-state notice is the same class. -->
-      {@const settledCut = txState.notice != null || (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
+           Round 2: the unknown-TX-state notice is the same class.
+           Round 4: a notice never overrides the recovery warning — while
+           the phase is 'failed' (a release still owed), the recovery line
+           wins even when a preserved notice is also present. -->
+      {@const settledCut = (txState.notice != null && txState.phase !== 'failed') || (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
       <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
         {#if settledCut}
           <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>

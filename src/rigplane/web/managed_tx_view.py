@@ -36,10 +36,13 @@ def build_managed_tx_view(
     """
 
     sampled_at_text = _utc_milliseconds(sampled_at)
-    observation: TxObservationRecord = {
-        "observedPtt": observed_ptt.value,
-        "txReadback": "supported" if tx_readback_supported else "unsupported",
-    }
+    # MOR-5433 round 4: `txObservation` keeps exactly the shape it had
+    # before this feature — a browser tab opened before a server upgrade
+    # validates it with an exact key set and must not reject every
+    # snapshot. The readback capability therefore travels inside
+    # `managedTransmit`, whose validator tolerates extra keys.
+    observation: TxObservationRecord = {"observedPtt": observed_ptt.value}
+    tx_readback = "supported" if tx_readback_supported else "unsupported"
     if projection is None:
         return {
             "schemaVersion": 1,
@@ -47,6 +50,7 @@ def build_managed_tx_view(
             "managedTransmit": {
                 "status": "unavailable",
                 "reason": "authority_not_composed",
+                "txReadback": tx_readback,
             },
             "txObservation": observation,
         }
@@ -69,6 +73,7 @@ def build_managed_tx_view(
             "releaseRequired": state.release_required,
             "lastError": state.last_error,
             "notice": state.notice,
+            "txReadback": tx_readback,
             "lastActuation": (
                 None
                 if state.last_actuation is None

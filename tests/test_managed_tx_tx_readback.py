@@ -6,8 +6,10 @@
 per-model branch. A radio without it (no PTT observation declared, e.g.
 X6100 or TX-500) never reports TX state, so every TX surface renders its
 key as unconfirmed, never as a bare "TX". The managed-transmit document
-carries the capability as ``txObservation.txReadback`` from the one
-producer (``web/managed_tx_view.py``).
+carries the capability as ``managedTransmit.txReadback`` from the one
+producer (``web/managed_tx_view.py``) — round 4: ``txObservation`` keeps
+exactly its pre-feature shape, because a browser tab opened before a
+server upgrade validates that block with an exact key set.
 """
 
 from __future__ import annotations
@@ -71,13 +73,16 @@ def test_document_carries_the_declared_readback_support(
         sampled_at=_SAMPLED_AT,
         tx_readback_supported=supported,
     )
-    assert view["txObservation"] == {
-        "observedPtt": "unknown",
-        "txReadback": "supported" if supported else "unsupported",
-    }
+    assert view["managedTransmit"]["txReadback"] == (
+        "supported" if supported else "unsupported"
+    )
+    # The strict pre-feature shape: exactly one key, so an old tab's
+    # exact-key validator accepts this producer's document.
+    assert view["txObservation"] == {"observedPtt": "unknown"}
 
 
 def test_document_defaults_to_supported_readback() -> None:
     """Callers that predate the capability keep the previous behaviour."""
     view = build_managed_tx_view(None, ObservedPtt.OFF, sampled_at=_SAMPLED_AT)
-    assert view["txObservation"]["txReadback"] == "supported"
+    assert view["managedTransmit"]["txReadback"] == "supported"
+    assert view["txObservation"] == {"observedPtt": "off"}

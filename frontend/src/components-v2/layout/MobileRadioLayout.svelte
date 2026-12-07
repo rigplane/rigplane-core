@@ -1103,11 +1103,27 @@
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
     {#if txCapable}
-      <PttFab
-        mode={pttMode}
-        hold={pttHold}
-        claim={pttFabClaim}
-      />
+      {#if pttFabClaim === 'owed'}
+        <!-- MOR-5456 (round 4): the same ONE claim that keeps the
+             possible-TX lamp lit — while a release is owed/unconfirmed
+             the portrait control offers UNKEY through the existing
+             forceOff path, never PTT. Tapping releases; it never keys,
+             and nothing new blocks transmit. -->
+        <button
+          type="button"
+          class="m-portrait-unkey"
+          aria-label="Unkey transmitter"
+          title="Unkey transmitter"
+          data-testid="ptt-fab-unkey"
+          onclick={() => txCtl.forceOff()}
+        >UNKEY</button>
+      {:else}
+        <PttFab
+          mode={pttMode}
+          hold={pttHold}
+          claim={pttFabClaim}
+        />
+      {/if}
     {/if}
   </nav>
 
@@ -1465,6 +1481,23 @@
     border: 2px solid #facc15;
     background: rgba(250, 204, 21, 0.14);
     color: #facc15;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* MOR-5456: the portrait UNKEY takes the FAB's own 72px place in the
+     tuning strip while a release is owed — same size, warning colours. */
+  .m-portrait-unkey {
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    border: 2.5px solid #facc15;
+    background: rgba(250, 204, 21, 0.14);
+    color: #facc15;
+    font-family: 'Roboto Mono', monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }

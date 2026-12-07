@@ -458,6 +458,18 @@ describe('AppGlobalHost — authoritative TX source', () => {
     unmount(instance);
   });
 
+  // MOR-5433 round 4: a FAILED release that still owes the release must
+  // keep the possible-TX lamp lit (the pre-feature behaviour for uncertain
+  // risk) until RX is verified — phase 'failed' with no intent must not
+  // darken it. Kill-mutation: let 'failed' + null intent read as no claim.
+  it('keeps the hollow lamp lit after a failed release that is still owed', () => {
+    txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
+    expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(true);
+    unmount(instance);
+  });
+
   // MOR-2671: the confirmed lamp stays filled and named by its text alone.
   it('draws the confirmed TX lamp filled, with no unconfirmed accessible name', () => {
     txHarness.emitServerSnapshot({ observedPtt: 'on' });

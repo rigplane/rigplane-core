@@ -199,8 +199,8 @@ async def test_get_projects_one_authority_snapshot_and_separate_observation() ->
     }
     assert writer.payload["txObservation"] == {
         "observedPtt": "off",
-        "txReadback": "unsupported",
     }
+    assert writer.payload["managedTransmit"]["txReadback"] == "unsupported"
     assert authority.calls == ["snapshot"]
 
 
@@ -379,11 +379,12 @@ async def test_missing_composition_projects_unavailable_and_rejects_writes() -> 
     assert snapshot_writer.payload["managedTransmit"] == {
         "status": "unavailable",
         "reason": "authority_not_composed",
+        "txReadback": "unsupported",
     }
     assert snapshot_writer.payload["txObservation"] == {
         "observedPtt": "unknown",
-        "txReadback": "unsupported",
     }
+    assert snapshot_writer.payload["managedTransmit"]["txReadback"] == "unsupported"
 
     for path, method, payload in (
         ("/api/v1/managed-transmit/command", "POST", {"operation": "force_off"}),

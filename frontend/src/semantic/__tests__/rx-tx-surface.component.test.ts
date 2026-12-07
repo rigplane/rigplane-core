@@ -202,6 +202,13 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
     // A release still owed keeps the legacy fail-closed hollow TX.
     ['owed', snap({ phase: 'releasing', intent: 'momentary', radioTx: 'off' })],
     ['owed', snap({ phase: 'releasing', intent: null, radioTx: 'unknown' })],
+    // Round 4: a FAILED release projects as 'failed' with no intent — the
+    // debt must still read 'owed', never 'none', in every spelling of it,
+    // until RX is verified. Kill-mutation: drop the releaseRequired /
+    // uncertain-risk terms and the lamp goes dark on a possibly-live radio.
+    ['owed', snap({ phase: 'failed', intent: null, radioTx: 'unknown', txRisk: 'uncertain', releaseRequired: true, fault: 'release failed' })],
+    ['owed', snap({ phase: 'failed', intent: null, radioTx: 'off', releaseRequired: true, fault: 'release failed' })],
+    ['owed', snap({ phase: 'idle', intent: null, radioTx: 'unknown', txRisk: 'uncertain' })],
     // No intent outstanding: the chrome follows rfState() as before.
     ['none', snap({ phase: 'idle', intent: null, radioTx: 'off' })],
     ['none', snap({ phase: 'idle', intent: null, radioTx: 'unknown' })],

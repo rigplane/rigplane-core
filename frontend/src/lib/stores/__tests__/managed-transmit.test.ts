@@ -6,10 +6,10 @@ const document = (configuredSeconds: number | null, sampledAt = '2026-09-04T00:0
   sampledAt,
   managedTransmit: {
     status: 'available', intent: { kind: 'rx' }, releaseRequired: true,
-    lastError: null, lastActuation: null, abortErrors: [],
+    lastError: null, txReadback: 'supported', lastActuation: null, abortErrors: [],
     tot: { configuredSeconds, active: true, remainingMs: 100, expiresAt: 'x' },
   },
-  txObservation: { observedPtt: 'off', txReadback: 'supported' },
+  txObservation: { observedPtt: 'off' },
 });
 
 describe('managed transmit store', () => {
@@ -21,8 +21,8 @@ describe('managed transmit store', () => {
     expect(store.managedTransmitRemainingMs(20)).toBe(90);
     store.receiveManagedTransmitSnapshot({
       schemaVersion: 1, sampledAt: '2026-09-03T00:00:00Z',
-      managedTransmit: { status: 'unavailable', reason: 'authority_not_composed' },
-      txObservation: { observedPtt: 'unknown', txReadback: 'supported' },
+      managedTransmit: { status: 'unavailable', reason: 'authority_not_composed', txReadback: 'supported' },
+      txObservation: { observedPtt: 'unknown' },
     });
     expect(store.managedTransmitSnapshot()?.managedTransmit.status).toBe('available');
     store.invalidateManagedTransmit();

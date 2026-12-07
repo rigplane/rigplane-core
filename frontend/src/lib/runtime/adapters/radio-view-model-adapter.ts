@@ -351,7 +351,7 @@ function deriveTxAux(state: ServerState | null, caps: Capabilities | null): TxAu
  * The subset of the managed server TX snapshot the meter facts read
  * (MOR-1262 slice 2A). Its deep-readonly shape is assignable without adaptation.
  */
-export type MetersTxAuthority = Pick<TxAuthoritySnapshot, 'radioTx' | 'txRisk'> & Partial<Pick<TxAuthoritySnapshot, 'phase' | 'intent' | 'txReadback'>>;
+export type MetersTxAuthority = Pick<TxAuthoritySnapshot, 'radioTx' | 'txRisk'> & Partial<Pick<TxAuthoritySnapshot, 'phase' | 'intent' | 'txReadback' | 'releaseRequired'>>;
 
 /**
  * SAFETY INVARIANT R9. TX truth comes from the managed server snapshot and from
@@ -382,7 +382,7 @@ function meterRfState(tx: MetersTxAuthority): MeterRfState {
     || tx.phase === 'active'
     || (tx.phase === 'failed' && tx.intent !== null && tx.intent !== undefined);
   if (held) return tx.txReadback === 'unsupported' ? 'uncertain' : 'unknown';
-  if (tx.txRisk === 'uncertain') return 'uncertain';
+  if (tx.phase === 'releasing' || tx.releaseRequired === true || tx.txRisk === 'uncertain') return 'uncertain';
   return tx.radioTx === 'off' && tx.txRisk === 'none' ? 'receiving' : 'unknown';
 }
 

@@ -59,14 +59,14 @@
   // `unconfirmed` shows the unconfirmed mark with the hollow treatment.
   let claim = $derived(txClaim(tx));
   let badgeRf: RfState = $derived(
-    claim === 'keying' ? 'receiving' : claim === 'unconfirmed' ? 'uncertain' : rf,
+    claim === 'keying' ? 'receiving' : claim === 'unconfirmed' || claim === 'owed' ? 'uncertain' : rf,
   );
   let rfText = $derived(
     claim === 'keying'
       ? ''
       : claim === 'unconfirmed'
         ? unconfirmedTxLabel()
-        : standard && rf === 'receiving' ? 'RX' : RF_LABEL[rf],
+        : standard && badgeRf === 'receiving' ? 'RX' : RF_LABEL[badgeRf],
   );
   let rfSentence = $derived(
     badgeRf === 'uncertain' ? rfUnconfirmedLabel(badgeRf) : null,

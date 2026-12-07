@@ -342,6 +342,10 @@ describe('meters RF state is the server TX projection vocabulary, verbatim (R9)'
     // `txClaim` reads `unconfirmed`.
     ['key-confirm-pending', 'momentary', 'off', 'none', 'unsupported', 'uncertain', 'unconfirmed'],
     ['active', 'latched', 'unknown', 'uncertain', 'unsupported', 'uncertain', 'unconfirmed'],
+    // A failed release still owed: hollow uncertain, exactly where
+    // `txClaim` reads `owed` (round 4 — the lamp must not go dark).
+    ['failed', null, 'unknown', 'uncertain', 'supported', 'uncertain', 'owed'],
+    ['releasing', null, 'unknown', 'uncertain', 'supported', 'uncertain', 'owed'],
     // Readback on: confirmed, exactly where `txClaim` reads `on-air`.
     ['key-confirm-pending', 'momentary', 'on', 'none', 'supported', 'transmitting', 'on-air'],
     ['active', 'latched', 'on', 'confirmed-on', 'unsupported', 'transmitting', 'on-air'],

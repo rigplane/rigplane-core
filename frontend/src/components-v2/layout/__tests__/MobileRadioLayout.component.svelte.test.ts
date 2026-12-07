@@ -1820,6 +1820,32 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
+  // MOR-5456 (round 4): while a release is owed/unconfirmed, the portrait
+  // control is UNKEY through the existing forceOff path — not PTT. The
+  // same ONE claim ('owed') that keeps the global lamp lit drives this;
+  // tapping releases and never keys, and no new transmit block appears.
+  it('portrait offers UNKEY instead of PTT while a release is still owed', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    expect(unkey.textContent).toContain('UNKEY');
+    expect(unkey.disabled).toBe(false);
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  it('portrait offers UNKEY while the release is in flight (releasing)', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
   it.each([
     ['RX', { intent: 'rx', observedPtt: 'off', releaseRequired: false }],
     ['PTT', { intent: 'ptt', observedPtt: 'on', releaseRequired: true }],

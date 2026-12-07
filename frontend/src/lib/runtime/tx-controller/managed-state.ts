@@ -70,7 +70,7 @@ export function projectManagedTx(
   else phase = radioTx === 'on' ? 'active' : 'key-confirm-pending';
   return Object.freeze({
     phase, intent, radioTx, txRisk,
-    txReadback: document.txObservation.txReadback ?? 'supported',
+    txReadback: managed.txReadback ?? 'supported',
     fault, notice, faultDetail: null, fresh: true,
     releaseRequired: managed.releaseRequired,
     configuredSeconds: managed.tot.configuredSeconds,

@@ -27,6 +27,10 @@ export interface TxAuthoritySnapshot {
   intent: 'momentary' | 'latched' | null;
   radioTx: 'off' | 'on' | 'unknown';
   txRisk: 'none' | 'uncertain' | 'confirmed-on';
+  /** MOR-5433 round 4: a release is still owed to the radio. Absent
+   *  (older server, hand-built fixture) reads as not owed; `txRisk`
+   *  still carries the same debt in those snapshots. */
+  releaseRequired?: boolean;
   /** MOR-5433 round 2: the profile-declared TX-readback capability. Absent
    *  (older server, hand-built fixture) reads as `supported`. */
   txReadback?: 'supported' | 'unsupported';
@@ -240,9 +244,13 @@ export const txSessionState = (tx: TxAuthoritySnapshot): TxSessionState =>
  *   render the keying wording, never `TX`.
  * - `unconfirmed`: our key is outstanding and the radio declares no TX
  *   readback at all — render the unconfirmed mark, never a bare `TX`.
- * - `owed`: the release is still owed (releasing) without a confirming
- *   readback — the legacy fail-closed hollow TX, unchanged: unkeying and
- *   force-off behave exactly as before.
+ * - `owed`: the release is still owed without a confirming RX readback —
+ *   the releasing phase, a failed release that still owes the release
+ *   (`releaseRequired`), or the same debt seen only as uncertain TX risk.
+ *   The legacy fail-closed hollow TX, unchanged: the possible-TX warning
+ *   stays lit on every surface until RX is verified, and the portrait
+ *   control offers UNKEY instead of PTT (MOR-5456). This ONE claim drives
+ *   both; no surface re-derives the debt.
  * - `none`: no intent outstanding — chrome follows `rfState()` as before.
  *
  * One shared mechanism for every radio and every surface; no per-model
@@ -263,7 +271,11 @@ const readbackSupported = (tx: TxAuthoritySnapshot): boolean =>
 export function txClaim(tx: TxAuthoritySnapshot): ManagedTxClaim {
   if (tx.radioTx === 'on' || tx.txRisk === 'confirmed-on') return 'on-air';
   if (intentHeld(tx)) return readbackSupported(tx) ? 'keying' : 'unconfirmed';
-  if (tx.phase === 'releasing') return 'owed';
+  // Round 4: a failed release projects as phase 'failed' with no intent,
+  // which used to fall through to 'none' and darken the possible-TX lamp
+  // that the pre-feature code kept lit for uncertain risk. The debt is
+  // owed until RX is verified, in every projection spelling of it.
+  if (tx.phase === 'releasing' || tx.releaseRequired === true || tx.txRisk === 'uncertain') return 'owed';
   return 'none';
 }
 

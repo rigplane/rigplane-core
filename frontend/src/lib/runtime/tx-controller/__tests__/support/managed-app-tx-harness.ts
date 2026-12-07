@@ -58,6 +58,7 @@ const documentFrom = (input: ManagedAppTxServerSnapshot): ManagedTransmitDocumen
       intent,
       releaseRequired: input.releaseRequired ?? false,
       lastError: input.lastError ?? null,
+      txReadback: input.txReadback ?? 'supported',
       lastActuation: input.lastActuation ? { ...input.lastActuation } : null,
       abortErrors: [],
       tot: {
@@ -69,7 +70,6 @@ const documentFrom = (input: ManagedAppTxServerSnapshot): ManagedTransmitDocumen
     },
     txObservation: {
       observedPtt: input.observedPtt ?? 'off',
-      txReadback: input.txReadback ?? 'supported',
     },
   };
   return Object.freeze(document);
