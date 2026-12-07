@@ -258,13 +258,20 @@ async def test_rx_open_recovers_on_next_subscriber(
 @virtual_clock(inline_threads=False)
 async def test_normal_rx_open_timing_unaffected(clock: VirtualClock) -> None:
     """A well-behaved (non-blocking) open must not pay a meaningful penalty."""
+    _ = clock  # installed but deliberately never advanced (see below)
     driver, _backend = _make_driver()
-    start = clock.now
-    await driver.start_rx(lambda _frame: None)
-    elapsed = clock.now - start
+    open_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
+    # Real bound, no clock advance: a well-behaved open must finish without
+    # waiting on any loop timer. If the open parked on a virtual timer, the
+    # clock never moves and this fails instead of proving nothing.
+    await await_until(
+        lambda: open_task.done(),
+        timeout=5.0,
+        description="RX open to complete without any clock advance",
+    )
+    open_task.result()
 
     assert driver.rx_running is True
-    assert elapsed < 0.5
 
 
 @pytest.mark.timeout(10)
@@ -298,13 +305,20 @@ async def test_tx_open_timeout_shares_the_same_treatment(
 @pytest.mark.timeout(10)
 @virtual_clock(inline_threads=False)
 async def test_normal_tx_open_timing_unaffected(clock: VirtualClock) -> None:
+    _ = clock  # installed but deliberately never advanced (see below)
     driver, _backend = _make_driver()
-    start = clock.now
-    await driver.start_tx()
-    elapsed = clock.now - start
+    open_task = asyncio.create_task(driver.start_tx())
+    # Real bound, no clock advance: a well-behaved open must finish without
+    # waiting on any loop timer. If the open parked on a virtual timer, the
+    # clock never moves and this fails instead of proving nothing.
+    await await_until(
+        lambda: open_task.done(),
+        timeout=5.0,
+        description="TX open to complete without any clock advance",
+    )
+    open_task.result()
 
     assert driver.tx_running is True
-    assert elapsed < 0.5
 
 
 # 60 s, not the file-wide 10 s: the sequential inner bounds (5 s
