@@ -466,13 +466,17 @@
     latched ? 'latched' : owned ? 'held' : 'idle'
   );
 
-  // ── TX color (depends only on canonical managed RF state) ──
+  // ── TX indicator color: the information channel (managed RF state, then
+  // where the frequency sits against the listed ranges) ──
   let txPermit = $derived(getTxPermit(mainVfo.freq, caps?.txBands));
   // MOR-5396: the band table is information, never a limit (the owner, 2026-12-07:
-  // the app does not limit transmit, only the radio does). A radio model that
-  // lists no TX ranges gives nothing to compare the frequency with, so the PTT
-  // and the indicator then carry no permit wording and no dimming at all —
-  // instead of the "denied" an absent table collapses to.
+  // the app does not limit transmit, only the radio does). The PTT button
+  // carries no permit styling at all — the same look inside, outside and
+  // without listed ranges. A radio model that lists no TX ranges gives
+  // nothing to compare the frequency with, so the indicator then carries no
+  // permit wording either — instead of the "denied" an absent table
+  // collapses to. The indicator dot and its title stay the information
+  // channel; they are not transmit controls.
   let txRangesListed = $derived(caps?.txBands != null);
   let txIndicatorColor = $derived(
     managedTxRf === 'on' ? 'var(--v2-accent-red, #ef4444)' :
@@ -652,9 +656,8 @@
             class="m-ls-ptt"
             {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
             class:m-ptt-held={owned}
-            class:m-ls-ptt-dim={txRangesListed && txPermit === 'denied' && pttMode === 'idle'}
             use:pttButton
-            title={txRangesListed && txPermit === 'denied' ? t('core.mobile.tx.notAllowedFreq') : t('core.mobile.tx.pushToTalk')}
+            title={t('core.mobile.tx.pushToTalk')}
           >
             {pttMode === 'held' ? 'TX' : 'PTT'}
           </button>
@@ -1097,7 +1100,6 @@
     {#if txCapable}
       <PttFab
         mode={pttMode}
-        txPermit={txRangesListed ? txPermit : undefined}
         hold={pttHold}
       />
     {/if}
@@ -1465,16 +1467,6 @@
     background: var(--v2-accent-red, #ef4444);
     color: #fff;
     box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
-  }
-
-  /* Outside the listed TX ranges (#843, MOR-5396): dim border + text so the
-     operator sees at a glance where the current frequency sits against the
-     ranges listed for this radio model. Information only — the button stays
-     live and the server admits PTT. */
-  .m-ls-ptt.m-ls-ptt-dim {
-    border-color: rgba(239, 68, 68, 0.35);
-    background: rgba(239, 68, 68, 0.04);
-    color: rgba(239, 68, 68, 0.5);
   }
 
   .m-ls-step-picker {
