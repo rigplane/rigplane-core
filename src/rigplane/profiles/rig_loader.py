@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 from rigplane.core.capabilities import (
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
     CAP_FILTER_WIDTH_READBACK,
+    CAP_TX_READBACK,
     KNOWN_CAPABILITIES,
 )
 from rigplane.core.hamlib_modes import HAMLIB_MODE_MASKS
@@ -3471,6 +3472,34 @@ def _parse_transport_capability_gaps(
     )
 
 
+_TX_STATE_PTT_PATH = FieldPath.global_("tx_state", "ptt")
+
+
+def _tx_readback_declared(
+    state_acquisition: RadioAcquisitionProfile | None,
+) -> bool:
+    """Whether the profile declares a TX-state observation (MOR-5433 round 2).
+
+    True exactly when ``global.tx_state.ptt`` is acquisitive (polled,
+    unsolicited, or command-response observable) and supported — never
+    ``unsupported``/``unknown``. One shared fact for every radio; no
+    per-model branches.
+    """
+    if state_acquisition is None:
+        return False
+    for capability in state_acquisition.capabilities:
+        if capability.path != _TX_STATE_PTT_PATH:
+            continue
+        if capability.availability is not FieldAvailability.SUPPORTED:
+            return False
+        return bool(
+            capability.polling
+            or capability.unsolicited_push
+            or capability.command_response_observable
+        )
+    return False
+
+
 def load_rig(path: Path) -> RigConfig:
     """Load and validate a rig TOML file.
 
@@ -3566,6 +3595,12 @@ def load_rig(path: Path) -> RigConfig:
         raise RigLoadError(
             f"{filename}: capability {CAP_FILTER_WIDTH_READBACK!r} is derived "
             "from get_filter_width plus [filters.width] and must not be "
+            "listed in [capabilities].features"
+        )
+    if CAP_TX_READBACK in features:
+        raise RigLoadError(
+            f"{filename}: capability {CAP_TX_READBACK!r} is derived "
+            "from [state_acquisition.capabilities] and must not be "
             "listed in [capabilities].features"
         )
     rf_sql_control_model = data["capabilities"].get("rf_sql_control_model", "separate")
@@ -4663,6 +4698,21 @@ def load_rig(path: Path) -> RigConfig:
         capability_features = (
             *capability_features,
             CAP_FILTER_WIDTH_READBACK,
+        )
+    # The TX-READBACK capability is DERIVED the same way (MOR-5433 round 2):
+    # the fact "``global.tx_state.ptt`` is declared acquisitive and
+    # supported in ``[state_acquisition.capabilities]``" (polled, pushed
+    # unsolicited, or command-response observable) means a TX-state reading
+    # can arrive. A radio without it (no PTT observation declared, e.g.
+    # TX-500 or X6100) never reports TX state, so every TX surface must
+    # render its key as unconfirmed. Never hand-listed, so the tag and the
+    # observation declaration cannot drift apart.
+    if _tx_readback_declared(state_acquisition) and (
+        CAP_TX_READBACK not in capability_features
+    ):
+        capability_features = (
+            *capability_features,
+            CAP_TX_READBACK,
         )
 
     _validate_filter_narrow_variant(

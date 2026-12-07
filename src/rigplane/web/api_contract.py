@@ -252,6 +252,8 @@ class ManagedTransmitBlockRecord(TypedDict):
     intent: NotRequired[ManagedTxIntentRecord]
     releaseRequired: NotRequired[bool]
     lastError: NotRequired[str | None]
+    notice: NotRequired[str | None]
+    txReadback: NotRequired[Literal["supported", "unsupported"]]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]
     abortErrors: NotRequired[list[ManagedTxAbortErrorRecord]]
     tot: NotRequired[ManagedTxTotRecord]
@@ -259,7 +261,16 @@ class ManagedTransmitBlockRecord(TypedDict):
 
 class TxObservationRecord(TypedDict):
     """The ``txObservation`` block: the canonical observed-PTT evidence,
-    independent of the managed authority (``core.tx_observation``)."""
+    independent of the managed authority (``core.tx_observation``).
+
+    This block keeps exactly its pre-MOR-5433 shape: clients from before
+    a server upgrade validate it with an exact key set. The profile-declared
+    TX-readback capability (``tx_readback`` tag, derived in
+    ``profiles.rig_loader`` from ``[state_acquisition]``) therefore travels
+    as ``txReadback`` inside ``managedTransmit`` instead — a radio without
+    it reads ``observedPtt: "unknown"`` forever, and every TX surface must
+    render its key as unconfirmed rather than "TX".
+    """
 
     observedPtt: Literal["on", "off", "unknown"]
 

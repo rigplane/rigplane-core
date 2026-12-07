@@ -21,8 +21,8 @@ import rxTxSurfaceSource from '../RxTxSurface.svelte?raw';
 import { topologyFixtures, withAudioOnlyScope, type TopologyFixtureId } from '../fixtures/topologies';
 import type { DisabledReason, RadioViewModel } from '../radio-view-model';
 import {
-  FAULT_REASON_CODES, blockedLabel, faultReasonLabel, keyBlockedReasons, targetUnknownMessage,
-  viewBlockedLabel,
+  FAULT_REASON_CODES, UNKNOWN_TX_STATE_FAULT, blockedLabel, faultMessage, faultReasonLabel, keyBlockedReasons,
+  targetUnknownMessage, txClaim, unconfirmedTxLabel, viewBlockedLabel,
   type KeyBlockedReason, type TxAuthoritySnapshot,
 } from '../rx-tx-surface';
 import { t, getLocale, setLocale } from '$lib/i18n';
@@ -181,6 +181,124 @@ describe('RX/TX status mirrors the server TX projection', () => {
 });
 
 // ── 4. No duplicate authority: this surface displays, it does not indicate ──
+
+// ── MOR-5433 round 2: the chrome follows the radio's readback, not the command ─
+
+describe('MOR-5433 round 2 — the indicator follows the readback, not the command', () => {
+  it.each([
+    // A readback that says on is the ONLY state that may render a bare TX.
+    ['on-air', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'on' })],
+    ['on-air', snap({ phase: 'active', intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' })],
+    ['on-air', snap({ phase: 'failed', intent: 'momentary', radioTx: 'on' })],
+    // Our key is outstanding but the readback has not said on yet: keying, never TX.
+    ['keying', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'off' })],
+    ['keying', snap({ phase: 'active', intent: 'momentary', radioTx: 'off' })],
+    ['keying', snap({ phase: 'failed', intent: 'momentary', radioTx: 'unknown' })],
+    // Absent readback support (older server, hand-built fixture) reads as supported.
+    ['keying', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'off', txReadback: undefined })],
+    // The radio declares no TX readback at all: the key renders as unconfirmed, never bare TX.
+    ['unconfirmed', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'off', txReadback: 'unsupported' })],
+    ['unconfirmed', snap({ phase: 'active', intent: 'latched', radioTx: 'unknown', txReadback: 'unsupported' })],
+    // A readback that said TX and then expired while the key is still
+    // held: no current observation, uncertain risk. At least the hollow
+    // unconfirmed lamp stays — never dark `keying`, never bare TX. The
+    // initial wait above (`radioTx: 'off'`) stays `keying` unchanged.
+    ['unconfirmed', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'unknown', txRisk: 'uncertain' })],
+    ['unconfirmed', snap({ phase: 'active', intent: 'latched', radioTx: 'unknown', txRisk: 'uncertain' })],
+    ['unconfirmed', snap({ phase: 'failed', intent: 'momentary', radioTx: 'unknown', txRisk: 'uncertain' })],
+    // A release still owed keeps the legacy fail-closed hollow TX.
+    ['owed', snap({ phase: 'releasing', intent: 'momentary', radioTx: 'off' })],
+    ['owed', snap({ phase: 'releasing', intent: null, radioTx: 'unknown' })],
+    // Round 4: a FAILED release projects as 'failed' with no intent — the
+    // debt must still read 'owed', never 'none', in every spelling of it,
+    // until RX is verified. Kill-mutation: drop the releaseRequired /
+    // uncertain-risk terms and the lamp goes dark on a possibly-live radio.
+    ['owed', snap({ phase: 'failed', intent: null, radioTx: 'unknown', txRisk: 'uncertain', releaseRequired: true, fault: 'release failed' })],
+    ['owed', snap({ phase: 'failed', intent: null, radioTx: 'off', releaseRequired: true, fault: 'release failed' })],
+    ['owed', snap({ phase: 'idle', intent: null, radioTx: 'unknown', txRisk: 'uncertain' })],
+    // An owed release whose readback still says TX: UNKEY is still owed,
+    // but the lamp keeps the solid confirmed-TX look (never hollow, never
+    // an idle PTT claim). A held key (intent not RX) stays 'on-air' above.
+    ['owed-on-air', snap({ phase: 'failed', intent: null, radioTx: 'on', txRisk: 'confirmed-on', releaseRequired: true, fault: 'release failed' })],
+    ['owed-on-air', snap({ phase: 'releasing', intent: null, radioTx: 'on', txRisk: 'confirmed-on', releaseRequired: true })],
+    // No intent outstanding: the chrome follows rfState() as before.
+    ['none', snap({ phase: 'idle', intent: null, radioTx: 'off' })],
+    ['none', snap({ phase: 'idle', intent: null, radioTx: 'unknown' })],
+    ['none', snap({ phase: 'failed', intent: null, radioTx: 'off', fault: 'radio_refused' })],
+  ] as const)('txClaim is %s', (claim, tx) => {
+    expect(txClaim(tx)).toBe(claim);
+  });
+
+  it('a held key without a readback-on never renders bare TX: the label blanks, the session says keying', () => {
+    // Kill-mutation: render `TX` for any held key (`keyed ? 'TX'`). The
+    // readback has not confirmed anything — the badge must stay blank while
+    // the session line beside it already says keying.
+    withSurface(topologyFixtures['1/single'], snap({
+      phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'off', txRisk: 'none',
+    }), (s) => {
+      expect(s.state().querySelector('[data-testid="rx-tx-rf-label"]')?.textContent).toBe('');
+      expect(s.state().textContent).toContain('keying');
+      expect(s.state().textContent).not.toContain('TX');
+    });
+  });
+
+  it.each([
+    ['en-US', 'TX (not confirmed by the radio)'],
+    ['ru-RU', 'TX (радио не подтвердило)'],
+    ['ja-JP', 'TX（無線機で未確認）'],
+  ] as const)('a held key with no TX readback renders the unconfirmed mark in %s', (locale, mark) => {
+    // Kill-mutation: render bare `TX` (or nothing) where the radio declares
+    // no TX readback. The mark is the ticket's own wording, with the hollow
+    // treatment and the unconfirmed accessible sentence — never a bare TX.
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      expect(unconfirmedTxLabel()).toBe(mark);
+      withSurface(topologyFixtures['1/single'], snap({
+        phase: 'key-confirm-pending', intent: 'momentary',
+        radioTx: 'off', txRisk: 'none', txReadback: 'unsupported',
+      }), (s) => {
+        const label = s.state().querySelector('[data-testid="rx-tx-rf-label"]') as HTMLElement;
+        expect(label.textContent).toBe(mark);
+        expect(label.getAttribute('aria-label')).toBe(t('core.rxTx.rf.unconfirmed'));
+        expect(label.textContent).not.toBe('TX');
+      });
+    } finally { setLocale(previous); }
+  });
+
+  it.each([
+    ['en-US', 'TX state unknown, radio not answering.'],
+    ['ru-RU', 'Состояние TX неизвестно, радио не отвечает.'],
+    ['ja-JP', 'TXの状態が不明です。無線機が応答しません。'],
+  ] as const)('the unknown-TX-state notice reads as its sentence in %s — never as TX and never as a refusal', (locale, message) => {
+    // Kill-mutation: drop the `tx_state_unknown` branch so the notice falls
+    // through to the generic fault/refusal wording, or let it read as TX.
+    // It is notice-only: the fault line carries it, nothing refuses, nothing
+    // claims the air.
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      const tx = snap({ phase: 'failed', intent: null, radioTx: 'unknown', fault: UNKNOWN_TX_STATE_FAULT });
+      expect(faultMessage(tx)).toBe(message);
+      expect(faultMessage(tx)).not.toBe(t('core.toast.txRadioRefused'));
+      expect(keyBlockedReasons(topologyFixtures['1/single'], tx)).not.toContain('tx-fault');
+      withSurface(topologyFixtures['1/single'], tx, (s) => {
+        const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+        expect(fault.textContent).toBe(message);
+        expect(fault.dataset.fault).toBe('tx_state_unknown');
+        // The notice never lights the badge: the RF mark stays blank, never TX.
+        expect(s.state().querySelector('[data-testid="rx-tx-rf-label"]')?.textContent).toBe('');
+        expect(s.state().textContent).not.toContain('TX');
+      });
+    } finally { setLocale(previous); }
+  });
+
+  it('the accepted-but-silent notice is likewise never a refusal and never key-blocking', () => {
+    const tx = snap({ phase: 'failed', intent: null, radioTx: 'off', fault: 'radio_not_transmitting' });
+    expect(faultMessage(tx)).toBe(t('core.toast.txRadioNotTransmitting'));
+    expect(keyBlockedReasons(topologyFixtures['1/single'], tx)).not.toContain('tx-fault');
+  });
+});
 
 describe('fault display without a second authority', () => {
   it.each([
@@ -500,6 +618,64 @@ describe('key intent gating', () => {
     });
   });
 
+  // MOR-5433: the accepted-but-silent notice is informational like a
+  // completed cut — it never contributes tx-fault to the key-blocked hint —
+  // but it reads as its own sentence, never the raw code, in every locale.
+  // Kill-mutation: drop the `isNotTransmittingNotice` guard in
+  // `keyBlockedReasons`, or the `NOT_TRANSMITTING_FAULT` branch in
+  // `faultMessage`.
+  it.each([
+    ['en-US', 'The radio did not transmit on this frequency.'],
+    ['ru-RU', 'Радио не перешло на передачу на этой частоте.'],
+    ['ja-JP', 'この周波数では無線機が送信しませんでした。'],
+  ] as const)('accepted-but-silent notice reads as its sentence in %s and never blocks the key', (locale, message) => {
+    const previous = getLocale();
+    try {
+      setLocale(locale);
+      const notice = snap({ phase: 'failed', fault: 'radio_not_transmitting', radioTx: 'off', txRisk: 'none' });
+      expect(faultMessage(notice)).toBe(message);
+      expect(faultMessage(notice)).not.toContain('radio_not_transmitting');
+      expect(keyBlockedReasons(topologyFixtures['1/single'], notice)).not.toContain('tx-fault');
+      withSurface(topologyFixtures['1/single'], notice, (s) => {
+        expect(s.reasons()).not.toContain('tx-fault');
+        expect(s.root().textContent).not.toContain(t('core.rxTx.blocked.fault'));
+      });
+    } finally {
+      setLocale(previous);
+    }
+  });
+
+  // MOR-5433 review: a notice is not a failed state. After each notice the
+  // key control is enabled, a new key attempt is sent, and the notice
+  // clears on that attempt.
+  it.each(['radio_not_transmitting', 'tx_state_unknown'] as const)(
+    'after %s notice the key is enabled, a new attempt is sent and the notice clears', (code) => {
+      const projected = projectManagedTx({
+        schemaVersion: 1, sampledAt: '2026-09-05T00:00:00Z',
+        managedTransmit: {
+          status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
+          lastError: null, notice: code, lastActuation: null, abortErrors: [],
+          tot: { configuredSeconds: null, active: false, remainingMs: null, expiresAt: null },
+        },
+        txObservation: { observedPtt: 'off' },
+      }, false);
+      expect(projected.phase).toBe('idle');
+      expect(projected.fault).toBeNull();
+      expect(projected.notice).toBe(code);
+      const handlers = inertHandlers();
+      const noticeSnap = snap({ phase: projected.phase, fault: projected.fault, notice: projected.notice });
+      withSurface(topologyFixtures['1/single'], noticeSnap, (s) => {
+        expect(s.key().disabled).toBe(false);
+        expect(target.querySelector('[data-testid="rx-tx-fault"]')).not.toBeNull();
+        s.key().click();
+        expect(handlers.onRequestKey).toHaveBeenCalledTimes(1);
+      }, handlers);
+      withSurface(topologyFixtures['1/single'], snap({}), (s) => {
+        expect(target.querySelector('[data-testid="rx-tx-fault"]')).toBeNull();
+        expect(s.key().disabled).toBe(false);
+      });
+    });
+
   // The classification above is per-code, not a blanket amnesty: an
   // unknown fault still blocks with the generic sentence.
   it('an unknown fault still blocks the key with the generic sentence', () => {
@@ -576,6 +752,11 @@ describe('unkey intent is never gated (fail-safe direction)', () => {
     ['latched TRANSMIT', snap({ phase: 'active', intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' })],
     ['error', snap({ phase: 'failed', fault: 'on-command-failed', radioTx: 'unknown', txRisk: 'uncertain' })],
     ['stale/unknown', snap({ fresh: false, radioTx: 'unknown', txRisk: 'uncertain' })],
+    // MOR-5433 round 2: the key is held but the readback disagrees or is
+    // silent — the unkey path must not wait for the radio to agree.
+    ['key held, readback off', snap({ phase: 'key-confirm-pending', intent: 'momentary', radioTx: 'off', txRisk: 'none' })],
+    ['key held, readback unknown', snap({ phase: 'active', intent: 'momentary', radioTx: 'unknown', txRisk: 'none' })],
+    ['unknown-TX-state notice', snap({ phase: 'failed', intent: null, radioTx: 'unknown', fault: UNKNOWN_TX_STATE_FAULT })],
   ];
 
   it.each(UNKEY_STATES)('%s: stays visible, focusable, enabled, and calls forceOff', (_name, tx) => {

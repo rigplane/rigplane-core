@@ -366,6 +366,19 @@ describe('managed TX intent boundary', () => {
       .toBe(t('core.toast.txTotExpired'));
   });
 
+  // MOR-5433 round 4: a preserved notice must not override the recovery
+  // warning while a release is still owed ('failed'). Kill-mutation: let
+  // `notice != null` alone mark the cut settled.
+  it('keeps the recovery-pending note when a notice rides on a failed release', () => {
+    h.snapshot = {
+      ...IDLE, phase: 'failed', fault: 'release failed', notice: 'radio_not_transmitting',
+      radioTx: 'unknown', txRisk: 'uncertain', releaseRequired: true,
+    };
+    render();
+    expect(q('[data-testid="tx-fault-reset-blocked"]')).not.toBeNull();
+    expect(q('[data-testid="tx-fault-note"]')).toBeNull();
+  });
+
   // The suppression above is the settled state only: while the cut's
   // release is still in flight, recovery genuinely is pending.
   it('keeps the recovery-pending note while a TOT cut release is not yet settled', () => {

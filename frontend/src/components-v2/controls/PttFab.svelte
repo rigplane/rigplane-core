@@ -33,15 +33,18 @@
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { Mic, MicOff } from 'lucide-svelte';
   import type { PttHold } from '../wiring/managed-tx-gesture';
+  import type { ManagedTxClaim } from '../../semantic/rx-tx-surface';
 
   interface Props {
     /** Current PTT state from the parent state machine. */
     mode: 'idle' | 'held' | 'latched';
     /** The parent's hold; it outlives this button (MOR-3817). */
     hold: PttHold;
+    /** MOR-5433: the same readback claim the landscape layout reads. */
+    claim?: ManagedTxClaim;
   }
 
-  let { mode, hold }: Props = $props();
+  let { mode, hold, claim = 'none' }: Props = $props();
 
   // Latched mode skips the guard so a tap unlatches at once.
   const guard = () => (mode === 'latched' ? null : { delayMs: 50, moveCancelPx: 8 });
@@ -57,11 +60,22 @@
   use:holdButton
   aria-label={mode === 'latched' ? 'Release TX lock' : 'Push to talk'}
 >
-  {#if mode === 'latched'}
+  {#if mode === 'latched' && claim === 'on-air'}
     <MicOff size={28} />
     <span class="ptt-fab-label">TX LOCK</span>
-  {:else if mode === 'held'}
+  {:else if mode === 'latched' && claim === 'unconfirmed'}
+    <MicOff size={28} />
+    <span class="ptt-fab-label">TX… LOCK</span>
+  {:else if mode === 'latched'}
+    <MicOff size={28} />
+    <span class="ptt-fab-label">KEYING…</span>
+  {:else if mode === 'held' && claim === 'on-air'}
     <span class="ptt-fab-tx">TX</span>
+  {:else if mode === 'held' && claim === 'unconfirmed'}
+    <span class="ptt-fab-tx">TX…</span>
+  {:else if mode === 'held'}
+    <Mic size={28} />
+    <span class="ptt-fab-label">PTT</span>
   {:else}
     <Mic size={28} />
     <span class="ptt-fab-label">PTT</span>

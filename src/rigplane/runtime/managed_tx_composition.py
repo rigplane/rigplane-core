@@ -141,9 +141,16 @@ class ManagedTxComposition:
         config_path: Path,
         prepare_provider: _ProviderHook = _no_provider_hook,
         retire_provider: _ProviderHook = _no_provider_hook,
+        tx_readback_supported: bool | None = None,
     ) -> None:
         if not isinstance(actuator, ManagedTxActuator):
             raise TypeError("production managed TX requires a normalized actuator")
+        if tx_readback_supported is None:
+            # From the radio's own profile-derived capabilities, when the
+            # actuator carries them; a bare actuator reads as supported.
+            caps = getattr(actuator, "capabilities", None)
+            tx_readback_supported = "tx_readback" in caps if caps else True
+        self._tx_readback_supported = bool(tx_readback_supported)
         self._actuator = actuator
         self._prepare_provider = prepare_provider
         self._retire_provider = retire_provider
@@ -226,6 +233,34 @@ class ManagedTxComposition:
             return False
         snapshot = store.snapshot()
         if resolve_rf_state(snapshot) is not RfState.TX:
+            return False
+        if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
+            return False
+        return True
+
+    def tx_readback_supported(self) -> bool:
+        """Whether the profile declares a TX-state readback (MOR-5433).
+
+        From the profile capability (``tx_readback``, derived in
+        ``rig_loader``), decided once at composition — never a model name.
+        """
+        return self._tx_readback_supported
+
+    def radio_rx_since(self, since: float) -> bool:
+        """Whether the radio reported RX in an observation newer than ``since``.
+
+        MOR-5433: the accepted-but-silent verdict's readback leg — the
+        mirror of :meth:`radio_tx_since` over the same validated field and
+        the same clock domain, shared by every backend (Icom CI-V, Yaesu
+        CAT, rigctld all feed ``tx_state.ptt``). Strictly receive: an
+        unknown, stale or missing observation reads ``False``, so a radio
+        that reports no TX state never produces a verdict.
+        """
+        store = self._state_store
+        if store is None:
+            return False
+        snapshot = store.snapshot()
+        if resolve_rf_state(snapshot) is not RfState.RX:
             return False
         if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
             return False

@@ -522,6 +522,8 @@ class ManagedTransmitBlockPublic(_Strict):
     intent: ManagedTxIntentPublic | None = None
     releaseRequired: bool | None = None
     lastError: str | None = None
+    notice: str | None = None
+    txReadback: Literal["supported", "unsupported"] | None = None
     lastActuation: ManagedTxActuationPublic | None = None
     abortErrors: list[ManagedTxAbortErrorPublic] = Field(default_factory=list)
     tot: ManagedTxTotPublic | None = None
@@ -530,7 +532,8 @@ class ManagedTransmitBlockPublic(_Strict):
 class TxObservationPublic(_Strict):
     """The ``txObservation`` block: canonical observed-PTT evidence
     (``core.tx_observation.ObservedPtt``), independent of the managed
-    authority."""
+    authority. Exactly its pre-MOR-5433 shape (round 4): the readback
+    capability travels as ``managedTransmit.txReadback`` instead."""
 
     observedPtt: Literal["on", "off", "unknown"]
 

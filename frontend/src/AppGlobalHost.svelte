@@ -17,7 +17,7 @@
   import { getHostUi, powerRequestAllowed } from '$lib/local-extensions/host-ui';
   import { runtime } from '$lib/runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
-  import { faultMessage } from './semantic/rx-tx-surface';
+  import { faultMessage, txClaim } from './semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
 
   let {
@@ -32,15 +32,17 @@
   const stopWatchingTx = tx.subscribe((next) => { txState = next; });
   onDestroy(() => stopWatchingTx());
 
-  // Fail closed: server-reported intent/debt without confirmed readback stays lit —
-  // MOR-2671: it reads `TX`, distinguished from confirmed TX by the hollow lamp and
-  // the unconfirmed accessible sentence, never by a `?` in the text.
+  // MOR-5433 round 2: the lamp follows the radio's readback, not our
+  // command (`txClaim` in `semantic/rx-tx-surface.ts`, the one shared rule).
+  // `on-air` alone lights it. `keying` — our key outstanding, readback not
+  // on yet, last observation still receive — stays dark: no TX claim.
+  // `unconfirmed` (no TX readback declared, or a held key whose readback
+  // was lost/expired) keeps the MOR-2671 hollow lamp plus the unconfirmed sentence. `owed`
+  // (a release still owed) keeps the legacy fail-closed hollow lamp:
+  // unkeying and force-off behave exactly as before.
+  let claim = $derived(txClaim(txState));
   let txIndication = $derived(
-    txState.radioTx === 'on' || txState.txRisk === 'confirmed-on'
-      ? 'on'
-      : txState.txRisk === 'uncertain'
-        ? 'uncertain'
-        : null,
+    claim === 'on-air' || claim === 'owed-on-air' ? 'on' : claim === 'unconfirmed' || claim === 'owed' ? 'uncertain' : null,
   );
 
   // MOR-1240: while powered off, the overlay's top edge follows the
@@ -141,12 +143,12 @@
     </div>
   {/if}
 
-  {#if txState.fault}
+  {#if txState.fault || txState.notice}
     <!-- MOR-4978 round 4: the badge reads the same operator sentence as the
          TX panel (`faultMessage`) — a named cut in its own words, an unknown
          code in the generic fault text — never the bare wire code. `data-fault`
          stays the machine channel for support. -->
-    <div class="global-tx-fault" role="alert" data-testid="global-tx-fault" data-fault={txState.fault}>
+    <div class="global-tx-fault" role="alert" data-testid="global-tx-fault" data-fault={txState.fault ?? txState.notice}>
       {faultMessage(txState)}
     </div>
   {/if}

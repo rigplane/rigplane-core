@@ -351,7 +351,7 @@ function deriveTxAux(state: ServerState | null, caps: Capabilities | null): TxAu
  * The subset of the managed server TX snapshot the meter facts read
  * (MOR-1262 slice 2A). Its deep-readonly shape is assignable without adaptation.
  */
-export type MetersTxAuthority = Pick<TxAuthoritySnapshot, 'radioTx' | 'txRisk'>;
+export type MetersTxAuthority = Pick<TxAuthoritySnapshot, 'radioTx' | 'txRisk'> & Partial<Pick<TxAuthoritySnapshot, 'phase' | 'intent' | 'txReadback' | 'releaseRequired'>>;
 
 /**
  * SAFETY INVARIANT R9. TX truth comes from the managed server snapshot and from
@@ -369,7 +369,27 @@ export type MetersTxAuthority = Pick<TxAuthoritySnapshot, 'radioTx' | 'txRisk'>;
  */
 function meterRfState(tx: MetersTxAuthority): MeterRfState {
   if (tx.radioTx === 'on' || tx.txRisk === 'confirmed-on') return 'transmitting';
-  if (tx.txRisk === 'uncertain') return 'uncertain';
+  // MOR-5433 round 2: restatement of `semantic/rx-tx-surface.ts::txClaim`
+  // for this file's type-only seam (the pin in
+  // `semantic/__tests__/meters.test.ts` covers the agreement). Between our
+  // key command and the first readback that says on, the lamp reads as
+  // unknown — never TX — on radios whose TX state can arrive; a radio with
+  // no declared TX readback keeps the hollow uncertain treatment. A release
+  // still owed keeps the legacy fail-closed uncertain: unkeying behaves
+  // exactly as before. Meter relevance below (`onTx = rfState !==
+  // 'receiving'`) is unchanged: `unknown` still counts as possibly live.
+  const held = tx.phase === 'key-confirm-pending'
+    || tx.phase === 'active'
+    || (tx.phase === 'failed' && tx.intent !== null && tx.intent !== undefined);
+  if (held) {
+    // A lost/expired readback while held (`unknown` + uncertain risk)
+    // keeps the hollow uncertain reading, exactly where `txClaim` reads
+    // `unconfirmed`; the initial wait (last observation still receive)
+    // stays `unknown`, where `txClaim` reads `keying`.
+    if (tx.txReadback === 'unsupported') return 'uncertain';
+    return tx.radioTx === 'unknown' && tx.txRisk === 'uncertain' ? 'uncertain' : 'unknown';
+  }
+  if (tx.phase === 'releasing' || tx.releaseRequired === true || tx.txRisk === 'uncertain') return 'uncertain';
   return tx.radioTx === 'off' && tx.txRisk === 'none' ? 'receiving' : 'unknown';
 }
 

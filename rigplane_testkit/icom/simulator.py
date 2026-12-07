@@ -245,6 +245,7 @@ _SUB_ALC_METER = 0x13
 _SUB_PREAMP_STATUS = 0x02
 _SUB_DIGISEL_STATUS = 0x4E
 _SUB_PTT = 0x00
+_SUB_TUNER = 0x01
 
 # CI-V 0x1A 05 menu items modelled by the simulator, as
 # ``(item, (default, bcd_bytes))``. The four MOD-input sources (0x0091-
@@ -742,6 +743,7 @@ class MockIcomRadio(AudioPortMixin):
         # recorded IC-7610's (rx_write_restore window: bare GET answers
         # "0F <state>", SET 00/01 ACKs).
         self._split_on: bool = False
+        self._tuner_status: int = 0  # 0=off, 1=on, 2=tuning (0x1C 0x01)
         self._power: int = 100  # 0-255 level
         self._squelch: int = 0  # 0-255 squelch level, 0 = fully open
         self._s_meter: int = 120  # 0-255
@@ -3107,6 +3109,19 @@ class MockIcomRadio(AudioPortMixin):
                 return self._civ_frame(
                     to, frm, _CMD_PTT, sub=_SUB_PTT, data=bytes([state])
                 )
+            if (
+                sub == _SUB_TUNER
+                and rest in (b"\x00", b"\x01", b"\x02")
+                and self.recorded_answers is None
+            ):
+                # 0x01 tuner/ATU SET off/on/tune. Only the SET is modelled,
+                # and only without a recorded personality mounted: the GET
+                # (and, on a recorded IC-705, the whole 1C 01 family) keeps
+                # the recorded fallthrough — the bench IC-705 refuses it
+                # with a bare FA (MOR-4058). A SET the radio accepts is
+                # confirmed FB like any applied write.
+                self._tuner_status = rest[0]
+                return self._civ_ack(to, frm)
             if self._stateful_ptt and sub == _SUB_PTT and rest in (b"\x00", b"\x01"):
                 # Opt-in stateful PTT (MOR-3251): SET on/off answers FB and
                 # flips the simulated state. Reached only after the
