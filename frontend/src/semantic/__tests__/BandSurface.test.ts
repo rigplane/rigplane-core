@@ -586,6 +586,12 @@ describe('MOR-2684 — the permit caption keeps one width across its states', ()
     expect(host).toMatch(/\.permit-status\s*\{[^}]*min-width:\s*var\(--band-permit-status-width\)/);
     expect(host).toMatch(/style:--band-permit-status-width=\{permitStatusWidth\}/);
     expect(host).toMatch(/class="permit-status-measure"[^>]*aria-hidden="true"/);
+    // MOR-5396: the surface rounds the host's measured reservation up to an
+    // even-pixel grid, so sub-pixel measure jitter between page loads cannot
+    // flip the slot by 1px (CI measured 55 in one load and 56 in the next
+    // for the same caption). The grid still tracks the catalog words.
+    const surface = readFileSync('src/semantic/BandSurface.svelte', 'utf8');
+    expect(surface).toMatch(/\.band-surface\s+:global\(\.permit-status\)\s*\{[^}]*min-width:\s*round\(up,\s*var\(--band-permit-status-width\),\s*2px\)/);
   });
 
   it('measures every status word the three catalogs can render', () => {

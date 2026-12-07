@@ -282,6 +282,20 @@
   .band-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem; margin: 0; }
   .band-name { min-width: 7ch; }
   .band-value { display: inline-block; min-width: 8ch; font-variant-numeric: tabular-nums; }
+  /* MOR-5396: the fallback band-choice keys render through
+   * `BandInstrumentHost`, whose status slot reserves the measured widest
+   * catalog word in `--band-permit-status-width`. That measurement is one
+   * sub-pixel-quantized `getBoundingClientRect` per page load, and the
+   * reworded listed/not-listed pair sits near an integer boundary: the
+   * Linux CI render measured 55 in one load and 56 in the next for the
+   * same caption, and a bare `ceil` flips the box. Rounding the reservation
+   * up to an even-pixel grid absorbs the jitter — every load in the same
+   * font lands in the same bucket — while the slot still tracks the
+   * catalog words. Older engines without `round()` drop this rule and keep
+   * the host's own reservation. */
+  .band-surface :global(.permit-status) {
+    min-width: round(up, var(--band-permit-status-width), 2px);
+  }
   /* Second channel beside `data-observed`/`data-tx`, never the only one: the
      rendered word itself is the primary one and survives forced-colors. */
   [data-observed='false'] { font-style: italic; }
