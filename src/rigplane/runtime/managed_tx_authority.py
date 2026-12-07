@@ -1469,7 +1469,9 @@ class ManagedTxAuthority:
             return
         tx_probe = getattr(self._radio_tx, "radio_tx_since", None)
         try:
-            clearly_transmit = bool(tx_probe(started)) if tx_probe is not None else False
+            clearly_transmit = (
+                bool(tx_probe(started)) if tx_probe is not None else False
+            )
         except Exception:
             logger.debug("managed TX not-transmitting readback failed", exc_info=True)
             return

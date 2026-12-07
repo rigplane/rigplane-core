@@ -246,7 +246,10 @@ async def test_managed_tx_change_pushes_the_document_with_observed_ptt() -> None
     assert len(events) == 1, events
     document = events[0]["data"]
     assert document["schemaVersion"] == 1
-    assert document["txObservation"] == {"observedPtt": "on", "txReadback": "unsupported"}
+    assert document["txObservation"] == {
+        "observedPtt": "on",
+        "txReadback": "unsupported",
+    }
     assert document["managedTransmit"]["status"] == "available"
     assert document["managedTransmit"]["intent"] == {"kind": "transmit"}
 
@@ -283,7 +286,10 @@ async def test_managed_tx_event_matches_the_http_document_record() -> None:
         assert isinstance(tot, dict)
         tot.pop("expiresAt")
     assert event_document == http_document
-    assert event_document["txObservation"] == {"observedPtt": "on", "txReadback": "unsupported"}
+    assert event_document["txObservation"] == {
+        "observedPtt": "on",
+        "txReadback": "unsupported",
+    }
 
 
 async def test_managed_tx_document_conforms_to_the_wire_schema() -> None:
@@ -495,7 +501,10 @@ async def test_managed_tx_pushes_coalesce_to_the_latest_document() -> None:
 
     events = _managed_tx_events(queue)
     assert len(events) == 1, events
-    assert events[0]["data"]["txObservation"] == {"observedPtt": "on", "txReadback": "unsupported"}
+    assert events[0]["data"]["txObservation"] == {
+        "observedPtt": "on",
+        "txReadback": "unsupported",
+    }
 
 
 async def test_cancellation_during_connect_snapshot_unregisters_the_queue() -> None:
@@ -666,7 +675,10 @@ async def test_real_control_ws_receives_the_fact_records_end_to_end() -> None:
                     and message["name"] == "managed_transmit_changed"
                 ):
                     document_seen = True
-                    assert message["data"]["txObservation"] == {"observedPtt": "off", "txReadback": "unsupported"}
+                    assert message["data"]["txObservation"] == {
+                        "observedPtt": "off",
+                        "txReadback": "unsupported",
+                    }
                     assert message["data"]["managedTransmit"]["intent"] == {
                         "kind": "rx"
                     }
@@ -691,7 +703,10 @@ async def test_real_control_ws_receives_the_fact_records_end_to_end() -> None:
                     document = message["data"]
                     break
             assert document is not None
-            assert document["txObservation"] == {"observedPtt": "on", "txReadback": "unsupported"}
+            assert document["txObservation"] == {
+                "observedPtt": "on",
+                "txReadback": "unsupported",
+            }
             assert document["managedTransmit"]["status"] == "available"
             assert document["managedTransmit"]["intent"] == {
                 "kind": "ptt",
@@ -763,7 +778,10 @@ async def test_connect_document_seeds_the_observed_ptt_baseline() -> None:
 
     events = _managed_tx_events(queue)
     assert len(events) == 1
-    assert events[0]["data"]["txObservation"] == {"observedPtt": "on", "txReadback": "unsupported"}
+    assert events[0]["data"]["txObservation"] == {
+        "observedPtt": "on",
+        "txReadback": "unsupported",
+    }
 
 
 async def test_rx_start_failure_change_is_pushed_without_audio_clients() -> None:

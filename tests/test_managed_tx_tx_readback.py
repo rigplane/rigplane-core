@@ -79,7 +79,5 @@ def test_document_carries_the_declared_readback_support(
 
 def test_document_defaults_to_supported_readback() -> None:
     """Callers that predate the capability keep the previous behaviour."""
-    view = build_managed_tx_view(
-        None, ObservedPtt.OFF, sampled_at=_SAMPLED_AT
-    )
+    view = build_managed_tx_view(None, ObservedPtt.OFF, sampled_at=_SAMPLED_AT)
     assert view["txObservation"]["txReadback"] == "supported"
