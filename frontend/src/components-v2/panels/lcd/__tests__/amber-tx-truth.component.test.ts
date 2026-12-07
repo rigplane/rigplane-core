@@ -172,13 +172,17 @@ describe('Amber LCD TX truth follows the managed TX snapshot, not state.ptt (MOR
   it.each(FACES)('an owed release with the echo gone keeps the TX look (%s)', (face) => {
     // Managed snapshot: phase releasing, radioTx unknown, txRisk uncertain,
     // release owed. The server state's ptt is unobserved (null) — the
-    // post-reconnect echo shape.
+    // post-reconnect echo shape. MOR-5457: the chip reads explicitly
+    // uncertain (`TX…`, no confirmed-TX variant), never as confirmed TX.
     resetManagedTx({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true });
     const mounted = mountFace(face, radioState({ ptt: null }));
     expect(lcdRoot(mounted).classList.contains('tx-active')).toBe(true);
-    const chip = txChip(mounted);
+    const chip = Array.from(mounted.querySelectorAll<HTMLElement>('.lcd-ind'))
+      .find((el) => el.textContent?.trim() === 'TX…');
     expect(chip).toBeDefined();
     expect(chip?.classList.contains('active')).toBe(true);
+    expect(chip?.classList.contains('ind-tx')).toBe(false);
+    expect(txChip(mounted)).toBeUndefined();
   });
 
   it.each(FACES)('a confirmed managed TX wins over a ptt echo that reads RX (%s)', (face) => {

@@ -1880,6 +1880,22 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(t.querySelector('.ptt-fab')).not.toBeNull();
   });
 
+  // MOR-5457 (review): a stale latched intent must not route a new press
+  // to force-off or hide the landscape PTT — after recovery the press
+  // behaves exactly as on a plain stale snapshot.
+  it('landscape keeps PTT after a latched transmission goes stale, and a new press keys instead of forcing off', () => {
+    tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
+    const t = mountLandscape();
+    expect(t.querySelector('.m-ls-ptt')).toBeNull();
+    tx.emitStale();
+    flushSync();
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(ptt).not.toBeNull();
+    expect(landscapeUnkeyEl(t)).not.toBeNull();
+    pointer(ptt, 'pointerdown');
+    expect(tx.trace()).toEqual([{ transport: 'ws', operation: 'ptt_on' }]);
+  });
+
   it('portrait shows no UNKEY through a reconnect while plain RX', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
     const t = mountMobile();

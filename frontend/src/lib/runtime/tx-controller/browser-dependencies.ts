@@ -102,10 +102,38 @@ export function createManagedBrowserDependencies() {
       }
     });
   };
+  // MOR-5457: the retained claim survives a fresh document that has not
+  // yet observed RX, and dies on positive RX evidence, on an explicit
+  // clear (intentional disconnect / radio change), or on a document that
+  // states its own TX facts. It is claim-only (see `projectManagedTx`):
+  // it never carries intent into gesture routing or PTT admission.
+  let retainedClaim = false;
+  let claimSuppressed = false;
   const dependencies: ManagedTxDependencies = {
-    snapshot: () => projectManagedTx(
-      managedTransmitSnapshot(), managedTransmitIsStale(), managedTransmitRemainingMs(),
-    ),
+    snapshot: () => {
+      const document = managedTransmitSnapshot();
+      const stale = managedTransmitIsStale();
+      if (claimSuppressed) {
+        // Suppression lasts until a fresh document arrives; that
+        // document's own facts (not the cleared claim) then govern.
+        if (stale || document?.managedTransmit.status !== 'available') {
+          return projectManagedTx(null, false);
+        }
+        claimSuppressed = false;
+      }
+      if (document?.managedTransmit.status === 'available') {
+        const managed = document.managedTransmit;
+        const positiveRx = !stale && managed.intent.kind === 'rx'
+          && document.txObservation.observedPtt === 'off' && !managed.releaseRequired;
+        if (positiveRx) retainedClaim = false;
+        else if (managed.releaseRequired || managed.intent.kind !== 'rx'
+          || document.txObservation.observedPtt === 'on') retainedClaim = true;
+      }
+      return projectManagedTx(
+        document, stale, managedTransmitRemainingMs(), retainedClaim,
+      );
+    },
+    clearClaim: () => { retainedClaim = false; claimSuppressed = true; },
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
