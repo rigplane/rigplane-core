@@ -678,7 +678,10 @@ async def test_real_control_ws_receives_the_fact_records_end_to_end() -> None:
                     assert message["data"]["txObservation"] == {
                         "observedPtt": "off",
                     }
-                    assert message["data"]["managedTransmit"]["txReadback"] == "unsupported"
+                    assert (
+                        message["data"]["managedTransmit"]["txReadback"]
+                        == "unsupported"
+                    )
                     assert message["data"]["managedTransmit"]["intent"] == {
                         "kind": "rx"
                     }
