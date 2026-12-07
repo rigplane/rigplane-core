@@ -1575,6 +1575,9 @@ requests with the same message:
 | Backend cannot send CW text (external rigctld) | `radio does not support this command` | `409` `unsupported_command` | `unsupported_command` | `Error: <message>`, exit 1 |
 | Ended by a CW stop before it was sent (Yaesu CAT only) | `CW text send to <model> was cancelled by a CW stop` | `409` `command_cancelled` | `command_cancelled` | `Error: <message>`, exit 1 |
 | Ended by a transmit abort before it was sent | `CW text send to <model> was cancelled by a transmit abort` | `409` `command_cancelled` | `command_cancelled` | not reached (see below) |
+| Read-only mode enabled | `read-only mode: send_cw_text rejected` | `403` `read_only` | `command_failed` | `Error: <message>`, exit 1 |
+| Controller / TX authority refusal (remote-only session, another TX owner, radio already transmitting, controller not ready) | `<refusal code>` (`controller_tx_unsupported`, `radio_tx_unowned`, `controller_busy`, `controller_not_ready`, ...) | refusal's own status (`403`, `409`, `503`) `<refusal code>` | `command_failed` | not reached |
+| Unexpected failure | `<sanitized reason without secrets or paths>` | `500` `command_failed` | `command_failed` | `Error: <message>`, exit 1 |
 
 Clients only display these values.
 

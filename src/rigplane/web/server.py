@@ -34,6 +34,7 @@ import math
 import mimetypes
 import os
 import pathlib
+import re
 import signal as _signal
 import sys
 import threading
@@ -48,6 +49,7 @@ from collections.abc import (
 )
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from http import HTTPStatus
 from inspect import getattr_static
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TextIO, cast
 
@@ -90,6 +92,7 @@ from ..core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from ..core.radio_transport import control_transport_of
+from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
@@ -566,6 +569,28 @@ def _command_error_code(exc: BaseException) -> str:
     if isinstance(exc, (RigplaneTimeoutError, TimeoutError)):
         return "command_timeout"
     return "command_failed"
+
+
+_ERROR_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'(\[=:]))"
+    r"(?:/(?:Users|home|tmp|var|etc|opt|usr|dev|private|Library|Applications|srv|run|mnt|media|Volumes)(?:/[^\s\"',;:\])]+)+"
+    r"|[A-Za-z]:\\(?:[^\s\"',;:\])\\]+\\?)+)"
+)
+_ERROR_SECRET_KV_RE = re.compile(
+    r"\b(token|secret|password|passwd|pwd|api[_-]?key|apikey)\s*[=:]\s*[^\s\"',;\])}&]+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_error_message(exc: BaseException) -> str:
+    """Return a plain-text failure reason without secrets or filesystem paths."""
+    text = str(exc).strip()
+    if not text:
+        return type(exc).__name__
+    text = redact_tokens(redact_credentials(text))
+    text = _ERROR_SECRET_KV_RE.sub(r"\1=<REDACTED>", text)
+    text = _ERROR_PATH_RE.sub("<path>", text)
+    return text or type(exc).__name__
 
 
 def _raw_civ_transaction_frame(params: Mapping[str, Any]) -> bytes | None:
@@ -5716,6 +5741,23 @@ class WebServer:
             {"Content-Type": "application/json"},
         )
 
+    async def _send_controller_error(
+        self,
+        writer: asyncio.StreamWriter,
+        exc: ControllerError,
+    ) -> None:
+        """Send a ControllerError refusal using its own HTTP status and code."""
+        try:
+            reason = HTTPStatus(exc.status).phrase
+        except ValueError:
+            reason = "Error"
+        await self._send_json(
+            writer,
+            exc.status,
+            reason,
+            {"error": exc.code, "message": str(exc) or exc.code},
+        )
+
     async def _read_json_object(
         self,
         writer: asyncio.StreamWriter,
@@ -6534,6 +6576,9 @@ class WebServer:
                 "Forbidden",
                 {"error": exc.reason_code, "message": str(exc)},
             )
+            return
+        except ControllerError as exc:
+            await self._send_controller_error(writer, exc)
             return
         except PermissionError as exc:
             await self._send_json(
@@ -7534,30 +7579,23 @@ class WebServer:
             else:
                 await _send_response(writer, 404, "Not Found", b"", {})
                 return
+        except ControllerError as exc:
+            await self._send_controller_error(writer, exc)
+            return
         except PermissionError as exc:
-            body = json.dumps(
-                {"error": "read_only", "message": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+            await self._send_json(
                 writer,
                 403,
                 "Forbidden",
-                body,
-                {"Content-Type": "application/json"},
+                {"error": "read_only", "message": str(exc)},
             )
             return
         except ValueError as exc:
-            body = json.dumps(
-                {"error": "invalid_request", "message": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+            await self._send_json(
                 writer,
                 400,
                 "Bad Request",
-                body,
-                {"Content-Type": "application/json"},
+                {"error": "invalid_request", "message": str(exc)},
             )
             return
         except RuntimeError as exc:
@@ -7570,30 +7608,26 @@ class WebServer:
             elif "does not support" in message:
                 status, reason, code = (409, "Conflict", "unsupported_command")
             else:
+                logger.exception("web: radio control %s failed", path)
                 status, reason, code = (500, "Internal Server Error", "command_failed")
-            body = json.dumps(
-                {"error": code, "message": message},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+                message = _sanitize_error_message(exc)
+            await self._send_json(
                 writer,
                 status,
                 reason,
-                body,
-                {"Content-Type": "application/json"},
+                {"error": code, "message": message},
             )
             return
         except Exception as exc:
-            body = json.dumps(
-                {"error": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+            logger.exception("web: radio control %s failed", path)
+            await self._send_json(
                 writer,
                 500,
                 "Internal Server Error",
-                body,
-                {"Content-Type": "application/json"},
+                {
+                    "error": "command_failed",
+                    "message": _sanitize_error_message(exc),
+                },
             )
             return
 
