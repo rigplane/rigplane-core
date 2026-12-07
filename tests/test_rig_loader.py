@@ -1308,9 +1308,7 @@ class TestTxBandsCoverRegionalAllocations:
         }
 
     def test_tx_bands_cover_the_regional_allocations(self):
-        tomls = sorted(
-            p for p in RIGS_DIR.glob("*.toml") if not p.name.startswith("_")
-        )
+        tomls = sorted(p for p in RIGS_DIR.glob("*.toml") if not p.name.startswith("_"))
         assert len(tomls) == 12, "shipped rig count changed; re-run the ruling"
         for toml_path in tomls:
             bands = self._tx_bands(load_rig(toml_path).to_profile())
