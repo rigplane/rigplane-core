@@ -108,21 +108,39 @@ _USB_NAME_PATTERNS: tuple[str, ...] = (
 
 
 class AudioDeviceSelectionError(RuntimeError):
-    """Raised when no suitable USB audio device can be selected."""
+    """Raised when no suitable USB audio device can be selected.
+
+    ``detail_reason`` is the internal reason :func:`classify_audio_start_failure`
+    publishes for the refusal: a class default, or the value the raise site
+    names. ``candidates`` are the devices the refusal offered for explicit
+    choice.
+    """
+
+    detail_reason: AudioStartFailureDetailReason = "unclassified"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        candidates: tuple[AudioCandidate, ...] = (),
+        detail_reason: AudioStartFailureDetailReason | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.candidates = candidates
+        if detail_reason is not None:
+            self.detail_reason = detail_reason
 
 
 class AudioDeviceAmbiguousError(AudioDeviceSelectionError):
     """Several audio devices match and none can be chosen safely."""
 
+    detail_reason: AudioStartFailureDetailReason = "override_ambiguous"
+
 
 class AudioTopologyUnavailableError(AudioDeviceSelectionError):
     """The USB topology was not read, so the radio's audio pair is unknown."""
 
-    def __init__(
-        self, message: str, *, candidates: tuple[AudioCandidate, ...] = ()
-    ) -> None:
-        super().__init__(message)
-        self.candidates = candidates
+    detail_reason: AudioStartFailureDetailReason = "unavailable"
 
 
 class AudioDriverLifecycleError(RuntimeError):
@@ -197,6 +215,56 @@ AudioStartFailureReason = Literal[
     "other",
 ]
 
+AudioStartFailureDetailReason = Literal[
+    # The shared USB pairing rule refused (every ``_usb_pairing.RefusalReason``).
+    "unavailable",
+    "serial_not_found",
+    "topology_incomplete",
+    "containment_unproven",
+    "serial_ambiguous",
+    "no_codec",
+    "codec_ambiguous",
+    "codec_identity_mismatch",
+    "contested",
+    "endpoint_names",
+    # Device selection around the rule.
+    "override_ambiguous",
+    "override_not_found",
+    "no_rx_device",
+    "no_tx_device",
+    "topology_mismatch",
+    # The stream open.
+    "audio_library_missing",
+    "open_timeout",
+    "device_in_use",
+    "device_access_denied",
+    "format",
+    # Core has no typed reason for it.
+    "unclassified",
+]
+"""Why an audio start failed behind its category (MOR-5389): the shared USB
+pairing rule's own refusal, the device selection around it, the stream open,
+or ``unclassified``. Receivers keep a value they do not know."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AudioStartFailureDetail:
+    """Why an audio start failed, as far as Core can say without exception text.
+
+    ``reason`` is the publishable category and ``detail_reason`` the internal
+    reason behind it. ``offered`` are the devices a selection refusal itself
+    offered for explicit choice; ``listed`` is what the OS lists for the
+    radio: that offered list, or one taken after the failure by
+    ``AudioBroadcaster._start_relay``. Either is ``None`` when no list exists.
+    ``holder`` is the program holding the device, on ``device_in_use`` only.
+    """
+
+    reason: AudioStartFailureReason
+    detail_reason: AudioStartFailureDetailReason
+    offered: tuple[AudioCandidate, ...] | None = None
+    listed: tuple[AudioCandidate, ...] | None = None
+    holder: str | None = None
+
 
 def _exception_chain(exc: BaseException) -> list[BaseException]:
     chain: list[BaseException] = []
@@ -216,12 +284,7 @@ def audio_start_failure_holder(exc: BaseException) -> str | None:
     bare file name (see ``_usb_holder``): the one deliberate detail a start
     failure publishes besides its category.
     """
-    if audio_start_failure_reason(exc) != "device_in_use":
-        return None
-    for error in _exception_chain(exc):
-        if isinstance(error, AudioDeviceBusyError):
-            return error.holder
-    return None
+    return classify_audio_start_failure(exc).holder
 
 
 def audio_start_failure_reason(exc: BaseException) -> AudioStartFailureReason:
@@ -229,7 +292,7 @@ def audio_start_failure_reason(exc: BaseException) -> AudioStartFailureReason:
 
     The category is safe to publish: it never carries exception text.
     """
-    return audio_start_failure_details(exc)[0]
+    return classify_audio_start_failure(exc).reason
 
 
 def _error_codes(error: BaseException) -> list[int]:
@@ -272,9 +335,13 @@ def audio_start_failure_access_code(exc: BaseException) -> int | None:
     return None
 
 
-def audio_start_failure_details(
-    exc: BaseException,
-) -> tuple[AudioStartFailureReason, tuple[AudioCandidate, ...]]:
+def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
+    """Classify an audio start failure for publication (MOR-5389).
+
+    Nothing here reads exception text: the category, the internal reason and
+    the offered devices are types and closed vocabularies, so the result is
+    safe to publish.
+    """
     from ._usb_pairing import WindowsAudioTopologyError
 
     chain = _exception_chain(exc)
@@ -284,27 +351,77 @@ def audio_start_failure_details(
     # the in-use verdict accepted can never carry this code (the busy
     # classifier carves access-denied out first).
     if audio_start_failure_access_code(exc) is not None:
-        return "device_access_denied", ()
+        return AudioStartFailureDetail(
+            reason="device_access_denied", detail_reason="device_access_denied"
+        )
     reasons: tuple[
-        tuple[tuple[type[BaseException], ...], AudioStartFailureReason], ...
+        tuple[
+            type[BaseException], AudioStartFailureReason, AudioStartFailureDetailReason
+        ],
+        ...,
     ] = (
-        ((AudioLibraryMissingError,), "audio_library_missing"),
-        ((AudioCaptureOpenTimeoutError,), "open_timeout"),
-        ((AudioDeviceBusyError,), "device_in_use"),
-        ((AudioFormatUnsupportedError,), "format"),
-        ((AudioDeviceAmbiguousError,), "usb_ambiguous"),
-        ((AudioTopologyUnavailableError,), "usb_topology_unavailable"),
+        (AudioLibraryMissingError, "audio_library_missing", "audio_library_missing"),
+        (AudioCaptureOpenTimeoutError, "open_timeout", "open_timeout"),
+        (AudioDeviceBusyError, "device_in_use", "device_in_use"),
+        (AudioFormatUnsupportedError, "format", "format"),
     )
     # The outermost classified exception is the newest failure.
     for error in chain:
         if isinstance(error, WindowsAudioTopologyError):
-            return error.refusal.wire_reason, error.candidates
+            return AudioStartFailureDetail(
+                reason=error.refusal.wire_reason,
+                detail_reason=error.refusal.reason,
+                offered=error.candidates,
+                listed=error.candidates,
+            )
+        if isinstance(error, AudioDeviceAmbiguousError):
+            return AudioStartFailureDetail(
+                reason="usb_ambiguous", detail_reason=error.detail_reason
+            )
         if isinstance(error, AudioTopologyUnavailableError):
-            return "usb_topology_unavailable", error.candidates
-        for types, reason in reasons:
+            # The name fallback listed the devices when it refused.
+            return AudioStartFailureDetail(
+                reason="usb_topology_unavailable",
+                detail_reason=error.detail_reason,
+                offered=error.candidates,
+                listed=error.candidates,
+            )
+        for types, category, detail_reason in reasons:
             if isinstance(error, types):
-                return reason, ()
-    return "other", ()
+                return AudioStartFailureDetail(
+                    reason=category,
+                    detail_reason=detail_reason,
+                    holder=(
+                        _in_use_holder(chain) if category == "device_in_use" else None
+                    ),
+                )
+    # Nothing typed before it: a selection refusal Core does not classify
+    # still knows why it refused.
+    for error in chain:
+        if isinstance(error, AudioDeviceSelectionError):
+            return AudioStartFailureDetail(
+                reason="other", detail_reason=error.detail_reason
+            )
+    return AudioStartFailureDetail(reason="other", detail_reason="unclassified")
+
+
+def _in_use_holder(chain: list[BaseException]) -> str | None:
+    """The holder name of the first busy refusal in *chain*, if any."""
+    for error in chain:
+        if isinstance(error, AudioDeviceBusyError):
+            return error.holder
+    return None
+
+
+def audio_start_failure_details(
+    exc: BaseException,
+) -> tuple[AudioStartFailureReason, tuple[AudioCandidate, ...]]:
+    """The category and the devices a selection refusal offered for it.
+
+    The offer is ``()`` for every failure that carried none (MOR-4119).
+    """
+    detail = classify_audio_start_failure(exc)
+    return detail.reason, detail.offered or ()
 
 
 _DEFAULT_SAMPLE_RATE_CANDIDATES: tuple[int, ...] = (48_000, 24_000, 16_000, 8_000)
@@ -989,6 +1106,22 @@ def _name_score(name: str) -> int:
     return 99
 
 
+_NAME_CLASSES = tuple(
+    pattern.replace(" ", "_").replace("-", "_") for pattern in _USB_NAME_PATTERNS
+)
+
+
+def audio_candidate_name_class(name: str) -> str:
+    """The radio-name heuristic's class of a device *name* (MOR-5389).
+
+    The ``_USB_NAME_PATTERNS`` entry ``_name_score`` matched, or ``"other"``:
+    a closed vocabulary, so a candidate can be described without publishing
+    the name itself.
+    """
+    score = _name_score(name)
+    return _NAME_CLASSES[score] if score < len(_NAME_CLASSES) else "other"
+
+
 def _format_device_choices(devices: list[UsbAudioDevice]) -> str:
     choices: list[str] = []
     for dev in sorted(devices, key=lambda item: (item.index, item.name.lower())):
@@ -1027,7 +1160,8 @@ def _find_by_override(
     selector = override.strip()
     if not selector:
         raise AudioDeviceSelectionError(
-            f"{direction.upper()} device override must be a non-empty string."
+            f"{direction.upper()} device override must be a non-empty string.",
+            detail_reason="override_not_found",
         )
 
     index_matches = [
@@ -1149,7 +1283,8 @@ def _find_by_override(
     available = _format_device_choices(devices)
     raise AudioDeviceSelectionError(
         f"Unknown {direction.upper()} device override {selector!r}. "
-        f"Available {direction.upper()} devices: {available}"
+        f"Available {direction.upper()} devices: {available}",
+        detail_reason="override_not_found",
     )
 
 
@@ -1205,9 +1340,13 @@ def select_usb_audio_devices(
             )
 
     if not rx_candidates:
-        raise AudioDeviceSelectionError("No suitable RX USB audio device was found.")
+        raise AudioDeviceSelectionError(
+            "No suitable RX USB audio device was found.", detail_reason="no_rx_device"
+        )
     if not tx_candidates:
-        raise AudioDeviceSelectionError("No suitable TX USB audio device was found.")
+        raise AudioDeviceSelectionError(
+            "No suitable TX USB audio device was found.", detail_reason="no_tx_device"
+        )
 
     if rx_device is None and tx_device is None and duplex_candidates:
         selected = _auto_pick(duplex_candidates, direction="rx")
@@ -1787,7 +1926,8 @@ class UsbAudioDriver:
             tx = next((d for d in devices if d.index == mapping.tx_index), None)
             if rx is None or tx is None or not rx.supports_rx or not tx.supports_tx:
                 raise AudioDeviceSelectionError(
-                    "USB topology does not match enumerated audio devices."
+                    "USB topology does not match enumerated audio devices.",
+                    detail_reason="topology_mismatch",
                 )
             return rx, tx
         candidates = [d for d in devices if _name_score(d.name) < 99]

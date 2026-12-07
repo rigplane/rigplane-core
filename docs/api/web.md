@@ -1374,6 +1374,49 @@ ambiguous ids raise the existing unknown/ambiguous override error
 (`src/rigplane/audio/_usb_pairing.py: candidate_stable_id`,
 `src/rigplane/audio/usb_driver.py: _find_by_override`).
 
+Every RX-start failure also carries `detail`: `reason`, the internal reason
+behind `reason`, and `candidates`, what the OS lists for the radio:
+
+```json
+{
+  "reason": "usb_topology_unavailable",
+  "detail": {
+    "reason": "serial_not_found",
+    "candidates": [
+      {
+        "direction": "capture",
+        "hostApi": "MME",
+        "nearRadio": false,
+        "nameClass": "usb_audio_codec"
+      }
+    ]
+  }
+}
+```
+
+`detail.reason` comes from one closed vocabulary: the shared pairing rule's own
+refusal (`unavailable`, `serial_not_found`, `topology_incomplete`,
+`containment_unproven`, `serial_ambiguous`, `no_codec`, `codec_ambiguous`,
+`codec_identity_mismatch`, `contested`, `endpoint_names`), the device selection
+around it (`override_ambiguous`, `override_not_found`, `no_rx_device`,
+`no_tx_device`, `topology_mismatch`), the stream open (`audio_library_missing`,
+`open_timeout`, `device_in_use`, `device_access_denied`, `format`), or
+`unclassified` when Core has no typed reason
+(`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). Receivers
+keep a value they do not know. `detail.candidates` is the list the refusal
+itself offered, or one taken after the failure through the on-demand candidate
+listing of `GET /api/v1/audio/candidates`. It is `null` when no list was taken
+(the radio has no USB audio driver, the audio library is missing, the open ran
+out of its time bound, or the listing failed) and `[]` when a list was taken
+and is empty. Each entry has `direction`, `hostApi`, `nearRadio` and
+`nameClass` — the class the radio-name heuristic gives the device name, one of
+`usb_audio_codec`, `usb_audio`, `icom`, `yaesu`, `kenwood`, `c_media`,
+`cmedia`, `ftdi`, `other` — and never a stable id, a device name or a path, so
+a support event may carry it (`src/rigplane/web/handlers/audio.py:
+audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
+carries the category, never the detail reason. This is an additive field; the
+schema version remains 1.
+
 ```json
 {
   "server": "rigplane",

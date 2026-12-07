@@ -2,11 +2,42 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import get_args
 
 import pytest
 from test_web_audio_session_rx import _SessionLanRadio, _make_ws
 from test_web_auth_compare_digest import _MemoryWriter
+from test_usb_pairing_windows import _w1_session
 
+from rigplane.audio._usb_pairing import (
+    AudioCandidate,
+    AudioCandidateList,
+    PairOk,
+    PairRefused,
+    RefusalReason,
+    WindowsAudioTopologyError,
+)
+from rigplane.audio._usb_raw_windows import RawWindows
+from rigplane.audio.backend import AudioDeviceBusyError, AudioLibraryMissingError
+from rigplane.audio.usb_driver import (
+    AudioCaptureOpenTimeoutError,
+    AudioDeviceAmbiguousError,
+    AudioDeviceSelectionError,
+    AudioFormatUnsupportedError,
+    AudioTopologyUnavailableError,
+    AudioStartFailureDetailReason,
+    UsbAudioDevice,
+    UsbAudioDriver,
+    audio_candidate_name_class,
+    audio_start_failure_details,
+    audio_start_failure_holder,
+    audio_start_failure_reason,
+    classify_audio_start_failure,
+    _find_by_override,
+    select_usb_audio_devices,
+)
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 
@@ -42,9 +73,17 @@ async def info(server):
     return json.loads(writer.buffer.split(b"\r\n\r\n", 1)[1])["audioReceive"]
 
 
+# An unclassified refusal names no internal reason, and no list of devices
+# was taken for it (MOR-5389).
+UNCLASSIFIED = {"reason": "unclassified", "candidates": None}
 FAILED = {
     "schemaVersion": 1,
-    "failure": {"stage": "rx_start", "code": "core_rx_start_failed", "reason": "other"},
+    "failure": {
+        "stage": "rx_start",
+        "code": "core_rx_start_failed",
+        "reason": "other",
+        "detail": UNCLASSIFIED,
+    },
 }
 CLEAR = {"schemaVersion": 1, "failure": None}
 
@@ -167,44 +206,69 @@ def _chained(outer, inner):
 
 
 def _rx_start_failures():
-    from rigplane.audio.usb_driver import (
-        AudioCaptureOpenTimeoutError,
-        AudioDeviceAmbiguousError,
-        AudioDeviceSelectionError,
-        AudioFormatUnsupportedError,
-        AudioTopologyUnavailableError,
-    )
-    from rigplane.audio.backend import AudioDeviceBusyError
-    from rigplane.audio._usb_pairing import PairRefused, WindowsAudioTopologyError
+    """One failure per publishable category: the exception, and the
+    ``detail`` it must publish (MOR-5389).
 
+    A selection refusal always carries an offer — here an empty one, a list
+    that was taken and found nothing. The other classes carry none: the OS is
+    not asked after ``open_timeout``, and this radio offers no listing for
+    the rest, so theirs stays unknown (``None``).
+    """
     private = "private device /private/example could not open"
     return {
-        "usb_topology_names": _chained(
-            AudioDeviceSelectionError(private),
-            WindowsAudioTopologyError(
-                PairRefused("endpoint_names", "usb_topology_names", (), (private,))
+        "usb_topology_names": (
+            _chained(
+                AudioDeviceSelectionError(private),
+                WindowsAudioTopologyError(
+                    PairRefused("endpoint_names", "usb_topology_names", (), (private,))
+                ),
             ),
+            {"reason": "endpoint_names", "candidates": []},
         ),
-        "usb_topology_unavailable": AudioTopologyUnavailableError(private),
-        "usb_topology_unavailable-graph": _chained(
-            AudioDeviceSelectionError(private),
-            WindowsAudioTopologyError(
-                PairRefused("no_codec", "usb_topology_unavailable", (), (private,))
+        "usb_topology_unavailable": (
+            AudioTopologyUnavailableError(private),
+            {"reason": "unavailable", "candidates": []},
+        ),
+        "usb_topology_unavailable-graph": (
+            _chained(
+                AudioDeviceSelectionError(private),
+                WindowsAudioTopologyError(
+                    PairRefused("no_codec", "usb_topology_unavailable", (), (private,))
+                ),
             ),
+            {"reason": "no_codec", "candidates": []},
         ),
-        "usb_ambiguous": AudioDeviceAmbiguousError(private),
-        "usb_ambiguous-graph": _chained(
-            AudioDeviceSelectionError(private),
-            WindowsAudioTopologyError(
-                PairRefused("contested", "usb_ambiguous", (), (private,))
+        "usb_ambiguous": (
+            AudioDeviceAmbiguousError(private),
+            {"reason": "override_ambiguous", "candidates": None},
+        ),
+        "usb_ambiguous-graph": (
+            _chained(
+                AudioDeviceSelectionError(private),
+                WindowsAudioTopologyError(
+                    PairRefused("contested", "usb_ambiguous", (), (private,))
+                ),
             ),
+            {"reason": "contested", "candidates": []},
         ),
-        "open_timeout": AudioCaptureOpenTimeoutError(private),
-        "device_in_use": AudioDeviceBusyError(private, device_index=7),
-        "device_access_denied": OSError(-2147024891, "Permission denied"),
-        "format": AudioFormatUnsupportedError(private),
-        "other": AudioDeviceSelectionError(private),
-        "other-os": OSError(private),
+        "open_timeout": (
+            AudioCaptureOpenTimeoutError(private),
+            {"reason": "open_timeout", "candidates": None},
+        ),
+        "device_in_use": (
+            AudioDeviceBusyError(private, device_index=7),
+            {"reason": "device_in_use", "candidates": None},
+        ),
+        "device_access_denied": (
+            OSError(-2147024891, "Permission denied"),
+            {"reason": "device_access_denied", "candidates": None},
+        ),
+        "format": (
+            AudioFormatUnsupportedError(private),
+            {"reason": "format", "candidates": None},
+        ),
+        "other": (AudioDeviceSelectionError(private), UNCLASSIFIED),
+        "other-os": (OSError(private), UNCLASSIFIED),
     }
 
 
@@ -226,7 +290,7 @@ def _rx_start_failures():
 )
 async def test_refusal_reports_its_redacted_reason_category(station, case):
     server, radio, broadcaster = station
-    error = _rx_start_failures()[case]
+    error, detail = _rx_start_failures()[case]
 
     async def refuse(callback, *, jitter_depth=None):
         raise error
@@ -240,6 +304,7 @@ async def test_refusal_reports_its_redacted_reason_category(station, case):
             "stage": "rx_start",
             "code": "core_rx_start_failed",
             "reason": case.split("-")[0],
+            "detail": detail,
         },
     }
     assert "private" not in json.dumps(status)
@@ -289,11 +354,439 @@ async def test_in_use_refusal_names_the_holder_in_frame_and_status(holder, expec
                 "code": "core_rx_start_failed",
                 "reason": "device_in_use",
                 **expected,
+                "detail": {"reason": "device_in_use", "candidates": None},
             },
         }
         assert "private" not in json.dumps(frame)
     finally:
         await broadcaster._stop_relay()
+
+
+# ---------------------------------------------------------------------------
+# MOR-5389: the detail names the internal reason, and lists what the OS offers
+# ---------------------------------------------------------------------------
+
+PRIVATE = "private device /private/example could not open"
+# What the radio lists, built from the producer's own record. The stable id,
+# the device name and the owner's name in it must never reach the wire.
+_LISTED = (
+    AudioCandidate(
+        r"MME|SWD\MMDEVAPI\{0.0.1.00000000}.{2036B7C1-9B2A-4C58-8D51-1A2B3C4D5E6F}",
+        "Microphone (Alex's USB Audio CODEC )",
+        "capture",
+        "MME",
+        1,
+        True,
+    ),
+    AudioCandidate(
+        "Core Audio|name:Alex's MacBook Pro Speakers",
+        "Alex's MacBook Pro Speakers",
+        "render",
+        "Core Audio",
+        2,
+        False,
+    ),
+)
+_SUMMARIES = [
+    {
+        "direction": "capture",
+        "hostApi": "MME",
+        "nearRadio": True,
+        "nameClass": "usb_audio_codec",
+    },
+    {
+        "direction": "render",
+        "hostApi": "Core Audio",
+        "nearRadio": False,
+        "nameClass": "other",
+    },
+]
+_NOT_ON_THE_WIRE = ("private", "MMDEVAPI", "2036B7C1", "Alex", "MacBook")
+
+
+class _ListingRadio(RefusingRadio):
+    """Refuses RX with ``failure``; ``audio_candidates`` answers ``listed``.
+
+    An ``asyncio.Event`` gates the answer, an exception is raised by it.
+    """
+
+    def __init__(self, failure: BaseException, listed: object) -> None:
+        super().__init__()
+        self.failure = failure
+        self.listed = listed
+        self.listings = 0
+
+    async def start_rx(self, callback, *, jitter_depth=None):
+        raise self.failure
+
+    def audio_candidates(self):
+        self.listings += 1
+        return self._listed()
+
+    async def _listed(self):
+        if isinstance(self.listed, asyncio.Event):
+            await self.listed.wait()
+            return AudioCandidateList("usb_topology", ())
+        if isinstance(self.listed, BaseException):
+            raise self.listed
+        return self.listed
+
+
+async def _listing_station(radio):
+    server = WebServer(radio, WebConfig(radio_model="IC-7610"))
+    return server, server._audio_broadcaster
+
+
+@pytest.mark.timeout(30)
+async def test_open_failure_lists_what_the_os_offers_without_naming_devices():
+    """``device_in_use`` carried no offer, so telemetry read ``0 candidates``.
+
+    Fails on the old code: ``detail`` did not exist. The offer field stays
+    what it was for a failure that offered nothing — absent — so no client
+    starts offering a device picker on an in-use refusal.
+    """
+    radio = _ListingRadio(
+        AudioDeviceBusyError(PRIVATE, device_index=7, holder="wsjtx.exe"),
+        AudioCandidateList("usb_topology", _LISTED),
+    )
+    server, broadcaster = await _listing_station(radio)
+    try:
+        ws = _make_ws()
+        await broadcaster.subscribe(ws=ws)
+        status = await info(server)
+        assert status == {
+            "schemaVersion": 1,
+            "failure": {
+                "stage": "rx_start",
+                "code": "core_rx_start_failed",
+                "reason": "device_in_use",
+                "holder": "wsjtx.exe",
+                "detail": {"reason": "device_in_use", "candidates": _SUMMARIES},
+            },
+        }
+        assert radio.listings == 1
+        published = json.dumps(status)
+        for identifying in _NOT_ON_THE_WIRE:
+            assert identifying not in published
+        # The client frame is unchanged: the category and the holder only.
+        assert json.loads(ws.send_text.await_args[0][0]) == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: device_in_use",
+            "reason": "device_in_use",
+            "holder": "wsjtx.exe",
+        }
+        # The wire record conforms to the public state schema.
+        from rigplane.web.state_schema import AudioReceivePublic
+
+        parsed = AudioReceivePublic.model_validate(status).failure
+        assert parsed is not None and parsed.detail is not None
+        assert parsed.detail.candidates is not None
+        assert [
+            summary.model_dump() for summary in parsed.detail.candidates
+        ] == _SUMMARIES
+    finally:
+        await broadcaster._stop_relay()
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        (AudioLibraryMissingError(), "audio_library_missing"),
+        (AudioCaptureOpenTimeoutError(PRIVATE), "open_timeout"),
+    ],
+    ids=["no-audio-library", "open-ran-out-of-time"],
+)
+async def test_the_os_is_not_listed_after_a_failure_that_cannot_list(failure, reason):
+    """No list is taken, so ``candidates`` stays ``null``: unknown, not empty."""
+    radio = _ListingRadio(failure, AssertionError("the OS must not be listed"))
+    server, broadcaster = await _listing_station(radio)
+    try:
+        await broadcaster.ensure_relay()
+        detail = (await info(server))["failure"]["detail"]
+        assert detail == {"reason": reason, "candidates": None}
+        assert radio.listings == 0
+    finally:
+        await broadcaster._stop_relay()
+
+
+@pytest.mark.timeout(30)
+async def test_failed_listing_leaves_the_candidates_unknown_and_the_failure_reported():
+    radio = _ListingRadio(AudioFormatUnsupportedError(PRIVATE), RuntimeError(PRIVATE))
+    server, broadcaster = await _listing_station(radio)
+    ws = _make_ws()
+    try:
+        await broadcaster.subscribe(ws=ws)
+        status = await info(server)
+        assert status["failure"]["detail"] == {"reason": "format", "candidates": None}
+        assert status["failure"]["reason"] == "format"
+        assert "private" not in json.dumps(status)
+        assert json.loads(ws.send_text.await_args[0][0]) == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: format",
+            "reason": "format",
+        }
+    finally:
+        await broadcaster._stop_relay()
+
+
+@pytest.mark.timeout(30)
+async def test_an_empty_listing_is_published_as_no_candidate():
+    """``[]`` is a list that was taken and is empty — not ``null``."""
+    radio = _ListingRadio(OSError(PRIVATE), AudioCandidateList("name_heuristic", ()))
+    server, broadcaster = await _listing_station(radio)
+    try:
+        await broadcaster.ensure_relay()
+        failure = (await info(server))["failure"]
+        assert failure == {
+            "stage": "rx_start",
+            "code": "core_rx_start_failed",
+            "reason": "other",
+            "detail": UNCLASSIFIED | {"candidates": []},
+        }
+    finally:
+        await broadcaster._stop_relay()
+
+
+@pytest.mark.timeout(30)
+async def test_retired_attempt_records_nothing_after_its_listing(
+    virtual_clock: VirtualClock,
+):
+    """The radio may be retired while the OS is asked to list its devices."""
+    gate = asyncio.Event()
+    radio = _ListingRadio(OSError(PRIVATE), gate)
+    server = WebServer(radio, WebConfig(radio_model="IC-7610"))
+    broadcaster = server._audio_broadcaster
+    pending = asyncio.create_task(broadcaster.ensure_relay())
+    try:
+        await virtual_clock.elapse(0)
+        assert radio.listings == 1
+        server._on_provider_generation(9)
+    finally:
+        gate.set()
+        await pending
+    try:
+        assert await info(server) == CLEAR
+    finally:
+        await broadcaster._stop_relay()
+
+
+# How ``pair()`` groups its refusals into categories (pinned per rule by the
+# pairing tests); the detail passes the rule's own reason through.
+_CATEGORY_OF = {
+    "serial_ambiguous": "usb_ambiguous",
+    "codec_ambiguous": "usb_ambiguous",
+    "contested": "usb_ambiguous",
+    "endpoint_names": "usb_topology_names",
+}
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("refusal", get_args(RefusalReason))
+async def test_pairing_refusal_names_its_rule_in_the_detail(station, refusal):
+    """Every reason the shared pairing rule can give is a published reason."""
+    server, radio, broadcaster = station
+    assert refusal in get_args(AudioStartFailureDetailReason)
+    category = _CATEGORY_OF.get(refusal, "usb_topology_unavailable")
+    offered = (
+        AudioCandidate(
+            "MME|name:USB Audio CODEC", "USB Audio CODEC", "capture", "MME", 1, True
+        ),
+    )
+    error = _chained(
+        AudioDeviceSelectionError(PRIVATE),
+        WindowsAudioTopologyError(
+            PairRefused(refusal, category, offered, ("serial:USB\\VID_10C4\\PRIVATE",))
+        ),
+    )
+
+    async def refuse(callback, *, jitter_depth=None):
+        raise error
+
+    radio.start_rx = refuse
+    await broadcaster.ensure_relay()
+    failure = (await info(server))["failure"]
+    assert failure == {
+        "stage": "rx_start",
+        "code": "core_rx_start_failed",
+        "reason": category,
+        # The offer is what it was (MOR-4119): the full picker records.
+        "candidates": [
+            {
+                "stableId": "MME|name:USB Audio CODEC",
+                "displayName": "USB Audio CODEC",
+                "direction": "capture",
+                "hostApi": "MME",
+                "portAudioIndex": 1,
+                "nearRadio": True,
+            }
+        ],
+        "detail": {"reason": refusal, "candidates": [_SUMMARIES[0]]},
+    }
+    assert "private" not in json.dumps(failure).lower()
+
+
+def _device(index=1, *, outputs=1) -> UsbAudioDevice:
+    return UsbAudioDevice(
+        index=index,
+        name="USB Audio CODEC",
+        input_channels=1,
+        output_channels=outputs,
+    )
+
+
+@pytest.mark.parametrize(
+    "refuse,category,detail_reason",
+    [
+        (
+            lambda: select_usb_audio_devices([], rx_device=None, tx_device=None),
+            "other",
+            "no_rx_device",
+        ),
+        (
+            lambda: select_usb_audio_devices([_device(outputs=0)]),
+            "other",
+            "no_tx_device",
+        ),
+        (
+            lambda: _find_by_override([_device()], override="absent", direction="rx"),
+            "other",
+            "override_not_found",
+        ),
+        (
+            lambda: _find_by_override([_device()], override="  ", direction="rx"),
+            "other",
+            "override_not_found",
+        ),
+        (
+            lambda: _find_by_override(
+                [_device(), _device(2)], override="USB", direction="rx"
+            ),
+            "usb_ambiguous",
+            "override_ambiguous",
+        ),
+    ],
+    ids=["no-rx", "no-tx", "override-unknown", "override-empty", "override-ambiguous"],
+)
+def test_selection_refusal_outside_the_pairing_rule_names_why(
+    refuse, category, detail_reason
+):
+    """``other`` hid these; each raise site now names its reason.
+
+    Fails on the old code: the detail did not exist and each of these was a
+    bare ``other``.
+    """
+    with pytest.raises(AudioDeviceSelectionError) as raised:
+        refuse()
+    detail = classify_audio_start_failure(raised.value)
+    assert (detail.reason, detail.detail_reason) == (category, detail_reason)
+    assert detail.offered is None and detail.listed is None and detail.holder is None
+
+
+def test_topology_that_does_not_match_the_enumeration_names_it(monkeypatch):
+    """The one refusal raised after the pairing rule said yes."""
+    from rigplane.audio import _usb_pairing
+
+    driver = SimpleNamespace(
+        _backend=None,
+        _config=SimpleNamespace(rx_device=None, tx_device=None, capture_mode="shared"),
+        _usb_identity=None,
+    )
+    monkeypatch.setattr(
+        _usb_pairing,
+        "pair",
+        lambda *args, **kwargs: PairOk(41, 42, "rx", "tx", "codec", "MME", ()),
+    )
+    records = RawWindows.from_json_dict(_w1_session()["raw"]["windows"])
+    with pytest.raises(AudioDeviceSelectionError) as raised:
+        UsbAudioDriver._select_topology_devices(driver, [], records, "COM3")
+    detail = classify_audio_start_failure(raised.value)
+    assert (detail.reason, detail.detail_reason) == ("other", "topology_mismatch")
+
+
+def test_untyped_selection_error_stays_unclassified_and_a_typed_one_wins():
+    detail = classify_audio_start_failure(AudioDeviceSelectionError(PRIVATE))
+    assert (detail.reason, detail.detail_reason) == ("other", "unclassified")
+    # A typed refusal deeper in the chain keeps its own category.
+    detail = classify_audio_start_failure(
+        _chained(
+            AudioDeviceSelectionError(PRIVATE), AudioFormatUnsupportedError(PRIVATE)
+        )
+    )
+    assert (detail.reason, detail.detail_reason) == ("format", "format")
+
+
+@pytest.mark.parametrize(
+    "exc,category,holder",
+    [
+        (
+            AudioDeviceBusyError(PRIVATE, device_index=3, holder="wsjtx.exe"),
+            "device_in_use",
+            "wsjtx.exe",
+        ),
+        (AudioDeviceBusyError(PRIVATE, device_index=3), "device_in_use", None),
+        (AudioTopologyUnavailableError(PRIVATE), "usb_topology_unavailable", None),
+    ],
+)
+def test_the_older_readers_still_answer_the_same(exc, category, holder):
+    """The category, offer and holder readers are unchanged (MOR-4030, MOR-4119)."""
+    assert audio_start_failure_reason(exc) == category
+    assert audio_start_failure_details(exc) == (category, ())
+    assert audio_start_failure_holder(exc) == holder
+
+
+@pytest.mark.parametrize(
+    "name,name_class",
+    [
+        ("USB Audio CODEC", "usb_audio_codec"),
+        ("Microphone (USB Audio CODEC )", "usb_audio_codec"),
+        ("2- USB Audio CODEC", "usb_audio_codec"),
+        ("USB Audio Device", "usb_audio"),
+        ("Yaesu Virtual Audio", "yaesu"),
+        ("IC-7300", "other"),
+        ("Alex's MacBook Pro Speakers", "other"),
+        ("", "other"),
+    ],
+)
+def test_candidate_name_class_is_a_closed_vocabulary(name, name_class):
+    assert audio_candidate_name_class(name) == name_class
+
+
+def test_detail_records_match_the_wire_schema():
+    """The pydantic-free SDK records stay equal to the wire schema, the new
+    nested records included (the MOR-4279 drift rule)."""
+    import typing
+
+    from rigplane.web import api_contract, state_schema
+
+    pairs = (
+        (
+            api_contract.AudioReceiveFailureRecord,
+            state_schema.AudioReceiveFailurePublic,
+        ),
+        (
+            api_contract.AudioStartFailureDetailRecord,
+            state_schema.AudioStartFailureDetailPublic,
+        ),
+        (
+            api_contract.AudioCandidateSummaryRecord,
+            state_schema.AudioCandidateSummaryPublic,
+        ),
+    )
+    for record, model in pairs:
+        assert set(typing.get_type_hints(record)) == set(model.model_fields), (
+            record.__name__,
+            model.__name__,
+        )
+
+
+def test_generated_typescript_carries_the_detail_record():
+    generated = (
+        Path(__file__).parents[1] / "frontend" / "src" / "lib" / "types" / "state.ts"
+    ).read_text()
+    assert "detail?: AudioStartFailureDetailPublic | null;" in generated
+    assert "candidates: AudioCandidateSummaryPublic[] | null;" in generated
+    assert "nameClass: string;" in generated
 
 
 async def test_a_holder_name_never_rides_a_refusal_of_another_category(station):

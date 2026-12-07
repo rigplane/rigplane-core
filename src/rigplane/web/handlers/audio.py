@@ -13,7 +13,7 @@ import logging
 import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypedDict, cast
 
 from rigplane.audio._codecs import decode_ulaw_to_pcm16
@@ -22,14 +22,16 @@ from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transc
 from ...audio import route as audio_route
 from ...audio.bus import STAGE_RX_POST_DSP
 from ...audio.session import AudioSession, RxSubscription
-from ...audio._usb_pairing import AudioCandidate
+from ...audio._usb_pairing import AudioCandidate, AudioCandidateList
 from ...audio.usb_driver import (
     AudioAlreadyStartedError,
+    AudioStartFailureDetail,
     AudioStartFailureReason,
+    audio_candidate_name_class,
     audio_start_failure_access_code,
-    audio_start_failure_details,
     audio_start_failure_holder,
     audio_start_failure_reason,
+    classify_audio_start_failure,
 )
 from ...core.acquisition_scheduler import derive_active_receiver_value
 from ...core.radio_protocol import serial_identity_hold
@@ -44,6 +46,7 @@ from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ...types import AudioCodec
 from ..api_contract import (  # noqa: TID251
     AudioCandidatesRecord,
+    AudioCandidateSummaryRecord,
     AudioDeviceCandidateRecord,
     AudioReceiveFailureRecord,
     AudioReceiveRecord,
@@ -177,6 +180,27 @@ def audio_candidate_record(candidate: AudioCandidate) -> AudioDeviceCandidateRec
         "portAudioIndex": candidate.portaudio_index,
         "nearRadio": candidate.near_radio,
     }
+
+
+def audio_candidate_summary(candidate: AudioCandidate) -> AudioCandidateSummaryRecord:
+    """The one :class:`AudioCandidate` → support-safe summary mapper (MOR-5389).
+
+    Describes a listed device for the ``audioReceive`` failure ``detail``
+    without its stable id, name or path: those identify a machine.
+    """
+    return {
+        "direction": candidate.direction,
+        "hostApi": candidate.hostapi,
+        "nearRadio": candidate.near_radio,
+        "nameClass": audio_candidate_name_class(candidate.display_name),
+    }
+
+
+# Failure categories for which the OS is not asked what it lists after an RX
+# start failed (MOR-5389): without the audio library there is nothing to
+# list, and after an open ran out of its time bound the same audio stack
+# would only be asked to answer again.
+_CANDIDATES_NOT_LISTED = frozenset({"audio_library_missing", "open_timeout"})
 
 
 def _bounded_audio_stats(message: dict[str, Any]) -> dict[str, Any]:
@@ -528,8 +552,10 @@ class AudioBroadcaster:
         self._relay_task: asyncio.Task[None] | None = None
         self._passive_tap_handle: TapHandle | None = None
         self._rx_start_attempt = 0
+        # The retained RX-start failure: the radio and RX source it belongs
+        # to, and the classified detail of the failure (MOR-5389).
         self._rx_start_failure: (
-            tuple[object, object, str, tuple[AudioCandidate, ...], str | None] | None
+            tuple[object, object, AudioStartFailureDetail] | None
         ) = None
         self._seq: int = 0
         self._web_codec: int = AUDIO_CODEC_PCM16
@@ -635,7 +661,7 @@ class AudioBroadcaster:
                     await reset()
                 if (
                     self._rx_start_failure is not None
-                    and self._rx_start_failure[2] == "audio_library_missing"
+                    and self._rx_start_failure[2].reason == "audio_library_missing"
                 ):
                     self.invalidate_rx_start_status()
             if identity is not None:
@@ -830,29 +856,38 @@ class AudioBroadcaster:
                 self._rx_start_failure = None
         payload: AudioReceiveFailureRecord | None = None
         if self._rx_start_failure is not None:
-            _, _, reason, candidates, holder = self._rx_start_failure
+            detail = self._rx_start_failure[2]
             payload = {
                 "stage": "rx_start",
                 "code": "core_rx_start_failed",
-                "reason": reason,
+                "reason": detail.reason,
             }
-            if holder:
-                payload["holder"] = holder
-            if reason == "audio_library_missing":
+            if detail.holder:
+                payload["holder"] = detail.holder
+            if detail.reason == "audio_library_missing":
                 payload["message"] = AudioLibraryMissingError.MESSAGE
-            if candidates:
+            if detail.offered:
                 payload["candidates"] = [
-                    audio_candidate_record(candidate) for candidate in candidates
+                    audio_candidate_record(candidate) for candidate in detail.offered
                 ]
+            # MOR-5389: the internal reason and what the OS lists, none of
+            # it exception text or anything that identifies a machine.
+            payload["detail"] = {
+                "reason": detail.detail_reason,
+                "candidates": (
+                    None
+                    if detail.listed is None
+                    else [
+                        audio_candidate_summary(candidate)
+                        for candidate in detail.listed
+                    ]
+                ),
+            }
         return {"schemaVersion": 1, "failure": payload}
 
-    async def audio_candidates(self) -> AudioCandidatesRecord | None:
-        """On-demand audio device candidates for the configured radio (MOR-3883).
-
-        ``None`` when the active radio exposes no USB audio driver surface
-        (a LAN radio, a test double), which the endpoint reports as
-        unavailable.
-        """
+    async def _radio_audio_candidates(self) -> AudioCandidateList | None:
+        """The radio's on-demand candidate list, ``None`` when it offers none
+        (a LAN radio, a test double)."""
         radio = self._radio
         if radio is None:
             return None
@@ -862,7 +897,34 @@ class AudioBroadcaster:
         listed = getter()
         if not inspect.isawaitable(listed):
             return None
-        result = await listed
+        return await listed
+
+    async def _listed_audio_candidates(self) -> tuple[AudioCandidate, ...] | None:
+        """What the OS lists for the radio after an RX start failure.
+
+        ``None`` when no list was taken: the radio offers none, or listing
+        it failed. The start failure stays the failure to report; the failed
+        listing is logged beside it.
+        """
+        try:
+            listed = await self._radio_audio_candidates()
+        except Exception:
+            logger.warning(
+                "audio-broadcaster: listing candidates after an RX start "
+                "failure failed",
+                exc_info=True,
+            )
+            return None
+        return None if listed is None else listed.candidates
+
+    async def audio_candidates(self) -> AudioCandidatesRecord | None:
+        """On-demand audio device candidates for the configured radio (MOR-3883).
+
+        ``None`` when the active radio exposes no USB audio driver surface
+        (a LAN radio, a test double), which the endpoint reports as
+        unavailable.
+        """
+        result = await self._radio_audio_candidates()
         if result is None:
             return None
         return {
@@ -1494,7 +1556,7 @@ class AudioBroadcaster:
                 failure is not None
                 and failure[0] is radio
                 and failure[1] is source
-                and failure[2] == "audio_library_missing"
+                and failure[2].reason == "audio_library_missing"
             ):
                 return
             await self._apply_phones_mix_off()
@@ -1536,9 +1598,8 @@ class AudioBroadcaster:
                 logger.exception("audio-broadcaster: failed to start relay")
             self._subscription = None
             if source is not None:
-                reason, candidates = audio_start_failure_details(exc)
-                holder = audio_start_failure_holder(exc)
-                if reason == "device_access_denied":
+                detail = classify_audio_start_failure(exc)
+                if detail.reason == "device_access_denied":
                     # P22: the refusal code is the one actionable detail the
                     # frame must not carry (MOR-3823), so it goes to the
                     # server log, which the support report bundles.
@@ -1548,7 +1609,7 @@ class AudioBroadcaster:
                         "using it or Windows privacy settings block it",
                         audio_start_failure_access_code(exc),
                     )
-                if reason == "other" and serial_identity_hold(radio) is not None:
+                if detail.reason == "other" and serial_identity_hold(radio) is not None:
                     # MOR-4858: connection-state precedence. The
                     # connect-time identity hold owns the radio (a
                     # powered-off rig whose serial port is open but whose
@@ -1559,17 +1620,23 @@ class AudioBroadcaster:
                     # lands during the hold: the hold is the only
                     # connection evidence Core has. Classified reasons
                     # keep their own (more specific) category.
-                    reason = "radio_not_connected"
-                self._rx_start_failure = (
-                    radio,
-                    source,
-                    reason,
-                    candidates,
-                    holder,
-                )
+                    detail = replace(detail, reason="radio_not_connected")
+                if (
+                    detail.listed is None
+                    and detail.reason not in _CANDIDATES_NOT_LISTED
+                ):
+                    # MOR-5389: the failure carried no offer, so the OS is
+                    # asked what it lists now. The radio or source may have
+                    # been replaced while it answered: a retired attempt
+                    # records nothing.
+                    listed = await self._listed_audio_candidates()
+                    if not self._rx_start_current(attempt, radio, source):
+                        return
+                    detail = replace(detail, listed=listed)
+                self._rx_start_failure = (radio, source, detail)
                 self._notify_rx_start_status_change()
                 await self._notify_relay_start_failure(
-                    exc, reason=reason, holder=holder
+                    exc, reason=detail.reason, holder=detail.holder
                 )
             else:
                 await self._notify_relay_start_failure(exc)

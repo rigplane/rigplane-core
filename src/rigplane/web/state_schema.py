@@ -56,6 +56,8 @@ __all__ = [
     "MonitorMuteSavedAfPublic",
     "MonitorMutePublic",
     "AudioDeviceCandidatePublic",
+    "AudioCandidateSummaryPublic",
+    "AudioStartFailureDetailPublic",
     "AudioReceiveFailurePublic",
     "AudioReceivePublic",
     "ManagedTxIntentPublic",
@@ -425,6 +427,25 @@ class AudioDeviceCandidatePublic(_Strict):
     nearRadio: bool
 
 
+class AudioCandidateSummaryPublic(_Strict):
+    """One device the OS lists for the radio, without its id, name or path
+    (MOR-5389): what an RX-start failure ``detail`` may describe."""
+
+    direction: str
+    hostApi: str
+    nearRadio: bool
+    nameClass: str
+
+
+class AudioStartFailureDetailPublic(_Strict):
+    """Why an RX-start failure happened behind its category (MOR-5389):
+    the internal reason, and what the OS lists (``None`` when no list was
+    taken)."""
+
+    reason: str
+    candidates: list[AudioCandidateSummaryPublic] | None
+
+
 class AudioReceiveFailurePublic(_Strict):
     """Retained RX-start or RX-restoration failure (schema version 1).
 
@@ -438,6 +459,7 @@ class AudioReceiveFailurePublic(_Strict):
     message: str | None = None
     holder: str | None = None
     candidates: list[AudioDeviceCandidatePublic] = Field(default_factory=list)
+    detail: AudioStartFailureDetailPublic | None = None
 
 
 class AudioReceivePublic(_Strict):

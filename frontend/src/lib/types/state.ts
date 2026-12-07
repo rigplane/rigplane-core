@@ -428,6 +428,7 @@ export interface AudioReceiveFailurePublic {
   message?: string | null;
   holder?: string | null;
   candidates?: AudioDeviceCandidatePublic[];
+  detail?: AudioStartFailureDetailPublic | null;
 }
 /**
  * One offered audio device of an RX-start failure record.
@@ -439,6 +440,25 @@ export interface AudioDeviceCandidatePublic {
   hostApi: string;
   portAudioIndex: number;
   nearRadio: boolean;
+}
+/**
+ * Why an RX-start failure happened behind its category (MOR-5389):
+ * the internal reason, and what the OS lists (``None`` when no list was
+ * taken).
+ */
+export interface AudioStartFailureDetailPublic {
+  reason: string;
+  candidates: AudioCandidateSummaryPublic[] | null;
+}
+/**
+ * One device the OS lists for the radio, without its id, name or path
+ * (MOR-5389): what an RX-start failure ``detail`` may describe.
+ */
+export interface AudioCandidateSummaryPublic {
+  direction: string;
+  hostApi: string;
+  nearRadio: boolean;
+  nameClass: string;
 }
 /**
  * Per-field freshness / availability entry (snapshot path only).
