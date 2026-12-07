@@ -4814,7 +4814,8 @@ async def test_g7250_serves_unsupported_over_http(
 ) -> None:
     """G7250 serves the sticky ``unsupported`` TX target through production
     acquisition: the poller falls through to ``_compute_tx_target`` (no
-    native ``get_tx_target``, no selected/unselected readback) while the
+    native ``get_tx_target``; over this USB link the selectors are
+    selected/unselected, but the profile declares no split read) while the
     bench fake's real 7.138 MHz answer is served next to it."""
     async with _serve_g7250(monkeypatch) as (web, fake):
         host, port = _addr(web)

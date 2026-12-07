@@ -615,7 +615,7 @@ class RadioPoller:
         self._fast_interval: float = (
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
-        if self._profile.vfo_readback == "selected_unselected":
+        if self._vfo_readback() == "selected_unselected":
             retention_age, coherence_window = self._relative_vfo_retention_policy()
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
@@ -640,6 +640,7 @@ class RadioPoller:
                 fixed_edge_slot=lambda: scope_fixed_edge_slot(
                     self._profile, self._state_store.snapshot()
                 ),
+                transport=control_transport_of(self._radio),
             )
             raw_fallback = getattr(radio, "_selected_read_fallback", None)
             fallback = (
@@ -675,6 +676,20 @@ class RadioPoller:
         self._mod_input_data_modes: tuple[int, int] | None = None
         self._deferred_tx_lane = DeferredTxCommandLane()
         self._deferred_tx_entry: CommandQueueEntry | None = None
+
+    def _vfo_readback(self) -> str:
+        """Effective VFO readback for this connection (MOR-5463).
+
+        Resolved through the profile's transport-scoped data against the
+        backend actually in use — never from ``has_lan``.
+        """
+        # Annotated local: the isolated `mypy --strict src/rigplane/web` run
+        # resolves `RadioProfile` (global `follow_imports = "skip"`) to `Any`;
+        # see `_provider_generation` below.
+        readback: str = self._profile.vfo_readback_for_transport(
+            control_transport_of(self._radio)
+        )
+        return readback
 
     def _provider_generation(self) -> int:
         # Annotated local, not cast(): whole-tree `mypy src/` sees
@@ -2741,7 +2756,7 @@ class RadioPoller:
                     self._refuse_unsupported_receiver(
                         receiver, operation="select_vfo_slot"
                     )
-                    if self._profile.vfo_readback == "selected_unselected":
+                    if self._vfo_readback() == "selected_unselected":
                         await self._select_and_bind_vfo_slot(
                             slot,
                             receiver=receiver,
@@ -3743,7 +3758,7 @@ class RadioPoller:
         elif (
             self._profile.receiver_count != 1
             or self._profile.vfo_scheme != "ab"
-            or self._profile.vfo_readback != "selected_unselected"
+            or self._vfo_readback() != "selected_unselected"
         ):
             reason = "inapplicable_profile"
         else:
@@ -3849,7 +3864,7 @@ class RadioPoller:
                 FieldPath.unselected(receiver_id, "freq_mode", name)
                 for name in self._relative_vfo_fields()
             )
-            if self._profile.vfo_readback == "selected_unselected":
+            if self._vfo_readback() == "selected_unselected":
                 paths.extend(
                     FieldPath.active(receiver_id, "freq_mode", name)
                     for name in self._relative_vfo_fields()
@@ -3911,7 +3926,18 @@ class RadioPoller:
         reply through the CI-V observation path instead, so this derivation
         never runs — and must never write — for them.
         """
-        if self._profile.vfo_readback != "selected_unselected":
+        if self._vfo_readback() != "selected_unselected":
+            return UnknownTxTarget(reason="unsupported")
+        # MOR-5463: a profile that declares no split read (the G7250 sets
+        # 0x0F but reads none) can never supply the split input, so the
+        # target has no source rather than being not-yet-read.
+        acquisition = self._profile.state_acquisition
+        if (
+            acquisition is not None
+            and not acquisition.capability_for(
+                FieldPath.global_("tx_state", "split")
+            ).can_poll
+        ):
             return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
@@ -4005,13 +4031,14 @@ class RadioPoller:
         # method must not become a second writer for it: only a profile
         # that declares the native ``get_tx_target`` source keeps the
         # early return. Any other radio without the selected_unselected
-        # readback (G7250; Yaesu profiles meet this poller only in tests)
-        # has no tx_target source visible here, so it falls through and
+        # readback (the G7250 over LAN; Yaesu profiles meet this poller only
+        # in tests) or without a split read (the G7250 over USB) has no
+        # tx_target source visible here, so it falls through and
         # publishes ``_compute_tx_target()``'s sticky ``unsupported`` —
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).
         if (
-            self._profile.vfo_readback != "selected_unselected"
+            self._vfo_readback() != "selected_unselected"
             and self._profile.supports_command("get_tx_target")
         ):
             return
@@ -4099,6 +4126,12 @@ class RadioPoller:
             ):
                 return
 
+            # MOR-5463: the ACK makes every pre-selection tuning reading
+            # describe the other VFO; drop them so a lost readback leaves
+            # them unread (and re-polled), never served as the new VFO's.
+            self._state_store.reset_relative_vfo_retention(
+                generation=provider_generation
+            )
             self._discard_vfo_identity(receiver)
             selection_confirmed = True
             apply(FieldPath.active_slot(str(receiver)), slot)
@@ -4107,31 +4140,23 @@ class RadioPoller:
 
             if not isinstance(self._radio, RelativeVfoReadbackCapable):
                 raise CommandError("provider lacks relative VFO readback")
-            selected = await self._radio.read_relative_vfo(selected=True)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
-            unselected = await self._radio.read_relative_vfo(selected=False)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
             receiver_id = str(receiver)
-            for state, relative_slot in (
-                (selected, "selected"),
-                (unselected, "unselected"),
-            ):
+            # The selected readback is published before the unselected one is
+            # read, so an unanswered unselected read cannot withhold it.
+            for selected in (True, False):
+                state = await self._radio.read_relative_vfo(selected=selected)
+                if (
+                    generation != self._vfo_binding_generation
+                    or provider_generation != self._provider_generation()
+                ):
+                    return
                 for name in self._relative_vfo_fields():
-                    value = getattr(state, name)
-                    relative_path = (
+                    apply(
                         FieldPath.active(receiver_id, "freq_mode", name)
-                        if relative_slot == "selected"
-                        else FieldPath.unselected(receiver_id, "freq_mode", name)
+                        if selected
+                        else FieldPath.unselected(receiver_id, "freq_mode", name),
+                        getattr(state, name),
                     )
-                    apply(relative_path, value)
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )
