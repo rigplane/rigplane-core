@@ -34,6 +34,7 @@ from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
     SourceMetadata,
+    VfoSlot,
 )
 from rigplane.radio_state import RadioState
 from rigplane.rigctld.state_cache import StateCache
@@ -257,7 +258,7 @@ class TestSetBandBSRRecall:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
-    async def test_bsr_readback_stages_until_initial_pair_is_complete(
+    async def test_bsr_readback_publishes_the_selected_pair_before_unselected(
         self, virtual_clock: VirtualClock
     ) -> None:
         radio = _make_radio(model="IC-7300")
@@ -283,7 +284,12 @@ class TestSetBandBSRRecall:
             )
             await asyncio.gather(execute_task, return_exceptions=True)
 
-        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
+        # MOR-5463: the selected pair is published without the unselected one.
+        selected_only = poller._state_store.snapshot()  # noqa: SLF001
+        assert {field.path.slot for field in selected_only.fields} == {VfoSlot.ACTIVE}
+        assert selected_only.field("receiver.0.active.freq_mode.freq_hz").value == (
+            7207000
+        )
         observed_at = virtual_clock()
         source = SourceMetadata(
             source="poll_response",
