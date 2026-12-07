@@ -757,6 +757,7 @@ async def test_scope_ws_menu_preserved_through_reconnect() -> None:
         await srv.stop()
 
 
+@pytest.mark.usefixtures("no_web_scope_grace")
 @pytest.mark.realtime(reason="real WebSocket client and server sockets on real time")
 @pytest.mark.timeout(30)
 async def test_scope_ws_deliberate_user_enable_during_menu() -> None:
@@ -769,7 +770,6 @@ async def test_scope_ws_deliberate_user_enable_during_menu() -> None:
         radio, WebConfig(host="127.0.0.1", port=0, keepalive_interval=9999.0)
     )
     srv._scope_health_interval = 0.05  # noqa: SLF001
-    srv._scope_disable_grace = 0.0  # noqa: SLF001 — the leave-teardown runs now
     await srv.start()
     try:
         host, port = _addr(srv)

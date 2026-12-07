@@ -30,6 +30,7 @@ from rigplane_testkit.icom.scope_control import (
 pytestmark = [
     pytest.mark.realtime(reason="real local simulator and WebSocket seams"),
     pytest.mark.timeout(30),
+    pytest.mark.usefixtures("no_web_scope_grace"),
 ]
 
 

@@ -628,10 +628,16 @@ async def test_real_server_two_clients_share_native_frames_and_last_viewer_outpu
                 for ws in sockets:
                     await ws.close()
                 await asyncio.gather(*readers, return_exceptions=True)
+            # Both viewers are gone: the restore waits out the 5 s web
+            # grace (MOR-5420) with the radio untouched, then runs at
+            # once on server stop — before the radio link goes away.
             await await_until(
-                lambda: not server._radio_scope_session.enabled and sim._scope_11 == 0,
+                lambda: server._radio_scope_session.restoring and sim._scope_11 == 1,
                 timeout=5,
             )
+            await server.stop()
+            server = None
+            assert sim._scope_11 == 0
     finally:
         if server is not None:
             await server.stop()
@@ -965,6 +971,7 @@ async def test_shutdown_cleanup_failure_keeps_other_sources_releasing(
         await failed_subscription.close()
 
 
+@pytest.mark.usefixtures("no_web_scope_grace")
 @pytest.mark.asyncio
 async def test_reconnect_waiting_behind_last_close_cannot_revive_output(monkeypatch):
     from unittest.mock import AsyncMock

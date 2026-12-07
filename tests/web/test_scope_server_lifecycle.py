@@ -374,6 +374,7 @@ async def test_shutdown_cancels_pending_replacement_view_at_each_command_stage(
         assert events[-1] == "tx-drain"
         restoring = True
         await session.set_inputs(ready=True, tx=False)
+        await session.flush_pending_restore()  # as the real poller does
         assert not session.restoring
         events.append("scope-restored")
 
