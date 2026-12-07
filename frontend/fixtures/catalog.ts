@@ -748,7 +748,7 @@ const CORE_FIXTURES: readonly (Fixture & { expect: Expectation })[] = [
   },
   {
     id: 'tx-phase-pending',
-    what: 'TX keying in progress — RF uncertain, session pending, key blocked, unkey still live.',
+    what: 'TX keying in progress — RF label blank until the readback says on (MOR-5433), session keying, key blocked, unkey still live.',
     state: () => withMeters(mainSubState('MAIN')), caps: mainSubCaps,
     tx: tx({
       phase: 'key-confirm-pending', intent: 'latched',
@@ -756,7 +756,7 @@ const CORE_FIXTURES: readonly (Fixture & { expect: Expectation })[] = [
     }),
     // MOR-1355: `mainSubCaps` carries txAux evidence, no plan supplied.
     expect: mainSubExpect({
-      keyDisabled: true, rfLabel: 'TX', sessionLabel: 'keying',
+      keyDisabled: true, rfLabel: '', sessionLabel: 'keying',
       zonelessControls: TX_AUX_ZONELESS_CONTROLS,
     }),
   },

@@ -147,6 +147,15 @@ CAP_CONTOUR = "contour"
 
 # TX
 CAP_TX = "tx"
+# The radio can REPORT its transmit state (a ``global.tx_state.ptt``
+# observation can arrive through polling, an unsolicited push, or a command
+# response). Not declared in any TOML ``features`` list: ``rig_loader``
+# derives it from the profile's ``[state_acquisition.capabilities]`` fact,
+# so the tag exists exactly when a TX-state reading can arrive. Gates every
+# read-side TX surface that must not claim "TX" without a readback; the
+# command side stays on ``tx``. A radio without this tag (no PTT observation
+# declared, e.g. TX-500 or X6100) renders TX only as unconfirmed.
+CAP_TX_READBACK = "tx_readback"
 CAP_SPLIT = "split"
 CAP_VOX = "vox"
 CAP_COMPRESSOR = "compressor"
@@ -275,6 +284,7 @@ KNOWN_CAPABILITIES: frozenset[str] = frozenset(
         CAP_CONTOUR,
         # TX
         CAP_TX,
+        CAP_TX_READBACK,
         CAP_SPLIT,
         CAP_VOX,
         CAP_COMPRESSOR,

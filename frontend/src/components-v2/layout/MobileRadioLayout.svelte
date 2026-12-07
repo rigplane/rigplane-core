@@ -35,6 +35,7 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import SemanticRadioSurfaces from '../wiring/SemanticRadioSurfaces.svelte';
   import type { VfoFactKind } from '../../semantic/VfoIndicatorRow.svelte';
+  import { txClaim } from '../../semantic/rx-tx-surface';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import type { InstrumentComposition } from '../wiring/instrument-composition';
   import MobileChipBar from './mobile-chip-bar.svelte';
@@ -465,6 +466,10 @@
   let pttMode: 'idle' | 'held' | 'latched' = $derived(
     latched ? 'latched' : owned ? 'held' : 'idle'
   );
+  // MOR-5433 round 2: the FAB follows the readback, not the command — `TX`
+  // only once the readback says on, the unconfirmed mark where the radio
+  // declares no TX readback.
+  let pttFabClaim = $derived(txClaim(txState));
 
   // ── TX indicator color: the information channel (managed RF state, then
   // where the frequency sits against the listed ranges) ──
@@ -659,7 +664,7 @@
             use:pttButton
             title={t('core.mobile.tx.pushToTalk')}
           >
-            {pttMode === 'held' ? 'TX' : 'PTT'}
+            {pttMode === 'held' && pttFabClaim === 'on-air' ? 'TX' : pttMode === 'held' && pttFabClaim === 'unconfirmed' ? 'TX…' : 'PTT'}
           </button>
         {/if}
       {/if}
@@ -1098,10 +1103,27 @@
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
     {#if txCapable}
-      <PttFab
-        mode={pttMode}
-        hold={pttHold}
-      />
+      {#if pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
+        <!-- MOR-5456 (round 4): the same ONE claim that keeps the
+             possible-TX lamp lit — while a release is owed/unconfirmed
+             the portrait control offers UNKEY through the existing
+             forceOff path, never PTT. Tapping releases; it never keys,
+             and nothing new blocks transmit. -->
+        <button
+          type="button"
+          class="m-portrait-unkey"
+          aria-label="Unkey transmitter"
+          title="Unkey transmitter"
+          data-testid="ptt-fab-unkey"
+          onclick={() => txCtl.forceOff()}
+        >UNKEY</button>
+      {:else}
+        <PttFab
+          mode={pttMode}
+          hold={pttHold}
+          claim={pttFabClaim}
+        />
+      {/if}
     {/if}
   </nav>
 
@@ -1459,6 +1481,23 @@
     border: 2px solid #facc15;
     background: rgba(250, 204, 21, 0.14);
     color: #facc15;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* MOR-5456: the portrait UNKEY takes the FAB's own 72px place in the
+     tuning strip while a release is owed — same size, warning colours. */
+  .m-portrait-unkey {
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    border: 2.5px solid #facc15;
+    background: rgba(250, 204, 21, 0.14);
+    color: #facc15;
+    font-family: 'Roboto Mono', monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }

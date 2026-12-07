@@ -624,6 +624,11 @@ class FakeRadioTx:
     def radio_tx_since(self, since: float) -> bool:
         return self.tx_at is not None and self.tx_at > since
 
+    def radio_rx_since(self, since: float) -> bool:
+        # MOR-5433: this fake models a radio whose readback never reports
+        # a clearly-receive observation, so the silent-key verdict stays off.
+        return False
+
 
 def radio_tx_authority() -> tuple[ManagedTxAuthority, FakeClock, FakeLane, FakeRadioTx]:
     """A managed authority over a fake radio PTT readback."""

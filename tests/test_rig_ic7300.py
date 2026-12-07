@@ -75,6 +75,9 @@ EXPECTED_BASELINE_CAPABILITIES = {
     "filter_width_readback",
     "filter_shape",
     "tx",
+    # MOR-5433: loader-derived TX-readback tag (PTT observation declared
+    # in [state_acquisition.capabilities]); never hand-listed in the TOML.
+    "tx_readback",
     "split",
     "vox",
     "compressor",

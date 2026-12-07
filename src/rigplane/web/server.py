@@ -6023,6 +6023,9 @@ class WebServer:
             projection,
             observed_ptt,
             sampled_at=datetime.now(UTC),
+            tx_readback_supported=(
+                "tx_readback" in self._projected_runtime_capabilities()
+            ),
         )
 
     async def current_managed_tx_document(self) -> ManagedTransmitDocument:

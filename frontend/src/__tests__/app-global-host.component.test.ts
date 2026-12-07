@@ -458,6 +458,53 @@ describe('AppGlobalHost — authoritative TX source', () => {
     unmount(instance);
   });
 
+  // MOR-5433 round 4: a FAILED release that still owes the release must
+  // keep the possible-TX lamp lit (the pre-feature behaviour for uncertain
+  // risk) until RX is verified — phase 'failed' with no intent must not
+  // darken it. Kill-mutation: let 'failed' + null intent read as no claim.
+  it('keeps the hollow lamp lit after a failed release that is still owed', () => {
+    txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
+    expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(true);
+    unmount(instance);
+  });
+
+  // MOR-5433: a readback that said TX and then expires while the key is
+  // still held keeps at least the hollow lamp — it must not fall back to
+  // dark. The never-confirmed initial wait (last observation still
+  // receive) stays dark as before, and verified RX turns the lamp off.
+  // Kill-mutation: let held + unknown + uncertain risk read as `keying`.
+  it('keeps at least the hollow lamp when a confirmed TX readback expires while held', () => {
+    const instance = mountAt(AppGlobalHost);
+    try {
+      // Never confirmed yet: the initial confirmation wait stays dark.
+      emitTx({ intent: 'ptt', observedPtt: 'off' });
+      expect(txEl()).toBeNull();
+      // Confirmed TX: the solid lamp.
+      emitTx({ intent: 'ptt', observedPtt: 'on' });
+      expect(txEl()?.getAttribute('data-tx')).toBe('on');
+      expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(false);
+      // Observation expires while the intent is still held: hollow, not dark.
+      emitTx({ intent: 'ptt', observedPtt: 'unknown' });
+      expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
+      expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(true);
+      // Verified RX: the lamp is off.
+      emitTx({ intent: 'rx', observedPtt: 'off' });
+      expect(txEl()).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('keeps the solid lamp while a failed release is still owed and the readback says TX', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    expect(txEl()?.getAttribute('data-tx')).toBe('on');
+    expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(false);
+    unmount(instance);
+  });
+
   // MOR-2671: the confirmed lamp stays filled and named by its text alone.
   it('draws the confirmed TX lamp filled, with no unconfirmed accessible name', () => {
     txHarness.emitServerSnapshot({ observedPtt: 'on' });
