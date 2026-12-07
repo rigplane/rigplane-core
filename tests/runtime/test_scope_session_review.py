@@ -600,10 +600,12 @@ async def test_capture_read_failure_degrades_through_scope_ws(
     dispatch = sim._dispatch_civ
     failed_reads = 0
     refused_writes = 0
+    capture_done = False
+    failed_at_capture_start = None
 
     def one_shot(cmd, payload, from_addr):
         nonlocal failed_reads, refused_writes
-        if cmd == 0x27 and payload == bytes([sub, receiver]) and not failed_reads:
+        if cmd == 0x27 and payload == bytes([sub, receiver]) and not capture_done:
             failed_reads += 1
             if failure == "timeout":
                 return None
@@ -624,6 +626,20 @@ async def test_capture_read_failure_degrades_through_scope_ws(
         return dispatch(cmd, payload, from_addr)
 
     monkeypatch.setattr(sim, "_dispatch_civ", one_shot)
+
+    read_receiver = radio._read_scope_receiver
+
+    async def capture_then_mark(target):
+        nonlocal capture_done, failed_at_capture_start
+        if target == receiver and failed_at_capture_start is None:
+            failed_at_capture_start = failed_reads
+        try:
+            return await read_receiver(target)
+        finally:
+            if target == receiver:
+                capture_done = True
+
+    monkeypatch.setattr(radio, "_read_scope_receiver", capture_then_mark)
     radio._radio_state.main.freq = radio._radio_state.sub.freq = 14_100_000
     caplog.set_level(logging.WARNING)
     try:
@@ -653,7 +669,9 @@ async def test_capture_read_failure_degrades_through_scope_ws(
             assert await await_until(lambda: not radio.scope_session().active)
             restores = _viewport_writes(sim)[before_close:]
             assert not [f for f in restores if f.sub == sub and f.data[0] == receiver]
-            assert failed_reads == 1
+            assert failed_reads >= 1
+            assert failed_at_capture_start is not None
+            assert failed_reads > failed_at_capture_start
             warnings = [
                 record
                 for record in caplog.records
