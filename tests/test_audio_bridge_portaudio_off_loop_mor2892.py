@@ -32,7 +32,6 @@ from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBack
 from rigplane.audio.bridge import AudioBridge
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError
 
-from _portaudio_pool_helpers import drain_pool
 from rigplane.testing.timing import VirtualClock, await_until
 
 # The pool lives in usb_driver, so its warnings carry that logger name —
@@ -100,31 +99,33 @@ class _Ticker:
 
     def __init__(self) -> None:
         self.progressed = 0
-        self._stop = asyncio.Event()
 
     async def run(self) -> None:
-        while not self._stop.is_set():
+        while True:
             self.progressed += 1
             await asyncio.sleep(0.005)
 
     def start(self) -> asyncio.Task[None]:
         return asyncio.create_task(self.run())
 
-    async def stop(self) -> None:
-        self._stop.set()
-        # Give the just-started task a chance to have ticked at least once
-        # even on a loaded runner, so the ``progressed`` read is stable.
-        await asyncio.sleep(0)
-
 
 @pytest.mark.timeout(10)
 async def test_enumeration_timeout_keeps_loop_free_and_fails_start(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
-    """A stuck ``list_devices`` must fail the bridge start, not the server."""
+    """A stuck ``list_devices`` must fail the bridge start, not the server.
+
+    The listing is proved stuck in its gate before virtual time crosses
+    its deadline; the start then fails at exactly that virtual bound
+    while the loop keeps ticking.
+    """
+    from rigplane.audio.usb_driver import bounded_portaudio_pool
+
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
+    entered = threading.Event()
     loop_ident = threading.get_ident()
     seen_idents: list[int] = []
     backend = FakeAudioBackend([_RP_DEVICE])
@@ -132,87 +133,158 @@ async def test_enumeration_timeout_keeps_loop_free_and_fails_start(
 
     def _blocked_list() -> list[AudioDeviceInfo]:
         seen_idents.append(threading.get_ident())
+        entered.set()
         gate.wait()
         return [_RP_DEVICE]
 
     monkeypatch.setattr(backend, "list_devices", _blocked_list)
+    before = bounded_portaudio_pool.inflight
 
     ticker = _Ticker()
     ticker_task = ticker.start()
+    task = asyncio.create_task(bridge.start())
     try:
-        started = time.monotonic()
+        # Real event: the listing reached a pool worker and is stuck in
+        # the gate. The bound below fires on the virtual deadline, not
+        # on the blocked call returning.
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="enumeration to reach its gate",
+        )
+        started = virtual_clock()
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
         with pytest.raises(AudioCaptureOpenTimeoutError):
-            await bridge.start()
-        elapsed = time.monotonic() - started
+            await task
+        elapsed = virtual_clock() - started
+
+        assert ticker.progressed >= 3, (
+            "event loop should keep making progress while enumeration is stuck"
+        )
+        assert elapsed == pytest.approx(_TEST_TIMEOUT_S, abs=0.03), (
+            "bridge start must fail at the virtual bound, not a real-time race"
+        )
+        assert bridge.bridge_state == BridgeState.IDLE
+        assert backend.tx_streams == [] and backend.rx_streams == [], (
+            "no stream may be attempted: the enumeration deadline fires first"
+        )
+        assert seen_idents and all(i != loop_ident for i in seen_idents), (
+            "device enumeration must run on a pool worker, never the loop thread"
+        )
+
+        warnings = _warnings(caplog)
+        assert len(warnings) == 1, "exactly one actionable warning on timeout"
+        message = warnings[0].getMessage()
+        args = warnings[0].args
+        assert isinstance(args, tuple) and len(args) == 2
+        operation_id, timeout = args
+        assert isinstance(operation_id, int) and operation_id > 0
+        assert timeout == _TEST_TIMEOUT_S
+        assert message.startswith(
+            f"usb-audio: PortAudio operation {operation_id} "
+            f"did not finish within {timeout:.1f}s"
+        )
+        assert "microphone permission prompt" in message
     finally:
-        await ticker.stop()
-        await ticker_task
-        gate.set()  # release the stuck background listing
-        await drain_pool()
-
-    assert ticker.progressed >= 3, (
-        "event loop should keep making progress while enumeration is stuck"
-    )
-    assert elapsed < 0.5, "bridge start must fail within the bound (plus margin)"
-    assert bridge.bridge_state == BridgeState.IDLE
-    assert seen_idents and all(i != loop_ident for i in seen_idents), (
-        "device enumeration must run on a pool worker, never the loop thread"
-    )
-
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1, "exactly one actionable warning on timeout"
-    message = warnings[0].getMessage()
-    args = warnings[0].args
-    assert isinstance(args, tuple) and len(args) == 2
-    operation_id, timeout = args
-    assert isinstance(operation_id, int) and operation_id > 0
-    assert timeout == _TEST_TIMEOUT_S
-    assert message.startswith(
-        f"usb-audio: PortAudio operation {operation_id} "
-        f"did not finish within {timeout:.1f}s"
-    )
-    assert "microphone permission prompt" in message
+        # Release even on failure: the abandoned listing settles here and
+        # is drained below, never left parked.
+        gate.set()
+        ticker_task.cancel()
+        await asyncio.gather(ticker_task, return_exceptions=True)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="PortAudio pool to drain",
+        )
 
 
 @pytest.mark.timeout(10)
 async def test_playback_start_timeout_keeps_loop_free_and_fails_start(
     caplog: pytest.LogCaptureFixture,
+    virtual_clock: VirtualClock,
 ) -> None:
-    """A stuck RX-playback open must fail the bridge start, not the server."""
+    """A stuck RX-playback open must fail the bridge start, not the server.
+
+    The open is proved stuck in its gate first and never returns
+    (``started_count == 0``), so the failure can only come from the
+    deadline — open bound plus teardown's settle bound — with the loop
+    still ticking.
+    """
+    from rigplane.audio.usb_driver import bounded_portaudio_pool
+
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
+    entered = threading.Event()
     backend = FakeAudioBackend([_RP_DEVICE])
-    backend.block_tx_open = gate.wait  # blocks a WORKER thread, never the loop
+
+    def _blocked_tx_open() -> None:
+        entered.set()
+        gate.wait()
+
+    backend.block_tx_open = _blocked_tx_open  # blocks a WORKER thread
     bridge = _make_bridge(backend)
+    before = bounded_portaudio_pool.inflight
 
     ticker = _Ticker()
     ticker_task = ticker.start()
+    task = asyncio.create_task(bridge.start())
     try:
-        started = time.monotonic()
+        # Real event: the playback open reached a pool worker and is
+        # stuck in the gate. The bound below fires on the virtual
+        # deadline, not on the blocked call returning.
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="playback open to reach its gate",
+        )
+        started = virtual_clock()
+        # Advance through the two intended deadlines only: the playback
+        # open's bound, then teardown's settle bound for that blocked
+        # open (the branch that raises without a warning).
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
         with pytest.raises(AudioCaptureOpenTimeoutError):
-            await bridge.start()
-        elapsed = time.monotonic() - started
+            await task
+        elapsed = virtual_clock() - started
+
+        assert ticker.progressed >= 3, (
+            "event loop should keep making progress while the open is stuck"
+        )
+        # Open bound plus teardown's settle bound for the blocked open;
+        # no other PortAudio deadline fires (see the warning count).
+        assert elapsed == pytest.approx(2 * _TEST_TIMEOUT_S, abs=0.03), (
+            "bridge start must fail at the virtual bound, not a real-time race"
+        )
+        assert bridge.bridge_state == BridgeState.IDLE
+        assert len(backend.tx_streams) == 1, (
+            "the playback leg must have been attempted before the TX leg"
+        )
+        assert backend.tx_streams[0].started_count == 0, (
+            "the blocked open must never have returned: the start fails "
+            "because of the deadline, not because the call finished"
+        )
+
+        warnings = _warnings(caplog)
+        assert len(warnings) == 1, "exactly one actionable warning on timeout"
+        assert "playback open" in warnings[0].getMessage()
     finally:
-        await ticker.stop()
-        await ticker_task
-
-    assert ticker.progressed >= 3, (
-        "event loop should keep making progress while the open is stuck"
-    )
-    assert elapsed < 0.5, "bridge start must fail within the bound (plus margin)"
-    assert bridge.bridge_state == BridgeState.IDLE
-    assert len(backend.tx_streams) == 1, (
-        "the playback leg must have been attempted before the TX leg"
-    )
-
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1, "exactly one actionable warning on timeout"
-    assert "playback open" in warnings[0].getMessage()
-
-    # Release LAST: the abandoned open's late-handle close logs its own
-    # warning, which must land after the assertions above (mor1438 shape).
-    gate.set()
-    await drain_pool()
+        # Release LAST and even on failure: the abandoned open's
+        # late-handle close logs its own warning, which lands after the
+        # assertions above (mor1438 shape) and is drained here.
+        gate.set()
+        ticker_task.cancel()
+        await asyncio.gather(ticker_task, return_exceptions=True)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="PortAudio pool to drain",
+        )
 
 
 @pytest.mark.timeout(10)
@@ -223,24 +295,11 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
 ) -> None:
     """A stuck TX-capture open must fail the bridge start, not the server.
 
-    On the shared virtual clock (MOR-4946): the old real 0.05 s budget
-    raced other PortAudio worker calls on a busy xdist worker, so a
-    different operation's warning landed first. Here the capture open
-    is proved entered before virtual time crosses its deadline, so the
-    only warning that can fire is its own.
-
-    ``bridge.start()`` does not finish at the capture deadline: the
-    failed start's teardown first waits one more bound for the still
-    blocked capture open to settle (that branch raises without a
-    warning), then stops the healthy playback leg on a worker. Virtual
-    time is therefore driven through those two deadlines only and then
-    held fixed while the healthy stop finishes in real time. The stop
-    is gated and released only after a real delay, so advancing the
-    clock while waiting for it would cross its own virtual deadline
-    and fire a second warning. Every assertion sits inside the ``try``
-    whose ``finally`` releases the blocked workers and drains the
-    pool, so a failed assertion can never leave a parked worker or
-    ticker behind.
+    The open is proved entered before virtual time crosses its deadline,
+    so only its own warning can fire. Teardown then waits one more bound
+    for the still-blocked open before stopping the healthy playback leg;
+    virtual time is held fixed while that gated stop finishes in real
+    time, so its own deadline cannot fire a second warning.
     """
     from rigplane.audio.usb_driver import bounded_portaudio_pool
 
@@ -327,7 +386,6 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
         assert elapsed == pytest.approx(2 * _TEST_TIMEOUT_S, abs=0.03), (
             "bridge start must fail at the virtual bound, not a real-time race"
         )
-        assert elapsed < 0.5, "bridge start must fail within the bound (plus margin)"
         assert bridge.bridge_state == BridgeState.IDLE
 
         warnings = _warnings(caplog)
@@ -344,40 +402,27 @@ async def test_capture_start_timeout_keeps_loop_free_and_fails_start(
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        # drain_pool() parks on loop sleeps and a loop timeout, which are
-        # virtual on this loop: drive the clock in slices, polling in real
-        # time between them, until the pool has settled.
-        drain_task = asyncio.create_task(drain_pool())
-        for _ in range(100):
-            if drain_task.done():
-                break
-            await virtual_clock.elapse(0.01)
-            if not drain_task.done():
-                try:
-                    await await_until(
-                        drain_task.done,
-                        timeout=0.05,
-                        description="PortAudio pool to drain",
-                    )
-                except AssertionError:
-                    pass
-        if not drain_task.done():
-            drain_task.cancel()
-            await asyncio.gather(drain_task, return_exceptions=True)
-            raise AssertionError("PortAudio pool did not drain in virtual time")
-        await drain_task
-        assert bounded_portaudio_pool.inflight == before
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="PortAudio pool to drain",
+        )
 
 
 @pytest.mark.timeout(10)
 async def test_stop_timeout_keeps_loop_free_and_completes_teardown(
     caplog: pytest.LogCaptureFixture,
+    virtual_clock: VirtualClock,
 ) -> None:
     """A stuck ``stream.stop()`` must not wedge bridge teardown (or SIGTERM).
 
-    Teardown cannot raise — it gives up on the stuck leg after the bound
-    (one warning) while the healthy legs still stop cleanly.
+    Teardown gives up on the stuck leg after one bound (one warning)
+    while the healthy leg still stops; virtual time is held fixed while
+    that healthy stop finishes in real time, and the blocked stop is
+    proved to have never returned.
     """
+    from rigplane.audio.usb_driver import bounded_portaudio_pool
+
     caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
     gate = threading.Event()
     backend = FakeAudioBackend([_RP_DEVICE])
@@ -385,6 +430,7 @@ async def test_stop_timeout_keeps_loop_free_and_completes_teardown(
     # cannot time out on a loaded host; the tiny bound applies to the stop only.
     backend.block_tx_open = lambda: time.sleep(_SLOW_HEALTHY_OPEN_S)
     bridge = _make_bridge(backend, portaudio_timeout=_HEALTHY_START_TIMEOUT_S)
+    before = bounded_portaudio_pool.inflight
     await bridge.start()
     assert bridge.bridge_state == BridgeState.RUNNING
     bridge._portaudio_timeout = _TEST_TIMEOUT_S
@@ -393,30 +439,67 @@ async def test_stop_timeout_keeps_loop_free_and_completes_teardown(
 
     ticker = _Ticker()
     ticker_task = ticker.start()
+    task = asyncio.create_task(bridge.stop())
     try:
-        started = time.monotonic()
-        await bridge.stop()
-        elapsed = time.monotonic() - started
+        # Real event: the stuck stop reached a pool worker (the fake
+        # records its thread before blocking). The bound below fires on
+        # the virtual deadline, not on the blocked call returning.
+        await await_until(
+            lambda: capture.stop_thread_ident is not None,
+            timeout=5.0,
+            description="stuck stop to reach its worker",
+        )
+        started = virtual_clock()
+        await virtual_clock.elapse(_TEST_TIMEOUT_S)
+        held_at = virtual_clock()
+        # Hold virtual time fixed and await the teardown in real time:
+        # the healthy playback leg stops on a real worker, and advancing
+        # the clock while waiting for it would cross its own virtual
+        # deadline and log a second warning.
+        await await_until(
+            task.done,
+            timeout=5.0,
+            description="bridge stop to settle",
+        )
+        elapsed = virtual_clock() - started
+
+        assert ticker.progressed >= 3, (
+            "event loop should keep making progress while the stop is stuck"
+        )
+        assert elapsed == pytest.approx(_TEST_TIMEOUT_S, abs=0.03), (
+            "bridge stop must give up at the virtual bound, not a real-time race"
+        )
+        assert virtual_clock() == held_at, (
+            "virtual time must hold while the healthy teardown finishes"
+        )
+        assert bridge.bridge_state == BridgeState.IDLE
+        assert capture.stopped_count == 0, (
+            "the blocked stop must never have returned: teardown gives up "
+            "because of the deadline, not because the call finished"
+        )
+        assert capture.stop_thread_ident != threading.get_ident(), (
+            "the stream stop must run on a pool worker, never the loop thread"
+        )
+        assert backend.tx_streams[0].stopped_count == 1, (
+            "the healthy playback leg must still stop after the stuck leg"
+        )
+
+        warnings = _warnings(caplog)
+        assert len(warnings) == 1, "exactly one actionable warning on timeout"
+        message = warnings[0].getMessage()
+        assert "stream stop" in message
+        assert "BRIDGE" in message
     finally:
-        await ticker.stop()
-        await ticker_task
-        gate.set()  # release the stuck background stop
-        await drain_pool()
-
-    assert ticker.progressed >= 3, (
-        "event loop should keep making progress while the stop is stuck"
-    )
-    assert elapsed < 0.5, "bridge stop must give up within the bound (plus margin)"
-    assert bridge.bridge_state == BridgeState.IDLE
-    assert capture.stop_thread_ident != threading.get_ident(), (
-        "the stream stop must run on a pool worker, never the loop thread"
-    )
-    assert backend.tx_streams[0].stopped_count == 1, (
-        "the healthy playback leg must still stop after the stuck leg"
-    )
-
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1, "exactly one actionable warning on timeout"
-    message = warnings[0].getMessage()
-    assert "stream stop" in message
-    assert "BRIDGE" in message
+        # Release even on failure: the abandoned stop settles here and is
+        # drained below, never left parked.
+        gate.set()
+        ticker_task.cancel()
+        await asyncio.gather(ticker_task, return_exceptions=True)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == before,
+            timeout=5.0,
+            description="PortAudio pool to drain",
+        )
