@@ -8,7 +8,7 @@
   import { systemController } from '$lib/runtime/system-controller';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
   import { provideManagedAppTxHost } from '$lib/runtime/tx-controller/managed-app-host';
-  import { managedTxAuthorityKey, ManagedTxAuthorityRefreshGate } from '$lib/runtime/tx-controller/authority-refresh-key';
+  import { ManagedTxAuthorityRefreshGate, refreshManagedTxAuthority } from '$lib/runtime/tx-controller/authority-refresh-key';
   import { hasAnyScope } from './lib/stores/capabilities.svelte';
   import { loadReceiveBandPlanSegments } from './lib/stores/band-plan-region.svelte';
   import { getLayoutMode } from './lib/stores/layout.svelte';
@@ -275,11 +275,7 @@
   // replacement, so the gate — not effect re-execution — decides refreshes.
   let txAuthorityGate = new ManagedTxAuthorityRefreshGate();
   $effect(() => {
-    const state = runtime.state, caps = runtime.caps;
-    const key = managedTxAuthorityKey(state, caps);
-    if (txAuthorityReady && txAuthorityGate.shouldRefresh(key)) {
-      txHost.refreshAuthority(state?.providerGeneration ?? null);
-    }
+    refreshManagedTxAuthority(txHost, txAuthorityGate, txAuthorityReady, runtime.state, runtime.caps);
   });
 
   onMount(() => {

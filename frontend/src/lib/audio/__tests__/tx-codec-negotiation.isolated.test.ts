@@ -299,6 +299,7 @@ describe('AudioManager consumes the server TX codec ack', () => {
       });
       const idle = { phase: 'idle' as const, intent: null, radioTx: 'off' as const,
         txRisk: 'none' as const, fault: null, faultDetail: null, fresh: true,
+        everFresh: true, refusedStalePress: false,
         releaseRequired: false, configuredSeconds: 180, remainingMs: null, lastOperation: null };
       const tx = new ManagedTxController({
         snapshot: () => latched
