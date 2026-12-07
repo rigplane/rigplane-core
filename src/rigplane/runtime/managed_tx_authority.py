@@ -40,7 +40,6 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxTransition,
     PttDown,
     PttUp,
-    ReleasePlan,
     RetryForceReceive,
     TransmitOn,
     reduce_managed_tx,
@@ -838,68 +837,6 @@ class ManagedTxAuthority:
             if intent.name == "set_func" and intent.params.get("func") == "TUNER":
                 return intent.params.get("on") is False
             return True
-
-    async def cancel_owed_release(self, start: str) -> None:
-        """A TX start no managed owner holds is dispatched over a release
-        still owed (MOR-5293): that release is cancelled.
-
-        Called where the start's write goes out, after every refusal of it;
-        transmit stays free. The retry of an owed release writes PTT off and
-        would cut the new over. Dropped, never postponed: no timer, because
-        nothing tells the authority when a CW keying or a VOX over ends. The
-        over that follows is a TX the radio reports with nothing owed
-        (MOR-3537); the next release goes through the readback as any other.
-        """
-        async with self._lock:
-            self._cancel_owed_release_locked(start)
-
-    def _cancel_owed_release_locked(self, start: str) -> None:
-        state = self._state
-        if (
-            self._shutting_down
-            or state.intent.kind is not ManagedTxIntentKind.RX
-            or not state.release_required
-        ):
-            return
-        # In flight: a retry of the old debt (it owes the debt, not the abort
-        # token), a first unkey or an explicit force_receive, or nothing. A
-        # retry may not have written its PTT off yet and one landing after the
-        # start would cut the new over, so the effect epoch moves past it:
-        # the ON epoch that invalidates an old release on a new key. A first
-        # unkey or an explicit force_receive keeps its epoch, it must still
-        # reach the wire. Either way its settlement is stale and re-arms
-        # nothing.
-        pending = state.pending_effect
-        if pending is None:
-            in_flight = "none"
-        elif (
-            state.release_plan is ReleasePlan.FORCE_RELEASE
-            and state.current_abort_token != pending.token
-        ):
-            in_flight = "retry"
-        else:
-            in_flight = "unkey"
-        epoch = state.effect_epoch + (1 if in_flight != "unkey" else 0)
-        self._state = replace(
-            state,
-            release_plan=None,
-            last_error=None,
-            pending_effect=None,
-            effect_epoch=epoch,
-        )
-        self._latest_on_epoch = epoch
-        self._retry_due = None
-        self._idle_since = self._clock()
-        self._release_drained.set()
-        self._notify_changed_locked()
-        self._wakeup.wake()
-        logger.warning(
-            "managed_tx.release_cancelled: start=%s error=%s in_flight=%s; "
-            "a TX start dispatched over the owed release cancels its retry",
-            start,
-            state.last_error,
-            in_flight,
-        )
 
     def is_effect_current(
         self, token: EffectToken, operation: ActuationOperation | AbortOperation

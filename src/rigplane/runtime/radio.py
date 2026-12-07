@@ -14,10 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from .managed_tx_composition import (
-    note_tx_start_dispatched,
-    release_managed_tx_before_retirement,
-)
+from .managed_tx_composition import release_managed_tx_before_retirement
 import logging
 import os
 import socket as _socket
@@ -4198,10 +4195,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     async def set_vox(self, on: bool) -> None:
         """Set VOX status."""
-        if on:
-            # MOR-5293: VOX arms keying, so enabling it starts a TX.
-            self._check_connected()
-            await note_tx_start_dispatched(self, "set_vox")
         await self._send_fire_and_forget(
             self._commands.set_vox(on, to_addr=self._radio_addr)
         )
@@ -4246,10 +4239,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"Break-in mode must be one of {sorted(break_in_modes)} for "
                 f"{self._profile.model}, got {mode_int}"
             )
-        if mode_int != 0:
-            # MOR-5293: break-in arms CW keying, so enabling it starts a TX.
-            self._check_connected()
-            await note_tx_start_dispatched(self, "set_break_in")
         await self._send_fire_and_forget(
             self._commands.set_break_in(mode_int, to_addr=self._radio_addr)
         )
@@ -5004,9 +4993,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Fire-and-forget SET command.
         """
         self._check_connected()
-        if value == 2:
-            # MOR-5293: a tune cycle keys the transmitter; ON (1) and OFF (0) do not.
-            await note_tx_start_dispatched(self, "set_tuner_status")
         civ = self._commands.set_tuner_status(value, to_addr=self._radio_addr)
         if value == 0 or self._local_tx_work is None:
             await self._send_civ_raw(civ, wait_response=False)
@@ -6428,7 +6414,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         admit_cw_text(self.profile, text)
         self._check_connected()
-        await note_tx_start_dispatched(self, "send_cw_text")
         frames = self._commands.send_cw(text, to_addr=self._radio_addr)
 
         async def send_frames(
