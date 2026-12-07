@@ -641,6 +641,7 @@ raw_max = 255
 # 1.8-54, 144-148, 430-450 MHz (ft991.c). Bands below carry TX permission
 # with the BS band code (BS table, PDF p.6); ranges without bands are
 # tune/receive only. UNVERIFIED: band edges beyond the Hamlib figures.
+# TX table = hardware coverage; informational, the radio decides (MOR-5396).
 [[freq_ranges.ranges]]
 label = "HF"
 start_hz = 100000
@@ -656,21 +657,21 @@ bsr_code = 0x00
 [[freq_ranges.ranges.bands]]
 name = "80m"
 start_hz = 3500000
-end_hz = 3800000
+end_hz = 4000000
 default_hz = 3600000
 bsr_code = 0x01
 
 [[freq_ranges.ranges.bands]]
 name = "60m"
-start_hz = 5351500
-end_hz = 5366500
+start_hz = 5250000
+end_hz = 5450000
 default_hz = 5357000
 bsr_code = 0x02
 
 [[freq_ranges.ranges.bands]]
 name = "40m"
 start_hz = 7000000
-end_hz = 7200000
+end_hz = 7300000
 default_hz = 7100000
 bsr_code = 0x03
 
@@ -759,7 +760,7 @@ repeater = true
 
 [[freq_ranges.ranges.bands]]
 name = "70cm"
-start_hz = 430000000
+start_hz = 420000000
 end_hz = 450000000
 default_hz = 446000000
 bsr_code = 0x10

@@ -558,7 +558,9 @@ class TestFtx1BandStackingCodes:
             ("6m", 50_000_000, 54_000_000, 50_125_000),
             ("4m", 70_000_000, 70_500_000, 70_200_000),
             ("2m", 144_000_000, 148_000_000, 146_520_000),
-            ("70cm", 430_000_000, 450_000_000, 446_000_000),
+            # MOR-5396: the 70 cm TX row starts at the Region 2
+            # allocation edge (420 MHz); the radio decides (informational).
+            ("70cm", 420_000_000, 450_000_000, 446_000_000),
         ],
     )
     def test_vhf_uhf_band_boundaries(

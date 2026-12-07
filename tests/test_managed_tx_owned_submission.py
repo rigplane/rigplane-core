@@ -29,6 +29,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxOutcome,
     submission_refused_for_release_debt,
 )
+from rigplane.testing.timing import VirtualClock
 
 ACCEPTED = ManagedTxOutcome.ACCEPTED
 REJECTED = ManagedTxOutcome.REJECTED
@@ -105,7 +106,9 @@ async def test_owned_submission_handoff_before_admission_verdict() -> None:
         await managed.close()
 
 
-async def test_owned_push_inside_excludes_the_rival_key() -> None:
+async def test_owned_push_inside_excludes_the_rival_key(
+    virtual_clock: VirtualClock,
+) -> None:
     """A push suspended inside owns the exclusion until it returns."""
     managed, _clock, _lane, _probe = radio_tx_authority()
     try:
@@ -124,8 +127,8 @@ async def test_owned_push_inside_excludes_the_rival_key() -> None:
         frame_task = asyncio.ensure_future(frame())
         await asyncio.wait_for(push_started.wait(), 1.0)
         rival = asyncio.ensure_future(managed.submit_ptt(True, "b"))
-        done, _ = await asyncio.wait({rival}, timeout=0.2)
-        assert rival not in done
+        await virtual_clock.elapse(0.2)
+        assert not rival.done()
         release_push.set()
         await frame_task
         assert pushed == [b"a-frame"]
