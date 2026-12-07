@@ -448,7 +448,7 @@ async def test_icom_atu_on_without_ack_does_not_delay_following_ptt() -> None:
 
 
 @pytest.mark.asyncio
-async def test_icom_tune_refusal_is_still_reported(tmp_path) -> None:
+async def test_icom_tune_refusal_is_still_reported(tmp_path: Path) -> None:
     radio = _icom_radio()
     composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
     install_managed_tx_composition(radio, composition)
