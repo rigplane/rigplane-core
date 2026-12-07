@@ -32,6 +32,7 @@ from rigplane.radio import IcomRadio
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
 from rigplane.testing.timing import await_until
+from rigplane.web import web_startup
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import _observed_paths
 from rigplane_testkit.serial.endpoints import PtyEndpoint, pty_supported
@@ -111,9 +112,22 @@ def _gated_web(radio, model: str) -> WebServer:
 @pytest.mark.parametrize("link", ["usb", "lan"])
 @pytest.mark.usefixtures("isolated_eibi_cache")
 async def test_ic705_refused_tuner_read_does_not_hold_the_startup_gate(
-    link: str, caplog: pytest.LogCaptureFixture
+    link: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The bench IC-705 refuses ``1C 01`` on both links: open well under 10 s."""
+    """The bench IC-705 refuses ``1C 01`` on both links: the gate opens on it.
+
+    The proof is an event, not a stopwatch (MOR-5482). The gate releases a
+    non-critical path it still waits for only after
+    ``_STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS``; with that deadline out of
+    reach, the listener can open only because the refusal took the tuner path
+    out of the unobserved set. A refusal that held the gate would leave
+    ``web.start()`` waiting until the 30 s cap below. A wall-clock bound on the
+    open time failed whenever a loaded host stalled the loop for a few seconds
+    (an unloaded start already takes about 2.5 s).
+    """
+    monkeypatch.setattr(
+        web_startup, "_STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS", 3600.0
+    )
     if link == "usb":
         fake, endpoint, radio = await _connected("IC-705")
     else:
@@ -121,16 +135,12 @@ async def test_ic705_refused_tuner_read_does_not_hold_the_startup_gate(
         fake = None
     web = _gated_web(radio, "IC-705")
     try:
-        started = time.monotonic()
         with caplog.at_level(logging.INFO):
             await asyncio.wait_for(web.start(), 30)
-        opened_after = time.monotonic() - started
         if fake is not None:
             # Not vacuous: the radio was asked for the tuner status.
             assert any((f.command, f.sub) == (0x1C, 0x01) for f in fake.commands)
         messages = [record.getMessage() for record in caplog.records]
-        assert not [m for m in messages if "no answer for" in m], messages
-        assert opened_after < 5.0, f"listener opened after {opened_after:.1f}s"
         assert any(
             "refused" in m and str(TUNER_STATUS) in m
             for m in messages
