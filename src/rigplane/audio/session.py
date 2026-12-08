@@ -327,6 +327,22 @@ class AudioSession:
         logger.warning("event=rx_audio_restore_failed RX audio could not be restored")
         self._emit("rx_restore_failed")
 
+    def _rx_silence_detector(self) -> Any | None:
+        """The RX source that owns the bit-exact-zero watchdog, or ``None``.
+
+        Only the USB audio driver defines ``rx_silent`` (MOR-2792); LAN
+        transports carry audio over the network and have no such detector.
+        """
+        radio = self._radio
+        for candidate in (
+            radio,
+            getattr(radio, "_serial_audio_driver", None),
+            getattr(radio, "_audio_driver", None),
+        ):
+            if getattr(candidate, "rx_silent", None) is not None:
+                return candidate
+        return None
+
     @property
     def rx_silent(self) -> bool:
         """True while the RX capture path reports only digital silence
@@ -336,16 +352,18 @@ class AudioSession:
         (``UsbAudioDriver.rx_silent``); LAN transports with no such detector
         report False.
         """
-        radio = self._radio
-        for candidate in (
-            radio,
-            getattr(radio, "_serial_audio_driver", None),
-            getattr(radio, "_audio_driver", None),
-        ):
-            flag = getattr(candidate, "rx_silent", None)
-            if flag is not None:
-                return bool(flag)
-        return False
+        detector = self._rx_silence_detector()
+        return bool(detector.rx_silent) if detector is not None else False
+
+    @property
+    def rx_local_device(self) -> bool:
+        """True when RX audio is captured from a local OS audio device.
+
+        That is the USB audio driver, the one RX source carrying the
+        bit-exact-zero watchdog behind :attr:`rx_silent`. A LAN transport
+        delivers audio over the network and reports False.
+        """
+        return self._rx_silence_detector() is not None
 
     @property
     def stats(self) -> dict[str, Any]:
