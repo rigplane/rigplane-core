@@ -212,7 +212,12 @@ jobs:
         if: steps.validate.outcome == 'success'
         run: |
           set +e
+          # --raw adds the reasons of tonight's skipped checks to diff.md; the raw
+          # artifact itself stays in STATE_DIR. Only stdout goes into diff.md: the
+          # script prints its warning annotations on stderr, which the runner
+          # reads, so do not redirect stderr here.
           uv run python scripts/bench/night_diff.py "$STATE_DIR/latest.json" "$STATE_DIR/current.json" \
+            --raw "$STATE_DIR/current.raw.json" \
             --label "$LABEL" > "$OUT_DIR/diff.md"
           rc=$?
           set -e
