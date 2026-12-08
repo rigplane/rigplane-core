@@ -96,7 +96,9 @@ class _Arena:
         enable_audio: bool = False,
         web_max_clients: int | None = None,
         sim_options: dict[str, Any] | None = None,
+        tot_seconds: float = _LINK_FAULT_TOT_S,
     ) -> None:
+        self._tot_seconds = tot_seconds
         self._tmp_path = tmp_path
         self._enable_audio = enable_audio
         self._web_max_clients = web_max_clients
@@ -108,7 +110,7 @@ class _Arena:
         self.stack: _Stack = await _stand_up_stack(
             self._tmp_path,
             loss="hold",
-            tot_seconds=_LINK_FAULT_TOT_S,
+            tot_seconds=self._tot_seconds,
             unsolicited=False,
             sim_options={
                 "enable_audio": self._enable_audio,
@@ -633,6 +635,11 @@ _STORM_TICKS = 60
 # live at once: with the two held sessions the total stays far under the
 # documented per-IP live-session cap (32, MOR-3557).
 _STORM_WINDOW = 8
+# The whole churn has its own watchdog, and the holder's transmit time-out
+# sits well beyond it: on a slow host the test fails on the watchdog, never
+# because the time-out unkeyed the holder under the final PTT check.
+_STORM_WATCHDOG_S = 60.0
+_STORM_TOT_S = 3 * _STORM_WATCHDOG_S
 
 
 async def _ticks(count: int) -> Any:
@@ -648,7 +655,7 @@ async def _ticks(count: int) -> Any:
 async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
     tmp_path: Path,
 ) -> None:
-    async with _Arena(tmp_path) as arena:
+    async with _Arena(tmp_path, tot_seconds=_STORM_TOT_S) as arena:
         a, b = await arena.session(), await arena.session()
         assert await a.primary.key("a")
         await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
@@ -704,7 +711,7 @@ async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
                 # The holder's audio handshake lands while other reconnects
                 # are still in flight.
                 storm.append(asyncio.ensure_future(holder_audio_channel()))
-        await asyncio.gather(*storm)
+        await asyncio.wait_for(asyncio.gather(*storm), _STORM_WATCHDOG_S)
 
         end = time.monotonic() + 5.0
         while (
