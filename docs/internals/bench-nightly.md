@@ -62,12 +62,27 @@ Each job:
 3. **Validate.** `rigplane validate --hardware --allow-hardware --read-only`
    with `--provider native` (or `both` on manual dispatch).
 4. **Night-to-night diff.** `scripts/bench/night_diff.py` compares tonight's
-   artifact with the previous night's (as golden) of the same radio, mode and
-   provider, and lists checks added, removed or changed. The step fails only
-   on a regression (`rigplane.validation.gating.gate_artifacts` reports
-   `ok == False`: a removed check, a new or existing check failing, leaving
-   pass, or declaration/failure-domain drift); a new check that passes or a
-   check that improved to pass keeps the step green.
+   artifact with the previous night's of the same radio, mode and provider,
+   and lists checks added, removed or changed. The step fails (exit 1) only
+   when, against the previous night, a check was removed, or a check is `fail`
+   or `blocked` tonight and was not before (it passed, skipped, had any other
+   status, or is new); the summary names each under `Regressions:`. Listed in
+   the diff but not red: `fail -> skip`, `pass -> skip`, `fail -> blocked` and
+   declaration or failure-domain drift. A check that went from `pass` to
+   `skip` gets its own amber (`::warning::`) annotation naming it, because a
+   passing check that starts skipping can hide a regression. The verdict rule
+   is the script's own: it does not use `rigplane.validation.gating`, which is
+   unchanged and still gates releases through `rigplane validate --gate`.
+   The summary always has a line `still failing: N` and, when N > 0, the
+   checks that are `fail` or `blocked` tonight, also on a first night (no
+   previous artifact: exit 0). N > 0 is an amber annotation with that count,
+   never a red exit. With `--raw "$STATE_DIR/current.raw.json"` the summary
+   also lists tonight's skipped checks grouped by reason with their check
+   ids. The reason is read from `evidence.reason` of the raw artifact and
+   nothing else is taken from it, because it records the transport endpoint;
+   a missing raw file or a skip without a reason is not an error. The script
+   writes its annotations to stderr, because the step redirects stdout into
+   `diff.md` and the runner would not see them there.
 5. **Hardware pytest** (IC-7610 simulator leg only; needs `ICOM_HOST` on
    loopback). On read-only nights only `TestConnection` runs, because the
    shared `radio` fixture in `tests/integration/conftest.py` writes (split,
@@ -103,9 +118,9 @@ flag: there a zero window is a real finding.
 
 On the FTX-1 only `audio.rx.rms` changes; `scope.fft.presence` is
 `unsupported` for that radio. The first night after the flag was added shows
-`audio.rx.rms: fail -> skip` in the night-to-night diff and fails that step
-once, because the diff counts leaving a status for anything but `pass` as a
-regression; from the next night the two nights match again.
+`audio.rx.rms: status fail -> skip` in the night-to-night diff. That is not a
+regression, so the step stays green, and from the next night the two nights
+match again.
 
 ## Outcomes
 

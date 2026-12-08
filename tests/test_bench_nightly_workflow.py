@@ -290,6 +290,33 @@ def test_validate_declares_the_missing_microphone_permission_by_config_kind() ->
     ]
 
 
+def test_diff_step_reads_the_raw_artifact_and_keeps_its_annotations_visible() -> None:
+    """MOR-5508: the diff lists skip reasons and its warnings reach the runner.
+
+    `night_diff.py` takes tonight's raw artifact (`--raw`) for the reasons of
+    the skipped checks. It writes the Markdown summary to stdout, which this
+    step redirects into `diff.md`, and its `::warning::` annotations to
+    stderr: a `2>` or `&>` on that command would send them into the file too,
+    where the runner never reads them. The raw artifact records the transport
+    endpoint, so it is only read there and never copied into the uploaded
+    output.
+    """
+    block = _named_steps(_step_blocks(_radio_job_text()))["Night-to-night diff"]
+    run = _logical_shell_text(_run_text(block) or "")
+    command = (
+        "uv run python scripts/bench/night_diff.py "
+        '"$STATE_DIR/latest.json" "$STATE_DIR/current.json" '
+        '--raw "$STATE_DIR/current.raw.json" '
+        '--label "$LABEL" > "$OUT_DIR/diff.md"'
+    )
+    assert command in run
+    assert "2>" not in run
+    assert "&>" not in run
+    assert [line for line in run.splitlines() if "current.raw.json" in line] == [
+        command
+    ]
+
+
 def test_outcome_steps_fail_the_job() -> None:
     steps = _named_steps(_step_blocks(_radio_job_text()))
     missing = [name for name in EXPECTED_OUTCOMES if name not in steps]
