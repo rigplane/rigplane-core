@@ -82,6 +82,7 @@ from rigplane.web.web_startup import (  # noqa: E402
     prepare_managed_tx_observation_generation,
 )
 from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 
 from _perf_helpers import fast_connect  # noqa: E402
 from test_web_server import (  # noqa: E402
@@ -103,7 +104,10 @@ _RECONNECT_MAX_DELAY_S = 0.5
 
 # The simulator holds a LAN session this long without client pings; 2.0 s
 # keeps the radio's own timer from racing the client's control pings during
-# a keepalive-silence window (tests/testkit/test_simulator_events.py).
+# a keepalive-silence window (tests/testkit/test_simulator_events.py). It is
+# a short instrument for the arenas built on ``_stand_up_stack``, not radio
+# behaviour: the matrix cells run on the recorded hold instead
+# (``test_tx_under_fault_matrix``, MOR-5288).
 _KEEPALIVE_HOLD_S = 2.0
 
 # Fault shapes.
@@ -562,11 +566,20 @@ async def test_tx_under_fault_matrix(
             _REBOOT_BUSY_FOR_S,
         )
 
+    # MOR-5288: the cells run on the recorded session hold (about 85 s), not
+    # on the stack's 2.0 s instrument. No cell tests the hold, and the
+    # simulator shares the client's event loop: a stall past 1.5 s right
+    # after a re-login let the 2.0 s hold expire before the next ping
+    # refreshed it, retiring the fresh token again. The client then stayed
+    # CONNECTED on a stale token (CI-V still served, pings answered) and
+    # "recovered" never came — the state tests/testkit/test_reconnect_storm.py
+    # documents (MOR-5272).
     stack = await _stand_up_stack(
         tmp_path,
         loss=loss,
         tot_seconds=_STALL_TOT_S if fault in _TOT_FAULTS else _LINK_FAULT_TOT_S,
         unsolicited=fault == "stall",
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
     )
     client: _WsKeyClient | _RigctldKeyClient
     try:
@@ -622,47 +635,25 @@ async def test_tx_under_fault_matrix(
             )
             loss_task.add_done_callback(lambda task: task.exception())
 
-        # TEMPORARY (MOR-5288 reproduction only — reverted before the fix):
-        # stall the event loop just after the client's fresh post-fault
-        # claim, so the freshly re-armed 2.0 s simulator hold expires
-        # before the next ping refresh and retires the token a second
-        # time right after the re-login (tests/testkit/test_reconnect_storm.py).
-        stall_task = None
-        if fault in ("drop_notice", "drop_silent"):
-            claims0 = sim.session_claims
-
-            async def _stall_past_hold() -> None:
-                while sim.session_claims <= claims0:
-                    await asyncio.sleep(0.05)
-                time.sleep(_KEEPALIVE_HOLD_S + 1.0)
-
-            stall_task = asyncio.ensure_future(_stall_past_hold())
-            stall_task.add_done_callback(lambda task: task.exception())
-        try:
-            if fault in _LINK_FAULTS:
-                # (2) Recovery first: while the session is down the dropped
-                # client is fenced off the CI-V stream, so no force-receive can
-                # land yet — the release bound runs from the provider's return
-                # (provider_available issues the retry force-receive), not from
-                # the drop. Wait for the real recovery event (the session is
-                # re-claimed against the rotated token; the same composite
-                # tests/testkit/test_reconnect_storm.py waits for —
-                # ``connected`` alone stays true across a soft recovery round,
-                # so it is not recovery evidence), then (1) the simulator's
-                # PTT is 0 within one release cadence of that event.
-                recovered = await _wait_recovered(sim, radio, old_token, budget)
-                cell.note(f"recovered in {recovered:.2f}s after fault")
-                ptt0_elapsed = await _wait_ptt(sim, False, _LEASE_BUDGET_S)
-                cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after recovery")
-            else:
-                # (1) The simulator's PTT is 0 within the budget.
-                ptt0_elapsed = await _wait_ptt(sim, False, budget)
-                cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after fault")
-        finally:
-            if stall_task is not None:
-                stall_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await stall_task
+        if fault in _LINK_FAULTS:
+            # (2) Recovery first: while the session is down the dropped
+            # client is fenced off the CI-V stream, so no force-receive can
+            # land yet — the release bound runs from the provider's return
+            # (provider_available issues the retry force-receive), not from
+            # the drop. Wait for the real recovery event (the session is
+            # re-claimed against the rotated token; the same composite
+            # tests/testkit/test_reconnect_storm.py waits for —
+            # ``connected`` alone stays true across a soft recovery round,
+            # so it is not recovery evidence), then (1) the simulator's
+            # PTT is 0 within one release cadence of that event.
+            recovered = await _wait_recovered(sim, radio, old_token, budget)
+            cell.note(f"recovered in {recovered:.2f}s after fault")
+            ptt0_elapsed = await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+            cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after recovery")
+        else:
+            # (1) The simulator's PTT is 0 within the budget.
+            ptt0_elapsed = await _wait_ptt(sim, False, budget)
+            cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after fault")
         t_settled = time.monotonic()
 
         # …and nothing re-keys the radio across the settle window.
