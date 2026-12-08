@@ -51,6 +51,7 @@ from rigplane.backends.yaesu_cat.transport import (
     CatGarbledFrameError,
     CatTimeoutError,
     CatTransportError,
+    YaesuCatTransport,
 )
 from rigplane.profiles.rig_loader import RigConfig, load_rig
 from rigplane_testkit.sim.adapters.yaesu_cat import YaesuCatSerialFake
@@ -4345,6 +4346,45 @@ def test_synthetic_sourceless_profile_declares_no_tx_source() -> None:
     )
 
 
+def _is_silent_narrow(command: str) -> bool:
+    """The one line the fake answers with silence: the narrow read."""
+    return command.startswith("NA")
+
+
+#: Per-attempt read window given ONLY to the silent narrow read (MOR-5521).
+#: It only needs to be short: ``NA`` is never answered, so nothing rides on
+#: this value but the tests' own wall-clock time.
+_SILENT_NARROW_WINDOW_S = 0.05
+
+
+def _short_window_for_the_silent_narrow(
+    monkeypatch: pytest.MonkeyPatch, transport: YaesuCatTransport
+) -> None:
+    """Time the silent narrow read out fast; change no other read's window.
+
+    These tests used to shrink the transport's instance timeout to 50 ms,
+    which bounded the ANSWERED reads too: on a loaded runner one of them
+    (``get_ctcss_tone`` in ``poll_slow_controls``, scheduled run on
+    ``main``, 2026-12-08) overran the window and raised ``CatTimeoutError``
+    out of a read the simulator does answer (MOR-5521). A read's window is
+    a per-call argument of :meth:`YaesuCatTransport.query`, so the command
+    the fake leaves silent gets the short one and nothing else moves: the
+    answered reads keep the transport's own timeout — the product margin,
+    also the base of ``liveness_stale_after_ms`` — like every other
+    real-transport test. The silent read still times out on the real
+    ``query`` → ``readline`` → ``asyncio.wait_for`` path and raises the
+    real ``CatTimeoutError`` naming the command.
+    """
+    query = transport.query
+
+    async def query_with_silent_narrow_window(command: str, **kwargs: Any) -> str:
+        if _is_silent_narrow(command):
+            kwargs["timeout"] = _SILENT_NARROW_WINDOW_S
+        return await query(command, **kwargs)
+
+    monkeypatch.setattr(transport, "query", query_with_silent_narrow_window)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("rig_path", "sim_path"),
@@ -4363,9 +4403,9 @@ async def test_silent_na_read_does_not_abort_the_medium_cycle(
     no usable answer within the read window. The medium cycle must still
     publish the freq/mode reads that answered before it, and the narrow
     path is marked unanswered on the acquisition scheduler, so the
-    optional read stops holding the initial-state gate. The transport's
-    per-attempt timeout is shrunk for the test only; no product margin
-    moves.
+    optional read stops holding the initial-state gate. Only the silent
+    ``NA`` gets a short read window; the answered reads keep the
+    transport's product timeout.
     """
     loaded = load_rig(rig_path)
     assert loaded.state_acquisition is not None
@@ -4379,7 +4419,7 @@ async def test_silent_na_read_does_not_abort_the_medium_cycle(
 
     def logged(line: str) -> Any:
         wire.append(line)
-        if line.startswith("NA"):
+        if _is_silent_narrow(line):
             # Recorded silence: the radio gives no answer at all.
             return None, Ok()
         return handle(line)
@@ -4393,9 +4433,7 @@ async def test_silent_na_read_does_not_abort_the_medium_cycle(
         "rigplane.backends.yaesu_cat.transport.open_serial_port", open_port
     )
     await radio._transport.connect()
-    # Shrink the transport's per-attempt read timeout for the test only;
-    # no product margin moves.
-    radio._transport._timeout = 0.05
+    _short_window_for_the_silent_narrow(monkeypatch, radio._transport)
     try:
         # The ticket's mode: C4FM/FM, whose filter rule declares no narrow
         # variant — the width read never resolves narrow internally there,
@@ -4460,7 +4498,7 @@ async def test_silent_narrow_inside_width_read_does_not_abort_the_medium_cycle(
 
     def logged(line: str) -> Any:
         wire.append(line)
-        if line.startswith("NA"):
+        if _is_silent_narrow(line):
             # Recorded silence: the radio gives no answer at all.
             return None, Ok()
         return handle(line)
@@ -4474,9 +4512,7 @@ async def test_silent_narrow_inside_width_read_does_not_abort_the_medium_cycle(
         "rigplane.backends.yaesu_cat.transport.open_serial_port", open_port
     )
     await radio._transport.connect()
-    # Shrink the transport's per-attempt read timeout for the test only;
-    # no product margin moves.
-    radio._transport._timeout = 0.05
+    _short_window_for_the_silent_narrow(monkeypatch, radio._transport)
     try:
         for _ in range(_CRITICAL_READ_TIMEOUT_ATTEMPTS):
             medium = await YaesuObservationAdapter.from_radio(radio).poll_medium()
@@ -4529,7 +4565,7 @@ async def _serve_yaesu_with_silent_narrow(
 
     def logged(line: str) -> Any:
         wire.append(line)
-        if line.startswith("NA"):
+        if _is_silent_narrow(line):
             # Recorded silence: the radio gives no answer at all.
             return None, Ok()
         reply, outcome = handle(line)
@@ -4552,9 +4588,7 @@ async def _serve_yaesu_with_silent_narrow(
         "rigplane.backends.yaesu_cat.transport.open_serial_port", open_port
     )
     await radio._transport.connect()
-    # Shrink the transport's per-attempt read timeout for the test only;
-    # no product margin moves.
-    radio._transport._timeout = 0.05
+    _short_window_for_the_silent_narrow(monkeypatch, radio._transport)
     await radio.set_mode(mode)
     # MOR-3856 gate P1(2): production CLI sets await_initial_state=True
     # (cli/__init__.py); the default False would skip the startup gate this
