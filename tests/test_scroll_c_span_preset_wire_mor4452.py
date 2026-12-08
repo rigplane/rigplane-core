@@ -174,6 +174,7 @@ async def test_trimmed_scroll_c_wave_streams_the_span_preset_window(
     frontend test replays.
     """
     sim = _ScrollCScopeFake(radio_addr, model_id)
+    sim.set_frequency(_DIAL_HZ)
     await sim.start()
     radio = IcomRadio(
         "127.0.0.1",
@@ -186,7 +187,8 @@ async def test_trimmed_scroll_c_wave_streams_the_span_preset_window(
     received = None
     try:
         await radio.connect()
-        radio._radio_state.main.freq = _DIAL_HZ  # the simulator's dial
+        # The dial before the first poll; the poll then reads the same value.
+        radio._radio_state.main.freq = _DIAL_HZ
         await server.start()
         host, port = _addr(server)
         async with aiohttp.ClientSession() as client:

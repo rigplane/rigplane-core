@@ -420,16 +420,17 @@ test('IC-705: the first SPAN press after a presentation switch is written from t
 
 /**
  * MOR-4534 row 3 (must-not): a real close — the last panel goes with its
- * socket — still restores the pre-session span at once.
+ * socket — still restores the pre-session span, once the 5 s web grace
+ * (MOR-5420) has passed with no viewer back.
  */
-test('IC-705: closing the page after a user-chosen span restores the radio span at once', async ({ page }, info) => {
+test('IC-705: closing the page after a user-chosen span restores the radio span after the grace', async ({ page }, info) => {
   const h = await boot(page, info, Number(process.env.PANORAMA_SWAP_PORT_3 ?? 22342));
   try {
     await chooseNarrowSpan(page, h);
     const receiptsBefore = (await h.writes()).length;
     await page.close();
     await expect.poll(async () => (await h.writes()).slice(receiptsBefore).filter(r => r.sub === 0x15).map(r => r.span),
-      { timeout: 5_000 }).toEqual([50_000]);
+      { timeout: 15_000 }).toEqual([50_000]);
   } finally {
     await h.server.kill();
   }

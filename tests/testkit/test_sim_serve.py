@@ -1101,7 +1101,9 @@ async def _start_sim(
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        line = json.loads(await asyncio.wait_for(proc.stdout.readline(), 20))
+        # The startup line is a real event of a child interpreter, whose
+        # import time depends on the host; the test watchdog bounds a hang.
+        line = json.loads(await proc.stdout.readline())
     except BaseException:
         # The caller never received proc: it must not leak.
         with suppress(ProcessLookupError):
@@ -1166,7 +1168,7 @@ async def test_subprocess_end_to_end(tmp_path: Path) -> None:
                 assert resp.status == 200
                 assert await resp.json() == {"ok": True}
 
-        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await proc.wait() == 0
         # Nothing else was ever printed on stdout; no password anywhere.
         assert await proc.stdout.read() == b""
         stderr = await proc.stderr.read()
@@ -1191,7 +1193,7 @@ async def test_signal_exits_0_and_writes_stop_record(tmp_path: Path, sig) -> Non
     proc, _line = await _start_sim("--trace", str(trace_path))
     proc.send_signal(sig)
     try:
-        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await proc.wait() == 0
     finally:
         await _kill_if_alive(proc)
     records = [_strict_loads(x) for x in trace_path.read_text().splitlines()]
@@ -1320,7 +1322,7 @@ async def test_subprocess_serial_end_to_end_ftx1(tmp_path: Path) -> None:
                 assert resp.status == 200
                 assert await resp.json() == {"ok": True}
 
-        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await proc.wait() == 0
         # Nothing else was ever printed on stdout.
         assert await proc.stdout.read() == b""
     finally:

@@ -58,12 +58,14 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
+from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.tx_target import KnownTxTarget
 from rigplane.core.types import BreakInMode
 from rigplane.backends.yaesu_cat.radio import FilterWidthReading
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import load_rig
+from rigplane.runtime._state_queries import acquisition_profile_for_transport
 from _acquisition_query_helpers import recording_executor
 
 RIGS_DIR = Path(__file__).parents[1] / "rigs"
@@ -128,9 +130,12 @@ def _simulate(
     model: str,
     profile_path: Path,
     slowest_cadence: float,
+    transport: RadioTransport,
 ) -> tuple[set[FieldPath], dict[FieldPath, bool | None], set[FieldPath]]:
     """Run one receive-only session; return (sent, availability, tx_only)."""
-    acquisition = load_rig(profile_path).to_profile().state_acquisition
+    acquisition = acquisition_profile_for_transport(
+        load_rig(profile_path).to_profile(), transport
+    )
     assert acquisition is not None
     pollable = set(acquisition.pollable_paths())
     tx_only_pollable = {
@@ -143,7 +148,7 @@ def _simulate(
     service = StateFreshnessService(
         store=store, scheduler=scheduler, interval_seconds=TICK_STEP_SECONDS
     )
-    executor, _sent = recording_executor(get_radio_profile(model))
+    executor, _sent = recording_executor(get_radio_profile(model), transport=transport)
 
     sent: set[FieldPath] = set()
     passes = int(slowest_cadence * SLOWEST_CADENCE_RUNS / TICK_STEP_SECONDS) + 2
@@ -154,7 +159,7 @@ def _simulate(
                 executor.execute(request, already_sent_paths=frozenset())
             )
             assert execution.failed_paths == (), (
-                f"{model}: executor failed for {execution.failed_paths} "
+                f"{model} ({transport}): executor failed for {execution.failed_paths} "
                 f"({execution.failure_reason})"
             )
             sent.update(execution.sent_paths)
@@ -198,40 +203,50 @@ def _slowest_pollable_cadence(profile_path: Path) -> float:
 def test_every_declared_polling_path_is_dispatched(
     model: str, stem: str, profile_path: Path
 ) -> None:
-    acquisition = load_rig(profile_path).to_profile().state_acquisition
-    assert acquisition is not None
-    pollable = set(acquisition.pollable_paths())
-    assert pollable, f"{model}: profile declares no pollable paths"
+    profile = load_rig(profile_path).to_profile()
     slowest = _slowest_pollable_cadence(profile_path)
-
-    dispatched, availability, tx_only_pollable = _simulate(
-        model=model, profile_path=profile_path, slowest_cadence=slowest
+    # MOR-5463: on every link the radio offers, against that link's
+    # declaration.
+    transports = (RadioTransport.SERIAL,) + (
+        (RadioTransport.LAN,) if profile.has_lan else ()
     )
+    for transport in transports:
+        acquisition = acquisition_profile_for_transport(profile, transport)
+        assert acquisition is not None
+        pollable = set(acquisition.pollable_paths())
+        assert pollable, f"{model}: profile declares no pollable paths"
 
-    available_when_exempt = {
-        path
-        for path in pollable
-        if availability.get(path) is False and path not in dispatched
-    }
-    tx_only_exempt = {
-        path
-        for path in tx_only_pollable
-        if path not in dispatched and path not in available_when_exempt
-    }
-    exempt = available_when_exempt | tx_only_exempt
-    missing = pollable - dispatched - exempt
+        dispatched, availability, tx_only_pollable = _simulate(
+            model=model,
+            profile_path=profile_path,
+            slowest_cadence=slowest,
+            transport=transport,
+        )
 
-    exempt_lines = sorted(
-        f"{path} ({'available_when contradicted in RX session' if path in available_when_exempt else 'tx_only, receive-only session'})"  # noqa: E501
-        for path in exempt
-    )
-    assert not missing, (
-        f"{model}: {len(missing)}/{len(pollable)} declared polling paths never "
-        f"dispatched within {SLOWEST_CADENCE_RUNS}x the slowest cadence "
-        f"({slowest}s): {sorted(str(p) for p in missing)}; "
-        f"dispatched={len(dispatched)}, exempt={len(exempt)} "
-        f"({'; '.join(exempt_lines) if exempt_lines else 'none'})"
-    )
+        available_when_exempt = {
+            path
+            for path in pollable
+            if availability.get(path) is False and path not in dispatched
+        }
+        tx_only_exempt = {
+            path
+            for path in tx_only_pollable
+            if path not in dispatched and path not in available_when_exempt
+        }
+        exempt = available_when_exempt | tx_only_exempt
+        missing = pollable - dispatched - exempt
+
+        exempt_lines = sorted(
+            f"{path} ({'available_when contradicted in RX session' if path in available_when_exempt else 'tx_only, receive-only session'})"  # noqa: E501
+            for path in exempt
+        )
+        assert not missing, (
+            f"{model} ({transport}): {len(missing)}/{len(pollable)} declared "
+            f"polling paths never dispatched within {SLOWEST_CADENCE_RUNS}x the "
+            f"slowest cadence ({slowest}s): {sorted(str(p) for p in missing)}; "
+            f"dispatched={len(dispatched)}, exempt={len(exempt)} "
+            f"({'; '.join(exempt_lines) if exempt_lines else 'none'})"
+        )
 
 
 def _make_ftx1_radio() -> MagicMock:

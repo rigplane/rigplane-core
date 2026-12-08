@@ -84,6 +84,8 @@ def test_ptt_snapshot_serializes_the_authority_state_and_separate_observation() 
             "intent": {"kind": "ptt", "owner": "opaque-owner-token"},
             "releaseRequired": True,
             "lastError": None,
+            "notice": None,
+            "txReadback": "supported",
             "lastActuation": None,
             "abortErrors": [],
             "tot": {
@@ -107,6 +109,8 @@ def test_rx_release_debt_is_not_inferred_from_observed_ptt() -> None:
         "intent": {"kind": "rx"},
         "releaseRequired": True,
         "lastError": None,
+        "notice": None,
+        "txReadback": "supported",
         "lastActuation": None,
         "abortErrors": [],
         "tot": {
@@ -129,6 +133,8 @@ def test_observation_changes_only_the_diagnostic_block(
         "intent": {"kind": "rx"},
         "releaseRequired": False,
         "lastError": None,
+        "notice": None,
+        "txReadback": "supported",
         "lastActuation": None,
         "abortErrors": [],
         "tot": {
@@ -138,7 +144,10 @@ def test_observation_changes_only_the_diagnostic_block(
             "expiresAt": None,
         },
     }
-    assert view["txObservation"] == {"observedPtt": observed_ptt.value}
+    assert view["txObservation"] == {
+        "observedPtt": observed_ptt.value,
+    }
+    assert view["managedTransmit"]["txReadback"] == "supported"
 
 
 def test_diagnostics_preserve_normalized_values_and_hide_internal_tokens() -> None:
@@ -169,6 +178,8 @@ def test_diagnostics_preserve_normalized_values_and_hide_internal_tokens() -> No
         "intent": {"kind": "transmit"},
         "releaseRequired": True,
         "lastError": "provider error text",
+        "notice": None,
+        "txReadback": "supported",
         "lastActuation": {
             "operation": "transmit_on",
             "result": "uncertain",
@@ -309,8 +320,12 @@ async def test_managed_tx_invalidation_fans_out_coalesced_to_control_queues() ->
         assert document["managedTransmit"] == {
             "status": "unavailable",
             "reason": "authority_not_composed",
+            "txReadback": "unsupported",
         }
-        assert document["txObservation"] == {"observedPtt": "unknown"}
+        assert document["txObservation"] == {
+            "observedPtt": "unknown",
+        }
+        assert document["managedTransmit"]["txReadback"] == "unsupported"
     assert delivered_first[0]["data"] == delivered_second[0]["data"]
 
 
@@ -438,7 +453,10 @@ async def test_broadcast_announces_off_to_unknown_with_public_ptt_unchanged() ->
 
     events = _managed_tx_events(queue)
     assert len(events) == 1
-    assert events[0]["data"]["txObservation"] == {"observedPtt": "unknown"}
+    assert events[0]["data"]["txObservation"] == {
+        "observedPtt": "unknown",
+    }
+    assert events[0]["data"]["managedTransmit"]["txReadback"] == "unsupported"
 
 
 async def test_broadcast_announces_off_to_on() -> None:
@@ -454,7 +472,10 @@ async def test_broadcast_announces_off_to_on() -> None:
 
     events = _managed_tx_events(queue)
     assert len(events) == 1
-    assert events[0]["data"]["txObservation"] == {"observedPtt": "on"}
+    assert events[0]["data"]["txObservation"] == {
+        "observedPtt": "on",
+    }
+    assert events[0]["data"]["managedTransmit"]["txReadback"] == "unsupported"
 
 
 class _GateRadio:

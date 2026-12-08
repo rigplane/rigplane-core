@@ -74,6 +74,7 @@ class RadioConnectionFacts(TypedDict):
 class ManagedTransmitReport(TypedDict):
     release_required: bool
     last_error: str | None
+    notice: str | None
 
 
 def parse_managed_transmit_report(value: object) -> ManagedTransmitReport:
@@ -81,13 +82,19 @@ def parse_managed_transmit_report(value: object) -> ManagedTransmitReport:
         raise ValueError("managed_transmit must be an object")
     release_required = value.get("release_required")
     last_error = value.get("last_error")
+    notice = value.get("notice")
     if (
-        set(value) != {"release_required", "last_error"}
+        set(value) != {"release_required", "last_error", "notice"}
         or type(release_required) is not bool
         or (last_error is not None and not isinstance(last_error, str))
+        or (notice is not None and not isinstance(notice, str))
     ):
         raise ValueError("invalid managed_transmit report")
-    return {"release_required": release_required, "last_error": last_error}
+    return {
+        "release_required": release_required,
+        "last_error": last_error,
+        "notice": notice,
+    }
 
 
 def _connection_facts(radio: Any) -> RadioConnectionFacts:
@@ -179,6 +186,7 @@ class RadioContributor:
             managed_transmit: ManagedTransmitReport = {
                 "release_required": state.release_required,
                 "last_error": _redact(state.last_error),
+                "notice": _redact(state.notice),
             }
             payload["managed_transmit"] = managed_transmit
         text = json.dumps(payload, indent=2, sort_keys=True)

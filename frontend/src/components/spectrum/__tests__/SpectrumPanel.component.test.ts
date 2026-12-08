@@ -4061,6 +4061,35 @@ describe('managed scope projection (MOR-2367)', () => {
     },
   );
 
+  it.each([
+    ['a pan under way continues through', 'short', true],
+    ['a press that has not panned yet is dropped by', 'short', false],
+    ['a pan under way is cancelled by', 'long', true],
+  ] as const)('MOR-5192: %s a %s frame gap', async (_label, gap, panned) => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const { target } = managed(projection());
+      await vi.advanceTimersByTimeAsync(1);
+      const { spectrum } = prepareGeometry(target);
+      const tune = handlerHarness.vfo.onFreqChange;
+      pointer(spectrum, 'pointerdown', 90, 100);
+      if (panned) pointer(spectrum, 'pointermove', 90, 120);
+      await vi.advanceTimersByTimeAsync(gap === 'short' ? 600 : 3_500);
+      flushSync();
+      expect(target.querySelector('.scope-waiting-dot') !== null).toBe(gap === 'short');
+      const before = tune.mock.calls.length;
+      pointer(spectrum, 'pointermove', 90, 140);
+      pointer(spectrum, 'pointerup', 90, 140);
+      const after = tune.mock.calls.slice(before);
+      if (gap === 'short' && panned) {
+        // The move during the wait and the release both reach the radio.
+        expect(after.map(call => call[2])).toEqual(['drag', undefined]);
+        expect(after[1]![0]).toBe(after[0]![0]);
+        expect(after[0]![0]).toBeLessThan(tune.mock.calls[0]![0]);
+      } else expect(after).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(['3.5 s of silence', 'a new scope session'] as const)('clears held pixels after %s', async boundary => {
     vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
     const clear = vi.spyOn(WaterfallRenderer.prototype, 'clear');

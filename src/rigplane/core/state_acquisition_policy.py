@@ -6,7 +6,7 @@ schedulers should acquire it. They intentionally do not implement scheduling.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
@@ -921,6 +921,32 @@ class RadioAcquisitionProfile:
     def pollable_paths(self) -> tuple[FieldPath, ...]:
         return tuple(
             capability.path for capability in self.capabilities if capability.can_poll
+        )
+
+    def without_paths(self, paths: Iterable[FieldPath]) -> RadioAcquisitionProfile:
+        """This profile minus the capabilities and policies of *paths*.
+
+        Returns ``self`` when none of *paths* is declared, so a caller that
+        drops nothing keeps the identical object.
+        """
+        drop = frozenset(paths)
+        if drop.isdisjoint(self._capabilities_by_path) and drop.isdisjoint(
+            self.field_policies
+        ):
+            return self
+        return RadioAcquisitionProfile(
+            provider=self.provider,
+            capabilities=tuple(
+                capability
+                for capability in self.capabilities
+                if capability.path not in drop
+            ),
+            default_policy=self.default_policy,
+            field_policies={
+                path: policy
+                for path, policy in self.field_policies.items()
+                if path not in drop
+            },
         )
 
     def unavailable_paths(self) -> tuple[FieldPath, ...]:

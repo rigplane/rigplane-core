@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 from rigplane.core.capabilities import (
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
     CAP_FILTER_WIDTH_READBACK,
+    CAP_TX_READBACK,
     KNOWN_CAPABILITIES,
 )
 from rigplane.core.hamlib_modes import HAMLIB_MODE_MASKS
@@ -101,6 +102,8 @@ from rigplane.profiles import (
     TransportCapabilityGaps,
     TxPolicy,
     VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
+    VfoReadback,
+    VfoReadbackByTransport,
 )
 
 logger = logging.getLogger(__name__)
@@ -926,6 +929,10 @@ class RigConfig:
     filter_width_encoding_by_transport: FilterWidthEncodingByTransport = field(
         default_factory=FilterWidthEncodingByTransport
     )
+    # MOR-5463: ``[vfo].readback_by_transport``; see ``VfoReadbackByTransport``.
+    vfo_readback_by_transport: VfoReadbackByTransport = field(
+        default_factory=VfoReadbackByTransport
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -1174,6 +1181,7 @@ class RigConfig:
             equal_main_sub_code=equal_main_sub,
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
+            vfo_readback_by_transport=self.vfo_readback_by_transport,
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
             tx_func=self.tx_func,
@@ -2929,6 +2937,51 @@ def _parse_filter_width_encoding_by_transport(
     return FilterWidthEncodingByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_VFO_READBACK_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_vfo_readback_by_transport(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    has_lan: bool,
+) -> VfoReadbackByTransport:
+    """Parse ``[vfo].readback_by_transport`` (MOR-5463).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out keeps the profile-level ``[vfo].readback``, and so
+    does the whole table when absent. A closed key and value set
+    (``VALID_VFO_READBACK``, the same set ``[vfo].readback`` accepts): an
+    unknown key or value is a load error, exactly as for the base key. A
+    ``lan`` entry needs ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [vfo].readback_by_transport"
+    raw: Any = vfo.get("readback_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[vfo].readback_by_transport",
+        raw,
+        frozenset(_VFO_READBACK_TRANSPORTS),
+    )
+    values: dict[str, VfoReadback | None] = {}
+    for transport in _VFO_READBACK_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if not isinstance(value, str) or value not in VALID_VFO_READBACK:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_VFO_READBACK)}, got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = cast(VfoReadback, value)
+    return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3419,6 +3472,34 @@ def _parse_transport_capability_gaps(
     )
 
 
+_TX_STATE_PTT_PATH = FieldPath.global_("tx_state", "ptt")
+
+
+def _tx_readback_declared(
+    state_acquisition: RadioAcquisitionProfile | None,
+) -> bool:
+    """Whether the profile declares a TX-state observation (MOR-5433 round 2).
+
+    True exactly when ``global.tx_state.ptt`` is acquisitive (polled,
+    unsolicited, or command-response observable) and supported — never
+    ``unsupported``/``unknown``. One shared fact for every radio; no
+    per-model branches.
+    """
+    if state_acquisition is None:
+        return False
+    for capability in state_acquisition.capabilities:
+        if capability.path != _TX_STATE_PTT_PATH:
+            continue
+        if capability.availability is not FieldAvailability.SUPPORTED:
+            return False
+        return bool(
+            capability.polling
+            or capability.unsolicited_push
+            or capability.command_response_observable
+        )
+    return False
+
+
 def load_rig(path: Path) -> RigConfig:
     """Load and validate a rig TOML file.
 
@@ -3516,6 +3597,12 @@ def load_rig(path: Path) -> RigConfig:
             "from get_filter_width plus [filters.width] and must not be "
             "listed in [capabilities].features"
         )
+    if CAP_TX_READBACK in features:
+        raise RigLoadError(
+            f"{filename}: capability {CAP_TX_READBACK!r} is derived "
+            "from [state_acquisition.capabilities] and must not be "
+            "listed in [capabilities].features"
+        )
     rf_sql_control_model = data["capabilities"].get("rf_sql_control_model", "separate")
     if rf_sql_control_model not in VALID_RF_SQL_CONTROL_MODELS:
         raise RigLoadError(
@@ -3584,6 +3671,9 @@ def load_rig(path: Path) -> RigConfig:
             f"{filename}: [vfo].readback must be one of "
             f"{sorted(VALID_VFO_READBACK)}, got {vfo_readback!r}"
         )
+    vfo_readback_by_transport = _parse_vfo_readback_by_transport(
+        filename, vfo, has_lan=bool(radio["has_lan"])
+    )
     tx_receiver_rule = vfo.get("tx_receiver_rule", "none")
     if tx_receiver_rule not in VALID_TX_RECEIVER_RULES:
         raise RigLoadError(
@@ -4609,6 +4699,21 @@ def load_rig(path: Path) -> RigConfig:
             *capability_features,
             CAP_FILTER_WIDTH_READBACK,
         )
+    # The TX-READBACK capability is DERIVED the same way (MOR-5433 round 2):
+    # the fact "``global.tx_state.ptt`` is declared acquisitive and
+    # supported in ``[state_acquisition.capabilities]``" (polled, pushed
+    # unsolicited, or command-response observable) means a TX-state reading
+    # can arrive. A radio without it (no PTT observation declared, e.g.
+    # TX-500 or X6100) never reports TX state, so every TX surface must
+    # render its key as unconfirmed. Never hand-listed, so the tag and the
+    # observation declaration cannot drift apart.
+    if _tx_readback_declared(state_acquisition) and (
+        CAP_TX_READBACK not in capability_features
+    ):
+        capability_features = (
+            *capability_features,
+            CAP_TX_READBACK,
+        )
 
     _validate_filter_narrow_variant(
         filename,
@@ -4656,6 +4761,7 @@ def load_rig(path: Path) -> RigConfig:
         selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
+        vfo_readback_by_transport=vfo_readback_by_transport,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,

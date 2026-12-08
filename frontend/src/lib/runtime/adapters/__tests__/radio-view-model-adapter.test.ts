@@ -18,7 +18,7 @@ import { fixtureById } from '../../../../../fixtures/catalog';
 import { describe, expect, it } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { FieldStatus, ServerState } from '$lib/types/state';
-import { getLocale, setLocale } from '$lib/i18n';
+import { t, getLocale, setLocale } from '$lib/i18n';
 import {
   validateRadioViewModel, type RadioViewModel,
 } from '../../../../semantic/radio-view-model';
@@ -27,6 +27,9 @@ import {
 } from '../../../../semantic/rx-tx-surface';
 import { getFrequencyPermit } from '$lib/utils/tx-permit';
 import { antennaSwitchBlocks } from '../../../../semantic/AntennaSurface.svelte';
+import {
+  reasonLabel, txDeniedReason, txHereLabel, txRangesListed,
+} from '../../../../semantic/BandSurface.svelte';
 import {
   topologyFixtures, withAntenna, withCwKeyer,
 } from '../../../../semantic/fixtures/topologies';
@@ -37,6 +40,7 @@ import {
 import { editState } from '../../../transport/__tests__/support/state-edit';
 import { PROFILES } from './conformance/profiles';
 import { FTX1_STATE_FULLY_UNOBSERVED } from './fixtures/ftx1-profile';
+import { G7250_CAPABILITIES, G7250_STATE } from './fixtures/g7250-profile';
 import strictProjectionGolden from './fixtures/strict-projection.golden.json';
 import stateWireGoldens from '../../../transport/__tests__/fixtures/state-wire-goldens.json';
 
@@ -1855,8 +1859,9 @@ describe('MOR-2374 shared DATA and filter configuration', () => {
  * 1 file ceiling). A single-receiver `ab` radio with no TX-target source
  * (the sourceless class: G7250 and the sourceless-Yaesu shape) projects
  * `txTarget: { status: 'unknown', reason: 'unsupported' }` — "no source
- * exists", not "a source exists but is unobserved". The break-in gate, the
- * `txPermit` entry and the validator read that reason.
+ * exists", not "a source exists but is unobserved". The `txPermit` entry
+ * reads that reason. (Until MOR-5396 the break-in gate and the validator
+ * read it too; break-in is an ordinary setting now and neither does.)
  *
  * The fixture below is a COMPLETE, compiler-checked `ServerState` — every
  * required top-level field, both receivers, a `ConnectionPublic` with its
@@ -1931,12 +1936,17 @@ describe('MOR-4433 — sourceless TX target through the real adapter', () => {
     expect(() => validateRadioViewModel(view)).not.toThrow();
   });
 
-  it('toRadioViewModel still records the break-in disable for not-observed target', () => {
+  // MOR-5396: a sourced-but-unobserved target used to record the break-in
+  // disable too. Break-in is an ordinary setting now: no target state
+  // disables it, while the model still states the unknown permit.
+  it('toRadioViewModel records no break-in disable for a not-observed target either (MOR-5396)', () => {
     const view = toRadioViewModel(sourcelessState('not-observed'), sourcelessCaps);
     if (view === null) throw new Error('fixture precondition: model is null');
+    expect(view.txPermit.status).toBe('unknown');
     expect(
       view.disabledReasons.some((r) => r.field === 'cwKeyer.breakIn'),
-    ).toBe(true);
+    ).toBe(false);
+    expect(() => validateRadioViewModel(view)).not.toThrow();
   });
 
   /* MOR-4433 RED (gate round 1, P1-3): an unconfigured band table must win
@@ -1973,7 +1983,8 @@ describe('MOR-4433 — sourceless TX target through the real adapter', () => {
     );
     if (view === null) throw new Error('fixture precondition: model is null');
     expect(view.txPermit).toEqual({ status: 'unknown', reason: 'ranges-unconfigured' });
-    expect(keyBlockedReasons(view, IDLE_RX)).toContain('tx-permit-unknown');
+    // MOR-5396: the permit is stated as a reading and blocks nothing.
+    expect(keyBlockedReasons(view, IDLE_RX)).toEqual([]);
   });
 
   it('RED: toRadioViewModel preserves deny-all with txBands []', () => {
@@ -1984,7 +1995,7 @@ describe('MOR-4433 — sourceless TX target through the real adapter', () => {
     expect(view.txPermit).toEqual(
       { status: 'denied', reason: 'outside-configured-ranges' },
     );
-    expect(keyBlockedReasons(view, IDLE_RX)).toContain('tx-permit-denied');
+    expect(keyBlockedReasons(view, IDLE_RX)).toEqual([]);
   });
 });
 
@@ -2023,25 +2034,25 @@ describe('MOR-4433 — keyBlockedReasons under an unsupported target', () => {
     }
   });
 
-  it('still blocks an unconfigured band table under unsupported target', () => {
-    // The exception is scoped to "permit unknown because the target is
-    // sourceless" — `ranges-unconfigured` (no TX bands at all) still blocks.
+  it('does not block on an unconfigured band table either (MOR-5396)', () => {
+    // Until MOR-5396 the exception above was scoped to "permit unknown
+    // because the target is sourceless", and `ranges-unconfigured` still
+    // blocked. The band table is information now: no permit reason blocks,
+    // whatever its status.
     const view: RadioViewModel = {
       ...unsupportedTargetView(),
       txPermit: { status: 'unknown', reason: 'ranges-unconfigured' },
     };
-    const reasons = keyBlockedReasons(view, IDLE_RX);
-    expect(reasons).not.toContain('tx-target-unknown');
-    expect(reasons).toContain('tx-permit-unknown');
+    expect(keyBlockedReasons(view, IDLE_RX)).toEqual([]);
   });
 });
 
-describe('MOR-4433 — validator under an unsupported target', () => {
-  // The adapter stops recording the `cwKeyer.breakIn` disable for a
-  // sourceless target (break-in stays usable); the validator — the
-  // fail-closed half of "no second permit" — accepts the model without
-  // that entry. Kill-mutation: drop the `unsupported` exception in either
-  // `deriveCwKeyerReasons` or `validateRadioViewModel`.
+describe('MOR-4433/MOR-5396 — the validator ties break-in to no target and no permit', () => {
+  // The adapter records no `cwKeyer.breakIn` disable for ANY target state
+  // (MOR-5396), and the validator — until MOR-5396 the fail-closed half of
+  // the permit gate — accepts the model without that entry. MOR-4433 gave a
+  // sourceless target its own exception; since MOR-5396 there is nothing to
+  // except from.
   it('accepts an armed break-in under an unsupported target with no disabled reason', () => {
     const keyed = withCwKeyer(unsupportedTargetView());
     const enabled: RadioViewModel = {
@@ -2054,28 +2065,24 @@ describe('MOR-4433 — validator under an unsupported target', () => {
     ).toBe(false);
   });
 
-  it('still rejects an enabled break-in for a not-observed target', () => {
-    // The exception above is scoped to `unsupported`: a source that exists
-    // but has not been read still fails closed.
+  // MOR-4433 kept this case failing closed; MOR-5396 removed the gate.
+  it('accepts an enabled break-in for a not-observed target too (MOR-5396)', () => {
     const keyed = withCwKeyer(topologyFixtures['1/ab']);
     const enabled: RadioViewModel = {
       ...keyed,
       disabledReasons: keyed.disabledReasons.filter((r) => r.field !== 'cwKeyer.breakIn'),
     };
-    expect(() => validateRadioViewModel(enabled)).toThrow();
+    expect(() => validateRadioViewModel(enabled)).not.toThrow();
   });
 
-  /* MOR-4433 RED (gate round 1, P2-2): the validator exempts EVERY permit
-   * whenever the target is unsupported (`!targetUnsupported`), while the
-   * adapter exempts only the narrow case (permit unknown FOR the
-   * unsupported target). A model pairing an unsupported target with an
-   * unconfigured or denied permit must still reject an enabled break-in.
-   * Fails before the validator adopts the shared predicate, passes after.
-   */
+  /* MOR-4433 pinned the validator against exempting EVERY permit under an
+   * unsupported target. MOR-5396 removed the clause altogether: an enabled
+   * break-in validates under an unconfigured and under a denied permit too,
+   * with no `cwKeyer.breakIn` entry. */
   it.each([
     ['unconfigured', { status: 'unknown', reason: 'ranges-unconfigured' }],
     ['denied', { status: 'denied', reason: 'outside-configured-ranges' }],
-  ] as const)('RED: rejects an enabled break-in for an unsupported target with a %s permit', (
+  ] as const)('accepts an enabled break-in for an unsupported target with a %s permit (MOR-5396)', (
     _label, txPermit,
   ) => {
     const keyed = withCwKeyer(unsupportedTargetView());
@@ -2085,7 +2092,104 @@ describe('MOR-4433 — validator under an unsupported target', () => {
       vfos: keyed.vfos.map((vfo) => ({ ...vfo, isTxTarget: false })),
       disabledReasons: keyed.disabledReasons.filter((r) => r.field !== 'cwKeyer.breakIn'),
     };
-    expect(() => validateRadioViewModel(model)).toThrow(/cwKeyer\.breakIn/);
+    expect(() => validateRadioViewModel(model)).not.toThrow();
+  });
+});
+
+/**
+ * MOR-5396 (owner, 2026-12-07: «Убрать блокировку.» — remove the block; the
+ * app does not limit transmit, only the radio does). End to end through the
+ * real adapter over REAL profile payloads: the capabilities the real server
+ * served for `rigs/ftx1.toml` (Yaesu), `rigs/ic7300.toml` (Icom) and
+ * `rigs/g7250.toml` (Xiegu) — provenance in each fixture loader. Every
+ * transmit-range table is a static, hand-written guess per model, and the
+ * FTX-1 one is provably wrong for a US operator: its 40 m row ends at
+ * 7.200 MHz where the US phone band runs to 7.300. With the TX target parked
+ * OUTSIDE the listed ranges nothing transmit-side is refused:
+ * `keyBlockedReasons` — the ONE predicate behind ATU TUNE on both skins —
+ * adds no permit reason, the CW group records no break-in disable, the model
+ * validates, and the band readout states the fact as information.
+ */
+describe('MOR-5396 — a TX target outside the listed ranges blocks nothing, on three real profiles', () => {
+  const observedLeaf = (storePath: string): FieldStatus => ({
+    storePath, observed: true, freshness: 'fresh', availability: 'available',
+  });
+  /** The captured state with its live frequency and observed TX target
+   *  parked on `frequencyHz`. The G7250 has no TX-target source (its capture
+   *  projects `unsupported`), so only its live frequency moves. */
+  const parked = (state: ServerState, target: Record<string, unknown> | null, frequencyHz: number): ServerState => ({
+    ...state,
+    ...(target === null ? {} : { txTarget: target }),
+    main: { ...state.main, freqHz: frequencyHz },
+    ...(target === null ? {} : { fieldStatus: { ...state.fieldStatus, txTarget: observedLeaf('global.tx_state.tx_target') } }),
+  } as ServerState);
+
+  const PROFILES_OUTSIDE = [
+    {
+      model: 'FTX-1', caps: PROFILES.ftx1.caps, state: PROFILES.ftx1.state,
+      // US 40 m phone; the profile's 40 m row stops at 7.200 MHz.
+      frequencyHz: 7_250_000,
+      target: { status: 'known', receiver: 'MAIN', slot: null, frequencyHz: 7_250_000 },
+    },
+    {
+      model: 'IC-7300', caps: PROFILES.ic7300.caps, state: PROFILES.ic7300.state,
+      // 200 kHz above the listed 10 m edge (28.000–29.700 MHz).
+      frequencyHz: 29_900_000,
+      target: { status: 'known', receiver: 'MAIN', slot: 'A', frequencyHz: 29_900_000 },
+    },
+    {
+      model: 'G7250', caps: G7250_CAPABILITIES, state: G7250_STATE,
+      // US 60 m channel 3; the profile lists no 60 m row at all.
+      frequencyHz: 5_357_000,
+      target: null,
+    },
+  ] as const;
+
+  it.each(PROFILES_OUTSIDE)('$model: the payload really lists ranges and the parked frequency is outside them', (p) => {
+    expect(Array.isArray(p.caps.txBands) && p.caps.txBands.length > 0).toBe(true);
+    expect(p.caps.txBands!.some(
+      ({ start, end }) => p.frequencyHz >= start && p.frequencyHz <= end,
+    )).toBe(false);
+  });
+
+  it.each(PROFILES_OUTSIDE)('$model: TUNE, key and break-in stay allowed outside the listed ranges', (p) => {
+    const view = toRadioViewModel(parked(p.state, p.target, p.frequencyHz), p.caps);
+    if (view === null) throw new Error('fixture precondition: model is null');
+
+    // The permit is still DERIVED and stated — as a reading.
+    expect(view.txPermit.status).not.toBe('allowed');
+    expect(view.band?.currentBandTx).toBe('denied');
+
+    // The one predicate behind ATU TUNE (both skins) and the key hint adds no
+    // permit reason: an idle receiving radio has nothing to refuse.
+    expect(keyBlockedReasons(view, IDLE_RX)).toEqual([]);
+
+    // Break-in is an ordinary setting: no permit ever disables it.
+    expect(view.disabledReasons.some((r) => r.field === 'cwKeyer.breakIn')).toBe(false);
+
+    // The whole model is still a valid contract instance.
+    expect(() => validateRadioViewModel(view)).not.toThrow();
+  });
+
+  it.each(PROFILES_OUTSIDE)('$model: the band readout states the fact as information, never a permission', (p) => {
+    const view = toRadioViewModel(parked(p.state, p.target, p.frequencyHz), p.caps);
+    if (view === null || view.band === undefined) throw new Error('fixture precondition: no band group');
+    const previousLocale = getLocale();
+    setLocale('en-US');
+    try {
+      expect(txRangesListed(view)).toBe(true);
+      expect(txHereLabel(view.band.currentBandTx)).toBe(t('core.band.tx.here.status.denied'));
+      // The sentence under it names the listed ranges and leaves the decision
+      // to the radio, in every wording the readout can draw for this state.
+      const sentence = txDeniedReason(view);
+      expect(sentence.length).toBeGreaterThan(0);
+      for (const forbidden of ['not allowed', 'not permitted', 'denied', 'tune the transmitting VFO']) {
+        expect(sentence).not.toContain(forbidden);
+      }
+      expect(reasonLabel('out-of-band')).toContain('the radio decides whether it transmits');
+    } finally {
+      setLocale(previousLocale);
+    }
   });
 });
 

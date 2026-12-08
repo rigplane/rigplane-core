@@ -45,6 +45,30 @@ class ManagedTxActuationRefused(CommandError):
         self.reason = reason
 
 
+#: What an accepted-but-silent key leaves in ``ManagedTxState.notice``
+#: (MOR-5433): the key command was accepted yet the existing readback kept
+#: reporting receive. A plain code, not a sentence. It is a notice, not
+#: an error: it lives in its own field so no projection can read it as a
+#: failed state, it survives the release that follows so the notice
+#: outlives the over, and the next accepted key clears it (``_on``).
+RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
+
+#: What an accepted key with an unreadable TX state leaves in
+#: ``ManagedTxState.notice`` (MOR-5433 round 2): the key command was
+#: accepted yet at the same one-shot deadline the readback was neither
+#: clearly-receive nor clearly-transmit — unknown, stale, or the radio
+#: stopped answering. Same notice-only lifecycle as
+#: ``RADIO_NOT_TRANSMITTING_LAST_ERROR``: it survives the release that
+#: follows, the next accepted key clears it, and it never refuses, unkeys,
+#: or blocks anything.
+TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
+
+#: Every MOR-5433 notice code (kept name for existing importers).
+NOTICE_LAST_ERRORS = frozenset(
+    {RADIO_NOT_TRANSMITTING_LAST_ERROR, TX_STATE_UNKNOWN_LAST_ERROR}
+)
+
+
 class ReleasePlan(StrEnum):
     PTT_RELEASE = "ptt_release"
     FORCE_RELEASE = "force_release"
@@ -124,6 +148,8 @@ class ManagedTxState:
     current_abort_token: EffectToken | None = None
     last_actuation: ActuationDiagnostic | None = None
     last_error: str | None = None
+    #: MOR-5433 notice about what the radio answered; never an error.
+    notice: str | None = None
     abort_errors: tuple[AbortError, ...] = ()
 
     def __post_init__(self) -> None:
@@ -299,6 +325,7 @@ def _on(
         pending_effect=effect,
         current_abort_token=None,
         last_error=None,
+        notice=None,
     )
     return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
 
@@ -324,6 +351,9 @@ def _settle(state: ManagedTxState, event: ActuationSettled) -> ManagedTxTransiti
                 if event.result is ActuationResult.ACCEPTED
                 else settled.release_plan
             ),
+            # MOR-5433 notices live in ``notice`` and are untouched here:
+            # a clean release must not clear them, and the next accepted
+            # key clears them in ``_on``.
             last_error=(
                 None
                 if event.result is ActuationResult.ACCEPTED

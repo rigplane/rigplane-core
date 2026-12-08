@@ -3849,7 +3849,9 @@ async def _virtual_scope_server(
     from rigplane.scope.models import ScopeDemand
 
     radio.get_scope_session_state.return_value = (True, True)
-    session = attach_scope_session(radio, clock=clock, silence_seconds=interval)
+    session = attach_scope_session(
+        radio, clock=clock, silence_seconds=interval, disable_grace_seconds=0
+    )
     srv = WebServer(radio, WebConfig(radio_model="IC-7610"))
     srv.scope_hub
     srv._scope_handlers.add(MagicMock())

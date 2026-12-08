@@ -447,10 +447,85 @@ describe('MobileRadioLayout structure', () => {
     expect(indicator.getAttribute('title')).toBeNull();
   });
 
+  // MOR-5396: the title is information about the ranges listed for the radio
+  // model, so the caps must list some for a known state to have one.
   it('keeps its catalog title for a known TX state (MOR-2705)', () => {
+    const previous = getCapabilities();
+    vi.mocked(getCapabilities).mockReturnValue({
+      ...previous, txBands: [{ name: '20m', start: 14000000, end: 14350000 }],
+    } as Capabilities);
+    try {
+      const indicator = mountMobile().querySelector<HTMLElement>('.m-tx-indicator')!;
+      expect(indicator.dataset.rf).toBe('off');
+      expect(indicator.getAttribute('title')).toBe('Inside the TX ranges listed for this radio model');
+    } finally {
+      vi.mocked(getCapabilities).mockReturnValue(previous);
+    }
+  });
+
+  // MOR-5396: a radio model that lists no TX ranges gives nothing to compare
+  // the frequency with, so the indicator carries no permit title at all —
+  // never an "outside the listed ranges" wording for an absent table.
+  it('carries no title when the radio model lists no TX ranges (MOR-5396)', () => {
     const indicator = mountMobile().querySelector<HTMLElement>('.m-tx-indicator')!;
     expect(indicator.dataset.rf).toBe('off');
-    expect(indicator.getAttribute('title')).toBe('TX allowed');
+    expect(indicator.getAttribute('title')).toBeNull();
+  });
+
+  // MOR-5396 follow-up: the mobile PTT button never looks denied. The listed
+  // TX ranges are information, never a limit, so the portrait FAB and the
+  // landscape strip button render the same classes and attributes inside the
+  // listed ranges, outside them, and when the radio model lists no ranges at
+  // all (the table the real permit check collapses to denied). The indicator
+  // dot and the TX HERE row stay the information channel; the button is not.
+  describe('mobile PTT looks the same whatever the listed TX ranges say (MOR-5396)', () => {
+    const attrsOf = (el: Element): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const name of el.getAttributeNames().sort()) out[name] = el.getAttribute(name) ?? '';
+      return out;
+    };
+
+    type PermitCase = readonly ['inside' | 'outside' | 'unknown', 'allowed' | 'denied', { name: string; start: number; end: number }[] | undefined];
+    const PERMIT_CASES: readonly PermitCase[] = [
+      ['inside', 'allowed', [{ name: '20m', start: 14000000, end: 14350000 }]],
+      ['outside', 'denied', [{ name: '20m', start: 14000000, end: 14350000 }]],
+      ['unknown', 'denied', undefined],
+    ] as const;
+
+    function snapshotPtt(selector: '.ptt-fab' | '.m-ls-ptt', landscape: boolean): Record<string, Record<string, string>> {
+      const out: Record<string, Record<string, string>> = {};
+      for (const [name, permit, txBands] of PERMIT_CASES) {
+        const previous = getCapabilities();
+        vi.mocked(getTxPermit).mockReturnValue(permit);
+        vi.mocked(getCapabilities).mockReturnValue({ ...previous, txBands } as Capabilities);
+        try {
+          const t = landscape ? mountLandscape() : (setViewport(false), mountMobile());
+          // The removed mechanism must not come back under another name: no
+          // permit-driven dim or denied class on any transmit control.
+          expect(t.querySelector('.m-ls-ptt-dim, .ptt-fab-permit-denied')).toBeNull();
+          const button = t.querySelector(selector)!;
+          expect(button, `PTT button missing for the ${name} case`).not.toBeNull();
+          out[name] = attrsOf(button);
+        } finally {
+          vi.mocked(getCapabilities).mockReturnValue(previous);
+        }
+      }
+      return out;
+    }
+
+    it('renders the same portrait FAB classes and attributes in all three cases', () => {
+      const snapshots = snapshotPtt('.ptt-fab', false);
+      expect(snapshots['outside']).toEqual(snapshots['inside']);
+      expect(snapshots['unknown']).toEqual(snapshots['inside']);
+      expect(Object.keys(snapshots['inside']).length).toBeGreaterThan(0);
+    });
+
+    it('renders the same landscape strip button classes and attributes in all three cases', () => {
+      const snapshots = snapshotPtt('.m-ls-ptt', true);
+      expect(snapshots['outside']).toEqual(snapshots['inside']);
+      expect(snapshots['unknown']).toEqual(snapshots['inside']);
+      expect(Object.keys(snapshots['inside']).length).toBeGreaterThan(0);
+    });
   });
 
   it('renders settings button', () => {
@@ -1742,6 +1817,73 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
     const t = mountMobile();
     pointer(fabEl(t), 'pointerdown');
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  // MOR-5456 (round 4): while a release is owed/unconfirmed, the portrait
+  // control is UNKEY through the existing forceOff path — not PTT. The
+  // same ONE claim ('owed') that keeps the global lamp lit drives this;
+  // tapping releases and never keys, and no new transmit block appears.
+  it('portrait offers UNKEY instead of PTT while a release is still owed', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    expect(unkey.textContent).toContain('UNKEY');
+    expect(unkey.disabled).toBe(false);
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  it('portrait offers UNKEY after a failed release while the readback still says TX', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    expect(unkey.textContent).toContain('UNKEY');
+    expect(unkey.disabled).toBe(false);
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  it('portrait offers UNKEY after a failed release while the readback says RX, until RX is verified', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  it('portrait returns to PTT once RX is verified after an owed release', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).not.toBeNull();
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('.ptt-fab')).not.toBeNull();
+  });
+
+  it('portrait keeps the normal TX controls for a normal held transmit, not UNKEY', () => {
+    tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
+    const t = mountMobile();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    const fab = t.querySelector('.ptt-fab')!;
+    expect(fab).not.toBeNull();
+    expect(fab.textContent).toContain('TX LOCK');
+  });
+
+  it('portrait offers UNKEY while the release is in flight (releasing)', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true });
+    const t = mountMobile();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    unkey.click();
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 

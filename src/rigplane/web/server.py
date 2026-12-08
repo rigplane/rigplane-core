@@ -48,6 +48,7 @@ from collections.abc import (
 )
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from http import HTTPStatus
 from inspect import getattr_static
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TextIO, cast
 
@@ -80,7 +81,7 @@ from ..core.exceptions import (
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
-from ..profiles import MemoryWriteUnverifiedError
+from ..profiles import MemoryWriteUnverifiedError, RadioProfile
 from ..core.state_pipeline_contracts import (
     CommandIntent,
     CommandLifecycleEvent,
@@ -90,6 +91,7 @@ from ..core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from ..core.radio_transport import control_transport_of
+from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
@@ -98,6 +100,7 @@ from ..core.tx_observation import (
     project_observed_ptt,
 )
 from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
+from ..runtime._state_queries import acquisition_profile_for_transport
 from ..runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
@@ -240,7 +243,6 @@ from ..radio_protocol import (
 if TYPE_CHECKING:
     from rigplane.audio.bridge import AudioBridge
 
-    from ..profiles import RadioProfile
     from ..radio_protocol import Radio
     from ..runtime.managed_tx_composition import ManagedTxCompositionPort
     from .transport.connection import Connection  # noqa: TID251
@@ -566,6 +568,19 @@ def _command_error_code(exc: BaseException) -> str:
     if isinstance(exc, (RigplaneTimeoutError, TimeoutError)):
         return "command_timeout"
     return "command_failed"
+
+
+def _sanitize_error_message(exc: BaseException) -> str:
+    """Return a plain-text failure reason with credentials/tokens redacted.
+
+    File paths are shown as-is: this text goes to the user's own clients,
+    so a path is not a leak.
+    """
+    text = str(exc).strip()
+    if not text:
+        return type(exc).__name__
+    text = redact_tokens(redact_credentials(text))
+    return text or type(exc).__name__
 
 
 def _raw_civ_transaction_frame(params: Mapping[str, Any]) -> bytes | None:
@@ -1757,7 +1772,12 @@ class WebServer:
         except Exception:
             logger.debug("state acquisition: failed to resolve profile", exc_info=True)
             return
-        acquisition_profile = getattr(profile, "state_acquisition", None)
+        # MOR-5463: the declaration for this connection's transport.
+        acquisition_profile = (
+            acquisition_profile_for_transport(profile, control_transport_of(radio))
+            if isinstance(profile, RadioProfile)
+            else getattr(profile, "state_acquisition", None)
+        )
         if acquisition_profile is None:
             return
         scheduler = AcquisitionScheduler(
@@ -4367,6 +4387,11 @@ class WebServer:
                     "filterWidthMax": profile.filter_width_max,
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
+                    # MOR-5463: the published readback stays the profile-level
+                    # value; per-transport 0x25 semantics are resolved
+                    # server-side against the live backend, and the slot /
+                    # unselected leaves in the state payload carry the
+                    # transport's own meaning.
                     "vfoReadback": profile.vfo_readback,
                     "hasLan": profile.has_lan,
                     "attValues": (
@@ -5217,6 +5242,7 @@ class WebServer:
                     },
                     "cwText": _serialize_cw_text(profile, self._radio),
                     "vfoScheme": profile.vfo_scheme,
+                    # MOR-5463: profile-level value, as above.
                     "vfoReadback": profile.vfo_readback,
                     "freqRanges": freq_ranges,
                     **(
@@ -5716,6 +5742,28 @@ class WebServer:
             {"Content-Type": "application/json"},
         )
 
+    async def _send_controller_error(
+        self,
+        writer: asyncio.StreamWriter,
+        exc: ControllerError,
+        *,
+        include_ok: bool = False,
+    ) -> None:
+        """Send a ControllerError refusal using its own HTTP status and code."""
+        try:
+            reason = HTTPStatus(exc.status).phrase
+        except ValueError:
+            reason = "Error"
+        body: dict[str, Any] = {"error": exc.code, "message": str(exc) or exc.code}
+        if include_ok:
+            body = {"ok": False, **body}
+        await self._send_json(
+            writer,
+            exc.status,
+            reason,
+            body,
+        )
+
     async def _read_json_object(
         self,
         writer: asyncio.StreamWriter,
@@ -5986,6 +6034,9 @@ class WebServer:
             projection,
             observed_ptt,
             sampled_at=datetime.now(UTC),
+            tx_readback_supported=(
+                "tx_readback" in self._projected_runtime_capabilities()
+            ),
         )
 
     async def current_managed_tx_document(self) -> ManagedTransmitDocument:
@@ -6534,6 +6585,9 @@ class WebServer:
                 "Forbidden",
                 {"error": exc.reason_code, "message": str(exc)},
             )
+            return
+        except ControllerError as exc:
+            await self._send_controller_error(writer, exc, include_ok=True)
             return
         except PermissionError as exc:
             await self._send_json(
@@ -7534,30 +7588,23 @@ class WebServer:
             else:
                 await _send_response(writer, 404, "Not Found", b"", {})
                 return
+        except ControllerError as exc:
+            await self._send_controller_error(writer, exc)
+            return
         except PermissionError as exc:
-            body = json.dumps(
-                {"error": "read_only", "message": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+            await self._send_json(
                 writer,
                 403,
                 "Forbidden",
-                body,
-                {"Content-Type": "application/json"},
+                {"error": "read_only", "message": str(exc)},
             )
             return
         except ValueError as exc:
-            body = json.dumps(
-                {"error": "invalid_request", "message": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+            await self._send_json(
                 writer,
                 400,
                 "Bad Request",
-                body,
-                {"Content-Type": "application/json"},
+                {"error": "invalid_request", "message": str(exc)},
             )
             return
         except RuntimeError as exc:
@@ -7570,30 +7617,26 @@ class WebServer:
             elif "does not support" in message:
                 status, reason, code = (409, "Conflict", "unsupported_command")
             else:
+                logger.exception("web: radio control %s failed", path)
                 status, reason, code = (500, "Internal Server Error", "command_failed")
-            body = json.dumps(
-                {"error": code, "message": message},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+                message = _sanitize_error_message(exc)
+            await self._send_json(
                 writer,
                 status,
                 reason,
-                body,
-                {"Content-Type": "application/json"},
+                {"error": code, "message": message},
             )
             return
         except Exception as exc:
-            body = json.dumps(
-                {"error": str(exc)},
-                separators=(",", ":"),
-            ).encode()
-            await _send_response(
+            logger.exception("web: radio control %s failed", path)
+            await self._send_json(
                 writer,
                 500,
                 "Internal Server Error",
-                body,
-                {"Content-Type": "application/json"},
+                {
+                    "error": "command_failed",
+                    "message": _sanitize_error_message(exc),
+                },
             )
             return
 

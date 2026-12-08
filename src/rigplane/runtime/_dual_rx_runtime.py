@@ -37,6 +37,7 @@ from rigplane.commands import (
 )
 from rigplane.commands._frame import decode_wire_tuple
 from rigplane.core.radio_protocol import RelativeVfoState
+from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.commands import (
     parse_selected_freq_response as _parse_selected_freq_response,
@@ -57,6 +58,7 @@ from rigplane.core.types import Mode, bcd_encode
 from rigplane.profiles import RadioProfile
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
+    _vfo_readback_for_transport,
     split_tx_routes_unselected_selector,
     unselected_selector_is_sub,
 )
@@ -70,7 +72,10 @@ logger = logging.getLogger(__name__)
 
 
 def _relative_vfo_routing_available(
-    profile: RadioProfile, cmd_map: CommandMap | None, required: tuple[str, ...]
+    profile: RadioProfile,
+    cmd_map: CommandMap | None,
+    required: tuple[str, ...],
+    transport: RadioTransport | None = None,
 ) -> bool:
     """Whether relative-role 0x25/0x26 I/O is routable for this profile.
 
@@ -97,7 +102,7 @@ def _relative_vfo_routing_available(
     return (
         profile.receiver_count == 1
         and profile.vfo_scheme == "ab"
-        and profile.vfo_readback == "selected_unselected"
+        and _vfo_readback_for_transport(profile, transport) == "selected_unselected"
     )
 
 
@@ -418,7 +423,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self, freq_hz: int, *, update_cache: bool = True
     ) -> None:
         """Set MAIN receiver frequency with optional cache updates."""
-        if _absolute_vfo_frequency_readback(self._profile):
+        if _absolute_vfo_frequency_readback(self._profile, control_transport_of(self)):
             await self._set_absolute_slot_frequency(freq_hz)
             return
         civ = self._commands.set_freq(
@@ -754,7 +759,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         role = "selected" if selected else "unselected"
         cmd_map = self._profile.command_map
         if cmd_map is None or not _relative_vfo_routing_available(
-            self._profile, cmd_map, (f"get_{role}_freq", f"get_{role}_mode")
+            self._profile,
+            cmd_map,
+            (f"get_{role}_freq", f"get_{role}_mode"),
+            transport=control_transport_of(self),
         ):
             raise CommandError("direct VFO read is unavailable")
 
@@ -806,7 +814,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         role = "selected" if selected else "unselected"
         cmd_map = self._profile.command_map
         if cmd_map is None or not _relative_vfo_routing_available(
-            self._profile, cmd_map, (f"set_{role}_freq", f"get_{role}_freq")
+            self._profile,
+            cmd_map,
+            (f"set_{role}_freq", f"get_{role}_freq"),
+            transport=control_transport_of(self),
         ):
             raise CommandError("direct VFO frequency is unavailable")
 
@@ -883,6 +894,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             self._profile,
             cmd_map,
             (f"set_{role}_mode", f"get_{role}_mode", f"get_{role}_freq"),
+            transport=control_transport_of(self),
         ):
             raise CommandError("direct VFO mode is unavailable")
         try:
@@ -1343,7 +1355,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     ) -> None:
         # MOR-5291: an absolute A/B profile remembers the selected slot for
         # frequency writes, so it is only taken from the radio's ACK.
-        absolute = _absolute_vfo_frequency_readback(self._profile)
+        absolute = _absolute_vfo_frequency_readback(
+            self._profile, control_transport_of(self)
+        )
         confirmed = confirmed or absolute
         operation = "set_vfo_slot_confirmed" if confirmed else "set_vfo_slot"
 

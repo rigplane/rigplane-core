@@ -425,6 +425,34 @@ async def test_icom_managed_empty_cw_stop_and_tuner_off_remain_direct(
 
 
 @pytest.mark.asyncio
+async def test_icom_tune_in_receive_gives_no_not_transmitting_notice(
+    tmp_path,
+) -> None:
+    # MOR-5433 check: a TUNE request the radio does not act on (it stays
+    # in receive) does NOT fire the readback-based "radio did not
+    # transmit" notice. That notice is armed only when a managed
+    # PTT/TRANSMIT key settles as ACCEPTED in
+    # ManagedTxAuthority._execute; TUNE goes through CoreRadio's
+    # fire-and-forget set_tuner_status and creates no managed TX intent,
+    # so nothing is armed and no verdict can fire. No new mechanism.
+    radio = _icom_radio()
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    install_managed_tx_composition(radio, composition)
+    radio._send_civ_raw = AsyncMock(return_value=_ack())
+
+    await radio.set_tuner_status(2)
+
+    assert radio._send_civ_raw.await_args.kwargs["wait_response"] is False
+    authority = composition.authority
+    assert authority._not_transmitting_due is None
+    await authority._process_due()
+    state = (await authority.snapshot()).state
+    assert state.notice is None
+    assert state.last_error is None
+    await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
 async def test_icom_unmanaged_calls_and_public_signatures_stay_direct() -> None:
     radio = _icom_radio()
     radio._send_civ_expect = AsyncMock(return_value=_ack())

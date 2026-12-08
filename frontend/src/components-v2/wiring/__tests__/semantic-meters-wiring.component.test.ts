@@ -688,13 +688,17 @@ describe('meter TX relevance follows the App TX authority and nothing else', () 
     expect(qSvg('[data-testid="meter-signal"] svg')!.dataset.lowerFault).toBe('false');
   });
 
-  // MUTATION KILLED: collapsing 'uncertain' onto 'receiving' — the boolean
+  // MUTATION KILLED: collapsing doubt onto 'receiving' — the boolean
   // `txActive` shape the shipped v2 dock uses, and the reason MOR-1235 could
-  // hide. An uncertain transmitter must not read as RX.
-  it('renders an uncertain transmitter as uncertain, never as receiving', () => {
+  // hide. A held key the readback has not confirmed must not read as RX.
+  // MOR-5433 round 2: the readback (not the `transmit` intent) drives the
+  // state — held with the readback still off reads `unknown`, never `TX`,
+  // and the TX meters stay relevant because the transmitter may be live.
+  it('renders a held key the readback has not confirmed as unknown, never as receiving', () => {
     render();
     push({ intent: 'transmit', observedPtt: 'off' });
-    expect(rfState()).toBe('uncertain');
+    expect(rfState()).toBe('unknown');
+    expect(rfState()).not.toBe('receiving');
     expect(relevance().power).toBe('true');
   });
 });

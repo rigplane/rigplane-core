@@ -77,6 +77,7 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
     "button class=\"m-ls-step-btn\"": notTx("Opens an editor; the operation controls inside carry their own markers."),
     "button class=\"m-ls-tune-btn\"": notTx("Ordinary VFO frequency/step adjustment; outside the TX-operation marker contract.", 2),
     "button class=\"m-ls-unkey\"": notTx("Emergency receive/release must remain reachable."),
+    "button data-testid=\"ptt-fab-unkey\"": notTx("Emergency receive/release must remain reachable."),
     "button class=\"m-receiver-pill\"": notTx("Selects the receiver in the UI.", 2),
     "button class=\"m-settings-btn\"": notTx("Opens an editor; the operation controls inside carry their own markers."),
     "button class=\"m-step-option\"": notTx("Ordinary VFO frequency/step adjustment; outside the TX-operation marker contract.", 2),
