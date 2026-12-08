@@ -341,11 +341,10 @@ async def _stand_up_stack(
 
     sim = MockIcomRadio(
         single_owner=True,
-        keepalive_hold_s=_KEEPALIVE_HOLD_S,
         stateful_ptt=True,
         ptt_on_session_loss=loss,
         unsolicited_civ=unsolicited,
-        **(sim_options or {}),
+        **{"keepalive_hold_s": _KEEPALIVE_HOLD_S, **(sim_options or {})},
     )
     await sim.start()
 

@@ -65,6 +65,7 @@ from test_tx_under_fault_matrix import (  # noqa: E402
 )
 
 from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 
 _FRAME_MS = 20  # one WS TX frame per 20 ms of PCM, paced in real time
 
@@ -236,6 +237,22 @@ async def _wait_sink_bytes(sim: MockIcomRadio, payload_bytes: int) -> None:
         await asyncio.sleep(0.02)
 
 
+def _marker_sim_options(analysis_stall_s: float) -> dict[str, object]:
+    """Simulator options of the marker arenas (MOR-5482).
+
+    The stack's 2 s keepalive hold is a fault-matrix instrument, not radio
+    behaviour: a real IC-7610 holds a session 83-86 s. Any loop stall past 2 s
+    (a starved CI host, with the simulator on the client's own loop) retired
+    the session while these tests were keyed. Only the variant that stalls the
+    loop on purpose keeps the short hold: there it is what makes an analysis
+    run inside the arena visible.
+    """
+    options: dict[str, object] = {"capture_tx_audio": True}
+    if not analysis_stall_s:
+        options["keepalive_hold_s"] = DEFAULT_KEEPALIVE_HOLD_S
+    return options
+
+
 async def _assert_session_held(sim: MockIcomRadio) -> None:
     """The radio session must have lasted the whole keyed window (MOR-4331).
 
@@ -283,7 +300,9 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
     tmp_path: Path, analysis_stall_s: float
 ) -> None:
     async with _Arena(
-        tmp_path, enable_audio=True, sim_options={"capture_tx_audio": True}
+        tmp_path,
+        enable_audio=True,
+        sim_options=_marker_sim_options(analysis_stall_s),
     ) as arena:
         sim = arena.sim
         session = await arena.session()
@@ -394,7 +413,9 @@ async def test_marker_check_catches_a_wrong_tone(
     """The harness is not vacuous: the same pipeline fed a tone 200 Hz off
     the spec must make ``check_marker`` report the frequency."""
     async with _Arena(
-        tmp_path, enable_audio=True, sim_options={"capture_tx_audio": True}
+        tmp_path,
+        enable_audio=True,
+        sim_options=_marker_sim_options(analysis_stall_s),
     ) as arena:
         session = await arena.session()
         mic, tx_format = await _open_tx_mic(arena, session.key)
