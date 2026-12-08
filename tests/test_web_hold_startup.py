@@ -617,7 +617,8 @@ async def test_runtime_reports_busy_session_during_startup_busy_hold() -> None:
     ``station.readiness`` and the health ``likelyCause`` are
     ``radio_session_busy``, the health readiness is the bounded-wait
     literal (``recovering``, not ``stalled``), and the station message
-    names another client. /readyz and /api/v1/info stay exactly as
+    says the radio may still be closing the previous session and names
+    the retry in seconds. /readyz and /api/v1/info stay exactly as
     #4176 left them.
     """
 
@@ -631,7 +632,9 @@ async def test_runtime_reports_busy_session_during_startup_busy_hold() -> None:
         assert station["readiness"] == "radio_session_busy"
         assert station["health"]["likelyCause"] == "radio_session_busy"
         assert station["health"]["readiness"] == "recovering"
-        assert "another client" in station["message"]
+        assert station["message"] == (
+            "The radio may still be closing the previous session; reconnecting in 30 s."
+        )
 
         status, payload = await _get_json(server, "/readyz")
         assert status == 503

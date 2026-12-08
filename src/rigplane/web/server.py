@@ -4558,13 +4558,19 @@ class WebServer:
         backend = getattr(radio, "backend_id", None) if radio is not None else None
         radio_payload = self._radio_runtime_payload()
         health = self._build_radio_health()
-        busy, _retry = self._startup_busy_hold()
+        busy, retry = self._startup_busy_hold()
         if busy:
             readiness = "radio_session_busy"
-            message = (
-                "The radio's LAN session is held by another client; retrying "
-                "— stop the other client to connect sooner."
-            )
+            if retry is not None:
+                message = (
+                    "The radio may still be closing the previous session; "
+                    f"reconnecting in {retry:.0f} s."
+                )
+            else:
+                message = (
+                    "The radio may still be closing the previous session; "
+                    "reconnecting automatically."
+                )
         elif self._operator_disconnect_active():
             readiness = "operator_disconnected"
             message = "Disconnected by the operator."
