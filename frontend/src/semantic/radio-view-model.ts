@@ -18,7 +18,7 @@
 import type { VfoScheme } from '$lib/types/capabilities';
 import type { FieldStatusPublic } from '$lib/types/state';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
-import { isSourcelessPermitUnknown, type FrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
+import type { FrequencyPermit, TxPermit } from '$lib/utils/tx-permit';
 import type { MeterSourceIdentity as PrimitiveMeterSourceIdentity } from '../primitives/meters/meter-ballistics.svelte';
 import { invalid, record, exactKeys, str } from './validator-primitives';
 
@@ -122,6 +122,13 @@ export interface VfoViewModel {
    * for a receiver-scoped write to land on instead.
    */
   isActiveSlot: boolean;
+  /**
+   * MOR-5388: a frequency-only slot row (the absolute A/B rows beside the
+   * selected readout) that the provider acknowledged as the selected slot.
+   * A marker only: it is never `isActiveSlot` or `isActive`, so it carries no
+   * mode, filter, passband or write authority. Present only when true.
+   */
+  readonly isSelectedSlot?: true;
   isTxTarget: boolean;
   /**
    * MOR-4711: the band of THIS VFO's own observed frequency — the reading a
@@ -1017,19 +1024,14 @@ export type BreakInMode = 'off' | 'semi' | 'full';
  * the radio; that is pinned by `__tests__/cw-keyer-purity.isolated.test.ts`, not merely
  * asserted here.
  *
- * NO SECOND PERMIT. This group states no TX permission of its own. "May
- * arming break-in cause the transmitter to key" is answered by the model's
- * ONE existing `RadioViewModel.txPermit` (produced by `deriveTxCapabilities`,
- * the same derivation the App TX authority uses — safety invariant R9: TX
- * truth never comes from `radioState.ptt`), surfaced for this family through
- * the existing `disabledReasons` home with `field: 'cwKeyer.breakIn'` — the
- * MOR-1293 ruling that a cross-field disable is a `disabledReasons` entry, not
- * a bespoke boolean, applied to the safety-critical case. A second permit
- * field here — or any re-derivation of `getFrequencyPermit` in the CW path —
- * is the forbidden defect, and `validateRadioViewModel` enforces the
- * fail-closed half structurally: a model that carries a structurally-available
- * `breakIn` while `txPermit` is anything other than `'allowed'` is REJECTED
- * unless it also records that disabled reason.
+ * NO SECOND PERMIT. This group states no TX permission of its own, and since
+ * MOR-5396 it reads none either: the band table (`RadioViewModel.txPermit`)
+ * is information that never disables a control. Arming break-in is an
+ * ordinary setting, gated only by its own reading and availability like
+ * every other field here. A permit field in this group — or any
+ * re-derivation of `getFrequencyPermit` in the CW path — remains the
+ * forbidden defect (safety invariant R9: TX truth never comes from
+ * `radioState.ptt`).
  *
  * THE APF/TPF MUTEX (MOR-479 lineage, MOR-1293 precedent). `toCwProps`
  * (`lib/runtime/props/panel-props.ts`) disables APF outside CW/CW-R and TPF
@@ -1477,6 +1479,10 @@ function bool(value: unknown, path: string): boolean {
   if (typeof value !== 'boolean') invalid(path, 'a boolean');
   return value;
 }
+function literalTrue(value: unknown, path: string): true {
+  if (value !== true) invalid(path, 'true (absent when false)');
+  return true;
+}
 function nullableNumber(value: unknown, path: string): number | null {
   if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) {
     invalid(path, 'a finite number or null');
@@ -1590,7 +1596,7 @@ function validateVfo(value: unknown, path: string): VfoViewModel {
   const v = record(value, path);
   exactKeys(
     v,
-    ['receiver', 'slot', 'label', 'frequencyHz', 'mode', 'filter', 'isActive', 'isActiveSlot', 'isTxTarget', 'display', 'band'],
+    ['receiver', 'slot', 'label', 'frequencyHz', 'mode', 'filter', 'isActive', 'isActiveSlot', 'isSelectedSlot', 'isTxTarget', 'display', 'band'],
     path,
   );
   return {
@@ -1602,6 +1608,9 @@ function validateVfo(value: unknown, path: string): VfoViewModel {
     filter: nullableString(v.filter, `${path}.filter`),
     isActive: bool(v.isActive, `${path}.isActive`),
     isActiveSlot: bool(v.isActiveSlot, `${path}.isActiveSlot`),
+    ...(v.isSelectedSlot !== undefined
+      ? { isSelectedSlot: literalTrue(v.isSelectedSlot, `${path}.isSelectedSlot`) }
+      : {}),
     isTxTarget: bool(v.isTxTarget, `${path}.isTxTarget`),
     ...(v.display !== undefined ? { display: validateVfoDisplay(v.display, `${path}.display`) } : {}),
     ...(v.band !== undefined ? { band: validateTxAuxField(v.band, `${path}.band`, str) } : {}),
@@ -2554,7 +2563,19 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   //       definition its own receiver's active slot, and a model that says
   //       otherwise contradicts itself about which VFO the radio is on.
   const activeSlotOf = new Set<ReceiverId>();
+  const selectedSlotOf = new Set<ReceiverId>();
   vfos.forEach((vfo, i) => {
+    // MOR-5388: the selected-slot marker never grants authority and names one
+    // slotted row per receiver.
+    if (vfo.isSelectedSlot === true) {
+      if (vfo.slot.kind !== 'slotted' || vfo.isActiveSlot || vfo.isActive) {
+        invalid(`$.vfos[${i}].isSelectedSlot`, 'only on a slotted row that is not the active slot');
+      }
+      if (selectedSlotOf.has(vfo.receiver)) {
+        invalid(`$.vfos[${i}].isSelectedSlot`, `at most one selected-slot marker per receiver (${vfo.receiver})`);
+      }
+      selectedSlotOf.add(vfo.receiver);
+    }
     const matches = txTarget.status === 'known'
       && vfo.receiver === txTarget.receiver && slotEqual(vfo.slot, txTarget.slot);
     if (vfo.isTxTarget && !matches) {
@@ -2607,25 +2628,6 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   }
 
   const disabledReasons = v.disabledReasons.map((r, i) => validateDisabledReason(r, `$.disabledReasons[${i}]`));
-  // SAFETY, MOR-1296 — the fail-closed half of "no second permit", enforced
-  // structurally rather than left to the adapter. Break-in keys the
-  // transmitter, so a model that presents a structurally-available break-in
-  // fact while the model's ONE `txPermit` is anything other than 'allowed'
-  // must ALSO record that the affordance is disabled. Same shape as the
-  // `band` invariant above (MOR-1294): a producer cannot ship the permissive
-  // half of a TX-adjacent pair while silently dropping the restrictive half.
-  // MOR-4433 exception, exactly the adapter's (`deriveCwKeyerReasons`)
-  // narrow case via the shared `isSourcelessPermitUnknown`: a sourceless
-  // target (`txTarget` `unsupported` — the sourceless class: G7250 and
-  // the sourceless-Yaesu shape) has no source a wait could resolve, so
-  // the unknown permit FOR that reason does not disable break-in and
-  // no entry is required for it. Any other non-allowed permit —
-  // sourced-but-unobserved target, unconfigured bands, denied — still does.
-  if (cwKeyer !== undefined && cwKeyer.breakIn.availability.structural
-    && txPermit.status !== 'allowed' && !isSourcelessPermitUnknown(txTarget, txPermit)
-    && !disabledReasons.some((r) => r.field === 'cwKeyer.breakIn')) {
-    invalid('$.disabledReasons', "a 'cwKeyer.breakIn' entry whenever txPermit is not 'allowed' (fail-open otherwise)");
-  }
 
   return {
     topologyId: str(v.topologyId, '$.topologyId'),

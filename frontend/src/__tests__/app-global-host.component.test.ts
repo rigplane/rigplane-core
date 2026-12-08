@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { ManagedAppTxHarness, type ManagedAppTxServerSnapshot } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import { FakeDataChannel } from '../lib/transport/__tests__/support/fake-datachannel';
 
 let txHarness: ManagedAppTxHarness;
 
@@ -32,6 +33,7 @@ const h = vi.hoisted(() => ({
   provide: vi.fn(),
   registerBarrier: vi.fn(),
   bootstrap: vi.fn(),
+  disconnect: vi.fn(),
   resolveSkin: vi.fn(),
   loadSkin: vi.fn(),
 }));
@@ -108,7 +110,7 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', () => ({
   getManagedAppTxController: () => txHarness.controller,
 }));
 vi.mock('$lib/runtime/system-controller', () => ({
-  systemController: { registerPreDisconnectBarrier: h.registerBarrier },
+  systemController: { registerPreDisconnectBarrier: h.registerBarrier, disconnect: h.disconnect },
 }));
 vi.mock('$lib/stores/capabilities.svelte', () => ({ hasAnyScope: () => false }));
 vi.mock('$lib/stores/connection.svelte', async (importOriginal) => ({
@@ -165,7 +167,9 @@ function emitTx(next: ManagedAppTxServerSnapshot): void {
 function mountAt(component: typeof App | typeof AppGlobalHost) {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const instance = mount(component, { target });
+  // App carries an optional remote-teardown prop (MOR-4712 C1); both
+  // components mount prop-less here, so the empty props object is explicit.
+  const instance = mount(component, { target, props: {} });
   flushSync();
   return instance;
 }
@@ -192,6 +196,7 @@ const powerEl = () => document.querySelector<HTMLElement>('[data-testid="global-
   Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
   h.onMessage.mockReturnValue(h.offMessage);
   h.bootstrap.mockResolvedValue(vi.fn());
+  h.disconnect.mockResolvedValue(undefined);
   h.resolveSkin.mockImplementation(({ isMobile }: { isMobile: boolean }) => (isMobile ? 'mobile' : 'desktop-v2'));
   h.loadSkin.mockImplementation(async (skinId: string) => presentationStub(skinId));
   h.provide.mockReturnValue({ refreshAuthority: vi.fn(), release: vi.fn(), dispose: vi.fn() });
@@ -453,6 +458,53 @@ describe('AppGlobalHost — authoritative TX source', () => {
     unmount(instance);
   });
 
+  // MOR-5433 round 4: a FAILED release that still owes the release must
+  // keep the possible-TX lamp lit (the pre-feature behaviour for uncertain
+  // risk) until RX is verified — phase 'failed' with no intent must not
+  // darken it. Kill-mutation: let 'failed' + null intent read as no claim.
+  it('keeps the hollow lamp lit after a failed release that is still owed', () => {
+    txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
+    expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(true);
+    unmount(instance);
+  });
+
+  // MOR-5433: a readback that said TX and then expires while the key is
+  // still held keeps at least the hollow lamp — it must not fall back to
+  // dark. The never-confirmed initial wait (last observation still
+  // receive) stays dark as before, and verified RX turns the lamp off.
+  // Kill-mutation: let held + unknown + uncertain risk read as `keying`.
+  it('keeps at least the hollow lamp when a confirmed TX readback expires while held', () => {
+    const instance = mountAt(AppGlobalHost);
+    try {
+      // Never confirmed yet: the initial confirmation wait stays dark.
+      emitTx({ intent: 'ptt', observedPtt: 'off' });
+      expect(txEl()).toBeNull();
+      // Confirmed TX: the solid lamp.
+      emitTx({ intent: 'ptt', observedPtt: 'on' });
+      expect(txEl()?.getAttribute('data-tx')).toBe('on');
+      expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(false);
+      // Observation expires while the intent is still held: hollow, not dark.
+      emitTx({ intent: 'ptt', observedPtt: 'unknown' });
+      expect(txEl()?.getAttribute('data-tx')).toBe('uncertain');
+      expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(true);
+      // Verified RX: the lamp is off.
+      emitTx({ intent: 'rx', observedPtt: 'off' });
+      expect(txEl()).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  it('keeps the solid lamp while a failed release is still owed and the readback says TX', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const instance = mountAt(AppGlobalHost);
+    expect(txEl()?.getAttribute('data-tx')).toBe('on');
+    expect(txEl()?.querySelector('.global-tx-lamp')?.classList.contains('hollow')).toBe(false);
+    unmount(instance);
+  });
+
   // MOR-2671: the confirmed lamp stays filled and named by its text alone.
   it('draws the confirmed TX lamp filled, with no unconfirmed accessible name', () => {
     txHarness.emitServerSnapshot({ observedPtt: 'on' });
@@ -495,6 +547,78 @@ describe('App composition — one host above the presentation boundary', () => {
     expect(h.onMessage).toHaveBeenCalledTimes(1);
 
     unmount(instance);
+  });
+
+  it('awaits delayed App bootstrap cleanup before completing remote teardown', async () => {
+    let finishBootstrap!: (cleanup: () => Promise<void>) => void;
+    let finishCleanup!: () => void;
+    const cleanup = vi.fn(() => new Promise<void>((resolve) => { finishCleanup = resolve; }));
+    h.bootstrap.mockReturnValueOnce(new Promise((resolve) => { finishBootstrap = resolve; }));
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    let teardown: Promise<void> | undefined;
+    const instance = mount(App, { target, props: { onRemoteTeardown: (finished: Promise<void>) => { teardown = finished; } } });
+    flushSync();
+    await unmount(instance);
+    expect(teardown).toBeDefined();
+    expect(h.disconnect).not.toHaveBeenCalled();
+    finishBootstrap(cleanup);
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledOnce());
+    expect(h.disconnect).not.toHaveBeenCalled();
+    finishCleanup();
+    await teardown;
+    expect(h.disconnect).toHaveBeenCalledExactlyOnceWith({ automatic: true });
+  });
+
+  it('waits for actual App teardown before booting the replacement link', async () => {
+    vi.doMock('../../component-kits.config', () => ({ default: {} }));
+    vi.doMock('../component-kits/activation', () => ({ activateComponentKits: vi.fn() }));
+    const { bootRemote } = await import('../boot');
+    const { currentBundle } = await import('../lib/transport/transport-bundle');
+    const { controllerClient } = await import('../lib/transport/controller-client');
+    const loseController = vi.spyOn(controllerClient, 'lose');
+    const link = () => {
+      const api = new FakeDataChannel('api');
+      const channels = new Map<string, FakeDataChannel>();
+      return { api, channels, createChannel(label: string) {
+        const channel = new FakeDataChannel(label);
+        vi.spyOn(channel, 'close');
+        channels.set(label, channel);
+        return channel;
+      } };
+    };
+    let releaseCleanup!: () => void;
+    const cleanup = vi.fn(() => new Promise<void>((resolve) => { releaseCleanup = resolve; }));
+    h.bootstrap.mockResolvedValueOnce(cleanup).mockResolvedValue(vi.fn());
+    const target = document.createElement('div');
+    target.id = 'app';
+    document.body.appendChild(target);
+    const first = link();
+    const old = bootRemote(first, { onLinkLost: vi.fn() });
+    await vi.waitFor(() => expect(h.bootstrap).toHaveBeenCalledTimes(1));
+    await settle();
+    const lateClose = first.api.onclose;
+    const second = link();
+    const next = bootRemote(second, { onLinkLost: vi.fn() });
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledOnce());
+    expect(h.disconnect).not.toHaveBeenCalled();
+    expect(h.bootstrap).toHaveBeenCalledTimes(1);
+    releaseCleanup();
+    await vi.waitFor(() => expect(h.bootstrap).toHaveBeenCalledTimes(2));
+    expect(h.disconnect).toHaveBeenCalledExactlyOnceWith({ automatic: true });
+    const audio = currentBundle().openChannel('audio');
+    audio.open('', { protocols: ['rigplane-controller-v1.' + 'a'.repeat(64)], role: 'primary' });
+    const losses = loseController.mock.calls.length;
+    lateClose?.(new Event('close'));
+    old.shutdown();
+    expect(loseController).toHaveBeenCalledTimes(losses);
+    expect(second.channels.get('audio')?.close).not.toHaveBeenCalled();
+    expect(second.channels.get('audio-text')?.close).not.toHaveBeenCalled();
+    next.shutdown();
+    await vi.waitFor(() => expect(h.disconnect).toHaveBeenCalledTimes(2));
+    loseController.mockRestore();
+    vi.doUnmock('../../component-kits.config');
+    vi.doUnmock('../component-kits/activation');
   });
 
   it('survives repeated presentation replacement without remount or resubscription', async () => {

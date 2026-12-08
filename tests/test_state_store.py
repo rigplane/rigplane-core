@@ -161,7 +161,9 @@ def test_noop_observations_do_not_advance_state_revision() -> None:
     assert store.snapshot().observation_seq == 2
 
 
-def test_relative_vfo_bootstrap_is_atomic_then_live_leaves_patch_immediately() -> None:
+def test_relative_vfo_bootstrap_needs_the_selected_pair_then_leaves_patch_immediately() -> (
+    None
+):
     clock = FreshnessClock(start=100.0)
     store = StateStore(freshness_clock=clock)
     store.configure_relative_vfo_retention(
@@ -171,11 +173,19 @@ def test_relative_vfo_bootstrap_is_atomic_then_live_leaves_patch_immediately() -
     )
     base = _relative_vfo_observations(at=100.0)
 
-    for observation in base[:5]:
-        store.apply_relative_vfo_observations((observation,), generation=7)
-        assert store.snapshot().fields == ()
+    store.apply_relative_vfo_observations(base[:1], generation=7)
+    assert store.snapshot().fields == ()
 
-    store.apply_relative_vfo_observations(base[5:], generation=7)
+    # MOR-5463: the selected pair is published without the unselected one.
+    store.apply_relative_vfo_observations(base[1:2], generation=7)
+    selected_only = store.snapshot()
+    assert selected_only.field("receiver.0.active.freq_mode.freq_hz").value == (
+        14_284_000
+    )
+    assert selected_only.field("receiver.0.active.freq_mode.mode").value == "USB"
+    assert {field.path.slot for field in selected_only.fields} == {VfoSlot.ACTIVE}
+
+    store.apply_relative_vfo_observations(base[2:], generation=7)
     committed = store.snapshot()
     assert committed.field("receiver.0.active.freq_mode.freq_hz").value == 14_284_000
     assert (
@@ -204,7 +214,7 @@ def test_relative_vfo_bootstrap_is_atomic_then_live_leaves_patch_immediately() -
     assert selected.source == knob_source
     assert patched.field("receiver.0.active.freq_mode.mode").value == "USB"
     assert patched.field("receiver.0.unselected.freq_mode.freq_hz").value == 14_075_000
-    assert _relative_vfo_deadline(store) == pytest.approx(131.6)
+    assert _relative_vfo_deadline(store) == pytest.approx(131.2)
 
     live_mode = (
         _observation(
@@ -232,7 +242,9 @@ def test_relative_vfo_bootstrap_is_atomic_then_live_leaves_patch_immediately() -
     assert patched.field("receiver.0.active.freq_mode.mode").value == "LSB"
     assert patched.field("receiver.0.active.freq_mode.filter_num").value == 2
     assert patched.field("receiver.0.active.freq_mode.data_mode").value == 1
-    assert _relative_vfo_deadline(store) == pytest.approx(131.6)
+    # The selected pair refreshed, which extends the leaves read since the
+    # previous refresh.
+    assert _relative_vfo_deadline(store) == pytest.approx(132.1)
 
 
 @pytest.mark.parametrize("active_slot", ["A", "B"])
@@ -684,12 +696,13 @@ def test_explicit_binding_readback_uses_same_retention_and_alias_semantics() -> 
             assert alias.max_age is not None
 
 
-def test_relative_vfo_mandatory_bootstrap_is_atomic_in_every_arrival_order() -> None:
+def test_relative_vfo_selected_pair_bootstrap_in_every_arrival_order() -> None:
     mandatory = tuple(
         item
         for item in _relative_vfo_observations(at=10.0)
         if item.path.name in {"freq_hz", "mode"}
     )
+    selected = {item.path for item in mandatory if item.path.slot is VfoSlot.ACTIVE}
     for order in permutations(mandatory):
         store = StateStore()
         store.configure_relative_vfo_retention(
@@ -697,13 +710,14 @@ def test_relative_vfo_mandatory_bootstrap_is_atomic_in_every_arrival_order() -> 
             max_age=20.0,
             coherence_window=5.0,
         )
-        for item in order[:-1]:
+        applied: set[FieldPath] = set()
+        for item in order:
             store.apply_relative_vfo_observations((item,), generation=1)
-            assert store.snapshot().fields == ()
-        store.apply_relative_vfo_observations(order[-1:], generation=1)
-        assert {field.path for field in store.snapshot().fields} == {
-            item.path for item in mandatory
-        }
+            applied.add(item.path)
+            published = {field.path for field in store.snapshot().fields}
+            # Nothing before the selected pair; with it, everything read.
+            assert published == (applied if selected <= applied else set())
+        assert published == {item.path for item in mandatory}
 
 
 def test_relative_vfo_complete_refresh_extends_one_common_expiry() -> None:
@@ -736,6 +750,39 @@ def test_relative_vfo_complete_refresh_extends_one_common_expiry() -> None:
     assert store.mark_stale_due().freshness == ()
     assert all(
         field.freshness is FreshnessState.FRESH for field in store.snapshot().fields
+    )
+
+
+def test_relative_vfo_unselected_leaves_not_reread_age_out_alone() -> None:
+    """MOR-5463: a selected-pair refresh does not keep a silent unselected
+    read alive."""
+    clock = FreshnessClock(start=10.0)
+    store = StateStore(freshness_clock=clock)
+    store.configure_relative_vfo_retention(
+        generation=1,
+        max_age=20.0,
+        coherence_window=5.0,
+    )
+    store.apply_relative_vfo_observations(
+        _relative_vfo_observations(at=10.0), generation=1
+    )
+    store.apply_relative_vfo_observations(
+        tuple(
+            item
+            for item in _relative_vfo_observations(at=25.0)
+            if item.path.slot is VfoSlot.ACTIVE
+        ),
+        generation=1,
+    )
+
+    delta = store.mark_stale_due(now=30.3)
+    assert {transition.path for transition in delta.freshness} == {
+        FieldPath.unselected("0", "freq_mode", name)
+        for name in ("freq_hz", "mode", "filter_num", "data_mode")
+    }
+    assert (
+        store.snapshot().field(FieldPath.active("0", "freq_mode", "freq_hz")).freshness
+        is FreshnessState.FRESH
     )
 
 

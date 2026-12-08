@@ -52,8 +52,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import json
+import sys
+from pathlib import Path
 from collections.abc import AsyncIterator
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,8 +70,16 @@ from rigplane.commands import (
     _level_bcd_decode,
     _level_bcd_encode,
     build_civ_frame,
+    parse_civ_frame,
 )
 from rigplane.core import serial_open
+from rigplane.core.exceptions import CommandError
+from rigplane.core.radio_state import RadioState
+from rigplane.core.state_store import StateStore
+from rigplane.profiles import get_radio_profile
+from rigplane.runtime._civ_rx import CivRuntime
+from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
+from rigplane.runtime.callable_support import _absolute_vfo_frequency_readback
 from rigplane.core.types import bcd_decode, bcd_encode
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -137,9 +150,52 @@ class _G7250OperatorFake(CivSerialFake):
             400  # write 400+10*round(N*80/255), read round(255*(x-400)/800)
         )
         self._mic_native = 0  # write floor(N*30/255), read floor(x*255/30)
+        # Absolute A/B frequencies the bare `25 00` / `25 01` GETs answer; None
+        # leaves them to the shared fake (every test but the A/B read path).
+        self._slot_hz: tuple[int, int] | None = None
+        # The slot `07 00` / `07 01` selected (0 = A, 1 = B). With `_slot_hz`
+        # set, `03` answers that slot and `25 0x` + BCD writes slot x only.
+        self._selected = 0
+        # Called after a `25 0x` + BCD write is applied (another client's
+        # select landing between a write and its `03` readback).
+        self._after_slot_write: Any = None
+        self._after_select: Any = None
+        self._after_frequency_read: Any = None
 
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
+            if (
+                parsed.command == 0x07
+                and parsed.sub is None
+                and len(parsed.data) == 1
+                and parsed.data[0] in (0, 1)
+            ):
+                self._selected = parsed.data[0]
+                if self._slot_hz is not None:
+                    self.frequency_hz = self._slot_hz[self._selected]
+                if self._after_select is not None:
+                    self._after_select()
+                return self._ack()
+            if (
+                parsed.command == 0x03
+                and not parsed.data
+                and self._after_frequency_read is not None
+            ):
+                self._after_frequency_read()
+            if (
+                parsed.command == 0x25
+                and parsed.sub is None
+                and len(parsed.data) == 6
+                and parsed.data[0] in (0, 1)
+                and self._slot_hz is not None
+            ):
+                slots = list(self._slot_hz)
+                slots[parsed.data[0]] = bcd_decode(parsed.data[1:])
+                self._slot_hz = (slots[0], slots[1])
+                self.frequency_hz = slots[self._selected]
+                if self._after_slot_write is not None:
+                    self._after_slot_write()
+                return self._ack()
             if parsed.command == 0x11:
                 if parsed.data:
                     self._att = bytes(parsed.data)
@@ -183,6 +239,19 @@ class _G7250OperatorFake(CivSerialFake):
                     sub=parsed.sub,
                     data=data,
                 )
+            if (
+                parsed.command == 0x25
+                and parsed.sub is None
+                and len(parsed.data) == 1
+                and parsed.data[0] in (0, 1)
+                and self._slot_hz is not None
+            ):
+                return build_civ_frame(
+                    CONTROLLER_ADDR,
+                    self._civ_addr,
+                    0x25,
+                    data=bytes(parsed.data) + bcd_encode(self._slot_hz[parsed.data[0]]),
+                )
             # Frequency SET the profile now uses: `25 00` + 5 BCD bytes
             # stores the frequency (the radio applies it and answers FB,
             # like the real radio on serial — reference Table 1-1 — and
@@ -206,13 +275,28 @@ class _G7250OperatorFake(CivSerialFake):
 @contextlib.asynccontextmanager
 async def _station(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    lan: bool = False,
 ) -> AsyncIterator[
     tuple[WebServer, Any, _G7250OperatorFake, list[Any], asyncio.Event, RadioPoller]
 ]:
     """The band-4m harness over a G7250: real server socket, real radio on
     the register fake, real poller consumer. Yields the poller as well so
-    tests can dispatch the production post-write readback drain."""
+    tests can dispatch the production post-write readback drain.
+
+    The wire fake is transport-shaped only in that it speaks serial CI-V;
+    ``lan=True`` declares the radio's backend LAN for the cases whose
+    semantics are LAN-only (MOR-5463: absolute 0x25 A/B addressing exists
+    only over LAN; over USB serial the same frames are
+    selected/unselected, which the default serial station exercises).
+    """
     fake = _G7250OperatorFake()
+    if lan:
+        from rigplane.backends.ic705.serial import XieguSerialRadio
+
+        monkeypatch.setattr(
+            XieguSerialRadio, "backend_id", property(lambda self: "rigplane")
+        )
 
     async def opener(*, url: str, baudrate: int, **kw: Any) -> Any:
         return await fake.opener(url=url, baudrate=baudrate, **kw)
@@ -314,6 +398,25 @@ def _single_set(fake: CivSerialFake, command: int, sub: int | None) -> Any:
         f"got {len(writes)}: {[(f.command, f.sub, bytes(f.data)) for f in fake.commands]}"
     )
     return writes[0]
+
+
+async def _run(
+    web: WebServer,
+    entries: list[Any],
+    executed: asyncio.Event,
+    name: str,
+    params: dict[str, Any],
+) -> None:
+    """Submit one command over HTTP and wait until the consumer executed it."""
+    count = len(entries)
+    executed.clear()
+    status, result = await _request(web, "http", name, params)
+    assert status == 200, result
+    assert result["ok"] is True, result
+    async with asyncio.timeout(5.0):
+        while len(entries) == count:
+            await executed.wait()
+            executed.clear()
 
 
 @pytest.mark.asyncio
@@ -585,15 +688,22 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
     assertion and the no-``05`` assertion below both fail there, while
     the served readback alone would stay green.
     """
-    async with _station(monkeypatch) as (web, _radio, fake, entries, executed, poller):
+    async with _station(monkeypatch, lan=True) as (
+        web,
+        _radio,
+        fake,
+        entries,
+        executed,
+        poller,
+    ):
         host, port = _addr(web)
-        status, result = await _request(
-            web, "http", "set_freq", {"freq": 7_280_000, "receiver": 0}
+        # MOR-5291: the frequency write goes to the selected slot, which is
+        # known only from an acknowledged select (the connect policy's `07 00`).
+        await _run(web, entries, executed, "set_vfo", {"vfo": "A"})
+        await _run(
+            web, entries, executed, "set_freq", {"freq": 7_280_000, "receiver": 0}
         )
-        assert status == 200, result
-        assert result["ok"] is True
-        await asyncio.wait_for(executed.wait(), 5)
-        assert len(entries) == 1
+        assert len(entries) == 2
 
         # FE FE A0 E0 25 00 00 00 28 07 00 FD on the wire. 0x25 carries no
         # sub-command byte, so the frame parses with sub None and the 00
@@ -608,3 +718,511 @@ async def test_set_freq_writes_25_00_to_a0_and_serves_readback(
         await poller._send_query()
         state = await _wait_served(host, port, ("main", "freqHz"), 7_280_000)
         assert state["main"]["freqHz"] == 7_280_000
+
+
+# MOR-5291 read path: 03 is the selected frequency, 25 00/01 are the absolute
+# A/B frequencies. Nothing here names a selected slot.
+_ACTIVE = FieldPath.active("0", "freq_mode", "freq_hz")
+_A, _B = (FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz") for slot in ("A", "B"))
+
+
+def test_decoder_keeps_absolute_slot_frequencies_apart_from_the_selected_one():
+    host = SimpleNamespace(
+        _profile=get_radio_profile("G7250"),
+        _state_store=StateStore(),
+        _radio_state=RadioState(),
+        _radio_addr=_CIV_ADDR,
+        # MOR-5463: this decoder case is the LAN (absolute A/B) link.
+        backend_id="rigplane",
+    )
+    runtime = CivRuntime(host)
+    for command, data, path, value in (
+        (0x03, bcd_encode(7_100_000), _ACTIVE, 7_100_000),
+        (0x25, b"\x00" + bcd_encode(7_100_000), _A, 7_100_000),
+        (0x25, b"\x01" + bcd_encode(14_200_000), _B, 14_200_000),
+    ):
+        frame = parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, _CIV_ADDR, command, data=data)
+        )
+        (observed,) = runtime._observations_from_frame(frame)
+        assert (observed.path, observed.value) == (path, value)
+
+
+@pytest.mark.parametrize("model", ["G7250", "IC-705", "IC-7300", "IC-7610", "FT-991A"])
+def test_absolute_slot_queries_are_profile_data(model):
+    profile = get_radio_profile(model)
+    assert _absolute_vfo_frequency_readback(profile) is (model == "G7250")
+    if model == "G7250":
+        profile = replace(profile, model="unrelated name")
+        assert _absolute_vfo_frequency_readback(profile)
+    if model not in {"G7250", "IC-705", "IC-7300"}:
+        return
+    resolve = acquisition_query_resolver_for_profile(profile)
+    current = resolve(_ACTIVE)
+    assert current is not None
+    assert current.command == (0x03 if model == "G7250" else 0x25)
+    for path, selector in ((_A, 0), (_B, 1)):
+        query = resolve(path)
+        if model == "G7250":
+            assert query is not None
+            assert (query.command, query.data) == (0x25, bytes([selector]))
+        else:
+            assert query is None
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_golden_generator() -> Any:
+    path = _REPO_ROOT / "scripts" / "gen_state_wire_goldens.py"
+    spec = importlib.util.spec_from_file_location("gen_state_wire_goldens", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "Distinct",
+        "Equal",
+        "OnlyA",
+        "OnlyB",
+        "ConfirmedA",
+        "ConfirmedB",
+        "ConfirmedEqualB",
+        "ConfirmedMismatch",
+        "ConfirmedNoSlots",
+        "ConfirmedOnlyA",
+    ],
+)
+def test_replayed_03_and_25_replies_publish_the_golden_slot_leaves(case: str) -> None:
+    """The producer side of the frontend rows test.
+
+    ``semantic-scope-projection.component.test.ts`` renders the committed
+    ``connectedLanAbsolute{Distinct,Equal}`` documents. This replays the same
+    03 and 25 00/01 replies through the radio's real CI-V receive handler and
+    the real public-state builder, and requires the leaves the frontend
+    renders to be exactly what that path publishes: 03 stays the selected
+    frequency, A and B are separate leaves, and no slot is named.
+    """
+    generator = _load_golden_generator()
+    confirmed: str | None = None
+    if case in generator._G7250_CONFIRMED_CASES:
+        (slot_a, slot_b), confirmed = generator._G7250_CONFIRMED_CASES[case]
+    else:
+        slot_a, slot_b = generator._G7250_SLOT_CASES[case]
+    replayed = generator._build_connected_g7250_scenario((slot_a, slot_b), confirmed)
+    committed = json.loads(generator.GOLDEN_PATH.read_text(encoding="utf-8"))["G7250"]
+    for ours, theirs in (
+        (replayed["connected"], committed[f"connectedLanAbsolute{case}"]),
+        (replayed["polled"], committed[f"connectedLanAbsolute{case}Polled"]),
+    ):
+        main = ours["data"]["main"]
+        # Whole-document equality is the generator's own pin (it freezes clocks
+        # this replay does not); the leaves the frontend renders must agree.
+        for leaf in ("freqHz", "mode", "filter", "filterWidth", "activeSlot"):
+            assert main[leaf] == theirs["data"]["main"][leaf], leaf
+        for slot in ("vfoA", "vfoB"):
+            assert main[slot]["freqHz"] == theirs["data"]["main"][slot]["freqHz"]
+        assert main["freqHz"] == generator._CONNECTED_G7250_FREQ_HZ
+        assert (main["vfoA"]["freqHz"], main["vfoB"]["freqHz"]) == (slot_a, slot_b)
+        status = ours["data"]["fieldStatus"]
+        for slot, hz in (("vfoA", slot_a), ("vfoB", slot_b)):
+            observed = status.get(f"main.{slot}.freqHz", {}).get("observed", False)
+            assert observed is (hz is not None), slot
+        # MOR-5388: only an acknowledged select publishes the slot letter.
+        assert main["activeSlot"] == confirmed
+        observed_slot = status.get("main.activeSlot", {}).get("observed", False)
+        assert observed_slot is (confirmed is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["distinct", "equal"])
+async def test_absolute_slot_frequencies_are_served_beside_the_selected_one(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Production polling, the real server socket and ``/api/v1/state``.
+
+    Only the radio is faked. 03 answers the selected frequency; the bare
+    ``25 00`` / ``25 01`` GETs answer A and B. "Distinct" puts B on the 03
+    frequency, the match that must not be read as "B is selected"; "equal"
+    puts both slots on it.
+    """
+    async with _station(monkeypatch, lan=True) as (
+        web,
+        _radio,
+        fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        selected = fake.frequency_hz
+        a, b = (7_100_000, selected) if case == "distinct" else (selected, selected)
+        fake._slot_hz = (a, b)
+        # The profile's cadence enqueues the due polls (03, 25 00, 25 01); one
+        # production dispatch pass sends them.
+        web._state_freshness_service.tick(now=asyncio.get_running_loop().time())
+        await poller._send_query()
+        state = await _wait_served(host, port, ("main", "vfoB", "freqHz"), b)
+        main = state["main"]
+        assert main["freqHz"] == selected
+        assert main["vfoA"]["freqHz"] == a
+        assert main["vfoB"]["freqHz"] == b
+        assert main["activeSlot"] is None
+        assert state["main"].get("unselectedVfo", {}).get("freqHz") is None
+        assert not any(
+            frame.command == 0x25 and len(frame.data) == 6 for frame in fake.commands
+        )
+
+
+# MOR-5291 write path: 25 00 / 25 01 + BCD write VFO A / B on this radio, not
+# the selected / unselected VFO. A frequency write must land on the slot that
+# is selected, or the operator tunes the other VFO while 03 does not move.
+_SLOT_A_HZ, _SLOT_B_HZ = 7_100_000, 14_200_000
+
+
+def _frequency_writes(fake: CivSerialFake) -> list[bytes]:
+    return [
+        bytes(frame.data)
+        for frame in fake.commands
+        if frame.command == 0x25 and len(frame.data) == 6
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slot", ["A", "B"])
+async def test_set_freq_writes_the_selected_slot_through_the_local_api(
+    monkeypatch: pytest.MonkeyPatch, slot: str
+) -> None:
+    """Select a slot, tune: the selected slot moves, 03 serves it, the other
+    slot keeps its frequency.
+
+    On main before this fix the write was always ``25 00``: with B selected
+    it moved VFO A, and the served frequency (03, VFO B) stayed where it was.
+    """
+    async with _station(monkeypatch, lan=True) as (
+        web,
+        _radio,
+        fake,
+        entries,
+        executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        await _run(web, entries, executed, "set_vfo", {"vfo": slot})
+        assert fake._selected == "AB".index(slot)
+
+        target = 7_123_000 if slot == "A" else 14_234_000
+        await _run(web, entries, executed, "set_freq", {"freq": target, "receiver": 0})
+
+        selector = "AB".index(slot)
+        assert _frequency_writes(fake) == [bytes([selector]) + bcd_encode(target)]
+        expected = [_SLOT_A_HZ, _SLOT_B_HZ]
+        expected[selector] = target
+        assert fake._slot_hz == tuple(expected)
+
+        await poller._send_query()
+        state = await _wait_served(host, port, ("main", "freqHz"), target)
+        assert state["main"]["freqHz"] == target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selected", "slots", "writes"),
+    [
+        # 03 names the slot holding it: one write to that slot.
+        ("B", (_SLOT_A_HZ, _SLOT_B_HZ), [(1, 14_234_000)]),
+        ("A", (_SLOT_A_HZ, _SLOT_B_HZ), [(0, 14_234_000)]),
+        # Both slots hold the selected frequency: A is tried, 03 does not move,
+        # so A is restored and B is written.
+        (
+            "B",
+            (_SLOT_B_HZ, _SLOT_B_HZ),
+            [(0, 14_234_000), (0, _SLOT_B_HZ), (1, 14_234_000)],
+        ),
+        ("A", (_SLOT_B_HZ, _SLOT_B_HZ), [(0, 14_234_000)]),
+    ],
+)
+async def test_set_freq_without_an_acknowledged_select_asks_the_radio(
+    monkeypatch: pytest.MonkeyPatch,
+    selected: str,
+    slots: tuple[int, int],
+    writes: list[tuple[int, int]],
+) -> None:
+    """No select in this CI-V generation (a CLI ``freq`` call, a library user):
+    the radio's own 03 / 25 00 / 25 01 answers decide the slot, and only the
+    selected slot ends up changed."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = slots
+        fake._selected = "AB".index(selected)
+        fake.frequency_hz = slots[fake._selected]
+        await radio.set_freq(14_234_000)
+        assert _frequency_writes(fake) == [
+            bytes([selector]) + bcd_encode(hz) for selector, hz in writes
+        ]
+        expected = list(slots)
+        expected[fake._selected] = 14_234_000
+        assert fake._slot_hz == tuple(expected)
+        assert fake.frequency_hz == 14_234_000
+
+
+@pytest.mark.asyncio
+async def test_set_freq_fails_visibly_when_the_radio_selection_moved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The radio's selection moved without us (e.g. the front panel): the
+    readback of 03 contradicts the write and the error says so; the next
+    write asks the radio again and lands on the slot now selected."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        await radio.set_vfo_slot("A")
+        fake._selected = 1
+        fake.frequency_hz = _SLOT_B_HZ
+        with pytest.raises(CommandError, match="selection changed"):
+            await radio.set_freq(7_123_000)
+        assert _frequency_writes(fake) == [b"\x00" + bcd_encode(7_123_000)]
+        await radio.set_freq(14_234_000)
+        assert _frequency_writes(fake)[-1] == b"\x01" + bcd_encode(14_234_000)
+        assert fake._slot_hz == (7_123_000, 14_234_000)
+
+
+@pytest.mark.asyncio
+async def test_set_freq_never_overwrites_a_selection_made_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another client selects B between our write to A and its 03 readback,
+    and B already holds the requested frequency, so 03 agrees. The newer
+    acknowledged B must survive: the next tune goes to B."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_A_HZ, 7_123_000)
+        await radio.set_vfo_slot("A")
+
+        def other_client_selects_b() -> None:
+            fake._after_slot_write = None
+            with radio._vfo_selection_change():
+                fake._selected = 1
+                fake.frequency_hz = fake._slot_hz[1]
+                radio._absolute_vfo_slot = "B"
+
+        fake._after_slot_write = other_client_selects_b
+        await radio.set_freq(7_123_000)
+        assert radio._absolute_vfo_slot == "B"
+        await radio.set_freq(7_124_000)
+        assert _frequency_writes(fake)[-1] == b"\x01" + bcd_encode(7_124_000)
+        assert fake.frequency_hz == 7_124_000
+
+
+@pytest.mark.asyncio
+async def test_set_freq_does_not_trust_a_cached_frequency_when_03_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A remembered A, the radio switched to B, and the request is A's current
+    frequency: if the 03 readback is lost, a cached 03 would match and report
+    success while the selected B never moved. The command must fail."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        await radio.set_vfo_slot("A")
+        assert await radio.get_freq(bypass_cache=True) == _SLOT_A_HZ
+        fake._selected = 1
+        fake.frequency_hz = _SLOT_B_HZ
+        fake.lose_next_answer(0x03)
+        with pytest.raises(Exception) as failure:
+            await radio.set_freq(_SLOT_A_HZ)
+        assert not isinstance(failure.value, AssertionError)
+        assert radio._absolute_vfo_slot is None
+        await radio.set_freq(14_234_000)
+        assert _frequency_writes(fake)[-1] == b"\x01" + bcd_encode(14_234_000)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_probe_restores_vfo_a(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both slots on the selected frequency with B selected: the probe write
+    to A is followed by a lost 03. The command fails and A is restored."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_B_HZ, _SLOT_B_HZ)
+        fake._selected = 1
+        fake.frequency_hz = _SLOT_B_HZ
+
+        def lose_the_probe_readback() -> None:
+            fake._after_slot_write = None
+            fake.lose_next_answer(0x03)
+
+        fake._after_slot_write = lose_the_probe_readback
+        with pytest.raises(Exception) as failure:
+            await radio.set_freq(14_234_000)
+        assert not isinstance(failure.value, AssertionError)
+        assert _frequency_writes(fake) == [
+            b"\x00" + bcd_encode(14_234_000),
+            b"\x00" + bcd_encode(_SLOT_B_HZ),
+        ]
+        assert fake._slot_hz == (_SLOT_B_HZ, _SLOT_B_HZ)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tunes_do_not_undo_each_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two clients tune at once while both slots hold the selected frequency
+    and no slot is known: the later tune survives on the selected VFO A and
+    VFO B is never touched."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_B_HZ, _SLOT_B_HZ)
+        fake.frequency_hz = _SLOT_B_HZ
+        results = await asyncio.gather(
+            radio.set_freq(14_234_000),
+            radio.set_freq(14_235_000),
+            return_exceptions=True,
+        )
+        assert results == [None, None]
+        assert fake._slot_hz == (14_235_000, _SLOT_B_HZ)
+        assert fake.frequency_hz == 14_235_000
+        assert not any(write[:1] == b"\x01" for write in _frequency_writes(fake))
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_restoration_still_restores_vfo_a(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B selected, both slots equal: the probe shows A is not selected, and the
+    request is cancelled just as VFO A's restoration starts, before its frame
+    is sent. A still goes back to its frequency and B is not written."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_B_HZ, _SLOT_B_HZ)
+        fake._selected = 1
+        fake.frequency_hz = _SLOT_B_HZ
+        write = radio._write_absolute_slot_frequency
+        calls: list[tuple[str, int]] = []
+        task: asyncio.Task[None]
+
+        async def cancel_at_the_restoration(slot: str, freq_hz: int) -> None:
+            calls.append((slot, freq_hz))
+            if len(calls) == 2:
+                task.cancel()
+            await write(slot, freq_hz)
+
+        monkeypatch.setattr(
+            radio, "_write_absolute_slot_frequency", cancel_at_the_restoration
+        )
+        task = asyncio.create_task(radio.set_freq(14_234_000))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert calls == [("A", 14_234_000), ("A", _SLOT_B_HZ)]
+        assert fake._slot_hz == (_SLOT_B_HZ, _SLOT_B_HZ)
+        assert not any(write[:1] == b"\x01" for write in _frequency_writes(fake))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["select", "write"])
+async def test_a_slot_settled_across_a_new_civ_generation_is_not_remembered(
+    monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """The radio answers, then a new CI-V generation starts (and forgets the
+    selection) before the caller resumes: the old generation's select ACK or
+    verified write must not bring its slot back."""
+    async with _station(monkeypatch, lan=True) as (_web, radio, fake, *_rest):
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        fake.frequency_hz = _SLOT_A_HZ
+
+        def new_generation() -> None:
+            radio._civ_epoch += 1
+            radio._forget_selection()
+
+        if step == "select":
+            expect = radio._send_civ_expect
+
+            async def answered_then_retired(*args: Any, **kwargs: Any) -> Any:
+                response = await expect(*args, **kwargs)
+                new_generation()
+                return response
+
+            monkeypatch.setattr(radio, "_send_civ_expect", answered_then_retired)
+            await radio.set_vfo_slot("A")
+        else:
+            read = radio._read_selected_frequency
+            reads = 0
+
+            async def verified_then_retired() -> int:
+                nonlocal reads
+                reads += 1
+                observed = await read()
+                if _frequency_writes(fake):
+                    new_generation()
+                return observed
+
+            monkeypatch.setattr(
+                radio, "_read_selected_frequency", verified_then_retired
+            )
+            await radio.set_freq(7_123_000)
+            assert fake._slot_hz == (7_123_000, _SLOT_B_HZ)
+        assert radio._absolute_vfo_slot is None
+
+
+@pytest.mark.asyncio
+async def test_the_selected_slot_is_published_from_the_radios_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-5388 producer through the real command API: ``set_vfo`` publishes
+    ``main.activeSlot`` from the radio's ACK, and the served leaves the
+    frontend reads are those of the committed ``connectedLanAbsoluteConfirmedB``
+    document; a verified ``set_freq`` publishes the slot's new frequency with
+    it; a write whose readback contradicts it withdraws the slot."""
+    generator = _load_golden_generator()
+    (slot_a, slot_b), confirmed = generator._G7250_CONFIRMED_CASES["ConfirmedB"]
+    golden = json.loads(generator.GOLDEN_PATH.read_text(encoding="utf-8"))["G7250"][
+        "connectedLanAbsoluteConfirmedB"
+    ]["data"]
+    async with _station(monkeypatch, lan=True) as (
+        web,
+        _radio,
+        fake,
+        entries,
+        executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        fake._slot_hz = (slot_a, slot_b)
+        fake.frequency_hz = slot_a
+        # The profile's due polls (03, 25 00, 25 01) first, as on a live
+        # connection, then the select through the command API.
+        web._state_freshness_service.tick(now=asyncio.get_running_loop().time())
+        await poller._send_query()
+        await _wait_served(host, port, ("main", "vfoB", "freqHz"), slot_b)
+        await _run(web, entries, executed, "set_vfo", {"vfo": confirmed})
+        # The next scheduled poll of the selected frequency (03).
+        web._state_freshness_service.tick(now=asyncio.get_running_loop().time() + 60)
+        await poller._send_query()
+        state = await _wait_served(host, port, ("main", "freqHz"), slot_b)
+        for leaf in ("freqHz", "activeSlot"):
+            assert state["main"][leaf] == golden["main"][leaf], leaf
+        for slot in ("vfoA", "vfoB"):
+            assert state["main"][slot]["freqHz"] == golden["main"][slot]["freqHz"]
+        for path in ("main.activeSlot", "main.vfoA.freqHz", "main.vfoB.freqHz"):
+            assert state["fieldStatus"][path]["observed"] is True, path
+            assert golden["fieldStatus"][path]["observed"] is True, path
+
+        await _run(
+            web, entries, executed, "set_freq", {"freq": 1_826_000, "receiver": 0}
+        )
+        state = await _http_state(host, port)
+        assert state["main"]["activeSlot"] == "B"
+        assert state["main"]["vfoB"]["freqHz"] == 1_826_000
+        assert state["fieldStatus"]["main.vfoB.freqHz"]["observed"] is True
+
+        # The radio's selection moved behind our back: the next write fails and
+        # the served slot letter is withdrawn.
+        fake._selected = 0
+        fake.frequency_hz = slot_a
+        status, result = await _request(
+            web, "http", "set_freq", {"freq": 1_827_000, "receiver": 0}
+        )
+        assert status == 500, result
+        assert "selection changed" in result["message"]
+        state = await _http_state(host, port)
+        assert (
+            state["fieldStatus"].get("main.activeSlot", {}).get("observed") is not True
+        )

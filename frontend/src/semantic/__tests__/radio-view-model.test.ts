@@ -629,3 +629,38 @@ describe('MOR-2374 strict filter contract', () => {
     expect(() => validateRadioViewModel({ ...v, modeFilter: { ...v.modeFilter, activeFilterConfiguration } })).toThrow(TypeError);
   });
 });
+
+describe('selected-slot marker (MOR-5388)', () => {
+  // The relative selected readout is the active row; A and B are
+  // frequency-only rows beside it.
+  function withSlotRows(a: object, b: object): RadioViewModel {
+    const base = valid();
+    const row = (id: 'A' | 'B', extra: object) => ({
+      receiver: 'MAIN' as const, slot: { kind: 'slotted' as const, id }, label: `MAIN ${id}`,
+      frequencyHz: 7100000, mode: null, filter: null,
+      isActive: false, isActiveSlot: false, isTxTarget: false, ...extra,
+    });
+    return {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' }, label: 'Selected VFO', isTxTarget: false },
+        row('A', a), row('B', b),
+      ],
+      txTarget: { status: 'unknown', reason: 'unsupported' },
+      txPermit: { status: 'unknown', reason: 'tx-target-unknown' },
+    } as RadioViewModel;
+  }
+
+  it('accepts one marker on a slotted row that is not the active slot', () => {
+    expect(validateRadioViewModel(withSlotRows({ isSelectedSlot: true }, {})).vfos[1].isSelectedSlot).toBe(true);
+    expect(validateRadioViewModel(withSlotRows({}, {})).vfos[1]).not.toHaveProperty('isSelectedSlot');
+  });
+
+  it.each([
+    ['two markers on one receiver', { isSelectedSlot: true }, { isSelectedSlot: true }],
+    ['a marker that is false instead of absent', { isSelectedSlot: false }, {}],
+    ['a marker on the active slot', { isSelectedSlot: true, isActiveSlot: true }, {}],
+  ])('rejects %s', (_name, a, b) => {
+    expect(() => validateRadioViewModel(withSlotRows(a, b))).toThrow(TypeError);
+  });
+});

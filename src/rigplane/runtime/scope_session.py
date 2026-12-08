@@ -54,7 +54,12 @@ class ScopeSession:
         read_dual: Callable[[], Awaitable[bool]] | None = None,
         validate: Callable[[ScopeSetting, ScopeValue, int], object] | None = None,
         clock: Callable[[], float] = time.monotonic,
-        disable_grace_seconds: float = 0,
+        # Web viewers vanish transiently (phone rotation, quick
+        # reconnect): the last web demand waits this long before the
+        # radio's original settings are restored, so a subscriber that
+        # returns within it cancels the restore silently (MOR-5420).
+        # Explicit SDK releases bypass the wait in set_demand.
+        disable_grace_seconds: float = 5,
         silence_seconds: float = 5,
         hidden_grace_seconds: float = 30,
     ) -> None:
@@ -412,10 +417,19 @@ class ScopeSession:
                 if self._release_task is not None:
                     self._release_task.cancel()
                     self._release_task = None
-            elif self._original is not None and not self._restore_pending:
+            elif self._original is not None and (
+                not self._restore_pending or owner == "sdk"
+            ):
+                # A returning viewer cancels the wait above with no
+                # write. An explicit SDK release is deliberate: it
+                # restores at once, even while a web grace is pending.
+                if self._release_task is not None:
+                    self._release_task.cancel()
+                    self._release_task = None
+                grace = 0.0 if owner == "sdk" else self._grace
                 self._restore_pending = True
-                self._release_at = self._clock() + self._grace
-                if self._grace:
+                self._release_at = self._clock() + grace
+                if grace:
                     self._release_task = asyncio.create_task(
                         self._release_after_grace()
                     )
@@ -423,9 +437,36 @@ class ScopeSession:
                 self._desired.clear()
             await self._reconcile()
 
+    async def flush_pending_restore(self) -> None:
+        """Run a pending grace restore at once.
+
+        Server shutdown calls this before the radio link goes away: a
+        restore waiting out its grace delay is written now instead.
+        When the link is down it stays pending for a later reconcile.
+        """
+        async with self._lock:
+            if not self._restore_pending:
+                return
+            if self._release_task is not None:
+                self._release_task.cancel()
+                self._release_task = None
+            self._release_at = None
+            await self._reconcile()
+
     async def _release_after_grace(self) -> None:
         await asyncio.sleep(self._grace)
-        await self.reconcile()
+        try:
+            await self.reconcile()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The link may be down for this attempt (a disconnect gap):
+            # the snapshot and the pending flag stay intact, so a later
+            # reconcile retries instead of losing the restore.
+            logger.warning(
+                "scope: grace restore failed; restoration remains pending",
+                exc_info=True,
+            )
 
     async def reconcile(self) -> None:
         async with self._lock:

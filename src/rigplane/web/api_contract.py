@@ -146,8 +146,43 @@ class AudioCandidatesRecord(TypedDict):
     candidates: list[AudioDeviceCandidateRecord]
 
 
+class AudioCandidateSummaryRecord(TypedDict):
+    """One device the OS lists for the radio, as an ``audioReceive`` failure
+    ``detail`` describes it (MOR-5389).
+
+    Deliberately no stable id, device name or path: those identify a
+    machine. ``direction`` is ``capture`` (RX) or ``render`` (TX);
+    ``nameClass`` is the class the radio-name heuristic gives the device
+    name, from a closed vocabulary.
+    """
+
+    direction: str
+    hostApi: str
+    nearRadio: bool
+    nameClass: str
+
+
+class AudioStartFailureDetailRecord(TypedDict):
+    """Why an RX-start failure happened behind its category (MOR-5389).
+
+    ``reason`` is the internal reason: the shared USB pairing rule's own
+    refusal, the device selection or stream open behind it, or
+    ``unclassified``. Receivers keep a value they do not know.
+    ``candidates`` is what the OS lists for the radio, or ``None`` when no
+    list was taken.
+    """
+
+    reason: str
+    candidates: list[AudioCandidateSummaryRecord] | None
+
+
 class AudioReceiveFailureRecord(TypedDict):
-    """A retained RX-start or RX-restoration failure (schema version 1)."""
+    """A retained RX-start or RX-restoration failure (schema version 1).
+
+    Every RX-start failure carries ``detail`` (MOR-5389). A failure without
+    one omits the key: the producer never sends ``detail: null``, so the
+    field is optional, not nullable.
+    """
 
     stage: str
     code: str
@@ -155,6 +190,7 @@ class AudioReceiveFailureRecord(TypedDict):
     message: NotRequired[str]
     holder: NotRequired[str]
     candidates: NotRequired[list[AudioDeviceCandidateRecord]]
+    detail: NotRequired[AudioStartFailureDetailRecord]
 
 
 class AudioReceiveRecord(TypedDict):
@@ -216,6 +252,8 @@ class ManagedTransmitBlockRecord(TypedDict):
     intent: NotRequired[ManagedTxIntentRecord]
     releaseRequired: NotRequired[bool]
     lastError: NotRequired[str | None]
+    notice: NotRequired[str | None]
+    txReadback: NotRequired[Literal["supported", "unsupported"]]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]
     abortErrors: NotRequired[list[ManagedTxAbortErrorRecord]]
     tot: NotRequired[ManagedTxTotRecord]
@@ -223,7 +261,16 @@ class ManagedTransmitBlockRecord(TypedDict):
 
 class TxObservationRecord(TypedDict):
     """The ``txObservation`` block: the canonical observed-PTT evidence,
-    independent of the managed authority (``core.tx_observation``)."""
+    independent of the managed authority (``core.tx_observation``).
+
+    This block keeps exactly its pre-MOR-5433 shape: clients from before
+    a server upgrade validate it with an exact key set. The profile-declared
+    TX-readback capability (``tx_readback`` tag, derived in
+    ``profiles.rig_loader`` from ``[state_acquisition]``) therefore travels
+    as ``txReadback`` inside ``managedTransmit`` instead — a radio without
+    it reads ``observedPtt: "unknown"`` forever, and every TX surface must
+    render its key as unconfirmed rather than "TX".
+    """
 
     observedPtt: Literal["on", "off", "unknown"]
 

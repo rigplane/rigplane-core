@@ -17,29 +17,21 @@
       non-TX setting intent when its explicit availability is supplied; it
       carries no key, tuner, break-in, or TX-authority semantics.
 
-  (2) BREAK-IN OBEYS THE ONE PERMIT, FAIL-CLOSED. Arming break-in is gated on
-      `view.txPermit` — the model's SINGLE authoritative live-TX-target permit,
-      the same one `deriveTxCapabilities` gives the App TX authority. It is
-      READ, never re-derived: no `getFrequencyPermit` call, no band-plan
-      lookup, no second permit. Anything other than a positively `'allowed'`
-      permit — denied, ranges-unconfigured, tx-target-unknown — disables every
-      break-in choice, `unknown` INCLUDED, with exactly ONE exception (MOR-4433):
-      the unknown that follows from NO source (`isSourcelessPermitUnknown` —
-      the shared narrow decision the adapter, the validator and the key gate
-      read too). That over-disable is otherwise deliberate (MOR-1296 O2) and
-      must never be "fixed" back to v2's optimism.
+  (2) BREAK-IN IS AN ORDINARY SETTING (MOR-5396). It is gated ONLY by its
+      own reading and availability, like every other control here. It used
+      to be disabled whenever `view.txPermit` was not positively `'allowed'`
+      (MOR-1296 O2, fail-closed). The owner ruled on 2026-12-07 that the app
+      does not limit transmit — only the radio does — so the static band
+      table never disables this setting: a hand-written table per radio
+      model, with no region, must not prohibit it when it guesses wrong.
+      Nothing here reads a permit: no `getFrequencyPermit` call, no band-plan
+      lookup, no `txBands` (MOR-1296 §2, "no second permit").
 
-      Including "break-in OFF". Unlike RxTxSurface's unkey — which is never
-      gated because it STOPS transmission — `set_break_in 0` is an ordinary
-      setting command, not an emergency stop: this UI holds no key line, and
-      the operator's emergency exit stays the ungated unkey action.
-
-  (3) THE REASON IS RENDERED, NOT SWALLOWED. `validateRadioViewModel` refuses a
-      model that carries a structurally-available `breakIn` under a non-allowed
-      permit with no recorded `disabledReasons` entry, so the explanation always
-      exists — this surface reads it (`out-of-band` / `capability-unavailable` /
-      `tx-target-unknown`) rather than re-deriving it or leaving the operator a
-      dead control with no cause.
+  (3) AN UNUSABLE CONTROL STATES WHY. A break-in control that is disabled —
+      its own reading unobserved, or the control absent on this radio model —
+      carries the field's own disabled-reason sentence in its `title`
+      (`disabledFieldReasonText`) rather than leaving the operator a dead
+      control with no cause.
 
   (4) THIS GROUP IS NOT UNIFORMLY "CW". `twinPeak` is an RTTY control living in
       the CW family for v2 reasons (MOR-1296 O1), and its
@@ -58,10 +50,7 @@
   import { t } from '$lib/i18n';
   import { CW_CONTINUOUS_LEVELS } from './CwKeyerInstrumentHost.svelte';
   import type { BreakInChoice } from '$lib/types/capabilities';
-  import type { BreakInMode, CwKeyerField, DisabledReasonCode } from './radio-view-model';
-  /** MOR-4433: the ONE shared sourceless-target decision (see rule 2) — a
-   *  predicate READ, never a second permit derivation. */
-  import { isSourcelessPermitUnknown } from '$lib/utils/tx-permit';
+  import type { BreakInMode, CwKeyerField } from './radio-view-model';
   import { pressedOf } from './pressed-of';
   import { readingText } from '../primitives/reading-text';
 
@@ -87,29 +76,6 @@
     off: 'break-in off — the key does not transmit',
     armed: 'break-in ARMED — the key transmits',
     unknown: '',
-  };
-  /**
-   * MOR-1474: why break-in is blocked, in the permit's own vocabulary (rule
-   * 3) — routed through the i18n catalog. The `{reason}` half REUSES the
-   * exact `core.band.tx.reason.*` keys MOR-1448 established for BandSurface:
-   * this field is gated on the SAME `view.txPermit` object BandSurface's
-   * `txDeniedReason` reads (`deriveCwKeyerReasons` in
-   * `radio-view-model-adapter.ts` derives `cwKeyer.breakIn`'s code from
-   * `txPermit.status`/`txPermit.reason`, identically to how BandSurface's
-   * `field: 'txPermit'` disabledReasons are populated) — same fact, same
-   * words, including the out-of-band reason's explicit "your transmit
-   * frequency" subject (never "this frequency", which would read as the
-   * displayed band's frequency rather than the actual TX target). */
-  export const BREAK_IN_REASON_KEY: Partial<Record<DisabledReasonCode, string>> = {
-    'out-of-band': 'core.band.tx.reason.outOfBand',
-    'capability-unavailable': 'core.band.tx.reason.rangesNotConfigured',
-    'tx-target-unknown': 'core.band.tx.reason.targetUnknown',
-  };
-  export const breakInBlockedLabel = (code: DisabledReasonCode): string | undefined => {
-    const reasonKey = BREAK_IN_REASON_KEY[code];
-    return reasonKey === undefined
-      ? undefined
-      : t('core.cwKeyer.breakIn.blocked', { reason: t(reasonKey) });
   };
   /** Rule 4 — the mutex reason, per field, with the OTHER mode named. The
    *  `mutually-exclusive-control` code is generic by design (MOR-1293), so the
@@ -202,22 +168,12 @@
     }
     return longest > 5 ? `${longest}ch` : undefined;
   });
-  /** Rule 2. The model's ONE permit, READ — plus the single MOR-4433
-   *  sourceless exception, through the shared predicate (never a second
-   *  derivation: `getFrequencyPermit`, `txBands` and `band` stay unimported).
-   *  The renderer AND the handler below read THIS derivation, so both gates
-   *  are the same decision. */
-  let breakInPermitted = $derived(
-    view.txPermit.status === 'allowed'
-      || isSourcelessPermitUnknown(view.txTarget, view.txPermit),
-  );
-  /** Rule 3. Guaranteed present by the validator whenever break-in is blocked. */
-  let breakInReason = $derived(
-    view.disabledReasons.find((r) => r.field === 'cwKeyer.breakIn')?.code,
-  );
+  /** Rule 2: break-in has no permit gate. Its ONLY gate is its own field
+   *  (`usable(cw.breakIn)` — present on this radio model and read), exactly
+   *  like every other setting here; the renderer and the handler below read
+   *  that one predicate so both are the same decision. */
   const breakInId = $props.id();
   const breakInPostureId = `${breakInId}-posture`;
-  const breakInReasonId = `${breakInId}-reason`;
   const mutexed = (field: 'apf' | 'twinPeak'): boolean =>
     view.disabledReasons.some((r) => r.field === `cwKeyer.${field}`);
   const reversePaddleToggle = bindToggleInstrument(() => ({
@@ -255,7 +211,7 @@
    *  language may restyle these controls, and a programmatic click must not
    *  set what the widget refused. */
   function setBreakIn(mode: number): void {
-    if (cw && usable(cw.breakIn) && breakInPermitted) onBreakInMode?.(mode);
+    if (cw && usable(cw.breakIn)) onBreakInMode?.(mode);
   }
   function toggleBreakIn(decode: string, mode: number): void {
     setBreakIn(
@@ -434,7 +390,6 @@
       <div
         class="cw-keyer-block" data-testid="cw-keyer-break-in"
         data-posture={breakInPosture(cw.breakIn)}
-        data-permitted={breakInPermitted}
       >
         <div class="cw-keyer-row" role="group" aria-label="Break-in">
           {#if standard}
@@ -455,40 +410,30 @@
                  `aria-checked`, and on an unread reading a missing or `false`
                  value reads as OFF — a claim about a reading the radio never
                  reported. `aria-pressed` appears only when the state is
-                 KNOWN; the gate below is untouched (rule 2). -->
+                 KNOWN. The ONLY gate is the field's own (rule 2). -->
             <button
               type="button" class="cw-keyer-choice"
               {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.cwBreakIn.id }}
               data-testid={`cw-keyer-break-in-${decode ?? String(choice.value)}`}
               aria-pressed={cw.breakIn.reading.status === 'known'
                 ? cw.breakIn.reading.value === decode : undefined}
-              aria-describedby={breakInPosture(cw.breakIn) === 'unknown'
-                ? (!breakInPermitted && breakInReason ? breakInReasonId : undefined)
-                : `${breakInPostureId}${!breakInPermitted && breakInReason ? ` ${breakInReasonId}` : ''}`}
-              title={breakInPermitted ? disabledFieldReasonText(cw.breakIn) : undefined}
-              disabled={!usable(cw.breakIn) || !breakInPermitted}
+              aria-describedby={breakInPosture(cw.breakIn) === 'unknown' ? undefined : breakInPostureId}
+              title={disabledFieldReasonText(cw.breakIn)}
+              disabled={!usable(cw.breakIn)}
               onclick={() => (standard && decode !== 'off'
                 ? toggleBreakIn(decode!, choice.value) : setBreakIn(choice.value))}
             >{standard ? choice.label.toUpperCase() : choice.label}</button>
           {/each}
         </div>
         <!-- Rule 5: the posture is TEXT, so it survives forced-colors and so
-             "armed but not permitted" reads differently from "off and not
-             permitted" — the operator's radio can still key from its own
-             paddle while this UI refuses to change the setting. It is a
-             SENTENCE, so it gets its own line below the keys and may wrap.
+             "armed" reads differently from "off". It is a SENTENCE, so it
+             gets its own line below the keys and may wrap.
              MOR-2690: an UNREAD posture renders EMPTY on that reserved line —
              the line keeps its box (nothing moves when the reading arrives),
              and an empty line is referenced by no `aria-describedby`. -->
         <p id={breakInPostureId} class="cw-keyer-sentence cw-keyer-posture-line" class:sr-only={standard}>
           <output data-testid="cw-keyer-posture">{POSTURE_LABEL[breakInPosture(cw.breakIn)]}</output>
         </p>
-        {#if !breakInPermitted && breakInReason}
-          <p id={breakInReasonId} class="cw-keyer-sentence" class:sr-only={standard}>
-            <output data-testid="cw-keyer-break-in-blocked" data-reason={breakInReason}
-            >{breakInBlockedLabel(breakInReason)}</output>
-          </p>
-        {/if}
       </div>
     {/if}
 

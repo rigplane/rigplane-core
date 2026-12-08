@@ -24,6 +24,7 @@ import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import * as passband from '$lib/runtime/adapters/scope-passband-display';
 import { PresentationResourceHost } from '$lib/runtime/resource-host';
 import * as controlTransport from '$lib/transport/ws-client';
+import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { setRadioReady, setRadioHealth } from '$lib/stores/connection.svelte';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
@@ -776,6 +777,9 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
  * the server's own. Nothing the server must publish is supplied by hand
  * here. Python producer companion: `tests/web/test_state_wire_goldens.py`
  * (drift, wire-schema and connected-scenario pins for the same entry).
+ * The absolute A/B documents (MOR-5291) are replayed through the real CI-V
+ * handler by `tests/test_g7250_local_api.py::
+ * test_replayed_03_and_25_replies_publish_the_golden_slot_leaves`.
  *
  * The documents replay through the real frontend transport (the
  * ws-client over a fake socket, the same seam the CTR case above uses)
@@ -786,11 +790,12 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
  * never project a known selection.
  */
 describe('G7250 passband overlay from the connected producer documents (MOR-5172 review round 2)', () => {
+  type Envelope = { data: unknown };
   type GoldenEntry = {
-    connectedLan: { data: unknown };
-    connectedLanPolled: { data: unknown };
+    connectedLan: Envelope;
+    connectedLanPolled: Envelope;
     connectedLanCapabilities: Capabilities;
-  };
+  } & Record<`connectedLanAbsolute${string}`, Envelope>;
   const entry = (goldenFile as unknown as Record<string, GoldenEntry>)['G7250'];
   let socket: MockWebSocket | undefined;
 
@@ -802,8 +807,18 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
     publishAuthority();
   }
 
+  /** Age the given field-status leaves so a fixture reads as stale evidence. */
+  function ageFields(envelope: Envelope, paths: string[]): void {
+    const { fieldStatus } = envelope.data as { fieldStatus: Record<string, Record<string, unknown>> };
+    for (const path of paths) {
+      Object.assign(fieldStatus[path], { freshness: 'stale', availability: 'stale' });
+    }
+  }
+
   /** Replay both connected documents through the real ws-client. */
-  function deliverConnected(overrides: Partial<Capabilities> = {}): void {
+  function deliverConnected(
+    overrides: Partial<Capabilities> = {}, connected: Envelope = entry.connectedLan,
+  ): void {
     clearCapabilities();
     resetRadioState();
     const caps = validateCapabilities({
@@ -816,7 +831,7 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
     setRadioReady(true); setRadioHealth(null);
     controlTransport.connect('ws://station.test/api/v1/ws');
     socket = instances[0]; socket.simulateOpen();
-    sendEnvelope(entry.connectedLan);
+    sendEnvelope(connected);
   }
 
   function disconnectTransport(): void {
@@ -858,6 +873,134 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
       expect(result.display.tuple.shiftHz).toBe(0);
       expect(result.geometryPaths).toEqual(['main.filterWidth']);
       expect(overlay()).not.toBeNull();
+    } finally {
+      disconnectTransport();
+    }
+  });
+
+  // MOR-5291: the producer documents carry 0x03 AND the absolute 0x25 00/01 A/B
+  // frequencies with no select-VFO ACK. "Distinct" puts B on the 0x03 frequency
+  // (the unique match that used to be read as "B is selected"); "Equal" puts
+  // both slots on it. MOR-5382: "OnlyA" / "OnlyB" have one slot answered, and
+  // that row shows at once. MOR-5388: "Confirmed*" add the radio's acknowledged
+  // slot, marked on its row while 0x03 shows its frequency ("ConfirmedMismatch"
+  // confirms A while 0x03 shows B's frequency: no marker).
+  it.each([
+    ['Distinct', 7_100_000, 1_825_000, null],
+    ['Equal', 1_825_000, 1_825_000, null],
+    ['OnlyA', 7_100_000, null, null],
+    ['OnlyB', null, 7_100_000, null],
+    ['ConfirmedA', 1_825_000, 7_100_000, 'A'],
+    ['ConfirmedB', 7_100_000, 1_825_000, 'B'],
+    ['ConfirmedEqualB', 1_825_000, 1_825_000, 'B'],
+    ['ConfirmedMismatch', 7_100_000, 1_825_000, null],
+    ['ConfirmedNoSlots', null, null, null],
+    ['ConfirmedOnlyA', 1_825_000, null, 'A'],
+  ] as const)('%s absolute A/B: 03 stays the main readout, observed slots are shown and never active, the 2400 overlay is unchanged',
+    async (name, a, b, marked) => {
+      await render();
+      deliverConnected({}, entry[`connectedLanAbsolute${name}`]);
+      try {
+        const state = radio.current!;
+        expect(state.main.freqHz).toBe(1_825_000);
+        expect(state.main.vfoA?.freqHz ?? null).toBe(a);
+        expect(state.main.vfoB?.freqHz ?? null).toBe(b);
+        const shown = ([['A', a], ['B', b]] as const).filter(([, hz]) => hz !== null) as
+          ReadonlyArray<readonly ['A' | 'B', number]>;
+        const view = toRadioViewModel(state, getCapabilities());
+        const main = view!.vfos.find((vfo) => vfo.slot.kind === 'relative' && vfo.slot.role === 'selected');
+        expect(main!.display!.frequencyHz).toMatchObject({ state: 'current', value: 1_825_000 });
+        expect(main!.isActive).toBe(true);
+        const slots = view!.vfos.filter((vfo) => vfo.slot.kind === 'slotted');
+        expect(slots.map((vfo) => vfo.label)).toEqual(shown.map(([id]) => `MAIN ${id}`));
+        expect(slots.map((vfo) => vfo.display!.frequencyHz)).toMatchObject(
+          shown.map(([, hz]) => ({ state: 'current', value: hz })));
+        expect(slots.map((vfo) => [vfo.isActive, vfo.isActiveSlot, vfo.isSelectedSlot === true]))
+          .toEqual(shown.map(([id]) => [false, false, id === marked]));
+        // The mounted rows, not the view model: MAIN A / MAIN B are drawn with their
+        // own frequencies and are neither active nor highlighted, and the single
+        // active tile is the selected readout.
+        const grouped = (hz: number) => [
+          Math.floor(hz / 1_000_000),
+          String(Math.floor((hz % 1_000_000) / 1000)).padStart(3, '0'),
+          String(hz % 1000).padStart(3, '0'),
+        ].join('.');
+        const slotTiles = Array.from(target.querySelectorAll<HTMLElement>(
+          '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+          + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'));
+        expect(slotTiles.map((tile) => [
+          tile.dataset.vfoSlot,
+          tile.querySelector('.vfo-role')?.textContent?.trim(),
+          tile.querySelector('.vfo-freq')?.textContent?.trim(),
+          tile.dataset.vfoActive,
+          tile.dataset.vfoActiveSlot,
+          tile.dataset.vfoSelectedSlot,
+        ])).toEqual(shown.map(([id, hz]) => [
+          id, `MAIN ${id}`, grouped(hz), 'false', 'false', String(id === marked)]));
+        const activeTiles = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-active="true"]'));
+        expect(activeTiles).toHaveLength(1);
+        expect(slotTiles).not.toContain(activeTiles[0]);
+        const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
+        flushSync(); await Promise.resolve(); flushSync();
+        frameOverDial();
+        sendEnvelope(entry[`connectedLanAbsolute${name}Polled`]);
+        frameOverDial([0, 64, 128, 192, 255]);
+        expect(project.mock.calls.at(-1)![1].selection).toEqual({ receiver: 'MAIN', slot: 'single' });
+        const result = project.mock.results.at(-1)!.value;
+        expect(result.display.state).toBe('current');
+        expect(result.display.tuple.widthHz).toBe(2400);
+        expect(result.display.tuple.shiftHz).toBe(0);
+        expect(result.geometryPaths).toEqual(['main.filterWidth']);
+        expect(overlay()).not.toBeNull();
+      } finally {
+        disconnectTransport();
+      }
+    });
+
+  // MOR-5388 (coordinator review): the marker is fresh evidence only. The
+  // 'none' profile does not poll the slot letter, so 5 s after the ACK it goes
+  // stale while the stale values still agree. No marker then; the rows, the
+  // readout and the overlay stay.
+  it('a stale acknowledged slot leaves its row unmarked while rows and overlay stay', async () => {
+    await render();
+    const aged = structuredClone(entry.connectedLanAbsoluteConfirmedB);
+    // Only the slot letter and the two slot frequencies age; the selected
+    // readout and the width are polled and stay fresh, as on a live link.
+    ageFields(aged, ['main.activeSlot', 'main.vfoA.freqHz', 'main.vfoB.freqHz']);
+    deliverConnected({}, aged);
+    try {
+      const marked = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-selected-slot="true"]'));
+      expect(marked).toEqual([]);
+      const rows = Array.from(target.querySelectorAll<HTMLElement>(
+        '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+        + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'))
+        .map((tile) => [tile.dataset.vfoSlot, tile.dataset.vfoActive, tile.dataset.vfoActiveSlot]);
+      expect(rows).toEqual([['A', 'false', 'false'], ['B', 'false', 'false']]);
+      // The overlay needs no slot evidence, so it still draws over the dial
+      // once a sweep covers the window.
+      frameOverDial();
+      // The producer's next poll of the width, then a fresh sweep.
+      sendEnvelope(entry.connectedLanAbsoluteConfirmedBPolled);
+      frameOverDial([0, 64, 128, 192, 255]);
+      expect(overlay()).not.toBeNull();
+    } finally {
+      disconnectTransport();
+    }
+  });
+
+  it('a fresh acknowledged slot with a stale slot frequency leaves its row unmarked', async () => {
+    await render();
+    const aged = structuredClone(entry.connectedLanAbsoluteConfirmedB);
+    ageFields(aged, ['main.vfoB.freqHz']);
+    deliverConnected({}, aged);
+    try {
+      const marked = Array.from(target.querySelectorAll<HTMLElement>('[data-vfo-tile][data-vfo-selected-slot="true"]'));
+      expect(marked).toEqual([]);
+      const rows = Array.from(target.querySelectorAll<HTMLElement>(
+        '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="A"], '
+        + '[data-vfo-tile][data-vfo-receiver="MAIN"][data-vfo-slot="B"]'))
+        .map((tile) => [tile.dataset.vfoSlot, tile.dataset.vfoActive]);
+      expect(rows).toEqual([['A', 'false'], ['B', 'false']]);
     } finally {
       disconnectTransport();
     }

@@ -340,6 +340,11 @@
       "failure_domain": "command_execution"
     },
     {
+      "check_id": "tx_readback.presence",
+      "status": "pass",
+      "declaration": "unsupported_pending_evidence"
+    },
+    {
       "check_id": "vfo_equalize.presence",
       "status": "pass",
       "declaration": "unsupported_pending_evidence"

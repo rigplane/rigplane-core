@@ -426,7 +426,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
         """Return support derived from this radio's profile and call graph."""
-        supported = supports_callable(self._profile, command)
+        supported = supports_callable(
+            self._profile, command, transport=control_transport_of(self)
+        )
         if receiver is None:
             return supported
         if (
@@ -584,6 +586,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._receiver_select_inflight: int = 0
         self._selection_known_since: float | None = None
         self._vfo_selection_epoch: int = 1
+        # MOR-5291: on an absolute A/B readback profile, the slot this CI-V
+        # generation selected and the radio acknowledged (None: unknown).
+        self._absolute_vfo_slot: str | None = None
+        self._absolute_frequency_lock = asyncio.Lock()
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
         self._token_task: asyncio.Task[None] | None = None

@@ -26,6 +26,7 @@
   import { isFieldAvailable } from '$lib/state/field-status';
   import { levelFormatsBelowMax } from '../../../semantic/format-level';
   import { RF_FRONT_END_LEVELS } from '../../../semantic/rf-front-end-instruments';
+  import { txClaim } from '../../../semantic/rx-tx-surface';
   import { formatOffsetKHz } from '../rit-utils';
   import { finiteValue } from '../../../primitives/reading-text';
 
@@ -95,6 +96,15 @@
   onDestroy(() => stopWatchingTx());
   let managedTxActive = $derived(
     txState.radioTx === 'on' || txState.txRisk === 'confirmed-on' || txState.txRisk === 'uncertain',
+  );
+  // MOR-5433 round 2: the TX INDICATOR follows the readback, not the
+  // command (`txClaim`, the one shared rule) — `TX` only once the readback
+  // says on. Meter relevance above stays on `managedTxActive`: while our
+  // key is outstanding the transmitter may be live, so TX meters stay
+  // relevant even before the readback confirms.
+  let txLampClaim = $derived(txClaim(txState));
+  let managedTxClaimed = $derived(
+    txLampClaim === 'on-air' || txLampClaim === 'unconfirmed' || txLampClaim === 'owed' || txLampClaim === 'owed-on-air',
   );
 
   // MOR-1409 A14: `panel-props`' honesty-hardened projections default an
@@ -196,8 +206,8 @@
     // the echo is stale or gone, when the managed snapshot is the only TX
     // truth left.
     ...(tx.hasTx ? [{
-      id: 'tx' as const, label: 'TX', active: managedTxActive,
-      variant: managedTxActive ? ('tx' as const) : undefined,
+      id: 'tx' as const, label: 'TX', active: managedTxClaimed,
+      variant: managedTxClaimed ? ('tx' as const) : undefined,
     }] : []),
     ...(hasCap('vox') && tx.voxAvailable
       ? [{ id: 'vox' as const, label: 'VOX', active: tx.voxActive }] : []),
@@ -450,7 +460,7 @@
   - Font size identical for A and B — only ink alpha changes (no scaleY demotion).
   - Indicators (status tokens) placed in aux row, full-width in both modes.
 -->
-<div class="amber-lcd" class:tx-active={managedTxActive}>
+<div class="amber-lcd" class:tx-active={managedTxClaimed}>
   <div class="lcd-screen" class:dual={cockpitProps.hasDualReceiver}>
     <div class="lcd-scanlines"></div>
 

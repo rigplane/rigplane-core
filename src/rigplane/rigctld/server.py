@@ -40,6 +40,7 @@ from ..core.acquisition_scheduler import (
 from ..audio.route import apply_wsjtx_data_mod_input, profile_data_mode_count
 from ..commands.commander import Priority
 from ..profiles import RadioProfile
+from ..core.radio_transport import control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder
 from ..core.state_pipeline_contracts import AcquisitionClass, FieldPath
 from ..core.state_acquisition_policy import RadioAcquisitionProfile
@@ -51,6 +52,7 @@ from ..radio_protocol import (
     StateStoreCapable,
 )
 from ..runtime._state_queries import (
+    acquisition_profile_for_transport,
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
     wire_parts_for_query,
@@ -381,7 +383,14 @@ class RigctldServer:
     def _profile_state_acquisition(self) -> RadioAcquisitionProfile | None:
         """Return profile acquisition metadata for the attached radio, if any."""
         profile = self._resolved_radio_profile()
-        acquisition_profile = getattr(profile, "state_acquisition", None)
+        # MOR-5463: the declaration for this connection's transport.
+        acquisition_profile = (
+            acquisition_profile_for_transport(
+                profile, control_transport_of(self._radio)
+            )
+            if isinstance(profile, RadioProfile)
+            else getattr(profile, "state_acquisition", None)
+        )
         if acquisition_profile is None:
             return None
         return cast(RadioAcquisitionProfile, acquisition_profile)
@@ -441,6 +450,7 @@ class RigctldServer:
             self._send_one_state_query,
             resolve_query=acquisition_query_resolver_for_profile(
                 profile,
+                transport=control_transport_of(self._radio),
                 fixed_edge_slot=lambda: (
                     scope_fixed_edge_slot(profile, store.snapshot())
                     if store is not None

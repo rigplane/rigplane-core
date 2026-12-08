@@ -1374,6 +1374,49 @@ ambiguous ids raise the existing unknown/ambiguous override error
 (`src/rigplane/audio/_usb_pairing.py: candidate_stable_id`,
 `src/rigplane/audio/usb_driver.py: _find_by_override`).
 
+Every RX-start failure also carries `detail`: `reason`, the internal reason
+behind `reason`, and `candidates`, what the OS lists for the radio:
+
+```json
+{
+  "reason": "usb_topology_unavailable",
+  "detail": {
+    "reason": "serial_not_found",
+    "candidates": [
+      {
+        "direction": "capture",
+        "hostApi": "MME",
+        "nearRadio": false,
+        "nameClass": "usb_audio_codec"
+      }
+    ]
+  }
+}
+```
+
+`detail.reason` comes from one closed vocabulary: the shared pairing rule's own
+refusal (`unavailable`, `serial_not_found`, `topology_incomplete`,
+`containment_unproven`, `serial_ambiguous`, `no_codec`, `codec_ambiguous`,
+`codec_identity_mismatch`, `contested`, `endpoint_names`), the device selection
+around it (`override_ambiguous`, `override_not_found`, `no_rx_device`,
+`no_tx_device`, `topology_mismatch`), the stream open (`audio_library_missing`,
+`open_timeout`, `device_in_use`, `device_access_denied`, `format`), or
+`unclassified` when Core has no typed reason
+(`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). Receivers
+keep a value they do not know. `detail.candidates` is the list the refusal
+itself offered, or one taken after the failure through the on-demand candidate
+listing of `GET /api/v1/audio/candidates`. It is `null` when no list was taken
+(the radio has no USB audio driver, the audio library is missing, the open ran
+out of its time bound, or the listing failed) and `[]` when a list was taken
+and is empty. Each entry has `direction`, `hostApi`, `nearRadio` and
+`nameClass` — the class the radio-name heuristic gives the device name, one of
+`usb_audio_codec`, `usb_audio`, `icom`, `yaesu`, `kenwood`, `c_media`,
+`cmedia`, `ftdi`, `other` — and never a stable id, a device name or a path, so
+a support event may carry it (`src/rigplane/web/handlers/audio.py:
+audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
+carries the category, never the detail reason. This is an additive field; the
+schema version remains 1.
+
 ```json
 {
   "server": "rigplane",
@@ -1532,13 +1575,17 @@ requests with the same message:
 | Backend cannot send CW text (external rigctld) | `radio does not support this command` | `409` `unsupported_command` | `unsupported_command` | `Error: <message>`, exit 1 |
 | Ended by a CW stop before it was sent (Yaesu CAT only) | `CW text send to <model> was cancelled by a CW stop` | `409` `command_cancelled` | `command_cancelled` | `Error: <message>`, exit 1 |
 | Ended by a transmit abort before it was sent | `CW text send to <model> was cancelled by a transmit abort` | `409` `command_cancelled` | `command_cancelled` | not reached (see below) |
+| Read-only mode enabled | `read-only mode: send_cw_text rejected` | `403` `read_only` | `command_failed` | `Error: <message>`, exit 1 |
+| Controller / TX authority refusal (remote-only session, another TX owner, radio already transmitting, controller not ready) | `<refusal code>` (`controller_tx_unsupported`, `radio_tx_unowned`, `controller_busy`, `controller_not_ready`, ...) | refusal's own status (`403`, `409`, `503`) `<refusal code>` | `command_failed` | not reached |
+| Unexpected failure | `<reason>` (radio-control HTTP responses redact credentials/tokens; file paths are shown as-is) | `500` `command_failed` | `command_failed` | `Error: <message>`, exit 1 |
 
 Clients only display these values.
 
 The last two rows are sends that were accepted but still pending when a
 stop or a transmit abort arrived; the HTTP rows apply to
 `POST /api/v1/radio/cw/send` and to `send_cw_text` on
-`POST /api/v1/commands` (there in its `ok: false` envelope).
+`POST /api/v1/commands` (there in its `ok: false` envelope, with the raw
+reason text: the generic commands path does not redact).
 
 - CW stop (`POST /api/v1/radio/cw/stop`, WebSocket `stop_cw_text`): on a
   Yaesu CAT radio it ends every send admitted before it, including one

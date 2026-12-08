@@ -764,6 +764,30 @@ async def test_api_bad_version_errors_and_closes() -> None:
 
 
 @_webrtc
+async def test_api_unknown_type_preserves_in_flight_request() -> None:
+    server = await _stand_up_light()
+    client = _ApiClient()
+    try:
+        await client.connect(server.port)
+        await client.attach(None)
+        client.send_raw(_frame(_REQ_HEAD, 1, _head("GET", "/api/v1/info")))
+        client.send_raw(_frame(255, 1, b"future payload"))
+        client.send_raw(_frame(_END, 1, b""))
+
+        msg_type, payload = await client._next_for(1)
+        assert msg_type == _RES_HEAD
+        assert json.loads(payload)["status"] == 200
+        msg_type, payload = await client._next_for(1)
+        assert msg_type == _RES_BODY
+        assert json.loads(payload)["connection"]
+        assert await client._next_for(1) == (_END, b"")
+        assert (await client.request(2, "GET", "/api/v1/info")).status == 200
+        assert client._queues[1].empty()
+    finally:
+        await _tear_down(server, client)
+
+
+@_webrtc
 async def test_api_malformed_frames_error_without_closing() -> None:
     """Short frames and bad JSON answer ERROR; the channel stays usable."""
     server = await _stand_up_light()

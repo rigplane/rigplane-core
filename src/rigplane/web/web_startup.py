@@ -22,6 +22,7 @@ from ..core.acquisition_scheduler import (
     DeclaredCommandDefect,
     resolve_available_when,
 )
+from ..core.radio_transport import control_transport_of
 from ..core.radio_protocol import (
     ObservationPollable,
     RadioIdentity,
@@ -487,7 +488,9 @@ def _startup_path_query(server: WebServer, path: FieldPath) -> AcquisitionQuery 
     profile = getattr(server._radio, "_profile", None)
     if not isinstance(profile, RadioProfile):
         return None
-    return acquisition_query_resolver_for_profile(profile)(path)
+    return acquisition_query_resolver_for_profile(
+        profile, transport=control_transport_of(server._radio)
+    )(path)
 
 
 def _startup_path_command(server: WebServer, path: FieldPath) -> str:
