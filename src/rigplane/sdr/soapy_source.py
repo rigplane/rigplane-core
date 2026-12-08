@@ -115,17 +115,22 @@ def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDisco
             params.pop("label", None)
         args = soapy.KwargsToString(params)
         if dict(soapy.KwargsFromString(args)) == params:
-            serial = (
-                observed.get("serial")
-                if "remote" not in (driver, params["driver"])
+            serial = observed.get("serial")
+            is_remote = "remote" in (driver, params["driver"])
+            remote_endpoint = (
+                params.get("remote")
+                if params["driver"] == "remote"
+                and observed.get("remote:driver") == "sdrplay"
                 else None
             )
             hardware_name = params.get("hardware")
             physical_id = None
             preference = 0
             if (
-                params["driver"] == "sdrplay"
-                and serial
+                serial
+                and (
+                    remote_endpoint or (not is_remote and params["driver"] == "sdrplay")
+                )
                 and any(
                     "rspduo" in name.casefold() for name in (label, hardware_name or "")
                 )
@@ -134,6 +139,12 @@ def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDisco
                 preference = int(params.get("mode") == "ST")
                 label = f"SDRplay RSPduo ({serial})"
                 hardware_name = "RSPduo"
+                if remote_endpoint:
+                    remote_identity = json.dumps((remote_endpoint, serial))
+                    physical_id = f"soapy:remote:sdrplay:rspduo:{remote_identity}"
+                    label = f"{label} at {remote_endpoint}"
+            elif is_remote:
+                serial = None
             config: dict[str, IqParameterValue] = {"device_args": args}
             if rate is not None:
                 config["sample_rate_hz"] = rate

@@ -19,6 +19,7 @@ from rigplane.sdr.descriptors import (
     IqParameter,
     IqProviderDiscovery,
     IqSourceDescriptor,
+    choose_device_paths,
 )
 
 
@@ -386,6 +387,41 @@ def test_soapy_retains_names_and_device_arguments(monkeypatch):
             ),
         ),
     )
+
+
+def test_soapy_picks_one_single_tuner_path_per_remote_rspduo(monkeypatch):
+    receivers = (
+        ("tcp://192.0.2.1:55132", "A"),
+        ("tcp://192.0.2.1:55132", "B"),
+        ("tcp://192.0.2.1:55133", "A"),
+    )
+    _fake_soapy(
+        monkeypatch,
+        {"remote": ""},
+        lambda _args: [
+            {
+                "driver": "remote",
+                "remote:driver": "sdrplay",
+                "remote": endpoint,
+                "serial": serial,
+                "mode": mode,
+                "label": f"SDRplay {serial} RSPduo ({mode})",
+            }
+            for endpoint, serial in receivers
+            for mode in ("DT", "MA", "ST")
+        ],
+    )
+    discovery = soapy_source._inspect_soapy("driver=remote")
+    sources = choose_device_paths(discovery.paths, ())
+    assert len(sources) == len(receivers)
+    assert len({source.label for source in sources}) == len(receivers)
+    for (endpoint, serial), source in zip(receivers, sources, strict=True):
+        spec = runtime.parse_iq_source_spec(source.kind, source.path)
+        assert isinstance(spec, SoapySourceSpec)
+        args = dict(part.split("=", 1) for part in spec.config.device_args.split(","))
+        assert args["remote"] == endpoint
+        assert args["serial"] == serial
+        assert args["mode"] == "ST"
 
 
 @pytest.fixture
