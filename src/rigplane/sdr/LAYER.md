@@ -22,7 +22,15 @@ composes acquisition and TX policy for the shared scope hub;
 - `IqSourceFacts` — frozen dataclass declaring `independent` or `slaved`
   tuning, the slaved window's `center_offset_hz`, and optional positive
   `usable_bandwidth_hz` (`None` = full sample rate).
-- `SoapySourceSpec` / `UdpIqSourceSpec` / `IqSourceSpec` — frozen, `kind`-tagged source selection; UDP carries radio-LAN wire facts and the alias is the union extension point.
+- `SoapySourceSpec` / `UdpIqSourceSpec` implement the structural `IqSourceSpec`
+  contract through their `kind`. The UDP spec carries radio-LAN wire facts.
+- `sdr.descriptors` — parameter schemas, provider availability, and device
+  choices. `IqDiscoveredSource` carries the display label, source kind,
+  technical parameters (`path`), capabilities, rate and selection reason.
+  Rate can be unknown. `IqKnownPath` entries supply device-name matches,
+  ranking and optional rate defaults. Paths share a device through an explicit
+  physical identity or an unambiguous model and serial match. Audio inventory
+  can mark paths as requiring identification and carry an explicit user mark.
 - `xiegu_udp_source.XieguUdpIqSource` — slaved UDP IQ in 1920-sample blocks; sends only a settled, in-range centre minus offset after silence; owns its receive port exclusively and retries transient name-resolution failures once per stall interval without sending commands; no stop exists.
 - `IqDisplaySettings` — Protocol for the controller's read-only
   `span_hz` and `freq_offset_hz` settings; `SdrConfig` satisfies it.
@@ -44,9 +52,12 @@ composes acquisition and TX policy for the shared scope hub;
 - `IqFftSource` — demand-owned provider/controller/FFT composition. The
   controller's acquisition and TX decisions are retained, while each hub
   subscription projects its own view from the full native capture.
-- `sdr.runtime` (not re-exported) — `default_source_factory`,
-  `register_source_kind` / `build_source` for the source-kind registry,
-  `resolve_sdr_config` and the remote-only GPL guard (MOR-3157).
+- `sdr.runtime` — `list_iq_source_descriptors(profile_protocol)` returns
+  eligible schemas. `discover_iq_sources()` returns provider results and
+  ranked device choices using async metadata probes. Soapy accepts optional
+  `device_args` and `sample_rate_hz` discovery hints. Pass the chosen `kind`
+  and `path` to `parse_iq_source_spec()` for validation before `build_source()`.
+  `resolve_legacy_sdr_options()` keeps the legacy CLI and environment mapping.
 
 ## Allowed dependencies
 
