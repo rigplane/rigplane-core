@@ -76,6 +76,37 @@ Each job:
 6. **`rigplane diagnose`**, saved on the runner as `diagnose-latest.zip`.
 7. **Upload.** The normalized validate artifact and the diff, kept three days.
 
+## RX audio on the macOS runner
+
+The FTX-1 leg takes RX audio from the radio's local USB audio device. The
+macOS bench runner starts jobs without a GUI session, so `rigplane` has no
+microphone permission there, and macOS hands such a process bit-exact zeros
+instead of audio. Before the flag below existed, that made `audio.rx.rms`
+report `fail` with RMS exactly 0.000 every night, which says nothing about the
+radio (MOR-5507). The permission cannot be granted without the owner at the
+console.
+
+The `Validate` step therefore passes `--no-microphone-permission` on the legs
+that capture local USB audio: `NO_MICROPHONE_PERMISSION` is
+`matrix.config_kind == 'serial'`. With that declaration, `audio.rx.rms` and
+`scope.fft.presence` report `skip` with that reason when all three hold:
+
+- the leg passed the flag;
+- the capture came from a local audio device, not from LAN audio;
+- the captured window is non-empty and every frame is bit-exact zero.
+
+Everything else keeps its verdict: without the flag, over LAN audio, for a
+quiet but non-zero window, or when no frames arrived at all, a zero window
+still reports `fail`. The selector is `config_kind`, never the radio model. A
+serial leg on a runner that does have microphone permission must not carry the
+flag: there a zero window is a real finding.
+
+On the FTX-1 only `audio.rx.rms` changes; `scope.fft.presence` is
+`unsupported` for that radio. The first night after the flag was added shows
+`audio.rx.rms: fail -> skip` in the night-to-night diff and fails that step
+once, because the diff counts leaving a status for anything but `pass` as a
+regression; from the next night the two nights match again.
+
 ## Outcomes
 
 A night passes for a radio only when its job concludes success, which

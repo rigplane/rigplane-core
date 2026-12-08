@@ -261,6 +261,35 @@ def test_config_check_uses_matrix_config_kind_not_radio_id() -> None:
     assert "matrix.radio ==" not in block
 
 
+def test_validate_declares_the_missing_microphone_permission_by_config_kind() -> None:
+    """MOR-5507: the serial leg declares it, selected by matrix data.
+
+    The serial leg (FTX-1) takes RX audio from the radio's local USB audio
+    device on the macOS bench runner, which starts jobs without microphone
+    permission and so hands them digital zeros. That leg passes
+    `--no-microphone-permission`. The selector is `matrix.config_kind`, never
+    the radio id, its label or its connection string, so no other leg inherits
+    the declaration by accident and no radio is named for it.
+    """
+    block = _named_steps(_step_blocks(_radio_job_text()))["Validate"]
+    assert "NO_MICROPHONE_PERMISSION: ${{ matrix.config_kind == 'serial' }}" in block
+    run = _logical_shell_text(_run_text(block) or "")
+    assert (
+        'if [ "$NO_MICROPHONE_PERMISSION" = "true" ]; then '
+        "no_microphone_permission=--no-microphone-permission; fi"
+    ) in run
+    assert (
+        "validate --hardware --allow-hardware $read_only "
+        '$no_microphone_permission --provider "$PROVIDER"'
+    ) in run
+    for not_a_selector in ("matrix.radio", "matrix.label"):
+        assert not_a_selector not in block
+    # The connection string feeds CONNECT only; it never picks the declaration.
+    assert [line for line in block.splitlines() if "matrix.connect" in line] == [
+        "          CONNECT: ${{ matrix.connect }}"
+    ]
+
+
 def test_outcome_steps_fail_the_job() -> None:
     steps = _named_steps(_step_blocks(_radio_job_text()))
     missing = [name for name in EXPECTED_OUTCOMES if name not in steps]
