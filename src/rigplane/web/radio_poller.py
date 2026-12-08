@@ -1058,7 +1058,7 @@ class RadioPoller:
 
         Shielded because this runs on an already-cancelled task, which loop
         teardown would otherwise re-cancel mid-write; the bound therefore
-        abandons the wait, not the write, and names at ERROR what it could not
+        abandons the wait, not the write, and logs what it could not
         confirm.
         """
         entries = self._queue.drain_entries()
@@ -1083,9 +1083,9 @@ class RadioPoller:
                 timeout=timeout,
             )
         except (TimeoutError, asyncio.TimeoutError):
-            logger.error(
-                "radio-poller: shutdown TX drain did not settle within %.1fs; "
-                "%d unkey(s) unconfirmed, the rig may still be keyed: %s",
+            logger.info(
+                "radio.detach_tx_release_unverified: shutdown TX drain did not settle "
+                "within %.1fs; %d unkey(s) unconfirmed: %s",
                 timeout,
                 len(undelivered),
                 ", ".join(e.command_id or "PttOff" for e in undelivered),
@@ -1108,8 +1108,8 @@ class RadioPoller:
                     command_service=entry.command_service,
                 )
             except Exception as exc:
-                logger.error(
-                    "radio-poller: shutdown unkey failed: %s", exc, exc_info=True
+                logger.info(
+                    "radio.detach_tx_release_unverified: shutdown unkey failed: %s", exc
                 )
                 self._mark_queued_command_failed(entry, exc)
                 if entry.future is not None and not entry.future.done():

@@ -2474,7 +2474,7 @@ def _unconfirmed_unkey(
     composition: ManagedTxCompositionPort, session: str | None
 ) -> str:
     """The session, provider generation and release attempt a managed-TX
-    shutdown left unconfirmed, for its ERROR line (MOR-2875)."""
+    shutdown left unconfirmed, for its support log line."""
     projection = composition.authority.snapshot_nowait()
     effect = projection.state.pending_effect
     last = projection.state.last_actuation
@@ -2510,17 +2510,16 @@ async def _shutdown_managed_tx_composition(
                 asyncio.shield(shutdown), timeout=_MANAGED_TX_SHUTDOWN_SETTLE_S
             )
         except TimeoutError:
-            logger.error(
-                "managed TX shutdown: unkey not confirmed, the rig may still be"
-                " keyed: %s; still running %.1fs after it was terminated",
+            logger.info(
+                "managed TX shutdown: unkey not confirmed: %s; "
+                "still running %.1fs after termination",
                 _unconfirmed_unkey(composition, session),
                 _MANAGED_TX_SHUTDOWN_SETTLE_S,
             )
             return
     if result is ShutdownResult.TERMINATED:
-        logger.error(
-            "managed TX shutdown: unkey not confirmed within %.1fs, the rig may"
-            " still be keyed: %s",
+        logger.info(
+            "managed TX shutdown: unkey not confirmed within %.1fs: %s",
             _MANAGED_TX_SHUTDOWN_DRAIN_S,
             _unconfirmed_unkey(composition, session),
         )

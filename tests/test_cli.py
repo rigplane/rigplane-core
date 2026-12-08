@@ -4050,6 +4050,7 @@ class TestFirstSignalShutdownBound:
             ),
             never_finishes,
         )
+        caplog.set_level(logging.INFO, logger="rigplane.cli")
         work = asyncio.ensure_future(cli._shutdown_managed_tx_composition(composition))
         await virtual_clock.elapse(1.0)
         await work
@@ -4057,9 +4058,14 @@ class TestFirstSignalShutdownBound:
         await virtual_clock.elapse(0)
 
         assert terminated == [True]
-        (error,) = self._errors(caplog)
-        assert error.startswith(
-            "managed TX shutdown: unkey not confirmed, the rig may still be keyed:"
+        assert not self._errors(caplog)
+        (line,) = [
+            record.message
+            for record in caplog.records
+            if "unkey not confirmed" in record.message
+        ]
+        assert line.startswith(
+            "managed TX shutdown: unkey not confirmed:"
             " session web-1, provider generation 4, attempt 9 force_receive"
             " unanswered; still running"
         )
@@ -4084,12 +4090,18 @@ class TestFirstSignalShutdownBound:
             ),
             terminated,
         )
+        caplog.set_level(logging.INFO, logger="rigplane.cli")
         await cli._shutdown_managed_tx_composition(composition)
 
-        (error,) = self._errors(caplog)
-        assert error.startswith("managed TX shutdown: unkey not confirmed within")
-        assert error.endswith(
-            "the rig may still be keyed: session web-1, provider generation 4,"
+        assert not self._errors(caplog)
+        (line,) = [
+            record.message
+            for record in caplog.records
+            if "unkey not confirmed" in record.message
+        ]
+        assert line.startswith("managed TX shutdown: unkey not confirmed within")
+        assert line.endswith(
+            "session web-1, provider generation 4,"
             " attempt 9 force_receive uncertain (attempt deadline expired)"
         )
 

@@ -5960,14 +5960,14 @@ async def test_shutdown_drain_abandons_the_wait_not_the_write_on_timeout(
     queue.put(PttOff(), command_id="teardown-ptt-off-ws-1", source="websocket")
 
     t0 = virtual_clock()
-    with caplog.at_level(logging.ERROR, logger="rigplane.web.radio_poller"):
+    with caplog.at_level(logging.INFO, logger="rigplane.web.radio_poller"):
         task = asyncio.create_task(poller.drain_tx_safety_commands(timeout=0.05))
         await virtual_clock.elapse(0.5)
         await task
     elapsed = virtual_clock() - t0
 
     assert elapsed < 1.0
-    assert "may still be keyed" in caplog.text
+    assert "radio.detach_tx_release_unverified" in caplog.text
     assert "teardown-ptt-off-ws-1" in caplog.text
     assert radio.calls == ["set_ptt(False)"]
     gate.set()

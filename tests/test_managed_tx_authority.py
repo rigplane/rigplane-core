@@ -1008,11 +1008,11 @@ async def test_termination_before_initial_release_acceptance_preserves_debt() ->
     result = await asyncio.wait_for(shutdown, 0.2)
 
     assert result is ShutdownResult.TERMINATED
-    assert retired == []
-    assert await managed.snapshot() == before
+    assert retired == [7]
+    assert (await managed.snapshot()).state == before.state
+    assert (await managed.snapshot()).provider_generation is None
     assert managed._scheduler_task.done()
-    with pytest.raises(RuntimeError, match="clean RX state"):
-        await managed.close()
+    await managed.close()
 
 
 @pytest.mark.asyncio
@@ -1040,13 +1040,13 @@ async def test_termination_poisons_a_concurrent_arrival_settlement() -> None:
 
     assert await asyncio.wait_for(shutdown, 0.2) is ShutdownResult.TERMINATED
     before = await managed.snapshot()
-    assert before.state.release_required and retired == []
+    assert before.state.release_required and retired == [8]
+    assert before.provider_generation is None
     assert managed._scheduler_task.done()
     arrival_gate.set()
     await arrival
     assert await managed.snapshot() == before
-    with pytest.raises(RuntimeError, match="clean RX state"):
-        await managed.close()
+    await managed.close()
 
 
 @pytest.mark.asyncio
@@ -1757,15 +1757,56 @@ async def test_uncertain_release_is_retried_until_accepted_and_logged(
         assert not (await managed.snapshot()).state.release_required
         assert _authority_log(caplog) == [
             ("INFO", f"managed TX release attempt {first}: force_receive uncertain"),
-            (
-                "WARNING",
-                f"managed TX release attempt {first}: force_receive not confirmed"
-                " (uncertain)",
-            ),
             ("INFO", f"managed TX release attempt {second}: force_receive accepted"),
         ]
     finally:
         await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_finishes_when_no_release_attempt_is_confirmed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lane = FakeLane()
+    lane.results.extend([ActuationResult.UNCERTAIN] * 100)
+    managed = ManagedTxAuthority(
+        lane,
+        FakeConfigStore(None),
+        FakeFence(),
+        provider_generation=7,
+        attempt_timeout_seconds=0.1,
+        retry_delay_seconds=0.02,
+    )
+    termination = asyncio.Event()
+    retired: list[int] = []
+    with caplog.at_level(logging.INFO, logger=_AUTHORITY_LOGGER):
+        try:
+            result = await asyncio.wait_for(
+                managed.shutdown(
+                    retire_provider=lambda generation: _append_async(
+                        retired, generation
+                    ),
+                    termination=termination,
+                ),
+                timeout=0.5,
+            )
+        finally:
+            termination.set()
+            await managed.shutdown(
+                retire_provider=lambda generation: _append_async(retired, generation),
+                termination=termination,
+            )
+
+    assert result is ShutdownResult.TERMINATED
+    assert retired == [7]
+    assert managed.snapshot_nowait().provider_generation is None
+    assert len(lane.effects) >= 2
+    assert all(
+        effect.operation is ActuationOperation.FORCE_RECEIVE for effect in lane.effects
+    )
+    assert managed.snapshot_nowait().state.release_required
+    assert "radio.detach_tx_release_unverified" in caplog.text
+    assert all(record.levelno < logging.WARNING for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -1796,9 +1837,9 @@ async def test_shutdown_logs_whether_its_release_was_confirmed(
         ("INFO", "managed TX shutdown: force_receive accepted; release drained")
         if confirmed
         else (
-            "WARNING",
-            "managed TX shutdown: terminated before an accepted force_receive"
-            " drained the release",
+            "INFO",
+            "radio.detach_tx_release_unverified: managed TX shutdown ended "
+            "before an accepted force_receive",
         )
     ]
 

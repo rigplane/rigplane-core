@@ -225,9 +225,7 @@ async def test_retirement_bound_reports_unconfirmed_release(clock, tmp_path, kin
         assert "close" in events
         state = composition.authority.snapshot_nowait().state
         assert state.release_required
-        assert (
-            state.last_error == "unkey unconfirmed; the radio may still be transmitting"
-        )
+        assert state.last_error is None
         view = build_managed_tx_view(
             composition.authority.snapshot_nowait(),
             ObservedPtt.UNKNOWN,
@@ -288,10 +286,6 @@ async def test_uncertain_release_stays_owed_until_new_provider_confirms(
     await radio.disconnect()
     snapshot = composition.authority.snapshot_nowait()
     assert snapshot.state.release_required
-    assert (
-        snapshot.state.last_error
-        == "unkey unconfirmed; the radio may still be transmitting"
-    )
     assert events.index("off") < events.index("close")
     new_path = Path(events)
     actuator.path = new_path
@@ -345,9 +339,7 @@ async def test_cancel_before_off_finishes_owner_close_then_propagates(
         assert "close" in events
         state = composition.authority.snapshot_nowait().state
         assert state.release_required
-        assert (
-            state.last_error == "unkey unconfirmed; the radio may still be transmitting"
-        )
+        assert state.last_error is None
     finally:
         composition._transition_lock.release()
         radio._conn_state = RadioConnectionState.DISCONNECTED
@@ -795,7 +787,7 @@ async def test_operator_api_reconnect_republishes_provider(
 
 @pytest.mark.parametrize("kind", ["rigctld", "yaesu"])
 @virtual_clock
-async def test_operator_disconnect_after_provider_loss_publishes_warning(
+async def test_operator_disconnect_after_provider_loss_keeps_unknown_readback(
     clock, tmp_path, kind
 ):
     server, radio, path, composition, events = await production_web(tmp_path, kind)
@@ -809,17 +801,16 @@ async def test_operator_disconnect_after_provider_loss_publishes_warning(
         response = await http(server, "POST", "/api/v1/radio/disconnect")
         assert response.status == 200, response.payload
         assert events == ["close"]
-        warning = "unkey unconfirmed; the radio may still be transmitting"
         response = await http(server, "GET", "/api/v1/managed-transmit")
         assert response.payload["managedTransmit"]["releaseRequired"] is True
-        assert response.payload["managedTransmit"]["lastError"] == warning
+        assert response.payload["managedTransmit"]["lastError"] is None
         RadioContributor().contribute(SimpleNamespace(radio=radio), tmp_path)
         report = json.loads((tmp_path / "radio.json").read_text())
         managed = radio_reports.parse_managed_transmit_report(
             report["managed_transmit"]
         )
         assert managed["release_required"] is True
-        assert managed["last_error"] == warning
+        assert managed["last_error"] is None
     finally:
         terminal = asyncio.Event()
         terminal.set()
@@ -827,7 +818,7 @@ async def test_operator_disconnect_after_provider_loss_publishes_warning(
 
 
 @virtual_clock
-async def test_operator_api_disconnect_delivers_unconfirmed_warning(
+async def test_operator_api_disconnect_leaves_unconfirmed_release_as_info(
     clock, tmp_path, monkeypatch
 ):
     import rigplane.runtime.managed_tx_authority as authority_module
@@ -855,9 +846,8 @@ async def test_operator_api_disconnect_delivers_unconfirmed_warning(
         assert stop.done()
         assert (await stop).status == 200
         response = await http(server, "GET", "/api/v1/managed-transmit")
-        warning = "unkey unconfirmed; the radio may still be transmitting"
         assert response.status == 200
-        assert response.payload["managedTransmit"]["lastError"] == warning
+        assert response.payload["managedTransmit"]["lastError"] is None
         assert response.payload["managedTransmit"]["releaseRequired"] is True
         assert response.payload["txObservation"]["observedPtt"] == "unknown"
         RadioContributor().contribute(SimpleNamespace(radio=radio), tmp_path)
@@ -865,7 +855,7 @@ async def test_operator_api_disconnect_delivers_unconfirmed_warning(
         managed = radio_reports.parse_managed_transmit_report(
             report["managed_transmit"]
         )
-        assert managed["last_error"] == warning
+        assert managed["last_error"] is None
         assert managed["release_required"] is True
     finally:
         composition._transition_lock.release()

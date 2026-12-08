@@ -13,6 +13,7 @@ from typing import Protocol, runtime_checkable
 from rigplane.core.radio_protocol import ManagedTxSupervisor, TransmitStateReadable
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateStore
+from rigplane.core.tx_observation import ObservedPtt, project_observed_ptt
 from rigplane.core.tx_safety import (
     RadioTx,
     TxOutcome,
@@ -302,6 +303,10 @@ class ManagedTxComposition:
         if self._active_provider is not None:
             submission = await self._authority.submit_force_off()
             await submission.wait_settlement()
+            if self._release_readback() is ObservedPtt.UNKNOWN:
+                logger.info(
+                    "radio.detach_tx_release_unverified: no transmit readback on detach"
+                )
         self._stale_transport_identities.append(identity)
         self._live_transport_identity = None
         self._poison_active()
@@ -311,11 +316,6 @@ class ManagedTxComposition:
         self, identity: object, timeout: float, *, eligible: bool
     ) -> None:
         if identity is None or self._live_transport_identity is not identity:
-            if (
-                self._live_transport_identity is None
-                and self._authority.snapshot_nowait().state.release_required
-            ):
-                self._authority.note_unconfirmed_retirement()
             return
         self._authority.fence_provider_retirement()
         loop = asyncio.get_running_loop()
@@ -337,7 +337,7 @@ class ManagedTxComposition:
             if eligible and remaining > 0:
                 await asyncio.wait_for(release(), remaining)
         except Exception:
-            logger.warning("managed TX command-path retirement failed", exc_info=True)
+            logger.info("managed TX command-path release did not settle", exc_info=True)
         finally:
             if (
                 self._shutdown_task is None
@@ -352,8 +352,7 @@ class ManagedTxComposition:
                         "managed TX provider retirement failed", exc_info=True
                     )
             if self._authority.snapshot_nowait().state.release_required:
-                self._authority.note_unconfirmed_retirement()
-                logger.warning("unkey unconfirmed; the radio may still be transmitting")
+                logger.info("radio.detach_tx_release_unverified: retiring command path")
 
     def validate_state_store(
         self, store: StateStore, *, transport_pending: bool = False
@@ -667,6 +666,14 @@ class ManagedTxComposition:
         if not task.cancelled():
             task.exception()
 
+    def _release_readback(self) -> ObservedPtt:
+        store = self._state_store
+        return (
+            project_observed_ptt(store.snapshot())
+            if store is not None
+            else ObservedPtt.UNKNOWN
+        )
+
     async def shutdown(self, termination: asyncio.Event) -> ShutdownResult:
         async with self._transition_lock:
             task = self._shutdown_task
@@ -681,15 +688,17 @@ class ManagedTxComposition:
             if task is not None:
                 await asyncio.shield(task)
             if self._active_provider is None:
-                # The clean-close shortcut never discards a release: close()
-                # refuses an authority that still owes one, and the owed
-                # release then goes through the authority's shutdown, which
-                # reports DRAINED only after a confirmed release.
+                # No command path is available for a release or a retry.
                 try:
                     await self._authority.close()
                 except RuntimeError:
                     pass
                 else:
+                    if self._authority.snapshot_nowait().state.release_required:
+                        logger.info(
+                            "radio.detach_tx_release_unverified: no command path on shutdown"
+                        )
+                        return ShutdownResult.TERMINATED
                     return ShutdownResult.DRAINED
 
             async def retire(generation: int) -> None:
@@ -701,11 +710,15 @@ class ManagedTxComposition:
             result = await self._authority.shutdown(
                 retire_provider=retire, termination=termination
             )
-            terminal = self._active_provider
+            if (
+                result is ShutdownResult.DRAINED
+                and self._release_readback() is ObservedPtt.UNKNOWN
+            ):
+                logger.info(
+                    "radio.detach_tx_release_unverified: no transmit readback on shutdown"
+                )
             self._active_provider = None
             self._live_transport_identity = None
-            if result is ShutdownResult.TERMINATED and terminal is not None:
-                await self._retire_once(terminal)
             return result
         finally:
             recovery = self._recovery_task

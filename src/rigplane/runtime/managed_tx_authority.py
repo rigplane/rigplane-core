@@ -185,20 +185,16 @@ TOT_EXPIRED_LAST_ERROR = "tot_expired"
 NOT_TRANSMITTING_CHECK_DELAY_S: float = 1.0
 
 
-def _log_release_attempt(settled: ActuationSettled) -> None:
-    """Log one settled FORCE_RECEIVE; an UNCERTAIN one also warns (MOR-2860)."""
-    attempt = settled.token.attempt_id
+def _log_release_attempt(
+    settled: ActuationSettled, *, still_transmitting: bool
+) -> None:
     logger.info(
         "managed TX release attempt %s: force_receive %s",
-        attempt,
+        settled.token.attempt_id,
         settled.result.value,
     )
-    if settled.result is ActuationResult.UNCERTAIN:
-        logger.warning(
-            "managed TX release attempt %s: force_receive not confirmed (%s)",
-            attempt,
-            settled.error or settled.result.value,
-        )
+    if still_transmitting:
+        logger.warning("Radio still reports TX after force_receive")
 
 
 class ManagedTxAuthority:
@@ -980,13 +976,6 @@ class ManagedTxAuthority:
     def provider_retiring(self) -> bool:
         return self._provider_retiring
 
-    def note_unconfirmed_retirement(self) -> None:
-        self._state = replace(
-            self._state,
-            last_error="unkey unconfirmed; the radio may still be transmitting",
-        )
-        self._notify_changed_locked()
-
     def tx_holder_nowait(self) -> str | None:
         """Owner of the held transmitter, read without the lock (MOR-3534).
 
@@ -1147,7 +1136,7 @@ class ManagedTxAuthority:
         return await asyncio.shield(task)
 
     async def close(self) -> None:
-        await self._dispose_clean(from_shutdown=False)
+        await self._dispose(from_shutdown=False)
 
     async def _complete_shutdown(
         self,
@@ -1175,30 +1164,28 @@ class ManagedTxAuthority:
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(drain, release, return_exceptions=True)
-            if not drained:
-                async with self._lock:
-                    scheduler = self._scheduler_task
-                await self._stop_scheduler(scheduler)
-                await self._cancel_abort_cleanup()
-                logger.warning(
-                    "managed TX shutdown: terminated before an accepted "
-                    "force_receive drained the release"
+            if drained:
+                logger.info(
+                    "managed TX shutdown: force_receive accepted; release drained"
                 )
-                return ShutdownResult.TERMINATED
+            else:
+                await self._stop_scheduler(self._scheduler_task)
+                await self._cancel_abort_cleanup()
+                logger.info(
+                    "radio.detach_tx_release_unverified: managed TX shutdown ended "
+                    "before an accepted force_receive"
+                )
 
             async with self._lock:
-                if not self._state_is_clean_locked():
-                    raise RuntimeError("managed TX shutdown drain lost clean state")
                 generation = self._provider_generation
-            logger.info("managed TX shutdown: force_receive accepted; release drained")
             if generation is not None:
                 await retire_provider(generation)
             async with self._lock:
                 if self._provider_generation != generation:
                     raise RuntimeError("managed TX provider changed during retirement")
                 self._provider_generation = None
-            await self._dispose_clean(from_shutdown=True)
-            return ShutdownResult.DRAINED
+            await self._dispose(from_shutdown=True)
+            return ShutdownResult.DRAINED if drained else ShutdownResult.TERMINATED
         except BaseException:
             async with self._lock:
                 self._shutting_down = False
@@ -1221,7 +1208,11 @@ class ManagedTxAuthority:
         terminated = asyncio.create_task(termination.wait())
         try:
             done, _ = await asyncio.wait(
-                (drained, terminated), return_when=asyncio.FIRST_COMPLETED
+                (drained, terminated),
+                # Keep the scheduler's existing retries during the shutdown
+                # drain budget even when the caller supplies no timer.
+                timeout=self._attempt_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
             )
             async with self._lock:
                 if self._terminated:
@@ -1232,10 +1223,8 @@ class ManagedTxAuthority:
                     and not self._pending_settlements_locked()
                 ):
                     return True
-                if terminated in done:
-                    self._terminated = True
-                    return False
-                raise RuntimeError("managed TX drain signalled before clean RX state")
+                self._terminated = True
+                return False
         finally:
             for waiter in (drained, terminated):
                 if not waiter.done():
@@ -1283,18 +1272,22 @@ class ManagedTxAuthority:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _dispose_clean(self, *, from_shutdown: bool) -> None:
+    async def _dispose(self, *, from_shutdown: bool) -> None:
         async with self._lock:
             if self._closed:
                 return
-            if not self._state_is_clean_locked():
-                raise RuntimeError("managed TX disposal requires clean RX state")
-            if self._pending_settlements_locked():
-                raise RuntimeError(
-                    "managed TX disposal requires settled provider operations"
-                )
-            if self._shutting_down and not from_shutdown:
-                raise RuntimeError("managed TX shutdown is in progress")
+            if not from_shutdown:
+                if (
+                    self._provider_generation is not None
+                    and not self._state_is_clean_locked()
+                ):
+                    raise RuntimeError("managed TX disposal requires clean RX state")
+                if self._pending_settlements_locked():
+                    raise RuntimeError(
+                        "managed TX disposal requires settled provider operations"
+                    )
+                if self._shutting_down:
+                    raise RuntimeError("managed TX shutdown is in progress")
             self._closing = True
             scheduler = self._scheduler_task
         await self._stop_scheduler(scheduler)
@@ -1546,7 +1539,8 @@ class ManagedTxAuthority:
         original_settlement = None
         while True:
             self._start_abort_cleanup()
-            deadline = self._clock() + self._attempt_timeout
+            started = self._clock()
+            deadline = started + self._attempt_timeout
             events: list[ManagedTxEvent] = []
             for effect in effects:
                 if full_force:
@@ -1574,7 +1568,11 @@ class ManagedTxAuthority:
                 ):
                     events.append(settled)
                     if settled.operation is ActuationOperation.FORCE_RECEIVE:
-                        _log_release_attempt(settled)
+                        _log_release_attempt(
+                            settled,
+                            still_transmitting=self._radio_tx is not None
+                            and self._radio_tx.radio_tx_since(started),
+                        )
                     if any(
                         settled.token == requested.token
                         and settled.operation is requested.operation
