@@ -28,8 +28,10 @@ composes acquisition and TX policy for the shared scope hub;
   choices. `IqDiscoveredSource` carries the display label, source kind,
   technical parameters (`path`), capabilities, rate and selection reason.
   Rate can be unknown. `IqKnownPath` entries supply device-name matches,
-  ranking and optional rate defaults. Paths share a device through an explicit
-  physical identity or an unambiguous model and serial match. Audio inventory
+  ranking and optional rate metadata. Providers supply the configuration
+  parameters and can rank aliases with the same catalog preference. Paths share
+  a device through an explicit physical identity or an unambiguous model and
+  serial match. Audio inventory
   can mark paths as requiring identification and carry an explicit user mark.
 - `xiegu_udp_source.XieguUdpIqSource` — slaved UDP IQ in 1920-sample blocks; sends only a settled, in-range centre minus offset after silence; owns its receive port exclusively and retries transient name-resolution failures once per stall interval without sending commands; no stop exists.
 - `IqDisplaySettings` — Protocol for the controller's read-only
@@ -54,8 +56,8 @@ composes acquisition and TX policy for the shared scope hub;
   subscription projects its own view from the full native capture.
 - `sdr.runtime` — `list_iq_source_descriptors(profile_protocol)` returns
   eligible schemas. `discover_iq_sources()` returns provider results and
-  ranked device choices using async metadata probes. Soapy accepts optional
-  `device_args` and `sample_rate_hz` discovery hints. Pass the chosen `kind`
+  ranked device choices validated through each provider's parser. Soapy accepts
+  optional `device_args` and `sample_rate_hz` discovery hints. Pass the chosen `kind`
   and `path` to `parse_iq_source_spec()` for validation before `build_source()`.
   `resolve_legacy_sdr_options()` keeps the legacy CLI and environment mapping.
 

@@ -24,9 +24,10 @@ import glob
 import logging
 import math
 import os
+import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from rigplane.core.env_config import get_sdr_env_overrides
@@ -61,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 #: Max display span / sample rate: the controller's per-edge guard band
 #: cannot cover a wider span.
-SPAN_LIMIT_RATIO = 0.6
+SPAN_LIMIT_RATIO = 3 / 5
 
 
 def resolve_sdr_config(
@@ -110,14 +111,14 @@ def resolve_sdr_config(
             extra[key] = value
         values["extra_settings"] = extra
     config = SdrConfig.from_mapping(values)
-    _validate_span(config)
+    _validate_soapy_config(config)
     return config
 
 
-def _validate_span(config: SdrConfig) -> None:
-    if config.span_hz is not None and config.span_hz > SPAN_LIMIT_RATIO * (
-        config.sample_rate_hz
-    ):
+def _validate_soapy_config(config: SdrConfig) -> None:
+    if config.sample_rate_hz > sys.float_info.max:
+        raise ValueError("sample_rate_hz: must fit in a native double")
+    if config.span_hz is not None and 5 * config.span_hz > 3 * config.sample_rate_hz:
         raise ValueError(
             f"--sdr-span-hz: span {config.span_hz} Hz exceeds "
             f"{SPAN_LIMIT_RATIO} × --sdr-sample-rate "
@@ -327,22 +328,37 @@ async def discover_iq_sources(
         raise ValueError("timeout_s: must be finite and positive")
     params_by_kind = params_by_kind or {}
 
+    def is_selectable(path: IqDevicePath) -> bool:
+        if path.kind not in eligible:
+            return False
+        try:
+            return parse_iq_source_spec(path.kind, path.params).kind == path.kind
+        except ValueError:
+            return False
+
     async def probe(kind: str, entry: _SourceKind) -> IqProviderDiscovery:
         if entry.discover is None:
             return IqProviderDiscovery("unknown", "not_probed")
         try:
             async with asyncio.timeout(timeout_s):
-                return await entry.discover(params_by_kind.get(kind, {}))
+                result = await entry.discover(params_by_kind.get(kind, {}))
+                paths = tuple(
+                    path
+                    for path in result.paths
+                    if path.kind == kind and is_selectable(path)
+                )
+                if result.paths and not paths and result.state == "found":
+                    return replace(result, state="error", paths=paths)
+                return replace(result, paths=paths)
         except TimeoutError:
             return IqProviderDiscovery("unknown", "timeout")
         except Exception:  # noqa: BLE001 - isolate unhealthy providers
             logger.debug("IQ discovery failed for source kind %s", kind)
             return IqProviderDiscovery("unknown", "error")
 
-    registered = dict(_SOURCE_KINDS)
     eligible = {
         kind: entry
-        for kind, entry in registered.items()
+        for kind, entry in _SOURCE_KINDS.items()
         if entry.descriptor is None or entry.descriptor.is_eligible(profile_protocol)
     }
     results = await asyncio.gather(
@@ -350,11 +366,7 @@ async def discover_iq_sources(
     )
     providers = dict(zip(eligible, results, strict=True))
     paths = [path for result in results for path in result.paths]
-    paths.extend(
-        path
-        for path in extra_paths
-        if path.kind in eligible or path.kind not in registered
-    )
+    paths.extend(path for path in extra_paths if is_selectable(path))
     return IqDiscoveryResult(providers, choose_device_paths(paths, known_paths))
 
 
@@ -366,7 +378,7 @@ def _udp_source_factory(spec: UdpIqSourceSpec) -> IqSource:
 
 def _parse_soapy(params: Mapping[str, Any]) -> SoapySourceSpec:
     config = SdrConfig.from_mapping(params)
-    _validate_span(config)
+    _validate_soapy_config(config)
     return SoapySourceSpec(config)
 
 

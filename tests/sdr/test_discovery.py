@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import os
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -66,6 +68,66 @@ def test_builtin_descriptors_and_parser():
         )
 
 
+def test_typed_parser_rejects_sample_rate_outside_native_range():
+    with pytest.raises(ValueError, match="sample_rate_hz"):
+        runtime.parse_iq_source_spec(
+            "soapy", {"device_args": "test", "sample_rate_hz": 10**400, "span_hz": 1}
+        )
+
+
+def test_typed_parser_compares_large_spans_exactly():
+    rate = 10**20 + 10
+    span = 3 * rate // 5
+    params = {"device_args": "test", "sample_rate_hz": rate, "span_hz": span}
+    spec = runtime.parse_iq_source_spec("soapy", params)
+    assert isinstance(spec, SoapySourceSpec)
+    assert spec.config.span_hz == span
+    with pytest.raises(ValueError, match="span"):
+        runtime.parse_iq_source_spec("soapy", {**params, "span_hz": span + 1})
+
+
+@dataclass(frozen=True)
+class _AudioSpec:
+    input: str
+    kind: str = "audio"
+
+
+@dataclass(frozen=True)
+class _DriverSpec:
+    serial: str
+    sample_rate_hz: int = 384_000
+    kind: str = "sdr"
+
+
+def _register_audio(registry, *, discover=None):
+    registry.register_source_kind(
+        "audio",
+        lambda spec: FakeIqSource(),
+        descriptor=IqSourceDescriptor(
+            "audio", "Audio I/Q", (IqParameter("input", "string", required=True),)
+        ),
+        parse=lambda params: _AudioSpec(**params),
+        discover=discover,
+    )
+
+
+def _register_driver(registry, *, discover=None):
+    registry.register_source_kind(
+        "sdr",
+        lambda spec: FakeIqSource(),
+        descriptor=IqSourceDescriptor(
+            "sdr",
+            "SDR",
+            (
+                IqParameter("serial", "string", required=True),
+                IqParameter("sample_rate_hz", "integer", default=384_000, minimum=1),
+            ),
+        ),
+        parse=lambda params: _DriverSpec(**params),
+        discover=discover,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["empty", "busy"])
 async def test_provider_available_with_empty_or_busy_scan(registry, state):
@@ -110,9 +172,18 @@ async def test_discovery_deadline_keeps_other_provider_results(registry, virtual
 @pytest.mark.asyncio
 async def test_discovery_chooses_known_device_path_and_honours_user_mark(registry):
     async def probe(_params):
-        return IqProviderDiscovery("available", "found", (driver,))
+        return IqProviderDiscovery(
+            "available", "found" if driver_paths else "empty", driver_paths
+        )
 
-    driver = IqDevicePath("sdr", "Named SDR", {"serial": "001"}, serial="001")
+    driver = IqDevicePath(
+        "sdr",
+        "Named SDR",
+        {"serial": "001", "sample_rate_hz": 384_000},
+        sample_rate_hz=384_000,
+        serial="001",
+    )
+    driver_paths = (driver,)
     audio = IqDevicePath(
         "audio",
         "USB IQ",
@@ -143,7 +214,8 @@ async def test_discovery_chooses_known_device_path_and_honours_user_mark(registr
             model="demo",
         ),
     )
-    registry.register_source_kind("sdr", lambda spec: FakeIqSource(), discover=probe)
+    _register_driver(registry, discover=probe)
+    _register_audio(registry)
     result = await registry.discover_iq_sources(
         extra_paths=(audio, generic, marked),
         known_paths=facts,
@@ -157,7 +229,7 @@ async def test_discovery_chooses_known_device_path_and_honours_user_mark(registr
     assert manual.label == "I/Q input from the radio"
     assert manual.reason == "Marked as I/Q by the user"
 
-    registry._SOURCE_KINDS.clear()
+    driver_paths = ()
     fallback = await registry.discover_iq_sources(
         extra_paths=(audio,), known_paths=facts
     )
@@ -166,20 +238,60 @@ async def test_discovery_chooses_known_device_path_and_honours_user_mark(registr
     assert picked.capabilities.tuning == "slaved"
     assert picked.sample_rate_hz == 192_000
     assert picked.reason == "Sound-card compatibility mode"
+    assert registry.parse_iq_source_spec(picked.kind, picked.path) == _AudioSpec("usb")
 
 
 @pytest.mark.asyncio
 async def test_same_model_with_different_serials_yields_two_devices(registry):
+    _register_driver(registry)
+    _register_audio(registry)
     paths = (
-        IqDevicePath("driver", "Device", {"serial": "A"}, serial="A"),
-        IqDevicePath("audio", "USB Audio", {"serial": "B"}, serial="B"),
+        IqDevicePath("sdr", "Device", {"serial": "A"}, serial="A"),
+        IqDevicePath("audio", "USB Audio", {"input": "usb"}, serial="B"),
     )
     facts = (
-        IqKnownPath("driver", "Device", 100, "Full-rate driver", model="demo"),
+        IqKnownPath("sdr", "Device", 100, "Full-rate driver", model="demo"),
         IqKnownPath("audio", "USB Audio", 10, "Sound-card mode", model="demo"),
     )
     result = await registry.discover_iq_sources(extra_paths=paths, known_paths=facts)
-    assert [source.kind for source in result.sources] == ["driver", "audio"]
+    assert [source.kind for source in result.sources] == ["sdr", "audio"]
+
+
+async def test_discovery_validates_candidates_before_ranking(registry):
+    invalid = IqDevicePath(
+        "sdr", "Preferred", {"serial": "A", "sample_rate_hz": 0}, physical_id="usb:A"
+    )
+    unregistered = IqDevicePath("other", "Unknown", {})
+    fallback = IqDevicePath("audio", "Alternate", {"input": "usb"}, physical_id="usb:A")
+
+    async def discover(_params):
+        return IqProviderDiscovery(
+            "available", "found", (invalid, fallback, unregistered)
+        )
+
+    _register_driver(registry, discover=discover)
+    _register_audio(registry)
+    result = await registry.discover_iq_sources(
+        extra_paths=(fallback, unregistered),
+        known_paths=(IqKnownPath("sdr", "Preferred", 100, "Preferred path"),),
+    )
+    assert result.providers["sdr"].paths == ()
+    assert result.providers["sdr"].state == "error"
+    [picked] = result.sources
+    assert registry.parse_iq_source_spec(picked.kind, picked.path) == _AudioSpec("usb")
+
+
+async def test_frozen_discovery_reports_packaging_reason(monkeypatch):
+    async def spawn(*_args, **_kwargs):
+        pytest.fail("The unpackaged probe must not start inside a frozen app")
+
+    monkeypatch.setattr(soapy_source.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    result = await runtime.discover_iq_sources()
+    assert result.providers["soapy"] == IqProviderDiscovery(
+        "unknown", "not_probed", reason="packaged_probe_unavailable"
+    )
+    assert not result.sources
 
 
 @pytest.mark.parametrize(
@@ -195,7 +307,9 @@ def test_soapy_loader_failure(monkeypatch, exc, availability):
         raise exc
 
     monkeypatch.setattr(soapy_source, "import_module", fail)
-    assert soapy_source._inspect_soapy("") == (availability, "not_probed", [])
+    assert soapy_source._inspect_soapy("") == IqProviderDiscovery(
+        availability, "not_probed"
+    )
 
 
 @pytest.mark.parametrize(
@@ -214,7 +328,9 @@ def test_soapy_uses_native_module_search(
         return []
 
     _fake_soapy(monkeypatch, registrations, enumerate_)
-    assert soapy_source._inspect_soapy("driver=test") == (availability, state, [])
+    assert soapy_source._inspect_soapy("driver=test") == IqProviderDiscovery(
+        availability, state
+    )
 
 
 def _fake_soapy(monkeypatch, registrations, enumerate_):
@@ -227,7 +343,7 @@ def _fake_soapy(monkeypatch, registrations, enumerate_):
         "import_module",
         lambda name: SimpleNamespace(
             listModules=lambda: ["/effective/module"],
-            loadModules=lambda: None,
+            loadModule=lambda _path: "",
             getLoaderResult=loader_result,
             Device=SimpleNamespace(enumerate=enumerate_),
             KwargsFromString=lambda args: dict(
@@ -245,7 +361,9 @@ def test_soapy_reports_busy_when_enumeration_exposes_it(monkeypatch):
         raise OSError(errno.EBUSY, "device in use")
 
     _fake_soapy(monkeypatch, {"test": ""}, busy)
-    assert soapy_source._inspect_soapy("driver=test") == ("available", "busy", [])
+    assert soapy_source._inspect_soapy("driver=test") == IqProviderDiscovery(
+        "available", "busy"
+    )
 
 
 def test_soapy_retains_names_and_device_arguments(monkeypatch):
@@ -256,10 +374,101 @@ def test_soapy_retains_names_and_device_arguments(monkeypatch):
             {"driver": "test", "serial": "001", "label": "Soapy Name, #1"},
         ],
     )
-    assert soapy_source._inspect_soapy("driver=test") == (
+    assert soapy_source._inspect_soapy("driver=test") == IqProviderDiscovery(
         "available",
         "found",
-        [("Soapy Name, #1", "driver=test,serial=001", None, "001")],
+        (
+            IqDevicePath(
+                "soapy",
+                "Soapy Name, #1",
+                {"device_args": "driver=test,serial=001"},
+                serial="001",
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+def sdrplay_binding(tmp_path, monkeypatch):
+    (tmp_path / "SoapySDR.py").write_text(
+        """
+import os
+
+scenario = os.environ["TEST_SOAPY_SCENARIO"]
+
+def listModules():
+    return ["/effective/modules/libsdrPlaySupport.so"]
+
+def loadModule(path):
+    if scenario == "missing_api":
+        return f"dlopen({path}): Library not loaded: /usr/local/lib/libsdrplay_api.so"
+    return ""
+
+def getLoaderResult(path):
+    return {} if scenario == "missing_api" else {"sdrplay": ""}
+
+def KwargsFromString(args):
+    return dict(pair.split("=", 1) for pair in args.split(",") if pair)
+
+def KwargsToString(args):
+    return ",".join(f"{key}={value}" for key, value in args.items())
+
+class Device:
+    @staticmethod
+    def enumerate(args):
+        if scenario == "stopped_api":
+            os.write(2, b"[ERROR] SoapySDR::Device::enumerate(sdrplay) "
+                        b"sdrplay_api_Open() failed: sdrplay_api_ServiceNotResponding\\n")
+        if scenario != "devices":
+            return []
+        return [dict(driver="sdrplay", serial=serial, mode=mode,
+                     label=f"SDRplay {serial} RSPduo ({mode})")
+                for serial in ("A", "B") for mode in ("DT", "MA", "ST")]
+""",
+        encoding="utf-8",
+    )
+    pythonpath = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv(
+        "PYTHONPATH", str(tmp_path) + (os.pathsep + pythonpath if pythonpath else "")
+    )
+    monkeypatch.setenv("TEST_SOAPY_SCENARIO", "devices")
+
+
+async def test_soapy_picks_one_single_tuner_path_per_rspduo(sdrplay_binding):
+    result = await runtime.discover_iq_sources(
+        params_by_kind={
+            "soapy": {"device_args": "driver=sdrplay", "sample_rate_hz": 2_000_000}
+        }
+    )
+    assert len(result.sources) == 2
+    assert len({source.label for source in result.sources}) == 2
+    for serial, source in zip(("A", "B"), result.sources, strict=True):
+        spec = runtime.parse_iq_source_spec(source.kind, source.path)
+        assert isinstance(spec, SoapySourceSpec)
+        assert spec.config.sample_rate_hz == source.sample_rate_hz == 2_000_000
+        args = dict(part.split("=", 1) for part in spec.config.device_args.split(","))
+        assert args["serial"] == serial
+        assert args["mode"] == "ST"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("missing_api", ("native_loader_failed", "not_probed", "vendor_api_missing")),
+        ("stopped_api", ("available", "error", "vendor_api_unavailable")),
+        ("unplugged", ("available", "empty", None)),
+    ],
+)
+async def test_soapy_probe_reports_api_evidence(
+    sdrplay_binding, monkeypatch, scenario, expected
+):
+    monkeypatch.setenv("TEST_SOAPY_SCENARIO", scenario)
+    result = await runtime.discover_iq_sources(
+        params_by_kind={"soapy": {"device_args": "driver=sdrplay"}}
+    )
+    availability, state, reason = expected
+    assert result.providers["soapy"] == IqProviderDiscovery(
+        availability, state, reason=reason
     )
 
 

@@ -16,6 +16,9 @@ IqProviderAvailability = Literal[
     "available", "binding_missing", "native_loader_failed", "module_missing", "unknown"
 ]
 IqDiscoveryState = Literal["not_probed", "empty", "found", "busy", "timeout", "error"]
+IqDiscoveryReason = Literal[
+    "packaged_probe_unavailable", "vendor_api_missing", "vendor_api_unavailable"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +92,7 @@ class IqDevicePath:
     requires_identification: bool = False
     user_marked: bool = False
     busy: bool = False
+    preference: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +123,7 @@ class IqProviderDiscovery:
     availability: IqProviderAvailability
     state: IqDiscoveryState
     paths: tuple[IqDevicePath, ...] = ()
+    reason: IqDiscoveryReason | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,7 +156,7 @@ def choose_device_paths(
 
     ambiguous = {key[:2] for key, count in serial_counts.items() if count > 1}
     chosen: dict[
-        str | int | tuple[str, str], tuple[tuple[bool, int], IqDiscoveredSource]
+        str | int | tuple[str, str], tuple[tuple[bool, int, int], IqDiscoveredSource]
     ] = {}
     for ordinal, (path, rule, identity) in enumerate(candidates):
         key: str | int | tuple[str, str] = ordinal
@@ -161,15 +166,12 @@ def choose_device_paths(
             ids = physical_ids[identity]
             if len(ids) <= 1:
                 key = next(iter(ids), identity)
-        rank = (not path.busy, rule.preference if rule else 0)
+        rank = (not path.busy, rule.preference if rule else 0, path.preference)
         if key in chosen and chosen[key][0] >= rank:
             continue
-        params = dict(path.params)
-        configured_rate = params.get("sample_rate_hz")
-        rate = configured_rate if type(configured_rate) is int else path.sample_rate_hz
-        if rate is None and rule and rule.sample_rate_hz is not None:
+        rate = path.sample_rate_hz
+        if rate is None and rule:
             rate = rule.sample_rate_hz
-            params.setdefault("sample_rate_hz", rate)
         reason = "Discovered by the provider"
         if path.user_marked:
             reason = "Marked as I/Q by the user"
@@ -182,7 +184,7 @@ def choose_device_paths(
                 label=" ".join(
                     "".join(char for char in path.label if char.isprintable()).split()
                 ),
-                path=params,
+                path=dict(path.params),
                 capabilities=path.capabilities,
                 sample_rate_hz=rate,
                 reason=reason,

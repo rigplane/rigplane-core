@@ -17,6 +17,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import asdict, replace
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Callable
@@ -25,9 +26,8 @@ from rigplane.core._optional_deps import _require_numpy, _require_soapysdr
 
 from .descriptors import (
     IqDevicePath,
-    IqDiscoveryState,
+    IqDiscoveryReason,
     IqParameterValue,
-    IqProviderAvailability,
     IqProviderDiscovery,
 )
 from .types import IqBlock, IqSourceFacts, SdrConfig
@@ -43,51 +43,71 @@ _CLOSE_JOIN_TIMEOUT_S = 5.0
 _PERMISSIVE_RANGE_HZ = (0, 6_000_000_000)
 
 
-def _inspect_soapy(
-    device_args: str,
-) -> tuple[
-    IqProviderAvailability,
-    IqDiscoveryState,
-    list[tuple[str, str, str | None, str | None]],
-]:
+def _sdrplay_api_unavailable(message: str) -> bool:
+    text = message.casefold()
+    return "sdrplay_api_servicenotresponding" in text or (
+        "sdrplay_api_open" in text and ("failed" in text or "error" in text)
+    )
+
+
+def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDiscovery:
     try:
         soapy = import_module("SoapySDR")
     except ModuleNotFoundError as exc:
-        reason = "binding_missing" if exc.name == "SoapySDR" else "native_loader_failed"
-        return reason, "not_probed", []
+        return IqProviderDiscovery(
+            "binding_missing" if exc.name == "SoapySDR" else "native_loader_failed",
+            "not_probed",
+        )
     except Exception:  # noqa: BLE001 - the binding raises a plain Exception on ABI mismatch
-        return "native_loader_failed", "not_probed", []
+        return IqProviderDiscovery("native_loader_failed", "not_probed")
 
     filters = dict(soapy.KwargsFromString(device_args))
     driver = filters.get("driver")
-    soapy.loadModules()
-    registrations = [dict(soapy.getLoaderResult(path)) for path in soapy.listModules()]
-    drivers = {
-        name
-        for entries in registrations
-        for name, error in entries.items()
-        if not error
-    }
+    drivers: set[str] = set()
+    failed = False
+    reason: IqDiscoveryReason | None = None
+    for path in soapy.listModules():
+        load_error = soapy.loadModule(path)
+        entries = dict(soapy.getLoaderResult(path))
+        drivers.update(name for name, error in entries.items() if not error)
+        failed |= any(
+            error for name, error in entries.items() if driver in (None, name)
+        )
+        sdrplay_module = "sdrplaysupport" in Path(path).name.casefold()
+        if load_error and (driver is None or (driver == "sdrplay" and sdrplay_module)):
+            failed = True
+            if sdrplay_module and any(
+                "sdrplay_api" in line
+                and any(
+                    token in line
+                    for token in ("not loaded", "not found", "no such file")
+                )
+                for line in load_error.casefold().splitlines()
+            ):
+                reason = "vendor_api_missing"
     drivers.discard("null")
     if (driver is not None and driver not in drivers) or not drivers:
-        failed = any(
-            error
-            for entries in registrations
-            for name, error in entries.items()
-            if driver is None or driver == name
+        return IqProviderDiscovery(
+            "native_loader_failed" if failed else "module_missing",
+            "not_probed",
+            reason=reason,
         )
-        return "native_loader_failed" if failed else "module_missing", "not_probed", []
 
     try:
         matches = soapy.Device.enumerate(filters)
     except OSError as exc:
-        return "available", "busy" if exc.errno == errno.EBUSY else "error", []
-    except RuntimeError:
-        return "available", "error", []
+        return IqProviderDiscovery(
+            "available", "busy" if exc.errno == errno.EBUSY else "error", reason=reason
+        )
+    except RuntimeError as exc:
+        if _sdrplay_api_unavailable(str(exc)):
+            reason = "vendor_api_unavailable"
+        return IqProviderDiscovery("available", "error", reason=reason)
 
-    rows = []
+    rows: list[tuple[str, IqDevicePath]] = []
     for match in matches:
-        params = {**filters, **dict(match)}
+        observed = dict(match)
+        params = {**filters, **observed}
         if params.get("driver") not in drivers:
             continue
         label = params.get("label") or params.get("driver") or "SoapySDR"
@@ -95,29 +115,75 @@ def _inspect_soapy(
             params.pop("label", None)
         args = soapy.KwargsToString(params)
         if dict(soapy.KwargsFromString(args)) == params:
-            serial = params.get("serial") if params["driver"] != "remote" else None
-            rows.append((label, args, params.get("hardware"), serial))
+            serial = (
+                observed.get("serial")
+                if "remote" not in (driver, params["driver"])
+                else None
+            )
+            hardware_name = params.get("hardware")
+            physical_id = None
+            preference = 0
+            if (
+                params["driver"] == "sdrplay"
+                and serial
+                and any(
+                    "rspduo" in name.casefold() for name in (label, hardware_name or "")
+                )
+            ):
+                physical_id = f"soapy:sdrplay:rspduo:{serial}"
+                preference = int(params.get("mode") == "ST")
+                label = f"SDRplay RSPduo ({serial})"
+                hardware_name = "RSPduo"
+            config: dict[str, IqParameterValue] = {"device_args": args}
+            if rate is not None:
+                config["sample_rate_hz"] = rate
+            rows.append(
+                (
+                    args,
+                    IqDevicePath(
+                        "soapy",
+                        label,
+                        config,
+                        sample_rate_hz=rate,
+                        physical_id=physical_id,
+                        hardware_name=hardware_name,
+                        serial=serial,
+                        preference=preference,
+                    ),
+                )
+            )
 
-    counts = Counter(row[1] for row in rows)
-    unique = [row for row in rows if counts[row[1]] == 1]
-    if matches and not unique:
-        return "available", "error", []
-    return "available", "found" if unique else "empty", unique
+    counts = Counter(args for args, _ in rows)
+    unique = tuple(path for args, path in rows if counts[args] == 1)
+    if unique:
+        return IqProviderDiscovery("available", "found", unique, reason=reason)
+    return IqProviderDiscovery(
+        "available", "error" if matches or reason else "empty", reason=reason
+    )
 
 
 def _discovery_main() -> None:
     from .runtime import apply_remote_only_env
 
-    args, root = json.load(sys.stdin)
+    args, rate, root = json.load(sys.stdin)
     apply_remote_only_env(args, create_root=lambda: root)
-    Path(root, "result.json").write_text(
-        json.dumps(_inspect_soapy(args)), encoding="utf-8"
-    )
+    result = _inspect_soapy(args, rate)
+    if result.availability == "available" and result.state != "busy":
+        with Path(root, "native.log").open(encoding="utf-8", errors="replace") as log:
+            if any(_sdrplay_api_unavailable(line) for line in log):
+                result = replace(
+                    result,
+                    state="found" if result.paths else "error",
+                    reason="vendor_api_unavailable",
+                )
+    Path(root, "result.json").write_text(json.dumps(asdict(result)), encoding="utf-8")
 
 
 async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
     if getattr(sys, "frozen", False):
-        return IqProviderDiscovery("unknown", "not_probed")
+        return IqProviderDiscovery(
+            "unknown", "not_probed", reason="packaged_probe_unavailable"
+        )
     args = params.get("device_args", "")
     rate = params.get("sample_rate_hz")
     if not isinstance(args, str):
@@ -126,16 +192,17 @@ async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
         raise ValueError("sample_rate_hz: expected positive integer")
     # Keep probing independent of the live process's Soapy plugin loader.
     with tempfile.TemporaryDirectory(prefix="rigplane-iq-probe-") as root:
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-c",
-            "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        with Path(root, "native.log").open("wb") as log:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=log,
+                stderr=log,
+            )
         try:
-            await process.communicate(json.dumps((args, root)).encode())
+            await process.communicate(json.dumps((args, rate, root)).encode())
         except asyncio.CancelledError:
             with suppress(ProcessLookupError):
                 process.kill()
@@ -143,25 +210,18 @@ async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
             raise
         if process.returncode:
             return IqProviderDiscovery("unknown", "error")
-        availability, state, rows = json.loads(
-            Path(root, "result.json").read_text("utf-8")
-        )
-    paths = []
-    for label, device_args, hardware_name, serial in rows:
-        path: dict[str, IqParameterValue] = {"device_args": device_args}
-        if rate is not None:
-            path["sample_rate_hz"] = rate
-        paths.append(
+        result = json.loads(Path(root, "result.json").read_text("utf-8"))
+    return IqProviderDiscovery(
+        result["availability"],
+        result["state"],
+        tuple(
             IqDevicePath(
-                "soapy",
-                label,
-                path,
-                sample_rate_hz=rate,
-                hardware_name=hardware_name,
-                serial=serial,
+                **{**path, "capabilities": IqSourceFacts(**path["capabilities"])}
             )
-        )
-    return IqProviderDiscovery(availability, state, tuple(paths))
+            for path in result["paths"]
+        ),
+        reason=result["reason"],
+    )
 
 
 class _SoapySession:
