@@ -1,5 +1,17 @@
 """Hamlib RIG_MODE bits supported by the rigctld server."""
 
+CIV_TO_HAMLIB_MODE: dict[int, str] = {
+    0x00: "LSB",
+    0x01: "USB",
+    0x02: "AM",
+    0x03: "CW",
+    0x04: "RTTY",
+    0x05: "FM",
+    0x06: "WFM",
+    0x07: "CWR",
+    0x08: "RTTYR",
+}
+
 HAMLIB_MODE_MASKS: dict[str, int] = {
     "AM": 0x001,
     "CW": 0x002,

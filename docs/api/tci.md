@@ -61,8 +61,8 @@ only. A refused PTT is `trx:0,false;` to the requester only.
 | TCI command | Behaviour |
 |---|---|
 | `vfo:0,0` / `vfo:0,1` | Channel 0 sets the frequency; channel 1 (VFO B) sets it through the relative-VFO surface and stays readable with split off |
-| `modulation:0,<name>` | `AM LSB USB CW FM WFM DIGL DIGU` (`TCI_TO_CORE_MODE`); `DIGL` is LSB with data on, `DIGU` is USB with data on; anything outside `modulations_list` is ignored |
-| `split_enable:0,<bool>` | `false` while a client programs channel 1 never erases it |
+| `modulation:0,<name>` | `modulations_list` comes from the active profile. `CW` retains the current CW family member. `DIGL` and `DIGU` select the profile's lower or upper sideband DATA mode. On refusal, the requester receives the current modulation and the server logs the reason at warning level. TCI has no error frame. |
+| `split_enable:0,<bool>` | Enabling split requires a profile that can synchronize the TX mode with RX. Disabling split preserves the channel 1 frequency. |
 | `trx:0,<bool>` | PTT through the managed authority only (see below); `trx:0,true,<anything>` is refused — no source is keyed until the audio phase |
 | `drive:0,<0..100>` | Power level through `resolve_power_level_target`; reply and notification always carry `0,<power>` |
 | `rit_enable`, `xit_enable`, `rit_offset`, `xit_offset` | Capability-gated; RIT and XIT offsets are one value |

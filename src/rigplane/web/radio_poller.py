@@ -2175,6 +2175,7 @@ class RadioPoller:
         command_source = source
         from ..radio_protocol import (
             MemoryCapable,
+            write_mode,
         )
 
         match cmd:
@@ -2302,10 +2303,7 @@ class RadioPoller:
                         )
                     )
                 # Receiver addressing as for SetFreq above (MOR-3591).
-                if rx != 0:
-                    await radio.set_mode(mode, fw, receiver=rx)
-                else:
-                    await radio.set_mode(mode, fw)
+                await write_mode(radio, mode, fw, receiver=rx)
                 # Compatibility mirror until web state delivery reads StateStore.
                 if self._radio_state:
                     target = (

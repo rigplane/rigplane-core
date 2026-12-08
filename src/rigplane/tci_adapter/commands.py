@@ -24,7 +24,6 @@ __all__ = [
     "TCI_TO_CORE_MODE",
     "TIER_AB_COMMANDS",
     "UNMAPPED_CORE_MODES",
-    "modulations_list",
 ]
 
 #: Announced program name. Open (design Q4): the coordinator may change it
@@ -110,25 +109,3 @@ SPOT_COMMANDS = frozenset({"spot", "spot_delete", "spot_clear"})
 
 #: ``start``/``stop`` have no Core equivalent and are echoed (spec 5.5, C2).
 START_STOP_COMMANDS = frozenset({"start", "stop"})
-
-
-def modulations_list(
-    profile_modes: tuple[str, ...] | list[str], *, data_capable: bool
-) -> tuple[str, ...]:
-    """Intersect TCI names with the modes the profile supports (spec 5.4).
-
-    ``DIGL``/``DIGU`` need the matching sideband in the profile *and* a
-    radio that implements the DATA-mode command.
-    """
-    supported = {str(mode).upper() for mode in profile_modes}
-    names = []
-    for name in CANONICAL_TCI_MODE_ORDER:
-        if name == "DIGL":
-            if data_capable and "LSB" in supported:
-                names.append(name)
-        elif name == "DIGU":
-            if data_capable and "USB" in supported:
-                names.append(name)
-        elif name in supported:
-            names.append(name)
-    return tuple(names)

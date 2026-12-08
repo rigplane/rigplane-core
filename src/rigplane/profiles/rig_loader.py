@@ -192,8 +192,7 @@ CTCSS_TONE_MAX_CENTIHZ = 25410
 _CTCSS_CAPABILITIES = frozenset({"repeater_tone", "tsql", "sql_type"})
 
 _REQUIRED_SECTIONS = ("radio", "capabilities", "modes", "filters", "vfo")
-# MOR-3679: only ``cw`` has a consumer; add a family when a consumer needs it.
-KNOWN_MODE_FAMILIES = frozenset({"cw"})
+KNOWN_MODE_FAMILIES = frozenset({"cw", "rtty", "data"})
 
 
 def _parse_mode_entries(

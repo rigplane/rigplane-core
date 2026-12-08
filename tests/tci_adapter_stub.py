@@ -138,6 +138,7 @@ class StubIcomRadio:
         return self.data_a
 
     async def get_split(self) -> bool:
+        self._fail("get_split")
         return self.split
 
     async def set_split(self, on: bool) -> None:
@@ -262,7 +263,7 @@ class StubIcomRadio:
         self.mod_inputs[2] = int(source)
 
     def supports_command(self, name: str) -> bool:
-        return name == "set_data_mode"
+        return name in {"set_data_mode", "write_relative_vfo_mode"}
 
 
 @dataclass

@@ -405,7 +405,7 @@ in 6.
 |---|---|---|---|
 | `vfo:0,0` R/S | A | read: `StateStore` freq of receiver 0; set: intent `set_freq{freq, receiver=0}` | echo the frequency the radio reached; echo current on no-op or failure |
 | `vfo:0,1` R/S | A | read: the unselected VFO's frequency, independent of split; set: intent `set_split_freq` if `RelativeVfoFrequencyWritable`, else echo current | reply even on no-op (WSJT-X waits 1 s); a write with split off must stay readable and must survive enabling split |
-| `modulation:0[,mode]` R/S | A | names in 5.6; set: intent `set_mode`, plus `set_data_mode` for DIGU/DIGL | applies `audio.route.rigctld_wsjtx_policy` for data mode and TX input (P0d shares the glue now in `rigctld/server.py: _apply_wsjtx_data_mod_input`) |
+| `modulation:0[,mode]` R/S | A | names in 5.6; set: profile-native `set_mode`, plus `set_data_mode` on radios with a separate DATA register | sends actual state and logs the reason on refusal; TCI has no error frame for modulation |
 | `split_enable:0[,bool]` R/S | A | `SplitCapable.get_split/set_split` via intent `set_split`; no capability: always `false` | `false` while a client programs channel 1 must not erase it ([AS]) |
 | `trx:0[,bool[,source]]` R/S | A | PTT through the managed ingress (7) | reply `trx:0,false;` on every refusal; `source` handling in 7.3 |
 | `drive:0[,0..100]` R/S | A | read: normalised power level; set: intent `set_rf_power` with `value/100.0`, resolved by `core/command_service.py: resolve_power_level_target` (clamps to the profile range) | reply carries `0,<power>` always |
@@ -436,9 +436,10 @@ data-mode flag, in both directions:
 `rigctld` maps `PKTLSB`/`PKTUSB` the same way. `NFM`, `SAM`, `DSB`, `DRM` are
 **not announced and not accepted**: `core/types.py: Mode` has no `NFM` member
 (narrow FM is a filter width, not a mode), and a request for a name outside
-`modulations_list` is ignored per 6.1. A Core mode with no TCI name (`RTTY`,
-`RTTY_R`, `CW_R`, `PSK`, `PSK_R`, `DV`) is not projected: `modulation` keeps the
-last announced value and the unmapped mode is logged once. The test iterates
+`modulations_list` leaves the radio unchanged. `CW` resolves through the profile's
+CW family. It keeps the current member when possible and uses the first member
+otherwise. Readback of a CW family member projects as `CW`. Modes without a TCI
+name, such as `RTTY` and `DV`, retain the last announced modulation. The test iterates
 every member of the real `Mode` enum and requires each to be either mapped or
 listed as unmapped, so a new `Mode` member fails it until classified. This is
 TCI vocabulary, which belongs to the adapter; which names a radio actually

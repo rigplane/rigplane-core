@@ -149,7 +149,12 @@ async def test_power_normalized_half_is_drive_50() -> None:
 
 async def test_yaesu_data_u_projects_digu() -> None:
     """Gate notifier:210 — native Yaesu DATA-U projects to DIGU."""
-    radio = StubIcomRadio()
+    from pathlib import Path
+
+    from rigplane.profiles.rig_loader import load_rig
+
+    profile = load_rig(Path(__file__).resolve().parents[1] / "rigs" / "ftx1.toml")
+    radio = StubIcomRadio(profile=profile.to_profile())
     store = build_store(
         {
             FieldPath.active("main", "freq_mode", "freq_hz"): 14_074_000,

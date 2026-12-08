@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.profiles.rig_loader import discover_rigs, load_rig
+from rigplane.runtime.radio import IcomRadio
 from rigplane.tci.handler import CommandOutcome
+from rigplane.tci_adapter.notifier import announced_modulations
 from rigplane.testing.timing import await_until
 
 from tci_adapter_stub import (
@@ -20,6 +28,45 @@ from tci_adapter_stub import (
     make_handler,
     observe,
 )
+from test_rigctld_ftx_split_gate import FtxSplitPeer
+
+
+RIGS = Path(__file__).resolve().parents[1] / "rigs"
+
+
+@pytest.mark.parametrize("rig", discover_rigs(RIGS).values(), ids=lambda rig: rig.model)
+async def test_shipped_profile_modulations(rig):
+    profile = rig.to_profile()
+    if profile.model in {"FTX-1", "FT-991A"}:
+        radio = YaesuCatRadio("/dev/null", profile=rig, audio_driver=Mock())
+    elif rig.protocol_type == "civ":
+        radio = IcomRadio("offline", profile=profile)
+    else:
+        # TX-500 has profile metadata and no native Core backend.
+        assert announced_modulations(SimpleNamespace(profile=profile)) == ()
+        return
+    expected = ("AM", "LSB", "USB", "CW", "FM")
+    if profile.model in {"FTX-1", "IC-705"}:
+        expected += ("WFM",)
+    if profile.model.startswith("IC-") or profile.model in {"FTX-1", "FT-991A"}:
+        expected += ("DIGL", "DIGU")
+    assert announced_modulations(radio) == expected
+    if rig.protocol_type == "civ":
+        store = _loaded_store()
+        fake = StubIcomRadio(profile=profile, observe_store=store)
+        fake.supports_command = radio.supports_command
+        if not profile.supports_command("get_split"):
+            fake.fail_on.add("get_split")
+        handler = make_handler(radio=fake, store=store)
+        for name in expected:
+            reply = (f"modulation:0,{name};",)
+            assert (
+                await handler.on_command("modulation", ("0", name))
+            ).to_others == reply
+            assert (await handler.on_command("modulation", ("0",))).to_sender == reply
+        assert bool(fake.b_mode_writes) == radio.supports_command(
+            "write_relative_vfo_mode"
+        )
 
 
 def _loaded_store():  # type: ignore[no-untyped-def]
@@ -35,6 +82,116 @@ def _loaded_store():  # type: ignore[no-untyped-def]
             FieldPath.global_("operator_controls", "power_level"): 0.5,
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("rig", "initial", "native", "split_code"),
+    [
+        ("ftx1", "USB", "CW-U", 3),
+        ("ftx1", "CW-L", "CW-L", 7),
+        ("ic705", "CW-R", "CW-R", 7),
+        ("ic7610", "USB", "CW", 3),
+    ],
+)
+async def test_profile_cw_modulation_keeps_native_sideband(
+    rig, initial, native, split_code
+):
+    profile = load_rig(RIGS / f"{rig}.toml").to_profile()
+    store = _loaded_store()
+    observe(store, FieldPath.active("main", "freq_mode", "mode"), initial)
+    radio = StubIcomRadio(profile=profile, mode_a=initial, observe_store=store)
+    handler = make_handler(radio=radio, store=store)
+    assert "CW" in next(
+        line
+        for line in await handler.on_connect()
+        if line.startswith("modulations_list:")
+    )
+    assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
+        "modulation:0,CW;",
+    )
+    assert radio.mode_a == native
+    assert (await handler.on_command("modulation", ("0",))).to_sender == (
+        "modulation:0,CW;",
+    )
+    assert radio.b_mode_writes[-1]["mode"] == split_code
+    await handler.on_command("split_enable", ("0", "true"))
+    assert radio.b_mode_writes[-1]["mode"] == split_code
+
+
+@pytest.mark.parametrize("rig", ["ftx1", "ft991a"])
+async def test_yaesu_modulation_native_wire_and_split(rig, caplog):
+    radio = YaesuCatRadio(
+        "/dev/null", profile=load_rig(RIGS / f"{rig}.toml"), audio_driver=Mock()
+    )
+    radio._transport._connected = True
+    peer = FtxSplitPeer()
+
+    async def query(frame, **kwargs):
+        if frame == "FT;":
+            return "FT0"
+        return await peer.query(frame, **kwargs)
+
+    radio._transport.query = AsyncMock(side_effect=query)
+    radio._transport.write = AsyncMock(side_effect=peer.write)
+    store = _loaded_store()
+    handler = make_handler(radio=radio, store=store)
+    codes = {
+        "AM": "5",
+        "LSB": "1",
+        "USB": "2",
+        "CW": "3",
+        "FM": "4",
+        "WFM": "0",
+        "DIGL": "8",
+        "DIGU": "C",
+    }
+    for name in announced_modulations(radio):
+        assert (await handler.on_command("modulation", ("0", name))).to_others == (
+            f"modulation:0,{name};",
+        )
+        assert peer.modes[0] == codes[name]
+        if rig == "ftx1":
+            assert peer.modes[1] == codes[name]
+    if rig == "ftx1":
+        peer.modes[0] = "7"
+        assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
+            "modulation:0,CW;",
+        )
+        assert peer.modes == {0: "7", 1: "7"}
+        observe(store, FieldPath.active("main", "freq_mode", "mode"), "CW-L")
+        assert (await handler.on_command("split_enable", ("0", "true"))).to_others == (
+            "split_enable:0,true;",
+        )
+        assert peer.writes[-2:] == ["MD17;", "ST1;"]
+    else:
+        outcome = await handler.on_command("split_enable", ("0", "true"))
+        assert outcome.to_sender == ("split_enable:0,false;",)
+        assert outcome.to_others == ()
+        assert "cannot synchronize the split TX mode" in caplog.text
+        assert all(frame.startswith("MD0") for frame in peer.writes)
+
+
+@pytest.mark.parametrize("mode", ["AM", "FM"])
+@pytest.mark.parametrize(
+    "rig", ["ic705", "ic7300", "ic7300mk2", "ic7610", "ic905", "ic9700"]
+)
+async def test_plain_modulation_clears_retained_data(rig, mode):
+    profile = load_rig(RIGS / f"{rig}.toml").to_profile()
+    radio = StubIcomRadio(profile=profile, data_a=1)
+    handler = make_handler(radio=radio, store=_loaded_store())
+    assert (await handler.on_command("modulation", ("0", mode))).to_others == (
+        f"modulation:0,{mode};",
+    )
+    assert radio.data_a == 0
+
+
+async def test_failed_modulation_logs_reason_and_only_replies_to_requester(caplog):
+    radio = StubIcomRadio(fail_on={"set_mode"})
+    handler = make_handler(radio=radio, store=_loaded_store())
+    result = await handler.on_command("modulation", ("0", "CW"))
+    assert result.to_sender == ("modulation:0,USB;",)
+    assert result.to_others == ()
+    assert "stub refuses set_mode" in caplog.text
 
 
 @pytest.fixture()

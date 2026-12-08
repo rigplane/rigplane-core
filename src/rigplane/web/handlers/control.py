@@ -52,6 +52,7 @@ from ...profiles import (
     resolve_radio_profile,
 )
 from ...profiles.control_domain import encode_legacy_control, validate_control_raw_value
+from ...profiles.mode_resolution import resolve_radio_mode
 from ...runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED, SetNarrow
 from ...runtime._dual_rx_runtime import require_receiver_for_profile
 from ...runtime.tx_interlock import (
@@ -1962,6 +1963,16 @@ class ControlHandler:
         if name in self._MANAGED_PTT_COMMANDS:
             return await self._enqueue_managed_ptt(name, params, source=source)
         intent_params = dict(params)
+        if name == "set_mode":
+            receiver = _int_param(params.get("receiver", 0), "receiver")
+            _refuse_unsupported_receiver(self._radio, receiver, operation="set_mode")
+            intent_params["mode"] = await resolve_radio_mode(
+                self._radio,
+                str(params["mode"]),
+                receiver=receiver,
+                current=_observed_receiver_mode(self._server, receiver),
+            )
+            self._validate_controller_command(name, intent_params)
         # MOR-3537: the executor re-checks a TX start as this owner. Server
         # stamped only; a client-sent value never survives.
         intent_params.pop(_TX_OWNER_PARAM, None)

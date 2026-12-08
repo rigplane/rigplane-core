@@ -4482,7 +4482,11 @@ async def test_ftx1_mode_families_reach_both_capability_endpoints_over_http() ->
             capabilities = (
                 payload["capabilities"] if path == "/api/v1/info" else payload
             )
-            assert capabilities["modeFamilies"] == {"cw": ["CW-U", "CW-L"]}, path
+            assert capabilities["modeFamilies"] == {
+                "cw": ["CW-U", "CW-L"],
+                "data": ["DATA-U", "DATA-L", "DATA-FM", "DATA-FM-N"],
+                "rtty": ["RTTY-L", "RTTY-U"],
+            }, path
     finally:
         await srv.stop()
 

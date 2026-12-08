@@ -34,8 +34,11 @@ from ..core.radio_protocol import (
     RelativeVfoModeWritable,
     RitXitCapable,
     SplitCapable,
+    write_mode,
 )
 from ..core.state_store import StateStore
+from ..core.types import Mode
+from ..profiles.mode_resolution import relative_mode, resolve_radio_mode
 from ..runtime.controller_authority import ControllerError
 from ..runtime.managed_tx_authority import ATTEMPT_TIMEOUT_S, RETRY_DELAY_S
 from ..runtime.managed_tx_submission import (
@@ -54,12 +57,14 @@ from .commands import (
 from .notifier import (
     READ_PATHS,
     TciNotifier,
-    announced_modulations,
     authority_keyed,
     drive_percent,
+    mode_profile,
+    modulation_target,
     project_state,
     supports_data_mode,
     tx_frequency,
+    tx_role_raw,
     tx_role_tci,
 )
 
@@ -144,12 +149,7 @@ class _TciCommandExecutor:
             receiver = int(params.get("receiver", 0))
             mode = str(params["mode"])
             handler._validate_ticket(ticket)
-            if receiver == 0:
-                await handler._radio.set_mode(mode, filter_width=None)
-            else:
-                await handler._radio.set_mode(
-                    mode, filter_width=None, receiver=receiver
-                )
+            await write_mode(handler._radio, mode, receiver=receiver)
         elif name == "set_split":
             handler._validate_ticket(ticket)
             await handler._radio.set_split(bool(params["on"]))
@@ -220,10 +220,10 @@ class TciAdapterHandler:
         self._controller_authority = controller_authority
         self._state_model_service = state_model_service
         self._tracker = ManagedPttTracker()
-        # Last adapter-programmed TX tuple (TCI name, numeric DATA, MOD
+        # Last adapter-programmed TX tuple (Core mode, numeric DATA, MOD
         # input): the key-down check (spec 5.7) requires the readback to
         # match it. Set on every modulation write and split enable.
-        self._tx_required: tuple[str, int, int | None] | None = None
+        self._tx_required: tuple[Mode, int, int | None] | None = None
         self._config = config or TciAdapterConfig()
         self._clock = clock
         self._notifier = TciNotifier(
@@ -686,16 +686,17 @@ class TciAdapterHandler:
         required = self._tx_required
         if required is None:
             return True
-        name, data, mod_input = required
+        mode, data, mod_input = required
         try:
             state = await self._state()
-            actual_name, actual_data = tx_role_tci(self._store, split=state.split)
+            actual_name, actual_data = tx_role_raw(self._store, split=state.split)
+            actual_mode = relative_mode(mode_profile(self._radio), actual_name)
         except Exception:
             logger.debug("tci %s: TX tuple readback failed", self._owner, exc_info=True)
             return False
-        if actual_name is None or actual_data is None:
+        if actual_mode is None or actual_data is None:
             return False
-        if actual_name != name or _data_num(actual_data) != _data_num(data):
+        if actual_mode != mode or _data_num(actual_data) != _data_num(data):
             return False
         if (
             isinstance(data, int)
@@ -793,42 +794,68 @@ class TciAdapterHandler:
 
     async def _write_modulation(self, args: tuple[str, ...]) -> CommandOutcome:
         name = args[1].strip().upper()
-        # Outside the announced list: ignored per 6.1 (never half-applied).
-        if name not in announced_modulations(self._radio):
-            return await self._sender_current(self._read_modulation())
-        mode, data_on = TCI_TO_CORE_MODE[name]
         try:
-            intent = self._intent("set_mode", {"mode": mode.name, "receiver": 0})
-            await self._execute_write(intent)
             ticket = self._capture_ticket()
-            if data_on:
-                data_value = await self._write_data_on(ticket)
-            else:
-                data_value = False
-                if mode.name in ("USB", "LSB"):
-                    await self._write_data_off(ticket)
-            await self._sync_split_mode(int(mode.value), data_value, ticket)
-            _, policy_input = rigctld_wsjtx_policy(resolve_audio_route(self._radio))
-            self._tx_required = (name, data_value, policy_input)
+            profile = mode_profile(self._radio)
+            current, _ = tx_role_raw(self._store, split=False)
+            target = modulation_target(self._radio, name, current=current)
+            if target is None:
+                raise _TciWriteError("modulation is unavailable on the active profile")
+            native, set_data = target
+            if profile is not None and name.lower() in profile.mode_families:
+                native = await resolve_radio_mode(self._radio, name, current=current)
+            mode = relative_mode(profile, native)
+            if mode is None:
+                raise _TciWriteError(f"no relative mode for {native!r}")
+            if not self._can_sync_split_mode():
+                if isinstance(self._radio, SplitCapable) and (
+                    profile is None or profile.supports_command("get_split")
+                ):
+                    split = await self._radio.get_split()
+                else:
+                    split = (await self._state()).split
+                if split:
+                    raise _TciWriteError("cannot synchronize the split TX mode")
+            _, data_on = TCI_TO_CORE_MODE[name]
+            policy_data, policy_input = rigctld_wsjtx_policy(
+                resolve_audio_route(self._radio)
+            )
+            count = profile_data_mode_count(self._radio)
+            data_value = (
+                policy_data
+                if set_data
+                and type(policy_data) is int
+                and count > 1
+                and 0 < policy_data <= count
+                else data_on
+            )
+            self._validate_ticket(ticket)
+            intent = self._intent("set_mode", {"mode": native, "receiver": 0})
+            await self._execute_write(intent)
+            self._tx_required = (mode, data_value, policy_input)
+            if set_data:
+                await self._write_data_on(data_value, policy_input, ticket)
+            elif not data_on:
+                await self._write_data_off(
+                    ticket, if_active=mode not in (Mode.USB, Mode.LSB)
+                )
+            await self._sync_split_mode(mode, data_value, ticket)
             self._notifier.note_modulation(name)
-        except Exception:
-            logger.debug("tci %s: set_mode failed", self._owner, exc_info=True)
+        except Exception as exc:
+            logger.warning(
+                "tci %s: modulation %r refused: %s",
+                self._owner,
+                name,
+                str(exc) or type(exc).__name__,
+            )
+            # The TCI spec has no error frame. Section 5.5 returns actual state.
             return await self._sender_current(self._read_modulation())
         return self._reply(f"modulation:0,{name};")
 
-    async def _write_data_on(self, ticket: Any = None) -> int | bool:
+    async def _write_data_on(
+        self, value: int | bool, mod_input: int | None, ticket: Any
+    ) -> None:
         """Apply the WSJT-X DATA route shared with the rigctld seat (P0d)."""
-        route = resolve_audio_route(self._radio)
-        data_mode, mod_input = rigctld_wsjtx_policy(route)
-        count = int(profile_data_mode_count(self._radio))
-        if (
-            isinstance(data_mode, int)
-            and not isinstance(data_mode, bool)
-            and data_mode <= count
-        ):
-            value: int | bool = data_mode
-        else:
-            value = True
         if not supports_data_mode(self._radio):
             raise _TciWriteError("no DATA-mode command")
         self._validate_ticket(ticket)
@@ -838,24 +865,29 @@ class TciAdapterHandler:
             raise _TciWriteError("no DATA-mode command")
         self._validate_ticket(ticket)
         await setter(value)
-        return value
 
-    async def _write_data_off(self, ticket: Any = None) -> None:
+    async def _write_data_off(self, ticket: Any = None, *, if_active: bool) -> None:
         """Clear DATA for a plain USB/LSB set, verified like rigctld's."""
         if not supports_data_mode(self._radio):
             return
         setter = getattr(self._radio, "set_data_mode", None)
         if not callable(setter):
             return
+        reader = getattr(self._radio, "get_data_mode", None)
+        if if_active and callable(reader) and not await reader():
+            return
         self._validate_ticket(ticket)
         await setter(False)
-        reader = getattr(self._radio, "get_data_mode", None)
         if callable(reader) and await reader():
             raise _TciWriteError("DATA still on after clear")
 
-    async def _sync_split_mode(
-        self, mode_civ: int, data: int | bool, ticket: Any = None
-    ) -> None:
+    def _can_sync_split_mode(self) -> bool:
+        if not isinstance(self._radio, RelativeVfoModeWritable):
+            return False
+        supports = getattr(self._radio, "supports_command", None)
+        return not callable(supports) or supports("write_relative_vfo_mode")
+
+    async def _sync_split_mode(self, mode: Mode, data: int | bool, ticket: Any) -> None:
         """Keep B's mode tuple equal to A's (spec 5.7).
 
         Direct radio call, never queued: the ``set_split_mode`` intent
@@ -865,10 +897,10 @@ class TciAdapterHandler:
         ticket travels as ``before_set`` so the transport's final currency
         check enforces it too.
         """
-        if not isinstance(self._radio, RelativeVfoModeWritable):
+        if not self._can_sync_split_mode():
             return
         await self._radio.write_relative_vfo_mode(
-            mode_civ,
+            mode.value,
             selected=False,
             data=data,
             before_set=lambda: self._validate_ticket(ticket),
@@ -881,33 +913,40 @@ class TciAdapterHandler:
         if not isinstance(self._radio, SplitCapable):
             return await self._sender_current(self._read_split())
         try:
-            intent = self._intent("set_split", {"on": on})
-            await self._execute_write(intent)
             if on:
                 ticket = self._capture_ticket()
                 await self._sync_split_on(ticket)
-                split_state = await self._state()
-                _, split_input = rigctld_wsjtx_policy(resolve_audio_route(self._radio))
-                self._tx_required = (
-                    split_state.modulation,
-                    split_state.data_a,
-                    split_input,
-                )
-        except Exception:
-            logger.debug("tci %s: set_split failed", self._owner, exc_info=True)
+            intent = self._intent("set_split", {"on": on})
+            await self._execute_write(intent)
+        except Exception as exc:
+            logger.warning(
+                "tci %s: split_enable %s refused: %s",
+                self._owner,
+                on,
+                str(exc) or type(exc).__name__,
+            )
             return await self._sender_current(self._read_split())
         return self._reply(f"split_enable:0,{_tf(on)};")
 
-    async def _sync_split_on(self, ticket: Any = None) -> None:
+    async def _sync_split_on(self, ticket: Any) -> None:
         """On ``split_enable:0,true``, program B with A's tuple (spec 5.7)."""
-        state = await self._state()
-        entry = TCI_TO_CORE_MODE.get(state.modulation)
-        if entry is None:
-            return
-        mode, data_on = entry
-        await self._sync_split_mode(
-            int(mode.value), state.data_a if data_on else False, ticket
-        )
+        if not self._can_sync_split_mode():
+            raise _TciWriteError("cannot synchronize the split TX mode")
+        native, data = tx_role_raw(self._store, split=False)
+        profile = mode_profile(self._radio)
+        mode = relative_mode(profile, native)
+        if mode is None or data is None:
+            raise _TciWriteError("RX mode or DATA state is unavailable")
+        if tx_role_tci(self._store, split=False, profile=profile)[0] is None:
+            raise _TciWriteError(f"RX mode {native!r} has no TCI modulation")
+        if profile is not None:
+            entry = profile.mode_entries.get(native or "")
+            if entry is not None and entry.data_partner is not None:
+                data = 1
+        split_data: int | bool = data if data > 1 else bool(data)
+        _, split_input = rigctld_wsjtx_policy(resolve_audio_route(self._radio))
+        self._tx_required = (mode, data, split_input)
+        await self._sync_split_mode(mode, split_data, ticket)
 
     async def _write_rit_enable(
         self, name: str, args: tuple[str, ...]

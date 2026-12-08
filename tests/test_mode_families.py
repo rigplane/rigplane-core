@@ -18,7 +18,12 @@ import pytest
 
 from rigplane.profiles import RadioProfile
 from rigplane.rig_loader import RigConfig, RigLoadError, load_rig
+from rigplane.rigctld.contract import ClientSession, RigctldConfig
+from rigplane.rigctld.handler import RigctldHandler
+from rigplane.rigctld.protocol import format_response, parse_line
 from rigplane.web.server import WebConfig, WebServer
+
+_RIGS = Path(__file__).resolve().parents[1] / "rigs"
 
 _MINIMAL_TOML = """\
 [radio]
@@ -203,3 +208,65 @@ async def test_capability_endpoints_publish_mode_families(
             payload["capabilities"] if path == "/api/v1/info" else payload
         )
         assert capability_payload["modeFamilies"] == expected
+
+
+@pytest.mark.parametrize(
+    "rig,requested,current,expected",
+    [
+        ("ftx1", "CW", "USB", "CW-U"),
+        ("ftx1", "CW", "CW-L", "CW-L"),
+        ("ft991a", "RTTY", "USB", "RTTY-L"),
+        ("ft991a", "RTTY", "RTTY-U", "RTTY-U"),
+        ("ftx1", "DATA", "USB", "DATA-U"),
+        ("ftx1", "DATA", "DATA-L", "DATA-L"),
+        ("ic705", "CW", "CW_R", "CW-R"),
+    ],
+)
+async def test_rigctld_and_web_resolve_profile_native_modes(
+    rig, requested, current, expected
+):
+    from test_rigctld_handler import _ContractModeRadio
+
+    profile = load_rig(_RIGS / f"{rig}.toml").to_profile()
+    radio = _ContractModeRadio(mode=current)
+    radio.profile = profile
+    radio.model = profile.model
+    radio.capabilities = set(profile.capabilities)
+    handler = RigctldHandler(radio, RigctldConfig())
+    cmd = parse_line(f"M {requested} 0".encode())
+    assert (
+        format_response(cmd, await handler.execute(cmd), ClientSession()) == b"RPRT 0\n"
+    )
+    assert radio.set_mode_calls == [(expected, None, 0)]
+
+    radio.mode = current
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    control = web._control_handler_for()
+    result = await control._enqueue_command("set_mode", {"mode": requested})
+    assert result["mode"] == expected
+    [command] = web.command_queue.drain()
+    assert command.mode == expected
+    step = await web._prepare_http_batch_step(
+        0, {"name": "set_mode", "params": {"mode": requested}}
+    )
+    assert step.command.mode == expected
+
+
+@pytest.mark.parametrize(("verb", "receiver"), [("M", 0), ("X", 1)])
+async def test_rigctld_cw_keeps_yaesu_sideband_and_reports_cat_refusal(verb, receiver):
+    from test_yaesu_relative_vfo import relative_radio
+
+    radio, peer = relative_radio()
+    peer.modes[receiver] = "7"
+    handler = RigctldHandler(radio, RigctldConfig())
+    cmd = parse_line(f"{verb} CW 0".encode())
+    assert (
+        format_response(cmd, await handler.execute(cmd), ClientSession()) == b"RPRT 0\n"
+    )
+    assert peer.writes == [f"MD{receiver}7;"]
+
+    peer.reject = f"MD{receiver}7;"
+    assert (
+        format_response(cmd, await handler.execute(cmd), ClientSession())
+        == b"RPRT -9\n"
+    )

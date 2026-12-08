@@ -1418,6 +1418,16 @@ class YaesuCatRadio:
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
         """Return profile-derived support only for an executable operation."""
+        if command == "write_relative_vfo_mode":
+            return (
+                receiver is None
+                and self._has_write_command("set_mode_sub")
+                and all(
+                    isinstance(spec := self._config.commands.get(name), CatCommandSpec)
+                    and spec.read is not None
+                    for name in ("get_mode_sub", "get_freq_sub")
+                )
+            )
         dependencies = {
             "get_vfo_slot": ("get_vfo_select",),
             "set_vfo_slot": ("set_vfo_select",),

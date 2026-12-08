@@ -48,6 +48,7 @@ from rigplane.commands import (
 from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
+    ModeReadbackError,
     ConnectionError,
     RadioNotReadyError,
     ReceiverNotSelectedError,
@@ -69,6 +70,7 @@ _CMD_VFO = 0x07
 _SELECTION_READ_TIMEOUT_S = 1.0
 
 logger = logging.getLogger(__name__)
+_MODE_ACK_TIMEOUT_S = 0.15
 
 
 def _relative_vfo_routing_available(
@@ -676,7 +678,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         mode: Mode,
         *,
         filter_width: int | None = None,
-        update_cache: bool = True,
+        receiver: int = RECEIVER_MAIN,
+        confirmed: bool = False,
     ) -> None:
         """Set MAIN receiver mode/filter with optional cache updates."""
         if self._profile.set_mode_via_selected:
@@ -704,10 +707,26 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 to_addr=self._radio_addr,
                 receiver=RECEIVER_MAIN,
             )
-        await self._send_civ_raw(civ, wait_response=False)
-        if update_cache:
+        await self._send_mode_write(civ, mode, receiver=receiver, confirmed=confirmed)
+        if receiver == RECEIVER_MAIN:
             if filter_width is not None:
                 self._filter_width = filter_width
+
+    async def _send_mode_write(
+        self, civ: bytes, mode: Mode, *, receiver: int, confirmed: bool
+    ) -> None:
+        if not confirmed:
+            await self._send_civ_raw(civ, wait_response=False)
+            return
+        response = await self._send_civ_raw(civ, reply_timeout=_MODE_ACK_TIMEOUT_S)
+        if response is not None:
+            if parse_ack_nak(response) is not True:
+                raise CommandRejectedError("Radio refused set_mode")
+            return
+        # Some radios omit the mode ACK (see TestSetModeFireAndForget).
+        observed, _ = await self.get_mode_info(receiver=receiver, allow_cached=False)
+        if observed != mode:
+            raise ModeReadbackError(mode.name, observed.name)
 
     # ------------------------------------------------------------------
     # Selected / Unselected receiver freq & mode (0x25 / 0x26)
@@ -859,6 +878,15 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise CommandError("direct VFO readback selector mismatch")
         return observed_freq
 
+    def _supports_relative_vfo_mode(self, *, selected: bool = False) -> bool:
+        role = "selected" if selected else "unselected"
+        return _relative_vfo_routing_available(
+            self._profile,
+            self._profile.command_map,
+            (f"set_{role}_mode", f"get_{role}_mode", f"get_{role}_freq"),
+            transport=control_transport_of(self),
+        )
+
     async def write_relative_vfo_mode(
         self,
         mode: int,
@@ -888,14 +916,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         caller must re-read.  Nothing is ever delayed or reordered.
         Without a commander the write runs once, exactly as before.
         """
-        role = "selected" if selected else "unselected"
-        cmd_map = self._profile.command_map
-        if cmd_map is None or not _relative_vfo_routing_available(
-            self._profile,
-            cmd_map,
-            (f"set_{role}_mode", f"get_{role}_mode", f"get_{role}_freq"),
-            transport=control_transport_of(self),
-        ):
+        if not self._supports_relative_vfo_mode(selected=selected):
             raise CommandError("direct VFO mode is unavailable")
         try:
             mode_code = int(Mode(mode))
