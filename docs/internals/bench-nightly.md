@@ -62,9 +62,12 @@ Each job:
 3. **Validate.** `rigplane validate --hardware --allow-hardware --read-only`
    with `--provider native` (or `both` on manual dispatch).
 4. **Night-to-night diff.** `scripts/bench/night_diff.py` compares tonight's
-   normalized artifact with the previous night's of the same radio, mode and
-   provider, and lists checks added, removed or changed. The step fails when
-   anything changed.
+   artifact with the previous night's (as golden) of the same radio, mode and
+   provider, and lists checks added, removed or changed. The step fails only
+   on a regression (`rigplane.validation.gating.gate_artifacts` reports
+   `ok == False`: a removed check, a new or existing check failing, leaving
+   pass, or declaration/failure-domain drift); a new check that passes or a
+   check that improved to pass keeps the step green.
 5. **Hardware pytest** (IC-7610 simulator leg only; needs `ICOM_HOST` on
    loopback). On read-only nights only `TestConnection` runs, because the
    shared `radio` fixture in `tests/integration/conftest.py` writes (split,

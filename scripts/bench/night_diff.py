@@ -6,8 +6,12 @@ changes, and a normalized file compares equal to the raw artifact it came from.
 
 Usage: night_diff.py PREVIOUS CURRENT [--label NAME]
 
-Prints a Markdown summary. Exit 0 when nothing changed or PREVIOUS does not
-exist (first night), 1 when a check was added, removed or changed.
+Prints a Markdown summary listing every added, removed and changed check.
+The verdict comes from ``rigplane.validation.gating.gate_artifacts``
+comparing tonight's artifact against the previous night as golden: exit 0 when
+``report.ok`` is True (including a newly added check that passes or a
+check that improved to pass) or PREVIOUS does not exist (first night),
+1 when ``report.ok`` is False. A failing run also names the regressions.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from rigplane.validation import normalize_artifact
+from rigplane.validation.gating import gate_artifacts
 
 
 def _rows(artifact: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -78,7 +83,13 @@ def main(argv: list[str] | None = None) -> int:
     current = json.loads(args.current.read_text(encoding="utf-8"))
     diff = diff_artifacts(previous, current)
     print(render(diff, args.label))
-    return 1 if any(diff.values()) else 0
+    report = gate_artifacts(current, previous)
+    if not report.ok:
+        print("Regressions:")
+        for item in report.regressions:
+            print(f"- `{item}`")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

@@ -120,3 +120,83 @@ def test_main_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert "`x.read`: status pass -> fail" in out
     assert night_diff.main([str(tmp_path / "missing.json"), str(other)]) == 0
     assert "no previous night" in capsys.readouterr().out
+
+
+def _pair(
+    tmp_path: Path, name: str, previous: dict[str, str], current: dict[str, str]
+) -> list[str]:
+    prev = _write(
+        tmp_path / f"{name}-prev.json",
+        _raw(previous, generated_at="1", host="h"),
+    )
+    cur = _write(
+        tmp_path / f"{name}-cur.json", _raw(current, generated_at="2", host="h")
+    )
+    return [str(prev), str(cur)]
+
+
+def test_main_new_passing_check_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _pair(
+        tmp_path,
+        "newpass",
+        {"x.read": "pass"},
+        {"x.read": "pass", "nb.read": "pass"},
+    )
+
+    assert night_diff.main([*args, "--label", "IC-7610"]) == 0
+    out = capsys.readouterr().out
+    assert "- added `nb.read`" in out
+    assert "Regressions:" not in out
+
+
+def test_main_new_failing_check_exits_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _pair(
+        tmp_path,
+        "newfail",
+        {"x.read": "pass"},
+        {"x.read": "pass", "nb.read": "fail"},
+    )
+
+    assert night_diff.main([*args, "--label", "IC-7610"]) == 1
+    out = capsys.readouterr().out
+    assert "- added `nb.read`" in out
+    assert "Regressions:" in out
+    assert "nb.read" in out.split("Regressions:")[1]
+
+
+def test_main_removed_check_exits_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _pair(
+        tmp_path,
+        "removed",
+        {"x.read": "pass", "mode.read": "pass"},
+        {"x.read": "pass"},
+    )
+
+    assert night_diff.main([*args, "--label", "IC-7610"]) == 1
+    out = capsys.readouterr().out
+    assert "- removed `mode.read`" in out
+    assert "Regressions:" in out
+    assert "mode.read" in out.split("Regressions:")[1]
+
+
+def test_main_pass_to_fail_exits_one(tmp_path: Path) -> None:
+    args = _pair(tmp_path, "passfail", {"x.read": "pass"}, {"x.read": "fail"})
+
+    assert night_diff.main([*args, "--label", "IC-7610"]) == 1
+
+
+def test_main_fail_to_pass_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _pair(tmp_path, "failpass", {"x.read": "fail"}, {"x.read": "pass"})
+
+    assert night_diff.main([*args, "--label", "IC-7610"]) == 0
+    out = capsys.readouterr().out
+    assert "`x.read`: status fail -> pass" in out
+    assert "Regressions:" not in out
