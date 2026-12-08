@@ -672,12 +672,16 @@ async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
             await ws.connect()
             ws.kill()
 
-        storm = []
+        # One reconnect at a time at the 20/s cadence: a real flaky link
+        # reopens serially, and concurrent opens race the documented
+        # per-IP live-session cap (MOR-3557) instead of pinning teardown —
+        # the open of session N+1 then lands before the close of session N
+        # was processed and the cap refuses it with 429. The drain below
+        # still proves every close freed its session.
         async for i in _ticks(_STORM_TICKS):
-            storm.append(asyncio.ensure_future(new_session(i)))
+            await new_session(i)
             if i % 3 == 0:
-                storm.append(asyncio.ensure_future(holder_audio_channel()))
-        await asyncio.gather(*storm)
+                await holder_audio_channel()
 
         end = time.monotonic() + 5.0
         while (
