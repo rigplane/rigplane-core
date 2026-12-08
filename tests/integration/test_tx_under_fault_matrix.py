@@ -622,25 +622,47 @@ async def test_tx_under_fault_matrix(
             )
             loss_task.add_done_callback(lambda task: task.exception())
 
-        if fault in _LINK_FAULTS:
-            # (2) Recovery first: while the session is down the dropped
-            # client is fenced off the CI-V stream, so no force-receive can
-            # land yet — the release bound runs from the provider's return
-            # (provider_available issues the retry force-receive), not from
-            # the drop. Wait for the real recovery event (the session is
-            # re-claimed against the rotated token; the same composite
-            # tests/testkit/test_reconnect_storm.py waits for —
-            # ``connected`` alone stays true across a soft recovery round,
-            # so it is not recovery evidence), then (1) the simulator's
-            # PTT is 0 within one release cadence of that event.
-            recovered = await _wait_recovered(sim, radio, old_token, budget)
-            cell.note(f"recovered in {recovered:.2f}s after fault")
-            ptt0_elapsed = await _wait_ptt(sim, False, _LEASE_BUDGET_S)
-            cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after recovery")
-        else:
-            # (1) The simulator's PTT is 0 within the budget.
-            ptt0_elapsed = await _wait_ptt(sim, False, budget)
-            cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after fault")
+        # TEMPORARY (MOR-5288 reproduction only — reverted before the fix):
+        # stall the event loop just after the client's fresh post-fault
+        # claim, so the freshly re-armed 2.0 s simulator hold expires
+        # before the next ping refresh and retires the token a second
+        # time right after the re-login (tests/testkit/test_reconnect_storm.py).
+        stall_task = None
+        if fault in ("drop_notice", "drop_silent"):
+            claims0 = sim.session_claims
+
+            async def _stall_past_hold() -> None:
+                while sim.session_claims <= claims0:
+                    await asyncio.sleep(0.05)
+                time.sleep(_KEEPALIVE_HOLD_S + 1.0)
+
+            stall_task = asyncio.ensure_future(_stall_past_hold())
+            stall_task.add_done_callback(lambda task: task.exception())
+        try:
+            if fault in _LINK_FAULTS:
+                # (2) Recovery first: while the session is down the dropped
+                # client is fenced off the CI-V stream, so no force-receive can
+                # land yet — the release bound runs from the provider's return
+                # (provider_available issues the retry force-receive), not from
+                # the drop. Wait for the real recovery event (the session is
+                # re-claimed against the rotated token; the same composite
+                # tests/testkit/test_reconnect_storm.py waits for —
+                # ``connected`` alone stays true across a soft recovery round,
+                # so it is not recovery evidence), then (1) the simulator's
+                # PTT is 0 within one release cadence of that event.
+                recovered = await _wait_recovered(sim, radio, old_token, budget)
+                cell.note(f"recovered in {recovered:.2f}s after fault")
+                ptt0_elapsed = await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+                cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after recovery")
+            else:
+                # (1) The simulator's PTT is 0 within the budget.
+                ptt0_elapsed = await _wait_ptt(sim, False, budget)
+                cell.note(f"ptt=0 in {ptt0_elapsed:.2f}s after fault")
+        finally:
+            if stall_task is not None:
+                stall_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stall_task
         t_settled = time.monotonic()
 
         # …and nothing re-keys the radio across the settle window.
