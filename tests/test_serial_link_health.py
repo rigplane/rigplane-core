@@ -157,6 +157,7 @@ class _Writer:
 
 
 async def _finish(clock: VirtualClock, operation: Any) -> Any:
+    name = getattr(operation, "__name__", None) or type(operation).__name__
     task = asyncio.create_task(operation)
     try:
         for _ in range(100):
@@ -164,7 +165,9 @@ async def _finish(clock: VirtualClock, operation: Any) -> Any:
             if task.done():
                 return task.result()
             await clock.elapse(0.1)
-        pytest.fail("serial operation did not complete in 10 virtual seconds")
+        # Name the step: connect, start, stop and disconnect all wait here, and
+        # one message for all four cannot say which one hung (MOR-5330).
+        pytest.fail(f"{name} did not complete in 10 virtual seconds")
     finally:
         if not task.done():
             task.cancel()
