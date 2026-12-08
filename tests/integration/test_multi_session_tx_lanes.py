@@ -38,6 +38,7 @@ pytestmark = pytest.mark.mock_integration
 from rigplane.core.state_pipeline_contracts import FieldPath  # noqa: E402
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind  # noqa: E402
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
+from rigplane.testing.timing import await_until  # noqa: E402
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
     AUDIO_HEADER_SIZE,
@@ -95,7 +96,9 @@ class _Arena:
         enable_audio: bool = False,
         web_max_clients: int | None = None,
         sim_options: dict[str, Any] | None = None,
+        tot_seconds: float = _LINK_FAULT_TOT_S,
     ) -> None:
+        self._tot_seconds = tot_seconds
         self._tmp_path = tmp_path
         self._enable_audio = enable_audio
         self._web_max_clients = web_max_clients
@@ -107,7 +110,7 @@ class _Arena:
         self.stack: _Stack = await _stand_up_stack(
             self._tmp_path,
             loss="hold",
-            tot_seconds=_LINK_FAULT_TOT_S,
+            tot_seconds=self._tot_seconds,
             unsolicited=False,
             sim_options={
                 "enable_audio": self._enable_audio,
@@ -628,6 +631,15 @@ async def test_path6_operator_mic_held_through_a_remote_unkey_blocks_until_it_le
 
 _STORM_TICK_S = 0.05  # 20 reconnects per second
 _STORM_TICKS = 60
+# Reconnects still overlap, but at most this many storm sessions are ever
+# live at once: with the two held sessions the total stays far under the
+# documented per-IP live-session cap (32, MOR-3557).
+_STORM_WINDOW = 8
+# The whole churn has its own watchdog, and the holder's transmit time-out
+# sits well beyond it: on a slow host the test fails on the watchdog, never
+# because the time-out unkeyed the holder under the final PTT check.
+_STORM_WATCHDOG_S = 60.0
+_STORM_TOT_S = 3 * _STORM_WATCHDOG_S
 
 
 async def _ticks(count: int) -> Any:
@@ -643,18 +655,26 @@ async def _ticks(count: int) -> Any:
 async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
     tmp_path: Path,
 ) -> None:
-    async with _Arena(tmp_path) as arena:
+    async with _Arena(tmp_path, tot_seconds=_STORM_TOT_S) as arena:
         a, b = await arena.session(), await arena.session()
         assert await a.primary.key("a")
         await _wait_ptt(arena.sim, True, _KEY_DEADLINE_S)
         keyed, tasks_before = arena.on_writes(), len(arena.web._client_tasks)  # noqa: SLF001
+
+        slots = asyncio.Semaphore(_STORM_WINDOW)
 
         async def new_session(i: int) -> None:
             status, grant = await _http_json(
                 arena.port, "POST", "/api/v1/controller", {"kind": "pro"}
             )
             assert status == 201, grant
-            ws = _WsKeyClient("127.0.0.1", arena.port, grant["controller_key"])
+            key = grant["controller_key"]
+            owner = next(
+                session_owner
+                for session_owner, entry in arena.controller._sessions.items()  # noqa: SLF001
+                if entry.key == key
+            )
+            ws = _WsKeyClient("127.0.0.1", arena.port, key)
             await ws.connect()
             if i % 2:
                 ws.kill()  # the link just goes away
@@ -663,9 +683,21 @@ async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
                     arena.port,
                     "DELETE",
                     "/api/v1/controller",
-                    key=grant["controller_key"],
+                    key=key,
                 )
                 ws.kill()
+            # Hold the slot until the server has removed this session, so
+            # the window bounds live sessions even on a slow host where a
+            # close takes a while to be processed.
+            await await_until(
+                lambda: owner not in arena.controller._sessions,  # noqa: SLF001
+                timeout=5.0,
+                description="storm session removed",
+            )
+
+        async def one_reconnect(i: int) -> None:
+            async with slots:
+                await new_session(i)
 
         async def holder_audio_channel() -> None:
             ws = _WsKeyClient("127.0.0.1", arena.port, a.key, _AUDIO)
@@ -674,10 +706,12 @@ async def test_path7_reconnect_storm_leaks_no_session_and_replays_no_ptt(
 
         storm = []
         async for i in _ticks(_STORM_TICKS):
-            storm.append(asyncio.ensure_future(new_session(i)))
+            storm.append(asyncio.ensure_future(one_reconnect(i)))
             if i % 3 == 0:
+                # The holder's audio handshake lands while other reconnects
+                # are still in flight.
                 storm.append(asyncio.ensure_future(holder_audio_channel()))
-        await asyncio.gather(*storm)
+        await asyncio.wait_for(asyncio.gather(*storm), _STORM_WATCHDOG_S)
 
         end = time.monotonic() + 5.0
         while (
