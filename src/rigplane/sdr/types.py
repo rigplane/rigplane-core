@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     import numpy as np
@@ -317,4 +317,9 @@ class UdpIqSourceSpec:
             )
 
 
-IqSourceSpec = SoapySourceSpec | UdpIqSourceSpec
+@runtime_checkable
+class IqSourceSpec(Protocol):
+    """Typed configuration accepted by the factory for its registered kind."""
+
+    @property
+    def kind(self) -> str: ...
