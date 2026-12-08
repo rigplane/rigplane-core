@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.6.2rc1]
+## [3.6.2] — 2026-12-07
 
 First release candidate of 3.6.2: the 3.6.1 release plus the approved main source at 158ce2f0fb.
 
