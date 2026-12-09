@@ -62,11 +62,16 @@ async def _close(writer: asyncio.StreamWriter) -> None:
 def _eof_pending(reader: asyncio.StreamReader) -> str:
     """Has the kernel delivered EOF on the client socket (MOR-5544)?
 
-    ``yes`` (EOF queued), ``no`` (nothing queued: the peer has not closed),
-    ``bytes`` (data queued), or the error name. Read-only: ``MSG_PEEK``.
+    ``yes`` (EOF queued), ``no`` (nothing queued at this instant), ``bytes`` (data
+    queued), ``unavailable`` (the transport or its socket is already gone, as after a
+    reset), or the error name. Read-only: ``MSG_PEEK``. A diagnostic must never replace
+    the timeout it explains, so it raises nothing.
     """
+    sock = getattr(getattr(reader, "_transport", None), "_sock", None)
+    if sock is None:
+        return "unavailable"
     try:
-        waiting = reader._transport._sock.recv(1, socket.MSG_PEEK)  # type: ignore[union-attr]
+        waiting = sock.recv(1, socket.MSG_PEEK)
     except BlockingIOError:
         return "no"
     except OSError as exc:
@@ -467,7 +472,7 @@ async def test_max_clients_rejected(
                 f"{exc}; loop polls={polls} (about 500 means the loop kept "
                 f"running, a handful means this process or one callback "
                 f"stalled); client EOF pending={_eof_pending(r2)} (no means "
-                "the server end never closed in the kernel)"
+                "no FIN or data had reached this socket at that instant)"
             ) from exc
         assert refused.result() == b""
     finally:
