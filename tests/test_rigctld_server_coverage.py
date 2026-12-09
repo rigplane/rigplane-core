@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -56,6 +57,21 @@ async def _close(writer: asyncio.StreamWriter) -> None:
         await writer.wait_closed()
     except Exception:
         pass
+
+
+def _eof_pending(reader: asyncio.StreamReader) -> str:
+    """Has the kernel delivered EOF on the client socket (MOR-5544)?
+
+    ``yes`` (EOF queued), ``no`` (nothing queued: the peer has not closed),
+    ``bytes`` (data queued), or the error name. Read-only: ``MSG_PEEK``.
+    """
+    try:
+        waiting = reader._transport._sock.recv(1, socket.MSG_PEEK)  # type: ignore[union-attr]
+    except BlockingIOError:
+        return "no"
+    except OSError as exc:
+        return type(exc).__name__
+    return "yes" if waiting == b"" else "bytes"
 
 
 async def _read_bounded(
@@ -428,11 +444,31 @@ async def test_max_clients_rejected(
         # refused at accept time and its socket closes without an answer.
         r2, w2 = await _connect(srv)
         refused = asyncio.ensure_future(r2.read(1024))
-        assert await await_until(
-            lambda: refused.done(),
-            timeout=5.0,
-            description="the refused connection close",
-        )
+        polls = 0
+
+        def refused_closed() -> bool:
+            nonlocal polls
+            polls += 1
+            return refused.done()
+
+        try:
+            assert await await_until(
+                refused_closed, timeout=5.0, description="the refused connection close"
+            )
+        except AssertionError as exc:
+            # MOR-5544: reproduced on a WSL2 test host (about 1 in 100
+            # connections, in bursts). The server logged the rejection and
+            # closed the transport, the loop kept polling (~490 polls in 5 s),
+            # yet the client socket never saw EOF: the kernel still listed the
+            # server end of the connection as open, owned by this process.
+            # Why that descriptor survives is not established, so no fix is
+            # guessed; these two facts name the layer of the next failure.
+            raise AssertionError(
+                f"{exc}; loop polls={polls} (about 500 means the loop kept "
+                f"running, a handful means this process or one callback "
+                f"stalled); client EOF pending={_eof_pending(r2)} (no means "
+                "the server end never closed in the kernel)"
+            ) from exc
         assert refused.result() == b""
     finally:
         for w in [w1, w2]:
