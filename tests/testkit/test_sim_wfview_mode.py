@@ -285,7 +285,9 @@ async def test_ping_mode_civ_ayt_answers_ping_request(
         assert struct.unpack_from("<H", ayr, 4)[0] == _PT_ARE_YOU_READY
 
 
-async def _drain_audio(client: _UdpClient, at_least: int = 1) -> list[bytes]:
+async def _drain_audio(
+    client: _UdpClient, at_least: int = 1, *, sim: MockIcomRadio | None = None
+) -> list[bytes]:
     """Wait for loopback delivery of sent datagrams, then take every queued one.
 
     Every send happened before a virtual-clock ``elapse`` that already ran,
@@ -295,11 +297,17 @@ async def _drain_audio(client: _UdpClient, at_least: int = 1) -> list[bytes]:
     ``at_least`` is the number of datagrams already sent but not yet
     collected; it is exact, never a guess.
     """
-    assert await await_until(
-        lambda: client.queue.qsize() >= at_least,
-        timeout=5.0,
-        description=f"{at_least} loopback datagrams",
-    )
+    try:
+        assert await await_until(
+            lambda: client.queue.qsize() >= at_least,
+            timeout=5.0,
+            description=f"{at_least} loopback datagrams",
+        )
+    except AssertionError as exc:
+        if sim is None:
+            raise
+        # Read the counters after the wait, not before it.
+        raise AssertionError(f"{exc}; {_loss_note(sim, client)}") from None
     out = []
     while not client.queue.empty():
         try:
@@ -311,6 +319,21 @@ async def _drain_audio(client: _UdpClient, at_least: int = 1) -> list[bytes]:
 
 def _rx_inner_seq(pkt: bytes) -> int:
     return struct.unpack_from(">H", pkt, 0x12)[0]
+
+
+def _loss_note(sim: MockIcomRadio, client: _UdpClient) -> str:
+    """Where RX packets stopped (MOR-5539 diagnostic).
+
+    ``built`` counts the packets the streamer numbered, ``sent`` those it
+    handed to the kernel, ``received`` every datagram this client accepted
+    (the one ping included). Built above sent means the simulator had not
+    sent or had suppressed an emission; sent above received means a
+    datagram left the radio and did not reach this client.
+    """
+    return (
+        f"built={sim._audio_rx_inner_seq} sent={sim.audio_rx_frames_sent} "  # noqa: SLF001
+        f"received={client.received} queued={client.queue.qsize()}"
+    )
 
 
 async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
@@ -341,7 +364,7 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         # Every burst the elapse fired is already sent (plus the one
         # ping, which the RX counter does not count); only loopback
         # delivery is outstanding, so the count is exact.
-        got = await _drain_audio(client, at_least=sim.audio_rx_frames_sent + 1)
+        got = await _drain_audio(client, at_least=sim.audio_rx_frames_sent + 1, sim=sim)
         assert len(got) >= 4, "a first burst plus the ping arrive"
         pings = [
             pkt
@@ -372,7 +395,7 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         await virtual_clock.elapse(0.3)
         # Only the frames sent since the first drain are outstanding.
         rested = await _drain_audio(
-            client, at_least=sim.audio_rx_frames_sent - rx_baseline
+            client, at_least=sim.audio_rx_frames_sent - rx_baseline, sim=sim
         )
         assert rested, "the stream outlives the AYR"
         assert all(len(pkt) > 0x18 for pkt in rested)
@@ -385,7 +408,7 @@ async def test_ping_mode_audio_ayt_starts_rx_first_then_pings(
         later = [await client.recv() for _ in range(3)]
         assert [_rx_inner_seq(pkt) for pkt in later] == [
             (last_inner + 1 + i) & 0xFFFF for i in range(3)
-        ]
+        ], f"after {_rx_inner_seq(rested[-1])}: {_loss_note(sim, client)}"
 
 
 # ---------------------------------------------------------------------------
