@@ -42,7 +42,13 @@ from .descriptors import (
     choose_device_paths,
 )
 from .protocol import IqSource
-from .types import IqSourceSpec, SdrConfig, SoapySourceSpec, UdpIqSourceSpec
+from .types import (
+    IqSourceError,
+    IqSourceSpec,
+    SdrConfig,
+    SoapySourceSpec,
+    UdpIqSourceSpec,
+)
 
 __all__ = [
     "SPAN_LIMIT_RATIO",
@@ -229,7 +235,18 @@ def default_source_factory(config: SdrConfig) -> IqSource:
     apply_remote_only_env(config.device_args)
     from .soapy_source import SoapyIqSource
 
-    return SoapyIqSource(config)
+    try:
+        return SoapyIqSource(config)
+    except ImportError as exc:
+        cause = exc.__cause__ or exc
+        if isinstance(cause, ModuleNotFoundError) and cause.name in (
+            "SoapySDR",
+            "numpy",
+        ):
+            raise IqSourceError("binding_missing") from exc
+        raise IqSourceError("native_loader_failed") from exc
+    except (OSError, RuntimeError) as exc:
+        raise IqSourceError("native_loader_failed") from exc
 
 
 _ParseSpec = Callable[[Mapping[str, Any]], IqSourceSpec]

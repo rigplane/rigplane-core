@@ -8,6 +8,16 @@ from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.scope.models import NativeViewMode
 
 SCOPE_SUMMARY_PATH: Final = "/api/v1/scope/summary"
+IQ_DEVICES_PATH: Final = "/api/v1/scope/iq-devices"
+
+
+class IqDeviceChoice(TypedDict):
+    id: str
+    label: str
+    sampleRateHz: int | None
+    reason: str
+    busy: bool
+
 
 WEB_API_CONTRACT_VERSION: Final[int] = 1
 
@@ -354,6 +364,18 @@ STABLE_HTTP_ENDPOINTS: Final[tuple[HttpEndpoint, ...]] = (
         "method": "GET",
         "path": SCOPE_SUMMARY_PATH,
         "purpose": "compact numeric summary of fresh native scope frames",
+        "auth": "none",
+    },
+    {
+        "method": "GET",
+        "path": IQ_DEVICES_PATH,
+        "purpose": "list IQ device choices and the reason for each automatic path",
+        "auth": "none",
+    },
+    {
+        "method": "POST",
+        "path": IQ_DEVICES_PATH,
+        "purpose": "select a discovered IQ device for the station's panorama",
         "auth": "none",
     },
     {

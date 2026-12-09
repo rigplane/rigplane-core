@@ -94,7 +94,8 @@ async def test_cli_selection_is_separate_from_all_available_sources(
     )
 
 
-async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries():
+@pytest.mark.parametrize("model", ["IC-705", "FT-991A", "G7250"])
+async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries(model):
     attempts = 0
     available = False
     provider = FakeIqSource(center_freq_hz=14_074_000, sample_rate_hz=48_000)
@@ -111,22 +112,28 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries()
         WebConfig(
             host="127.0.0.1",
             port=0,
-            radio_model="IC-7610",
+            radio_model=model,
             sdr_config=SdrConfig("fake", sample_rate_hz=48_000),
             sdr_source_factory=factory,
         ),
     )
-    writer = Writer()
-    radio = RadioScopeSource(resolve_radio_profile(model="ic7610"), writer)
+    radio = (
+        RadioScopeSource(resolve_radio_profile(model=model), Writer())
+        if model == "IC-705"
+        else None
+    )
     server._audio_broadcaster = AudioBroadcaster(_RelayRadio())
     _seed_audio_facts(server)
     tap = WebScopePcmTap(server)
     server._audio_scope_source = AudioFftSource(tap, tap.facts, fft_size=2048)
     await server.start()
-    assert (
-        server._sdr_status_payload()["lastError"] == "optional SDR binding unavailable"
-    )
-    server.scope_hub.register("radio", radio)
+    assert server._sdr_status_payload()["reasonCode"] == "binding_missing"
+    assert server._sdr_status_payload()["fallbackSourceId"] == "audio_fft"
+    fallback_targets = [("audio_fft", None)]
+    if radio is not None:
+        server.scope_hub.register("radio", radio)
+        fallback_targets.insert(0, ("radio", 0))
+        assert server._sdr_status_payload()["fallbackSourceId"] == "radio"
     try:
         host, port = _addr(server)
         async with aiohttp.ClientSession() as client:
@@ -135,7 +142,7 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries()
             ) as response:
                 assert response.status == 200
             async with client.ws_connect(f"http://{host}:{port}/api/v1/scope") as ws:
-                for source_id, receiver in [("radio", 0), ("audio_fft", None)]:
+                for source_id, receiver in fallback_targets:
                     await ws.send_str(
                         encode_scope_subscription(
                             Subscription(
@@ -148,7 +155,7 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries()
                         )
                     )
                     assert (await ws.receive_json(timeout=2))["type"] == "granted"
-                    if source_id == "radio":
+                    if source_id == "radio" and radio is not None:
                         radio.feed_frame(
                             ScopeFrame(
                                 0, 0, 14_074_000, 14_076_400, b"\x10" * 100, False
@@ -162,16 +169,13 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries()
                     assert decode_scope_frame_v2(message.data).source == source_id
                 assert attempts == 1
                 available = True
-                await ws.send_str(
-                    encode_scope_subscription(
-                        Subscription(
-                            "iq_fft", None, View(14_064_000, 14_084_000), 100, 20
-                        )
-                    )
+                await ws.send_json({"type": "watch_iq", "active": True})
+                await await_until(lambda: provider.is_open)
+                assert server._sdr_status_payload()["reasonCode"] == "binding_missing"
+                provider.pump(4)
+                await await_until(
+                    lambda: server._sdr_status_payload()["lastError"] is None
                 )
-                assert (await ws.receive_json(timeout=2))["type"] == "granted"
-                assert provider.is_open
-                assert server._sdr_status_payload()["lastError"] is None
         await await_until(lambda: not provider.is_open)
     finally:
         await server.stop()

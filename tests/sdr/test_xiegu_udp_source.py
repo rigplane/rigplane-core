@@ -13,7 +13,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from rigplane.sdr import IqBlock, IqSource, UdpIqSourceSpec
+from rigplane.sdr import IqBlock, IqScopeSink, IqSource, UdpIqSourceSpec
+from rigplane.sdr.controller import SdrScopeController, TX_HOLD_S
+from rigplane.sdr.types import IqDisplayConfig
+from unittest.mock import Mock
 from rigplane.sdr.xiegu_udp_source import XieguUdpIqSource, encode_tune
 from rigplane.testing.timing import ManualClock, wait_until
 
@@ -102,6 +105,7 @@ def _source(
         )
         blocks: list[IqBlock] = []
         source.on_block(blocks.append)
+        source.set_start_allowed_until(float("inf"))
         if center_hz is not None:
             source.set_center_freq(center_hz)
         if opened:
@@ -551,3 +555,33 @@ def test_connection_reset_does_not_end_reader(monkeypatch: pytest.MonkeyPatch) -
         harness.source.set_center_freq(7_183_000)
         harness.send(bytes(768), count=10)
         harness.wait_for(2)
+
+
+async def test_start_and_retry_need_fresh_rx_through_transmit_hold(virtual_clock):
+    with _source(
+        opened=False, start_grace_s=0, start_settle_s=0, stall_s=1, clock=virtual_clock
+    ) as harness:
+        source = harness.source
+        controller = SdrScopeController(
+            source, Mock(spec=IqScopeSink), IqDisplayConfig(), clock=virtual_clock
+        )
+        controller.on_radio_state(7_175_000, tx_active=True)
+        source.open()
+        assert harness.command() is None
+        controller.on_radio_state(7_175_000, tx_active=False)
+        assert harness.command() is None
+        controller.on_radio_state(
+            7_175_000, tx_active=False, rx_until_s=virtual_clock() + 1
+        )
+        await virtual_clock.elapse(TX_HOLD_S - 0.01)
+        controller.tick()
+        assert harness.command() is None
+        await virtual_clock.elapse(0.02)
+        controller.tick()
+        assert harness.command(timeout=1) == encode_tune(7_175_000)
+        await virtual_clock.elapse(1.1)
+        assert harness.command() is None
+        controller.on_radio_state(
+            7_175_000, tx_active=False, rx_until_s=virtual_clock() + 1
+        )
+        assert harness.command(timeout=1) == encode_tune(7_175_000)

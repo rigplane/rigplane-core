@@ -94,6 +94,12 @@ _DISABLED_SDR = {
     "txFrozen": False,
     "overflowCount": 0,
     "lastError": None,
+    "sourceKind": None,
+    "reasonCode": None,
+    "message": None,
+    "externalCenterHz": None,
+    "externalMode": None,
+    "fallbackSourceId": None,
 }
 
 
@@ -109,10 +115,11 @@ async def test_sdr_status_object_disabled_without_sdr() -> None:
     with_runtime = server.build_public_state(updated_at="t")
     assert with_runtime["sdr"] == {
         **_DISABLED_SDR,
-        "device": "fake",
+        "device": "SoapySDR",
+        "sourceKind": "soapy",
         "sampleRateHz": _RATE,
     }
-    server._config.sdr_config = None
+    server._config.iq_source = None
     without_runtime = server.build_public_state(updated_at="t")
     assert without_runtime["sdr"] == _DISABLED_SDR
 
@@ -143,7 +150,10 @@ class _CaptureWebServer:
 
 
 async def _run_cmd_web(
-    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], *cli_flags: str
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    *cli_flags: str,
+    command: str = "web",
 ) -> tuple[Any, dict[str, Any]]:
     """Run ``rigplane web`` with *env* and the WebServer class replaced
     by a config capturer; return ``(exit code, config)``."""
@@ -154,7 +164,9 @@ async def _run_cmd_web(
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("ICOM_LOG_FILE", "off")
     with patch("sys.stderr", new_callable=io.StringIO):
-        args = _build_parser().parse_args(["web", *cli_flags])
+        args = _build_parser().parse_args(
+            [command, "--listen", "127.0.0.1", *cli_flags]
+        )
     args.web_rigctld = False
     captured: dict[str, Any] = {}
 
@@ -168,8 +180,10 @@ async def _run_cmd_web(
     return code, captured.get("config")
 
 
+@pytest.mark.parametrize("command", ["web", "station"])
 async def test_cli_env_falls_back_and_flags_win(
     monkeypatch: pytest.MonkeyPatch,
+    command: str,
 ) -> None:
     """Env alone configures the SDR; a given CLI flag wins over env."""
     code, cfg = await _run_cmd_web(
@@ -188,6 +202,7 @@ async def test_cli_env_falls_back_and_flags_win(
         "driver=cli",
         "--sdr-sample-rate",
         "2400000",
+        command=command,
     )
     assert code == 0
     assert cfg.sdr_config == SdrConfig(
@@ -228,3 +243,24 @@ async def test_iq_source_requires_explicit_subscription_and_stops_provider():
     assert provider._is_open is True
     await subscription.close()
     assert provider._is_open is False
+
+
+@pytest.mark.parametrize("command", ["web", "station"])
+async def test_cli_typed_iq_source_wins_over_legacy(monkeypatch, command):
+    code, cfg = await _run_cmd_web(
+        monkeypatch,
+        {
+            "RIGPLANE_SDR_PPM": "unused legacy value",
+            "RIGPLANE_SCOPE_SOURCE": "hardware",
+        },
+        "--sdr-device",
+        "driver=legacy",
+        "--scope-source",
+        "sdr",
+        "--iq-source",
+        '{"kind":"soapy","params":{"device_args":"driver=typed"}}',
+        command=command,
+    )
+    assert code == 0
+    assert cfg.iq_source.config.device_args == "driver=typed"
+    assert cfg.scope_source == "sdr"

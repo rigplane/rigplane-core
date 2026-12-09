@@ -57,7 +57,11 @@
     const label = scopeSourceLabel(source);
     if (source !== 'sdr' || sdr === null) return `Scope source: ${label}`;
     const parts = [`${label} ${sdr.state}`];
-    if (sdr.lastError !== null && sdr.lastError !== '') parts.push(sdr.lastError);
+    const message = sdr.message ?? sdr.lastError;
+    if (message) parts.push(message);
+    if (sdr.externalCenterHz != null) parts.push(
+      `Retuned by another program (${sdr.externalCenterHz.toLocaleString()} Hz${sdr.externalMode ? `, ${sdr.externalMode}` : ''})`,
+    );
     return `Scope source: ${parts.join(' — ')}`;
   }
 </script>

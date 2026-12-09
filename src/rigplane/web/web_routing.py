@@ -36,7 +36,7 @@ from rigplane.core.host_guard import (  # noqa: TID251
     same_origin_allowed,
 )
 
-from .api_contract import SCOPE_SUMMARY_PATH  # noqa: TID251
+from .api_contract import IQ_DEVICES_PATH, SCOPE_SUMMARY_PATH  # noqa: TID251
 
 if TYPE_CHECKING:
     from .server import WebServer  # noqa: TID251
@@ -537,6 +537,21 @@ async def _handle_route_band_plan_config(
         await server._handle_band_plan_config(writer, headers, reader)
 
 
+async def _handle_route_iq_devices(
+    server: WebServer,
+    writer: asyncio.StreamWriter,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None,
+    reader: asyncio.StreamReader | None,
+    query: dict[str, list[str]] | None,
+) -> None:
+    if method == "GET":
+        await server._serve_iq_devices(writer)
+    else:
+        await server._select_iq_device(writer, headers, reader)
+
+
 async def _handle_route_eibi_fetch(
     server: WebServer,
     writer: asyncio.StreamWriter,
@@ -855,6 +870,7 @@ API_ROUTE_TABLE: Final[tuple[ApiRoute, ...]] = (
     ApiRoute(("GET", "HEAD"), "/api/v1/audio/analysis", _handle_route_tail_get),
     ApiRoute(("GET", "HEAD"), "/api/v1/audio/candidates", _handle_route_tail_get),
     ApiRoute(("GET",), SCOPE_SUMMARY_PATH, _handle_route_tail_get),
+    ApiRoute(("GET", "POST"), IQ_DEVICES_PATH, _handle_route_iq_devices),
 )
 
 

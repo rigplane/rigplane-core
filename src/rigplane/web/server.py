@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from uuid import uuid4
 from collections.abc import (
     Awaitable,
     Callable,
@@ -50,7 +51,16 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
 from inspect import getattr_static
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TextIO, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TextIO,
+    TypedDict,
+    cast,
+)
 
 from .. import __version__
 from .._bounded_queue import BoundedQueue
@@ -95,6 +105,7 @@ from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
+    OBSERVED_PTT_PATH,
     ObservedPtt,
     TxMeterLog,
     project_observed_ptt,
@@ -131,7 +142,15 @@ from ..sdr import (
     SdrScopeController,
     SoapySourceSpec,
 )
-from ..sdr.runtime import build_source
+from ..sdr.descriptors import IqDevicePath
+from ..sdr.runtime import build_source, discover_iq_sources, parse_iq_source_spec
+from ..sdr.types import (
+    IQ_FAILURE_MESSAGES,
+    IqDisplayConfig,
+    IqFailureReason,
+    IqSourceError,
+    UdpIqSourceSpec,
+)
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
 from ..scope.hub import ScopeHub
 from ..scope.models import ScopeTarget, SourceKind
@@ -161,6 +180,7 @@ from .api_contract import (  # noqa: TID251
     CivIngressPayload,
     ConnectionIdentityRecord,
     ConnectionSessionRecord,
+    IqDeviceChoice,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
 )
@@ -1136,13 +1156,12 @@ class WebConfig:
     # above; it never bypasses any other guard. Repeatable via the CLI's
     # --trusted-origin flag; invalid entries fail construction.
     trusted_origins: tuple[str, ...] = ()
-    # Scope source (MOR-3157): "auto" picks the SDR when sdr_config is
-    # present, else hardware, else audio FFT; explicit overrides.
-    # sdr_source_factory is the injectable test factory (default
-    # SoapyIqSource, lazily).
+    # Legacy Soapy configuration is normalized once at the boundary.
     scope_source: str = "auto"
     sdr_config: SdrConfig | None = None
     iq_source: IqSourceSpec | None = None
+    iq_display: IqDisplayConfig | None = None
+    iq_source_factory: Callable[[IqSourceSpec], IqSource] | None = None
     sdr_source_factory: Callable[[SdrConfig], IqSource] | None = None
     # Band plan data directory (also holds the persisted ``_config.toml``);
     # None = the bundled ``band-plans/`` (``bundled_band_plans_dir``). Tests inject a copy.
@@ -1157,6 +1176,13 @@ class WebConfig:
                 and self.iq_source.config != self.sdr_config
             ):
                 raise ValueError("iq_source config must match sdr_config")
+        if isinstance(self.iq_source, SoapySourceSpec):
+            config = self.iq_source.config
+            self.sdr_config = config
+            if self.iq_display is None:
+                self.iq_display = IqDisplayConfig(
+                    config.span_hz, config.freq_offset_hz, config.invert_spectrum
+                )
         if self.auth_token:
             raise ValueError(
                 "Application authentication was removed; auth_token must be empty."
@@ -1169,10 +1195,24 @@ class WebConfig:
                 f"scope_source must be auto/hardware/sdr/audio_fft, "
                 f"got {self.scope_source!r}"
             )
-        if self.scope_source == "sdr" and self.sdr_config is None:
-            raise ValueError(
-                "scope_source='sdr' requires an SDR device (pass --sdr-device)"
-            )
+        if self.scope_source == "sdr" and self.iq_source is None:
+            raise ValueError("scope_source='sdr' requires an IQ source")
+
+
+class _SdrStatusPayload(TypedDict):
+    state: Literal["disabled", "starting", "streaming", "reconnecting", "error"]
+    device: str
+    sampleRateHz: int
+    spanHz: int
+    txFrozen: bool
+    overflowCount: int
+    lastError: str | None
+    sourceKind: str | None
+    reasonCode: IqFailureReason | None
+    message: str | None
+    externalCenterHz: int | None
+    externalMode: str | None
+    fallbackSourceId: Literal["radio", "audio_fft"] | None
 
 
 class ConnectionManager:
@@ -1496,7 +1536,13 @@ class WebServer:
                 tap, tap.facts, fft_size=4096, sample_rate=pcm_tap_source.sample_rate
             )
         self._iq_scope_source: IqFftSource | None = None
-        self._iq_scope_construction_error: str | None = None
+        self._iq_scope_construction_error: IqFailureReason | None = None
+        self._iq_reported_failure: IqFailureReason | None = None
+        self._iq_device_label: str | None = None
+        self._iq_diagnostic: tuple[IqSourceSpec, IqFailureReason] | None = None
+        self._iq_discovery_spec = self._config.iq_source
+        self._iq_choices: dict[str, tuple[IqDeviceChoice, IqSourceSpec]] = {}
+        self._iq_discovery_lock = asyncio.Lock()
         self._has_audio = (
             CAP_AUDIO in radio.capabilities if radio is not None else False
         )
@@ -1974,8 +2020,8 @@ class WebServer:
             self._scope_hub = hub
             try:
                 self._register_iq_scope_source(hub)
-            except Exception:
-                logger.warning("optional IQ scope construction failed", exc_info=True)
+            except IqSourceError:
+                self._sdr_status_payload()
         return self._scope_hub
 
     def _on_scope_mode_change(self, receiver: int, _mode: int) -> None:
@@ -1986,19 +2032,32 @@ class WebServer:
             self._radio_poller.request_scope_mode_geometry_readback(receiver)
 
     def _register_iq_scope_source(self, hub: ScopeHub) -> None:
-        config = self._config.sdr_config
-        if config is None or self._iq_scope_source is not None:
+        spec = self._config.iq_source
+        if spec is None or self._iq_scope_source is not None:
             return
-        factory = self._config.sdr_source_factory
-        iq_source = self._config.iq_source
-        assert iq_source is not None
         try:
-            provider = (
-                factory(config) if factory is not None else build_source(iq_source)
-            )
+            source = self._make_iq_scope_source(spec)
         except Exception as exc:
-            self._iq_scope_construction_error = str(exc)
-            raise
+            reason = (
+                exc.reason
+                if isinstance(exc, IqSourceError)
+                else "binding_missing"
+                if isinstance(exc, ImportError)
+                else "unknown"
+            )
+            self._iq_scope_construction_error = reason
+            raise IqSourceError(reason) from exc
+        hub.register("iq_fft", source)
+        self._iq_scope_source = source
+
+    def _make_iq_scope_source(self, spec: IqSourceSpec) -> IqFftSource:
+        config = self._config.iq_display or IqDisplayConfig()
+        if self._config.iq_source_factory is not None:
+            provider = self._config.iq_source_factory(spec)
+        elif isinstance(spec, SoapySourceSpec) and self._config.sdr_source_factory:
+            provider = self._config.sdr_source_factory(spec.config)
+        else:
+            provider = build_source(spec)
         loop = asyncio.get_running_loop()
 
         def controller_factory(sink: IqScopeSink) -> SdrScopeController:
@@ -2006,15 +2065,12 @@ class WebServer:
             controller.on_radio_state(*self._primary_vfo_freq_and_tx())
             return controller
 
-        source = IqFftSource(
+        return IqFftSource(
             provider,
             invert_spectrum=config.invert_spectrum,
             controller_factory=controller_factory,
             loop=loop,
         )
-        hub.register("iq_fft", source)
-        self._iq_scope_source = source
-        self._iq_scope_construction_error = None
 
     def register_scope_handler(self, handler: "ScopeHandler") -> None:
         self._scope_handlers.add(handler)
@@ -2047,54 +2103,105 @@ class WebServer:
     def _sdr_scope_active(self) -> bool:
         return self._iq_scope_source is not None and self._iq_scope_source.active
 
-    def _sdr_status_payload(self) -> dict[str, Any]:
-        config = self._config.sdr_config
+    def _sdr_status_payload(self) -> _SdrStatusPayload:
+        spec = self._config.iq_source
         source = self._iq_scope_source
-        last_error = (
-            source.last_error
-            if source is not None
-            else self._iq_scope_construction_error
+        reason = (
+            source.failure_reason if source else None
+        ) or self._iq_scope_construction_error
+        state: Literal["disabled", "starting", "streaming", "reconnecting", "error"] = (
+            "error" if reason else "disabled"
         )
-        state = "error" if last_error is not None else "disabled"
         if source is not None and source.active and source.started_at is not None:
-            last_frame = (
-                self._scope_hub.health("iq_fft").last_frame_at
-                if self._scope_hub is not None
-                else None
-            )
+            last_frame = source.last_live_frame_at
             current_frame = last_frame is not None and last_frame >= source.started_at
-            last = (
-                max(source.started_at, last_frame)
-                if last_frame is not None
-                else source.started_at
-            )
-            if asyncio.get_running_loop().time() - last > FRAME_STALE_S:
+            if current_frame and not source.tx_frozen:
+                self._iq_scope_construction_error = None
+                reason = source.failure_reason
+            last = max(source.started_at, last_frame or source.started_at)
+            if reason is not None:
                 state = "reconnecting"
+            elif (
+                not source.tx_frozen
+                and asyncio.get_running_loop().time() - last > FRAME_STALE_S
+            ):
+                state = "reconnecting"
+                reason = "stream_stalled"
             else:
                 state = "streaming" if current_frame else "starting"
+        diagnostic = self._iq_diagnostic
+        if reason in ("unknown", "no_device") and diagnostic and diagnostic[0] is spec:
+            reason = diagnostic[1]
+        message = IQ_FAILURE_MESSAGES[reason] if reason else None
+        if reason != self._iq_reported_failure:
+            if reason is not None:
+                logger.warning(
+                    "SDR (%s): %s: %s",
+                    spec.kind if spec else "unknown",
+                    reason,
+                    message,
+                )
+            elif state == "streaming":
+                logger.info(
+                    "SDR (%s): stream recovered", spec.kind if spec else "unknown"
+                )
+            self._iq_reported_failure = reason
+        fallback: Literal["radio", "audio_fft"] | None = None
+        if reason and self._scope_hub is not None:
+            registered = self._scope_hub.source_ids()
+            fallback = (
+                "radio"
+                if "radio" in registered
+                else ("audio_fft" if "audio_fft" in registered else None)
+            )
+        rate = source.sample_rate_hz if source else 0
+        if isinstance(spec, SoapySourceSpec):
+            rate = rate or spec.config.sample_rate_hz
+        elif isinstance(spec, UdpIqSourceSpec):
+            rate = rate or spec.sample_rate_hz
+        retune = source.external_retune if source else None
         return {
             "state": state,
-            "device": config.device_args if config else "",
-            "sampleRateHz": config.sample_rate_hz if config else 0,
-            "spanHz": (config.span_hz or 0) if config else 0,
-            "txFrozen": self._iq_scope_source.tx_frozen
-            if self._iq_scope_source
-            else False,
-            "overflowCount": source.overflow_count if source is not None else 0,
-            "lastError": last_error,
+            "device": self._iq_device_label
+            or (
+                "SoapySDR"
+                if isinstance(spec, SoapySourceSpec)
+                else "Radio LAN I/Q"
+                if isinstance(spec, UdpIqSourceSpec)
+                else spec.kind
+                if spec
+                else ""
+            ),
+            "sampleRateHz": rate,
+            "spanHz": (self._config.iq_display.span_hz or 0)
+            if spec and self._config.iq_display
+            else 0,
+            "txFrozen": source.tx_frozen if source else False,
+            "overflowCount": source.overflow_count if source else 0,
+            "lastError": message,
+            "sourceKind": spec.kind if spec else None,
+            "reasonCode": reason,
+            "message": message,
+            "externalCenterHz": retune.center_freq_hz if retune else None,
+            "externalMode": retune.mode if retune else None,
+            "fallbackSourceId": fallback,
         }
 
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
 
-    def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool]:
+    def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool, float | None]:
         snapshot = self.command_state_store.snapshot()
         frequency = self._active_primary_freq_mode_value(snapshot, "freq_hz")
         freq_hz = frequency if isinstance(frequency, int) and frequency > 0 else None
-        tx_active = (
-            self.tx_active_hint() or project_observed_ptt(snapshot) is ObservedPtt.ON
-        )
-        return freq_hz, tx_active
+        ptt = project_observed_ptt(snapshot)
+        tx_active = self.tx_active_hint() or ptt is ObservedPtt.ON
+        rx_until_s = None
+        if not tx_active and ptt is ObservedPtt.OFF:
+            field = snapshot.field(OBSERVED_PTT_PATH)
+            if field.max_age is not None:
+                rx_until_s = field.last_observed_monotonic + field.max_age
+        return freq_hz, tx_active, rx_until_s
 
     def _update_iq_radio_state(self) -> None:
         source = self._iq_scope_source
@@ -3864,6 +3971,8 @@ class WebServer:
         self._attach_audio_session_listener()
         self._attach_reconnect_status_listener()
         await start_web_server(self)
+        if self._config.iq_source is not None:
+            self._spawn(self._publish_iq_status())
         deferred_bridge = self._deferred_bridge_start
         if deferred_bridge is not None:
             # MOR-3078: the CLI armed a deferred auto-start while the
@@ -3874,6 +3983,52 @@ class WebServer:
             # ever spawned.
             self._deferred_bridge_start = None
             self._spawn(self._run_deferred_audio_bridge_start(**deferred_bridge))
+
+    async def _publish_iq_status(self) -> None:
+        previous: _SdrStatusPayload | None = None
+        inspected: IqSourceSpec | None = None
+        while not self._stopping:
+            status = self._sdr_status_payload()
+            if status != previous:
+                previous = status
+                self._broadcast_state_update(force=True)
+            spec = self._config.iq_source
+            if status["reasonCode"] is None:
+                self._iq_diagnostic = None
+                inspected = None
+            elif (
+                status["reasonCode"] in ("unknown", "no_device")
+                and isinstance(spec, SoapySourceSpec)
+                and inspected is not spec
+                and not (
+                    self._config.sdr_source_factory or self._config.iq_source_factory
+                )
+            ):
+                inspected = spec
+                result = await discover_iq_sources(
+                    params_by_kind={
+                        "soapy": {"device_args": spec.config.device_args},
+                    }
+                )
+                provider = result.providers.get("soapy")
+                reason: IqFailureReason | None = None
+                if provider is not None:
+                    if provider.reason in (
+                        "vendor_api_missing",
+                        "vendor_api_unavailable",
+                    ):
+                        reason = provider.reason
+                    elif provider.availability in (
+                        "binding_missing",
+                        "module_missing",
+                        "native_loader_failed",
+                    ):
+                        reason = provider.availability
+                    elif provider.state == "busy":
+                        reason = "device_busy"
+                if reason is not None:
+                    self._iq_diagnostic = spec, reason
+            await asyncio.sleep(0.25)
 
     # ------------------------------------------------------------------
     # Audio Bridge (virtual device integration)
@@ -5028,6 +5183,141 @@ class WebServer:
         ).encode()
         await _send_json(writer, body, headers)
 
+    async def _serve_iq_devices(self, writer: asyncio.StreamWriter) -> None:
+        async with self._iq_discovery_lock:
+            try:
+                profile = self._resolve_profile_if_identified()
+            except ValueError:
+                profile = None
+            lan = profile.iq_lan if profile else None
+            spec = self._iq_discovery_spec
+            params: dict[str, dict[str, object]] = {}
+            paths: tuple[IqDevicePath, ...] = ()
+            if isinstance(spec, SoapySourceSpec):
+                params["soapy"] = {
+                    "device_args": spec.config.device_args,
+                    "sample_rate_hz": spec.config.sample_rate_hz,
+                }
+            if lan is not None and isinstance(spec, UdpIqSourceSpec):
+                paths = (
+                    IqDevicePath(
+                        lan.protocol,
+                        "Radio LAN I/Q",
+                        {"host": spec.host, **lan.wire_params()},
+                        physical_id="radio-lan-iq",
+                    ),
+                )
+            discovery = await discover_iq_sources(
+                profile_protocol=lan.protocol if lan else None,
+                params_by_kind=params,
+                extra_paths=paths,
+            )
+            previous = self._iq_choices
+            self._iq_choices = {}
+            for item in discovery.sources:
+                path_params = dict(item.path)
+                if item.kind == "soapy" and isinstance(spec, SoapySourceSpec):
+                    path_params.update(
+                        gain_db=spec.config.gain_db,
+                        ppm=spec.config.ppm,
+                        extra_settings=spec.config.extra_settings,
+                    )
+                candidate = parse_iq_source_spec(item.kind, path_params)
+                choice_id = (
+                    next(
+                        (
+                            key
+                            for key, (_, prior) in previous.items()
+                            if candidate == prior
+                        ),
+                        None,
+                    )
+                    or uuid4().hex
+                )
+                previous.pop(choice_id, None)
+                label = (
+                    item.label
+                    if not any(char in item.label for char in "=@/")
+                    else "IQ device"
+                )
+                record = IqDeviceChoice(
+                    id=choice_id,
+                    label=label[:120],
+                    reason=item.reason,
+                    sampleRateHz=(
+                        candidate.config.sample_rate_hz
+                        if isinstance(candidate, SoapySourceSpec)
+                        else candidate.sample_rate_hz
+                        if isinstance(candidate, UdpIqSourceSpec)
+                        else item.sample_rate_hz
+                    ),
+                    busy=item.busy,
+                )
+                self._iq_choices[choice_id] = (record, candidate)
+            devices = [record for record, _ in self._iq_choices.values()]
+        await self._send_json(writer, 200, "OK", {"devices": devices})
+
+    async def _select_iq_device(
+        self,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str] | None,
+        reader: asyncio.StreamReader | None,
+    ) -> None:
+        payload = await self._read_json_body(writer, headers, reader)
+        if payload is None:
+            return
+        choice_id = payload.get("id")
+        choice = self._iq_choices.get(choice_id) if isinstance(choice_id, str) else None
+        if choice is None or choice[0]["busy"] or self._stopping:
+            await self._send_json(
+                writer,
+                409,
+                "Conflict",
+                {
+                    "message": "Refresh the IQ device list and select an available device.",
+                },
+            )
+            return
+        record, spec = choice
+        hub = self.scope_hub
+        try:
+            replacement = self._make_iq_scope_source(spec)
+        except Exception as exc:
+            reason = exc.reason if isinstance(exc, IqSourceError) else "unknown"
+            await self._send_json(
+                writer,
+                503,
+                "Unavailable",
+                {
+                    "message": IQ_FAILURE_MESSAGES[reason],
+                },
+            )
+            return
+        current = self._iq_scope_source
+        if current is None:
+            hub.register("iq_fft", replacement)
+            self._iq_scope_source = replacement
+        else:
+            try:
+                await current.replace_provider(replacement)
+            except Exception:
+                await self._send_json(
+                    writer,
+                    503,
+                    "Unavailable",
+                    {
+                        "message": "Could not release the current IQ device. Retry the selection.",
+                    },
+                )
+                return
+        if self._config.iq_source is None and self._server is not None:
+            self._spawn(self._publish_iq_status())
+        self._config.iq_source = spec
+        self._iq_device_label = record["label"]
+        self._iq_scope_construction_error = None
+        self._broadcast_state_update(force=True)
+        await self._send_json(writer, 200, "OK", {"id": record["id"]})
+
     async def _serve_audio_candidates(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
@@ -5112,7 +5402,7 @@ class WebServer:
             facts["span_choices_hz"] = list(profile.scope_span_view_widths_hz)
         if self._audio_scope_source is not None:
             available.append("audio_fft")
-        if self._config.sdr_config is not None:
+        if self._config.iq_source is not None:
             available.append("iq_fft")
         facts["scopeDefaultSourceId"] = self._default_scope_source(available)
         return facts
@@ -5180,7 +5470,7 @@ class WebServer:
             ),
             "scopeSource": None,
             **self._scope_source_capabilities(profile),
-            "sdrAvailable": self._config.sdr_config is not None,
+            "sdrAvailable": self._config.iq_source is not None,
             "audioFftAvailable": self._audio_scope_source is not None,
             "scopeConfig": {
                 "centerMode": True,

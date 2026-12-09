@@ -40,6 +40,7 @@ import { controllerClient, CONTROLLER_TOAST_CODES, type PttStyle } from '$lib/tr
 import { audioManager } from '$lib/audio/audio-manager';
 import { makeAudioRoutingHandlers } from './commands/panel-commands';
 import { clearLegacyPendingModInputRestore } from './adapters/mod-input-auto.svelte';
+import { resolveScopeSourceId } from './adapters/scope-adapter';
 import { derivePresentationCapabilities } from './adapters/presentation-capabilities';
 import { systemController } from './system-controller';
 import { scopeController } from './scope-controller.svelte';
@@ -103,6 +104,7 @@ class FrontendRuntime {
   private _dxSubscribers = new Map<number, (message: DxMessage) => void>();
   private _dxControlUnsubscribe: (() => void) | null = null;
   private _nextDxSubscriber = 0;
+  private _scopeFallback: 'radio' | 'audio_fft' | null = null;
   private _defaultScopeSource: ScopeSource | null = null;
   private _defaultScopeSnapshot: DefaultScopeStatus = {
     source: null, available: false, resourceSelected: false, demand: 0,
@@ -215,7 +217,11 @@ class FrontendRuntime {
 
   /** Radio capabilities (modes, filters, features, etc.) */
   get caps(): Capabilities | null {
-    return getCapabilities();
+    const caps = getCapabilities();
+    const fallback = this.state?.sdr?.fallbackSourceId;
+    return caps && fallback && resolveScopeSourceId(caps) === 'iq_fft'
+      ? { ...caps, scopeDefaultSourceId: fallback }
+      : caps;
   }
 
   /** Connection health — individual reactive getters to avoid object allocation. */
@@ -328,9 +334,12 @@ class FrontendRuntime {
       return;
     }
 
-    // Discovery may temporarily lack an optional provider; configured selection
-    // remains authoritative and its demand is retried through the scope channel.
-    scopeController.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
+    const wantsIq = resolveScopeSourceId(caps) === 'iq_fft';
+    const fallback = wantsIq ? this._scopeFallback : null;
+    if (fallback) caps = { ...caps, scopeDefaultSourceId: fallback };
+    scopeController.configureSources(
+      caps.scopeSources ?? [], caps.scopeDefaultSourceId, fallback !== null,
+    );
     const presentationCaps = derivePresentationCapabilities(caps);
     this._defaultScopeSource = presentationCaps.scope.defaultSource;
     presentationResources.configure('hardware-scope', {
@@ -478,6 +487,11 @@ class FrontendRuntime {
         this._configurePresentationResources(caps);
       });
       stopScopePower = subscribeRadioState(state => {
+        const fallback = state?.sdr?.fallbackSourceId ?? null;
+        if (fallback !== this._scopeFallback) {
+          this._scopeFallback = fallback;
+          this._configurePresentationResources(getCapabilities());
+        }
         scopeController.setPoweredOff(state?.powerOn === false && isFieldAvailable(state, 'powerOn'));
       });
       transport.connect('/api/v1/ws');

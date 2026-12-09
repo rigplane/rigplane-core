@@ -164,12 +164,13 @@
   // hold. The public `sdr` leaf is the generated `SdrStatusPublic`
   // (MOR-3201); an absent leaf reads as null, never a fabricated default.
   let sdrSource = $derived(selectedScopeId === 'iq_fft');
-  let sdrState = $derived(sdrSource ? runtime.state?.sdr ?? null : null);
-  let sdrTxFrozen = $derived(sdrState?.txFrozen === true);
+  let sdrState = $derived(runtime.state?.sdr ?? null);
+  let sdrStatusVisible = $derived(sdrSource || sdrState?.fallbackSourceId != null);
+  let sdrTxFrozen = $derived(sdrSource && sdrState?.txFrozen === true);
   // Every source the info payload advertises next to the selected SDR
   // source; the selector renders itself only when more than one exists.
   let sdrOtherSources = $derived.by(() => {
-    if (!sdrSource) return [] as const;
+    if (!sdrStatusVisible) return [] as const;
     const others: ScopeSourceId[] = [];
     if (runtime.caps?.scope === true) others.push('hardware');
     if (runtime.caps?.audioFftAvailable === true) others.push('audio_fft');
@@ -1924,19 +1925,16 @@
   style:--scope-passband-fill={resolvedColorRoles.passbandFill}
   style:--scope-passband-edge={resolvedColorRoles.passbandEdge}
 >
-  <!-- MOR-3158: the SDR toolbar status wraps whatever indicator snippet the
-       layout supplied (unchanged for every other source) and adds the
-       source badge plus, when more than one source is advertised, the
-       display-only source selector — mounted only for `scopeSource ===
-       'sdr'` so hardware and audio-FFT sessions render unchanged. -->
-  {#snippet sdrToolbarStatus()}
-    {#if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
-    <ScopeSourceBadge source="sdr" sdr={sdrState} />
-    <ScopeSourceSelector sources={[...sdrOtherSources, 'sdr']} active="sdr" />
-  {/snippet}
   {#snippet panelScopeStatus()}
-    {#if sdrSource}{@render sdrToolbarStatus()}
-    {:else if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
+    {#if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
+    {#if sdrStatusVisible}
+      <ScopeSourceBadge source="sdr" sdr={sdrState} />
+      <ScopeSourceSelector sources={[...sdrOtherSources, 'sdr']}
+        active={sdrSource ? 'sdr' : audioFft ? 'audio_fft' : 'hardware'}
+        deviceSelection={runtime.caps?.scopeSources?.includes('iq_fft') === true} />
+      {#if sdrState?.message}<span role="status">{sdrState.message}</span>{/if}
+      {#if sdrState?.externalCenterHz != null}<span role="status">Retuned by another program</span>{/if}
+    {/if}
     {#if scopeError}
       <span class="scope-refusal" role="status" title={scopeError}>
         <StatusIndicator active color="amber" label={t('core.scope.viewRefused', { reason: scopeError })} />
@@ -1964,7 +1962,7 @@
        tab instead. An audio-FFT source keeps its original no-toolbar
        branch. -->
   {:else if !hideToolbar}
-    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
+    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrStatusVisible || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
   {/if}
   {#if (audioFft || hideToolbar) && scopeError}{@render panelScopeStatus()}{/if}
   <div

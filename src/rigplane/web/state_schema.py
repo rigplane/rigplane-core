@@ -38,6 +38,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from rigplane.core.serial_open import SerialOpenOsError
+from rigplane.sdr.types import IqFailureReason
 
 __all__ = [
     "VfoSlotPublic",
@@ -571,6 +572,12 @@ class SdrStatusPublic(_Strict):
     txFrozen: bool
     overflowCount: int
     lastError: str | None = None
+    sourceKind: str | None = None
+    reasonCode: IqFailureReason | None = None
+    message: str | None = None
+    externalCenterHz: int | None = None
+    externalMode: str | None = None
+    fallbackSourceId: Literal["radio", "audio_fft"] | None = None
 
 
 class WsClientsPublic(_Strict):

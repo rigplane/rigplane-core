@@ -169,9 +169,12 @@ def choose_device_paths(
         rank = (not path.busy, rule.preference if rule else 0, path.preference)
         if key in chosen and chosen[key][0] >= rank:
             continue
-        rate = path.sample_rate_hz
-        if rate is None and rule:
-            rate = rule.sample_rate_hz
+        configured_rate = path.params.get("sample_rate_hz")
+        rate = (
+            configured_rate
+            if type(configured_rate) is int
+            else path.sample_rate_hz or (rule.sample_rate_hz if rule else None)
+        )
         reason = "Discovered by the provider"
         if path.user_marked:
             reason = "Marked as I/Q by the user"

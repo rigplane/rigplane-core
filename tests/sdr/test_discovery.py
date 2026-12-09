@@ -535,3 +535,24 @@ async def test_soapy_discovery_reaps_child_on_timeout(
     await virtual_clock.elapse(1.0)
     assert (await pending).providers["soapy"].state == "timeout"
     assert calls == ["communicate", "kill", "wait"]
+
+
+def test_remote_native_load_failure_is_not_a_missing_module(monkeypatch):
+    module = SimpleNamespace(
+        KwargsFromString=lambda args: {"driver": "remote"},
+        listModules=lambda: ["/effective/libremoteSupport.so"],
+        loadModule=lambda path: "dependent library not found",
+        getLoaderResult=lambda path: {},
+    )
+    monkeypatch.setattr(soapy_source, "import_module", lambda name: module)
+    result = soapy_source._inspect_soapy("driver=remote")
+    assert result.availability == "native_loader_failed"
+
+
+def test_discovery_choice_reports_configured_rate_ahead_of_catalog():
+    from rigplane.sdr.descriptors import choose_device_paths
+
+    path = IqDevicePath("soapy", "Device", {"sample_rate_hz": 2_400_000})
+    catalog = IqKnownPath("soapy", "Device", 10, "Native driver", 2_048_000)
+    [choice] = choose_device_paths([path], [catalog])
+    assert choice.sample_rate_hz == choice.path["sample_rate_hz"] == 2_400_000

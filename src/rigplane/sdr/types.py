@@ -34,6 +34,52 @@ class IqDisplaySettings(Protocol):
     def freq_offset_hz(self) -> int: ...
 
 
+@dataclass(frozen=True, slots=True)
+class IqDisplayConfig:
+    span_hz: int | None = None
+    freq_offset_hz: int = 0
+    invert_spectrum: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class IqRetune:
+    """Provider-reported external tuning, in IQ capture coordinates."""
+
+    center_freq_hz: int
+    mode: str | None = None
+
+
+IqFailureReason = Literal[
+    "binding_missing",
+    "native_loader_failed",
+    "module_missing",
+    "vendor_api_missing",
+    "vendor_api_unavailable",
+    "no_device",
+    "device_busy",
+    "stream_stalled",
+    "unknown",
+]
+
+IQ_FAILURE_MESSAGES: dict[IqFailureReason, str] = {
+    "binding_missing": "Install NumPy and the IQ provider’s system Python bindings for this Python version.",
+    "native_loader_failed": "Check that the IQ provider and its native libraries match this installation.",
+    "module_missing": "Install the required IQ provider module and check its module search path.",
+    "vendor_api_missing": "Install the device manufacturer's API from its support site.",
+    "vendor_api_unavailable": "Start the device manufacturer's API service and retry.",
+    "no_device": "Connect the IQ device and check that the provider can discover it.",
+    "device_busy": "Close the other application using the IQ device or free its receive port.",
+    "stream_stalled": "Check the IQ device and its connection. Waiting for IQ samples.",
+    "unknown": "The IQ provider did not identify the cause. Check the device and provider service.",
+}
+
+
+class IqSourceError(RuntimeError):
+    def __init__(self, reason: IqFailureReason) -> None:
+        self.reason = reason
+        super().__init__(IQ_FAILURE_MESSAGES[reason])
+
+
 @dataclass(frozen=True)
 class IqSourceFacts:
     """Tuning ownership and usable-window facts declared by an IQ source."""

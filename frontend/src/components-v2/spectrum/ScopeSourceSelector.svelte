@@ -1,23 +1,45 @@
-<!--
-  Scope source selector (MOR-3158) — display-only in this issue: it names
-  every scope source the info payload advertises (RIG / AUDIO / SDR) and
-  marks the active one, so an operator can see the panadapter is one of
-  several sources. It renders nothing unless more than one source is
-  available — a single-source radio needs no selector.
-
-  Selecting a source is a backend control that does not exist yet; when
-  MOR-3157's follow-up defines it, this readout becomes the control's
-  seat. Until then it stays inert and announces nothing as focusable
-  (zero focusable elements by construction, like the badge beside it).
--->
+<!-- The station supplies one preferred path per discovered IQ device. -->
 <script lang="ts">
+  import { fetchIqDevices, selectIqDevice, type IqDeviceChoice } from '$lib/transport/http-client';
   import { scopeSourceLabel, type ScopeSourceId } from './ScopeSourceBadge.svelte';
 
   interface Props {
     sources: readonly ScopeSourceId[];
     active: ScopeSourceId | null;
+    deviceSelection?: boolean;
   }
-  let { sources, active }: Props = $props();
+  let { sources, active, deviceSelection = false }: Props = $props();
+  let devices = $state<IqDeviceChoice[] | null>(null);
+  let selected = $state('');
+  let pending = $state(false);
+  let error = $state('');
+  let choice = $derived(devices?.find(device => device.id === selected));
+
+  async function discover() {
+    pending = true;
+    error = '';
+    try {
+      devices = await fetchIqDevices();
+      if (!devices.some(device => device.id === selected)) selected = '';
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Could not discover IQ devices.';
+    } finally {
+      pending = false;
+    }
+  }
+
+  async function select(id: string) {
+    pending = true;
+    error = '';
+    try {
+      await selectIqDevice(id);
+      selected = id;
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Could not select the IQ device.';
+    } finally {
+      pending = false;
+    }
+  }
 
   let shown = $derived(sources.length > 1 ? sources : []);
 </script>
@@ -41,6 +63,25 @@
       >{scopeSourceLabel(source)}</span>
     {/each}
   </span>
+{/if}
+
+{#if deviceSelection}
+  <button type="button" onclick={discover} disabled={pending}>IQ devices</button>
+  {#if devices?.length}
+    <select aria-label="IQ device" value={selected} disabled={pending}
+      onchange={event => { void select(event.currentTarget.value); }}>
+      <option value="" disabled>Choose an IQ device</option>
+      {#each devices as device (device.id)}
+        <option value={device.id} disabled={device.busy}>
+          {device.label}{device.sampleRateHz ? ` · ${device.sampleRateHz.toLocaleString()} Hz` : ''}{device.busy ? ' · Busy' : ''}
+        </option>
+      {/each}
+    </select>
+    {#if choice}<span role="status">{choice.reason}</span>{/if}
+  {:else if devices}
+    <span role="status">No IQ devices found</span>
+  {/if}
+  {#if error}<span role="status">{error}</span>{/if}
 {/if}
 
 <style>

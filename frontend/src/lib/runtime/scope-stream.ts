@@ -245,10 +245,10 @@ export class ScopeStream {
     this.context = { ...this.context, source, sourceId };
     if (this.surfaces.size > 0) {
       for (const [token, request] of this.surfaces) this.surfaces.set(token, { ...request, sourceId,
-        receiver: source === 'radio' ? request.receiver : null });
+        receiver: source === 'radio' ? request.receiver ?? 0 : null });
       this.publishSurfaceDemand();
     } else if (this.subscriptionValue) this.setSubscription({ ...this.subscriptionValue, sourceId,
-      receiver: source === 'radio' ? this.subscriptionValue.receiver : null });
+      receiver: source === 'radio' ? this.subscriptionValue.receiver ?? 0 : null });
     else this.reset();
   }
 

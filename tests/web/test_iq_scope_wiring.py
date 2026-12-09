@@ -7,11 +7,19 @@ import pytest
 
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH
 from rigplane.core.tx_observation import ObservedPtt
+from rigplane.scope import ScopeFrame
+from rigplane.profiles import resolve_radio_profile
 from rigplane.scope.models import FollowView, Subscription, View
 from rigplane.sdr import runtime as sdr_runtime
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.runtime import register_source_kind
-from rigplane.sdr.types import SdrConfig, SoapySourceSpec
+from rigplane.sdr.types import (
+    IqDisplayConfig,
+    IqRetune,
+    IqSourceFacts,
+    SdrConfig,
+    SoapySourceSpec,
+)
 from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from test_audio_scope_dispatch import _seed_audio_facts
@@ -46,7 +54,7 @@ async def test_registered_source_kind_builds_iq_scope_provider() -> None:
             None,
             WebConfig(
                 radio_model="IC-7610",
-                sdr_config=SdrConfig(device_args="driver=fake"),
+                scope_source="sdr",
                 iq_source=spec,  # type: ignore[arg-type]
             ),
         )
@@ -58,31 +66,45 @@ async def test_registered_source_kind_builds_iq_scope_provider() -> None:
         sdr_runtime._SOURCE_KINDS.pop(spec.kind, None)
 
 
-def make_server(provider, *, invert=False, port=None):
+def make_server(provider, *, model="IC-705", invert=False, port=None):
+    profile = resolve_radio_profile(model=model)
+    profile_lan = profile.iq_lan
+    spec = (
+        sdr_runtime.parse_iq_source_spec(
+            profile_lan.protocol, {"host": "127.0.0.1", **profile_lan.wire_params()}
+        )
+        if profile_lan
+        else SoapySourceSpec(SdrConfig("driver=fake", sample_rate_hz=48_000))
+    )
     server = WebServer(
         None,
         WebConfig(
             **({} if port is None else {"host": "127.0.0.1", "port": port}),
-            radio_model="IC-7610",
-            sdr_config=SdrConfig(
-                device_args="driver=fake",
-                sample_rate_hz=48_000,
-                span_hz=12_000,
-                freq_offset_hz=1000,
-                invert_spectrum=invert,
-            ),
-            sdr_source_factory=lambda config: provider,
+            radio_model=model,
+            scope_source="sdr",
+            iq_source=spec,
+            iq_display=IqDisplayConfig(12_000, 0 if profile_lan else 1000, invert),
+            iq_source_factory=lambda config: provider,
         ),
     )
     _seed_audio_facts(server, frequency=14_100_000)
     return server
 
 
+@pytest.mark.parametrize("model", ["IC-705", "FT-991A", "G7250"])
 async def test_iq_seed_precedes_open_and_updates_without_control_clients(
-    virtual_clock, monkeypatch
+    virtual_clock, monkeypatch, model
 ):
-    provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48_000)
-    server = make_server(provider)
+    profile = resolve_radio_profile(model=model)
+    lan = profile.iq_lan
+    facts = (
+        IqSourceFacts("slaved", lan.center_offset_hz, lan.usable_bandwidth_hz)
+        if lan
+        else None
+    )
+    provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48_000, facts=facts)
+    server = make_server(provider, model=model)
+    display_offset = 0 if lan else 1000
     server.command_state_store.apply_current(
         _store_observation(
             OBSERVED_PTT_PATH, ObservedPtt.ON, at=virtual_clock(), max_age=1
@@ -105,8 +127,8 @@ async def test_iq_seed_precedes_open_and_updates_without_control_clients(
         source = server._iq_scope_source
         assert source.active and source.tx_frozen
         target = source.resolve_view(FollowView("vfo", 20_000))
-        assert (target.start_hz + target.end_hz) / 2 == 14_101_000
-        assert provider.center_freq_hz != 14_101_000
+        assert (target.start_hz + target.end_hz) / 2 == 14_100_000 + display_offset
+        assert provider.center_freq_hz != 14_100_000 + display_offset
         assert server._sdr_status_payload()["txFrozen"] is True
         assert server._sdr_status_payload()["state"] == "starting"
         server.command_state_store.apply_current(
@@ -123,22 +145,38 @@ async def test_iq_seed_precedes_open_and_updates_without_control_clients(
         server._last_state_broadcast = asyncio.get_running_loop().time()
         server._broadcast_state_update()
         shifted = source.resolve_view(FollowView("vfo", 20_000))
-        assert (shifted.start_hz + shifted.end_hz) / 2 == 14_102_000
+        assert (shifted.start_hz + shifted.end_hz) / 2 == (
+            14_100_000 if lan else 14_101_000
+        ) + display_offset
     finally:
         await subscription.close()
     assert not provider._is_open and not source.active
     assert source._timer is None
 
 
-@pytest.mark.parametrize("invert", [False, True])
-async def test_iq_full_capture_follow_rf_and_configured_inversion(invert):
+@pytest.mark.parametrize(
+    "model,invert",
+    [
+        ("IC-705", False),
+        ("FT-991A", True),
+        ("G7250", False),
+    ],
+)
+async def test_iq_full_capture_follow_rf_and_configured_inversion(model, invert):
+    lan = resolve_radio_profile(model=model).iq_lan
+    facts = (
+        IqSourceFacts("slaved", lan.center_offset_hz, lan.usable_bandwidth_hz)
+        if lan
+        else None
+    )
     provider = FakeIqSource(
         center_freq_hz=0,
         sample_rate_hz=48_000,
-        tones=((6000, -6),),
+        tones=((-lan.center_offset_hz if lan else 6000, -6),),
         noise_floor_dbfs=-100,
+        facts=facts,
     )
-    server = make_server(provider, invert=invert)
+    server = make_server(provider, model=model, invert=invert)
     server.scope_hub
     source = server._iq_scope_source
     assert source is not None
@@ -158,7 +196,8 @@ async def test_iq_full_capture_follow_rf_and_configured_inversion(invert):
         assert frame.coverage.end_hz - frame.coverage.start_hz == 48_000
         peak = max(range(len(frame.pixels)), key=frame.pixels.__getitem__)
         peak_hz = frame.coverage.start_hz + (peak + 0.5) * 48_000 / len(frame.pixels)
-        expected = provider.center_freq_hz + (-6000 if invert else 6000)
+        tone_hz = -lan.center_offset_hz if lan else 6000
+        expected = provider.center_freq_hz + (-tone_hz if invert else tone_hz)
         assert abs(peak_hz - expected) < 300
     finally:
         detach()
@@ -167,8 +206,6 @@ async def test_iq_full_capture_follow_rf_and_configured_inversion(invert):
 
 
 async def test_iq_status_tracks_current_session_frames_and_staleness(virtual_clock):
-    from rigplane.scope import ScopeFrame
-
     provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48_000)
     server = make_server(provider)
     request = Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
@@ -244,13 +281,17 @@ async def test_iq_status_retains_open_error_until_successful_retry(monkeypatch):
         )
     status = server._sdr_status_payload()
     assert status["state"] == "error"
-    assert status["lastError"] == "device unavailable"
+    assert status["reasonCode"] == "unknown"
     assert not server._iq_scope_source.active
     await server._iq_scope_source.stop()
-    assert server._sdr_status_payload()["lastError"] == "device unavailable"
+    assert server._sdr_status_payload()["reasonCode"] == "unknown"
     monkeypatch.undo()
     subscription = await server.scope_hub.subscribe(
         Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
+    )
+    assert server._sdr_status_payload()["reasonCode"] == "unknown"
+    server._iq_scope_source._emit(
+        ScopeFrame(0, 0, 14_080_000, 14_128_000, bytes(689), False)
     )
     assert server._sdr_status_payload()["lastError"] is None
     await subscription.close()
@@ -290,3 +331,22 @@ async def test_tagged_iq_fft_grant_is_settled_before_any_frame():
                 assert (grant.request_seq, grant.request_state) == (7, "settled")
     finally:
         await server.stop()
+
+
+async def test_external_retune_moves_the_follow_view_without_writing_back():
+    provider = FakeIqSource(sample_rate_hz=48_000)
+    server = make_server(provider, model="FT-991A")
+    follow = FollowView("vfo", 12_000)
+    subscription = await server.scope_hub.subscribe(
+        Subscription("iq_fft", None, follow, 1024, 20)
+    )
+    try:
+        provider.retune_externally(IqRetune(14_200_000, "USB"))
+        await await_until(lambda: server._sdr_status_payload()["externalMode"] == "USB")
+        server._update_iq_radio_state()
+        view = server._iq_scope_source.resolve_view(follow)
+        assert (view.start_hz + view.end_hz) / 2 == 14_200_000
+        assert provider.center_freq_hz == 14_200_000
+        assert server._sdr_status_payload()["externalCenterHz"] == 14_200_000
+    finally:
+        await subscription.close()
