@@ -5323,11 +5323,14 @@ async def test_audio_scope_grant_for_broadcast_fm_covers_the_pcm_span() -> None:
                 assert document["type"] == "granted", document
                 grant = decode_scope_granted(message.data)
 
+                # The grant is live: its subscription armed the radio's RX.
+                # MOR-5534: checked while subscribed; closing the socket
+                # withdraws the only RX demand and stops the stream.
+                assert [stream.running for stream in audio.rx_streams] == [True]
+
             assert (grant.source_id, grant.receiver) == ("audio_fft", None)
             assert grant.view == View(96_876_000, 96_924_000)
             assert grant.coverage == Coverage(96_876_000, 96_924_000)
-            # The grant is live: its subscription armed the radio's RX.
-            assert [stream.running for stream in audio.rx_streams] == [True]
     finally:
         await fake.stop()
 
