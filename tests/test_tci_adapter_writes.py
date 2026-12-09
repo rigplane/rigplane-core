@@ -66,6 +66,34 @@ def _pump(radio, store):  # type: ignore[no-untyped-def]
     return _execute
 
 
+async def _send_and_wait(listener, seen, cmd: str, want: tuple) -> None:  # type: ignore[no-untyped-def]
+    """Send ``cmd`` over the socket and return once the server processed it.
+
+    The wanted line turning up proves nothing on its own (MOR-5244). The
+    server's notifier poll re-sends the whole state after the first store
+    change (its own notifier is never seeded by the init burst), so ``want``
+    is already in ``seen``, or arrives while ``cmd`` is still being written:
+    a ``split_enable:0,false;`` projected before the server applied our own
+    ``split_enable:0,false;`` passed for its echo. A read-only ``device;``
+    sent after ``cmd`` fences it: the server answers a session's commands
+    in order, so that reply exists only once ``cmd`` was processed. The
+    echo is then the last line of its parameter before that reply (a
+    client shows the last value it received; a line the poll projected
+    earlier is flushed before a reply sent later).
+    """
+    mark = len(seen)
+    await listener.send(cmd)
+    await listener.send("device;")
+    await await_until(
+        lambda: any(event[0] == "DEVICE" for event in seen[mark:]),
+        timeout=5.0,
+        description=f"reply to the device read sent after {cmd!r}",
+    )
+    fence = next(i for i in range(mark, len(seen)) if seen[i][0] == "DEVICE")
+    answered = [event for event in seen[mark:fence] if event[:3] == want[:3]]
+    assert answered and answered[-1] == want, (cmd, want, seen[mark:fence])
+
+
 async def test_vfo_a_set_round_trip() -> None:
     radio = StubIcomRadio()
     handler = make_handler(radio=radio, store=_loaded_store())
@@ -356,6 +384,7 @@ async def test_conformance_product_surface_through_socket(
         "XIT_ENABLE",
         "CW_KEYER_SPEED",
         "CW_MACROS_SPEED",
+        "DEVICE",
     ):
         listener.add_param_listener(name, _record)
     try:
@@ -363,41 +392,34 @@ async def test_conformance_product_surface_through_socket(
         await listener.ready()
         seen.clear()
 
-        async def _send_and_wait(cmd: str, want: tuple) -> None:  # type: ignore[no-untyped-def]
-            await listener.send(cmd)
-            # A real socket delivery: wait for the echo event itself,
-            # bounded in real time (MOR-4075).
-            await await_until(
-                lambda: want in seen,
-                timeout=5.0,
-                description=f"{cmd} echo to arrive",
-            )
+        async def _send(cmd: str, want: tuple) -> None:
+            await _send_and_wait(listener, seen, cmd, want)
 
         # Channel B through the managed queue (production queue path).
-        await _send_and_wait("vfo:0,1,14076000;", ("VFO", 0, 1, 14076000))
+        await _send("vfo:0,1,14076000;", ("VFO", 0, 1, 14076000))
         assert radio.freq_b == 14_076_000
         assert queue.entries and queue.entries[0].name == "set_split_freq"
         # Split toggles never erase the programmed channel 1.
-        await _send_and_wait("split_enable:0,true;", ("SPLIT_ENABLE", 0, None, True))
+        await _send("split_enable:0,true;", ("SPLIT_ENABLE", 0, None, True))
         assert radio.split is True
         await listener.send("vfo:0,1;")
-        await _send_and_wait("split_enable:0,false;", ("SPLIT_ENABLE", 0, None, False))
+        await _send("split_enable:0,false;", ("SPLIT_ENABLE", 0, None, False))
         assert radio.split is False
         # RIT/XIT offsets leave the enable state untouched over the wire.
-        await _send_and_wait("rit_offset:0,100;", ("RIT_OFFSET", 0, None, 100))
+        await _send("rit_offset:0,100;", ("RIT_OFFSET", 0, None, 100))
         assert radio.rit_freq == 100
         assert radio.rit_on is False
-        await _send_and_wait("xit_offset:0,-50;", ("XIT_OFFSET", 0, None, -50))
+        await _send("xit_offset:0,-50;", ("XIT_OFFSET", 0, None, -50))
         assert radio.rit_freq == -50
         assert radio.rit_tx is False
-        await _send_and_wait("rit_enable:0,true;", ("RIT_ENABLE", 0, None, True))
+        await _send("rit_enable:0,true;", ("RIT_ENABLE", 0, None, True))
         assert radio.rit_on is True
-        await _send_and_wait("xit_enable:0,true;", ("XIT_ENABLE", 0, None, True))
+        await _send("xit_enable:0,true;", ("XIT_ENABLE", 0, None, True))
         assert radio.rit_tx is True
         # Keyer speeds reach the radio.
-        await _send_and_wait("cw_keyer_speed:25;", ("CW_KEYER_SPEED", None, None, 25))
+        await _send("cw_keyer_speed:25;", ("CW_KEYER_SPEED", None, None, 25))
         assert radio.key_speed == 25
-        await _send_and_wait("cw_macros_speed:30;", ("CW_MACROS_SPEED", None, None, 30))
+        await _send("cw_macros_speed:30;", ("CW_MACROS_SPEED", None, None, 30))
         assert radio.key_speed == 30
     finally:
         listener.shutdown()
@@ -459,26 +481,15 @@ async def test_conformance_write_round_trip(tcp_available: None) -> None:
 
     listener.add_param_listener("VFO", _record)
     listener.add_param_listener("DRIVE", _record)
+    listener.add_param_listener("DEVICE", _record)
     try:
         await listener.start()
         await listener.ready()
         seen.clear()
-        await listener.send("vfo:0,0,14075000;")
-        # Real socket deliveries: wait for each echo event itself,
-        # bounded in real time (MOR-4075).
-        await await_until(
-            lambda: [s for s in seen if s[0] == "VFO"],
-            timeout=5.0,
-            description="VFO echo to arrive",
+        await _send_and_wait(
+            listener, seen, "vfo:0,0,14075000;", ("VFO", 0, 0, 14075000)
         )
-        assert seen[-1] == ("VFO", 0, 0, 14075000)
-        await listener.send("drive:0,75;")
-        await await_until(
-            lambda: [s for s in seen if s[0] == "DRIVE"],
-            timeout=5.0,
-            description="DRIVE echo to arrive",
-        )
-        assert seen[-1] == ("DRIVE", 0, None, 75)
+        await _send_and_wait(listener, seen, "drive:0,75;", ("DRIVE", 0, None, 75))
     finally:
         listener.shutdown()
         # wait() returns once the connection task ends; join it as a task
