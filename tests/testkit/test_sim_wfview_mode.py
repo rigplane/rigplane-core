@@ -147,16 +147,21 @@ def _ping_fields(pkt: bytes) -> tuple[int, int, int, int, int]:
     )
 
 
-async def _centre_waves(client: _UdpClient) -> list[bytes]:
-    """Drain the queue, keeping centre-mode 27 00 wave frames."""
-    for _ in range(3):
-        await asyncio.sleep(0)
+async def _centre_waves(client: _UdpClient, sent: int) -> list[bytes]:
+    """Take the ``sent`` pumped datagrams; keep the centre-mode 27 00 wave frames.
+
+    ``pump_scope_stream`` returns once ``sendto`` did. Handing a loopback
+    datagram to the client's socket is the kernel's own asynchronous step, and
+    how many bare loop turns that takes is a property of the host, not of the
+    simulator. Measured on this test's path: 7 to 490 turns on a WSL2 host with
+    mirrored networking, 2 to 4 on an idle macOS host and up to 8 there while
+    other processes stream loopback datagrams, where the fixed ``sleep(0)``
+    count used to allow three (MOR-4214). Every datagram is already sent, so
+    ``recv`` only parks the loop until the kernel delivers it.
+    """
     waves = []
-    while not client.queue.empty():
-        try:
-            pkt = client.queue.get_nowait()
-        except asyncio.QueueEmpty:
-            break
+    for _ in range(sent):
+        pkt = await client.recv()
         if len(pkt) <= _CIV_HEADER_SIZE:
             continue
         try:
@@ -569,8 +574,9 @@ async def test_span_wave_f2_tracks_wire_value(
             )
 
             virtual_clock.advance(0.5)
-            assert sim.pump_scope_stream() == 1
-            waves = await _centre_waves(client)
+            sent = sim.pump_scope_stream()
+            assert sent == 1
+            waves = await _centre_waves(client, sent)
             assert waves, "the open scope emits centre-mode waves"
             for wave in waves:
                 assert bcd_decode(bytes(wave[15:20])) == wave_hz
