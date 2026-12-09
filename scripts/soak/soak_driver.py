@@ -1718,6 +1718,7 @@ class _TxSessionClient:
         assert self._ws is not None
         self._next_id += 1
         command_id = f"soak-{self._next_id}"
+        self.refusal_code = None
         if self._reader is None or self._reader.done():
             return False
         reply: asyncio.Future[_CommandReply | None] = (

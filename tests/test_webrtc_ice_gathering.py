@@ -776,9 +776,9 @@ def _time_gather(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """
     import aioice.ice
 
-    from rigplane.web.transport import ice_gathering
-
-    ice_gathering.install_ice_gathering_policy()
+    # No policy install here: the hook to wrap is the one the manager installed
+    # in its constructor, so a manager that stopped installing it fails the
+    # default-route assertions instead of being repaired by this helper.
     durations: list[float] = []
     gather = aioice.ice.Connection.get_component_candidates
 
