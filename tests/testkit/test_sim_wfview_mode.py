@@ -26,7 +26,6 @@ queue, never by waiting out a real timeout.
 from __future__ import annotations
 
 import asyncio
-import socket
 import struct
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -62,9 +61,6 @@ _CONTROLLER_ADDR = 0xE0
 _PT_I_AM_HERE = 0x04
 _PT_ARE_YOU_READY = 0x06
 _PT_PING = 0x07
-
-# Linux ``SO_RXQ_OVFL`` (not exposed by CPython's ``socket`` on every build).
-_SO_RXQ_OVFL = 40
 
 _DEFAULT_FREQ_HZ = 14_074_000
 _G7250_FREQ_HZ = 7_138_000  # the frequency the bench audit read (MOR-4352)
@@ -301,7 +297,6 @@ async def _drain_audio(
     ``at_least`` is the number of datagrams already sent but not yet
     collected; it is exact, never a guess.
     """
-    note = _loss_note(sim, client) if sim is not None else "no radio to inspect"
     try:
         assert await await_until(
             lambda: client.queue.qsize() >= at_least,
@@ -309,7 +304,10 @@ async def _drain_audio(
             description=f"{at_least} loopback datagrams",
         )
     except AssertionError as exc:
-        raise AssertionError(f"{exc}; {note}") from None
+        if sim is None:
+            raise
+        # Read the counters after the wait, not before it.
+        raise AssertionError(f"{exc}; {_loss_note(sim, client)}") from None
     out = []
     while not client.queue.empty():
         try:
@@ -324,29 +322,17 @@ def _rx_inner_seq(pkt: bytes) -> int:
 
 
 def _loss_note(sim: MockIcomRadio, client: _UdpClient) -> str:
-    """Where RX packets stopped, layer by layer (MOR-5539 diagnostic).
+    """Where RX packets stopped (MOR-5539 diagnostic).
 
     ``built`` counts the packets the streamer numbered, ``sent`` those it
     handed to the kernel, ``received`` every datagram this client accepted
-    (the one ping included), and ``rxq_ovfl`` is the kernel's own count of
-    datagrams it dropped from the client socket's full receive queue (Linux
-    ``SO_RXQ_OVFL``). Built above sent means the simulator suppressed an
-    emission; sent above received means a datagram left the radio and never
-    reached this client.
+    (the one ping included). Built above sent means the simulator had not
+    sent or had suppressed an emission; sent above received means a
+    datagram left the radio and did not reach this client.
     """
-    sock = (
-        client.transport.get_extra_info("socket")
-        if client.transport is not None
-        else None
-    )
-    try:
-        overflow = str(sock.getsockopt(socket.SOL_SOCKET, _SO_RXQ_OVFL))  # type: ignore[union-attr]
-    except OSError:
-        overflow = "n/a"
     return (
         f"built={sim._audio_rx_inner_seq} sent={sim.audio_rx_frames_sent} "  # noqa: SLF001
-        f"received={client.received} queued={client.queue.qsize()} "
-        f"rxq_ovfl={overflow}"
+        f"received={client.received} queued={client.queue.qsize()}"
     )
 
 
