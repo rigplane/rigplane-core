@@ -1943,7 +1943,7 @@ class YaesuCatRadio:
 
     async def write_relative_vfo_mode(
         self,
-        mode: int,
+        mode: int | str,
         *,
         selected: bool,
         data: bool | int | None = None,
@@ -1951,21 +1951,25 @@ class YaesuCatRadio:
         before_set: Callable[[], None] | None = None,
     ) -> RelativeVfoState:
         """Set the addressed split-role mode; Icom filter-bank numbers are unavailable."""
-        if isinstance(mode, bool) or not isinstance(mode, int):
-            raise CommandError("relative mode must be an integer Mode value")
-        try:
-            base = Mode(mode).name
-        except ValueError as exc:
-            raise CommandError(f"unsupported relative mode {mode!r}") from exc
-        native = next(
-            (
-                name
-                for name in self._mode_to_code
-                if self._relative_mode_value(name) == (base, 0)
-            ),
-            None,
-        )
-        if native is None:
+        if isinstance(mode, str):
+            native = self._plain_by_data_mode.get(mode, mode)
+            base, _ = self._relative_mode_value(native)
+        else:
+            if isinstance(mode, bool) or not isinstance(mode, int):
+                raise CommandError("relative mode must be a Mode value or native name")
+            try:
+                base = Mode(mode).name
+            except (TypeError, ValueError) as exc:
+                raise CommandError(f"unsupported relative mode {mode!r}") from exc
+            native = next(
+                (
+                    name
+                    for name in self._mode_to_code
+                    if self._relative_mode_value(name) == (base, 0)
+                ),
+                None,
+            )
+        if native is None or native not in self._mode_to_code:
             raise CommandError(f"relative mode {base!r} is absent from this profile")
         if data is None:
             pass

@@ -57,6 +57,7 @@ from rigplane.core.exceptions import (
 )
 from rigplane.core.types import Mode, bcd_encode
 from rigplane.profiles import RadioProfile
+from rigplane.profiles.mode_resolution import relative_mode
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
@@ -889,7 +890,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
     async def write_relative_vfo_mode(
         self,
-        mode: int,
+        mode: int | str,
         *,
         selected: bool,
         data: bool | int | None = None,
@@ -919,7 +920,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         if not self._supports_relative_vfo_mode(selected=selected):
             raise CommandError("direct VFO mode is unavailable")
         try:
-            mode_code = int(Mode(mode))
+            encoded = (
+                relative_mode(self._profile, mode)
+                if isinstance(mode, str)
+                else Mode(mode)
+            )
+            if encoded is None:
+                raise ValueError(mode)
+            mode_code = int(encoded)
         except (TypeError, ValueError) as exc:
             raise CommandError(f"Unsupported direct VFO mode: {mode!r}") from exc
         if data is not None and not isinstance(data, int):

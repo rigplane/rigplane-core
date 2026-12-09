@@ -1808,7 +1808,7 @@ class RelativeVfoModeWritable(Protocol):
 
     async def write_relative_vfo_mode(
         self,
-        mode: int,
+        mode: int | str,
         *,
         selected: bool,
         data: bool | int | None = None,
@@ -1817,6 +1817,7 @@ class RelativeVfoModeWritable(Protocol):
     ) -> RelativeVfoState:
         """Preserve omitted fields; the synchronous hook may refuse before SET.
 
+        ``mode`` is a Core Mode value or a native profile base mode name.
         ``data`` is a boolean (legacy: DATA1 on/off) or an explicit
         numeric DATA sub-mode bounded by the profile's ``data_mode_count``
         (MOR-3821 P0e); the write is verified against an immediate

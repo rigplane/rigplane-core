@@ -37,6 +37,7 @@ __all__ = [
     "announced_modulations",
     "authority_keyed",
     "drive_percent",
+    "project_native_modulation",
     "project_state",
     "store_power_to_percent",
     "supports_data_mode",
@@ -142,35 +143,37 @@ def _store_first(store: StateStore, paths: tuple[FieldPath, ...]) -> Any:
     return None
 
 
-def _project_native_modulation(
+def project_native_modulation(
     profile: RadioProfile | None, mode: object, data: int
 ) -> str | None:
+    """Map a native mode and its DATA state to a TCI modulation."""
     native = native_mode_name(profile, mode)
     if native is None:
         return None
     if profile is not None:
-        if native in profile.mode_families.get("cw", ()):
-            return "CW"
         entry = profile.mode_entries.get(native)
         if entry is not None and entry.data_partner is not None:
-            native, data = entry.data_partner, data or 1
-    if data:
-        if native == "LSB":
-            return "DIGL"
-        if native == "USB":
-            return "DIGU"
-        return None
-    return native if native in TCI_TO_CORE_MODE else None
+            native, data = entry.data_partner, 1
+        if native in profile.mode_families.get("cw", ()):
+            native = "CW"
+        entry = profile.mode_entries.get(native)
+        native = (entry.hamlib if entry else None) or native
+    base = _TCI_BASE_NAMES.get(native, native)
+    return _TCI_BY_CORE_MODE.get((base, bool(data)))
 
 
-def _mode_name(value: Any) -> str:
-    """Normalize a store/radio mode to an uppercase name (never empty)."""
-    name = getattr(value, "name", None)
-    if isinstance(name, str) and name:
-        return name.upper()
-    if isinstance(value, str) and value:
-        return value.upper()
-    return "USB"
+_TCI_BASE_NAMES = {
+    "CW-R": "CW",
+    "CW_R": "CW",
+    "CWR": "CW",
+    "AM-N": "AM",
+    "AMN": "AM",
+    "FM-N": "FM",
+    "FMN": "FM",
+}
+_TCI_BY_CORE_MODE = {
+    (mode.name, data): name for name, (mode, data) in TCI_TO_CORE_MODE.items()
+}
 
 
 def supports_data_mode(radio: Any) -> bool:
@@ -266,42 +269,47 @@ def _project_data(store: StateStore, *, channel_b: bool = False) -> int:
         return 0
 
 
-def tx_role_raw(store: StateStore, *, split: bool) -> tuple[str | None, int | None]:
+def tx_role_raw(
+    store: StateStore, *, split: bool, profile: RadioProfile | None = None
+) -> tuple[str | None, int | None]:
     """Raw TX-role tuple: native mode name and numeric DATA.
 
     Channel B while split is on, else channel A, through the same
     capability-correct candidate paths the display projection uses. Either
-    element is None when no candidate path published it (missing evidence);
-    the caller refuses key-down on missing evidence rather than projecting
-    a display default.
+    element is None when evidence is missing. Profiles with DATA encoded in
+    their native mode can supply the DATA state from the mode observation.
     """
     mode_paths = _MODE_B_PATHS if split else _MODE_A_PATHS
     data_paths = _DATA_B_PATHS if split else _DATA_A_PATHS
-    raw_mode = _store_first(store, mode_paths)
+    mode_name = native_mode_name(None, _store_first(store, mode_paths))
     raw_data = _store_first(store, data_paths)
-    mode_name: str | None = None
-    if raw_mode is not None:
-        try:
-            mode_name = _mode_name(raw_mode)
-        except Exception:
-            mode_name = None
     data_num: int | None = None
     if raw_data is not None:
         try:
             data_num = max(0, int(raw_data))
         except (TypeError, ValueError):
             data_num = None
-    return (mode_name, data_num)
+    native = native_mode_name(profile, mode_name)
+    if profile is not None and native is not None:
+        entry = profile.mode_entries.get(native)
+        if entry is not None and entry.data_partner is not None:
+            data_num = 1
+        elif raw_data is None and not (
+            profile.supports_command("get_data_mode")
+            or profile.supports_command("set_data_mode")
+        ):
+            data_num = 0
+    return (native or mode_name, data_num)
 
 
 def tx_role_tci(
     store: StateStore, *, split: bool, profile: RadioProfile | None = None
 ) -> tuple[str | None, int | None]:
     """Project the TX mode without a display fallback for missing evidence."""
-    mode, data = tx_role_raw(store, split=split)
+    mode, data = tx_role_raw(store, split=split, profile=profile)
     if mode is None or data is None:
         return (None, None)
-    name = _project_native_modulation(profile, mode, data)
+    name = project_native_modulation(profile, mode, data)
     return (name, data) if name is not None else (None, None)
 
 
@@ -341,27 +349,26 @@ def modulation_target(
     profile = mode_profile(radio)
     if profile is not None and not profile.supports_command("set_mode"):
         return None
-    native = resolve_mode(profile, mode.name, current=current)
-    if native is None:
-        return None
     if profile is None:
         legacy = getattr(getattr(radio, "profile", None), "modes", None)
         if not isinstance(legacy, (tuple, list)) or not legacy:
             legacy = ("AM", "LSB", "USB", "CW", "FM")
-        if native not in legacy:
-            return None
-    if not data:
-        return native, False
-    if profile is not None:
-        for partner, mode_entry in profile.mode_entries.items():
-            if mode_entry.data_partner == native:
-                return partner, False
-        if (
-            profile.data_mode_modes is not None
-            and native not in profile.data_mode_modes
-        ):
-            return None
-    return (native, True) if supports_data_mode(radio) else None
+        if mode.name in legacy and (not data or supports_data_mode(radio)):
+            return mode.name, data
+        return None
+
+    preferred = resolve_mode(profile, mode.name, current=current)
+    candidates = (preferred, *profile.modes) if preferred else profile.modes
+    for native in candidates:
+        if project_native_modulation(profile, native, 0) == name:
+            return native, False
+    if data and supports_data_mode(radio):
+        for native in candidates:
+            if (
+                profile.data_mode_modes is None or native in profile.data_mode_modes
+            ) and project_native_modulation(profile, native, 1) == name:
+                return native, True
+    return None
 
 
 def announced_modulations(radio: Any) -> tuple[str, ...]:
@@ -378,8 +385,8 @@ def _project_modulation(
     *,
     channel_b: bool = False,
 ) -> str:
-    mode, data = tx_role_raw(store, split=channel_b)
-    return _project_native_modulation(profile, mode, data or 0) or fallback
+    mode, data = tx_role_raw(store, split=channel_b, profile=profile)
+    return project_native_modulation(profile, mode, data or 0) or fallback
 
 
 async def project_state(
@@ -439,7 +446,7 @@ async def project_state(
             except (TypeError, ValueError):
                 data_b = 0
             modulation_b = (
-                _project_native_modulation(profile, relative_b.mode, data_b)
+                project_native_modulation(profile, relative_b.mode, data_b)
                 or modulation
             )
         except Exception:

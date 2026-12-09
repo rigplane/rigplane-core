@@ -1989,8 +1989,9 @@ class RigctldHandler:
             return _err(HamlibError.EINVAL)
         requested_mode = cmd.args[0].upper()
         mode = self._mode_table.get(requested_mode)
-        family = fallback_mode_family(self._mode_profile, requested_mode)
-        if mode is None and not family:
+        if mode is None and not fallback_mode_family(
+            self._mode_profile, requested_mode
+        ):
             return _err(HamlibError.EINVAL)
         packet = mode is not None and mode.packet
         passband_hz = 0
@@ -2006,12 +2007,11 @@ class RigctldHandler:
         except ValueError:
             return _err(HamlibError.EVFO)
         receiver = self._receiver_index_for(target)
-        if family:
+        if mode is None:
             base_mode_str = await resolve_radio_mode(
                 self._radio, requested_mode, receiver=receiver
             )
         else:
-            assert mode is not None
             base_mode_str = mode.native
 
         # Per-VFO routing for VFOB on dual-RX: dispatch to SUB receiver and
@@ -3404,7 +3404,9 @@ class RigctldHandler:
         profile = self._mode_profile
         # The split wire vocabulary includes maskless aliases such as PKTRTTY.
         legacy_mode = HAMLIB_MODE_MAP.get(requested_mode)
-        family = fallback_mode_family(profile, requested_mode)
+        family = (
+            fallback_mode_family(profile, requested_mode) if legacy_mode is None else ()
+        )
         if legacy_mode is None and not family:
             return _err(HamlibError.EINVAL)
         passband_hz = 0

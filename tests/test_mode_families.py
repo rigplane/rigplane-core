@@ -211,19 +211,19 @@ async def test_capability_endpoints_publish_mode_families(
 
 
 @pytest.mark.parametrize(
-    "rig,requested,current,expected",
+    "rig,requested,current,rigctld_expected,web_expected",
     [
-        ("ftx1", "CW", "USB", "CW-U"),
-        ("ftx1", "CW", "CW-L", "CW-L"),
-        ("ft991a", "RTTY", "USB", "RTTY-L"),
-        ("ft991a", "RTTY", "RTTY-U", "RTTY-U"),
-        ("ftx1", "DATA", "USB", "DATA-U"),
-        ("ftx1", "DATA", "DATA-L", "DATA-L"),
-        ("ic705", "CW", "CW_R", "CW"),
+        ("ftx1", "CW", "USB", "CW-U", "CW-U"),
+        ("ftx1", "CW", "CW-L", "CW-U", "CW-L"),
+        ("ft991a", "RTTY", "USB", "RTTY-L", "RTTY-L"),
+        ("ft991a", "RTTY", "RTTY-U", "RTTY-L", "RTTY-U"),
+        ("ftx1", "DATA", "USB", "DATA-U", "DATA-U"),
+        ("ftx1", "DATA", "DATA-L", "DATA-L", "DATA-L"),
+        ("ic705", "CW", "CW_R", "CW", "CW"),
     ],
 )
 async def test_rigctld_and_web_resolve_profile_native_modes(
-    rig, requested, current, expected
+    rig, requested, current, rigctld_expected, web_expected
 ):
     from test_rigctld_handler import _ContractModeRadio
 
@@ -237,23 +237,23 @@ async def test_rigctld_and_web_resolve_profile_native_modes(
     assert (
         format_response(cmd, await handler.execute(cmd), ClientSession()) == b"RPRT 0\n"
     )
-    assert radio.set_mode_calls == [(expected, None, 0)]
+    assert radio.set_mode_calls == [(rigctld_expected, None, 0)]
 
     radio.mode = current
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     control = web._control_handler_for()
     result = await control._enqueue_command("set_mode", {"mode": requested})
-    assert result["mode"] == expected
+    assert result["mode"] == web_expected
     [command] = web.command_queue.drain()
-    assert command.mode == expected
+    assert command.mode == web_expected
     step = await web._prepare_http_batch_step(
         0, {"name": "set_mode", "params": {"mode": requested}}
     )
-    assert step.command.mode == expected
+    assert step.command.mode == web_expected
 
 
 @pytest.mark.parametrize(("verb", "receiver"), [("M", 0), ("X", 1)])
-async def test_rigctld_cw_keeps_yaesu_sideband_and_reports_cat_refusal(verb, receiver):
+async def test_rigctld_cw_uses_declared_alias_and_reports_cat_refusal(verb, receiver):
     from test_yaesu_relative_vfo import relative_radio
 
     radio, peer = relative_radio()
@@ -263,9 +263,14 @@ async def test_rigctld_cw_keeps_yaesu_sideband_and_reports_cat_refusal(verb, rec
     assert (
         format_response(cmd, await handler.execute(cmd), ClientSession()) == b"RPRT 0\n"
     )
-    assert peer.writes == [f"MD{receiver}7;"]
+    assert peer.writes == [f"MD{receiver}3;"]
+    read = parse_line(b"m" if verb == "M" else b"x")
+    assert (
+        format_response(read, await handler.execute(read), ClientSession())
+        == b"CW\n0\n"
+    )
 
-    peer.reject = f"MD{receiver}7;"
+    peer.reject = f"MD{receiver}3;"
     assert (
         format_response(cmd, await handler.execute(cmd), ClientSession())
         == b"RPRT -9\n"

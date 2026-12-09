@@ -204,6 +204,10 @@ class StubIcomRadio:
     async def read_relative_vfo(self, *, selected: bool) -> Any:
         from rigplane.core.radio_protocol import RelativeVfoState
 
+        if selected:
+            return RelativeVfoState(
+                freq_hz=self.freq_a, mode=self.mode_a, data_mode=self.data_a
+            )
         return RelativeVfoState(
             freq_hz=self.freq_b, mode=self.mode_b, data_mode=self.data_b
         )
@@ -223,7 +227,7 @@ class StubIcomRadio:
 
     async def write_relative_vfo_mode(
         self,
-        mode: int,
+        mode: int | str,
         *,
         selected: bool,
         data: bool | int | None = None,

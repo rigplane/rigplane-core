@@ -21,6 +21,9 @@ def native_mode_name(profile: RadioProfile | None, mode: object) -> str | None:
     native = name.replace("_", "-")
     if native in profile.modes:
         return native
+    narrow = {"AMN": "AM-N", "FMN": "FM-N"}.get(name)
+    if narrow in profile.modes:
+        return narrow
     core = Mode.__members__.get(native.replace("-", "_"))
     if core is not None:
         name = CIV_TO_HAMLIB_MODE.get(core.value, name)
@@ -72,7 +75,9 @@ async def resolve_radio_mode(
     if members:
         reader = getattr(radio, "get_mode", None)
         if len(members) > 1 and callable(reader):
-            current, _ = await (reader() if receiver == 0 else reader(receiver=receiver))
+            current, _ = await (
+                reader() if receiver == 0 else reader(receiver=receiver)
+            )
         return _family_member(profile, members, current)
     native = native_mode_name(profile, requested)
     if native is None:
