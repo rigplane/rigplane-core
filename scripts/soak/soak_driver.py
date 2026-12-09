@@ -48,6 +48,7 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.controller_authority import ControllerAuthority
+from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -1573,6 +1574,9 @@ class _CommandReply:
     result: object = None
     error: str | None = None
     message: str | None = None
+    #: The managed-PTT refusal vocabulary (``ManagedTxRefusalReason``) when
+    #: the server gave one.
+    code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1597,7 +1601,10 @@ def _parse_tx_reply(text: str) -> _CommandReply | _HeartbeatReply | None:
         error, message = data.get("error"), data.get("message")
         if not isinstance(error, str) or not isinstance(message, str):
             raise ValueError("invalid command response error/message")
-        return _CommandReply(command_id, ok, error=error, message=message)
+        code = data.get("code")
+        if code is not None and not isinstance(code, str):
+            raise ValueError("invalid command response code")
+        return _CommandReply(command_id, ok, error=error, message=message, code=code)
     if data.get("type") == "controller_heartbeat":
         generation = data.get("generation")
         if type(generation) is not int:
@@ -1623,6 +1630,9 @@ class _TxSessionClient:
         self._heartbeat_replies: deque[asyncio.Future[_HeartbeatReply | None]] = deque()
         self.key = ""
         self._next_id = 0
+        # The refusal code of the last refused command, when the server
+        # named one.
+        self.refusal_code: str | None = None
 
     async def open(self) -> None:
         self._http = aiohttp.ClientSession(
@@ -1719,6 +1729,7 @@ class _TxSessionClient:
                 {"type": "cmd", "id": command_id, "name": name, "params": params or {}}
             )
             data = await asyncio.wait_for(reply, timeout=timeout_s)
+            self.refusal_code = data.code if data is not None and not data.ok else None
             return data is not None and data.ok
         finally:
             self._responses.pop(command_id, None)
@@ -2141,9 +2152,22 @@ class SoakDriver:
         for client in clients:
             await client.open()
         writes_before = self._ptt_on_writes()
-        outcomes = await asyncio.gather(
-            *(client.command("ptt_on") for client in clients)
-        )
+        # A cycle can open while the previous transmission's release is
+        # still being confirmed (a slow TX readback keeps the release debt
+        # past the unkey): both keys are then refused with
+        # ``release_in_progress``, which says nothing about two simultaneous
+        # keys. Like the other session's key below, the pair waits for that
+        # release; a double refusal for any other reason is reported at once.
+        for _ in range(50):
+            outcomes = await asyncio.gather(
+                *(client.command("ptt_on") for client in clients)
+            )
+            if any(outcomes) or not all(
+                client.refusal_code == ManagedTxRefusalReason.RELEASE_IN_PROGRESS
+                for client in clients
+            ):
+                break
+            await asyncio.sleep(0.2)
         if sorted(outcomes) != [False, True]:
             problems.append(f"simultaneous keys answered {outcomes}")
         if True not in outcomes:
