@@ -66,8 +66,8 @@ def _pump(radio, store):  # type: ignore[no-untyped-def]
     return _execute
 
 
-async def _send_and_wait(listener, seen, cmd: str, want: tuple) -> None:  # type: ignore[no-untyped-def]
-    """Send ``cmd`` over the socket and return once the server processed it.
+async def _send_and_wait(listener, seen, cmd: str, want: tuple) -> tuple:  # type: ignore[no-untyped-def]
+    """Send ``cmd`` over the socket and return its echo once the server processed it.
 
     The wanted line turning up proves nothing on its own (MOR-5244). The
     server's notifier poll re-sends the whole state after the first store
@@ -92,6 +92,7 @@ async def _send_and_wait(listener, seen, cmd: str, want: tuple) -> None:  # type
     fence = next(i for i in range(mark, len(seen)) if seen[i][0] == "DEVICE")
     answered = [event for event in seen[mark:fence] if event[:3] == want[:3]]
     assert answered and answered[-1] == want, (cmd, want, seen[mark:fence])
+    return answered[-1]
 
 
 async def test_vfo_a_set_round_trip() -> None:
@@ -486,10 +487,10 @@ async def test_conformance_write_round_trip(tcp_available: None) -> None:
         await listener.start()
         await listener.ready()
         seen.clear()
-        await _send_and_wait(
-            listener, seen, "vfo:0,0,14075000;", ("VFO", 0, 0, 14075000)
-        )
-        await _send_and_wait(listener, seen, "drive:0,75;", ("DRIVE", 0, None, 75))
+        vfo = ("VFO", 0, 0, 14075000)
+        assert await _send_and_wait(listener, seen, "vfo:0,0,14075000;", vfo) == vfo
+        drive = ("DRIVE", 0, None, 75)
+        assert await _send_and_wait(listener, seen, "drive:0,75;", drive) == drive
     finally:
         listener.shutdown()
         # wait() returns once the connection task ends; join it as a task
