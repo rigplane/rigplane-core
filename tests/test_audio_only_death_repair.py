@@ -662,13 +662,27 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
             )
             assert heartbeat is not None
             _kill_client_audio_only(radio)
+            # Settle the dead leg's reader and playout before the silence
+            # decision (MOR-5548). The playout timer still holds pre-death
+            # frames, and on a loaded host its callback can sit ahead of the
+            # just-created repair task in the loop's ready queue. That frame
+            # lands after the episode opened, so the repair reads "frames
+            # resumed" and stops before its first teardown. ``stop_rx`` drops
+            # the held frames and cancels that timer.
+            await radio.stop_rx()
             _drain(sub)
             await _drive_rx_silent(radio, heartbeat)
             assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
             assert await await_until(
                 lambda: radio._audio_silence_repair_task is None, timeout=15.0
             ), "repair never finished"
-            assert len(teardown_calls) == 2
+            assert len(teardown_calls) == 2, (
+                f"teardowns={len(teardown_calls)} ensures={len(ensure_calls)} "
+                f"attempts={radio._audio_silence_repair_attempts} "
+                f"heartbeat={radio.audio_bus.last_rx_frame_monotonic!r} "
+                f"episode_start={radio._audio_silence_repair_episode_start_heartbeat!r} "
+                f"session={radio.audio_session.state}"
+            )
 
             # Frames flowed after the repair, so a later death opens a new
             # episode with a fresh budget and is repaired again. Require a
@@ -683,6 +697,7 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
             assert radio._audio_silence_repair_attempts == 0
 
             _kill_client_audio_only(radio)
+            await radio.stop_rx()  # settle the old playout, as above
             _drain(sub)
             await _drive_rx_silent(radio, heartbeat)
             assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
