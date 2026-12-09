@@ -219,7 +219,11 @@ def test_mor5389_healthy_cfgmgr32_capture_pairs_ic7300():
         get_radio_profile(radio["profile"]).usb_identity,
     )
     assert isinstance(result, PairOk), result
-    assert (result.rx_index, result.tx_index, result.hostapi) == (0, 1, "Windows WASAPI")
+    assert (result.rx_index, result.tx_index, result.hostapi) == (
+        0,
+        1,
+        "Windows WASAPI",
+    )
     assert result.codec_node == r"USB\VID_08BB&PID_2901\RAAAAAAAAAK"
 
 
