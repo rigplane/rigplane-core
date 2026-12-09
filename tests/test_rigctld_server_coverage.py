@@ -16,6 +16,8 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import gc
+import os
 import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -77,6 +79,79 @@ def _eof_pending(reader: asyncio.StreamReader) -> str:
     except OSError as exc:
         return type(exc).__name__
     return "yes" if waiting == b"" else "bytes"
+
+
+_TCP_STATES = {
+    "01": "ESTABLISHED",
+    "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2",
+    "06": "TIME_WAIT",
+    "08": "CLOSE_WAIT",
+    "0A": "LISTEN",
+}
+
+
+def _server_end_holders(reader: asyncio.StreamReader) -> str:
+    """:func:`_holders_of_server_end`, which can never raise: it only explains a failure."""
+    try:
+        return _holders_of_server_end(reader)
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not replace the timeout
+        return f"n/a ({type(exc).__name__}: {exc})"
+
+
+def _holders_of_server_end(reader: asyncio.StreamReader) -> str:
+    """Who still holds the server end of this client socket's connection?
+
+    Linux only (``/proc``), read-only: the kernel rows of both ends, the
+    descriptors of this process that still refer to them, and the state of
+    every socket transport owning one of those descriptors. ``n/a`` where
+    ``/proc`` is absent.
+    """
+    sock = reader._transport.get_extra_info("socket")
+    if sock is None:
+        return "n/a (client socket already detached)"
+    try:
+        _, client_port = sock.getsockname()[:2]
+        _, server_port = sock.getpeername()[:2]
+        with open("/proc/net/tcp") as f:
+            next(f)
+            rows = [line.split() for line in f]
+    except OSError as exc:
+        return f"n/a ({exc})"
+    ends = [
+        r
+        for r in rows
+        if {int(r[1].split(":")[1], 16), int(r[2].split(":")[1], 16)}
+        == {client_port, server_port}
+    ]
+    if not ends:
+        return "no kernel row: the connection is gone from this host"
+    inodes = {r[9] for r in ends}
+    holders: dict[int, str] = {}
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            target = os.readlink(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+        if target[8:-1] in inodes:
+            holders[int(name)] = target
+    transports = [
+        f"fd={obj._sock.fileno()} closing={obj._closing} conn_lost={obj._conn_lost}"
+        for obj in gc.get_objects()
+        if isinstance(obj, asyncio.transports.WriteTransport)
+        and getattr(obj, "_sock", None) is not None
+        and obj._sock.fileno() in holders
+    ]
+    kernel = "; ".join(
+        f"{r[1]}->{r[2]} {_TCP_STATES.get(r[3], r[3])} inode={r[9]}" for r in ends
+    )
+    return (
+        f"kernel rows: {kernel}; descriptors here: {holders}; transports: {transports}"
+    )
 
 
 async def _read_bounded(
@@ -472,7 +547,10 @@ async def test_max_clients_rejected(
                 f"{exc}; loop polls={polls} (about 500 means the loop kept "
                 f"running, a handful means this process or one callback "
                 f"stalled); client EOF pending={_eof_pending(r2)} (no means "
-                "no FIN or data had reached this socket at that instant)"
+                "no FIN or data had reached this socket at that instant); server end: "
+                f"{_server_end_holders(r2)} (several descriptors for one "
+                "inode means a duplicate kept it open; a transport with "
+                "closing=True means its close never ran to the end)"
             ) from exc
         assert refused.result() == b""
     finally:
