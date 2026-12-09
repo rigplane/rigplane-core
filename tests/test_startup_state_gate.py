@@ -5323,11 +5323,31 @@ async def test_audio_scope_grant_for_broadcast_fm_covers_the_pcm_span() -> None:
                 assert document["type"] == "granted", document
                 grant = decode_scope_granted(message.data)
 
+                # The grant is live: while this socket stays subscribed its
+                # demand armed the radio's RX. MOR-5534: asserting this
+                # after the socket closes races the server's unsubscribe
+                # chain — the close withdraws the only RX demand, so the
+                # relay and the stream may already be stopped — and the
+                # failure then misreads as a grant that never armed RX.
+                streams = audio.rx_streams
+                broadcaster = _server._audio_broadcaster
+                relay = getattr(broadcaster, "_relay_task", None)
+                session = getattr(
+                    getattr(_server, "_radio", None), "audio_session", None
+                )
+                assert [stream.running for stream in streams] == [True], (
+                    "MOR-5534: scope granted but RX not running; "
+                    f"streams={[(s.running, s.started_count, s.stopped_count) for s in streams]}; "
+                    f"relay={None if relay is None else ('alive' if not relay.done() else 'done')}; "
+                    f"subscription={'set' if getattr(broadcaster, '_subscription', None) is not None else 'none'}; "
+                    f"rx_start_failure={getattr(broadcaster, '_rx_start_failure', None)!r}; "
+                    f"session={getattr(session, '_state', None)}; "
+                    f"bus_rx_active={getattr(getattr(session, '_bus', None), 'rx_active', None)}"
+                )
+
             assert (grant.source_id, grant.receiver) == ("audio_fft", None)
             assert grant.view == View(96_876_000, 96_924_000)
             assert grant.coverage == Coverage(96_876_000, 96_924_000)
-            # The grant is live: its subscription armed the radio's RX.
-            assert [stream.running for stream in audio.rx_streams] == [True]
     finally:
         await fake.stop()
 
