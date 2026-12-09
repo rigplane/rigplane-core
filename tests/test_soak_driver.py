@@ -907,12 +907,15 @@ async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_wait
     """The wait for an owed release can outlast a lease; neither session may expire.
 
     MOR-5541: the release debt of a slow TX readback runs to about 10 s while a
-    lease lasts 6 s. Here the lease is 1.5 s and the pair is refused for 2.4 s
-    (twelve rounds), so a session that is not renewed during the wait expires
+    lease lasts 6 s. Here the lease is 2.4 s and the pair is refused for 3.2 s
+    (sixteen rounds), so a session that is not renewed during the wait expires
     and the cycle would report a violation for a release that did clear.
+    The margins are wide on purpose: the holder's last beat is at most 0.8 s old when
+    it stops, so its lease still has about 1.6 s left for a hold of 0.2 s.
     """
-    monkeypatch.setattr(soak_driver.ControllerAuthority, "TTL_MS", 1500)
-    monkeypatch.setattr(soak_driver.ControllerAuthority, "HEARTBEAT_MS", 500)
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "TTL_MS", 2400)
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "HEARTBEAT_MS", 800)
+    monkeypatch.setattr(soak_driver, "TX_HOLD_S", 0.2)
     real_command = soak_driver._TxSessionClient.command
     refused: list[str] = []
 
@@ -923,7 +926,7 @@ async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_wait
         *,
         params: dict[str, Any] | None = None,
     ) -> bool:
-        if name == "ptt_on" and len(refused) < 24:
+        if name == "ptt_on" and len(refused) < 32:
             refused.append(name)
             self.refusal_code = "release_in_progress"
             return False
@@ -931,9 +934,9 @@ async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_wait
 
     monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
     report = await soak_driver.run_soak(
-        _smoke_config(duration_s=8.0, tx_sessions_interval_s=100.0)
+        _smoke_config(duration_s=10.0, tx_sessions_interval_s=100.0)
     )
-    assert len(refused) == 24, refused
+    assert len(refused) == 32, refused
     tx = report["criteria"]["txSessions"]
     assert tx["violations"] == [] and tx["status"] == "PASS", tx
 
