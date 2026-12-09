@@ -764,6 +764,15 @@ def _default_route_ipv4() -> str:
     return ""
 
 
+# A whole negotiation (peer connection, certificate, DTLS setup and the gather) took
+# 0.11-0.76 s in 16 runs under a 16-worker load on a WSL2 test host, and 1.03 s in the
+# one failing full run of MOR-5541. The product bounds only the gather, so this ceiling
+# is not a latency budget: it is high enough to hold on a busy host and low enough to
+# catch a real hang or a regression of the answer path. It is the ceiling the other
+# negotiation tests of this file already use (GATHER_TIMEOUT_S + 1.0).
+_NEGOTIATE_CEILING_S = GATHER_TIMEOUT_S + 1.0
+
+
 def _time_gather(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Seconds each bounded component gather took; ``negotiate()`` is not the gather.
 
@@ -821,15 +830,18 @@ async def test_multihomed_answer_fast_with_stun(
     try:
         sdp, offer_type = await _offer_sdp()
         durations = _time_gather(monkeypatch)
+        started = time.monotonic()
         result = await manager.negotiate(
             sdp,
             offer_type,
             ice_servers=[IceServer(urls=[f"stun:{stun_host}:{port}"])],
         )
+        elapsed = time.monotonic() - started
     finally:
         transport.close()
         await manager.close_all()
     assert durations and max(durations) < GATHER_TIMEOUT_S, durations
+    assert elapsed < _NEGOTIATE_CEILING_S, elapsed
     lines = _answer_candidate_lines(result["sdp"])
     assert any("typ srflx" in ln for ln in lines), lines
 
@@ -911,11 +923,13 @@ async def test_unreachable_second_interface_does_not_stall_gather(
     try:
         sdp, offer_type = await _offer_sdp()
         durations = _time_gather(monkeypatch)
+        started = time.monotonic()
         result = await manager.negotiate(
             sdp,
             offer_type,
             ice_servers=[IceServer(urls=[f"stun:{lan}:{port}"])],
         )
+        elapsed = time.monotonic() - started
         # The host sockets of BOTH addresses belong to the real connection
         # (connectivity checks on the second interface reach live ICE
         # state), and the STUN setting cleared for the host-only call is
@@ -937,6 +951,7 @@ async def test_unreachable_second_interface_does_not_stall_gather(
     # the whole GATHER_TIMEOUT_S.
     assert responder.ignored == [], responder.ignored
     assert durations and max(durations) < GATHER_TIMEOUT_S, durations
+    assert elapsed < _NEGOTIATE_CEILING_S, elapsed
     lines = _answer_candidate_lines(result["sdp"])
     assert sum(1 for ln in lines if "typ srflx" in ln) == 1, lines
     hosts = [ln for ln in lines if "typ host" in ln]
