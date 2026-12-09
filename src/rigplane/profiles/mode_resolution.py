@@ -34,29 +34,47 @@ def native_mode_name(profile: RadioProfile | None, mode: object) -> str | None:
     )
 
 
+def fallback_mode_family(
+    profile: RadioProfile | None, requested: str
+) -> tuple[str, ...]:
+    """Return the family only when the profile has no matching native name."""
+    name = requested.strip().upper()
+    if profile is None or name.replace("_", "-") in profile.modes:
+        return ()
+    return profile.mode_families.get(name.lower(), ())
+
+
+def _family_member(
+    profile: RadioProfile | None, members: tuple[str, ...], current: object
+) -> str:
+    native = native_mode_name(profile, current)
+    return native if native is not None and native in members else members[0]
+
+
 def resolve_mode(
     profile: RadioProfile | None, requested: str, *, current: object = None
 ) -> str | None:
-    """Keep the current family member, or use the profile's first member."""
-    family = profile.mode_families.get(requested.strip().lower()) if profile else None
-    if family:
-        native = native_mode_name(profile, current)
-        return native if native in family else family[0]
+    """Match native names before applying the profile's family fallback."""
+    members = fallback_mode_family(profile, requested)
+    if members:
+        return _family_member(profile, members, current)
     return native_mode_name(profile, requested)
 
 
 async def resolve_radio_mode(
     radio: Any, requested: str, *, receiver: int = 0, current: object = None
 ) -> str:
-    """Resolve at dispatch time, reading the addressed receiver for families."""
+    """Resolve a mode, reading the addressed receiver only for family fallback."""
     profile = getattr(radio, "profile", None)
     if not isinstance(profile, RadioProfile):
         return requested
-    members = profile.mode_families.get(requested.strip().lower(), ())
-    reader = getattr(radio, "get_mode", None)
-    if len(members) > 1 and callable(reader):
-        current, _ = await (reader() if receiver == 0 else reader(receiver=receiver))
-    native = resolve_mode(profile, requested, current=current)
+    members = fallback_mode_family(profile, requested)
+    if members:
+        reader = getattr(radio, "get_mode", None)
+        if len(members) > 1 and callable(reader):
+            current, _ = await (reader() if receiver == 0 else reader(receiver=receiver))
+        return _family_member(profile, members, current)
+    native = native_mode_name(profile, requested)
     if native is None:
         raise CommandError(f"Mode {requested!r} is unavailable on {profile.model}")
     return native

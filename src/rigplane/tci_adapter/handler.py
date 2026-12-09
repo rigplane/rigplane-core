@@ -38,7 +38,11 @@ from ..core.radio_protocol import (
 )
 from ..core.state_store import StateStore
 from ..core.types import Mode
-from ..profiles.mode_resolution import relative_mode, resolve_radio_mode
+from ..profiles.mode_resolution import (
+    fallback_mode_family,
+    relative_mode,
+    resolve_radio_mode,
+)
 from ..runtime.controller_authority import ControllerError
 from ..runtime.managed_tx_authority import ATTEMPT_TIMEOUT_S, RETRY_DELAY_S
 from ..runtime.managed_tx_submission import (
@@ -802,7 +806,7 @@ class TciAdapterHandler:
             if target is None:
                 raise _TciWriteError("modulation is unavailable on the active profile")
             native, set_data = target
-            if profile is not None and name.lower() in profile.mode_families:
+            if fallback_mode_family(profile, name):
                 native = await resolve_radio_mode(self._radio, name, current=current)
             mode = relative_mode(profile, native)
             if mode is None:

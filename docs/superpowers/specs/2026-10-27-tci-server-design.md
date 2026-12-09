@@ -436,10 +436,11 @@ data-mode flag, in both directions:
 `rigctld` maps `PKTLSB`/`PKTUSB` the same way. `NFM`, `SAM`, `DSB`, `DRM` are
 **not announced and not accepted**: `core/types.py: Mode` has no `NFM` member
 (narrow FM is a filter width, not a mode), and a request for a name outside
-`modulations_list` leaves the radio unchanged. `CW` resolves through the profile's
-CW family. It keeps the current member when possible and uses the first member
-otherwise. Readback of a CW family member projects as `CW`. Modes without a TCI
-name, such as `RTTY` and `DV`, retain the last announced modulation. The test iterates
+`modulations_list` leaves the radio unchanged. `CW` selects the native mode
+when the profile declares it. When using the CW family fallback, the adapter
+keeps the current member or selects the first member. Readback of a CW family
+member projects as `CW`. Modes without a TCI name, such as `RTTY` and `DV`,
+retain the last announced modulation. The test iterates
 every member of the real `Mode` enum and requires each to be either mapped or
 listed as unmapped, so a new `Mode` member fails it until classified. This is
 TCI vocabulary, which belongs to the adapter; which names a radio actually

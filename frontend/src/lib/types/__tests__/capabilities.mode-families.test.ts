@@ -88,7 +88,7 @@ describe('modeFamilies capability field (MOR-3679)', () => {
 
   it('FTX-1 fixture carries the profile CW family CW-U/CW-L', () => {
     const caps = validateCapabilities(structuredClone(ftx1CapabilitiesJson));
-    expect(caps.modeFamilies).toEqual({ cw: ['CW-U', 'CW-L'] });
+    expect(caps.modeFamilies?.cw).toEqual(['CW-U', 'CW-L']);
     for (const mode of ['USB', 'LSB', 'FM']) {
       expect(caps.modeFamilies?.cw).not.toContain(mode);
     }

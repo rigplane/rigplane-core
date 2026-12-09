@@ -85,16 +85,16 @@ def _loaded_store():  # type: ignore[no-untyped-def]
 
 
 @pytest.mark.parametrize(
-    ("rig", "initial", "native", "split_code"),
+    ("rig", "initial", "initial_modulation", "native", "split_code"),
     [
-        ("ftx1", "USB", "CW-U", 3),
-        ("ftx1", "CW-L", "CW-L", 7),
-        ("ic705", "CW-R", "CW-R", 7),
-        ("ic7610", "USB", "CW", 3),
+        ("ftx1", "USB", "USB", "CW-U", 3),
+        ("ftx1", "CW-L", "CW", "CW-L", 7),
+        ("ic705", "CW-R", "CW", "CW", 3),
+        ("ic7610", "USB", "USB", "CW", 3),
     ],
 )
-async def test_profile_cw_modulation_keeps_native_sideband(
-    rig, initial, native, split_code
+async def test_profile_cw_modulation_prefers_native_name_or_keeps_family_sideband(
+    rig, initial, initial_modulation, native, split_code
 ):
     profile = load_rig(RIGS / f"{rig}.toml").to_profile()
     store = _loaded_store()
@@ -105,6 +105,9 @@ async def test_profile_cw_modulation_keeps_native_sideband(
         line
         for line in await handler.on_connect()
         if line.startswith("modulations_list:")
+    )
+    assert (await handler.on_command("modulation", ("0",))).to_sender == (
+        f"modulation:0,{initial_modulation};",
     )
     assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
         "modulation:0,CW;",

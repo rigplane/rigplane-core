@@ -2173,10 +2173,7 @@ class RadioPoller:
         # arms below, so referencing the parameter directly inside the match
         # would make mypy collapse the two into one (conflicting) type.
         command_source = source
-        from ..radio_protocol import (
-            MemoryCapable,
-            write_mode,
-        )
+        from ..radio_protocol import MemoryCapable
 
         match cmd:
             case SendCiv(command=command, sub=sub, data=data):
@@ -2303,7 +2300,10 @@ class RadioPoller:
                         )
                     )
                 # Receiver addressing as for SetFreq above (MOR-3591).
-                await write_mode(radio, mode, fw, receiver=rx)
+                if rx != 0:
+                    await radio.set_mode(mode, fw, receiver=rx)
+                else:
+                    await radio.set_mode(mode, fw)
                 # Compatibility mirror until web state delivery reads StateStore.
                 if self._radio_state:
                     target = (

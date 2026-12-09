@@ -219,7 +219,7 @@ async def test_capability_endpoints_publish_mode_families(
         ("ft991a", "RTTY", "RTTY-U", "RTTY-U"),
         ("ftx1", "DATA", "USB", "DATA-U"),
         ("ftx1", "DATA", "DATA-L", "DATA-L"),
-        ("ic705", "CW", "CW_R", "CW-R"),
+        ("ic705", "CW", "CW_R", "CW"),
     ],
 )
 async def test_rigctld_and_web_resolve_profile_native_modes(
