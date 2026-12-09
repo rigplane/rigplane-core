@@ -440,10 +440,12 @@ class AudioCandidateSummaryPublic(_Strict):
 class AudioStartFailureDetailPublic(_Strict):
     """Why an RX-start failure happened behind its category (MOR-5389):
     the internal reason, and what the OS lists (``None`` when no list was
-    taken)."""
+    taken). ``pairingCheck`` can give a more specific cause for a pairing
+    refusal."""
 
     reason: str
     candidates: list[AudioCandidateSummaryPublic] | None
+    pairingCheck: str = Field(default=None)
 
 
 class AudioReceiveFailurePublic(_Strict):

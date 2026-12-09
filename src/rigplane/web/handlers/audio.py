@@ -883,6 +883,8 @@ class AudioBroadcaster:
                     ]
                 ),
             }
+            if detail.pairing_check is not None:
+                payload["detail"]["pairingCheck"] = detail.pairing_check
         return {"schemaVersion": 1, "failure": payload}
 
     async def _radio_audio_candidates(self) -> AudioCandidateList | None:
