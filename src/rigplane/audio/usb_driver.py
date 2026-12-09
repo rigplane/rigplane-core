@@ -143,17 +143,7 @@ class AudioTopologyUnavailableError(AudioDeviceSelectionError):
     """The USB topology was not read, so the radio's audio pair is unknown."""
 
     detail_reason: AudioStartFailureDetailReason = "unavailable"
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        candidates: tuple[AudioCandidate, ...] = (),
-        detail_reason: AudioStartFailureDetailReason | None = None,
-        pairing_check: PairingCheckFailure | None = None,
-    ) -> None:
-        super().__init__(message, candidates=candidates, detail_reason=detail_reason)
-        self.pairing_check = pairing_check
+    pairing_check: PairingCheckFailure | None = None
 
 
 class AudioDriverLifecycleError(RuntimeError):
@@ -1847,21 +1837,18 @@ class UsbAudioDriver:
         else:
             empty = RawWindows("cfgmgr32", ())
 
-        def query() -> tuple[RawWindows | RawMacos | RawLinux, PairingCheckFailure]:
-            raw: RawWindows | RawMacos | RawLinux
+        def query() -> RawWindows | RawMacos | RawLinux:
             try:
                 if system == "Linux":
-                    raw = read_raw_linux(timeout_s=topology_timeout)
-                elif system == "Darwin":
-                    raw = read_raw_macos(topology_timeout)
-                else:
-                    raw = read_raw_windows(topology_timeout)
+                    return read_raw_linux(timeout_s=topology_timeout)
+                if system == "Darwin":
+                    return read_raw_macos(topology_timeout)
+                return read_raw_windows(topology_timeout)
             except Exception:  # noqa: BLE001 — optional metadata only
                 logger.warning(
                     "usb-audio: optional USB topology unavailable", exc_info=True
                 )
-                return empty, "device_tree_read_failed"
-            return raw, "device_tree_empty"
+                return empty
 
         records = empty
         read_check: PairingCheckFailure = "device_tree_read_skipped"
@@ -1869,7 +1856,7 @@ class UsbAudioDriver:
         topology_timeout = min(_USB_TOPOLOGY_TIMEOUT_S, remaining() - reserve)
         if topology_timeout > 0:
             try:
-                records, read_check = await bounded_portaudio_pool.run_bounded(
+                records = await bounded_portaudio_pool.run_bounded(
                     query,
                     what="optional USB topology",
                     direction=direction,
@@ -1882,14 +1869,25 @@ class UsbAudioDriver:
                     "usb-audio: optional USB topology did not settle; "
                     "requiring an unambiguous audio pair"
                 )
-        selected = await bounded_portaudio_pool.run_bounded(
-            lambda: self._select_topology_devices(
-                devices, records, serial_port or "", read_check=read_check
-            ),
-            what="device enumeration",
-            direction=direction,
-            timeout=remaining(),
-        )
+            else:
+                # Only the read-error handler returns this attempt's sentinel.
+                read_check = (
+                    "device_tree_read_failed"
+                    if records is empty
+                    else "device_tree_empty"
+                )
+        try:
+            selected = await bounded_portaudio_pool.run_bounded(
+                lambda: self._select_topology_devices(
+                    devices, records, serial_port or ""
+                ),
+                what="device enumeration",
+                direction=direction,
+                timeout=remaining(),
+            )
+        except AudioTopologyUnavailableError as exc:
+            exc.pairing_check = read_check
+            raise
         remaining()
         if (
             generation != self._selection_generation
@@ -1905,8 +1903,6 @@ class UsbAudioDriver:
         devices: list[UsbAudioDevice],
         records: RawWindows | RawMacos | RawLinux,
         serial_port: str,
-        *,
-        read_check: PairingCheckFailure = "device_tree_empty",
     ) -> tuple[UsbAudioDevice, UsbAudioDevice]:
         from ._usb_pairing import PairRefused, pair, pairing_refusal_error
 
@@ -1964,7 +1960,6 @@ class UsbAudioDriver:
                     "Windows USB audio selection is ambiguous or unavailable; "
                     "select explicit RX/TX devices for the serial radio.",
                     candidates=_candidates(snapshot, None, {}, include_unmatched=True),
-                    pairing_check=read_check,
                 )
         return select_usb_audio_devices(candidates)
 
