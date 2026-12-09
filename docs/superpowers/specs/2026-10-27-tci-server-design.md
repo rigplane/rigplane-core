@@ -405,7 +405,7 @@ in 6.
 |---|---|---|---|
 | `vfo:0,0` R/S | A | read: `StateStore` freq of receiver 0; set: intent `set_freq{freq, receiver=0}` | echo the frequency the radio reached; echo current on no-op or failure |
 | `vfo:0,1` R/S | A | read: the unselected VFO's frequency, independent of split; set: intent `set_split_freq` if `RelativeVfoFrequencyWritable`, else echo current | reply even on no-op (WSJT-X waits 1 s); a write with split off must stay readable and must survive enabling split |
-| `modulation:0[,mode]` R/S | A | names in 5.6; set: profile-native `set_mode`, plus `set_data_mode` on radios with a separate DATA register | sends actual state and logs the reason on refusal; TCI has no error frame for modulation |
+| `modulation:0[,mode]` R/S | A | names in 5.6; set: intent `set_mode`, plus `set_data_mode` for DIGU/DIGL | applies `audio.route.rigctld_wsjtx_policy` for data mode and TX input (P0d shares the glue now in `rigctld/server.py: _apply_wsjtx_data_mod_input`) |
 | `split_enable:0[,bool]` R/S | A | `SplitCapable.get_split/set_split` via intent `set_split`; no capability: always `false` | `false` while a client programs channel 1 must not erase it ([AS]) |
 | `trx:0[,bool[,source]]` R/S | A | PTT through the managed ingress (7) | reply `trx:0,false;` on every refusal; `source` handling in 7.3 |
 | `drive:0[,0..100]` R/S | A | read: normalised power level; set: intent `set_rf_power` with `value/100.0`, resolved by `core/command_service.py: resolve_power_level_target` (clamps to the profile range) | reply carries `0,<power>` always |
@@ -436,26 +436,41 @@ data-mode flag, in both directions:
 `rigctld` maps `PKTLSB`/`PKTUSB` the same way. `NFM`, `SAM`, `DSB`, `DRM` are
 **not announced and not accepted**: `core/types.py: Mode` has no `NFM` member
 (narrow FM is a filter width, not a mode), and a request for a name outside
-`modulations_list` leaves the radio unchanged. `CW` keeps the current
-`CW-U` or `CW-L` sideband. Otherwise the adapter selects native `CW` or
-resolves a CW mode through the profile. Mode selection and readback use
-the same projection. Modes without a TCI name, such as `RTTY` and `DV`,
-retain the last announced modulation. The test iterates
+`modulations_list` is ignored per 6.1. A Core mode with no TCI name (`RTTY`,
+`RTTY_R`, `CW_R`, `PSK`, `PSK_R`, `DV`) is not projected: `modulation` keeps the
+last announced value and the unmapped mode is logged once. The test iterates
 every member of the real `Mode` enum and requires each to be either mapped or
 listed as unmapped, so a new `Mode` member fails it until classified. This is
 TCI vocabulary, which belongs to the adapter; which names a radio actually
 supports is read from the profile, so no per-radio branch exists.
 
-### 5.7 Modulation and split
+### 5.7 One modulation, two VFOs (split)
 
-The adapter writes the mode and any separate DATA setting to the addressed
-receiver. For LAN DATA routes, it programs and checks the MOD input during
-the modulation command. The radio controls the TX VFO when split is active.
-
-After a successful modulation write or split enable, the managed PTT
-admission checks the expected mode, numeric DATA sub-mode and applicable
-MOD input against the observed TX VFO. A mismatch, missing evidence or a mode
-without a TCI mapping refuses the key before PTT is sent.
+TCI carries one `modulation` per transceiver; Core keeps a mode and data-mode
+per VFO. With split on, transmission uses VFO B's tuple, so changing only A
+leaves B in whatever it had (an IC-7300 with A in USB and B in LSB/DATA-off
+would transmit LSB). Rule: the adapter keeps B's mode and data state equal to
+A's while split is on or channel 1 is being programmed. On `modulation` set, and
+on `split_enable:0,true`, it also writes B through the relative-VFO mode surface
+(`RelativeVfoModeWritable.write_relative_vfo_mode`, reached by `rigctld` as
+`set_split_mode`, gated on the capability). Before accepting a key it reads
+the TX tuple back (`read_relative_vfo`) and refuses (`trx:0,false;`, no PTT
+write) if the mode or the **numeric DATA sub-mode** of the TX VFO, or the MOD
+input assigned to that sub-mode, differs from what the policy
+(`rigctld_wsjtx_policy`) requires. The sub-mode matters: on an IC-7610 over LAN
+the policy is DATA2 with the LAN input, and an IC-7610 whose DATA1 input is MIC
+would transmit from the microphone if only the DATA flag were compared.
+**Prerequisite (P0e):** `RelativeVfoModeWritable.write_relative_vfo_mode`
+accepts `data: bool | None` today, and its Icom implementation reads back only
+0 and 1, so it cannot write or verify DATA2. P0e widens it to a numeric
+sub-mode bounded by the profile's `data_mode_count`, with write and readback
+through the capability, no per-radio branch. Radios without the surface have no
+separate TX tuple to fix. Test: IC-7610 simulator split case with DATA1=MIC and
+DATA2=LAN, asserting B's exact sub-mode and input before key-down.
+Tests: start with mismatched A/B modes; change mode before and after enabling
+split; assert the tuple actually read at key-down
+(`tests/test_rigctld_wsjtx_split_mk2.py` is the existing rigctld precedent for
+this behaviour).
 
 ## 6. Commands we cannot honour
 
@@ -913,7 +928,9 @@ Against the real `ManagedTxAuthority` composition used by
   B and an observer keep `trx:0,true;`;
 - `tx_frequency` and `dds`/`if` fixtures: split on/off, positive and negative
   XIT, XIT enable/disable, unequal A/B including B below A;
-- modulation in split: the write reaches only the addressed receiver;
+- split mode tuple: mismatched A/B modes, mode change before and after enabling
+  split, asserted at key-down; `trx:0,true,tci` from USB/MIC without a prior
+  `modulation`;
 - channel B: `split_enable:0,false`, `vfo:0,1,<hz>` echoes and reads B, then
   `split_enable:0,true` leaves B unchanged;
 - TX handoff A to B with A's frame suspended before admission and inside the

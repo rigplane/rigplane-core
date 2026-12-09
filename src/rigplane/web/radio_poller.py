@@ -2173,7 +2173,9 @@ class RadioPoller:
         # arms below, so referencing the parameter directly inside the match
         # would make mypy collapse the two into one (conflicting) type.
         command_source = source
-        from ..radio_protocol import MemoryCapable
+        from ..radio_protocol import (
+            MemoryCapable,
+        )
 
         match cmd:
             case SendCiv(command=command, sub=sub, data=data):

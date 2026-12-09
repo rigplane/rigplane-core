@@ -64,12 +64,6 @@ from ..core.tx_safety import (
 )
 from ..exceptions import ConnectionError, TimeoutError as RigplaneTimeoutError
 from ..profiles import RadioProfile
-from ..profiles.mode_resolution import (
-    fallback_mode_family,
-    relative_mode,
-    resolve_mode,
-    resolve_radio_mode,
-)
 from ..radio_protocol import StateModelCapable, StateModelService, StateStoreCapable
 from ..radio_state import RadioState, ReceiverState
 from ..runtime import _poller_types as tx_commands  # noqa: TID251
@@ -679,10 +673,15 @@ class _RigctldCommandExecutor:
             if filter_width is not None:
                 filter_width = int(filter_width)
             if receiver == 0:
-                await self.handler._radio.set_mode(mode, filter_width=filter_width)
+                await self.handler._radio.set_mode(
+                    mode,
+                    filter_width=filter_width,
+                )
             else:
                 await self.handler._radio.set_mode(
-                    mode, filter_width=filter_width, receiver=receiver
+                    mode,
+                    filter_width=filter_width,
+                    receiver=receiver,
                 )
             if bool(params.get("packet_mode", False)):
                 await self.handler._apply_packet_data_mode(
@@ -936,7 +935,9 @@ class RigctldHandler:
         self._routing = create_routing(radio, getattr(config, "max_power_w", 100.0))
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
-        self._mode_profile = mode_profile
+        self._cw_family = (
+            mode_profile.mode_families.get("cw", ()) if mode_profile is not None else ()
+        )
         self._mode_profiled = mode_profile is not None
         self._mode_table = profile_mode_table(mode_profile)
         self._native_mode_names = {
@@ -1712,14 +1713,12 @@ class RigctldHandler:
             except ValueError:
                 logger.warning("Invalid value in %s", cmd.long_cmd)
                 return _err(HamlibError.EINVAL)
-            except CommandRejectedError as exc:
+            except CommandRejectedError:
                 # The radio positively refused the command (e.g. a CI-V NAK)
                 # — a real terminal outcome, not a bug in this seat. Mapped
                 # narrowly: other CommandError subclasses (e.g.
                 # BackgroundSendDropped, a local cap) stay on EINTERNAL.
-                logger.warning(
-                    "rigctld: %s refused by the radio: %s", cmd.long_cmd, exc
-                )
+                logger.warning("rigctld: %s refused by the radio", cmd.long_cmd)
                 return _err(HamlibError.ERJCTED)
             except ReceiverNotSelectedError:
                 # MOR-3591: the target receiver is not the selected one and
@@ -1989,10 +1988,10 @@ class RigctldHandler:
             return _err(HamlibError.EINVAL)
         requested_mode = cmd.args[0].upper()
         mode = self._mode_table.get(requested_mode)
-        if mode is None and not fallback_mode_family(
-            self._mode_profile, requested_mode
-        ):
+        family = self._cw_family if mode is None and requested_mode == "CW" else ()
+        if mode is None and not family:
             return _err(HamlibError.EINVAL)
+        base_mode_str = mode.native if mode is not None else family[0]
         packet = mode is not None and mode.packet
         passband_hz = 0
         if len(cmd.args) >= 2:
@@ -2007,12 +2006,13 @@ class RigctldHandler:
         except ValueError:
             return _err(HamlibError.EVFO)
         receiver = self._receiver_index_for(target)
-        if mode is None:
-            base_mode_str = await resolve_radio_mode(
-                self._radio, requested_mode, receiver=receiver
-            )
-        else:
-            base_mode_str = mode.native
+        if len(family) > 1:
+            reader = getattr(self._radio, "get_mode", None)
+            if callable(reader):
+                current, _ = await (reader(receiver=receiver) if receiver else reader())
+                current = getattr(current, "name", current)
+                if current in family:
+                    base_mode_str = current
 
         # Per-VFO routing for VFOB on dual-RX: dispatch to SUB receiver and
         # skip the MAIN-only pending/cache + read-back sync (those track MAIN).
@@ -3401,13 +3401,12 @@ class RigctldHandler:
         if not cmd.args:
             return _err(HamlibError.EINVAL)
         requested_mode = cmd.args[0].upper()
-        profile = self._mode_profile
-        # The split wire vocabulary includes maskless aliases such as PKTRTTY.
-        legacy_mode = HAMLIB_MODE_MAP.get(requested_mode)
-        family = (
-            fallback_mode_family(profile, requested_mode) if legacy_mode is None else ()
-        )
-        if legacy_mode is None and not family:
+        if requested_mode not in HAMLIB_MODE_MAP:
+            return _err(HamlibError.EINVAL)
+        civ_val = HAMLIB_MODE_MAP[requested_mode]
+        try:
+            mode = Mode(civ_val)
+        except ValueError:
             return _err(HamlibError.EINVAL)
         passband_hz = 0
         if len(cmd.args) >= 2:
@@ -3416,32 +3415,13 @@ class RigctldHandler:
             except ValueError:
                 return _err(HamlibError.EINVAL)
         filter_width = _passband_to_filter(passband_hz)
+        packet_modes = {"PKTUSB", "PKTLSB", "PKTRTTY"}
         try:
             self._validate_split_tx_vfo_arg(cmd.vfo_arg)
         except ValueError:
             return _err(HamlibError.EVFO)
         if self._split_tx_needs_dual_rx_routing():
             return _err(HamlibError.ENIMPL)
-        if family:
-            current = None
-            if len(family) > 1 and isinstance(self._radio, RelativeVfoReadbackCapable):
-                try:
-                    current = (await self._radio.read_relative_vfo(selected=False)).mode
-                except CommandRejectedError:
-                    raise
-                except CommandError as exc:
-                    logger.warning("rigctld: split mode read refused: %s", exc)
-                    return _err(HamlibError.ENAVAIL)
-            native = resolve_mode(profile, requested_mode, current=current)
-            entry = profile.mode_entries.get(native) if profile and native else None
-            packet = entry is not None and entry.data_partner is not None
-            mode = relative_mode(profile, native)
-            if mode is None:
-                return _err(HamlibError.EINVAL)
-        else:
-            assert legacy_mode is not None
-            mode = Mode(legacy_mode)
-            packet = requested_mode in HAMLIB_PACKET_MODES.values()
         intent = command_intent_from_request(
             "set_split_mode",
             {
@@ -3449,7 +3429,7 @@ class RigctldHandler:
                 "filter_width": filter_width,
                 "data": (
                     True
-                    if packet
+                    if requested_mode in packet_modes
                     else False
                     if requested_mode in ("USB", "LSB")
                     else None
@@ -3490,7 +3470,6 @@ class RigctldHandler:
         except ControllerError as exc:
             raise _RigctldCommandFailure(HamlibError.EACCESS) from exc
         except CommandError as exc:
-            logger.warning("rigctld: split mode write refused: %s", exc)
             raise _RigctldCommandFailure(HamlibError.ENAVAIL) from exc
         return CommandExecutionResult()
 

@@ -2993,11 +2993,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return mode
 
     async def get_mode_info(
-        self, receiver: int = RECEIVER_MAIN, *, allow_cached: bool = True
+        self, receiver: int = RECEIVER_MAIN
     ) -> tuple[Mode, int | None]:
         """Get current mode and filter number (if reported by radio).
 
-        On timeout falls back to the state cache when allowed and populated.
+        On timeout falls back to the state cache when populated.
         Receivers are read exactly like :meth:`get_freq` (MOR-3591).
         """
         self._check_connected()
@@ -3011,14 +3011,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 0x04, None, receiver=receiver, operation="get_mode_info"
             )
             if receiver == RECEIVER_MAIN:
-                return await self._get_mode_info_main(update_cache=allow_cached)
+                return await self._get_mode_info_main(update_cache=True)
             civ = self._commands.get_mode(to_addr=self._radio_addr)
             resp = await self._send_civ_expect(civ, label="get_mode_info_selected")
             return parse_mode_response(resp)
-        if not allow_cached:
-            raise ReceiverNotSelectedError(
-                "Fresh mode readback requires the selected receiver"
-            )
         mode_name = str(self._observed_freq_mode(receiver, "mode", "get_mode_info"))
         try:
             filt = self._observed_freq_mode(receiver, "filter_num", "get_mode_info")
@@ -3172,12 +3168,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return value
 
     async def set_mode(
-        self,
-        mode: Mode | str,
-        filter_width: int | None = None,
-        receiver: int = 0,
-        *,
-        confirmed: bool = False,
+        self, mode: Mode | str, filter_width: int | None = None, receiver: int = 0
     ) -> None:
         """Set the operating mode.
 
@@ -3185,7 +3176,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             mode: Mode enum or string name (e.g. "USB", "LSB").
             filter_width: Optional filter number (1-3).
             receiver: 0=MAIN, 1=SUB.
-            confirmed: Require CI-V acknowledgement for a direct mode write.
 
         Receiver addressing follows :meth:`set_freq` (MOR-3591): the
         selector-01 SET keeps the receiver's DATA setting and, when
@@ -3216,15 +3206,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     to_addr=self._radio_addr,
                     receiver=receiver,
                 )
-                await self._send_mode_write(
-                    civ, parsed_mode, receiver=receiver, confirmed=confirmed
-                )
+                await self._send_civ_raw(civ, wait_response=False)
             else:
                 await self._set_mode_main(
                     parsed_mode,
                     filter_width=filter_width,
-                    receiver=receiver,
-                    confirmed=confirmed,
+                    update_cache=receiver == RECEIVER_MAIN,
                 )
             if receiver == RECEIVER_MAIN:
                 return
@@ -3233,11 +3220,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         sub.mode = parsed_mode.name
         if filter_width is not None:
             sub.filter = filter_width
-
-    async def set_mode_confirmed(
-        self, mode: str, filter_width: int | None = None, receiver: int = 0
-    ) -> None:
-        await self.set_mode(mode, filter_width, receiver, confirmed=True)
 
     async def get_data_mode(self) -> bool:
         """Get the IC-7610 DATA mode state (command 0x1A 0x06).

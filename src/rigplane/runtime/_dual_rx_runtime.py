@@ -49,7 +49,6 @@ from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
     ConnectionError,
-    ModeReadbackError,
     RadioNotReadyError,
     ReceiverNotSelectedError,
     StaleBeforeWireError,
@@ -68,7 +67,6 @@ from rigplane.runtime.callable_support import (
 _CMD_VFO = 0x07
 # Bound on the connect-time / on-demand 0x07 0xD2 selection read (MOR-3591).
 _SELECTION_READ_TIMEOUT_S = 1.0
-_MODE_ACK_TIMEOUT_S = 0.15
 
 logger = logging.getLogger(__name__)
 
@@ -678,8 +676,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         mode: Mode,
         *,
         filter_width: int | None = None,
-        receiver: int = RECEIVER_MAIN,
-        confirmed: bool = False,
+        update_cache: bool = True,
     ) -> None:
         """Set MAIN receiver mode/filter with optional cache updates."""
         if self._profile.set_mode_via_selected:
@@ -707,28 +704,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 to_addr=self._radio_addr,
                 receiver=RECEIVER_MAIN,
             )
-        await self._send_mode_write(civ, mode, receiver=receiver, confirmed=confirmed)
-        if receiver == RECEIVER_MAIN:
+        await self._send_civ_raw(civ, wait_response=False)
+        if update_cache:
             if filter_width is not None:
                 self._filter_width = filter_width
-
-    async def _send_mode_write(
-        self, civ: bytes, mode: Mode, *, receiver: int, confirmed: bool
-    ) -> None:
-        if not confirmed:
-            await self._send_civ_raw(civ, wait_response=False)
-            return
-        response = await self._send_civ_raw(civ, reply_timeout=_MODE_ACK_TIMEOUT_S)
-        if response is not None:
-            if parse_ack_nak(response) is not True:
-                raise CommandRejectedError(
-                    f"Radio refused set_mode (CI-V response 0x{response.command:02X})"
-                )
-            return
-        # Some radios omit the mode ACK (see TestSetModeFireAndForget).
-        observed, _ = await self.get_mode_info(receiver=receiver, allow_cached=False)
-        if observed != mode:
-            raise ModeReadbackError(mode.name, observed.name)
 
     # ------------------------------------------------------------------
     # Selected / Unselected receiver freq & mode (0x25 / 0x26)

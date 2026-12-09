@@ -65,3 +65,39 @@ def test_unmapped_modes_are_exactly_the_non_tci_ones() -> None:
     assert cmds.UNMAPPED_CORE_MODES == frozenset(
         {Mode.RTTY, Mode.RTTY_R, Mode.CW_R, Mode.PSK, Mode.PSK_R, Mode.DV}
     )
+
+
+def test_modulations_list_is_tci_ordered_intersection() -> None:
+    assert cmds.modulations_list(
+        ("USB", "LSB", "AM", "CW", "FM"), data_capable=True
+    ) == (
+        "AM",
+        "LSB",
+        "USB",
+        "CW",
+        "FM",
+        "DIGL",
+        "DIGU",
+    )
+    assert cmds.modulations_list(
+        ("USB", "LSB", "AM", "CW", "FM"), data_capable=False
+    ) == (
+        "AM",
+        "LSB",
+        "USB",
+        "CW",
+        "FM",
+    )
+
+
+def test_modulations_list_drops_unmapped_profile_modes() -> None:
+    assert cmds.modulations_list(("USB", "RTTY", "PSK", "DV"), data_capable=True) == (
+        "USB",
+        "DIGU",
+    )
+
+
+def test_modulations_list_keeps_wfm_when_profile_has_it() -> None:
+    assert "WFM" in cmds.modulations_list(("WFM", "FM", "AM"), data_capable=False)
+    assert "DIGL" not in cmds.modulations_list(("USB",), data_capable=True)
+    assert "DIGU" not in cmds.modulations_list(("LSB",), data_capable=True)

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Literal
 
-from ..core.hamlib_modes import CIV_TO_HAMLIB_MODE, HAMLIB_MODE_MASKS
+from ..core.hamlib_modes import HAMLIB_MODE_MASKS
 
 if TYPE_CHECKING:
     from ..profiles import RadioProfile
@@ -56,6 +56,17 @@ class HamlibError(IntEnum):
 
 
 # The relative-VFO protocol still exchanges CI-V Mode values.
+CIV_TO_HAMLIB_MODE: dict[int, str] = {
+    0x00: "LSB",
+    0x01: "USB",
+    0x02: "AM",
+    0x03: "CW",
+    0x04: "RTTY",
+    0x05: "FM",
+    0x06: "WFM",
+    0x07: "CWR",
+    0x08: "RTTYR",
+}
 HAMLIB_PACKET_MODES = {"USB": "PKTUSB", "LSB": "PKTLSB", "RTTY": "PKTRTTY"}
 HAMLIB_MODE_MAP = {name: code for code, name in CIV_TO_HAMLIB_MODE.items()}
 HAMLIB_MODE_MAP.update(

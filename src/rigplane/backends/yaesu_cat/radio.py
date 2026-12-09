@@ -41,6 +41,7 @@ from ...profiles.control_domain import (
     snap_control_domain,
     validate_control_raw_value,
 )
+from ...profiles.mode_resolution import mode_targets
 from ...radio_state import RadioState
 from ...core.radio_owned_modes import ModeWriteEvidence
 from ...runtime.callable_support import supports_callable
@@ -1955,6 +1956,12 @@ class YaesuCatRadio:
             ),
             None,
         )
+        if native is None and data is False:
+            # A plain modulation can be named by a profile family alone.
+            targets = mode_targets(self.profile, base)
+            if targets:
+                native = targets[0]
+                base, _ = self._relative_mode_value(native)
         if native is None:
             raise CommandError(f"relative mode {base!r} is absent from this profile")
         if data is None:

@@ -439,8 +439,8 @@ list = [
     "RTTY-L", "CW-L", "DATA-L", "RTTY-U", "DATA-FM",
     "FM-N", "DATA-U", "AM-N", "C4FM",
 ]
-# The first member is the default for a generic mode request.
-families = { cw = ["CW-U", "CW-L"], rtty = ["RTTY-L", "RTTY-U"], data = ["DATA-U", "DATA-L", "DATA-FM"] }
+# MOR-3679: the CW modes, named once here for every client.
+families = { cw = ["CW-U", "CW-L"] }
 # MD (OPERATING MODE) P2 codes, one per name above, parallel to list
 # (MD table, PDF p.12): 1-9, A-E. P1 is 0 (MAIN RX) fixed. No H/I: the
 # FT-991A has a single C4FM code (E), not the FTX-1 DN/VW pair.

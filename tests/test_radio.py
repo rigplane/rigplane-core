@@ -47,7 +47,6 @@ from rigplane.core.civ import (
     CivRequestTracker,
     read_identity_from_frame,
 )
-from rigplane.core.exceptions import ModeReadbackError
 from rigplane.radio import IcomRadio
 from rigplane.types import (
     AgcMode,
@@ -2899,38 +2898,6 @@ class TestSetModeFireAndForget:
         with patch.object(radio, "_send_civ_raw", side_effect=OSError("send failed")):
             with pytest.raises(OSError):
                 await radio.set_mode(Mode.USB)
-
-
-class TestSetModeConfirmed:
-    @pytest.mark.asyncio
-    async def test_mode_refusal_raises(
-        self, radio: IcomRadio, mock_transport: MockTransport
-    ) -> None:
-        mock_transport.queue_response(_nak_response())
-        with pytest.raises(CommandRejectedError):
-            await radio.set_mode_confirmed("AM")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("observed", [Mode.AM, Mode.USB])
-    async def test_mode_without_ack_requires_wire_readback(
-        self, radio: IcomRadio, observed: Mode
-    ) -> None:
-        # A stale mirror already matching the request cannot confirm the write.
-        radio.state_cache.update_mode(Mode.AM.name, 1)
-        reply = parse_civ_frame(
-            build_civ_frame(
-                CONTROLLER_ADDR, IC_7610_ADDR, _CMD_MODE_GET, data=bytes([observed, 1])
-            )
-        )
-        with patch.object(
-            radio, "_send_civ_raw", AsyncMock(side_effect=[None, reply])
-        ) as wire:
-            if observed == Mode.AM:
-                await radio.set_mode_confirmed("AM")
-            else:
-                with pytest.raises(ModeReadbackError, match="observed 'USB'"):
-                    await radio.set_mode_confirmed("AM")
-        assert wire.await_count == 2
 
 
 # ---------------------------------------------------------------------------

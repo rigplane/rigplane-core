@@ -4,17 +4,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.state_pipeline_contracts import FieldPath
-from rigplane.profiles.rig_loader import discover_rigs, load_rig
-from rigplane.runtime.radio import IcomRadio
+from rigplane.profiles.rig_loader import load_rig
 from rigplane.tci.handler import CommandOutcome
-from rigplane.tci_adapter.notifier import announced_modulations
 from rigplane.testing.timing import await_until
 
 from tci_adapter_stub import (
@@ -32,208 +29,113 @@ from tci_adapter_stub import (
 from test_rigctld_ftx_split_gate import FtxSplitPeer
 
 
-RIGS = Path(__file__).resolve().parents[1] / "rigs"
+_RIGS = Path(__file__).resolve().parents[1] / "rigs"
+_MODE_A = FieldPath.active("main", "freq_mode", "mode")
 
 
-@pytest.mark.parametrize("rig", discover_rigs(RIGS).values(), ids=lambda rig: rig.model)
-async def test_shipped_profile_modulations(rig):
-    profile = rig.to_profile()
-    if profile.model in {"FTX-1", "FT-991A"}:
-        radio = YaesuCatRadio("/dev/null", profile=rig, audio_driver=Mock())
-    elif rig.protocol_type == "civ":
-        radio = IcomRadio("offline", profile=profile)
-    else:
-        # TX-500 has profile metadata and no native Core backend.
-        assert announced_modulations(SimpleNamespace(profile=profile)) == ()
-        return
-    expected = ("AM", "LSB", "USB", "CW", "FM")
-    if profile.model in {"FTX-1", "IC-705"}:
-        expected += ("WFM",)
-    if profile.model.startswith("IC-") or profile.model in {"FTX-1", "FT-991A"}:
-        expected += ("DIGL", "DIGU")
-    assert announced_modulations(radio) == expected
-    if rig.protocol_type == "civ":
-        store = _loaded_store()
-        fake = StubIcomRadio(profile=profile, observe_store=store)
-        fake.supports_command = radio.supports_command
-        handler = make_handler(radio=fake, store=store)
-        for name in expected:
-            reply = (f"modulation:0,{name};",)
-            assert (
-                await handler.on_command("modulation", ("0", name))
-            ).to_others == reply
-            assert (await handler.on_command("modulation", ("0",))).to_sender == reply
-        assert not fake.b_mode_writes
-
-
-def _loaded_store(*, data_mode: int | None = 0):  # type: ignore[no-untyped-def]
-    fields = {
-        FieldPath.active("main", "freq_mode", "freq_hz"): 14_074_000,
-        FieldPath.active("main", "freq_mode", "mode"): "USB",
-        FieldPath.global_("tx_state", "split"): False,
-        FieldPath.global_("operator_controls", "rit_freq"): 0,
-        FieldPath.global_("tx_state", "rit_on"): False,
-        FieldPath.global_("tx_state", "rit_tx"): False,
-        FieldPath.global_("operator_controls", "power_level"): 0.5,
-    }
-    if data_mode is not None:
-        fields[FieldPath.active("main", "freq_mode", "data_mode")] = data_mode
-    return build_store(fields)
-
-
-@pytest.mark.parametrize(
-    ("rig", "initial", "initial_modulation", "native"),
-    [
-        ("ftx1", "USB", "USB", "CW-U"),
-        ("ftx1", "CW-L", "CW", "CW-L"),
-        ("ic705", "CW-R", "CW", "CW"),
-        ("ic7610", "USB", "USB", "CW"),
-    ],
-)
-async def test_profile_cw_modulation_prefers_native_name_or_keeps_family_sideband(
-    rig, initial, initial_modulation, native
-):
-    profile = load_rig(RIGS / f"{rig}.toml").to_profile()
-    store = _loaded_store()
-    observe(store, FieldPath.active("main", "freq_mode", "mode"), initial)
-    radio = StubIcomRadio(profile=profile, mode_a=initial, observe_store=store)
-    handler = make_handler(radio=radio, store=store)
-    assert "CW" in next(
-        line
-        for line in await handler.on_connect()
-        if line.startswith("modulations_list:")
-    )
-    assert (await handler.on_command("modulation", ("0",))).to_sender == (
-        f"modulation:0,{initial_modulation};",
-    )
-    assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
-        "modulation:0,CW;",
-    )
-    assert radio.mode_a == native
-    assert (await handler.on_command("modulation", ("0",))).to_sender == (
-        "modulation:0,CW;",
-    )
-    assert not radio.b_mode_writes
-
-
-def _yaesu_radio_and_peer(profile):
-    radio = YaesuCatRadio("/dev/null", profile=profile, audio_driver=Mock())
+def _yaesu_radio_and_peer(rig):
+    radio = YaesuCatRadio("/dev/null", profile=rig, audio_driver=Mock())
     radio._transport._connected = True
     peer = FtxSplitPeer()
-
     radio._transport.query = AsyncMock(side_effect=peer.query)
     radio._transport.write = AsyncMock(side_effect=peer.write)
     return radio, peer
 
 
-@pytest.mark.parametrize("rig", ["ftx1", "ft991a"])
-async def test_yaesu_modulation_native_wire(rig):
-    radio, peer = _yaesu_radio_and_peer(load_rig(RIGS / f"{rig}.toml"))
-    store = _loaded_store(data_mode=None)
-    handler = make_handler(radio=radio, store=store)
-    codes = {
-        "AM": "5",
-        "LSB": "1",
-        "USB": "2",
-        "CW": "3",
-        "FM": "4",
-        "WFM": "0",
-        "DIGL": "8",
-        "DIGU": "C",
-    }
-    for name in announced_modulations(radio):
-        assert (await handler.on_command("modulation", ("0", name))).to_others == (
-            f"modulation:0,{name};",
-        )
-        assert peer.modes[0] == codes[name]
-        assert peer.modes[1] == "1"
-    assert all(frame.startswith("MD0") for frame in peer.writes)
-
-
 @pytest.mark.parametrize(
-    ("metadata", "initial_code", "expected_code"),
+    ("metadata", "initial_code", "expected_code", "default_code"),
     [
-        pytest.param("entries", "2", "3", id="entries"),
-        pytest.param("family", "2", "3", id="family"),
-        pytest.param("entries", "7", "7", id="entries-cw-l"),
-        pytest.param("family", "7", "7", id="family-cw-l"),
+        ("entries", "2", "3", "3"),
+        ("entries", "7", "7", "3"),
+        ("family", "2", "7", "7"),
+        ("family", "3", "3", "7"),
     ],
 )
 async def test_profile_cw_modulation_round_trips_with_one_metadata_source(
-    metadata, initial_code, expected_code
+    metadata, initial_code, expected_code, default_code
 ):
-    rig = load_rig(RIGS / "ftx1.toml")
+    rig = load_rig(_RIGS / "ftx1.toml")
     rig = replace(
         rig,
-        modes=("USB", "CW-U", "CW-L"),
-        mode_codes=("2", "3", "7"),
-        mode_families={"cw": ("CW-U", "CW-L")} if metadata == "family" else {},
-        mode_entries=(
-            {name: rig.mode_entries[name] for name in ("CW-U", "CW-L")}
-            if metadata == "entries"
-            else {}
-        ),
+        mode_families={"cw": ("CW-L", "CW-U")} if metadata == "family" else {},
+        mode_entries=rig.mode_entries if metadata == "entries" else {},
     )
     radio, peer = _yaesu_radio_and_peer(rig)
     peer.modes[0] = initial_code
-    store = _loaded_store(data_mode=None)
+    store = _loaded_store()
     handler = make_handler(radio=radio, store=store)
-
-    assert "CW" in announced_modulations(radio)
+    [line] = [
+        line for line in await handler.on_connect() if line.startswith("modulations_list:")
+    ]
+    announced = line.removeprefix("modulations_list:").removesuffix(";").split(",")
+    assert "CW" in announced
     assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
         "modulation:0,CW;",
     )
-    assert peer.modes == {0: expected_code, 1: "1"}
-    assert peer.writes == [f"MD0{expected_code};"]
+    assert peer.writes == [f"MD0{expected_code};", f"MD1{default_code};"]
 
-    # Use a fresh session so a previous write's cached answer can't mask a failure.
-    for code in ("3", "7"):
+    for native in ("CW-U", "CW-L"):
+        observe(store, _MODE_A, native)
+        # A fresh session proves that readback comes from the published mode.
         handler = make_handler(radio=radio, store=store)
-        peer.modes[0] = code
+        assert "modulation:0,CW;" in await handler.on_connect()
         assert (await handler.on_command("modulation", ("0",))).to_sender == (
             "modulation:0,CW;",
         )
 
 
+async def test_icom_profile_cw_uses_native_mode():
+    profile = load_rig(_RIGS / "ic705.toml").to_profile()
+    store = _loaded_store()
+    observe(store, _MODE_A, "CW_R")
+    radio = StubIcomRadio(profile=profile, mode_a="CW_R", observe_store=store)
+    handler = make_handler(radio=radio, store=store)
+    assert (await handler.on_command("modulation", ("0",))).to_sender == (
+        "modulation:0,CW;",
+    )
+    assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
+        "modulation:0,CW;",
+    )
+    assert radio.mode_a == "CW"
+
+
 @pytest.mark.parametrize(("native", "modulation"), [("FM-N", "FM"), ("AM-N", "AM")])
 async def test_yaesu_narrow_mode_projects_front_panel_change(native, modulation):
-    rig = load_rig(RIGS / "ftx1.toml")
-    radio, peer = _yaesu_radio_and_peer(rig)
-    store = _loaded_store(data_mode=None)
+    radio, _ = _yaesu_radio_and_peer(load_rig(_RIGS / "ftx1.toml"))
+    store = _loaded_store()
     handler = make_handler(radio=radio, store=store)
-    peer.modes[0] = rig.mode_codes[rig.modes.index(native)]
-
+    observe(store, _MODE_A, native)
     assert (await handler.on_command("modulation", ("0",))).to_sender == (
         f"modulation:0,{modulation};",
     )
 
 
-@pytest.mark.parametrize("mode", ["AM", "FM"])
-@pytest.mark.parametrize(
-    "rig", ["ic705", "ic7300", "ic7300mk2", "ic7610", "ic905", "ic9700"]
-)
-async def test_plain_modulation_clears_retained_data(rig, mode):
-    profile = load_rig(RIGS / f"{rig}.toml").to_profile()
-    radio = StubIcomRadio(profile=profile, data_a=1)
-    handler = make_handler(radio=radio, store=_loaded_store())
-    assert (await handler.on_command("modulation", ("0", mode))).to_others == (
-        f"modulation:0,{mode};",
-    )
-    assert radio.data_a == 0
-
-
 async def test_failed_modulation_logs_reason_and_only_replies_to_requester(caplog):
-    radio, peer = _yaesu_radio_and_peer(load_rig(RIGS / "ftx1.toml"))
+    radio, peer = _yaesu_radio_and_peer(load_rig(_RIGS / "ftx1.toml"))
     peer.modes[0] = "1"
     peer.reject = "MD03;"
-    handler = make_handler(radio=radio, store=_loaded_store())
+    store = _loaded_store()
+    observe(store, _MODE_A, "LSB")
+    handler = make_handler(radio=radio, store=store)
     result = await handler.on_command("modulation", ("0", "CW"))
     assert result.to_sender == ("modulation:0,LSB;",)
     assert result.to_others == ()
     assert "modulation 'CW' refused: ?;" in caplog.text
     assert peer.writes == ["MD03;"]
-    assert (await handler.on_command("modulation", ("0",))).to_sender == (
-        "modulation:0,LSB;",
+
+
+def _loaded_store():  # type: ignore[no-untyped-def]
+    return build_store(
+        {
+            FieldPath.active("main", "freq_mode", "freq_hz"): 14_074_000,
+            FieldPath.active("main", "freq_mode", "mode"): "USB",
+            FieldPath.active("main", "freq_mode", "data_mode"): 0,
+            FieldPath.global_("tx_state", "split"): False,
+            FieldPath.global_("operator_controls", "rit_freq"): 0,
+            FieldPath.global_("tx_state", "rit_on"): False,
+            FieldPath.global_("tx_state", "rit_tx"): False,
+            FieldPath.global_("operator_controls", "power_level"): 0.5,
+        }
     )
 
 
@@ -266,6 +168,35 @@ def _pump(radio, store):  # type: ignore[no-untyped-def]
     return _execute
 
 
+async def _send_and_wait(listener, seen, cmd: str, want: tuple) -> tuple:  # type: ignore[no-untyped-def]
+    """Send ``cmd`` over the socket and return its echo once the server processed it.
+
+    The wanted line turning up proves nothing on its own (MOR-5244). The
+    server's notifier poll re-sends the whole state after the first store
+    change (its own notifier is never seeded by the init burst), so ``want``
+    is already in ``seen``, or arrives while ``cmd`` is still being written:
+    a ``split_enable:0,false;`` projected before the server applied our own
+    ``split_enable:0,false;`` passed for its echo. A read-only ``device;``
+    sent after ``cmd`` fences it: the server answers a session's commands
+    in order, so that reply exists only once ``cmd`` was processed. The
+    echo is then the last line of its parameter before that reply (a
+    client shows the last value it received; a line the poll projected
+    earlier is flushed before a reply sent later).
+    """
+    mark = len(seen)
+    await listener.send(cmd)
+    await listener.send("device;")
+    await await_until(
+        lambda: any(event[0] == "DEVICE" for event in seen[mark:]),
+        timeout=5.0,
+        description=f"reply to the device read sent after {cmd!r}",
+    )
+    fence = next(i for i in range(mark, len(seen)) if seen[i][0] == "DEVICE")
+    answered = [event for event in seen[mark:fence] if event[:3] == want[:3]]
+    assert answered and answered[-1] == want, (cmd, want, seen[mark:fence])
+    return answered[-1]
+
+
 async def test_vfo_a_set_round_trip() -> None:
     radio = StubIcomRadio()
     handler = make_handler(radio=radio, store=_loaded_store())
@@ -276,7 +207,7 @@ async def test_vfo_a_set_round_trip() -> None:
 
 
 async def test_vfo_b_set_survives_split_toggle() -> None:
-    radio = StubIcomRadio(mode_b="LSB", data_b=1)
+    radio = StubIcomRadio()
     store = _loaded_store()
     handler = make_handler(radio=radio, store=store)
     assert (await handler.on_command("vfo", ("0", "1", "14076000"))).to_sender == (
@@ -295,7 +226,6 @@ async def test_vfo_b_set_survives_split_toggle() -> None:
     assert (await handler.on_command("vfo", ("0", "1"))).to_sender == (
         "vfo:0,1,14076000;",
     )
-    assert (radio.mode_b, radio.data_b) == ("LSB", 1)
 
 
 async def test_vfo_b_without_surface_echoes_current() -> None:
@@ -327,34 +257,6 @@ async def test_modulation_set_digu_applies_policy_numeric() -> None:
     assert radio.mod_inputs.get(2) == 5
 
 
-@pytest.mark.parametrize("input_accepted", [True, False])
-async def test_modulation_set_digu_programs_and_checks_lan_data1(
-    input_accepted, monkeypatch, caplog
-) -> None:
-    profile = load_rig(RIGS / "ic7300mk2.toml").to_profile()
-    store = _loaded_store()
-    radio = StubIcomRadio(
-        model=profile.model, profile=profile, observe_store=store, mod_inputs={1: 0}
-    )
-    runtime = IcomRadio("offline", profile=profile)
-    radio.supports_command = runtime.supports_command
-    handler = make_handler(radio=radio, store=store)
-    if not input_accepted:
-        monkeypatch.setattr(radio, "set_data1_mod_input", AsyncMock())
-
-    result = await handler.on_command("modulation", ("0", "DIGU"))
-    assert result.to_sender == ("modulation:0,DIGU;",)
-    assert radio.data_a == 1
-    assert radio.data_b == 0
-    assert not radio.b_mode_writes
-    if input_accepted:
-        assert result.to_others == ("modulation:0,DIGU;",)
-        assert radio.mod_inputs[1] == 5
-    else:
-        assert result.to_others == ()
-        assert "DATA1 MOD input readback is 0, expected 5" in caplog.text
-
-
 async def test_modulation_digu_without_data_surface_degrades() -> None:
     handler = make_handler(radio=StubMinimalRadio(), store=_loaded_store())
     outcome = await handler.on_command("modulation", ("0", "DIGU"))
@@ -382,18 +284,29 @@ async def test_modulation_outside_list_degrades_to_read() -> None:
     )
 
 
-async def test_modulation_targets_only_main_while_split_on() -> None:
-    radio = StubIcomRadio(split=True, mode_b="LSB", data_b=2)
-    store = _loaded_store()
-    observe(store, FieldPath.global_("tx_state", "split"), True)
-    handler = make_handler(radio=radio, store=store)
-
-    assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
-        "modulation:0,CW;",
+async def test_modulation_set_syncs_b_while_split_on() -> None:
+    radio = StubIcomRadio()
+    store = build_store(
+        {
+            FieldPath.active("main", "freq_mode", "freq_hz"): 14_074_000,
+            FieldPath.active("main", "freq_mode", "mode"): "USB",
+            FieldPath.active("main", "freq_mode", "data_mode"): 0,
+            FieldPath.global_("tx_state", "split"): True,
+        }
     )
-    assert radio.mode_a == "CW"
-    assert (radio.mode_b, radio.data_b) == ("LSB", 2)
-    assert not radio.b_mode_writes
+    handler = make_handler(radio=radio, store=store)
+    await handler.on_command("modulation", ("0", "CW"))
+    assert radio.b_mode_writes, "B must track A while split is on"
+    last = radio.b_mode_writes[-1]
+    assert last["mode"] == 0x03
+    assert last["selected"] is False
+
+
+async def test_split_enable_on_syncs_b_mode() -> None:
+    radio = StubIcomRadio()
+    handler = make_handler(radio=radio, store=_loaded_store())
+    await handler.on_command("split_enable", ("0", "true"))
+    assert radio.b_mode_writes, "enabling split syncs B to A"
 
 
 async def test_split_without_capability_echoes_false() -> None:
@@ -574,6 +487,7 @@ async def test_conformance_product_surface_through_socket(
         "XIT_ENABLE",
         "CW_KEYER_SPEED",
         "CW_MACROS_SPEED",
+        "DEVICE",
     ):
         listener.add_param_listener(name, _record)
     try:
@@ -581,41 +495,34 @@ async def test_conformance_product_surface_through_socket(
         await listener.ready()
         seen.clear()
 
-        async def _send_and_wait(cmd: str, want: tuple) -> None:  # type: ignore[no-untyped-def]
-            await listener.send(cmd)
-            # A real socket delivery: wait for the echo event itself,
-            # bounded in real time (MOR-4075).
-            await await_until(
-                lambda: want in seen,
-                timeout=5.0,
-                description=f"{cmd} echo to arrive",
-            )
+        async def _send(cmd: str, want: tuple) -> None:
+            await _send_and_wait(listener, seen, cmd, want)
 
         # Channel B through the managed queue (production queue path).
-        await _send_and_wait("vfo:0,1,14076000;", ("VFO", 0, 1, 14076000))
+        await _send("vfo:0,1,14076000;", ("VFO", 0, 1, 14076000))
         assert radio.freq_b == 14_076_000
         assert queue.entries and queue.entries[0].name == "set_split_freq"
         # Split toggles never erase the programmed channel 1.
-        await _send_and_wait("split_enable:0,true;", ("SPLIT_ENABLE", 0, None, True))
+        await _send("split_enable:0,true;", ("SPLIT_ENABLE", 0, None, True))
         assert radio.split is True
         await listener.send("vfo:0,1;")
-        await _send_and_wait("split_enable:0,false;", ("SPLIT_ENABLE", 0, None, False))
+        await _send("split_enable:0,false;", ("SPLIT_ENABLE", 0, None, False))
         assert radio.split is False
         # RIT/XIT offsets leave the enable state untouched over the wire.
-        await _send_and_wait("rit_offset:0,100;", ("RIT_OFFSET", 0, None, 100))
+        await _send("rit_offset:0,100;", ("RIT_OFFSET", 0, None, 100))
         assert radio.rit_freq == 100
         assert radio.rit_on is False
-        await _send_and_wait("xit_offset:0,-50;", ("XIT_OFFSET", 0, None, -50))
+        await _send("xit_offset:0,-50;", ("XIT_OFFSET", 0, None, -50))
         assert radio.rit_freq == -50
         assert radio.rit_tx is False
-        await _send_and_wait("rit_enable:0,true;", ("RIT_ENABLE", 0, None, True))
+        await _send("rit_enable:0,true;", ("RIT_ENABLE", 0, None, True))
         assert radio.rit_on is True
-        await _send_and_wait("xit_enable:0,true;", ("XIT_ENABLE", 0, None, True))
+        await _send("xit_enable:0,true;", ("XIT_ENABLE", 0, None, True))
         assert radio.rit_tx is True
         # Keyer speeds reach the radio.
-        await _send_and_wait("cw_keyer_speed:25;", ("CW_KEYER_SPEED", None, None, 25))
+        await _send("cw_keyer_speed:25;", ("CW_KEYER_SPEED", None, None, 25))
         assert radio.key_speed == 25
-        await _send_and_wait("cw_macros_speed:30;", ("CW_MACROS_SPEED", None, None, 30))
+        await _send("cw_macros_speed:30;", ("CW_MACROS_SPEED", None, None, 30))
         assert radio.key_speed == 30
     finally:
         listener.shutdown()
@@ -677,26 +584,15 @@ async def test_conformance_write_round_trip(tcp_available: None) -> None:
 
     listener.add_param_listener("VFO", _record)
     listener.add_param_listener("DRIVE", _record)
+    listener.add_param_listener("DEVICE", _record)
     try:
         await listener.start()
         await listener.ready()
         seen.clear()
-        await listener.send("vfo:0,0,14075000;")
-        # Real socket deliveries: wait for each echo event itself,
-        # bounded in real time (MOR-4075).
-        await await_until(
-            lambda: [s for s in seen if s[0] == "VFO"],
-            timeout=5.0,
-            description="VFO echo to arrive",
-        )
-        assert seen[-1] == ("VFO", 0, 0, 14075000)
-        await listener.send("drive:0,75;")
-        await await_until(
-            lambda: [s for s in seen if s[0] == "DRIVE"],
-            timeout=5.0,
-            description="DRIVE echo to arrive",
-        )
-        assert seen[-1] == ("DRIVE", 0, None, 75)
+        vfo = ("VFO", 0, 0, 14075000)
+        assert await _send_and_wait(listener, seen, "vfo:0,0,14075000;", vfo) == vfo
+        drive = ("DRIVE", 0, None, 75)
+        assert await _send_and_wait(listener, seen, "drive:0,75;", drive) == drive
     finally:
         listener.shutdown()
         # wait() returns once the connection task ends; join it as a task

@@ -99,11 +99,7 @@ describe('state wire goldens → real client chain', () => {
   it('FTX-1: modeFamilies survive validateCapabilities', () => {
     const caps = validateCapabilities(structuredClone(goldens['FTX-1'].capabilities));
 
-    expect(caps.modeFamilies).toEqual({
-      cw: ['CW-U', 'CW-L'],
-      data: ['DATA-U', 'DATA-L', 'DATA-FM', 'DATA-FM-N'],
-      rtty: ['RTTY-L', 'RTTY-U'],
-    });
+    expect(caps.modeFamilies).toEqual({ cw: ['CW-U', 'CW-L'] });
   });
 
   it.each(models)('%s: every modeFamilies.cw member is a published mode', (model) => {

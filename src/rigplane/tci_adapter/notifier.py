@@ -18,14 +18,14 @@ from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
 from ..profiles import RadioProfile
-from ..profiles.mode_resolution import native_mode_name, resolve_mode
+from ..profiles.mode_resolution import PROFILE_MODULATIONS, mode_targets, project_mode
 from .commands import (
-    CANONICAL_TCI_MODE_ORDER,
     TCI_CHANNELS_COUNT,
     TCI_PROTOCOL_NAME,
     TCI_PROTOCOL_VERSION,
     TCI_TO_CORE_MODE,
     TCI_TRX_COUNT,
+    modulations_list,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,19 +37,18 @@ __all__ = [
     "announced_modulations",
     "authority_keyed",
     "drive_percent",
-    "observed_mode",
-    "project_native_modulation",
     "project_state",
     "store_power_to_percent",
     "supports_data_mode",
     "tx_role_raw",
+    "tx_role_tci",
 ]
 
 #: Candidate store paths the burst and notifications project, in lookup
 #: order. Production publishes two vocabularies: the Yaesu acquisition
 #: path uses ``active("main"/"sub")``, the Icom CI-V path uses numeric
 #: receiver ids (``active("0"/"1")``), and the single-receiver /
-#: ``main_unselected`` topologies publish the unselected tuple under
+#: ``main_unselected`` topologies publish the unselected TX tuple under
 #: ``unselected("0", ...)`` (``runtime/_civ_rx.py``). The projection tries
 #: each candidate in order (mirroring the rigctld seat's alias handling),
 #: so one layer serves every backend with no model branches.
@@ -113,6 +112,9 @@ class AdapterState:
     freq_a: int
     freq_b: int
     modulation: str
+    data_a: int
+    modulation_b: str
+    data_b: int
     split: bool
     rit_freq: int
     rit_on: bool
@@ -140,71 +142,64 @@ def _store_first(store: StateStore, paths: tuple[FieldPath, ...]) -> Any:
     return None
 
 
-def observed_mode(store: StateStore) -> tuple[object, int]:
-    """Return the addressed receiver's last published mode and DATA flag."""
-    mode = _store_first(store, _MODE_A_PATHS)
-    data = _store_first(store, _DATA_A_PATHS)
-    try:
-        return mode, max(0, int(data)) if data is not None else 0
-    except (TypeError, ValueError):
-        return mode, 0
+#: Native DATA-partner names published by backends that encode DATA in the
+#: mode (Yaesu CAT ``DATA-U``/``DATA-L``/``DATA-FM``): (Core mode, data on).
+_NATIVE_DATA_PARTNERS: dict[str, tuple[str, bool]] = {
+    "DATA-U": ("USB", True),
+    "DATA-L": ("LSB", True),
+    "DATA-FM": ("FM", True),
+    "DATA-FM-N": ("FM", True),
+    "DATA": ("USB", True),
+}
 
-
-def tx_role_raw(
-    store: StateStore, *, split: bool, profile: RadioProfile | None
-) -> tuple[str | None, int | None]:
-    """Read the native TX mode and numeric DATA from the active TX VFO."""
-    mode_paths = _MODE_B_PATHS if split else _MODE_A_PATHS
-    data_paths = _DATA_B_PATHS if split else _DATA_A_PATHS
-    mode = native_mode_name(profile, _store_first(store, mode_paths))
-    raw_data = _store_first(store, data_paths)
-    try:
-        data = max(0, int(raw_data)) if raw_data is not None else None
-    except (TypeError, ValueError):
-        data = None
-    if profile is not None and mode is not None:
-        entry = profile.mode_entries.get(mode)
-        if entry is not None and entry.data_partner is not None:
-            data = 1
-        elif raw_data is None and not (
-            profile.supports_command("get_data_mode")
-            or profile.supports_command("set_data_mode")
-        ):
-            data = 0
-    return mode, data
-
-
-def project_native_modulation(
-    profile: RadioProfile | None, mode: object, data: int
-) -> str | None:
-    """Map a native mode and its DATA state to a TCI modulation."""
-    native = native_mode_name(profile, mode)
-    if native is None:
-        return None
-    if profile is not None:
-        entry = profile.mode_entries.get(native)
-        if entry is not None and entry.data_partner is not None:
-            native, data = entry.data_partner, 1
-        if native in profile.mode_families.get("cw", ()):
-            native = "CW"
-        entry = profile.mode_entries.get(native)
-        native = (entry.hamlib if entry else None) or native
-    base = _TCI_BASE_NAMES.get(native, native)
-    return _TCI_BY_CORE_MODE.get((base, bool(data)))
-
-
-_TCI_BASE_NAMES = {
-    "CW-R": "CW",
-    "CW_R": "CW",
-    "CWR": "CW",
-    "AM-N": "AM",
-    "AMN": "AM",
+#: Native narrow/reverse aliases published as profile or observed mode
+#: names (Yaesu ``CW-U``/``RTTY-L``/..., Icom ``CW_R``): Core mode name.
+_NATIVE_BASE_ALIASES: dict[str, str] = {
+    "CW-U": "CW",
+    "CW-L": "CW_R",
+    "RTTY-L": "RTTY",
+    "RTTY-U": "RTTY_R",
     "FM-N": "FM",
-    "FMN": "FM",
+    "AM-N": "AM",
+    "CW_R": "CW_R",
 }
-_TCI_BY_CORE_MODE = {
-    (mode.name, data): name for name, (mode, data) in TCI_TO_CORE_MODE.items()
-}
+
+
+def _canonical_native_mode(name: str) -> tuple[str, bool]:
+    """Map a native/profile mode name to (Core mode name, data flag).
+
+    No model branches: the table covers the vocabularies the backends and
+    profiles publish (Icom Core names, Yaesu ``DATA-*`` partners and
+    ``CW-U``-style aliases). A trailing ``-D`` or an embedded ``DATA``
+    marks DATA for the matching sideband; anything else keeps its name
+    with DATA off, and the caller falls back when it has no TCI name.
+    """
+    upper = name.strip().upper()
+    if upper in _NATIVE_DATA_PARTNERS:
+        return _NATIVE_DATA_PARTNERS[upper]
+    if upper in _NATIVE_BASE_ALIASES:
+        return (_NATIVE_BASE_ALIASES[upper], False)
+    data = upper.endswith("-D") or "DATA" in upper
+    base = upper.replace("DATA", "").strip("- _")
+    if data and base in ("U", "USB"):
+        return ("USB", True)
+    if data and base in ("L", "LSB"):
+        return ("LSB", True)
+    if data and base in ("", "FM"):
+        return ("FM", True)
+    if base:
+        return (base, bool(data))
+    return (upper, bool(data))
+
+
+def _mode_name(value: Any) -> str:
+    """Normalize a store/radio mode to an uppercase name (never empty)."""
+    name = getattr(value, "name", None)
+    if isinstance(name, str) and name:
+        return name.upper()
+    if isinstance(value, str) and value:
+        return value.upper()
+    return "USB"
 
 
 def supports_data_mode(radio: Any) -> bool:
@@ -268,9 +263,47 @@ def store_power_to_percent(power_value: Any) -> int:
     return max(0, min(100, round(normalized * 100)))
 
 
-def mode_profile(radio: Any) -> RadioProfile | None:
+def _profile_modes(radio: Any) -> tuple[str, ...]:
     profile = getattr(radio, "profile", None)
-    return profile if isinstance(profile, RadioProfile) else None
+    modes = getattr(profile, "modes", None)
+    if not isinstance(modes, (tuple, list)) or not modes:
+        return ("AM", "LSB", "USB", "CW", "FM")
+    names = []
+    for mode in modes:
+        base, _data = _canonical_native_mode(str(mode))
+        if isinstance(profile, RadioProfile):
+            projected = project_mode(profile, mode)
+            if projected in PROFILE_MODULATIONS:
+                base = projected
+        names.append(base.upper())
+    return tuple(names)
+
+
+async def native_modulation_target(radio: Any, store: StateStore, name: str) -> str:
+    """Resolve the plain mode write on receiver 0."""
+    if name not in PROFILE_MODULATIONS:
+        return name
+    profile = getattr(radio, "profile", None)
+    if not isinstance(profile, RadioProfile):
+        return name
+    targets = mode_targets(profile, name)
+    if not targets:
+        return name
+    preserve = targets
+    if name in targets:
+        preserve = tuple(native for native in targets if native in ("CW-U", "CW-L"))
+    if name == "CW" and len(targets) > 1 and preserve:
+        reader = getattr(radio, "get_mode", None)
+        if callable(reader):
+            current, _ = await reader()
+        else:
+            current = _store_first(store, _MODE_A_PATHS)
+        native = _mode_name(current)
+        if native not in preserve:
+            native = native.replace("_", "-")
+        if native in preserve:
+            return native
+    return targets[0]
 
 
 def _freq_ranges(radio: Any) -> tuple[tuple[int, int], ...]:
@@ -286,6 +319,69 @@ def _freq_ranges(radio: Any) -> tuple[tuple[int, int], ...]:
         except (AttributeError, TypeError, ValueError):
             continue
     return tuple(parsed)
+
+
+def _project_data(store: StateStore, *, channel_b: bool = False) -> int:
+    """Numeric DATA sub-mode of a channel (0 when unpublished)."""
+    data_paths = _DATA_B_PATHS if channel_b else _DATA_A_PATHS
+    data_value = _store_first(store, data_paths)
+    if data_value is None:
+        return 0
+    try:
+        return max(0, int(data_value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def tx_role_raw(store: StateStore, *, split: bool) -> tuple[str | None, int | None]:
+    """Raw TX-role tuple: native mode name and numeric DATA.
+
+    Channel B while split is on, else channel A, through the same
+    capability-correct candidate paths the display projection uses. Either
+    element is None when no candidate path published it (missing evidence);
+    the caller refuses key-down on missing evidence rather than projecting
+    a display default.
+    """
+    mode_paths = _MODE_B_PATHS if split else _MODE_A_PATHS
+    data_paths = _DATA_B_PATHS if split else _DATA_A_PATHS
+    raw_mode = _store_first(store, mode_paths)
+    raw_data = _store_first(store, data_paths)
+    mode_name: str | None = None
+    if raw_mode is not None:
+        try:
+            mode_name = _mode_name(raw_mode)
+        except Exception:
+            mode_name = None
+    data_num: int | None = None
+    if raw_data is not None:
+        try:
+            data_num = max(0, int(raw_data))
+        except (TypeError, ValueError):
+            data_num = None
+    return (mode_name, data_num)
+
+
+def tx_role_tci(store: StateStore, *, split: bool) -> tuple[str | None, int | None]:
+    """Strict TX-role tuple: TCI name and numeric DATA.
+
+    Same evidence as :func:`tx_role_raw`, canonicalized to the TCI
+    vocabulary. Either element is None when the evidence is missing or the
+    raw mode has no TCI name (e.g. RTTY): the admission check refuses
+    key-down on None rather than projecting a display default.
+    """
+    raw_mode, raw_data = tx_role_raw(store, split=split)
+    if raw_mode is None or raw_data is None:
+        return (None, None)
+    base, name_data = _canonical_native_mode(raw_mode)
+    data = max(0, int(raw_data))
+    data_on = bool(data) or name_data
+    if data_on and base == "LSB":
+        return ("DIGL", data)
+    if data_on and base == "USB":
+        return ("DIGU", data)
+    if not data_on and base in TCI_TO_CORE_MODE:
+        return (base, data)
+    return (None, None)
 
 
 def authority_keyed(authority: Any) -> bool:
@@ -313,52 +409,48 @@ def authority_keyed(authority: Any) -> bool:
         return bool(intent)
 
 
-def modulation_target(
-    radio: Any, name: str, *, current: object = None
-) -> tuple[str, bool] | None:
-    """Return the native mode and whether a separate DATA write is needed."""
-    entry = TCI_TO_CORE_MODE.get(name)
-    if entry is None or not callable(getattr(radio, "set_mode", None)):
-        return None
-    mode, data = entry
-    profile = mode_profile(radio)
-    if profile is not None and not profile.supports_command("set_mode"):
-        return None
-    if profile is None:
-        legacy = getattr(getattr(radio, "profile", None), "modes", None)
-        if not isinstance(legacy, (tuple, list)) or not legacy:
-            legacy = ("AM", "LSB", "USB", "CW", "FM")
-        if mode.name in legacy and (not data or supports_data_mode(radio)):
-            return mode.name, data
-        return None
-
-    native_current = native_mode_name(profile, current)
-    if (
-        name == "CW"
-        and native_current in ("CW-U", "CW-L")
-        and project_native_modulation(profile, native_current, 0) == name
-    ):
-        return native_current, False
-
-    preferred = resolve_mode(profile, mode.name, current=current)
-    candidates = (preferred, *profile.modes) if preferred else profile.modes
-    for native in candidates:
-        if project_native_modulation(profile, native, 0) == name:
-            return native, False
-    if data and supports_data_mode(radio):
-        for native in candidates:
-            if (
-                profile.data_mode_modes is None or native in profile.data_mode_modes
-            ) and project_native_modulation(profile, native, 1) == name:
-                return native, True
-    return None
-
-
 def announced_modulations(radio: Any) -> tuple[str, ...]:
-    """Advertise the same modes that the modulation write can resolve."""
-    return tuple(
-        name for name in CANONICAL_TCI_MODE_ORDER if modulation_target(radio, name)
+    """The TCI names this radio supports (profile modes plus DATA surface)."""
+    return modulations_list(
+        _profile_modes(radio), data_capable=supports_data_mode(radio)
     )
+
+
+def _project_modulation(
+    store: StateStore,
+    fallback: str,
+    *,
+    channel_b: bool = False,
+    profile: RadioProfile | None = None,
+) -> str:
+    """Project a channel's TCI modulation name (spec 5.6).
+
+    The native observed name is canonicalized first (Yaesu ``DATA-U`` and
+    ``CW-U``-style aliases map without model branches), and the numeric
+    DATA sub-mode ORs with DATA encoded in the name: a successful DIGU
+    write reads back as DIGU even when the name already says so.
+    """
+    mode_paths = _MODE_B_PATHS if channel_b else _MODE_A_PATHS
+    mode_value = _store_first(store, mode_paths)
+    if mode_value is None:
+        return fallback
+    stored_data = _project_data(store, channel_b=channel_b)
+    base, name_data = _canonical_native_mode(_mode_name(mode_value))
+    data_on = bool(stored_data) or name_data
+    if data_on and base == "LSB":
+        return "DIGL"
+    if data_on and base == "USB":
+        return "DIGU"
+    if not data_on and profile is not None:
+        projected = project_mode(profile, _mode_name(mode_value))
+        if projected in PROFILE_MODULATIONS:
+            return projected
+    if not data_on and base in TCI_TO_CORE_MODE:
+        return base
+    # A Core mode with no TCI name, or DATA on a non-sideband mode
+    # (spec 5.6): keep the last announced value.
+    logger.debug("tci: unmapped mode %s data=%s; keeping %s", base, data_on, fallback)
+    return fallback
 
 
 async def project_state(
@@ -385,6 +477,7 @@ async def project_state(
         freq_a = 0
 
     freq_b = _store_first(store, _FREQ_B_PATHS)
+    relative_b = None
     if freq_b is None:
         read_relative = getattr(radio, "read_relative_vfo", None)
         if callable(read_relative):
@@ -401,16 +494,38 @@ async def project_state(
     except (TypeError, ValueError):
         freq_b = freq_a
 
-    profile = mode_profile(radio)
-    mode, data = observed_mode(store)
-    modulation = project_native_modulation(profile, mode, data) or fallback_modulation
+    modulation = _project_modulation(store, fallback_modulation)
+    data_a = _project_data(store)
+    if relative_b is not None and _store_first(store, _MODE_B_PATHS) is None:
+        # No published B mode: complete the tuple from the relative-VFO
+        # readback instead of defaulting to A's modulation with DATA zero
+        # (single-receiver profiles would otherwise refuse split DIGU keys
+        # while accepting plain USB after a B change).
+        try:
+            base, name_data = _canonical_native_mode(_mode_name(relative_b.mode))
+            stored_b = _store_first(store, _DATA_B_PATHS)
+            data_b = stored_b if stored_b is not None else relative_b.data_mode
+            try:
+                data_b = max(0, int(data_b))
+            except (TypeError, ValueError):
+                data_b = 0
+            if (bool(data_b) or name_data) and base == "LSB":
+                modulation_b = "DIGL"
+            elif (bool(data_b) or name_data) and base == "USB":
+                modulation_b = "DIGU"
+            else:
+                modulation_b = base if base in TCI_TO_CORE_MODE else modulation
+        except Exception:
+            modulation_b = _project_modulation(store, modulation, channel_b=True)
+            data_b = _project_data(store, channel_b=True)
+    else:
+        modulation_b = _project_modulation(store, modulation, channel_b=True)
+        data_b = _project_data(store, channel_b=True)
 
     split = _store_value(store, _SPLIT_PATH)
     if split is None:
         get_split = getattr(radio, "get_split", None)
-        if callable(get_split) and (
-            profile is None or profile.supports_command("get_split")
-        ):
+        if callable(get_split):
             try:
                 split = bool(await get_split())
             except Exception:
@@ -482,6 +597,9 @@ async def project_state(
         freq_a=freq_a,
         freq_b=freq_b,
         modulation=modulation,
+        data_a=data_a,
+        modulation_b=modulation_b,
+        data_b=data_b,
         split=bool(split),
         rit_freq=rit_freq,
         rit_on=bool(rit_on),
@@ -537,6 +655,7 @@ class TciNotifier:
         self._authority = managed_tx_authority
         self._baseline = store.snapshot()
         self._modulation = "USB"
+        self._display_modulation: str | None = None
         self._last_sent: dict[str, str] = {}
 
     @property
@@ -549,10 +668,26 @@ class TciNotifier:
         """Last announced TCI modulation (unmapped modes keep it, 5.6)."""
         return self._modulation
 
-    def note_modulation(self, modulation: str) -> None:
+    def note_modulation(self, modulation: str, *, written: bool = False) -> None:
         """Retain the last announced modulation through the shared path."""
         if modulation:
             self._modulation = modulation
+            if written:
+                self._display_modulation = None
+
+    def modulation_line(self) -> str:
+        """Render the client modulation using its last displayed value as fallback."""
+        profile = getattr(self._radio, "profile", None)
+        modulation = _project_modulation(
+            self._store,
+            self._display_modulation or self._modulation,
+            profile=profile if isinstance(profile, RadioProfile) else None,
+        )
+        # Keep the display fallback out of the legacy split/TX projection.
+        self._display_modulation = (
+            modulation if modulation != self._modulation else None
+        )
+        return f"modulation:0,{modulation};"
 
     def identity_lines(self) -> list[str]:
         """Init-burst identity block, without side effects (spec 5.4)."""
@@ -582,7 +717,7 @@ class TciNotifier:
             f"if:0,1,{state.freq_b - state.freq_a};",
             f"vfo:0,0,{state.freq_a};",
             f"vfo:0,1,{state.freq_b};",
-            f"modulation:0,{state.modulation};",
+            self.modulation_line(),
             f"trx:0,{_bool(state.ptt)};",
             "tune:0,false;",
             f"drive:0,{state.drive};",

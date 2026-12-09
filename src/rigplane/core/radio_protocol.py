@@ -1780,29 +1780,6 @@ class RelativeVfoFrequencyWritable(Protocol):
 
 
 @runtime_checkable
-class ConfirmedModeWritable(Protocol):
-    """Radio can acknowledge a mode write explicitly."""
-
-    async def set_mode_confirmed(
-        self, mode: str, filter_width: int | None = None, receiver: int = 0
-    ) -> None: ...
-
-
-async def write_mode(
-    radio: Radio, mode: str, filter_width: int | None = None, *, receiver: int = 0
-) -> None:
-    setter = (
-        radio.set_mode_confirmed
-        if isinstance(radio, ConfirmedModeWritable)
-        else radio.set_mode
-    )
-    if receiver == 0:
-        await setter(mode, filter_width=filter_width)
-    else:
-        await setter(mode, filter_width=filter_width, receiver=receiver)
-
-
-@runtime_checkable
 class RelativeVfoModeWritable(Protocol):
     """Radio can write and read back a Selected/Unselected VFO mode tuple."""
 
