@@ -1745,6 +1745,13 @@ class _TxSessionClient:
         ):
             pass
 
+    async def stop_heartbeat(self) -> None:
+        """End the background beat; the lease then runs out TTL_MS after the last renewal."""
+        if self._heartbeat is not None:
+            self._heartbeat.cancel()
+            await asyncio.gather(self._heartbeat, return_exceptions=True)
+            self._heartbeat = None
+
     async def renew(self) -> None:
         """Renew the lease once and wait for the answer, best effort.
 
@@ -1752,10 +1759,7 @@ class _TxSessionClient:
         its full TTL_MS from the moment the server processed this beat; a
         session that is gone or whose link is dead is left alone.
         """
-        if self._heartbeat is not None:
-            self._heartbeat.cancel()
-            await asyncio.gather(self._heartbeat, return_exceptions=True)
-            self._heartbeat = None
+        await self.stop_heartbeat()
         if self._ws is None or self._ws.closed:
             return
         with contextlib.suppress(Exception):
@@ -1763,10 +1767,7 @@ class _TxSessionClient:
 
     async def close(self) -> None:
         """Drop the link; closing the HTTP session sends no WebSocket close."""
-        if self._heartbeat is not None:
-            self._heartbeat.cancel()
-            await asyncio.gather(self._heartbeat, return_exceptions=True)
-            self._heartbeat = None
+        await self.stop_heartbeat()
         await self.stop_reader()
         if self._http is not None:
             with contextlib.suppress(Exception):
@@ -2153,6 +2154,12 @@ class SoakDriver:
         for client in clients:
             await client.open()
         writes_before = self._ptt_on_writes()
+        # Both leases beat while the pair waits: the wait can outlast a lease
+        # (the release debt of a slow readback runs to about 10 s, TTL_MS is
+        # 6 s), and a session that expired would turn a cleared release into a
+        # violation. The holder's beat ends below, where its story starts.
+        for client in clients:
+            client.start_heartbeat()
         # A cycle can open while the previous transmission's release is
         # still being confirmed (a slow TX readback keeps the release debt
         # past the unkey): both keys are then refused with
@@ -2175,12 +2182,13 @@ class SoakDriver:
             return
         holder = clients[outcomes.index(True)]
         other = clients[outcomes.index(True) ^ 1]
+        # The other session keeps renewing its lease (started above) while the
+        # holder's story unfolds; the holder's lease runs out on its own where
+        # the mode leaves it silent.
+        await holder.stop_heartbeat()
         if mode == "half_open":
             await holder.stop_reader()
         self._tx_keyed = True
-        # The other session renews its lease while the holder's story unfolds;
-        # the holder's lease runs out on its own where the mode leaves it silent.
-        other.start_heartbeat()
         if not await self._wait_ptt(True, 5.0):
             problems.append("the radio was never keyed")
         if self._ptt_on_writes() - writes_before != 1:
