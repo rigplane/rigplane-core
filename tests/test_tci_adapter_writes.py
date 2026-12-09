@@ -56,8 +56,6 @@ async def test_shipped_profile_modulations(rig):
         store = _loaded_store()
         fake = StubIcomRadio(profile=profile, observe_store=store)
         fake.supports_command = radio.supports_command
-        if not profile.supports_command("get_split"):
-            fake.fail_on.add("get_split")
         handler = make_handler(radio=fake, store=store)
         for name in expected:
             reply = (f"modulation:0,{name};",)
@@ -65,9 +63,7 @@ async def test_shipped_profile_modulations(rig):
                 await handler.on_command("modulation", ("0", name))
             ).to_others == reply
             assert (await handler.on_command("modulation", ("0",))).to_sender == reply
-        assert bool(fake.b_mode_writes) == radio.supports_command(
-            "write_relative_vfo_mode"
-        )
+        assert not fake.b_mode_writes
 
 
 def _loaded_store(*, data_mode: int | None = 0):  # type: ignore[no-untyped-def]
@@ -86,16 +82,16 @@ def _loaded_store(*, data_mode: int | None = 0):  # type: ignore[no-untyped-def]
 
 
 @pytest.mark.parametrize(
-    ("rig", "initial", "initial_modulation", "native", "split_code"),
+    ("rig", "initial", "initial_modulation", "native"),
     [
-        ("ftx1", "USB", "USB", "CW-U", 3),
-        ("ftx1", "CW-L", "CW", "CW-L", 7),
-        ("ic705", "CW-R", "CW", "CW", 3),
-        ("ic7610", "USB", "USB", "CW", 3),
+        ("ftx1", "USB", "USB", "CW-U"),
+        ("ftx1", "CW-L", "CW", "CW-L"),
+        ("ic705", "CW-R", "CW", "CW"),
+        ("ic7610", "USB", "USB", "CW"),
     ],
 )
 async def test_profile_cw_modulation_prefers_native_name_or_keeps_family_sideband(
-    rig, initial, initial_modulation, native, split_code
+    rig, initial, initial_modulation, native
 ):
     profile = load_rig(RIGS / f"{rig}.toml").to_profile()
     store = _loaded_store()
@@ -117,9 +113,7 @@ async def test_profile_cw_modulation_prefers_native_name_or_keeps_family_sideban
     assert (await handler.on_command("modulation", ("0",))).to_sender == (
         "modulation:0,CW;",
     )
-    assert radio.b_mode_writes[-1]["mode"] == split_code
-    await handler.on_command("split_enable", ("0", "true"))
-    assert radio.b_mode_writes[-1]["mode"] == split_code
+    assert not radio.b_mode_writes
 
 
 def _yaesu_radio_and_peer(profile):
@@ -127,18 +121,13 @@ def _yaesu_radio_and_peer(profile):
     radio._transport._connected = True
     peer = FtxSplitPeer()
 
-    async def query(frame, **kwargs):
-        if frame == "FT;":
-            return "FT0"
-        return await peer.query(frame, **kwargs)
-
-    radio._transport.query = AsyncMock(side_effect=query)
+    radio._transport.query = AsyncMock(side_effect=peer.query)
     radio._transport.write = AsyncMock(side_effect=peer.write)
     return radio, peer
 
 
 @pytest.mark.parametrize("rig", ["ftx1", "ft991a"])
-async def test_yaesu_modulation_native_wire_and_split(rig, caplog):
+async def test_yaesu_modulation_native_wire(rig):
     radio, peer = _yaesu_radio_and_peer(load_rig(RIGS / f"{rig}.toml"))
     store = _loaded_store(data_mode=None)
     handler = make_handler(radio=radio, store=store)
@@ -157,61 +146,22 @@ async def test_yaesu_modulation_native_wire_and_split(rig, caplog):
             f"modulation:0,{name};",
         )
         assert peer.modes[0] == codes[name]
-        if rig == "ftx1":
-            assert peer.modes[1] == codes[name]
-    if rig == "ftx1":
-        peer.modes[0] = "7"
-        observe(store, FieldPath.active("main", "freq_mode", "mode"), "CW-L")
-        assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
-            "modulation:0,CW;",
-        )
-        assert peer.modes == {0: "7", 1: "7"}
-        assert await handler._check_tx_tuple()
-        assert (await handler.on_command("split_enable", ("0", "true"))).to_others == (
-            "split_enable:0,true;",
-        )
-        assert peer.writes[-2:] == ["MD17;", "ST1;"]
-        observe(store, FieldPath.active("sub", "freq_mode", "mode"), "CW-L")
-        observe(store, FieldPath.global_("tx_state", "split"), True)
-        assert await handler._check_tx_tuple()
-        observe(store, FieldPath.active("sub", "freq_mode", "mode"), "CW-U")
-        assert not await handler._check_tx_tuple()
-    else:
-        outcome = await handler.on_command("split_enable", ("0", "true"))
-        assert outcome.to_sender == ("split_enable:0,false;",)
-        assert outcome.to_others == ()
-        assert "cannot synchronize the split TX mode" in caplog.text
-        assert all(frame.startswith("MD0") for frame in peer.writes)
+        assert peer.modes[1] == "1"
+    assert all(frame.startswith("MD0") for frame in peer.writes)
 
 
-async def test_split_modulation_restores_rx_and_tx_after_cat_refusal(caplog):
-    radio, peer = _yaesu_radio_and_peer(load_rig(RIGS / "ftx1.toml"))
-    peer.modes = {0: "2", 1: "2"}
-    peer.split = True
-    peer.reject = "MD13;"
-    store = _loaded_store(data_mode=None)
-    observe(store, FieldPath.global_("tx_state", "split"), True)
-
-    async def write(frame, **kwargs):
-        await peer.write(frame, **kwargs)
-        if frame == "MD03;":
-            observe(store, FieldPath.active("main", "freq_mode", "mode"), "CW-U")
-
-    radio._transport.write = AsyncMock(side_effect=write)
-    handler = make_handler(radio=radio, store=store)
-
-    outcome = await handler.on_command("modulation", ("0", "CW"))
-
-    assert outcome.to_sender == ("modulation:0,USB;",)
-    assert outcome.to_others == ()
-    assert peer.modes == {0: "2", 1: "2"}
-    assert peer.split
-    assert peer.writes == ["MD03;", "MD13;", "MD12;", "MD02;"]
-    assert "modulation 'CW' refused" in caplog.text
-
-
-@pytest.mark.parametrize("metadata", ["entries", "family"])
-async def test_profile_cw_modulation_round_trips_with_one_metadata_source(metadata):
+@pytest.mark.parametrize(
+    ("metadata", "initial_code", "expected_code"),
+    [
+        pytest.param("entries", "2", "3", id="entries"),
+        pytest.param("family", "2", "3", id="family"),
+        pytest.param("entries", "7", "7", id="entries-cw-l"),
+        pytest.param("family", "7", "7", id="family-cw-l"),
+    ],
+)
+async def test_profile_cw_modulation_round_trips_with_one_metadata_source(
+    metadata, initial_code, expected_code
+):
     rig = load_rig(RIGS / "ftx1.toml")
     rig = replace(
         rig,
@@ -225,6 +175,7 @@ async def test_profile_cw_modulation_round_trips_with_one_metadata_source(metada
         ),
     )
     radio, peer = _yaesu_radio_and_peer(rig)
+    peer.modes[0] = initial_code
     store = _loaded_store(data_mode=None)
     handler = make_handler(radio=radio, store=store)
 
@@ -232,28 +183,25 @@ async def test_profile_cw_modulation_round_trips_with_one_metadata_source(metada
     assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
         "modulation:0,CW;",
     )
-    assert peer.modes == {0: "3", 1: "3"}
+    assert peer.modes == {0: expected_code, 1: "1"}
+    assert peer.writes == [f"MD0{expected_code};"]
 
     # Use a fresh session so a previous write's cached answer can't mask a failure.
-    handler = make_handler(radio=radio, store=store)
-    for native in ("CW-U", "CW-L"):
-        observe(store, FieldPath.active("main", "freq_mode", "mode"), native)
+    for code in ("3", "7"):
+        handler = make_handler(radio=radio, store=store)
+        peer.modes[0] = code
         assert (await handler.on_command("modulation", ("0",))).to_sender == (
             "modulation:0,CW;",
         )
-    peer.modes[0] = "7"
-    assert (await handler.on_command("split_enable", ("0", "true"))).to_others == (
-        "split_enable:0,true;",
-    )
-    assert peer.modes == {0: "7", 1: "7"}
 
 
 @pytest.mark.parametrize(("native", "modulation"), [("FM-N", "FM"), ("AM-N", "AM")])
 async def test_yaesu_narrow_mode_projects_front_panel_change(native, modulation):
-    radio, _ = _yaesu_radio_and_peer(load_rig(RIGS / "ftx1.toml"))
+    rig = load_rig(RIGS / "ftx1.toml")
+    radio, peer = _yaesu_radio_and_peer(rig)
     store = _loaded_store(data_mode=None)
     handler = make_handler(radio=radio, store=store)
-    observe(store, FieldPath.active("main", "freq_mode", "mode"), native)
+    peer.modes[0] = rig.mode_codes[rig.modes.index(native)]
 
     assert (await handler.on_command("modulation", ("0",))).to_sender == (
         f"modulation:0,{modulation};",
@@ -275,12 +223,18 @@ async def test_plain_modulation_clears_retained_data(rig, mode):
 
 
 async def test_failed_modulation_logs_reason_and_only_replies_to_requester(caplog):
-    radio = StubIcomRadio(fail_on={"set_mode"})
+    radio, peer = _yaesu_radio_and_peer(load_rig(RIGS / "ftx1.toml"))
+    peer.modes[0] = "1"
+    peer.reject = "MD03;"
     handler = make_handler(radio=radio, store=_loaded_store())
     result = await handler.on_command("modulation", ("0", "CW"))
-    assert result.to_sender == ("modulation:0,USB;",)
+    assert result.to_sender == ("modulation:0,LSB;",)
     assert result.to_others == ()
-    assert "stub refuses set_mode" in caplog.text
+    assert "modulation 'CW' refused: ?;" in caplog.text
+    assert peer.writes == ["MD03;"]
+    assert (await handler.on_command("modulation", ("0",))).to_sender == (
+        "modulation:0,LSB;",
+    )
 
 
 @pytest.fixture()
@@ -322,7 +276,7 @@ async def test_vfo_a_set_round_trip() -> None:
 
 
 async def test_vfo_b_set_survives_split_toggle() -> None:
-    radio = StubIcomRadio()
+    radio = StubIcomRadio(mode_b="LSB", data_b=1)
     store = _loaded_store()
     handler = make_handler(radio=radio, store=store)
     assert (await handler.on_command("vfo", ("0", "1", "14076000"))).to_sender == (
@@ -341,6 +295,7 @@ async def test_vfo_b_set_survives_split_toggle() -> None:
     assert (await handler.on_command("vfo", ("0", "1"))).to_sender == (
         "vfo:0,1,14076000;",
     )
+    assert (radio.mode_b, radio.data_b) == ("LSB", 1)
 
 
 async def test_vfo_b_without_surface_echoes_current() -> None:
@@ -372,7 +327,10 @@ async def test_modulation_set_digu_applies_policy_numeric() -> None:
     assert radio.mod_inputs.get(2) == 5
 
 
-async def test_modulation_set_digu_programs_and_checks_lan_data1() -> None:
+@pytest.mark.parametrize("input_accepted", [True, False])
+async def test_modulation_set_digu_programs_and_checks_lan_data1(
+    input_accepted, monkeypatch, caplog
+) -> None:
     profile = load_rig(RIGS / "ic7300mk2.toml").to_profile()
     store = _loaded_store()
     radio = StubIcomRadio(
@@ -381,16 +339,20 @@ async def test_modulation_set_digu_programs_and_checks_lan_data1() -> None:
     runtime = IcomRadio("offline", profile=profile)
     radio.supports_command = runtime.supports_command
     handler = make_handler(radio=radio, store=store)
+    if not input_accepted:
+        monkeypatch.setattr(radio, "set_data1_mod_input", AsyncMock())
 
-    assert (await handler.on_command("modulation", ("0", "DIGU"))).to_others == (
-        "modulation:0,DIGU;",
-    )
-    assert radio.data_a == radio.data_b == 1
-    assert radio.b_mode_writes[-1]["data"] is True
-    assert radio.mod_inputs[1] == 5
-    assert await handler._check_tx_tuple()
-    radio.mod_inputs[1] = 0
-    assert not await handler._check_tx_tuple()
+    result = await handler.on_command("modulation", ("0", "DIGU"))
+    assert result.to_sender == ("modulation:0,DIGU;",)
+    assert radio.data_a == 1
+    assert radio.data_b == 0
+    assert not radio.b_mode_writes
+    if input_accepted:
+        assert result.to_others == ("modulation:0,DIGU;",)
+        assert radio.mod_inputs[1] == 5
+    else:
+        assert result.to_others == ()
+        assert "DATA1 MOD input readback is 0, expected 5" in caplog.text
 
 
 async def test_modulation_digu_without_data_surface_degrades() -> None:
@@ -420,29 +382,18 @@ async def test_modulation_outside_list_degrades_to_read() -> None:
     )
 
 
-async def test_modulation_set_syncs_b_while_split_on() -> None:
-    radio = StubIcomRadio(split=True)
-    store = build_store(
-        {
-            FieldPath.active("main", "freq_mode", "freq_hz"): 14_074_000,
-            FieldPath.active("main", "freq_mode", "mode"): "USB",
-            FieldPath.active("main", "freq_mode", "data_mode"): 0,
-            FieldPath.global_("tx_state", "split"): True,
-        }
-    )
+async def test_modulation_targets_only_main_while_split_on() -> None:
+    radio = StubIcomRadio(split=True, mode_b="LSB", data_b=2)
+    store = _loaded_store()
+    observe(store, FieldPath.global_("tx_state", "split"), True)
     handler = make_handler(radio=radio, store=store)
-    await handler.on_command("modulation", ("0", "CW"))
-    assert radio.b_mode_writes, "B must track A while split is on"
-    last = radio.b_mode_writes[-1]
-    assert last["mode"] == 0x03
-    assert last["selected"] is False
 
-
-async def test_split_enable_on_syncs_b_mode() -> None:
-    radio = StubIcomRadio()
-    handler = make_handler(radio=radio, store=_loaded_store())
-    await handler.on_command("split_enable", ("0", "true"))
-    assert radio.b_mode_writes, "enabling split syncs B to A"
+    assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
+        "modulation:0,CW;",
+    )
+    assert radio.mode_a == "CW"
+    assert (radio.mode_b, radio.data_b) == ("LSB", 2)
+    assert not radio.b_mode_writes
 
 
 async def test_split_without_capability_echoes_false() -> None:

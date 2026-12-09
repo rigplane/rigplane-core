@@ -426,8 +426,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
         """Return support derived from this radio's profile and call graph."""
-        if command == "write_relative_vfo_mode":
-            return receiver is None and self._supports_relative_vfo_mode()
         supported = supports_callable(
             self._profile, command, transport=control_transport_of(self)
         )

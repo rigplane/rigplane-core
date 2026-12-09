@@ -37,19 +37,19 @@ __all__ = [
     "announced_modulations",
     "authority_keyed",
     "drive_percent",
+    "observed_mode",
     "project_native_modulation",
     "project_state",
     "store_power_to_percent",
     "supports_data_mode",
     "tx_role_raw",
-    "tx_role_tci",
 ]
 
 #: Candidate store paths the burst and notifications project, in lookup
 #: order. Production publishes two vocabularies: the Yaesu acquisition
 #: path uses ``active("main"/"sub")``, the Icom CI-V path uses numeric
 #: receiver ids (``active("0"/"1")``), and the single-receiver /
-#: ``main_unselected`` topologies publish the unselected TX tuple under
+#: ``main_unselected`` topologies publish the unselected tuple under
 #: ``unselected("0", ...)`` (``runtime/_civ_rx.py``). The projection tries
 #: each candidate in order (mirroring the rigctld seat's alias handling),
 #: so one layer serves every backend with no model branches.
@@ -113,9 +113,6 @@ class AdapterState:
     freq_a: int
     freq_b: int
     modulation: str
-    data_a: int
-    modulation_b: str
-    data_b: int
     split: bool
     rit_freq: int
     rit_on: bool
@@ -141,6 +138,40 @@ def _store_first(store: StateStore, paths: tuple[FieldPath, ...]) -> Any:
         except KeyError:
             continue
     return None
+
+
+def observed_mode(store: StateStore) -> tuple[object, int]:
+    """Return the addressed receiver's last published mode and DATA flag."""
+    mode = _store_first(store, _MODE_A_PATHS)
+    data = _store_first(store, _DATA_A_PATHS)
+    try:
+        return mode, max(0, int(data)) if data is not None else 0
+    except (TypeError, ValueError):
+        return mode, 0
+
+
+def tx_role_raw(
+    store: StateStore, *, split: bool, profile: RadioProfile | None
+) -> tuple[str | None, int | None]:
+    """Read the native TX mode and numeric DATA from the active TX VFO."""
+    mode_paths = _MODE_B_PATHS if split else _MODE_A_PATHS
+    data_paths = _DATA_B_PATHS if split else _DATA_A_PATHS
+    mode = native_mode_name(profile, _store_first(store, mode_paths))
+    raw_data = _store_first(store, data_paths)
+    try:
+        data = max(0, int(raw_data)) if raw_data is not None else None
+    except (TypeError, ValueError):
+        data = None
+    if profile is not None and mode is not None:
+        entry = profile.mode_entries.get(mode)
+        if entry is not None and entry.data_partner is not None:
+            data = 1
+        elif raw_data is None and not (
+            profile.supports_command("get_data_mode")
+            or profile.supports_command("set_data_mode")
+        ):
+            data = 0
+    return mode, data
 
 
 def project_native_modulation(
@@ -257,62 +288,6 @@ def _freq_ranges(radio: Any) -> tuple[tuple[int, int], ...]:
     return tuple(parsed)
 
 
-def _project_data(store: StateStore, *, channel_b: bool = False) -> int:
-    """Numeric DATA sub-mode of a channel (0 when unpublished)."""
-    data_paths = _DATA_B_PATHS if channel_b else _DATA_A_PATHS
-    data_value = _store_first(store, data_paths)
-    if data_value is None:
-        return 0
-    try:
-        return max(0, int(data_value))
-    except (TypeError, ValueError):
-        return 0
-
-
-def tx_role_raw(
-    store: StateStore, *, split: bool, profile: RadioProfile | None = None
-) -> tuple[str | None, int | None]:
-    """Raw TX-role tuple: native mode name and numeric DATA.
-
-    Channel B while split is on, else channel A, through the same
-    capability-correct candidate paths the display projection uses. Either
-    element is None when evidence is missing. Profiles with DATA encoded in
-    their native mode can supply the DATA state from the mode observation.
-    """
-    mode_paths = _MODE_B_PATHS if split else _MODE_A_PATHS
-    data_paths = _DATA_B_PATHS if split else _DATA_A_PATHS
-    mode_name = native_mode_name(None, _store_first(store, mode_paths))
-    raw_data = _store_first(store, data_paths)
-    data_num: int | None = None
-    if raw_data is not None:
-        try:
-            data_num = max(0, int(raw_data))
-        except (TypeError, ValueError):
-            data_num = None
-    native = native_mode_name(profile, mode_name)
-    if profile is not None and native is not None:
-        entry = profile.mode_entries.get(native)
-        if entry is not None and entry.data_partner is not None:
-            data_num = 1
-        elif raw_data is None and not (
-            profile.supports_command("get_data_mode")
-            or profile.supports_command("set_data_mode")
-        ):
-            data_num = 0
-    return (native or mode_name, data_num)
-
-
-def tx_role_tci(
-    store: StateStore, *, split: bool, profile: RadioProfile | None = None
-) -> tuple[str | None, int | None]:
-    """Project the TX mode without a display fallback for missing evidence."""
-    mode, data = tx_role_raw(store, split=split, profile=profile)
-    if mode is None or data is None:
-        return (None, None)
-    name = project_native_modulation(profile, mode, data)
-    return (name, data) if name is not None else (None, None)
-
-
 def authority_keyed(authority: Any) -> bool:
     """Whether the managed authority currently holds TX (any non-RX kind).
 
@@ -357,6 +332,14 @@ def modulation_target(
             return mode.name, data
         return None
 
+    native_current = native_mode_name(profile, current)
+    if (
+        name == "CW"
+        and native_current in ("CW-U", "CW-L")
+        and project_native_modulation(profile, native_current, 0) == name
+    ):
+        return native_current, False
+
     preferred = resolve_mode(profile, mode.name, current=current)
     candidates = (preferred, *profile.modes) if preferred else profile.modes
     for native in candidates:
@@ -376,17 +359,6 @@ def announced_modulations(radio: Any) -> tuple[str, ...]:
     return tuple(
         name for name in CANONICAL_TCI_MODE_ORDER if modulation_target(radio, name)
     )
-
-
-def _project_modulation(
-    profile: RadioProfile | None,
-    store: StateStore,
-    fallback: str,
-    *,
-    channel_b: bool = False,
-) -> str:
-    mode, data = tx_role_raw(store, split=channel_b, profile=profile)
-    return project_native_modulation(profile, mode, data or 0) or fallback
 
 
 async def project_state(
@@ -413,7 +385,6 @@ async def project_state(
         freq_a = 0
 
     freq_b = _store_first(store, _FREQ_B_PATHS)
-    relative_b = None
     if freq_b is None:
         read_relative = getattr(radio, "read_relative_vfo", None)
         if callable(read_relative):
@@ -431,32 +402,8 @@ async def project_state(
         freq_b = freq_a
 
     profile = mode_profile(radio)
-    modulation = _project_modulation(profile, store, fallback_modulation)
-    data_a = _project_data(store)
-    if relative_b is not None and _store_first(store, _MODE_B_PATHS) is None:
-        # No published B mode: complete the tuple from the relative-VFO
-        # readback instead of defaulting to A's modulation with DATA zero
-        # (single-receiver profiles would otherwise refuse split DIGU keys
-        # while accepting plain USB after a B change).
-        try:
-            stored_b = _store_first(store, _DATA_B_PATHS)
-            data_b = stored_b if stored_b is not None else relative_b.data_mode
-            try:
-                data_b = max(0, int(data_b))
-            except (TypeError, ValueError):
-                data_b = 0
-            modulation_b = (
-                project_native_modulation(profile, relative_b.mode, data_b)
-                or modulation
-            )
-        except Exception:
-            modulation_b = _project_modulation(
-                profile, store, modulation, channel_b=True
-            )
-            data_b = _project_data(store, channel_b=True)
-    else:
-        modulation_b = _project_modulation(profile, store, modulation, channel_b=True)
-        data_b = _project_data(store, channel_b=True)
+    mode, data = observed_mode(store)
+    modulation = project_native_modulation(profile, mode, data) or fallback_modulation
 
     split = _store_value(store, _SPLIT_PATH)
     if split is None:
@@ -535,9 +482,6 @@ async def project_state(
         freq_a=freq_a,
         freq_b=freq_b,
         modulation=modulation,
-        data_a=data_a,
-        modulation_b=modulation_b,
-        data_b=data_b,
         split=bool(split),
         rit_freq=rit_freq,
         rit_on=bool(rit_on),

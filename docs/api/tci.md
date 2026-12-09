@@ -61,8 +61,8 @@ only. A refused PTT is `trx:0,false;` to the requester only.
 | TCI command | Behaviour |
 |---|---|
 | `vfo:0,0` / `vfo:0,1` | Channel 0 sets the frequency; channel 1 (VFO B) sets it through the relative-VFO surface and stays readable with split off |
-| `modulation:0,<name>` | `modulations_list` comes from the active profile. `CW` selects native `CW` when declared and falls back to the profile's CW family otherwise. `DIGL` and `DIGU` select the profile's lower or upper sideband DATA mode. On refusal, the requester receives the current modulation and the server logs the reason at warning level. TCI has no error frame. |
-| `split_enable:0,<bool>` | Enabling split requires a profile that can synchronize the TX mode with RX. Disabling split preserves the channel 1 frequency. |
+| `modulation:0,<name>` | Sets the addressed receiver. `CW` keeps a current `CW-U` or `CW-L` and otherwise selects a CW mode from the active profile. `DIGL` and `DIGU` select the lower or upper sideband DATA mode. On refusal, the requester receives the readback and the server records the radio's reason in the support bundle logs. |
+| `split_enable:0,<bool>` | Sets split on radios that support it. |
 | `trx:0,<bool>` | PTT through the managed authority only (see below); `trx:0,true,<anything>` is refused — no source is keyed until the audio phase |
 | `drive:0,<0..100>` | Power level through `resolve_power_level_target`; reply and notification always carry `0,<power>` |
 | `rit_enable`, `xit_enable`, `rit_offset`, `xit_offset` | Capability-gated; RIT and XIT offsets are one value |
@@ -74,10 +74,6 @@ only. A refused PTT is `trx:0,false;` to the requester only.
 | `tune` | Not honoured: always `tune:0,false;`. `tune_drive` reads as `drive` and ignores sets |
 | `vfo_limits`, `modulations_list`, `trx_count`, `channels_count`, `device`, `protocol`, `receive_only`, `cw_keyer_speed`, `cw_macros_speed` | Reads / init-only |
 | Everything else | Ignored without a reply, logged once per connection with the name only |
-
-`modulation` also keeps channel B's mode tuple equal to channel A's
-while split is on, through `write_relative_vfo_mode` with the numeric
-DATA sub-mode.
 
 ## TX safety
 
@@ -95,11 +91,9 @@ key is refused.
 
 A key is refused, with no radio write, when the composite is absent,
 the controller mode is `remote`, another owner holds PTT, the radio
-transmits with no owner, an explicit source names any input, no
-modulation was programmed through this server, or the observed TX tuple
-(read back at key-down: mode, numeric DATA sub-mode, MOD input) differs
-from the programmed one. The authority's TOT configuration bounds every
-over; with TOT disabled an over holds until unkey.
+transmits with no owner, or an explicit source names any input.
+The authority's TOT configuration bounds each transmission. With TOT
+disabled, transmission continues until unkey.
 
 ## Known limitations
 
