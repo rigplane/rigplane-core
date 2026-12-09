@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 import importlib.util
 import json
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,7 @@ from rigplane.backends import _icom_serial_base
 from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.core import civ as civ_module
 from rigplane.runtime import _civ_rx
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, _real_poll_delay
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial import civ_serial as civ_serial_module
 from rigplane_testkit.serial import recorder as recorder_module
@@ -132,45 +131,14 @@ async def _pump_clock(clock: VirtualClock) -> None:
     each settle.
 
     MOR-5534: each step also costs its size in real time. A free-running
-    pump advances virtual time as fast as the loop settles, so on a loaded
-    host virtual seconds pass in tens of real milliseconds and a 2 s answer
-    window lapses before the real reply bytes arrive (the failure's log
-    showed the 115200 probe's reply arriving only during the 19200 sweep,
-    and recorder stamps seconds apart for back-to-back exchanges). Pacing
-    pins the virtual rate to at most the real rate, so the windows behave
-    like real-clock windows again. The pace wait runs on a pool thread: on
-    this virtual loop ``asyncio.sleep`` is itself a virtual timer and would
-    never wake without the very elapse it is pacing.
+    pump moves virtual time as fast as the loop settles, so on a loaded host
+    virtual seconds pass in tens of real milliseconds and a 2 s answer window
+    lapses before the real reply bytes arrive. Pacing keeps virtual time no
+    faster than real time, and the loop keeps serving I/O while it waits.
     """
-    loop = asyncio.get_running_loop()
     while True:
         await clock.elapse(0.05)
-        await loop.run_in_executor(
-            None, time.sleep, 0.05
-        )  # real-time: pin the virtual rate to real time
-
-
-def _fake_heard_tail(fake: CivSerialFake) -> str:
-    """The last frames the fake heard, with the baud each arrived at."""
-    try:
-        heard = ",".join(f"{frame.command:#04x}" for frame in fake.commands[-8:])
-        bauds = ",".join(str(b) for b in fake.frame_bauds[-8:])
-    except Exception as exc:  # noqa: BLE001 — diagnostics must not mask
-        return f"<unreadable: {exc!r}>"
-    return f"[{heard or 'nothing'}] at bauds [{bauds or 'none'}]"
-
-
-def _bridge_tail(out_dir: Path, rows: int = 6) -> str:
-    """The last JSONL rows the recorder pumped (empty when it wrote none)."""
-    try:
-        latest = max(out_dir.glob("*.civ.jsonl"))
-    except ValueError:
-        return "<no recorder file>"
-    try:
-        tail = latest.read_text().splitlines()[-rows:]
-    except OSError as exc:
-        return f"<unreadable: {exc!r}>"
-    return " | ".join(tail) if tail else "<recorder file empty>"
+        await _real_poll_delay(0.05)
 
 
 @pytest.mark.timeout(60)
@@ -212,22 +180,7 @@ async def test_clip_on_the_fake_tunes_records_and_restores(
     with _virtual_clip_time(monkeypatch, virtual_clock):
         pump = asyncio.get_running_loop().create_task(_pump_clock(virtual_clock))
         try:
-            try:
-                code = await air.run_clip(
-                    args, opener=fake.opener, audio_factory=factory
-                )
-            except Exception as exc:
-                # MOR-5534: the one full-suite failure was a CI-V answer
-                # window lapsing in _snapshot's get_mode (the baud-fallback
-                # warning in its log shows the first probe's reply arrived
-                # late in real time, past its virtual window). Name what
-                # the fake heard and what the bridge pumped, so the next
-                # one tells a lost request from a lost reply.
-                raise AssertionError(
-                    "clip raised; fake heard "
-                    f"{_fake_heard_tail(fake)}; bridge tail: "
-                    f"{_bridge_tail(tmp_path)}"
-                ) from exc
+            code = await air.run_clip(args, opener=fake.opener, audio_factory=factory)
         finally:
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError):
