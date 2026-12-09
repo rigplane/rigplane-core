@@ -133,6 +133,7 @@ _REQUIRED_BY_MODEL: dict[str, set[str]] = {
     # with a resolvable holder and ``candidates`` only when the platform
     # offered any; both keys are absent on an ordinary failure.
     "AudioReceiveFailurePublic": {"stage", "code", "reason"},
+    "AudioStartFailureDetailPublic": {"reason", "candidates"},
     # Envelope framing is always present; ``data`` (full) vs ``changed`` +
     # ``removed`` (delta) and the echoed revisions are frame-conditional.
     "StateUpdateEnvelope": {"type", "revision", "transportSeq"},

@@ -1,15 +1,16 @@
-"""Replay the real W1 recording without opening audio or a serial port."""
+"""Replay Windows USB topologies without opening hardware devices."""
 
 import json
-from pathlib import Path
 from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from unittest.mock import Mock
 
 from rigplane.audio._usb_adapt_windows import adapt_windows
 from rigplane.audio._usb_pairing import PairOk, PairRefused, pair
+from rigplane.audio.backend import AudioDeviceConfig
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
 from rigplane.profiles import get_radio_profile
 
@@ -204,6 +205,26 @@ def test_s2_s5_w1_mme_pair_with_or_without_profile(snapshot, identity):
     assert result.rx_id.startswith("SWD\\MMDEVAPI\\{0.0.1.")
     assert result.tx_id.startswith("SWD\\MMDEVAPI\\{0.0.0.")
     assert result.evidence
+
+
+def test_mor5389_healthy_cfgmgr32_capture_pairs_ic7300():
+    bundle = json.loads(
+        Path("tests/fixtures/usb_audio/windows/mor5389-healthy-ic7300.json").read_text()
+    )
+    session = bundle["sessions"][0]
+    radio = session["radios"][0]
+    result = pair(
+        adapt_windows(session),
+        radio["serial_port"],
+        get_radio_profile(radio["profile"]).usb_identity,
+    )
+    assert isinstance(result, PairOk), result
+    assert (result.rx_index, result.tx_index, result.hostapi) == (
+        0,
+        1,
+        "Windows WASAPI",
+    )
+    assert result.codec_node == r"USB\VID_08BB&PID_2901\RAAAAAAAAAK"
 
 
 def test_s2_w1_wrong_codec_identity_retains_nearby_mme_candidates(snapshot):
@@ -522,6 +543,7 @@ async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
         AudioCaptureOpenTimeoutError,
         UsbAudioDriver,
         audio_start_failure_details,
+        classify_audio_start_failure,
     )
 
     session = _w3_session()
@@ -560,6 +582,10 @@ async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
         await driver.start_rx(lambda _frame: None)
     reason, choices = audio_start_failure_details(raised.value)
     assert reason == "usb_topology_unavailable"
+    assert (
+        classify_audio_start_failure(raised.value).pairing_check
+        == "device_tree_read_budget_exceeded"
+    )
     assert {(c.portaudio_index, c.direction) for c in choices} >= {
         (1, "capture"),
         (2, "capture"),
@@ -586,6 +612,162 @@ async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
         assert topology_reads == 2
     finally:
         await selected.stop_rx()
+
+
+def _mor5389_session(hostapi: str):
+    from rigplane.audio._portaudio_enum import HostApiRecord
+
+    # Synthetic names reproduce the counts and the single codec per host API.
+    # Combining the lists for MME exercises duplicate host-API views of the codec.
+    capture = (
+        "Microphone (USB Audio CODEC )",
+        "Microphone Array",
+        "Webcam Microphone",
+        "Headset Microphone",
+    )
+    render = (
+        "Speakers (USB Audio CODEC )",
+        "Built-in Speakers",
+        "Display Audio",
+        "Headset",
+        "Digital Output",
+    )
+    lists = {
+        "MME": (capture + ("Stereo Mix",), render + ("Virtual Speakers",)),
+        "Windows WASAPI": (capture, render),
+    }
+    session = _synthetic_session()
+    portaudio = session["raw"]["portaudio"]
+    template = portaudio["devices"][1]
+    devices = []
+    hostapis = []
+    hostapi_names = ("MME", "Windows WASAPI") if hostapi == "MME" else (hostapi,)
+    for index, name in enumerate(hostapi_names):
+        capture_names, render_names = lists[name]
+        count = len(capture_names) + len(render_names)
+        hostapis.append(asdict(HostApiRecord(index, name, count, -1, -1)))
+        for flow, names in (("capture", capture_names), ("render", render_names)):
+            for device_name in names:
+                devices.append(
+                    dict(
+                        template,
+                        index=len(devices),
+                        name=device_name,
+                        hostapi=index,
+                        max_input_channels=2 if flow == "capture" else 0,
+                        max_output_channels=2 if flow == "render" else 0,
+                    )
+                )
+    portaudio.update(devices=devices, hostapis=hostapis)
+    return session
+
+
+@pytest.mark.parametrize("model", ["IC-9700", "IC-7300", "FTX-1"])
+@pytest.mark.parametrize(
+    "condition,category,reason,check,hostapi,count",
+    [
+        (
+            "read-error",
+            "usb_topology_unavailable",
+            "unavailable",
+            "device_tree_read_failed",
+            "MME",
+            11,
+        ),
+        (
+            "empty-tree",
+            "usb_topology_unavailable",
+            "unavailable",
+            "device_tree_empty",
+            "MME",
+            11,
+        ),
+        (
+            "root-hub",
+            "usb_topology_unavailable",
+            "containment_unproven",
+            "serial_parent_is_root_hub",
+            "Windows WASAPI",
+            9,
+        ),
+        (
+            "no-com-label",
+            "usb_topology_unavailable",
+            "serial_not_found",
+            "serial_port_missing",
+            "Windows WASAPI",
+            9,
+        ),
+        (
+            "detached-endpoints",
+            "usb_topology_unavailable",
+            "no_codec",
+            "no_usb_owner_for_both_flows_in_hub",
+            "Windows WASAPI",
+            9,
+        ),
+    ],
+)
+async def test_mor5389_candidate_shape_reports_the_failed_check(
+    monkeypatch, model, condition, category, reason, check, hostapi, count
+):
+    from rigplane.audio.usb_driver import (
+        UsbAudioDriver,
+        audio_candidate_name_class,
+        classify_audio_start_failure,
+    )
+
+    session = _mor5389_session(hostapi)
+    rows = session["raw"]["windows"]["devnodes"]
+    if condition == "empty-tree":
+        rows.clear()
+    elif condition == "no-com-label":
+        rows[2]["friendly_name"] = "USB Serial"
+    elif condition == "root-hub":
+        rows[0]["instance_id"] = r"USB\ROOT_HUB30\synthetic"
+        rows[1]["parent_id"] = rows[0]["instance_id"]
+        rows[2]["parent_id"] = rows[0]["instance_id"]
+    elif condition == "detached-endpoints":
+        for endpoint in rows[4:6]:
+            endpoint["parent_id"] = "ROOT"
+    backend, _ = _inject_windows(monkeypatch, session)
+    if condition == "read-error":
+
+        def fail_read(timeout_s):
+            raise OSError("synthetic devnode read failure")
+
+        monkeypatch.setattr(
+            "rigplane.audio._usb_raw_windows.read_raw_windows", fail_read
+        )
+    driver = UsbAudioDriver(
+        AudioDeviceConfig(
+            capture_mode=(
+                "exclusive-preferred" if hostapi == "Windows WASAPI" else "shared"
+            )
+        ),
+        backend=backend,
+        serial_port="COM3",
+        usb_identity=get_radio_profile(model).usb_identity,
+    )
+    with pytest.raises(RuntimeError) as raised:
+        await driver.start_rx(lambda _frame: None)
+    detail = classify_audio_start_failure(raised.value)
+    assert (detail.reason, detail.detail_reason, detail.pairing_check) == (
+        category,
+        reason,
+        check,
+    )
+    assert detail.listed is not None
+    assert len(detail.listed) == count
+    assert all(c.hostapi == hostapi and not c.near_radio for c in detail.listed)
+    codec_directions = [
+        c.direction
+        for c in detail.listed
+        if audio_candidate_name_class(c.display_name) == "usb_audio_codec"
+    ]
+    assert sorted(codec_directions) == ["capture", "render"]
+    assert driver.selected_rx_device is driver.selected_tx_device is None
+    assert not backend.rx_streams
 
 
 @pytest.mark.parametrize("serial_name", ["Serial (COM3)", "Radio COM3"])

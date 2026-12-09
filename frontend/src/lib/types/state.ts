@@ -446,11 +446,13 @@ export interface AudioDeviceCandidatePublic {
 /**
  * Why an RX-start failure happened behind its category (MOR-5389):
  * the internal reason, and what the OS lists (``None`` when no list was
- * taken).
+ * taken). ``pairingCheck`` can give a more specific cause for a pairing
+ * refusal.
  */
 export interface AudioStartFailureDetailPublic {
   reason: string;
   candidates: AudioCandidateSummaryPublic[] | null;
+  pairingCheck?: string;
 }
 /**
  * One device the OS lists for the radio, without its id, name or path
