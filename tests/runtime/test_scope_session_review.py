@@ -554,7 +554,7 @@ async def _subscribe(ws, subscription):
     while True:
         message = await ws.receive(timeout=5)
         if message.type is aiohttp.WSMsgType.TEXT:
-            assert '"error"' not in message.data
+            assert '"error"' not in message.data, message.data
             return decode_scope_granted(message.data)
 
 
@@ -603,11 +603,18 @@ async def test_capture_read_failure_degrades_through_scope_ws(
     refused_writes = 0
     capture_done = False
     failed_at_capture_start = None
+    # The fault answers only while the session's capture of ``receiver`` is
+    # in flight. The acquisition poller sends the very same GET (27 <sub>
+    # <rx>) as a fire-and-forget state query, so a hook keyed to the frame
+    # alone refuses whichever of the two reaches the radio first.
+    capturing = False
+    events: list[str] = []
 
     def one_shot(cmd, payload, from_addr):
         nonlocal failed_reads, refused_writes
-        if cmd == 0x27 and payload == bytes([sub, receiver]) and not capture_done:
+        if cmd == 0x27 and payload == bytes([sub, receiver]) and capturing:
             failed_reads += 1
+            events.append(f"refused #{failed_reads} {payload.hex()}")
             if failure == "timeout":
                 return None
             sim.refused_civ_commands.add((cmd, sub))
@@ -631,14 +638,18 @@ async def test_capture_read_failure_degrades_through_scope_ws(
     read_receiver = radio._read_scope_receiver
 
     async def capture_then_mark(target):
-        nonlocal capture_done, failed_at_capture_start
+        nonlocal capture_done, failed_at_capture_start, capturing
         if target == receiver and failed_at_capture_start is None:
             failed_at_capture_start = failed_reads
+        events.append(f"capture {target} start reads={failed_reads}")
+        capturing = True
         try:
             return await read_receiver(target)
         finally:
+            capturing = False
             if target == receiver:
                 capture_done = True
+            events.append(f"capture {target} end reads={failed_reads}")
 
     monkeypatch.setattr(radio, "_read_scope_receiver", capture_then_mark)
     radio._radio_state.main.freq = radio._radio_state.sub.freq = 14_100_000
@@ -648,12 +659,22 @@ async def test_capture_read_failure_degrades_through_scope_ws(
             async with client.ws_connect(
                 base + "/api/v1/scope", protocols=protocols
             ) as ws:
-                initial = await _subscribe(
-                    ws,
-                    Subscription(
-                        "radio", receiver, FollowView("vfo", 100_000), 475, 20
-                    ),
-                )
+                try:
+                    initial = await _subscribe(
+                        ws,
+                        Subscription(
+                            "radio", receiver, FollowView("vfo", 100_000), 475, 20
+                        ),
+                    )
+                except AssertionError as exc:
+                    # Name the order of events: the frame that came instead
+                    # of the grant, every refusal, and whether the capture
+                    # had run.
+                    pytest.fail(
+                        f"no grant for the first subscribe; first frame {exc}; "
+                        f"failed_reads={failed_reads} capture_done={capture_done} "
+                        f"events={events}"
+                    )
                 assert initial.receiver == receiver
                 half = profile.scope_span_presets_hz[3] if refuse_span_write else 50_000
                 view = (14_100_000 - half, 14_100_000 + half)
@@ -670,9 +691,9 @@ async def test_capture_read_failure_degrades_through_scope_ws(
             assert await await_until(lambda: not radio.scope_session().active)
             restores = _viewport_writes(sim)[before_close:]
             assert not [f for f in restores if f.sub == sub and f.data[0] == receiver]
-            assert failed_reads >= 1
-            assert failed_at_capture_start is not None
-            assert failed_reads > failed_at_capture_start
+            assert failed_reads >= 1, events
+            assert failed_at_capture_start is not None, events
+            assert failed_reads > failed_at_capture_start, events
             warnings = [
                 record
                 for record in caplog.records
