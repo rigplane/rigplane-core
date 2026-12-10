@@ -37,7 +37,7 @@ __all__ = [
     "authority_keyed",
     "drive_percent",
     "modulation_line",
-    "profile_mode_target",
+    "profile_cw_mode_target",
     "project_state",
     "store_power_to_percent",
     "supports_data_mode",
@@ -379,17 +379,21 @@ def authority_keyed(authority: Any) -> bool:
         return bool(intent)
 
 
-def profile_mode_target(radio: Any, name: str) -> str:
-    """Prefer an exact native mode, then a declared alias or family default."""
+def profile_cw_mode_target(radio: Any, name: str) -> str:
+    """Resolve a CW request using the profile's names, alias, or family."""
     profile = getattr(radio, "profile", None)
     modes = getattr(profile, "modes", None)
-    if not isinstance(modes, (tuple, list)) or name in modes:
+    if not isinstance(modes, (tuple, list)):
+        return "CW"
+    if name in modes:
         return name
+    if "CW" in modes:
+        return "CW"
     for native, entry in getattr(profile, "mode_entries", {}).items():
-        if entry.hamlib == name and entry.data_partner is None:
+        if entry.hamlib == "CW" and entry.data_partner is None:
             return native
-    family = getattr(profile, "mode_families", {}).get(name.lower(), ())
-    return family[0] if family else name
+    family = getattr(profile, "mode_families", {}).get("cw", ())
+    return family[0] if family else "CW"
 
 
 def announced_modulations(radio: Any) -> tuple[str, ...]:
@@ -401,7 +405,7 @@ def announced_modulations(radio: Any) -> tuple[str, ...]:
         name
         for name in CANONICAL_TCI_MODE_ORDER
         if name in supported
-        or (not TCI_TO_CORE_MODE[name][1] and profile_mode_target(radio, name) != name)
+        or (name == "CW" and profile_cw_mode_target(radio, name) != name)
     )
 
 
