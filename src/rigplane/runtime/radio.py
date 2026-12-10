@@ -808,13 +808,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # default 10/30 s cooldowns.
             not_ready_cooldown_s=0.0,
             reject_cooldown_s=0.0,
-            # Start-up busy-hold policy (MOR-3391): on the first connect a
-            # profile-selected stereo status-stage busy reject and an
-            # auth-stage busy reject retry with a fresh login after the
-            # reject cooldown, until the start-up budget elapses — unless
-            # a busy reject on an attempt starting at or after first-busy
-            # plus the live-holder threshold proves a LIVE session holds
-            # the radio (part 1b), which stops with the honest busy error.
+            # Start-up busy-hold policy (MOR-3391, widened MOR-5490): on
+            # the first connect a status-stage busy reject with a
+            # profile- or default-selected (never operator-forced) codec,
+            # mono or stereo, and an auth-stage busy reject retry with a
+            # fresh login after the reject cooldown, until the start-up
+            # budget elapses — unless a busy reject on an attempt starting
+            # at or after first-busy plus the live-holder threshold proves
+            # a LIVE session holds the radio (part 1b), which stops with
+            # the honest busy error.
             # Later connects keep the immediate attempts above; their
             # status-stage busy path stays in ``_connect_once``.
             first_connect_busy_cooldown_s=(ControlPhaseRuntime._STATUS_REJECT_COOLDOWN),
