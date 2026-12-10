@@ -55,7 +55,7 @@ async def test_registered_source_kind_builds_iq_scope_provider() -> None:
 
         assert server._iq_scope_source._provider is provider
     finally:
-        sdr_runtime._SOURCE_FACTORIES.pop(spec.kind, None)
+        sdr_runtime._SOURCE_KINDS.pop(spec.kind, None)
 
 
 def make_server(provider, *, invert=False, port=None):

@@ -19,23 +19,42 @@ applied.
 
 from __future__ import annotations
 
+import asyncio
 import glob
 import logging
+import math
 import os
+import sys
 import tempfile
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from rigplane.core.env_config import get_sdr_env_overrides
+
+from .descriptors import (
+    IqDevicePath,
+    IqDiscoveryResult,
+    IqKnownPath,
+    IqParameter,
+    IqProviderDiscovery,
+    IqSourceDescriptor,
+    choose_device_paths,
+)
 from .protocol import IqSource
-from .types import IqSourceSpec, SdrConfig, UdpIqSourceSpec
+from .types import IqSourceSpec, SdrConfig, SoapySourceSpec, UdpIqSourceSpec
 
 __all__ = [
     "SPAN_LIMIT_RATIO",
     "apply_remote_only_env",
     "build_source",
     "default_source_factory",
+    "discover_iq_sources",
+    "list_iq_source_descriptors",
+    "parse_iq_source_spec",
     "register_source_kind",
     "remote_only_env_updates",
+    "resolve_legacy_sdr_options",
     "resolve_sdr_config",
 ]
 
@@ -43,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 #: Max display span / sample rate: the controller's per-edge guard band
 #: cannot cover a wider span.
-SPAN_LIMIT_RATIO = 0.6
+SPAN_LIMIT_RATIO = 3 / 5
 
 
 def resolve_sdr_config(
@@ -92,15 +111,32 @@ def resolve_sdr_config(
             extra[key] = value
         values["extra_settings"] = extra
     config = SdrConfig.from_mapping(values)
-    if config.span_hz is not None and config.span_hz > SPAN_LIMIT_RATIO * (
-        config.sample_rate_hz
-    ):
+    _validate_soapy_config(config)
+    return config
+
+
+def _validate_soapy_config(config: SdrConfig) -> None:
+    if config.sample_rate_hz > sys.float_info.max:
+        raise ValueError("sample_rate_hz: must fit in a native double")
+    if config.span_hz is not None and 5 * config.span_hz > 3 * config.sample_rate_hz:
         raise ValueError(
             f"--sdr-span-hz: span {config.span_hz} Hz exceeds "
             f"{SPAN_LIMIT_RATIO} × --sdr-sample-rate "
             f"({config.sample_rate_hz} Hz); reduce the span or raise the rate"
         )
-    return config
+
+
+def resolve_legacy_sdr_options(
+    *, scope_source: str | None = None, **flags: Any
+) -> tuple[str, SoapySourceSpec | None]:
+    """Resolve legacy CLI values and environment into a typed Soapy spec."""
+    env = asdict(get_sdr_env_overrides())
+    env_scope = env.pop("scope_source")
+    env.update({name: value for name, value in flags.items() if value is not None})
+    config = resolve_sdr_config(**env)
+    return scope_source or env_scope or "auto", (
+        SoapySourceSpec(config) if config is not None else None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -196,27 +232,142 @@ def default_source_factory(config: SdrConfig) -> IqSource:
     return SoapyIqSource(config)
 
 
-_SOURCE_FACTORIES: dict[str, Callable[[Any], IqSource]] = {}
+_ParseSpec = Callable[[Mapping[str, Any]], IqSourceSpec]
+_Discover = Callable[[Mapping[str, object]], Awaitable[IqProviderDiscovery]]
 
 
-def register_source_kind(kind: str, factory: Callable[[Any], IqSource]) -> None:
-    """Register the factory that builds sources for one spec ``kind``."""
-    if kind in _SOURCE_FACTORIES:
+@dataclass(frozen=True, slots=True)
+class _SourceKind:
+    factory: Callable[[Any], IqSource]
+    descriptor: IqSourceDescriptor | None
+    parse: _ParseSpec | None
+    discover: _Discover | None
+
+
+_SOURCE_KINDS: dict[str, _SourceKind] = {}
+
+
+def register_source_kind(
+    kind: str,
+    factory: Callable[[Any], IqSource],
+    *,
+    descriptor: IqSourceDescriptor | None = None,
+    parse: _ParseSpec | None = None,
+    discover: _Discover | None = None,
+) -> None:
+    """Register a factory and optional typed parser and async metadata probe."""
+    if kind in _SOURCE_KINDS:
         raise ValueError(f"IQ source kind {kind!r} is already registered")
-    _SOURCE_FACTORIES[kind] = factory
+    if descriptor is not None and kind != descriptor.kind:
+        raise ValueError("IQ source kind must match the descriptor")
+    if (descriptor is None) != (parse is None):
+        raise ValueError("IQ source parser and descriptor must be registered together")
+    _SOURCE_KINDS[kind] = _SourceKind(factory, descriptor, parse, discover)
+
+
+def _get_source_kind(kind: str) -> _SourceKind:
+    try:
+        return _SOURCE_KINDS[kind]
+    except KeyError:
+        known = ", ".join(sorted(_SOURCE_KINDS))
+        raise ValueError(
+            f"Unknown IQ source kind {kind!r}; known kinds: {known}"
+        ) from None
 
 
 def build_source(spec: IqSourceSpec) -> IqSource:
     """Build an IQ source through the factory registered for ``spec.kind``."""
-    kind = spec.kind
-    try:
-        factory = _SOURCE_FACTORIES[kind]
-    except KeyError:
-        known = ", ".join(sorted(_SOURCE_FACTORIES))
-        raise ValueError(
-            f"Unknown IQ source kind {kind!r}; known kinds: {known}"
-        ) from None
-    return factory(spec)
+    return _get_source_kind(spec.kind).factory(spec)
+
+
+def list_iq_source_descriptors(
+    profile_protocol: str | None = None,
+) -> tuple[IqSourceDescriptor, ...]:
+    """List schemas eligible for the profile's declared IQ protocol."""
+    return tuple(
+        item.descriptor
+        for item in _SOURCE_KINDS.values()
+        if item.descriptor is not None and item.descriptor.is_eligible(profile_protocol)
+    )
+
+
+def parse_iq_source_spec(kind: str, params: Mapping[str, object]) -> IqSourceSpec:
+    """Validate a saved kind and typed parameters without probing hardware."""
+    entry = _get_source_kind(kind)
+    if entry.parse is None or entry.descriptor is None:
+        raise ValueError(f"IQ source kind {kind!r} has no typed configuration")
+    if not isinstance(params, Mapping):
+        raise ValueError("IQ source params must be a mapping")
+    schema = {parameter.name: parameter for parameter in entry.descriptor.parameters}
+    for name in params:
+        if name not in schema:
+            raise ValueError(f"{kind}: unknown IQ parameter {name!r}")
+    values: dict[str, Any] = {}
+    for name, parameter in schema.items():
+        if name not in params and parameter.required:
+            raise ValueError(f"{name}: required")
+        value = params.get(name, parameter.default)
+        parameter.validate(value)
+        values[name] = value
+    return entry.parse(values)
+
+
+async def discover_iq_sources(
+    *,
+    profile_protocol: str | None = None,
+    params_by_kind: Mapping[str, Mapping[str, object]] | None = None,
+    extra_paths: Sequence[IqDevicePath] = (),
+    known_paths: Sequence[IqKnownPath] = (),
+    timeout_s: float = 3.0,
+) -> IqDiscoveryResult:
+    """Run eligible metadata probes concurrently under a deadline.
+
+    Providers must yield during I/O and release probe resources on cancellation.
+    """
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("timeout_s: must be finite and positive")
+    params_by_kind = params_by_kind or {}
+
+    def is_selectable(path: IqDevicePath) -> bool:
+        if path.kind not in eligible:
+            return False
+        try:
+            return parse_iq_source_spec(path.kind, path.params).kind == path.kind
+        except ValueError:
+            return False
+
+    async def probe(kind: str, entry: _SourceKind) -> IqProviderDiscovery:
+        if entry.discover is None:
+            return IqProviderDiscovery("unknown", "not_probed")
+        try:
+            async with asyncio.timeout(timeout_s):
+                result = await entry.discover(params_by_kind.get(kind, {}))
+                paths = tuple(
+                    path
+                    for path in result.paths
+                    if path.kind == kind and is_selectable(path)
+                )
+                if result.paths and not paths and result.state == "found":
+                    return replace(result, state="error", paths=paths)
+                return replace(result, paths=paths)
+        except TimeoutError:
+            return IqProviderDiscovery("unknown", "timeout")
+        except Exception:  # noqa: BLE001 - isolate unhealthy providers
+            logger.debug("IQ discovery failed for source kind %s", kind)
+            return IqProviderDiscovery("unknown", "error")
+
+    eligible = {
+        kind: entry
+        for kind, entry in _SOURCE_KINDS.items()
+        if entry.descriptor is None or entry.descriptor.is_eligible(profile_protocol)
+    }
+    results = await asyncio.gather(
+        *(probe(kind, entry) for kind, entry in eligible.items())
+    )
+    providers = dict(zip(eligible, results, strict=True))
+    paths = [path for result in results for path in result.paths]
+    paths.extend(path for path in extra_paths if is_selectable(path))
+    return IqDiscoveryResult(providers, choose_device_paths(paths, known_paths))
 
 
 def _udp_source_factory(spec: UdpIqSourceSpec) -> IqSource:
@@ -225,5 +376,70 @@ def _udp_source_factory(spec: UdpIqSourceSpec) -> IqSource:
     return XieguUdpIqSource(spec)
 
 
-register_source_kind("soapy", lambda spec: default_source_factory(spec.config))
-register_source_kind("xiegu_udp", _udp_source_factory)
+def _parse_soapy(params: Mapping[str, Any]) -> SoapySourceSpec:
+    config = SdrConfig.from_mapping(params)
+    _validate_soapy_config(config)
+    return SoapySourceSpec(config)
+
+
+async def _discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
+    from .soapy_source import discover_soapy
+
+    return await discover_soapy(params)
+
+
+register_source_kind(
+    "soapy",
+    lambda spec: default_source_factory(spec.config),
+    descriptor=IqSourceDescriptor(
+        "soapy",
+        "SoapySDR",
+        (
+            IqParameter("device_args", "string", required=True),
+            IqParameter(
+                "sample_rate_hz", "integer", default=SdrConfig.sample_rate_hz, minimum=1
+            ),
+            IqParameter("gain_db", "number", nullable=True),
+            IqParameter("ppm", "number", default=SdrConfig.ppm),
+            IqParameter("freq_offset_hz", "integer", default=SdrConfig.freq_offset_hz),
+            IqParameter(
+                "invert_spectrum", "boolean", default=SdrConfig.invert_spectrum
+            ),
+            IqParameter("span_hz", "integer", nullable=True, minimum=1),
+            IqParameter("extra_settings", "string_map", nullable=True),
+        ),
+    ),
+    parse=_parse_soapy,
+    discover=_discover_soapy,
+)
+register_source_kind(
+    "xiegu_udp",
+    _udp_source_factory,
+    descriptor=IqSourceDescriptor(
+        "xiegu_udp",
+        "Radio LAN I/Q",
+        (
+            IqParameter("host", "string", required=True),
+            IqParameter(
+                "radio_port", "integer", required=True, minimum=1, maximum=65_535
+            ),
+            IqParameter(
+                "receive_port", "integer", required=True, minimum=0, maximum=65_535
+            ),
+            IqParameter("sample_rate_hz", "integer", required=True, minimum=1),
+            IqParameter(
+                "samples_per_datagram",
+                "integer",
+                required=True,
+                minimum=1,
+                maximum=65_507 // 4,
+            ),
+            IqParameter("center_offset_hz", "integer", required=True),
+            IqParameter("usable_bandwidth_hz", "integer", nullable=True, minimum=1),
+            IqParameter("tune_min_hz", "integer", required=True, minimum=0),
+            IqParameter("tune_max_hz", "integer", required=True, maximum=2**64 - 1),
+        ),
+        profile_protocol="xiegu_udp",
+    ),
+    parse=lambda params: UdpIqSourceSpec(**params),
+)

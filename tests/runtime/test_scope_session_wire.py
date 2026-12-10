@@ -51,12 +51,30 @@ async def test_server_simulator_pause_resume_release_counts_scope_writes(monkeyp
                             )
                         )
                     )
-                    while True:
-                        message = await ws.receive(timeout=5)
-                        if message.type is aiohttp.WSMsgType.TEXT:
-                            assert '"type":"error"' not in message.data
-                            if '"granted"' in message.data:
-                                return
+                    seen: list[str] = []
+                    try:
+                        while True:
+                            message = await ws.receive(timeout=5)
+                            if message.type is aiohttp.WSMsgType.TEXT:
+                                assert '"type":"error"' not in message.data
+                                if '"granted"' in message.data:
+                                    return
+                            seen.append(message.type.name)
+                    except TimeoutError:
+                        # MOR-5523: a grant follows the radio writes its request
+                        # needs (one for a pause, ~20 ms on a running loop), and
+                        # a lost reply is an explicit error after ~2.5 s. Every
+                        # message restarts the 5 s window, so five seconds with
+                        # no message at all means the loop itself did not run (a
+                        # starved CI host): name what the socket saw.
+                        output_on = radio.scope_session().enabled
+                        raise AssertionError(
+                            f"no granted document for maxFps={fps} within 5 s: "
+                            f"{len(seen)} message(s) since the request "
+                            f"({', '.join(seen[:4]) or 'none'}); scope output "
+                            f"writes sent: {writes}; scope output on the radio: "
+                            f"{'on' if output_on else 'off'}"
+                        ) from None
 
                 await subscribe(20)
                 await await_until(lambda: writes.count((0x11, b"\x01")) == 1)

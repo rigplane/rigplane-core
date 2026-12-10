@@ -299,6 +299,16 @@ describe('MetersDockPanel structure', () => {
     expect(state?.textContent).toBe('TX');
     expect(state?.getAttribute('data-active')).toBe('true');
   });
+
+  it('shows an uncertain TX label while meter relevance stays on txActive (MOR-5457)', () => {
+    const t = mountPanel({ ...fullProps, txActive: true, txUncertain: true });
+    const state = t.querySelector('.dock-tx-state');
+    expect(state?.textContent).toBe('TX…');
+    expect(state?.getAttribute('data-active')).toBe('true');
+    expect(state?.getAttribute('data-uncertain')).toBe('true');
+    // Relevance is independent of the label: TX tiles stay relevant.
+    expect(t.querySelector('[data-meter="po"]')?.getAttribute('data-relevant')).toBe('true');
+  });
 });
 
 describe('MetersDockPanel capability gating', () => {

@@ -27,6 +27,41 @@ RefusalReason = Literal[
     "endpoint_names",
 ]
 
+# Safe to publish alongside RefusalReason. The private evidence can include
+# device instance IDs and raw reader errors.
+PairingCheckFailure = Literal[
+    "device_tree_unavailable",
+    "device_tree_empty",
+    "device_tree_read_failed",
+    "device_tree_read_budget_exceeded",
+    "device_tree_read_skipped",
+    "serial_inventory_unavailable",
+    "portaudio_inventory_unavailable",
+    "endpoint_inventory_unavailable",
+    "serial_port_missing",
+    "serial_port_multiple_matches",
+    "serial_usb_owner_missing",
+    "serial_usb_node_missing",
+    "duplicate_node_ids",
+    "parent_link_missing",
+    "parent_cycle",
+    "serial_node_not_usb_device",
+    "serial_parent_is_root_hub",
+    "serial_parent_is_not_hub",
+    "no_usb_owner_for_both_flows_in_hub",
+    "portaudio_record_has_multiple_owners",
+    "no_unique_same_host_api_pair",
+]
+
+_AVAILABILITY_CHECKS: dict[str, PairingCheckFailure] = {
+    "usb": "device_tree_unavailable",
+    "windows": "device_tree_unavailable",
+    "device_tree": "device_tree_unavailable",
+    "serial_ports": "serial_inventory_unavailable",
+    "portaudio": "portaudio_inventory_unavailable",
+    "endpoints": "endpoint_inventory_unavailable",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class AudioCandidate:
@@ -82,6 +117,7 @@ class PairRefused:
     ]
     candidates: tuple[AudioCandidate, ...]
     evidence: tuple[str, ...]
+    pairing_check: PairingCheckFailure | None = None
 
 
 class WindowsAudioTopologyError(RuntimeError):
@@ -313,23 +349,23 @@ def candidates_for_serial_port(
     )
 
 
-def _complete(nodes: dict[str, UsbNode]) -> bool:
+def _parent_link_failure(nodes: dict[str, UsbNode]) -> PairingCheckFailure | None:
     for node in nodes.values():
         seen = set()
         while True:
             key = node.id.casefold()
             if key in seen:
-                return False
+                return "parent_cycle"
             seen.add(key)
             if node.parent is None:
                 if node.kind not in {"controller", "root_hub", "other"}:
-                    return False
+                    return "parent_link_missing"
                 break
             parent = nodes.get(node.parent.casefold())
             if parent is None:
-                return False
+                return "parent_link_missing"
             node = parent
-    return True
+    return None
 
 
 def pair(
@@ -351,7 +387,9 @@ def pair(
     hub: UsbNode | None = None
     evidence: list[str] = []
 
-    def refuse(reason: RefusalReason) -> PairRefused:
+    def refuse(
+        reason: RefusalReason, check: PairingCheckFailure | None = None
+    ) -> PairRefused:
         wire: Literal["usb_topology_unavailable", "usb_ambiguous", "usb_topology_names"]
         if reason in {"serial_ambiguous", "codec_ambiguous", "contested"}:
             wire = "usb_ambiguous"
@@ -370,32 +408,47 @@ def pair(
                 include_unmatched=snapshot.os == "windows",
             ),
             (*evidence, "refused:" + reason),
+            check,
         )
 
-    if any(
-        item.part
-        in {"usb", "windows", "device_tree", "serial_ports", "portaudio", "endpoints"}
-        for item in snapshot.unavailable
-    ):  # rule: S0
-        evidence.extend(item.part + ":" + item.reason for item in snapshot.unavailable)
-        return refuse("unavailable")
+    for item in snapshot.unavailable:  # rule: S0
+        check = _AVAILABILITY_CHECKS.get(item.part)
+        if check is not None:
+            evidence.extend(
+                item.part + ":" + item.reason for item in snapshot.unavailable
+            )
+            return refuse("unavailable", check)
     ports = [
         port
         for port in snapshot.serial_ports
         if port.port.casefold() == serial_port.casefold()
     ]
-    if len(ports) != 1 or not ports[0].node:  # rule: S1
-        return refuse("serial_not_found")
+    if not ports:  # rule: S1
+        return refuse("serial_not_found", "serial_port_missing")
+    if len(ports) != 1:
+        return refuse("serial_not_found", "serial_port_multiple_matches")
+    if not ports[0].node:
+        return refuse("serial_not_found", "serial_usb_owner_missing")
     serial = nodes.get(ports[0].node.casefold())
-    if serial is None or len(nodes) != len(snapshot.usb):
-        return refuse("topology_incomplete")
+    if serial is None:
+        return refuse("topology_incomplete", "serial_usb_node_missing")
+    if len(nodes) != len(snapshot.usb):
+        return refuse("topology_incomplete", "duplicate_node_ids")
     evidence.append("serial:" + serial.id)
     hub = _parent_hub(nodes, serial)
     if hub is None:  # rule: S2
-        return refuse("containment_unproven")
+        if serial.kind != "device":
+            return refuse("containment_unproven", "serial_node_not_usb_device")
+        parent = nodes.get(serial.parent.casefold()) if serial.parent else None
+        if parent is None:
+            return refuse("containment_unproven", "parent_link_missing")
+        if parent.kind == "root_hub":
+            return refuse("containment_unproven", "serial_parent_is_root_hub")
+        return refuse("containment_unproven", "serial_parent_is_not_hub")
     evidence.append("hub:" + hub.id)
-    if not _complete(nodes):
-        return refuse("topology_incomplete")
+    link_failure = _parent_link_failure(nodes)
+    if link_failure is not None:
+        return refuse("topology_incomplete", link_failure)
     children = [
         node
         for node in snapshot.usb
@@ -447,7 +500,7 @@ def pair(
         == {"capture", "render"}
     ]
     if not codecs:
-        return refuse("no_codec")
+        return refuse("no_codec", "no_usb_owner_for_both_flows_in_hub")
     if len(codecs) != 1:
         return refuse("codec_ambiguous")
     codec = codecs[0]
@@ -516,4 +569,6 @@ def pair(
                 api.name,
                 (*evidence, "hostapi:" + api.name),
             )
-    return refuse("contested" if contested else "endpoint_names")
+    if contested:
+        return refuse("contested", "portaudio_record_has_multiple_owners")
+    return refuse("endpoint_names", "no_unique_same_host_api_pair")

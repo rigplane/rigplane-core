@@ -43,6 +43,8 @@ class _UdpClient(asyncio.DatagramProtocol):
 
     def __init__(self) -> None:
         self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+        # Datagrams accepted into ``queue`` so far (foreign ones excluded).
+        self.received = 0
         self.transport: asyncio.DatagramTransport | None = None
         self._peers: set[int] = set()
 
@@ -51,6 +53,7 @@ class _UdpClient(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr) -> None:
         if addr[0] == _HOST and addr[1] in self._peers:
+            self.received += 1
             self.queue.put_nowait(data)
 
     def expect_from(self, port: int) -> None:

@@ -1858,6 +1858,53 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
+  // MOR-5457 producer-to-render: the control socket drops while the
+  // server reconnects the radio mid-release. The portrait UNKEY rides
+  // the same retained claim — it stays offered through the gap, still
+  // only ever releases, and PTT returns only on verified RX.
+  it('portrait keeps UNKEY through a reconnect while a release is owed, until RX is verified', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const t = mountMobile();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).not.toBeNull();
+    tx.emitStale();
+    flushSync();
+    expect(t.querySelector('.ptt-fab')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    expect(unkey.disabled).toBe(false);
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('.ptt-fab')).not.toBeNull();
+  });
+
+  // MOR-5457 (review): a stale latched intent must not route a new press
+  // to force-off or hide the landscape PTT — after recovery the press
+  // behaves exactly as on a plain stale snapshot.
+  it('landscape keeps PTT after a latched transmission goes stale, and a new press keys instead of forcing off', () => {
+    tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on', releaseRequired: true });
+    const t = mountLandscape();
+    expect(t.querySelector('.m-ls-ptt')).toBeNull();
+    tx.emitStale();
+    flushSync();
+    const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
+    expect(ptt).not.toBeNull();
+    expect(landscapeUnkeyEl(t)).not.toBeNull();
+    pointer(ptt, 'pointerdown');
+    expect(tx.trace()).toEqual([{ transport: 'ws', operation: 'ptt_on' }]);
+  });
+
+  it('portrait shows no UNKEY through a reconnect while plain RX', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    const t = mountMobile();
+    tx.emitStale();
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('.ptt-fab')).not.toBeNull();
+  });
+
   it('portrait returns to PTT once RX is verified after an owed release', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
     const t = mountMobile();

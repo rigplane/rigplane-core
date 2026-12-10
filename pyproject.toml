@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rigplane"
-version = "3.6.2"
+version = "3.6.3rc1"
 description = "Multi-vendor radio control library and Web UI with native providers and planned Hamlib-backed CAT coverage"
 readme = "README.md"
 license = "MIT"
@@ -51,12 +51,14 @@ icom-lan = "icom_lan._cli_shim:main"
 audio = []
 bridge = []
 scope = [
-    "pillow>=10.0",
+    "Pillow>=13.0.0",
 ]
 dsp = ["scipy>=1.11"]
 # aioice must cancel and settle connectivity checks before closing their sockets.
-webrtc = ["aioice>=0.13.0", "aiortc>=1.9"]
-tls = ["cryptography>=41.0"]
+# cryptography 51.x breaks DTLS with aiortc 1.14 (the data channel never opens), so
+# both extras that pull it stay on the 50.x line until aiortc is bumped (MOR-5513).
+webrtc = ["aioice>=0.13.0", "aiortc>=1.9", "cryptography>=41.0,<51"]
+tls = ["cryptography>=41.0,<51"]
 # SoapySDR Python bindings have no official PyPI wheel — they come from the
 # system (`python3-soapysdr` on Debian/Raspberry Pi OS) or a SoapySDR build.
 # The extra is a feature marker for the SDR IQ source; it adds no packages
