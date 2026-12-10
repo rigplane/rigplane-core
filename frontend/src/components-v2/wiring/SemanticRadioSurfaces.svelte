@@ -1426,16 +1426,12 @@
   //
   // MOR-2442 — a bare consumer passes `scopeManaged` instead of `children`,
   // so hardware detection must not demand the hosted snippet.
-  let effectiveScopeId = $derived(resolveScopeSourceId(runtime.caps));
-  let explicitScopeSource = $derived(
-    displayFrameSource ?? (displayAudioScope && runtime.caps?.audioFftAvailable ? 'audio-fft' : undefined),
+  let selectedScopeId = $derived(resolveScopeSourceId(runtime.caps));
+  let scopeFrameSource = $derived(
+    displayFrameSource ?? (displayAudioScope && runtime.caps?.audioFftAvailable ? 'audio-fft'
+      : (hostedChildren !== undefined || scopeManaged)
+        && (selectedScopeId === 'radio' || selectedScopeId === 'iq_fft') ? 'hardware' : undefined),
   );
-  let scopeFrameSource = $derived.by(() => {
-    if (explicitScopeSource !== undefined) return explicitScopeSource;
-    if (hostedChildren === undefined && !scopeManaged) return undefined;
-    if (effectiveScopeId === 'audio_fft') return 'audio-fft';
-    return effectiveScopeId === null ? undefined : 'hardware';
-  });
   let managedScope = $derived(
     scopeFrameSource === 'hardware'
       && (hostedChildren !== undefined || (regions && regionContent !== undefined) || scopeManaged),
@@ -1577,7 +1573,6 @@
   $effect(() => {
     const source = scopeFrameSource;
     if (source === undefined || (managedScope && (!scopeDemanded || !scopeLeaseQualified))) return;
-    if (source === 'audio-fft' && explicitScopeSource === undefined) return;
     const resource = source === 'audio-fft' ? 'audio-fft' : 'hardware-scope';
     const lease = presentationResources.acquire(resource, 'SemanticRadioSurfaces.readonlyDisplay');
     let active = true;

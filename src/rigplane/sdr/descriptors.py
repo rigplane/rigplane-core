@@ -17,7 +17,10 @@ IqProviderAvailability = Literal[
 ]
 IqDiscoveryState = Literal["not_probed", "empty", "found", "busy", "timeout", "error"]
 IqDiscoveryReason = Literal[
-    "packaged_probe_unavailable", "vendor_api_missing", "vendor_api_unavailable"
+    "packaged_probe_unavailable",
+    "vendor_api_missing",
+    "vendor_api_unavailable",
+    "remote_connection_refused",
 ]
 
 

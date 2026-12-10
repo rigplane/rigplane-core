@@ -99,7 +99,6 @@ _DISABLED_SDR = {
     "message": None,
     "externalCenterHz": None,
     "externalMode": None,
-    "fallbackSourceId": None,
 }
 
 

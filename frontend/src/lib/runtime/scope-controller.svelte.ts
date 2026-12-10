@@ -110,8 +110,6 @@ export class ScopeController {
   private _hardwareGeneration = 0;
   private _channel: WsChannel | null = null;
   private _channelGeneration = 0;
-  private _watchIqOnFallback = false;
-  private _watchIqSent = false;
   private _sentSubscriptions = new Map<string, string>();
   private _detachChannel: (() => void) | null = null;
   private _acceptedSequence = 0;
@@ -169,12 +167,7 @@ export class ScopeController {
     return () => { for (const release of releases) release(); };
   }
 
-  configureSources(
-    sourceIds: readonly string[], defaultSourceId?: 'radio' | 'iq_fft' | 'audio_fft' | null,
-    watchIq = false,
-  ): void {
-    this._watchIqOnFallback = watchIq;
-    if (watchIq || defaultSourceId !== 'iq_fft') this._syncIqWatch(watchIq);
+  configureSources(sourceIds: readonly string[], defaultSourceId?: 'radio' | 'iq_fft' | 'audio_fft' | null): void {
     const selected = defaultSourceId === 'radio' || defaultSourceId === 'iq_fft' ? defaultSourceId
       : sourceIds.includes('radio') ? 'radio' : sourceIds.includes('iq_fft') ? 'iq_fft' : null;
     if (selected) this.stream('hardware').setSource(selected === 'radio' ? 'radio' : 'iq_fft', selected);
@@ -207,7 +200,6 @@ export class ScopeController {
       const detach = this._detachChannel; this._detachChannel = null; this._channelGeneration += 1;
       try { detach(); } finally { this._channel?.disconnect(); }
       this._sentSubscriptions.clear();
-      this._watchIqSent = false;
       for (const binding of new Set(this._bindings.values())) binding.active = false;
     }
     const stream = this.stream(authority.source);
@@ -331,23 +323,12 @@ export class ScopeController {
     }
   }
 
-  private _syncIqWatch(active: boolean): void {
-    if (active === this._watchIqSent || this._channel?.state !== 'connected') return;
-    if (active && ![...this._bindings.values()].some(binding => binding.active)) return;
-    if (this._channel.sendRaw({ type: 'watch_iq', active })) this._watchIqSent = active;
-  }
-
   private _sendSubscription(source: ScopeSource, subscription: ScopeSubscription, refresh = false): void {
     if (!this._sourceDemanded(source) || this._channel?.state !== 'connected') return;
     const key = `${subscription.sourceId}:${subscription.receiver}`;
     const identity = JSON.stringify([this._channel.sessionEpoch, subscription]);
     if (!refresh && this._sentSubscriptions.get(key) === identity) return;
-    if (this._channel.sendRaw({ type: 'subscribe', ...subscription })) {
-      this._sentSubscriptions.set(key, identity);
-      if (subscription.sourceId === 'iq_fft' && subscription.maxFps > 0 && !this._watchIqOnFallback) {
-        this._syncIqWatch(false);
-      }
-    }
+    if (this._channel.sendRaw({ type: 'subscribe', ...subscription })) this._sentSubscriptions.set(key, identity);
   }
 
   private _sendUnsubscribe(subscription: ScopeSubscription): void {
@@ -387,8 +368,6 @@ export class ScopeController {
             'scopeAttachFailed',
           );
         }
-        if (state !== 'connected') this._watchIqSent = false;
-        this._syncIqWatch(this._watchIqOnFallback);
         this._setConnectionEpoch(state === 'connected' && Number.isSafeInteger(channel.sessionEpoch) ? channel.sessionEpoch : 0);
         for (const active of new Set(this._bindings.values())) {
           if (!active.active) continue;
@@ -449,7 +428,6 @@ export class ScopeController {
       catch (error) { this._retire(binding); throw error; }
     }
     if (channel.state === 'connected') {
-      this._syncIqWatch(this._watchIqOnFallback);
       this._setConnectionEpoch(Number.isSafeInteger(channel.sessionEpoch) ? channel.sessionEpoch : 0);
       this._setStreamEpoch(source, Number.isSafeInteger(channel.sessionEpoch) && channel.sessionEpoch > 0 ? channel.sessionEpoch : 0);
       for (const request of stream.subscriptions) this._sendSubscription(source, request);
@@ -477,9 +455,7 @@ export class ScopeController {
     stream?.pause(); stream?.clearMode(); this._arrivals[source] = null;
     if (![...this._bindings.values()].some(active => active.active)) {
       const detach = this._detachChannel; this._detachChannel = null; this._channelGeneration += 1;
-      try { detach?.(); } finally {
-        channel.disconnect(); this._channel = null; this._watchIqSent = false; this._setConnectionEpoch(0);
-      }
+      try { detach?.(); } finally { channel.disconnect(); this._channel = null; this._setConnectionEpoch(0); }
     }
     this._setHealth(source, { demanded: this._sourceDemanded(source), transport: 'disconnected', frameSeen: false });
     this._ensureClock();

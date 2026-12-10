@@ -568,6 +568,7 @@ class SdrStatusPublic(_Strict):
     state: Literal["disabled", "starting", "streaming", "reconnecting", "error"]
     device: str
     deviceId: str | None = None
+    deviceFrameSeq: int | None = None
     sampleRateHz: int
     spanHz: int
     txFrozen: bool
@@ -578,7 +579,6 @@ class SdrStatusPublic(_Strict):
     message: str | None = None
     externalCenterHz: int | None = None
     externalMode: str | None = None
-    fallbackSourceId: Literal["radio", "audio_fft"] | None = None
 
 
 class WsClientsPublic(_Strict):

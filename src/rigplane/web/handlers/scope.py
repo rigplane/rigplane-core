@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from rigplane.scope.hub import HubSubscription, NativeScopeSubscription
+from rigplane.scope.hub import HubSubscription
 from rigplane.scope.models import GrantedSubscription, ScopeTarget
 from rigplane.sdr.types import IQ_FAILURE_MESSAGES
 from rigplane.ws import WS_OP_TEXT
@@ -48,7 +48,6 @@ class ScopeHandler:
         # connection starts at 0, which is never a request.
         self._applied_seq = 0
         self._settled_seq: dict[ScopeTarget, int] = {}
-        self._iq_watch: NativeScopeSubscription | None = None
 
     async def run(self) -> None:
         if self._server is not None:
@@ -70,11 +69,6 @@ class ScopeHandler:
                 if self._server is not None:
                     self._server.unregister_scope_handler(self)
 
-    async def _stop_iq_watch(self) -> None:
-        if self._iq_watch is not None:
-            lease, self._iq_watch = self._iq_watch, None
-            await lease.close()
-
     async def _unsubscribe(self, target: ScopeTarget | None = None) -> None:
         streams = (
             ([self._streams.pop(target)] if target in self._streams else [])
@@ -84,11 +78,6 @@ class ScopeHandler:
         if target is None:
             self._streams.clear()
         failure: BaseException | None = None
-        if target is None:
-            try:
-                await self._stop_iq_watch()
-            except BaseException as exc:
-                failure = exc
         for stream in streams:
             try:
                 try:
@@ -113,19 +102,6 @@ class ScopeHandler:
             kind = message.get("type")
             if kind == "ping":
                 await self._ws.send_text(encode_json({"type": "pong"}))
-            elif kind == "watch_iq":
-                server = self._server
-                if (
-                    message.get("active") is True
-                    and self._iq_watch is None
-                    and server is not None
-                    and not server._stopping
-                    and server._config.iq_source is not None
-                ):
-                    target = ScopeTarget("iq_fft", None)
-                    self._iq_watch = await server.scope_hub.subscribe(target)
-                elif message.get("active") is False:
-                    await self._stop_iq_watch()
             elif kind == "unsubscribe":
                 try:
                     target = decode_scope_target(text)

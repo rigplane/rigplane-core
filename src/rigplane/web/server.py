@@ -144,7 +144,12 @@ from ..sdr import (
     SoapySourceSpec,
 )
 from ..sdr.descriptors import IqDevicePath
-from ..sdr.runtime import build_source, discover_iq_sources, parse_iq_source_spec
+from ..sdr.runtime import (
+    build_source,
+    discover_iq_sources,
+    matches_soapy_device,
+    parse_iq_source_spec,
+)
 from ..sdr.types import (
     IQ_FAILURE_MESSAGES,
     IqDisplayConfig,
@@ -1205,6 +1210,7 @@ class _SdrStatusPayload(TypedDict):
     state: Literal["disabled", "starting", "streaming", "reconnecting", "error"]
     device: str
     deviceId: NotRequired[str]
+    deviceFrameSeq: NotRequired[int]
     sampleRateHz: int
     spanHz: int
     txFrozen: bool
@@ -1215,7 +1221,6 @@ class _SdrStatusPayload(TypedDict):
     message: str | None
     externalCenterHz: int | None
     externalMode: str | None
-    fallbackSourceId: Literal["radio", "audio_fft"] | None
 
 
 class ConnectionManager:
@@ -1540,8 +1545,7 @@ class WebServer:
             )
         self._iq_scope_source: IqFftSource | None = None
         self._iq_reported_failure: IqFailureReason | None = None
-        self._iq_device_label: str | None = None
-        self._iq_device_id: str | None = None
+        self._iq_device: tuple[IqDeviceChoice, IqSourceSpec] | None = None
         self._iq_diagnostic: tuple[IqSourceSpec, IqFailureReason] | None = None
         self._iq_discovery_spec = self._config.iq_source
         self._iq_choices: dict[str, tuple[IqDeviceChoice, IqSourceSpec]] = {}
@@ -2136,14 +2140,12 @@ class WebServer:
                     "SDR (%s): stream recovered", spec.kind if spec else "unknown"
                 )
             self._iq_reported_failure = reason
-        fallback: Literal["radio", "audio_fft"] | None = None
-        if reason and self._scope_hub is not None:
-            registered = self._scope_hub.source_ids()
-            fallback = (
-                "radio"
-                if "radio" in registered
-                else ("audio_fft" if "audio_fft" in registered else None)
-            )
+        device = self._iq_device[0] if self._iq_device is not None else None
+        frame_seq = (
+            self._scope_hub.health("iq_fft").first_pixels_seq
+            if self._scope_hub is not None and device is not None
+            else None
+        )
         rate = source.sample_rate_hz if source else 0
         if isinstance(spec, SoapySourceSpec):
             rate = rate or spec.config.sample_rate_hz
@@ -2152,7 +2154,11 @@ class WebServer:
         retune = source.external_retune if source else None
         payload: _SdrStatusPayload = {
             "state": state,
-            "device": self._iq_device_label
+            "device": (
+                device["label"]
+                if device is not None and frame_seq is not None
+                else None
+            )
             or (
                 "SoapySDR"
                 if isinstance(spec, SoapySourceSpec)
@@ -2174,10 +2180,10 @@ class WebServer:
             "message": message,
             "externalCenterHz": retune.center_freq_hz if retune else None,
             "externalMode": retune.mode if retune else None,
-            "fallbackSourceId": fallback,
         }
-        if self._iq_device_id is not None:
-            payload["deviceId"] = self._iq_device_id
+        if device is not None and frame_seq is not None:
+            payload["deviceId"] = device["id"]
+            payload["deviceFrameSeq"] = frame_seq
         return payload
 
     def _sdr_status_key(self) -> tuple[object, ...]:
@@ -4009,6 +4015,7 @@ class WebServer:
                     if provider.reason in (
                         "vendor_api_missing",
                         "vendor_api_unavailable",
+                        "remote_connection_refused",
                     ):
                         reason = provider.reason
                     elif provider.availability in (
@@ -5216,7 +5223,11 @@ class WebServer:
                 message = None
                 if outcome.reason == "packaged_probe_unavailable":
                     message = "IQ discovery is unavailable in this installation."
-                elif outcome.reason in ("vendor_api_missing", "vendor_api_unavailable"):
+                elif outcome.reason in (
+                    "vendor_api_missing",
+                    "vendor_api_unavailable",
+                    "remote_connection_refused",
+                ):
                     message = IQ_FAILURE_MESSAGES[outcome.reason]
                 elif outcome.availability in (
                     "binding_missing",
@@ -5238,15 +5249,17 @@ class WebServer:
                     )
                 if message is not None:
                     logger.warning(
-                        "IQ discovery (%s): availability=%s state=%s reason=%s",
+                        "IQ discovery (%s): availability=%s state=%s reason=%s. %s",
                         kind,
                         outcome.availability,
                         outcome.state,
                         outcome.reason,
+                        message,
                     )
                     failures.append(f"{kind}: {message}")
             previous = self._iq_choices
             self._iq_choices = {}
+            configured = self._config.iq_source
             for item in discovery.sources:
                 path_params = dict(item.path)
                 if item.kind == "soapy" and isinstance(spec, SoapySourceSpec):
@@ -5256,9 +5269,18 @@ class WebServer:
                         extra_settings=spec.config.extra_settings,
                     )
                 candidate = parse_iq_source_spec(item.kind, path_params)
-                active = candidate == self._config.iq_source
+                selected = self._iq_device
+                selected_spec = selected[1] if selected is not None else configured
+                active = candidate == selected_spec or (
+                    selected is None
+                    and isinstance(candidate, SoapySourceSpec)
+                    and isinstance(configured, SoapySourceSpec)
+                    and matches_soapy_device(
+                        configured.config.device_args, candidate.config.device_args
+                    )
+                )
                 choice_id = (
-                    (self._iq_device_id if active else None)
+                    (selected[0]["id"] if active and selected is not None else None)
                     or next(
                         (
                             key
@@ -5289,9 +5311,8 @@ class WebServer:
                     busy=item.busy,
                 )
                 self._iq_choices[choice_id] = (record, candidate)
-                if active and self._iq_device_id is None:
-                    self._iq_device_id = choice_id
-                    self._iq_device_label = record["label"]
+                if active and selected is None:
+                    self._iq_device = (record, candidate)
             devices = [record for record, _ in self._iq_choices.values()]
         failed = bool(failures and not devices)
         await self._send_json(
@@ -5340,8 +5361,7 @@ class WebServer:
                 if self._config.iq_source is None and self._server is not None:
                     self._spawn(self._publish_iq_status())
                 self._config.iq_source = spec
-                self._iq_device_label = record["label"]
-                self._iq_device_id = record["id"]
+                self._iq_device = choice
 
             if current is None:
                 hub.register("iq_fft", replacement, retry_interval=_IQ_START_RETRY_S)

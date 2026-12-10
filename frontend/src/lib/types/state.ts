@@ -398,6 +398,7 @@ export interface SdrStatusPublic {
   state: "disabled" | "starting" | "streaming" | "reconnecting" | "error";
   device: string;
   deviceId?: string | null;
+  deviceFrameSeq?: number | null;
   sampleRateHz: number;
   spanHz: number;
   txFrozen: boolean;
@@ -411,6 +412,7 @@ export interface SdrStatusPublic {
         | "module_missing"
         | "vendor_api_missing"
         | "vendor_api_unavailable"
+        | "remote_connection_refused"
         | "no_device"
         | "device_busy"
         | "stream_stalled"
@@ -420,7 +422,6 @@ export interface SdrStatusPublic {
   message?: string | null;
   externalCenterHz?: number | null;
   externalMode?: string | null;
-  fallbackSourceId?: ("radio" | "audio_fft") | null;
 }
 /**
  * Structured RX-audio failure facts, served by ``GET

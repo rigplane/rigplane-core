@@ -35,6 +35,8 @@ class ScopeHealth:
     last_pixels_at: float | None = None
     out_of_range: bool = False
     coverage: Coverage | None = None
+    # The first usable wire frame since registration or explicit restart.
+    first_pixels_seq: int | None = None
 
 
 @dataclass
@@ -480,15 +482,20 @@ class ScopeHub:
         if generation != source.generation or not source.clients:
             return
         now = self._loop.time()
+        seq = source.sequences.get(frame.receiver, 0) + 1
+        source.sequences[frame.receiver] = seq
+        wire_seq = seq % (2**32)
         previous = source.health.get(frame.receiver, ScopeHealth())
+        first_pixels_seq = previous.first_pixels_seq
+        if first_pixels_seq is None and frame.pixels and not frame.out_of_range:
+            first_pixels_seq = wire_seq
         source.health[frame.receiver] = ScopeHealth(
             now,
             now if frame.pixels else previous.last_pixels_at,
             frame.out_of_range,
             frame.coverage,
+            first_pixels_seq,
         )
-        seq = source.sequences.get(frame.receiver, 0) + 1
-        source.sequences[frame.receiver] = seq
         encoded: dict[tuple[int, View, Coverage | None], bytes] = {}
         native_width = (
             frame.native_width
@@ -565,7 +572,7 @@ class ScopeHub:
                         pixels,
                         frame.out_of_range,
                         frame.epoch,
-                        seq % (2**32),
+                        wire_seq,
                         None,
                     )
                 )

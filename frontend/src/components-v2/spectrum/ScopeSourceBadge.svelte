@@ -48,6 +48,10 @@
     }
   }
 
+  function knownSdrState(state: SdrSourceState): SdrSourceState | undefined {
+    return state === 'disabled' || sdrStateTone(state) !== 'neutral' ? state : undefined;
+  }
+
   /** The badge's tooltip/accessible-name text: the source, its SDR
    *  lifecycle state, and `lastError` when the payload reports one. */
   export function scopeSourceBadgeText(
@@ -56,7 +60,8 @@
   ): string {
     const label = scopeSourceLabel(source);
     if (source !== 'sdr' || sdr === null) return `Scope source: ${label}`;
-    const parts = [`${label} ${sdr.state}`];
+    const state = knownSdrState(sdr.state);
+    const parts = [state === undefined ? label : `${label} ${state}`];
     const message = sdr.message ?? sdr.lastError;
     if (message) parts.push(message);
     if (sdr.externalCenterHz != null) parts.push(
@@ -83,7 +88,7 @@
     data-testid="scope-source-badge"
     data-source={source}
     data-tone={tone}
-    data-sdr-state={source === 'sdr' && sdr !== null ? sdr.state : undefined}
+    data-sdr-state={source === 'sdr' && sdr !== null ? knownSdrState(sdr.state) : undefined}
     role="status"
     aria-label={text}
     title={text}

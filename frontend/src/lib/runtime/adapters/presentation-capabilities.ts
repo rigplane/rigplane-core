@@ -1,5 +1,4 @@
-import { resolveScopeSourceId } from './scope-adapter';
-import type { Capabilities, VfoScheme } from '$lib/types/capabilities';
+import { isScopeSourceId, resolveScopeSourceId, type Capabilities, type VfoScheme } from '$lib/types/capabilities';
 
 export type ReceiverId = 'MAIN' | 'SUB';
 export type VfoSlotId = 'A' | 'B';
@@ -85,7 +84,7 @@ export function derivePresentationCapabilities(caps: Capabilities): Presentation
   ];
   const sourceId = resolveScopeSourceId(caps);
   const source = sourceId === 'radio' || sourceId === 'iq_fft' ? 'hardware' : sourceId;
-  const defaultSource = caps.scopeDefaultSourceId != null ? source
+  const defaultSource = isScopeSourceId(caps.scopeDefaultSourceId) ? source
     : (source === 'hardware' && hardwareScopeAvailable)
       || (source === 'audio_fft' && audioFftAvailable) ? source : null;
   if (source != null && defaultSource === null) diagnostics.push('invalid-scope-source');

@@ -15,8 +15,6 @@ import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/suppor
 import { SpectrumRenderer, defaultSpectrumOptions } from '$lib/renderers/spectrum-renderer';
 import { WaterfallRenderer, defaultWaterfallOptions } from '$lib/renderers/waterfall-renderer';
 import type { WsChannel } from '$lib/transport/ws-client';
-import type { Capabilities } from '$lib/types/capabilities';
-import type { SdrStatusPublic } from '$lib/types/state';
 import producerFixtures from './fixtures/audio-fft-producer-frames.json';
 
 const h = vi.hoisted(() => ({ scope: null as unknown, host: null as unknown }));
@@ -303,43 +301,6 @@ describe('MOR-2545 PR2 — the scope status renders exactly once on both desktop
 });
 
 describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOUT_MS }, () => {
-  it('moves the desktop lease and frames from IQ to AF when the station falls back', async () => {
-    select(false);
-    const caps: Capabilities = {
-      ...IC7300_CAPABILITIES, providerGeneration: 1, scope: false, scopeSource: 'sdr',
-      scopeDefaultSourceId: 'iq_fft', scopeSources: ['iq_fft', 'audio_fft'],
-      audioFftAvailable: true, vfoReadback: 'none',
-    };
-    const status: SdrStatusPublic = {
-      state: 'starting', device: 'Test IQ', sampleRateHz: 48_000, spanHz: 24_000,
-      txFrozen: false, overflowCount: 0, lastError: null,
-    };
-    setCapabilities(caps);
-    scope.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
-    radio.current = { ...radio.current!, sdr: status };
-    mountPanel();
-    const requestsFrames = (source: 'iq_fft' | 'audio_fft') => (message: Record<string, unknown>) =>
-      message['type'] === 'subscribe' && message['sourceId'] === source && Number(message['maxFps']) > 0;
-    await hardware.sent(requestsFrames('iq_fft'));
-    expect(host.snapshot('hardware-scope').demand).toBe(1);
-
-    radio.current = { ...radio.current!, sdr: {
-      ...status, state: 'error', reasonCode: 'device_busy', fallbackSourceId: 'audio_fft',
-    } };
-    scope.configureSources(caps.scopeSources ?? [], 'audio_fft', true);
-    flushSync();
-    await audio.sent(requestsFrames('audio_fft'));
-    expect(host.snapshot('hardware-scope').demand).toBe(0);
-    const panel = target.querySelector('.content-center .spectrum-panel')!;
-    expect(panel.textContent).toContain('Audio FFT · AF');
-    const render = vi.spyOn(SpectrumRenderer.prototype, 'render');
-    const input = producerFrame();
-    audio.fire(input.data);
-    draw();
-    expect(scope.stream('audio_fft').latest('audio_fft:*')?.pixels).toEqual(input.pixels);
-    expect(render.mock.calls.at(-1)?.[4]).toMatchObject({ centerHz: 6000, showRfOverlays: false });
-  });
-
   it('renders parsed audio FFT in the real SDR center with AF bounds and no RF actions', async () => {
     select(true);
     const render = vi.spyOn(SpectrumRenderer.prototype, 'render');

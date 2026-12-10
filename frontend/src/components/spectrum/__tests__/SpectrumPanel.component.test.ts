@@ -3652,16 +3652,16 @@ describe('SDR scope source routing (MOR-3158)', () => {
     expect(badge.dataset.sdrState).toBe('reconnecting');
   });
 
-  it('keeps the SDR failure and device selector available during audio FFT fallback', () => {
+  it('shows the plain failure while keeping the IQ scope selected', () => {
     const message = 'Release the IQ device and retry.';
-    selectSdrSource(sdrLeaf({ state: 'error', message, fallbackSourceId: 'audio_fft' }));
+    selectSdrSource(sdrLeaf({ state: 'error', message }));
     runtimeHarness.state.currentCaps = Object.freeze({
-      scopeSource: 'sdr', scopeDefaultSourceId: 'audio_fft',
+      scopeSource: 'sdr', scopeDefaultSourceId: 'iq_fft',
       scopeSources: ['iq_fft', 'audio_fft'], audioFftAvailable: true,
     });
     refreshSpectrumAuthority();
     const target = mountPanel();
-    expect(target.querySelector('.audio-source-label')?.textContent).toContain('Audio FFT · AF');
+    expect(target.querySelector('.audio-source-label')).toBeNull();
     expect(target.querySelector('[data-testid="scope-source-badge"]')?.getAttribute('title'))
       .toContain(message);
     expect([...target.querySelectorAll('[role="status"]')].some(node => node.textContent === message))
@@ -3670,7 +3670,30 @@ describe('SDR scope source routing (MOR-3158)', () => {
       .toBe(true);
   });
 
-  it('shows the station-selected device after a switch from another browser', async () => {
+  it('ignores unknown station enums while continuing to display IQ frames', () => {
+    selectSdrSource({ ...sdrLeaf(), state: 'calibrating', reasonCode: 'new_reason' });
+    runtimeHarness.state.currentCaps = Object.freeze({
+      scopeSource: 'sdr', scopeDefaultSourceId: 'network_fft',
+      scopeSources: ['network_fft', 'iq_fft', 'audio_fft'], audioFftAvailable: true,
+    });
+    refreshSpectrumAuthority();
+    const target = mountPanel();
+    emitFrame();
+    const badge = target.querySelector<HTMLElement>('[data-testid="scope-source-badge"]')!;
+    expect(badge.title).toBe('Scope source: SDR');
+    expect(target.querySelector('.audio-source-label')).toBeNull();
+    expect(target.querySelector('.freq-axis')).not.toBeNull();
+    expect(scopeControllerHarness.stream('hardware').latest('iq_fft:*')?.seq).toBe(1);
+    const unknown = encodeScopeWire({ sequence: 2 });
+    unknown[1] = 0xff;
+    harnessChannels.scope!.fire(unknown);
+    flushSync();
+    expect(scopeControllerHarness.stream('hardware').latest('iq_fft:*')?.seq).toBe(1);
+    emitFrame({ sequence: 3 });
+    expect(scopeControllerHarness.stream('hardware').latest('iq_fft:*')?.seq).toBe(3);
+  });
+
+  it('labels the selected device only after its pixels arrive on the existing IQ stream', async () => {
     const inventory: IqDeviceInventory = {
       devices: [
         { id: 'a', label: 'Device A', sampleRateHz: 48_000, reason: 'Discovered', busy: false },
@@ -3683,14 +3706,16 @@ describe('SDR scope source routing (MOR-3158)', () => {
       new Response(JSON.stringify(init?.method === 'POST' ? { id: 'b' } : inventory)));
     vi.stubGlobal('fetch', fetch);
     try {
-      selectSdrSource(sdrLeaf({ device: 'Device A', deviceId: 'a' }));
+      selectSdrSource(sdrLeaf({ device: 'Device A', deviceId: 'a', deviceFrameSeq: 1 }));
       runtimeHarness.state.currentCaps = Object.freeze({
-        scopeDefaultSourceId: 'iq_fft', scopeSources: ['iq_fft'],
+        scopeSource: 'sdr', scopeDefaultSourceId: 'iq_fft', scopeSources: ['iq_fft'],
       });
       const target = mountPanel();
+      emitFrame({ sequence: 1 });
       [...target.querySelectorAll('button')].find(button => button.textContent === 'IQ devices')!.click();
       const picker = () => target.querySelector<HTMLSelectElement>('select[aria-label="IQ device"]')!;
       await vi.waitFor(() => expect(picker()?.value).toBe('a'));
+      await vi.waitFor(() => expect(spectrumRendererHarness.render.mock.calls.at(-1)?.[1][0]).toBe(64));
       expect(picker().selectedOptions[0]?.textContent).toContain(
         `${sdrLeaf().sampleRateHz.toLocaleString()} Hz`,
       );
@@ -3701,10 +3726,22 @@ describe('SDR scope source routing (MOR-3158)', () => {
         expect(picker().disabled).toBe(false);
       });
       expect(picker().value).toBe('a');
-      replaceSdrLeaf(sdrLeaf({ device: 'Device B', deviceId: 'b' }));
+      replaceSdrLeaf(sdrLeaf({ state: 'starting' }));
       flushSync();
+      expect(picker().value).toBe('');
+      replaceSdrLeaf(sdrLeaf({ device: 'Device B', deviceId: 'b', deviceFrameSeq: 3 }));
+      flushSync();
+      expect(picker().value).toBe('');
+      spectrumRendererHarness.render.mockClear();
+      emitFrame({ sequence: 2, pixels: new Uint8Array(475).fill(64) });
+      await flushWaterfallPaint();
+      expect(picker().value).toBe('');
+      expect(spectrumRendererHarness.render).not.toHaveBeenCalled();
+      emitFrame({ sequence: 3, pixels: new Uint8Array(475).fill(128) });
       expect(picker().value).toBe('b');
-      replaceSdrLeaf(sdrLeaf({ device: 'Device A', deviceId: 'a' }));
+      await vi.waitFor(() => expect(spectrumRendererHarness.render.mock.calls.at(-1)?.[1][0]).toBe(128));
+      emitFrame({ sequence: 4 });
+      replaceSdrLeaf(sdrLeaf({ device: 'Device A', deviceId: 'a', deviceFrameSeq: 4 }));
       flushSync();
       expect(picker().value).toBe('a');
     } finally {
@@ -3712,11 +3749,11 @@ describe('SDR scope source routing (MOR-3158)', () => {
     }
   });
 
-  it('shows a failed provider probe in the picker', async () => {
+  it('shows a refused SoapyRemote connection in the picker', async () => {
     const inventory: IqDeviceInventory = {
       devices: [],
-      providers: { soapy: { availability: 'unknown', state: 'timeout', reason: null } },
-      message: 'soapy: IQ device discovery timed out. Check the provider service and retry.',
+      providers: { soapy: { availability: 'available', state: 'error', reason: 'remote_connection_refused' } },
+      message: 'soapy: The SoapyRemote server refused the connection. Check its address and that it is running.',
     };
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(inventory), { status: 503 })));
     try {

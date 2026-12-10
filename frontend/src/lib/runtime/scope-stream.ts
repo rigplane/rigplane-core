@@ -245,10 +245,10 @@ export class ScopeStream {
     this.context = { ...this.context, source, sourceId };
     if (this.surfaces.size > 0) {
       for (const [token, request] of this.surfaces) this.surfaces.set(token, { ...request, sourceId,
-        receiver: source === 'radio' ? request.receiver ?? 0 : null });
+        receiver: source === 'radio' ? request.receiver : null });
       this.publishSurfaceDemand();
     } else if (this.subscriptionValue) this.setSubscription({ ...this.subscriptionValue, sourceId,
-      receiver: source === 'radio' ? this.subscriptionValue.receiver ?? 0 : null });
+      receiver: source === 'radio' ? this.subscriptionValue.receiver : null });
     else this.reset();
   }
 
@@ -276,7 +276,11 @@ export class ScopeStream {
   /** The controller's one binary ingress routes already-qualified frames here. */
   ingress(ingressed: ScopeIngressResult, receivedAt?: number): void {
     if (this.disposed || this.detach === null) return;
-    if (!ingressed.ok) { this.reset(); this.malformed?.(ingressed.reason); return; }
+    if (!ingressed.ok) {
+      if (ingressed.reason !== 'source') this.reset();
+      this.malformed?.(ingressed.reason);
+      return;
+    }
     const subscription = this.matchingSubscription(ingressed.geometry);
     if ((this.subscriptionKey !== null && subscription === null) || subscription?.maxFps === 0) return;
     this.accept({ ...ingressed, geometry: { ...ingressed.geometry, mode: this.context.mode ?? 0 } }, receivedAt);

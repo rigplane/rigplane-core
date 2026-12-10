@@ -86,14 +86,7 @@ import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semant
 import { resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
 import { toRadioViewModel } from './radio-view-model-adapter';
 
-/** Configured selection is distinct from source availability, including failed optional providers. */
-export function resolveScopeSourceId(caps: Pick<Capabilities, 'scopeDefaultSourceId' | 'scopeSources' | 'scopeSource'> | null): ScopeFrame['source'] | null {
-  if (caps?.scopeDefaultSourceId != null) return caps.scopeDefaultSourceId;
-  if (caps?.scopeSources) return caps.scopeSources.includes('radio') ? 'radio'
-    : caps.scopeSources.includes('iq_fft') ? 'iq_fft' : caps.scopeSources.includes('audio_fft') ? 'audio_fft' : null;
-  return caps?.scopeSource === 'sdr' ? 'iq_fft' : caps?.scopeSource === 'hardware' ? 'radio'
-    : caps?.scopeSource === 'audio_fft' ? 'audio_fft' : null;
-}
+export { resolveScopeSourceId } from '$lib/types/capabilities';
 
 type DeepReadonly<T> = T extends readonly (infer U)[] ? readonly DeepReadonly<U>[]
   : T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;

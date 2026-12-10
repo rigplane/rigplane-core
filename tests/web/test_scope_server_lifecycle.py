@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import socket
 from dataclasses import replace
 from types import SimpleNamespace
@@ -120,23 +121,26 @@ async def test_iq_device_switch_recovers_occupied_port_with_existing_subscriptio
                 status = SdrStatusPublic.model_validate(
                     server.build_public_state()["sdr"]
                 )
-                assert status.deviceId == a["id"]
+                assert status.deviceId is None
                 before.pump(4)
                 await await_until(
                     lambda: server.scope_hub.health("iq_fft").last_pixels_at is not None
                 )
+                frame_a = decode_scope_frame_v2(await subscription.receive())
+                status = SdrStatusPublic.model_validate(
+                    server.build_public_state()["sdr"]
+                )
+                assert status.deviceId == a["id"]
+                assert status.deviceFrameSeq is not None
+                assert status.deviceFrameSeq <= frame_a.seq
                 async with second.post(url, json={"id": b["id"]}) as response:
                     assert response.status == 503
                     assert "free its receive port" in (await response.json())["message"]
                 status = SdrStatusPublic.model_validate(
                     server.build_public_state()["sdr"]
                 )
-                assert (status.deviceId, status.device, status.reasonCode) == (
-                    b["id"],
-                    "Device B",
-                    "device_busy",
-                )
-                assert status.fallbackSourceId is None
+                assert status.deviceId is None and status.deviceFrameSeq is None
+                assert status.reasonCode == "device_busy"
                 assert not before.is_open and not udp.is_open
                 assert "IQ device selection failed" in caplog.text
                 assert server.scope_hub.health("iq_fft").last_pixels_at is None
@@ -144,6 +148,10 @@ async def test_iq_device_switch_recovers_occupied_port_with_existing_subscriptio
                 occupied.close()
                 await virtual_clock.elapse(web_server._IQ_START_RETRY_S + 0.1)
                 assert udp.bound_receive_port == port
+                status = SdrStatusPublic.model_validate(
+                    server.build_public_state()["sdr"]
+                )
+                assert status.deviceId is None and status.deviceFrameSeq is None
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as radio:
                     packet = bytes(replacement.samples_per_datagram * 4)
                     for _ in range(30):
@@ -154,13 +162,19 @@ async def test_iq_device_switch_recovers_occupied_port_with_existing_subscriptio
                         )
                     )
                 frame = decode_scope_frame_v2(await subscription.receive())
-                assert frame.source == "iq_fft" and frame.pixels and frame.seq > 1
+                assert (
+                    frame.source == "iq_fft"
+                    and frame.pixels
+                    and frame.seq > frame_a.seq
+                )
                 async with first.get(url) as response:
                     assert (await response.json())["devices"][1]["id"] == b["id"]
                 status = SdrStatusPublic.model_validate(
                     server.build_public_state()["sdr"]
                 )
                 assert (status.deviceId, status.state) == (b["id"], "streaming")
+                assert status.deviceFrameSeq is not None
+                assert frame_a.seq < status.deviceFrameSeq <= frame.seq
         finally:
             await subscription.close()
             await server.stop()
@@ -207,6 +221,112 @@ async def test_iq_inventory_preserves_provider_outcome(
                 in caplog.text
             )
             assert f"state={provider.state}" in caplog.text
+    finally:
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "args"),
+    [
+        ("found", "driver=remote,remote=127.0.0.1"),
+        ("found", "remote=127.0.0.1:55132,driver=remote,serial=A"),
+        ("empty", "driver=remote,remote=127.0.0.1"),
+        ("refused", "driver=remote,remote=127.0.0.1"),
+    ],
+)
+async def test_iq_inventory_probes_the_configured_soapy_remote(
+    monkeypatch, tmp_path, caplog, scenario, args
+):
+    (tmp_path / "SoapySDR.py").write_text(
+        r"""
+import os
+
+def listModules():
+    return ["/effective/modules/libremoteSupport.so"]
+
+def loadModule(path):
+    return ""
+
+def getLoaderResult(path):
+    return {"remote": ""}
+
+def KwargsFromString(args):
+    return dict(pair.split("=", 1) for pair in args.split(",") if pair)
+
+def KwargsToString(args):
+    return ",".join(f"{key}={value}" for key, value in args.items())
+
+class Device:
+    @staticmethod
+    def enumerate(args):
+        scenario = os.environ["TEST_SOAPY_REMOTE_SCENARIO"]
+        assert args["driver"] == "remote"
+        assert args["remote"] in ("127.0.0.1", "127.0.0.1:55132")
+        if scenario == "refused":
+            os.write(2, b"[ERROR] SoapyRemote::findRemote(tcp://127.0.0.1:55132) "
+                        b"-- connect failed: Connection refused\n")
+        if scenario != "found":
+            return []
+        return [dict(driver="remote", remote="tcp://127.0.0.1:55132",
+                     serial=serial, mode=mode, label=f"RSPduo ({serial})",
+                     **{"remote:driver": "sdrplay"})
+                for serial in ("A", "B") if args.get("serial", serial) == serial
+                for mode in ("DT", "ST")]
+""",
+        encoding="utf-8",
+    )
+    pythonpath = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv(
+        "PYTHONPATH", str(tmp_path) + (os.pathsep + pythonpath if pythonpath else "")
+    )
+    monkeypatch.setenv("TEST_SOAPY_REMOTE_SCENARIO", scenario)
+    provider = FakeIqSource(center_freq_hz=14_100_000, sample_rate_hz=48_000)
+    server = WebServer(
+        None,
+        WebConfig(
+            host="127.0.0.1",
+            port=0,
+            radio_model="IC-705",
+            sdr_config=SdrConfig(args, sample_rate_hz=48_000),
+            sdr_source_factory=lambda _: provider,
+        ),
+    )
+    await server.start()
+    try:
+        host, port = _addr(server)
+        async with aiohttp.ClientSession() as client:
+            async with client.get(f"http://{host}:{port}{IQ_DEVICES_PATH}") as response:
+                assert response.status == (503 if scenario == "refused" else 200)
+                inventory = await response.json()
+        if scenario == "refused":
+            assert inventory["devices"] == []
+            assert (
+                inventory["providers"]["soapy"]["reason"] == "remote_connection_refused"
+            )
+            assert "SoapyRemote server refused the connection" in inventory["message"]
+            assert "state=error reason=remote_connection_refused" in caplog.text
+        elif scenario == "empty":
+            assert inventory["devices"] == []
+            assert inventory["providers"]["soapy"]["state"] == "empty"
+            assert inventory["message"] is None
+        else:
+            first = inventory["devices"][0]
+            assert first["label"] == "Remote SDRplay RSPduo (A)"
+            _seed_audio_facts(server, frequency=14_100_000)
+            lease = await server.scope_hub.subscribe(
+                Subscription("iq_fft", None, View(14_090_000, 14_110_000), 100, 20)
+            )
+            try:
+                provider.pump(4)
+                frame = decode_scope_frame_v2(
+                    await asyncio.wait_for(lease.receive(), 2)
+                )
+                status = SdrStatusPublic.model_validate(
+                    server.build_public_state()["sdr"]
+                )
+                assert frame.pixels and status.deviceId == first["id"]
+            finally:
+                await lease.close()
     finally:
         await server.stop()
 
@@ -271,7 +391,7 @@ async def test_cli_selection_is_separate_from_all_available_sources(
 
 
 @pytest.mark.parametrize("model", ["IC-705", "FT-991A", "G7250"])
-async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries(model):
+async def test_optional_sdr_failure_keeps_other_scope_sources_selectable(model):
     attempts = 0
     available = False
     provider = FakeIqSource(center_freq_hz=14_074_000, sample_rate_hz=48_000)
@@ -309,12 +429,10 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries(m
     assert lease.granted.coverage is None
     await lease.close()
     assert server._sdr_status_payload()["reasonCode"] == "binding_missing"
-    assert server._sdr_status_payload()["fallbackSourceId"] == "audio_fft"
-    fallback_targets = [("audio_fft", None)]
+    targets = [("audio_fft", None)]
     if radio is not None:
         server.scope_hub.register("radio", radio)
-        fallback_targets.insert(0, ("radio", 0))
-        assert server._sdr_status_payload()["fallbackSourceId"] == "radio"
+        targets.insert(0, ("radio", 0))
     try:
         host, port = _addr(server)
         async with aiohttp.ClientSession() as client:
@@ -323,7 +441,7 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries(m
             ) as response:
                 assert response.status == 200
             async with client.ws_connect(f"http://{host}:{port}/api/v1/scope") as ws:
-                for source_id, receiver in fallback_targets:
+                for source_id, receiver in targets:
                     await ws.send_str(
                         encode_scope_subscription(
                             Subscription(
@@ -350,8 +468,15 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries(m
                     assert decode_scope_frame_v2(message.data).source == source_id
                 assert attempts == 1
                 available = True
-                await ws.send_json({"type": "watch_iq", "active": True})
-                await await_until(lambda: provider.is_open)
+                await ws.send_str(
+                    encode_scope_subscription(
+                        Subscription(
+                            "iq_fft", None, View(14_064_000, 14_084_000), 100, 20
+                        )
+                    )
+                )
+                assert (await ws.receive_json(timeout=2))["type"] == "granted"
+                assert provider.is_open
                 assert server._sdr_status_payload()["reasonCode"] == "binding_missing"
                 provider.pump(4)
                 await await_until(

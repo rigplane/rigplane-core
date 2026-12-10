@@ -102,11 +102,15 @@ def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDisco
     try:
         matches = soapy.Device.enumerate(filters)
     except OSError as exc:
+        if driver == "remote" and exc.errno == errno.ECONNREFUSED:
+            reason = "remote_connection_refused"
         return IqProviderDiscovery(
             "available", "busy" if exc.errno == errno.EBUSY else "error", reason=reason
         )
     except RuntimeError as exc:
-        if _sdrplay_api_unavailable(str(exc)):
+        if driver == "remote" and "connection refused" in str(exc).casefold():
+            reason = "remote_connection_refused"
+        elif _sdrplay_api_unavailable(str(exc)):
             reason = "vendor_api_unavailable"
         return IqProviderDiscovery("available", "error", reason=reason)
 
@@ -173,19 +177,27 @@ def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDisco
 
 
 def _discovery_main() -> None:
-    from .runtime import apply_remote_only_env
+    from .runtime import apply_remote_only_env, uses_remote_driver
 
     args, rate, root = json.load(sys.stdin)
     apply_remote_only_env(args, create_root=lambda: root)
     result = _inspect_soapy(args, rate)
     if result.availability == "available" and result.state != "busy":
-        with Path(root, "native.log").open(encoding="utf-8", errors="replace") as log:
-            if any(_sdrplay_api_unavailable(line) for line in log):
-                result = replace(
-                    result,
-                    state="found" if result.paths else "error",
-                    reason="vendor_api_unavailable",
-                )
+        native_log = Path(root, "native.log").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        if (
+            not result.paths
+            and uses_remote_driver(args)
+            and "connection refused" in native_log.casefold()
+        ):
+            result = replace(result, state="error", reason="remote_connection_refused")
+        elif any(_sdrplay_api_unavailable(line) for line in native_log.splitlines()):
+            result = replace(
+                result,
+                state="found" if result.paths else "error",
+                reason="vendor_api_unavailable",
+            )
     Path(root, "result.json").write_text(json.dumps(asdict(result)), encoding="utf-8")
 
 
