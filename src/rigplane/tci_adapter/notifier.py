@@ -18,6 +18,7 @@ from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
 from .commands import (
+    CANONICAL_TCI_MODE_ORDER,
     TCI_CHANNELS_COUNT,
     TCI_PROTOCOL_NAME,
     TCI_PROTOCOL_VERSION,
@@ -35,6 +36,8 @@ __all__ = [
     "announced_modulations",
     "authority_keyed",
     "drive_percent",
+    "modulation_line",
+    "profile_mode_target",
     "project_state",
     "store_power_to_percent",
     "supports_data_mode",
@@ -376,11 +379,38 @@ def authority_keyed(authority: Any) -> bool:
         return bool(intent)
 
 
+def profile_mode_target(radio: Any, name: str) -> str:
+    """Prefer an exact native mode, then a declared alias or family default."""
+    profile = getattr(radio, "profile", None)
+    modes = getattr(profile, "modes", None)
+    if not isinstance(modes, (tuple, list)) or name in modes:
+        return name
+    for native, entry in getattr(profile, "mode_entries", {}).items():
+        if entry.hamlib == name and entry.data_partner is None:
+            return native
+    family = getattr(profile, "mode_families", {}).get(name.lower(), ())
+    return family[0] if family else name
+
+
 def announced_modulations(radio: Any) -> tuple[str, ...]:
     """The TCI names this radio supports (profile modes plus DATA surface)."""
-    return modulations_list(
+    supported = modulations_list(
         _profile_modes(radio), data_capable=supports_data_mode(radio)
     )
+    return tuple(
+        name
+        for name in CANONICAL_TCI_MODE_ORDER
+        if name in supported
+        or (not TCI_TO_CORE_MODE[name][1] and profile_mode_target(radio, name) != name)
+    )
+
+
+def modulation_line(store: StateStore, modulation: str) -> str:
+    """Render CW-L as CW on the wire without changing control projections."""
+    mode = _store_first(store, _MODE_A_PATHS)
+    if _mode_name(mode) == "CW-L" and not _project_data(store):
+        modulation = "CW"
+    return f"modulation:0,{modulation};"
 
 
 def _project_modulation(
@@ -659,7 +689,7 @@ class TciNotifier:
             f"if:0,1,{state.freq_b - state.freq_a};",
             f"vfo:0,0,{state.freq_a};",
             f"vfo:0,1,{state.freq_b};",
-            f"modulation:0,{state.modulation};",
+            modulation_line(self._store, state.modulation),
             f"trx:0,{_bool(state.ptt)};",
             "tune:0,false;",
             f"drive:0,{state.drive};",

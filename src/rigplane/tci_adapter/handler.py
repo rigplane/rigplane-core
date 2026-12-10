@@ -57,6 +57,8 @@ from .notifier import (
     announced_modulations,
     authority_keyed,
     drive_percent,
+    modulation_line,
+    profile_mode_target,
     project_state,
     supports_data_mode,
     tx_frequency,
@@ -492,7 +494,7 @@ class TciAdapterHandler:
 
     async def _read_modulation(self) -> CommandOutcome:
         state = await self._state()
-        return self._reply(f"modulation:0,{state.modulation};")
+        return self._reply(modulation_line(self._store, state.modulation))
 
     async def _read_split(self) -> CommandOutcome:
         state = await self._state()
@@ -797,8 +799,9 @@ class TciAdapterHandler:
         if name not in announced_modulations(self._radio):
             return await self._sender_current(self._read_modulation())
         mode, data_on = TCI_TO_CORE_MODE[name]
+        native = mode.name if data_on else profile_mode_target(self._radio, mode.name)
         try:
-            intent = self._intent("set_mode", {"mode": mode.name, "receiver": 0})
+            intent = self._intent("set_mode", {"mode": native, "receiver": 0})
             await self._execute_write(intent)
             ticket = self._capture_ticket()
             if data_on:
@@ -811,8 +814,8 @@ class TciAdapterHandler:
             _, policy_input = rigctld_wsjtx_policy(resolve_audio_route(self._radio))
             self._tx_required = (name, data_value, policy_input)
             self._notifier.note_modulation(name)
-        except Exception:
-            logger.debug("tci %s: set_mode failed", self._owner, exc_info=True)
+        except Exception as exc:
+            logger.warning("tci %s: set_mode %s failed: %s", self._owner, native, exc)
             return await self._sender_current(self._read_modulation())
         return self._reply(f"modulation:0,{name};")
 
