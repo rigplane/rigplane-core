@@ -139,13 +139,14 @@ def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDisco
                     "rspduo" in name.casefold() for name in (label, hardware_name or "")
                 )
             ):
+                # SoapyRemote forwards SDRplay's hardware serial across endpoints.
                 physical_id = f"soapy:sdrplay:rspduo:{serial}"
-                preference = int(params.get("mode") == "ST")
+                # Prefer Single Tuner, then a direct connection for the same mode.
+                single_tuner = params.get("mode") == "ST"
+                preference = 2 * int(single_tuner) + int(not remote_endpoint)
                 label = f"SDRplay RSPduo ({serial})"
                 hardware_name = "RSPduo"
                 if remote_endpoint:
-                    remote_identity = json.dumps((remote_endpoint, serial))
-                    physical_id = f"soapy:remote:sdrplay:rspduo:{remote_identity}"
                     label = f"Remote {label}"
             elif is_remote:
                 serial = None

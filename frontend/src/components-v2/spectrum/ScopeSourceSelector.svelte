@@ -63,9 +63,7 @@
       >{scopeSourceLabel(source)}</span>
     {/each}
   </span>
-{/if}
-
-{#if deviceSelection}
+{/if}{#if deviceSelection}
   <button type="button" onclick={discover} disabled={pending}>IQ devices</button>
   {#if devices?.length}
     <select aria-label="IQ device" value={selected} disabled={pending}

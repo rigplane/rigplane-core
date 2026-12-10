@@ -3650,6 +3650,24 @@ describe('SDR scope source routing (MOR-3158)', () => {
     expect(badge.dataset.sdrState).toBe('reconnecting');
   });
 
+  it('keeps the SDR failure and device selector available during audio FFT fallback', () => {
+    const message = 'Release the IQ device and retry.';
+    selectSdrSource(sdrLeaf({ state: 'error', message, fallbackSourceId: 'audio_fft' }));
+    runtimeHarness.state.currentCaps = Object.freeze({
+      scopeSource: 'sdr', scopeDefaultSourceId: 'audio_fft',
+      scopeSources: ['iq_fft', 'audio_fft'], audioFftAvailable: true,
+    });
+    refreshSpectrumAuthority();
+    const target = mountPanel();
+    expect(target.querySelector('.audio-source-label')?.textContent).toContain('Audio FFT · AF');
+    expect(target.querySelector('[data-testid="scope-source-badge"]')?.getAttribute('title'))
+      .toContain(message);
+    expect([...target.querySelectorAll('[role="status"]')].some(node => node.textContent === message))
+      .toBe(true);
+    expect([...target.querySelectorAll('button')].some(button => button.textContent === 'IQ devices'))
+      .toBe(true);
+  });
+
   it('tunes a below-threshold SDR-frame click to the clicked RF frequency through the existing VFO intent', () => {
     selectSdrSource();
     const target = mountPanel();

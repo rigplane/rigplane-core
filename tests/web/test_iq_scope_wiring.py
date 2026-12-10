@@ -7,8 +7,8 @@ import pytest
 
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH
 from rigplane.core.tx_observation import ObservedPtt
-from rigplane.scope import ScopeFrame
 from rigplane.profiles import resolve_radio_profile
+from rigplane.scope import ScopeFrame
 from rigplane.scope.models import FollowView, Subscription, View
 from rigplane.sdr import runtime as sdr_runtime
 from rigplane.sdr.fake import FakeIqSource
@@ -122,8 +122,12 @@ async def test_iq_seed_precedes_open_and_updates_without_control_clients(
         Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
     )
     try:
-        assert opened and opened[0][0] > 0
-        assert opened[0][1] is True
+        assert len(opened) == 1
+        capture_center, tx_frozen_at_open = opened[0]
+        assert capture_center > 0
+        assert tx_frozen_at_open is True
+        if lan is not None:
+            assert capture_center == 14_100_000 + lan.center_offset_hz
         source = server._iq_scope_source
         assert source.active and source.tx_frozen
         target = source.resolve_view(FollowView("vfo", 20_000))
@@ -145,9 +149,9 @@ async def test_iq_seed_precedes_open_and_updates_without_control_clients(
         server._last_state_broadcast = asyncio.get_running_loop().time()
         server._broadcast_state_update()
         shifted = source.resolve_view(FollowView("vfo", 20_000))
-        assert (shifted.start_hz + shifted.end_hz) / 2 == (
-            14_100_000 if lan else 14_101_000
-        ) + display_offset
+        assert (shifted.start_hz + shifted.end_hz) / 2 == 14_101_000 + display_offset
+        if lan is not None:
+            assert provider.center_freq_hz == 14_101_000 + lan.center_offset_hz
     finally:
         await subscription.close()
     assert not provider._is_open and not source.active
@@ -187,13 +191,18 @@ async def test_iq_full_capture_follow_rf_and_configured_inversion(model, invert)
     )
     try:
         assert provider.center_freq_hz > 0
-        assert (
-            subscription.granted.view.start_hz + subscription.granted.view.end_hz
-        ) / 2 == 14_101_000
+        view = subscription.granted.view
+        display_offset = 0 if lan else 1000
+        assert (view.start_hz + view.end_hz) / 2 == 14_100_000 + display_offset
+        if lan is not None:
+            assert provider.center_freq_hz == 14_100_000 + lan.center_offset_hz
         provider.pump(8)
         await await_until(lambda: any(frame.pixels for frame in frames), timeout=2)
         frame = next(frame for frame in frames if frame.pixels)
         assert frame.coverage.end_hz - frame.coverage.start_hz == 48_000
+        assert (frame.coverage.start_hz + frame.coverage.end_hz) / 2 == (
+            provider.center_freq_hz
+        )
         peak = max(range(len(frame.pixels)), key=frame.pixels.__getitem__)
         peak_hz = frame.coverage.start_hz + (peak + 0.5) * 48_000 / len(frame.pixels)
         tone_hz = -lan.center_offset_hz if lan else 6000

@@ -1925,8 +1925,7 @@
   style:--scope-passband-fill={resolvedColorRoles.passbandFill}
   style:--scope-passband-edge={resolvedColorRoles.passbandEdge}
 >
-  {#snippet panelScopeStatus()}
-    {#if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
+  {#snippet sdrScopeStatus()}
     {#if sdrStatusVisible}
       <ScopeSourceBadge source="sdr" sdr={sdrState} />
       <ScopeSourceSelector sources={[...sdrOtherSources, 'sdr']}
@@ -1935,6 +1934,10 @@
       {#if sdrState?.message}<span role="status">{sdrState.message}</span>{/if}
       {#if sdrState?.externalCenterHz != null}<span role="status">Retuned by another program</span>{/if}
     {/if}
+  {/snippet}
+  {#snippet panelScopeStatus()}
+    {#if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
+    {@render sdrScopeStatus()}
     {#if scopeError}
       <span class="scope-refusal" role="status" title={scopeError}>
         <StatusIndicator active color="amber" label={t('core.scope.viewRefused', { reason: scopeError })} />
@@ -1964,7 +1967,9 @@
   {:else if !hideToolbar}
     <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrStatusVisible || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
   {/if}
-  {#if (audioFft || hideToolbar) && scopeError}{@render panelScopeStatus()}{/if}
+  {#if audioFft || hideToolbar}
+    {#if scopeError}{@render panelScopeStatus()}{:else}{@render sdrScopeStatus()}{/if}
+  {/if}
   <div
     class="spectrum-split-region"
     bind:this={splitRegion}
