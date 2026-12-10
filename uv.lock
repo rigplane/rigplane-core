@@ -2598,6 +2598,7 @@ tls = [
 webrtc = [
     { name = "aioice" },
     { name = "aiortc" },
+    { name = "cryptography" },
 ]
 
 [package.dev-dependencies]
@@ -2625,7 +2626,8 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.13.3" },
     { name = "aioice", marker = "extra == 'webrtc'", specifier = ">=0.13.0" },
     { name = "aiortc", marker = "extra == 'webrtc'", specifier = ">=1.9" },
-    { name = "cryptography", marker = "extra == 'tls'", specifier = ">=41.0" },
+    { name = "cryptography", marker = "extra == 'tls'", specifier = ">=41.0,<51" },
+    { name = "cryptography", marker = "extra == 'webrtc'", specifier = ">=41.0,<51" },
     { name = "jsonschema", marker = "extra == 'codegen'", specifier = ">=4.0" },
     { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.0" },
     { name = "mypy", marker = "extra == 'dev'" },
