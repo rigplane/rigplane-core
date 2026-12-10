@@ -16,6 +16,9 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import gc
+import os
+import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -56,6 +59,99 @@ async def _close(writer: asyncio.StreamWriter) -> None:
         await writer.wait_closed()
     except Exception:
         pass
+
+
+def _eof_pending(reader: asyncio.StreamReader) -> str:
+    """Has the kernel delivered EOF on the client socket (MOR-5544)?
+
+    ``yes`` (EOF queued), ``no`` (nothing queued at this instant), ``bytes`` (data
+    queued), ``unavailable`` (the transport or its socket is already gone, as after a
+    reset), or the error name. Read-only: ``MSG_PEEK``. A diagnostic must never replace
+    the timeout it explains, so it raises nothing.
+    """
+    sock = getattr(getattr(reader, "_transport", None), "_sock", None)
+    if sock is None:
+        return "unavailable"
+    try:
+        waiting = sock.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return "no"
+    except OSError as exc:
+        return type(exc).__name__
+    return "yes" if waiting == b"" else "bytes"
+
+
+_TCP_STATES = {
+    "01": "ESTABLISHED",
+    "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2",
+    "06": "TIME_WAIT",
+    "08": "CLOSE_WAIT",
+    "0A": "LISTEN",
+}
+
+
+def _server_end_holders(reader: asyncio.StreamReader) -> str:
+    """:func:`_holders_of_server_end`, which can never raise: it only explains a failure."""
+    try:
+        return _holders_of_server_end(reader)
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not replace the timeout
+        return f"n/a ({type(exc).__name__}: {exc})"
+
+
+def _holders_of_server_end(reader: asyncio.StreamReader) -> str:
+    """Who still holds the server end of this client socket's connection?
+
+    Linux only (``/proc``), read-only: the kernel rows of both ends, the
+    descriptors of this process that still refer to them, and the state of
+    every socket transport owning one of those descriptors. ``n/a`` where
+    ``/proc`` is absent.
+    """
+    sock = reader._transport.get_extra_info("socket")
+    if sock is None:
+        return "n/a (client socket already detached)"
+    try:
+        _, client_port = sock.getsockname()[:2]
+        _, server_port = sock.getpeername()[:2]
+        with open("/proc/net/tcp") as f:
+            next(f)
+            rows = [line.split() for line in f]
+    except OSError as exc:
+        return f"n/a ({exc})"
+    ends = [
+        r
+        for r in rows
+        if {int(r[1].split(":")[1], 16), int(r[2].split(":")[1], 16)}
+        == {client_port, server_port}
+    ]
+    if not ends:
+        return "no kernel row: the connection is gone from this host"
+    inodes = {r[9] for r in ends}
+    holders: dict[int, str] = {}
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            target = os.readlink(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+        if target[8:-1] in inodes:
+            holders[int(name)] = target
+    transports = [
+        f"fd={obj._sock.fileno()} closing={obj._closing} conn_lost={obj._conn_lost}"
+        for obj in gc.get_objects()
+        if isinstance(obj, asyncio.transports.WriteTransport)
+        and getattr(obj, "_sock", None) is not None
+        and obj._sock.fileno() in holders
+    ]
+    kernel = "; ".join(
+        f"{r[1]}->{r[2]} {_TCP_STATES.get(r[3], r[3])} inode={r[9]}" for r in ends
+    )
+    return (
+        f"kernel rows: {kernel}; descriptors here: {holders}; transports: {transports}"
+    )
 
 
 async def _read_bounded(
@@ -428,11 +524,34 @@ async def test_max_clients_rejected(
         # refused at accept time and its socket closes without an answer.
         r2, w2 = await _connect(srv)
         refused = asyncio.ensure_future(r2.read(1024))
-        assert await await_until(
-            lambda: refused.done(),
-            timeout=5.0,
-            description="the refused connection close",
-        )
+        polls = 0
+
+        def refused_closed() -> bool:
+            nonlocal polls
+            polls += 1
+            return refused.done()
+
+        try:
+            assert await await_until(
+                refused_closed, timeout=5.0, description="the refused connection close"
+            )
+        except AssertionError as exc:
+            # MOR-5544: reproduced on a WSL2 test host (about 1 in 100
+            # connections, in bursts). The server logged the rejection and
+            # closed the transport, the loop kept polling (~490 polls in 5 s),
+            # yet the client socket never saw EOF: the kernel still listed the
+            # server end of the connection as open, owned by this process.
+            # Why that descriptor survives is not established, so no fix is
+            # guessed; these two facts name the layer of the next failure.
+            raise AssertionError(
+                f"{exc}; loop polls={polls} (about 500 means the loop kept "
+                f"running, a handful means this process or one callback "
+                f"stalled); client EOF pending={_eof_pending(r2)} (no means "
+                "no FIN or data had reached this socket at that instant); server end: "
+                f"{_server_end_holders(r2)} (several descriptors for one "
+                "inode means a duplicate kept it open; a transport with "
+                "closing=True means its close never ran to the end)"
+            ) from exc
         assert refused.result() == b""
     finally:
         for w in [w1, w2]:

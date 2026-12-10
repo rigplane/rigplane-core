@@ -365,7 +365,7 @@ def _assert_no_gui_opener_calls(calls: list[Path]) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_real_gui_opener(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> Iterator[list[Path]]:
     """Fail any test that reaches the real radio-probe folder opener (MOR-4214).
 
@@ -379,12 +379,28 @@ def _no_real_gui_opener(
     teardown. It cannot raise at call time because the probe swallows
     opener errors by design, so the failure is reported here instead.
     A test that asserts on the opener overrides this with its own stub.
+    A recorded call stays fatal even under a non-strict ``xfail`` mark:
+    without the stash reset below, ``_pytest.skipping`` turns the teardown
+    assertion into the test's own XFAIL and the run exits 0.
     """
+    from _pytest.skipping import xfailed_key  # the conversion this defeats lives there
+
     from rigplane.cli import _probe
 
     calls: list[Path] = []
     monkeypatch.setattr(_probe, "open_result_folder", calls.append)
     yield calls
+    if calls:
+        # A violation must stay a teardown error, not become the test's
+        # XFAIL: ``_pytest.skipping``'s report hook converts a teardown
+        # exception of an xfail-marked item to XFAIL (raises=None matches
+        # every exception). Clearing the item's xfail evaluation here runs
+        # before the teardown report is made, while the call-phase report
+        # is already finished — the test's own xfail outcome is untouched.
+        # Fails closed: a pytest that moves this private key breaks the
+        # guard loudly for every test instead of silently disarming it
+        # (pinned by tests/test_no_gui_opener_guard.py).
+        request.node.stash[xfailed_key] = None
     _assert_no_gui_opener_calls(calls)
 
 

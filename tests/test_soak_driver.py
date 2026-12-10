@@ -314,8 +314,9 @@ def test_cli_exits_non_zero_for_a_run_too_short_to_evaluate_anything(
     status = soak_driver.main(["--duration", "3", "--report", str(report_path)])
     report = json.loads(report_path.read_text(encoding="utf-8"))
     statuses = {key: c["status"] for key, c in report["criteria"].items()}
-    assert statuses.pop("txSessions") in ("PASS", "NOT_EVALUATED")
-    assert set(statuses.values()) == {"NOT_EVALUATED"}
+    tx_sessions = statuses.pop("txSessions")
+    assert tx_sessions in ("PASS", "NOT_EVALUATED"), report["criteria"]["txSessions"]
+    assert set(statuses.values()) == {"NOT_EVALUATED"}, report["criteria"]
     assert report["error"] is None
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
     assert capsys.readouterr().out.startswith("soak INCOMPLETE ")
@@ -863,6 +864,81 @@ async def test_soak_multi_session_tx_passes_in_every_end_mode_beside_a_reconnect
     for key in ("recovery", "fdsStability", "tasksStability"):
         assert report["criteria"][key]["status"] == "PASS", report["criteria"][key]
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
+
+
+async def test_soak_multi_session_tx_waits_out_a_release_before_the_simultaneous_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pair refused because a release is still owed is not a broken invariant.
+
+    MOR-5541: back-to-back cycles (a run too short for the TX interval) met
+    the previous transmission's release still in progress on a loaded host,
+    both keys were refused with ``release_in_progress``, and the criterion
+    reported FAIL. The server's answer to that refusal is replayed here.
+    """
+    real_command = soak_driver._TxSessionClient.command
+    refused: list[str] = []
+
+    async def command(
+        self: soak_driver._TxSessionClient,
+        name: str,
+        timeout_s: float = 10.0,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> bool:
+        if name == "ptt_on" and len(refused) < 2:
+            refused.append(name)
+            self.refusal_code = "release_in_progress"
+            return False
+        return await real_command(self, name, timeout_s, params=params)
+
+    monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
+    report = await soak_driver.run_soak(
+        _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    )
+    assert len(refused) == 2, refused
+    tx = report["criteria"]["txSessions"]
+    assert tx["violations"] == [] and tx["status"] == "PASS", tx
+
+
+async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wait for an owed release can outlast a lease; neither session may expire.
+
+    MOR-5541: the release debt of a slow TX readback runs to about 10 s while a
+    lease lasts 6 s. Here the lease is 2.4 s and the pair is refused for 3.2 s
+    (sixteen rounds), so a session that is not renewed during the wait expires
+    and the cycle would report a violation for a release that did clear.
+    The margins are wide on purpose: the holder's last beat is at most 0.8 s old when
+    it stops, so its lease still has about 1.6 s left for a hold of 0.2 s.
+    """
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "TTL_MS", 2400)
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "HEARTBEAT_MS", 800)
+    monkeypatch.setattr(soak_driver, "TX_HOLD_S", 0.2)
+    real_command = soak_driver._TxSessionClient.command
+    refused: list[str] = []
+
+    async def command(
+        self: soak_driver._TxSessionClient,
+        name: str,
+        timeout_s: float = 10.0,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> bool:
+        if name == "ptt_on" and len(refused) < 32:
+            refused.append(name)
+            self.refusal_code = "release_in_progress"
+            return False
+        return await real_command(self, name, timeout_s, params=params)
+
+    monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
+    report = await soak_driver.run_soak(
+        _smoke_config(duration_s=10.0, tx_sessions_interval_s=100.0)
+    )
+    assert len(refused) == 32, refused
+    tx = report["criteria"]["txSessions"]
+    assert tx["violations"] == [] and tx["status"] == "PASS", tx
 
 
 async def test_soak_multi_session_tx_fails_when_a_silent_holder_keeps_the_transmitter(

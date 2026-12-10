@@ -17,17 +17,29 @@ Per CLAUDE.md, audio tests use ``FakeAudioBackend``/real audio primitives — ne
 one-off mocks. The stand-in radios here drive a real :class:`AudioBus` +
 :class:`AudioSession`, feeding scripted on-wire ``AudioPacket`` frames through
 the bus's ``start_rx`` callback exactly as a backend would.
+
+MOR-5507: a process without OS microphone permission is handed bit-exact zeros
+in place of audio when it captures a local audio device. The caller may declare
+that (``rigplane validate --no-microphone-permission``); only a declared AND
+local capture that is nothing but zeros turns the two RX-audio probes from FAIL
+into SKIP. Every other window keeps its measured verdict.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 
 import pytest
 
+from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBackend
 from rigplane.audio.bus import AudioBus
 from rigplane.audio.lan_stream import AudioPacket
 from rigplane.audio.session import AudioSession
+from rigplane.audio.usb_driver import UsbAudioDriver
+from rigplane.backends.config import YaesuCatBackendConfig
+from rigplane.backends.ic7300.serial import Ic7300SerialRadio
+from rigplane.cli import _validate
 from rigplane.cli._validate import (
     _AUDIO_PROBE_TARGET_FRAMES,
     _capture_rx_audio_probe,
@@ -46,6 +58,7 @@ from rigplane.validation.schema import (
     CapabilityDeclaration,
     CapabilityDeclarationEntry,
     CheckStatus,
+    FailureDomain,
     MatrixTemplate,
     OperatorSafetyBlock,
     RadioTarget,
@@ -56,6 +69,11 @@ from _audio_pipeline_helpers import sine_pcm16_mono
 
 _TONE = sine_pcm16_mono(PROBE_TONE_HZ, samples=PROBE_SAMPLES_PER_FRAME)
 _SILENCE = b"\x00" * PROBE_FRAME_BYTES
+# One LSB tick in an otherwise zero frame (MOR-5507): non-zero, yet its RMS is
+# far below LIVE_RX_RMS_MIN. A quiet band still carries noise, never bit-exact
+# zeros, so a window of this must keep failing however the run was declared.
+_QUIET = b"\x01\x00" + b"\x00" * (PROBE_FRAME_BYTES - 2)
+_ZERO_WINDOW = [_SILENCE] * 8
 
 
 def _ulaw_encode_pcm16(pcm: bytes) -> bytes:
@@ -119,6 +137,12 @@ class _SessionProbeRadio:
         self.audio_bus = AudioBus(self)
         self.audio_session = AudioSession(self, bus=self.audio_bus)
 
+    async def __aenter__(self) -> _SessionProbeRadio:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
     async def start_rx(self, callback) -> None:
         if self._fail_start:
             raise OSError("audio port unavailable")
@@ -168,6 +192,35 @@ class _SessionProbeRadio:
 
     async def get_audio_stats(self):  # pragma: no cover
         return {}
+
+
+def _usb_codec_device() -> FakeAudioBackend:
+    """A fake backend holding one USB audio codec device."""
+    return FakeAudioBackend(
+        [
+            AudioDeviceInfo(
+                id=AudioDeviceId(1),
+                name="USB Audio CODEC",
+                input_channels=1,
+                output_channels=1,
+            )
+        ]
+    )
+
+
+class _UsbCaptureProbeRadio(_SessionProbeRadio):
+    """The scripted radio, with RX audio captured from a local USB device.
+
+    Holds a real :class:`UsbAudioDriver` (over ``FakeAudioBackend``) in the
+    ``_audio_driver`` slot the Yaesu CAT backend uses, so the radio-owned
+    :class:`AudioSession` reports a local capture exactly as the FTX-1 does on
+    the bench (MOR-5507). The scripted frames stand for what that capture
+    delivered; the driver itself is never started.
+    """
+
+    def __init__(self, frames: list[bytes | None]) -> None:
+        super().__init__(frames)
+        self._audio_driver = UsbAudioDriver(backend=_usb_codec_device())
 
 
 class _NoSessionRadio:
@@ -220,6 +273,24 @@ class _NoSessionRadio:
 
 class _NoAudioRadio:
     """A radio with no audio surface — not AudioCapable."""
+
+
+class _FakeCivLink:
+    """Minimal serial CI-V link double so ``Ic7300SerialRadio`` constructs."""
+
+    def __init__(self) -> None:
+        self.connected = False
+        self.ready = False
+        self.healthy = False
+
+    async def connect(self) -> None:
+        self.connected = self.ready = self.healthy = True
+
+    async def disconnect(self) -> None:
+        self.connected = self.ready = self.healthy = False
+
+    async def send(self, frame: bytes) -> None:
+        _ = frame
 
 
 def _probe_template() -> MatrixTemplate:
@@ -367,6 +438,8 @@ async def test_rx_rms_on_frames_fails_for_silence() -> None:
     assert result.status is CheckStatus.FAIL
     assert result.evidence["live"] is True
     assert result.error is not None
+    # MOR-5507: without the caller's declaration exact zeros are never skipped.
+    assert "reason" not in result.evidence
 
 
 async def test_rx_rms_on_frames_fails_for_empty_window() -> None:
@@ -443,3 +516,217 @@ async def test_execute_leaves_probes_manual_without_frames() -> None:
     checks = _flatten(levels)
     assert checks["audio.rx.rms"].status is CheckStatus.MANUAL_REQUIRED
     assert checks["scope.fft.presence"].status is CheckStatus.MANUAL_REQUIRED
+
+
+# ---------------------------------------------------------------------------
+# MOR-5507 — a declared local capture of nothing but digital zeros is SKIP
+# ---------------------------------------------------------------------------
+
+
+def _reason(check: object) -> str:
+    return str(getattr(check, "evidence").get("reason", ""))
+
+
+async def test_rx_rms_skips_a_zero_window_from_an_unpermitted_local_capture() -> None:
+    result = await run_rx_rms_check_on_frames(
+        _ZERO_WINDOW, unpermitted_local_capture=True
+    )
+    assert result.status is CheckStatus.SKIP
+    assert result.failure_domain is None
+    assert result.error is None
+    assert "digital zeros" in _reason(result)
+    assert "microphone permission" in _reason(result)
+    # The window is reported as it was measured; nothing was invented.
+    assert result.evidence["rms"] == 0.0
+    assert result.evidence["frames_received"] == len(_ZERO_WINDOW)
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([], id="no-frames"),
+        pytest.param([None, None], id="gap-placeholders-only"),
+        pytest.param([b""], id="empty-frame"),
+        pytest.param([_QUIET] * 8, id="quiet-but-non-zero"),
+        pytest.param([_SILENCE] * 7 + [_QUIET], id="one-non-zero-frame"),
+        pytest.param([None, _SILENCE], id="gap-next-to-zeros"),
+        pytest.param([b"", _SILENCE], id="empty-frame-next-to-zeros"),
+    ],
+)
+async def test_rx_rms_declared_capture_still_fails_on_anything_but_pure_zeros(
+    frames: list[bytes | None],
+) -> None:
+    """Only a window of non-empty zero frames, and nothing else, is skipped."""
+    result = await run_rx_rms_check_on_frames(frames, unpermitted_local_capture=True)
+    assert result.status is CheckStatus.FAIL
+    assert "reason" not in result.evidence
+    assert result.failure_domain is FailureDomain.AUDIO
+
+
+async def test_rx_rms_declared_capture_still_measures_a_real_signal() -> None:
+    result = await run_rx_rms_check_on_frames(
+        [_TONE] * 8, unpermitted_local_capture=True
+    )
+    assert result.status is CheckStatus.PASS
+    assert "reason" not in result.evidence
+
+
+async def test_scope_presence_skips_the_same_zero_window() -> None:
+    result = await run_scope_presence_check_on_frames(
+        _ZERO_WINDOW, unpermitted_local_capture=True
+    )
+    # Decided before the FFT scope is built, so this holds without numpy too.
+    assert result.status is CheckStatus.SKIP
+    assert result.failure_domain is None
+    assert "microphone permission" in _reason(result)
+    # The zeros were never fed to the scope.
+    assert "signal_peak" not in result.evidence
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([], id="no-frames"),
+        pytest.param([None, None], id="gap-placeholders-only"),
+    ],
+)
+async def test_scope_presence_declared_capture_still_fails_without_frames(
+    frames: list[bytes | None],
+) -> None:
+    result = await run_scope_presence_check_on_frames(
+        frames, unpermitted_local_capture=True
+    )
+    if result.status is CheckStatus.SKIP:
+        pytest.skip("numpy FFT dependency unavailable")
+    assert result.status is CheckStatus.FAIL
+    assert "reason" not in result.evidence
+
+
+async def test_scope_presence_declared_capture_still_measures_a_real_signal() -> None:
+    result = await run_scope_presence_check_on_frames(
+        [_TONE] * 8, unpermitted_local_capture=True
+    )
+    if result.status is CheckStatus.SKIP:
+        pytest.skip("numpy FFT dependency unavailable")
+    assert result.status is CheckStatus.PASS
+
+
+async def test_execute_skips_both_live_probes_on_a_declared_zero_capture() -> None:
+    """Both probes read the same window, so both say the same thing about it."""
+    radio = _SessionProbeRadio([])
+    levels = await execute_hardware_checks(
+        radio,
+        _probe_template(),
+        _safety(),
+        allow_writes=True,
+        audio_probe_frames=list(_ZERO_WINDOW),
+        unpermitted_local_capture=True,
+    )
+    checks = _flatten(levels)
+    assert {check_id: check.status for check_id, check in checks.items()} == {
+        "audio.rx.rms": CheckStatus.SKIP,
+        "scope.fft.presence": CheckStatus.SKIP,
+    }
+    for check in checks.values():
+        assert "microphone permission" in _reason(check)
+
+
+def test_session_sees_a_local_capture_only_behind_a_usb_driver() -> None:
+    # The LAN-shaped stand-in has no USB driver behind its audio.
+    assert _SessionProbeRadio([]).audio_session.rx_local_device is False
+    assert _UsbCaptureProbeRadio([]).audio_session.rx_local_device is True
+
+
+def test_session_sees_a_local_capture_on_the_icom_serial_slot_too() -> None:
+    """Not a Yaesu-only fact: the Icom serial backends hold their USB driver
+    at ``_serial_audio_driver`` instead of ``_audio_driver`` (MOR-5507).
+
+    The lookup is the one ``rx_silent`` already uses, so a rename of that slot
+    or of ``rx_silent`` on the driver fails here and in the MOR-2792 tests.
+    """
+    radio = Ic7300SerialRadio(
+        device="/dev/ttyUSB-fake",
+        civ_link=_FakeCivLink(),
+        audio_driver=UsbAudioDriver(backend=_usb_codec_device()),
+    )
+    assert AudioSession(radio).rx_local_device is True
+
+
+# ---------------------------------------------------------------------------
+# The CLI path: the declaration meets the origin of the capture
+# ---------------------------------------------------------------------------
+
+
+def _hardware_args(**overrides: object) -> argparse.Namespace:
+    """Namespace with the defaults of a read-only native hardware run."""
+    ns = argparse.Namespace(
+        provider="native",
+        read_only=True,
+        timeout=5.0,
+        compare=None,
+        no_microphone_permission=False,
+    )
+    for key, value in overrides.items():
+        setattr(ns, key, value)
+    return ns
+
+
+def test_validate_declares_a_missing_microphone_permission_only_on_request() -> None:
+    parser = argparse.ArgumentParser()
+    _validate.add_subparser(parser.add_subparsers(dest="command"))
+    bare = parser.parse_args(["validate", "--template", "x.json"])
+    assert bare.no_microphone_permission is False
+    declared = parser.parse_args(
+        ["validate", "--template", "x.json", "--no-microphone-permission"]
+    )
+    assert declared.no_microphone_permission is True
+
+
+@pytest.mark.parametrize(
+    ("declared", "local_capture", "expected"),
+    [
+        pytest.param(True, True, CheckStatus.SKIP, id="declared-local"),
+        pytest.param(False, True, CheckStatus.FAIL, id="undeclared-local"),
+        pytest.param(True, False, CheckStatus.FAIL, id="declared-lan"),
+    ],
+)
+async def test_run_hardware_skips_a_zero_capture_only_when_declared_and_local(
+    monkeypatch: pytest.MonkeyPatch,
+    declared: bool,
+    local_capture: bool,
+    expected: CheckStatus,
+) -> None:
+    """The CLI combines the declaration with where the capture came from.
+
+    The bench FTX-1 (``yaesu-cat`` over USB) captures RX audio from a local USB
+    device. The LAN-shaped stand-in stands for a radio whose audio arrives over
+    the network, where a window of zeros is a real finding whatever was declared.
+    """
+    radio_cls = _UsbCaptureProbeRadio if local_capture else _SessionProbeRadio
+    radio = radio_cls([_SILENCE] * _AUDIO_PROBE_TARGET_FRAMES)
+    config = YaesuCatBackendConfig(device="/dev/ttyUSB-fake", model="FTX-1")
+
+    async def fake_build_backend_config(_args: object) -> YaesuCatBackendConfig:
+        return config
+
+    monkeypatch.setattr("rigplane.cli._build_backend_config", fake_build_backend_config)
+    monkeypatch.setattr("rigplane.backends.factory.create_radio", lambda _cfg: radio)
+
+    exit_code, artifact = await _validate._run_hardware(
+        _hardware_args(no_microphone_permission=declared),
+        _probe_template(),
+        _safety(),
+    )
+
+    assert exit_code == 0
+    checks = _flatten(artifact.levels)
+    rms = checks["audio.rx.rms"]
+    assert rms.status is expected
+    if expected is CheckStatus.SKIP:
+        assert "microphone permission" in _reason(rms)
+        assert checks["scope.fft.presence"].status is CheckStatus.SKIP
+    else:
+        assert "reason" not in rms.evidence
+        assert rms.error is not None
+    # The capture was released on every path.
+    assert radio.audio_session.rx_demand == 0

@@ -192,14 +192,19 @@ jobs:
           CONNECT: ${{ matrix.connect }}
           MODE: ${{ steps.mode.outputs.mode }}
           PROVIDER: ${{ steps.mode.outputs.provider }}
+          # A serial leg takes RX audio from the radio's local USB audio device,
+          # and this runner starts jobs without microphone permission (MOR-5507).
+          NO_MICROPHONE_PERMISSION: ${{ matrix.config_kind == 'serial' }}
         run: |
           read_only=--read-only
           if [ "$MODE" = rx-write-restore ]; then read_only=; fi
-          # $CONNECT and $read_only are split into words on purpose.
+          no_microphone_permission=
+          if [ "$NO_MICROPHONE_PERMISSION" = "true" ]; then no_microphone_permission=--no-microphone-permission; fi
+          # $CONNECT, $read_only and $no_microphone_permission are split into words on purpose.
           # --output keeps the raw artifact (it records the endpoint) on the runner only;
           # --regen-golden writes the normalized artifact that is compared and uploaded.
           bash scripts/bench/guard.sh run -- uv run rigplane $CONNECT --timeout 6 \
-            validate --hardware --allow-hardware $read_only --provider "$PROVIDER" \
+            validate --hardware --allow-hardware $read_only $no_microphone_permission --provider "$PROVIDER" \
             --json --output "$STATE_DIR/current.raw.json" \
             --regen-golden "$STATE_DIR/current.json"
 
@@ -207,7 +212,12 @@ jobs:
         if: steps.validate.outcome == 'success'
         run: |
           set +e
+          # --raw adds the reasons of tonight's skipped checks to diff.md; the raw
+          # artifact itself stays in STATE_DIR. Only stdout goes into diff.md: the
+          # script prints its warning annotations on stderr, which the runner
+          # reads, so do not redirect stderr here.
           uv run python scripts/bench/night_diff.py "$STATE_DIR/latest.json" "$STATE_DIR/current.json" \
+            --raw "$STATE_DIR/current.raw.json" \
             --label "$LABEL" > "$OUT_DIR/diff.md"
           rc=$?
           set -e

@@ -285,6 +285,22 @@ def add_subparser(sub: Any) -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--no-microphone-permission",
+        dest="no_microphone_permission",
+        action="store_true",
+        help=(
+            "Declare that this process has NO OS microphone permission (for "
+            "example a job started without a GUI session on macOS). The host "
+            "gives such a process digital zeros instead of audio when it "
+            "captures a local audio device, so the RX-audio probes "
+            "(audio.rx.rms, scope.fft.presence) report SKIP with that reason "
+            "instead of FAIL only when the capture came from a local audio "
+            "device and is nothing but digital zeros. A non-zero window, an "
+            "empty one, or audio that arrives over the network keeps its "
+            "normal verdict."
+        ),
+    )
+    p.add_argument(
         "--provider",
         choices=["native", "hamlib", "both", "hamlib-external"],
         default="native",
@@ -836,6 +852,23 @@ async def _capture_rx_audio_probe(radio: Any) -> list[bytes | None] | None:
     return frames
 
 
+def _rx_capture_unpermitted(radio: Any, declared: bool) -> bool:
+    """Whether the live RX-audio window is an unpermitted local capture.
+
+    True only when the caller *declared* that this process has no OS
+    microphone permission (``--no-microphone-permission``, MOR-5507) AND the
+    radio captures RX audio from a local audio device, which the session
+    reports as ``rx_local_device``. The declaration describes a local
+    capture, so a radio whose audio arrives over the network keeps every
+    silent window as a FAIL however the run was declared. The zeros
+    themselves are checked on the captured frames, in the probes.
+    """
+    if not declared:
+        return False
+    session = getattr(radio, "audio_session", None)
+    return bool(getattr(session, "rx_local_device", False))
+
+
 async def _run_hardware(
     args: argparse.Namespace,
     template: MatrixTemplate,
@@ -912,6 +945,9 @@ async def _run_hardware(
                 prompter=_build_prompter(args),
                 tx_actuate=_tx_actuate_enabled(args),
                 audio_probe_frames=audio_probe_frames,
+                unpermitted_local_capture=_rx_capture_unpermitted(
+                    radio, bool(getattr(args, "no_microphone_permission", False))
+                ),
             )
     except (RigConnectionError, AuthenticationError, OSError, RigplaneError) as exc:
         levels = _transport_failure_levels(template, exc)

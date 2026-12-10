@@ -30,6 +30,7 @@ from ._portaudio_enum import PortAudioEnumeration, WASAPI_HOST_API
 from ._usb_pairing import (
     AudioCandidate,
     AudioCandidateList,
+    PairingCheckFailure,
     RefusalReason,
     candidate_stable_id,
     candidates_for_serial_port,
@@ -142,6 +143,7 @@ class AudioTopologyUnavailableError(AudioDeviceSelectionError):
     """The USB topology was not read, so the radio's audio pair is unknown."""
 
     detail_reason: AudioStartFailureDetailReason = "unavailable"
+    pairing_check: PairingCheckFailure | None = None
 
 
 class AudioDriverLifecycleError(RuntimeError):
@@ -257,6 +259,7 @@ class AudioStartFailureDetail:
     offered: tuple[AudioCandidate, ...] | None = None
     listed: tuple[AudioCandidate, ...] | None = None
     holder: str | None = None
+    pairing_check: PairingCheckFailure | None = None
 
 
 def _exception_chain(exc: BaseException) -> list[BaseException]:
@@ -366,6 +369,7 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
                 detail_reason=error.refusal.reason,
                 offered=error.candidates,
                 listed=error.candidates,
+                pairing_check=error.refusal.pairing_check,
             )
         if isinstance(error, AudioDeviceAmbiguousError):
             return AudioStartFailureDetail(
@@ -378,6 +382,7 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
                 detail_reason=error.detail_reason,
                 offered=error.candidates,
                 listed=error.candidates,
+                pairing_check=error.pairing_check,
             )
         for types, category, detail_reason in reasons:
             if isinstance(error, types):
@@ -1846,6 +1851,7 @@ class UsbAudioDriver:
                 return empty
 
         records = empty
+        read_check: PairingCheckFailure = "device_tree_read_skipped"
         reserve = min(_USB_SELECTION_RESERVE_S, self._capture_open_timeout / 4)
         topology_timeout = min(_USB_TOPOLOGY_TIMEOUT_S, remaining() - reserve)
         if topology_timeout > 0:
@@ -1858,16 +1864,30 @@ class UsbAudioDriver:
                     warn_on_timeout=False,
                 )
             except AudioCaptureOpenTimeoutError:
+                read_check = "device_tree_read_budget_exceeded"
                 logger.warning(
                     "usb-audio: optional USB topology did not settle; "
                     "requiring an unambiguous audio pair"
                 )
-        selected = await bounded_portaudio_pool.run_bounded(
-            lambda: self._select_topology_devices(devices, records, serial_port or ""),
-            what="device enumeration",
-            direction=direction,
-            timeout=remaining(),
-        )
+            else:
+                # Only the read-error handler returns this attempt's sentinel.
+                read_check = (
+                    "device_tree_read_failed"
+                    if records is empty
+                    else "device_tree_empty"
+                )
+        try:
+            selected = await bounded_portaudio_pool.run_bounded(
+                lambda: self._select_topology_devices(
+                    devices, records, serial_port or ""
+                ),
+                what="device enumeration",
+                direction=direction,
+                timeout=remaining(),
+            )
+        except AudioTopologyUnavailableError as exc:
+            exc.pairing_check = read_check
+            raise
         remaining()
         if (
             generation != self._selection_generation

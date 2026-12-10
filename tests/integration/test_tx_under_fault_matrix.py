@@ -82,6 +82,7 @@ from rigplane.web.web_startup import (  # noqa: E402
     prepare_managed_tx_observation_generation,
 )
 from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 
 from _perf_helpers import fast_connect  # noqa: E402
 from test_web_server import (  # noqa: E402
@@ -103,7 +104,10 @@ _RECONNECT_MAX_DELAY_S = 0.5
 
 # The simulator holds a LAN session this long without client pings; 2.0 s
 # keeps the radio's own timer from racing the client's control pings during
-# a keepalive-silence window (tests/testkit/test_simulator_events.py).
+# a keepalive-silence window (tests/testkit/test_simulator_events.py). It is
+# a short instrument for the arenas built on ``_stand_up_stack``, not radio
+# behaviour: the matrix cells run on the recorded hold instead
+# (``test_tx_under_fault_matrix``, MOR-5288).
 _KEEPALIVE_HOLD_S = 2.0
 
 # Fault shapes.
@@ -341,11 +345,10 @@ async def _stand_up_stack(
 
     sim = MockIcomRadio(
         single_owner=True,
-        keepalive_hold_s=_KEEPALIVE_HOLD_S,
         stateful_ptt=True,
         ptt_on_session_loss=loss,
         unsolicited_civ=unsolicited,
-        **(sim_options or {}),
+        **{"keepalive_hold_s": _KEEPALIVE_HOLD_S, **(sim_options or {})},
     )
     await sim.start()
 
@@ -563,11 +566,20 @@ async def test_tx_under_fault_matrix(
             _REBOOT_BUSY_FOR_S,
         )
 
+    # MOR-5288: the cells run on the recorded session hold (about 85 s), not
+    # on the stack's 2.0 s instrument. No cell tests the hold, and the
+    # simulator shares the client's event loop: a stall past 1.5 s right
+    # after a re-login let the 2.0 s hold expire before the next ping
+    # refreshed it, retiring the fresh token again. The client then stayed
+    # CONNECTED on a stale token (CI-V still served, pings answered) and
+    # "recovered" never came — the state tests/testkit/test_reconnect_storm.py
+    # documents (MOR-5272).
     stack = await _stand_up_stack(
         tmp_path,
         loss=loss,
         tot_seconds=_STALL_TOT_S if fault in _TOT_FAULTS else _LINK_FAULT_TOT_S,
         unsolicited=fault == "stall",
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
     )
     client: _WsKeyClient | _RigctldKeyClient
     try:

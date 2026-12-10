@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { unlink, writeFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import { parseCurrentScopeFrame, parseScopeGranted } from '../../../src/lib/runtime/scope-frame';
 import type { ScopeGranted, ScopeSubscription } from '../../../src/lib/runtime/scope-view';
@@ -456,3 +456,41 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
     }
   });
 }
+
+// MOR-5192: the radio must end where the drag aimed even when scope frames pause
+// mid-drag. Cut short, the drag would stop after the second move, at 14_266_000.
+test('IC-705: a drag continues through a short scope frame gap', async ({ page }, info) => {
+  const evidence = info.outputPath('radio.jsonl');
+  const pause = evidence.replace('.jsonl', '.pause');
+  const port = journeyPort(18856);
+  const server = await startJourneyServer(port, 14_250_000,
+    ['--model', 'IC-705', '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
+  try {
+    const watch = watchPanoramaErrors(page);
+    await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
+    await clickPanorama(page, page.getByRole('button', { name: 'More scope controls' }).first());
+    await clickPanorama(page, page.getByTestId('scope-zoom-in').first());
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.spectrum-panel').first()).toContainText('14.275');
+    await awaitRenderPipeline(page);
+    const box = (await page.locator('.spectrum-area').first().boundingBox())!;
+    const at = (part: number) => page.mouse.move(box.x + box.width * part, box.y + box.height * 0.3);
+    await at(0.9);
+    await page.mouse.down();
+    await at(0.74);
+    await at(0.58);
+    const waiting = page.locator('.scope-waiting-dot');
+    await writeFile(pause, 'pause');
+    await waiting.waitFor({ state: 'visible' });
+    // One move only: the panel holds its picture for 3 s, then drops the drag.
+    await at(0.1);
+    await unlink(pause);
+    await waiting.waitFor({ state: 'hidden' });
+    await page.mouse.up();
+    await expect.poll(async () => (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json())
+      .toMatchObject({ main: { freqHz: 14_290_000 } });
+    expectPanoramaSettled(watch);
+  } finally {
+    await server.kill();
+  }
+});

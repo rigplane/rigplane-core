@@ -169,11 +169,13 @@ class AudioStartFailureDetailRecord(TypedDict):
     refusal, the device selection or stream open behind it, or
     ``unclassified``. Receivers keep a value they do not know.
     ``candidates`` is what the OS lists for the radio, or ``None`` when no
-    list was taken.
+    list was taken. ``pairingCheck`` is an optional machine-readable cause
+    for a pairing refusal.
     """
 
     reason: str
     candidates: list[AudioCandidateSummaryRecord] | None
+    pairingCheck: NotRequired[str]
 
 
 class AudioReceiveFailureRecord(TypedDict):

@@ -220,6 +220,7 @@ async def execute_hardware_checks(
     prompter: InteractivePrompter | None = None,
     tx_actuate: bool = False,
     audio_probe_frames: Sequence[bytes | None] | None = None,
+    unpermitted_local_capture: bool = False,
 ) -> list[LevelResult]:
     """Run a template's checks against an already-connected ``radio``.
 
@@ -246,6 +247,14 @@ async def execute_hardware_checks(
     it (dry-run/CI, or a non-AudioCapable radio) those probes keep their
     MANUAL_REQUIRED behaviour. ``audio.tx.byte_perfect`` is out of scope here
     and is never run against live hardware (it needs TX loopback).
+
+    *unpermitted_local_capture* (MOR-5507) qualifies that window: the caller
+    states that this process has no OS microphone permission and that the
+    window came from a local audio device, where the host then delivers
+    bit-exact zeros in place of audio. Only such a window, and only when it
+    is nothing but zeros, turns the two RX-audio probes from FAIL into SKIP
+    with that reason. It means nothing without *audio_probe_frames*, and
+    every other window keeps its measured verdict.
 
     *fixed_value_checks* (MOR-2105 part 2) names, by check_id, RMVR_SAFE_WRITE
     checks this radio has only one legal value for (e.g. IC-7300's
@@ -276,6 +285,7 @@ async def execute_hardware_checks(
                 prompter=prompter,
                 tx_actuate_confirmed=tx_actuate_confirmed,
                 audio_probe_frames=audio_probe_frames,
+                unpermitted_local_capture=unpermitted_local_capture,
             )
         except Exception as exc:
             # Backstop (MOR-659): one raising check must never abort the
@@ -362,6 +372,7 @@ async def _run_one_check(
     prompter: InteractivePrompter | None = None,
     tx_actuate_confirmed: bool = False,
     audio_probe_frames: Sequence[bytes | None] | None = None,
+    unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Execute a single template entry, applying universal pre-gates first."""
     # Pre-gate 0: firm unsupported means the capability is absent from the
@@ -390,7 +401,11 @@ async def _run_one_check(
     # measurement is pure (no radio I/O here) — the session was already opened
     # and torn down by the caller.
     if audio_probe_frames is not None and entry.check_id in _LIVE_AUDIO_PROBE_CHECK_IDS:
-        return await _run_live_audio_probe(entry, audio_probe_frames)
+        return await _run_live_audio_probe(
+            entry,
+            audio_probe_frames,
+            unpermitted_local_capture=unpermitted_local_capture,
+        )
 
     # MOR-666: TX actuation. ONLY when the operator affirmatively confirmed the
     # pre-TX gate AND this is a TX-actuatable check, ACTUALLY transmit (key PTT
@@ -517,6 +532,8 @@ async def _run_one_check(
 async def _run_live_audio_probe(
     entry: CapabilityDeclarationEntry,
     frames: Sequence[bytes | None],
+    *,
+    unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Run a live RX-audio probe against ``frames`` (MOR-668).
 
@@ -525,7 +542,8 @@ async def _run_live_audio_probe(
     build their own :class:`CheckResult` from the registry spec (same level /
     summary the template carries). Any unexpected error is contained into a
     FAIL result so the broader matrix is never aborted (MOR-659 backstop also
-    covers this).
+    covers this). ``unpermitted_local_capture`` reaches both probes alike
+    (MOR-5507): they read the same window.
     """
     from rigplane.validation.audio_checks import (
         run_rx_rms_check_on_frames,
@@ -533,8 +551,12 @@ async def _run_live_audio_probe(
     )
 
     if entry.check_id == "audio.rx.rms":
-        return await run_rx_rms_check_on_frames(frames)
-    return await run_scope_presence_check_on_frames(frames)
+        return await run_rx_rms_check_on_frames(
+            frames, unpermitted_local_capture=unpermitted_local_capture
+        )
+    return await run_scope_presence_check_on_frames(
+        frames, unpermitted_local_capture=unpermitted_local_capture
+    )
 
 
 def _interactive_perception_result(

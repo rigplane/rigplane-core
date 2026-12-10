@@ -202,6 +202,11 @@ async def test_generated_picker_candidates_reach_audio_start_api(monkeypatch, re
         assert failure["reason"] == (
             "usb_topology_unavailable" if refusal == "timeout" else "usb_topology_names"
         )
+        assert failure["detail"]["pairingCheck"] == (
+            "device_tree_read_budget_exceeded"
+            if refusal == "timeout"
+            else "no_unique_same_host_api_pair"
+        )
         candidates = failure["candidates"]
         expected = {(1, "capture"), (2, "capture"), (5, "render"), (6, "render")}
         assert {(c["portAudioIndex"], c["direction"]) for c in candidates} == expected
@@ -1027,6 +1032,7 @@ async def test_absent_serial_port_refusal_carries_its_reason_on_every_radio(
     failure = await _retained_failure(make_radio(monkeypatch))
     assert failure["reason"] == "usb_topology_unavailable"
     assert failure["detail"]["reason"] == "serial_not_found"
+    assert failure["detail"]["pairingCheck"] == "serial_port_missing"
     assert _summaries_align(failure)
     summaries = failure["detail"]["candidates"]
     assert {summary["direction"] for summary in summaries} == {"capture", "render"}
