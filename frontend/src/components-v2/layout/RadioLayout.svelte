@@ -922,6 +922,7 @@
         compMeter={radioState?.compMeter ?? undefined}
         compressorOn={radioState?.compressorOn ?? undefined}
         txActive={meterTxActive}
+        txUncertain={txState.txRisk === 'uncertain' && txState.radioTx !== 'on'}
       />
     </section>
   {/if}
