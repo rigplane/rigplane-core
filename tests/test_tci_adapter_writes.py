@@ -239,7 +239,9 @@ async def test_cw_write_refusal_logs_radio_answer(
     radio = StubIcomRadio(profile=get_radio_profile("ftx1"))
     handler = make_handler(radio=radio, store=_loaded_store())
     with caplog.at_level(logging.DEBUG, logger="rigplane.tci_adapter.handler"):
-        with patch.object(radio, "set_mode", side_effect=CommandRejectedError("CAT ?;")):
+        with patch.object(
+            radio, "set_mode", side_effect=CommandRejectedError("CAT ?;")
+        ):
             outcome = await handler.on_command("modulation", ("0", "CW"))
     assert outcome == CommandOutcome(to_sender=("modulation:0,USB;",))
     assert radio.b_mode_writes == []

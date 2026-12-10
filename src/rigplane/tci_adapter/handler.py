@@ -801,7 +801,9 @@ class TciAdapterHandler:
             return await self._sender_current(self._read_modulation())
         mode, data_on = TCI_TO_CORE_MODE[name]
         native = (
-            profile_cw_mode_target(self._radio, requested) if name == "CW" else mode.name
+            profile_cw_mode_target(self._radio, requested)
+            if name == "CW"
+            else mode.name
         )
         try:
             intent = self._intent("set_mode", {"mode": native, "receiver": 0})
