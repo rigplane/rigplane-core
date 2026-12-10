@@ -1287,6 +1287,11 @@ class CoreRadioSessionLifecycle:
             and self._recovery_waiters.get(task) is recovery
         )
 
+    def recovery_in_flight(self) -> bool:
+        """A recovery run is under way: a caller coalesces onto it, never starts one."""
+        recovery = self._recover_task
+        return recovery is not None and not recovery.done()
+
     def supersede_recovery(self) -> None:
         """Cancel the in-flight recovery run because a replacement takes over.
 

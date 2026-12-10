@@ -4806,10 +4806,25 @@ class CivRuntime:
                 exc_info=True,
             )
 
+    def _handoff_in_progress(self) -> bool:
+        """The data watchdog's detached recovery still owes the lifecycle its
+        recovery (``_watchdog_recover``): it is live and no lifecycle recovery
+        is running yet.
+        """
+        live = self._reconnect_task
+        if live is None or live.done():
+            return False
+        return not self._host._session_lifecycle.recovery_in_flight()
+
     async def _wait_for_civ_transport_recovery(
         self, timeout: "float | None" = None
     ) -> None:
-        """Wait for CI-V transport recovery or trigger a fast soft-reconnect."""
+        """Wait for CI-V transport recovery or trigger a fast soft-reconnect.
+
+        Never a second recovery beside the data watchdog's own hand-off
+        (MOR-5569): until that hand-off starts the lifecycle recovery, this
+        wait only waits.
+        """
         wait_timeout = (
             timeout
             if timeout is not None
@@ -4838,8 +4853,24 @@ class CivRuntime:
             # without ever progressing recovery — the #1217 freeze.  With the
             # rebuild-on-stall fix in ``soft_reconnect``, kicking it now makes
             # the poller actively drive recovery.
+            #
+            # Not while the watchdog's own recovery still owes the lifecycle
+            # its hand-off (MOR-5569). Between ``_force_cleanup_civ`` and that
+            # ``soft_reconnect()`` the recovery releases the control session;
+            # a kick inside that release ran the lifecycle recovery as a
+            # second driver on the same transports. The re-login completed
+            # first, the release then lost the old socket's close
+            # confirmation behind the new endpoint, waited out its 1 s bound,
+            # and its tail (``conn_state = DISCONNECTED``) landed on the fresh
+            # session: the lifecycle stayed CONNECTED and nothing ever
+            # reconnected. Once the lifecycle recovery runs, a kick only
+            # coalesces onto it, as before.
             stalled = civ_t is not None and not getattr(self._host, "_connected", False)
-            if (civ_t is None or stalled) and not fast_attempted:
+            if (
+                (civ_t is None or stalled)
+                and not fast_attempted
+                and not self._handoff_in_progress()
+            ):
                 fast_attempted = True
                 lock = getattr(self._host, "_civ_recovery_lock", None)
                 if isinstance(lock, asyncio.Lock):
@@ -4848,7 +4879,11 @@ class CivRuntime:
                         still_stalled = civ_t2 is not None and not getattr(
                             self._host, "_connected", False
                         )
-                        if (civ_t2 is None or still_stalled) and ctrl_alive:
+                        if (
+                            (civ_t2 is None or still_stalled)
+                            and ctrl_alive
+                            and not self._handoff_in_progress()
+                        ):
                             await self._await_fast_soft_reconnect(deadline)
                 else:
                     await self._await_fast_soft_reconnect(deadline)
