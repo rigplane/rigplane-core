@@ -39,6 +39,7 @@ from rigplane.runtime._civ_rx import (
     _SILENT_OPENCLOSE_DEADLINE,
 )
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.testing.timing import await_until
 
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -296,7 +297,9 @@ async def test_two_session_drops_with_notices_recover_with_two_logins(
 
     The recovery tail is parked deterministically: the audio-transport re-arm
     waits on an event that is only set during teardown, standing in for the
-    ~10 s production tail when the audio port does not answer.
+    ~10 s production tail when the audio port does not answer. The park is
+    awaited before the second drop is relied on: the session turns usable
+    before the recovery reaches that tail.
     """
     caplog.set_level(logging.INFO, logger="rigplane")
     radio = _client(sim)
@@ -379,7 +382,21 @@ async def test_two_session_drops_with_notices_recover_with_two_logins(
             sim.drop_session(at=drop2_at, notice=True)
 
             token1 = await wait_usable(old_token, 0.1, "first")
-            assert entries, "the first recovery never parked its tail: " + report()
+            # MOR-5565: the usable session is published when the control phase
+            # ends (``_connect_once``), before the recovery tail runs: the
+            # managed-TX re-arm, scope, initial fetch, then the audio re-arm
+            # parked here. The tail parks ~23 ms after CONNECTED on an idle
+            # host, so the park is awaited, not assumed to precede one
+            # get_freq() answer. The bound is the second drop: a later park is
+            # what the next assert already refuses.
+            try:
+                await await_until(
+                    lambda: entries,
+                    timeout=max(0.0, t0 + drop2_at - time.monotonic()),
+                    description="the first recovery to park its tail",
+                )
+            except AssertionError as exc:
+                pytest.fail(f"{exc}: {report()}")
             assert entries[0] - t0 < drop2_at, (
                 "the first recovery parked its tail only after the second "
                 "drop: " + report()
