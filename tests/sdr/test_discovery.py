@@ -19,6 +19,7 @@ from rigplane.sdr.descriptors import (
     IqParameter,
     IqProviderDiscovery,
     IqSourceDescriptor,
+    SoapyDiscoveryRule,
     choose_device_paths,
 )
 
@@ -355,6 +356,34 @@ def _fake_soapy(monkeypatch, registrations, enumerate_):
             ),
         ),
     )
+
+
+def test_soapy_discovery_ranks_aliases_declared_in_metadata(monkeypatch):
+    rule = SoapyDiscoveryRule(
+        {"driver": "example"},
+        "two-rx",
+        "example:two-rx",
+        "Example Receiver",
+        0,
+        "path",
+        {"preferred": 5},
+    )
+    monkeypatch.setattr(soapy_source, "SOAPY_DISCOVERY_RULES", (rule,))
+    _fake_soapy(
+        monkeypatch,
+        {"example": ""},
+        lambda _: [
+            dict(driver="example", label="Two-RX", serial="42", path=path)
+            for path in ("alternate", "preferred")
+        ],
+    )
+    discovery = soapy_source._inspect_soapy("driver=example")
+    assert len(discovery.paths) == 2
+    (selected,) = choose_device_paths(discovery.paths, ())
+    spec = runtime.parse_iq_source_spec(selected.kind, selected.path)
+    assert isinstance(spec, SoapySourceSpec)
+    assert selected.label == "Example Receiver (42)"
+    assert "path=preferred" in spec.config.device_args.split(",")
 
 
 def test_soapy_reports_busy_when_enumeration_exposes_it(monkeypatch):

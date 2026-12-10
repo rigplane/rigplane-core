@@ -1813,8 +1813,8 @@ def _build_parser() -> argparse.ArgumentParser:
             type=int,
             default=argparse.SUPPRESS,
             metavar="HZ",
-            help="Shift the SDR tuning to VFO + HZ (default 0 = antenna tap; "
-            "not a working IF-tap setting yet)",
+            help="Center the SDR display at VFO + HZ (default 0); "
+            "an independently tuned SDR follows that offset",
         )
         sdr_group.add_argument(
             "--sdr-invert",

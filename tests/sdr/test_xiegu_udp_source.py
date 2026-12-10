@@ -105,7 +105,6 @@ def _source(
         )
         blocks: list[IqBlock] = []
         source.on_block(blocks.append)
-        source.set_start_allowed_until(float("inf"))
         if center_hz is not None:
             source.set_center_freq(center_hz)
         if opened:
@@ -225,12 +224,26 @@ def test_already_flowing_stream_never_causes_a_tune_command() -> None:
         assert harness.command() is None
 
 
-def test_settled_centre_sends_exact_vfo_once_per_stall_interval() -> None:
+def test_standalone_settled_centre_starts_iq_once_per_stall_interval() -> None:
     with _source(center_hz=7_183_000) as harness:
         harness.clock.advance(0.2)
         assert harness.command(timeout=2.0) == encode_tune(7_175_000)
         harness.clock.advance(0.5)
         assert harness.command() is None
+
+
+def test_controller_display_offset_does_not_change_the_startup_vfo_write() -> None:
+    with _source(opened=False) as harness:
+        controller = SdrScopeController(
+            harness.source,
+            Mock(spec=IqScopeSink),
+            IqDisplayConfig(freq_offset_hz=1000),
+            clock=harness.clock,
+        )
+        controller.on_radio_state(7_100_000, False, harness.clock() + 1.0)
+        harness.source.open()
+        harness.clock.advance(0.2)
+        assert harness.command(timeout=2.0) == encode_tune(7_100_000)
 
 
 def test_changing_centre_defers_the_vfo_write() -> None:

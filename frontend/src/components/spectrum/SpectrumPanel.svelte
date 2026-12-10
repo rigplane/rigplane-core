@@ -1930,6 +1930,8 @@
       <ScopeSourceBadge source="sdr" sdr={sdrState} />
       <ScopeSourceSelector sources={[...sdrOtherSources, 'sdr']}
         active={sdrSource ? 'sdr' : audioFft ? 'audio_fft' : 'hardware'}
+        deviceId={sdrState?.deviceId}
+        activeSampleRateHz={sdrState?.state === 'streaming' ? sdrState.sampleRateHz : undefined}
         deviceSelection={runtime.caps?.scopeSources?.includes('iq_fft') === true} />
       {#if sdrState?.message}<span role="status">{sdrState.message}</span>{/if}
       {#if sdrState?.externalCenterHz != null}<span role="status">Retuned by another program</span>{/if}

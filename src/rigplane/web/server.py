@@ -56,6 +56,7 @@ from typing import (
     Any,
     Literal,
     NamedTuple,
+    NotRequired,
     Protocol,
     TextIO,
     TypedDict,
@@ -148,7 +149,6 @@ from ..sdr.types import (
     IQ_FAILURE_MESSAGES,
     IqDisplayConfig,
     IqFailureReason,
-    IqSourceError,
     UdpIqSourceSpec,
 )
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
@@ -271,6 +271,8 @@ if TYPE_CHECKING:
 __all__ = ["WebConfig", "WebServer", "run_web_server"]
 
 logger = logging.getLogger(__name__)
+
+_IQ_START_RETRY_S = 2.0
 
 # MOR-3078: how often the deferred audio-bridge auto-start re-checks the
 # radio's readiness (connected, no identity hold — MOR-2922). A coarse
@@ -1202,6 +1204,7 @@ class WebConfig:
 class _SdrStatusPayload(TypedDict):
     state: Literal["disabled", "starting", "streaming", "reconnecting", "error"]
     device: str
+    deviceId: NotRequired[str]
     sampleRateHz: int
     spanHz: int
     txFrozen: bool
@@ -1536,13 +1539,14 @@ class WebServer:
                 tap, tap.facts, fft_size=4096, sample_rate=pcm_tap_source.sample_rate
             )
         self._iq_scope_source: IqFftSource | None = None
-        self._iq_scope_construction_error: IqFailureReason | None = None
         self._iq_reported_failure: IqFailureReason | None = None
         self._iq_device_label: str | None = None
+        self._iq_device_id: str | None = None
         self._iq_diagnostic: tuple[IqSourceSpec, IqFailureReason] | None = None
         self._iq_discovery_spec = self._config.iq_source
         self._iq_choices: dict[str, tuple[IqDeviceChoice, IqSourceSpec]] = {}
         self._iq_discovery_lock = asyncio.Lock()
+        self._iq_selection_lock = asyncio.Lock()
         self._has_audio = (
             CAP_AUDIO in radio.capabilities if radio is not None else False
         )
@@ -2018,10 +2022,13 @@ class WebServer:
             if self._audio_scope_source is not None:
                 hub.register("audio_fft", self._audio_scope_source)
             self._scope_hub = hub
-            try:
-                self._register_iq_scope_source(hub)
-            except IqSourceError:
-                self._sdr_status_payload()
+            if self._config.iq_source is not None:
+                self._iq_scope_source = self._make_iq_scope_source(
+                    self._config.iq_source
+                )
+                hub.register(
+                    "iq_fft", self._iq_scope_source, retry_interval=_IQ_START_RETRY_S
+                )
         return self._scope_hub
 
     def _on_scope_mode_change(self, receiver: int, _mode: int) -> None:
@@ -2031,42 +2038,30 @@ class WebServer:
         if isinstance(self._radio_poller, RadioPoller):
             self._radio_poller.request_scope_mode_geometry_readback(receiver)
 
-    def _register_iq_scope_source(self, hub: ScopeHub) -> None:
-        spec = self._config.iq_source
-        if spec is None or self._iq_scope_source is not None:
-            return
-        try:
-            source = self._make_iq_scope_source(spec)
-        except Exception as exc:
-            reason = (
-                exc.reason
-                if isinstance(exc, IqSourceError)
-                else "binding_missing"
-                if isinstance(exc, ImportError)
-                else "unknown"
-            )
-            self._iq_scope_construction_error = reason
-            raise IqSourceError(reason) from exc
-        hub.register("iq_fft", source)
-        self._iq_scope_source = source
-
     def _make_iq_scope_source(self, spec: IqSourceSpec) -> IqFftSource:
         config = self._config.iq_display or IqDisplayConfig()
-        if self._config.iq_source_factory is not None:
-            provider = self._config.iq_source_factory(spec)
-        elif isinstance(spec, SoapySourceSpec) and self._config.sdr_source_factory:
-            provider = self._config.sdr_source_factory(spec.config)
-        else:
-            provider = build_source(spec)
         loop = asyncio.get_running_loop()
+        provider: IqSource | None = None
+
+        def provider_factory() -> IqSource:
+            nonlocal provider
+            if self._config.iq_source_factory is not None:
+                provider = self._config.iq_source_factory(spec)
+            elif isinstance(spec, SoapySourceSpec) and self._config.sdr_source_factory:
+                provider = self._config.sdr_source_factory(spec.config)
+            else:
+                provider = build_source(spec)
+            return provider
 
         def controller_factory(sink: IqScopeSink) -> SdrScopeController:
+            assert provider is not None
             controller = SdrScopeController(provider, sink, config, clock=loop.time)
             controller.on_radio_state(*self._primary_vfo_freq_and_tx())
             return controller
 
         return IqFftSource(
-            provider,
+            None,
+            provider_factory=provider_factory,
             invert_spectrum=config.invert_spectrum,
             controller_factory=controller_factory,
             loop=loop,
@@ -2106,18 +2101,13 @@ class WebServer:
     def _sdr_status_payload(self) -> _SdrStatusPayload:
         spec = self._config.iq_source
         source = self._iq_scope_source
-        reason = (
-            source.failure_reason if source else None
-        ) or self._iq_scope_construction_error
+        reason = source.failure_reason if source else None
         state: Literal["disabled", "starting", "streaming", "reconnecting", "error"] = (
             "error" if reason else "disabled"
         )
         if source is not None and source.active and source.started_at is not None:
             last_frame = source.last_live_frame_at
             current_frame = last_frame is not None and last_frame >= source.started_at
-            if current_frame and not source.tx_frozen:
-                self._iq_scope_construction_error = None
-                reason = source.failure_reason
             last = max(source.started_at, last_frame or source.started_at)
             if reason is not None:
                 state = "reconnecting"
@@ -2160,7 +2150,7 @@ class WebServer:
         elif isinstance(spec, UdpIqSourceSpec):
             rate = rate or spec.sample_rate_hz
         retune = source.external_retune if source else None
-        return {
+        payload: _SdrStatusPayload = {
             "state": state,
             "device": self._iq_device_label
             or (
@@ -2186,6 +2176,9 @@ class WebServer:
             "externalMode": retune.mode if retune else None,
             "fallbackSourceId": fallback,
         }
+        if self._iq_device_id is not None:
+            payload["deviceId"] = self._iq_device_id
+        return payload
 
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
@@ -5212,6 +5205,46 @@ class WebServer:
                 params_by_kind=params,
                 extra_paths=paths,
             )
+            providers = {}
+            failures = []
+            for kind, outcome in discovery.providers.items():
+                providers[kind] = {
+                    "availability": outcome.availability,
+                    "state": outcome.state,
+                    "reason": outcome.reason,
+                }
+                message = None
+                if outcome.reason == "packaged_probe_unavailable":
+                    message = "IQ discovery is unavailable in this installation."
+                elif outcome.reason in ("vendor_api_missing", "vendor_api_unavailable"):
+                    message = IQ_FAILURE_MESSAGES[outcome.reason]
+                elif outcome.availability in (
+                    "binding_missing",
+                    "native_loader_failed",
+                    "module_missing",
+                ):
+                    message = IQ_FAILURE_MESSAGES[outcome.availability]
+                elif outcome.state == "timeout":
+                    message = (
+                        "IQ device discovery timed out. "
+                        "Check the provider service and retry."
+                    )
+                elif outcome.state == "busy":
+                    message = IQ_FAILURE_MESSAGES["device_busy"]
+                elif outcome.state == "error":
+                    message = (
+                        "IQ device discovery failed. "
+                        "Check the provider service and retry."
+                    )
+                if message is not None:
+                    logger.warning(
+                        "IQ discovery (%s): availability=%s state=%s reason=%s",
+                        kind,
+                        outcome.availability,
+                        outcome.state,
+                        outcome.reason,
+                    )
+                    failures.append(f"{kind}: {message}")
             previous = self._iq_choices
             self._iq_choices = {}
             for item in discovery.sources:
@@ -5223,8 +5256,10 @@ class WebServer:
                         extra_settings=spec.config.extra_settings,
                     )
                 candidate = parse_iq_source_spec(item.kind, path_params)
+                active = candidate == self._config.iq_source
                 choice_id = (
-                    next(
+                    (self._iq_device_id if active else None)
+                    or next(
                         (
                             key
                             for key, (_, prior) in previous.items()
@@ -5254,8 +5289,21 @@ class WebServer:
                     busy=item.busy,
                 )
                 self._iq_choices[choice_id] = (record, candidate)
+                if active and self._iq_device_id is None:
+                    self._iq_device_id = choice_id
+                    self._iq_device_label = record["label"]
             devices = [record for record, _ in self._iq_choices.values()]
-        await self._send_json(writer, 200, "OK", {"devices": devices})
+        failed = bool(failures and not devices)
+        await self._send_json(
+            writer,
+            503 if failed else 200,
+            "Service Unavailable" if failed else "OK",
+            {
+                "devices": devices,
+                "providers": providers,
+                "message": " ".join(failures) or None,
+            },
+        )
 
     async def _select_iq_device(
         self,
@@ -5266,56 +5314,59 @@ class WebServer:
         payload = await self._read_json_body(writer, headers, reader)
         if payload is None:
             return
-        choice_id = payload.get("id")
-        choice = self._iq_choices.get(choice_id) if isinstance(choice_id, str) else None
-        if choice is None or choice[0]["busy"] or self._stopping:
-            await self._send_json(
-                writer,
-                409,
-                "Conflict",
-                {
-                    "message": "Refresh the IQ device list and select an available device.",
-                },
+        async with self._iq_selection_lock:
+            choice_id = payload.get("id")
+            choice = (
+                self._iq_choices.get(choice_id) if isinstance(choice_id, str) else None
             )
-            return
-        record, spec = choice
-        hub = self.scope_hub
-        try:
-            replacement = self._make_iq_scope_source(spec)
-        except Exception as exc:
-            reason = exc.reason if isinstance(exc, IqSourceError) else "unknown"
-            await self._send_json(
-                writer,
-                503,
-                "Unavailable",
-                {
-                    "message": IQ_FAILURE_MESSAGES[reason],
-                },
-            )
-            return
-        current = self._iq_scope_source
-        if current is None:
-            hub.register("iq_fft", replacement)
-            self._iq_scope_source = replacement
-        else:
-            try:
-                await current.replace_provider(replacement)
-            except Exception:
+            if choice is None or choice[0]["busy"] or self._stopping:
                 await self._send_json(
                     writer,
-                    503,
-                    "Unavailable",
+                    409,
+                    "Conflict",
                     {
-                        "message": "Could not release the current IQ device. Retry the selection.",
+                        "message": "Refresh the IQ device list and select an available device.",
                     },
                 )
                 return
-        if self._config.iq_source is None and self._server is not None:
-            self._spawn(self._publish_iq_status())
-        self._config.iq_source = spec
-        self._iq_device_label = record["label"]
-        self._iq_scope_construction_error = None
-        self._broadcast_state_update(force=True)
+            record, spec = choice
+            hub = self.scope_hub
+            replacement = self._make_iq_scope_source(spec)
+            current = self._iq_scope_source
+
+            def configure() -> None:
+                if current is not None:
+                    current.replace_provider(replacement)
+                if self._config.iq_source is None and self._server is not None:
+                    self._spawn(self._publish_iq_status())
+                self._config.iq_source = spec
+                self._iq_device_label = record["label"]
+                self._iq_device_id = record["id"]
+
+            if current is None:
+                hub.register("iq_fft", replacement, retry_interval=_IQ_START_RETRY_S)
+                self._iq_scope_source = replacement
+                configure()
+                self._broadcast_state_update(force=True)
+            else:
+                try:
+                    await hub.restart("iq_fft", configure)
+                except Exception:
+                    reason = current.failure_reason
+                    message = (
+                        IQ_FAILURE_MESSAGES[reason]
+                        if reason
+                        else "Could not restart IQ acquisition. Check the device and retry."
+                    )
+                    logger.warning(
+                        "IQ device selection failed: %s", message, exc_info=True
+                    )
+                    await self._send_json(
+                        writer, 503, "Service Unavailable", {"message": message}
+                    )
+                    return
+                finally:
+                    self._broadcast_state_update(force=True)
         await self._send_json(writer, 200, "OK", {"id": record["id"]})
 
     async def _serve_audio_candidates(

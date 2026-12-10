@@ -96,6 +96,43 @@ class IqDevicePath:
 
 
 @dataclass(frozen=True, slots=True)
+class SoapyDiscoveryRule:
+    """Identity shared by a driver's aliases, and preference for its paths."""
+
+    match: Mapping[str, str]
+    hardware_name: str
+    identity: str
+    label: str
+    preference: int
+    preference_key: str
+    preference_values: Mapping[str, int]
+    required: tuple[str, ...] = ("serial",)
+
+
+SOAPY_DISCOVERY_RULES = (
+    SoapyDiscoveryRule(
+        {"driver": "sdrplay"},
+        "RSPduo",
+        "sdrplay:rspduo",
+        "SDRplay RSPduo",
+        1,
+        "mode",
+        {"ST": 2},
+    ),
+    SoapyDiscoveryRule(
+        {"driver": "remote", "remote:driver": "sdrplay"},
+        "RSPduo",
+        "sdrplay:rspduo",
+        "Remote SDRplay RSPduo",
+        0,
+        "mode",
+        {"ST": 2},
+        required=("serial", "remote"),
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
 class IqKnownPath:
     """Rank and optional rate for an exact (kind, hardware name) match."""
 

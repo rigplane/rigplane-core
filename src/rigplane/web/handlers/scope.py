@@ -48,7 +48,7 @@ class ScopeHandler:
         # connection starts at 0, which is never a request.
         self._applied_seq = 0
         self._settled_seq: dict[ScopeTarget, int] = {}
-        self._iq_watch: asyncio.Task[None] | None = None
+        self._iq_watch: NativeScopeSubscription | None = None
 
     async def run(self) -> None:
         if self._server is not None:
@@ -65,42 +65,15 @@ class ScopeHandler:
             pass
         finally:
             try:
-                try:
-                    await self._stop_iq_watch()
-                finally:
-                    await self._unsubscribe()
+                await self._unsubscribe()
             finally:
                 if self._server is not None:
                     self._server.unregister_scope_handler(self)
 
     async def _stop_iq_watch(self) -> None:
         if self._iq_watch is not None:
-            task, self._iq_watch = self._iq_watch, None
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def _watch_iq(self) -> None:
-        """Keep a native IQ lease while the client displays fallback frames."""
-        server = self._server
-        if server is None:
-            return
-        subscription: NativeScopeSubscription | None = None
-        try:
-            while not server._stopping and server._config.iq_source is not None:
-                try:
-                    if subscription is None:
-                        hub = server.scope_hub
-                        server._register_iq_scope_source(hub)
-                        subscription = await hub.subscribe(ScopeTarget("iq_fft", None))
-                    source = server._iq_scope_source
-                    if source is not None:
-                        await source.start()
-                except Exception:
-                    logger.debug("Optional IQ acquisition will retry")
-                await asyncio.sleep(2)
-        finally:
-            if subscription is not None:
-                await subscription.close()
+            lease, self._iq_watch = self._iq_watch, None
+            await lease.close()
 
     async def _unsubscribe(self, target: ScopeTarget | None = None) -> None:
         streams = (
@@ -111,6 +84,11 @@ class ScopeHandler:
         if target is None:
             self._streams.clear()
         failure: BaseException | None = None
+        if target is None:
+            try:
+                await self._stop_iq_watch()
+            except BaseException as exc:
+                failure = exc
         for stream in streams:
             try:
                 try:
@@ -136,9 +114,16 @@ class ScopeHandler:
             if kind == "ping":
                 await self._ws.send_text(encode_json({"type": "pong"}))
             elif kind == "watch_iq":
-                if message.get("active") is True:
-                    if self._iq_watch is None or self._iq_watch.done():
-                        self._iq_watch = asyncio.create_task(self._watch_iq())
+                server = self._server
+                if (
+                    message.get("active") is True
+                    and self._iq_watch is None
+                    and server is not None
+                    and not server._stopping
+                    and server._config.iq_source is not None
+                ):
+                    target = ScopeTarget("iq_fft", None)
+                    self._iq_watch = await server.scope_hub.subscribe(target)
                 elif message.get("active") is False:
                     await self._stop_iq_watch()
             elif kind == "unsubscribe":
@@ -160,8 +145,6 @@ class ScopeHandler:
                 if self._server._stopping:
                     raise RuntimeError("scope server is stopping")
                 hub = self._server.scope_hub
-                if request.source_id == "iq_fft":
-                    self._server._register_iq_scope_source(hub)
                 # Only a NEW requestSeq applies its follow width; a re-sent
                 # subscription (resize, visibility, fps) and requestSeq 0
                 # carry the width as context. No requestSeq: as before.

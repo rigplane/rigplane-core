@@ -41,7 +41,8 @@
   import { t } from '$lib/i18n';
   import { getFieldStatus } from '$lib/state/field-status';
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
-  import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
+  import { hasCapability } from '$lib/stores/capabilities.svelte';
+  import { resolveScopeSourceId } from '$lib/runtime/adapters/scope-adapter';
   import { MemoryListController } from '$lib/runtime/memory-list.svelte';
   import { presentationResources, runtime } from '$lib/runtime';
   import * as componentKitActivation from '../../component-kits/activation';
@@ -1425,11 +1426,16 @@
   //
   // MOR-2442 — a bare consumer passes `scopeManaged` instead of `children`,
   // so hardware detection must not demand the hosted snippet.
-  let scopeFrameSource = $derived(
-    displayFrameSource ?? (displayAudioScope && runtime.caps?.audioFftAvailable ? 'audio-fft'
-      : (hostedChildren !== undefined || scopeManaged)
-        && getScopeSource() === 'hardware' ? 'hardware' : undefined),
+  let effectiveScopeId = $derived(resolveScopeSourceId(runtime.caps));
+  let explicitScopeSource = $derived(
+    displayFrameSource ?? (displayAudioScope && runtime.caps?.audioFftAvailable ? 'audio-fft' : undefined),
   );
+  let scopeFrameSource = $derived.by(() => {
+    if (explicitScopeSource !== undefined) return explicitScopeSource;
+    if (hostedChildren === undefined && !scopeManaged) return undefined;
+    if (effectiveScopeId === 'audio_fft') return 'audio-fft';
+    return effectiveScopeId === null ? undefined : 'hardware';
+  });
   let managedScope = $derived(
     scopeFrameSource === 'hardware'
       && (hostedChildren !== undefined || (regions && regionContent !== undefined) || scopeManaged),
@@ -1532,7 +1538,8 @@
       && runtime.state?.providerGeneration === runtime.caps?.providerGeneration
   ));
 
-  $effect(() => {
+  // Publish authority before child scope effects can start the shared channel.
+  $effect.pre(() => {
     const source = scopeFrameSource;
     if (source === undefined) return;
     const authority = scopeAuthority;
@@ -1570,6 +1577,7 @@
   $effect(() => {
     const source = scopeFrameSource;
     if (source === undefined || (managedScope && (!scopeDemanded || !scopeLeaseQualified))) return;
+    if (source === 'audio-fft' && explicitScopeSource === undefined) return;
     const resource = source === 'audio-fft' ? 'audio-fft' : 'hardware-scope';
     const lease = presentationResources.acquire(resource, 'SemanticRadioSurfaces.readonlyDisplay');
     let active = true;

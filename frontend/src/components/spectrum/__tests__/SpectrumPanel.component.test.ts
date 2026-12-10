@@ -17,6 +17,8 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+import type { IqDeviceInventory } from '$lib/transport/http-client';
+import type { SdrStatusPublic } from '$lib/types/state';
 import { createRawSnippet, mount, unmount, flushSync } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import * as svelteClient from 'svelte/internal/client';
@@ -3558,7 +3560,7 @@ describe('opaque semantic scope snippet forwarding (MOR-2358)', () => {
 describe('SDR scope source routing (MOR-3158)', () => {
   // The public `sdr` leaf is the generated `SdrStatusPublic` contract
   // (MOR-3201); it rides `currentState` like every other raw field.
-  function sdrLeaf(overrides: Record<string, unknown> = {}) {
+  function sdrLeaf(overrides: Partial<SdrStatusPublic> = {}): SdrStatusPublic {
     return Object.freeze({
       state: 'streaming', device: 'rtlsdr=0', sampleRateHz: 2_400_000,
       spanHz: 2_000_000, txFrozen: false, overflowCount: 0, lastError: null,
@@ -3666,6 +3668,69 @@ describe('SDR scope source routing (MOR-3158)', () => {
       .toBe(true);
     expect([...target.querySelectorAll('button')].some(button => button.textContent === 'IQ devices'))
       .toBe(true);
+  });
+
+  it('shows the station-selected device after a switch from another browser', async () => {
+    const inventory: IqDeviceInventory = {
+      devices: [
+        { id: 'a', label: 'Device A', sampleRateHz: 48_000, reason: 'Discovered', busy: false },
+        { id: 'b', label: 'Device B', sampleRateHz: 48_000, reason: 'Discovered', busy: false },
+      ],
+      providers: { soapy: { availability: 'available', state: 'found', reason: null } },
+      message: null,
+    };
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Response(JSON.stringify(init?.method === 'POST' ? { id: 'b' } : inventory)));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      selectSdrSource(sdrLeaf({ device: 'Device A', deviceId: 'a' }));
+      runtimeHarness.state.currentCaps = Object.freeze({
+        scopeDefaultSourceId: 'iq_fft', scopeSources: ['iq_fft'],
+      });
+      const target = mountPanel();
+      [...target.querySelectorAll('button')].find(button => button.textContent === 'IQ devices')!.click();
+      const picker = () => target.querySelector<HTMLSelectElement>('select[aria-label="IQ device"]')!;
+      await vi.waitFor(() => expect(picker()?.value).toBe('a'));
+      expect(picker().selectedOptions[0]?.textContent).toContain(
+        `${sdrLeaf().sampleRateHz.toLocaleString()} Hz`,
+      );
+      picker().value = 'b';
+      picker().dispatchEvent(new Event('change', { bubbles: true }));
+      await vi.waitFor(() => {
+        expect(fetch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ method: 'POST' }));
+        expect(picker().disabled).toBe(false);
+      });
+      expect(picker().value).toBe('a');
+      replaceSdrLeaf(sdrLeaf({ device: 'Device B', deviceId: 'b' }));
+      flushSync();
+      expect(picker().value).toBe('b');
+      replaceSdrLeaf(sdrLeaf({ device: 'Device A', deviceId: 'a' }));
+      flushSync();
+      expect(picker().value).toBe('a');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows a failed provider probe in the picker', async () => {
+    const inventory: IqDeviceInventory = {
+      devices: [],
+      providers: { soapy: { availability: 'unknown', state: 'timeout', reason: null } },
+      message: 'soapy: IQ device discovery timed out. Check the provider service and retry.',
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(inventory), { status: 503 })));
+    try {
+      selectSdrSource();
+      runtimeHarness.state.currentCaps = Object.freeze({
+        scopeDefaultSourceId: 'iq_fft', scopeSources: ['iq_fft'],
+      });
+      const target = mountPanel();
+      [...target.querySelectorAll('button')].find(button => button.textContent === 'IQ devices')!.click();
+      await vi.waitFor(() => expect(target.textContent).toContain(inventory.message));
+      expect(target.textContent).not.toContain('No IQ devices found');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('tunes a below-threshold SDR-frame click to the clicked RF frequency through the existing VFO intent', () => {

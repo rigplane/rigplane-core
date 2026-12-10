@@ -218,8 +218,13 @@ class FrontendRuntime {
   /** Radio capabilities (modes, filters, features, etc.) */
   get caps(): Capabilities | null {
     const caps = getCapabilities();
-    const fallback = this.state?.sdr?.fallbackSourceId;
-    return caps && fallback && resolveScopeSourceId(caps) === 'iq_fft'
+    return caps && this._effectiveScopeCapabilities(caps, this.state?.sdr?.fallbackSourceId ?? null);
+  }
+
+  private _effectiveScopeCapabilities(
+    caps: Capabilities, fallback: 'radio' | 'audio_fft' | null,
+  ): Capabilities {
+    return fallback && resolveScopeSourceId(caps) === 'iq_fft'
       ? { ...caps, scopeDefaultSourceId: fallback }
       : caps;
   }
@@ -335,10 +340,9 @@ class FrontendRuntime {
     }
 
     const wantsIq = resolveScopeSourceId(caps) === 'iq_fft';
-    const fallback = wantsIq ? this._scopeFallback : null;
-    if (fallback) caps = { ...caps, scopeDefaultSourceId: fallback };
+    caps = this._effectiveScopeCapabilities(caps, this._scopeFallback);
     scopeController.configureSources(
-      caps.scopeSources ?? [], caps.scopeDefaultSourceId, fallback !== null,
+      caps.scopeSources ?? [], caps.scopeDefaultSourceId, wantsIq && this._scopeFallback !== null,
     );
     const presentationCaps = derivePresentationCapabilities(caps);
     this._defaultScopeSource = presentationCaps.scope.defaultSource;

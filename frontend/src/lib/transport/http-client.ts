@@ -46,11 +46,17 @@ export interface IqDeviceChoice {
   busy: boolean;
 }
 
-export async function fetchIqDevices(): Promise<IqDeviceChoice[]> {
+export interface IqDeviceInventory {
+  devices: IqDeviceChoice[];
+  providers: Record<string, { availability: string; state: string; reason: string | null }>;
+  message: string | null;
+}
+
+export async function fetchIqDevices(): Promise<IqDeviceInventory> {
   const res = await fetchApiResponse(`${BASE}/scope/iq-devices`);
-  if (!res.ok) throw new Error('Could not discover IQ devices.');
-  const result = await res.json() as { devices: IqDeviceChoice[] };
-  return result.devices;
+  const result = await res.json() as IqDeviceInventory;
+  if (!res.ok) throw new Error(result.message ?? 'Could not discover IQ devices.');
+  return result;
 }
 
 export async function selectIqDevice(id: string): Promise<void> {

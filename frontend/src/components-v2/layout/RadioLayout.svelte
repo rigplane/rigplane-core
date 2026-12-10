@@ -17,7 +17,8 @@
   import { getWsConnected, hasEverConnected } from '$lib/stores/connection.svelte';
   import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
   import { applyModeDefault } from '$lib/stores/tuning.svelte';
-  import { getKeyboardConfig, getScopeSource, hasAnyScope, hasSpectrum } from '$lib/stores/capabilities.svelte';
+  import { getKeyboardConfig, hasAnyScope, hasSpectrum } from '$lib/stores/capabilities.svelte';
+  import { resolveScopeSourceId } from '$lib/runtime/adapters/scope-adapter';
   import type { SkinId } from '../../skins/registry';
   import { declaredSurfaces, getLayout } from '../../presentation/layouts/contract';
   // Side-effect import: populates the LAYOUT registry `getLayout` resolves
@@ -283,8 +284,10 @@
   // source — without a hardware scope the radio-held controls have nothing
   // honest to say (unlit keys by capability-gated facts), so that case keeps
   // the PR1 standalone fallback below instead of hosting a dead row.
+  let scopeSourceId = $derived(resolveScopeSourceId(runtime.caps));
   let scopeControlsInRegionContent = $derived(
-    (skinId === 'sdr-test' || skinId === 'desktop-v2') && declared.has('scopeControls') && hasSpectrum() && getScopeSource() === 'hardware',
+    (skinId === 'sdr-test' || skinId === 'desktop-v2') && declared.has('scopeControls') && hasSpectrum()
+      && (scopeSourceId === 'radio' || scopeSourceId === 'iq_fft'),
   );
 
   /** MOR-2545 PR2 (review fix) — the status indicator is handed to the
@@ -293,7 +296,7 @@
    *  row) — the same fact `SpectrumPanel.svelte` checks. Every other
    *  scope source keeps the standalone status mount above the panorama. */
   let toolbarHostsScopeStatus = $derived(
-    hasAnyScope() && getScopeSource() !== 'audio_fft',
+    hasAnyScope() && scopeSourceId !== 'audio_fft',
   );
   let semanticDeck = $derived(declared.has('vfo'));
   // R9 — ONE key/unkey authority, and this line is where that count is decided.

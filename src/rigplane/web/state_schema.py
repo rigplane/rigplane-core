@@ -567,6 +567,7 @@ class SdrStatusPublic(_Strict):
 
     state: Literal["disabled", "starting", "streaming", "reconnecting", "error"]
     device: str
+    deviceId: str | None = None
     sampleRateHz: int
     spanHz: int
     txFrozen: bool

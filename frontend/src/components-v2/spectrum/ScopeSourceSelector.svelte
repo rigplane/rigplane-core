@@ -7,21 +7,27 @@
     sources: readonly ScopeSourceId[];
     active: ScopeSourceId | null;
     deviceSelection?: boolean;
+    deviceId?: string | null;
+    activeSampleRateHz?: number;
   }
-  let { sources, active, deviceSelection = false }: Props = $props();
+  let { sources, active, deviceSelection = false, deviceId = null, activeSampleRateHz }: Props = $props();
   let devices = $state<IqDeviceChoice[] | null>(null);
-  let selected = $state('');
   let pending = $state(false);
   let error = $state('');
-  let choice = $derived(devices?.find(device => device.id === selected));
+  let discoveryMessage = $state('');
+  let choice = $derived(devices?.find(device => device.id === deviceId));
+  let selected = $derived(choice?.id ?? '');
 
   async function discover() {
     pending = true;
     error = '';
+    discoveryMessage = '';
     try {
-      devices = await fetchIqDevices();
-      if (!devices.some(device => device.id === selected)) selected = '';
+      const inventory = await fetchIqDevices();
+      devices = inventory.devices;
+      discoveryMessage = inventory.message ?? '';
     } catch (cause) {
+      devices = null;
       error = cause instanceof Error ? cause.message : 'Could not discover IQ devices.';
     } finally {
       pending = false;
@@ -33,7 +39,6 @@
     error = '';
     try {
       await selectIqDevice(id);
-      selected = id;
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Could not select the IQ device.';
     } finally {
@@ -67,18 +72,24 @@
   <button type="button" onclick={discover} disabled={pending}>IQ devices</button>
   {#if devices?.length}
     <select aria-label="IQ device" value={selected} disabled={pending}
-      onchange={event => { void select(event.currentTarget.value); }}>
+      onchange={event => {
+        const id = event.currentTarget.value;
+        event.currentTarget.value = selected;
+        if (id !== selected) void select(id);
+      }}>
       <option value="" disabled>Choose an IQ device</option>
       {#each devices as device (device.id)}
+        {@const rate = device.id === deviceId ? activeSampleRateHz ?? device.sampleRateHz : device.sampleRateHz}
         <option value={device.id} disabled={device.busy}>
-          {device.label}{device.sampleRateHz ? ` · ${device.sampleRateHz.toLocaleString()} Hz` : ''}{device.busy ? ' · Busy' : ''}
+          {device.label}{rate ? ` · ${rate.toLocaleString()} Hz` : ''}{device.busy ? ' · Busy' : ''}
         </option>
       {/each}
     </select>
     {#if choice}<span role="status">{choice.reason}</span>{/if}
-  {:else if devices}
+  {:else if devices && !discoveryMessage}
     <span role="status">No IQ devices found</span>
   {/if}
+  {#if discoveryMessage}<span role="status">{discoveryMessage}</span>{/if}
   {#if error}<span role="status">{error}</span>{/if}
 {/if}
 

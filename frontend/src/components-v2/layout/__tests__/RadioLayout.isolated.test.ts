@@ -834,7 +834,7 @@ describe('SDR hardware scope snippet routing (MOR-2358; MOR-2545 PR2 extends hos
     ['sdr-test', 'hardware', false, false],
     [UNDECLARED, 'hardware', true, false],
   ] as const)('%s / %s / spectrum %s selects hosted placement %s', (skin, source, spectrum, expected) => {
-    vi.mocked(getScopeSource).mockReturnValue(source);
+    rt.caps = { ...capsFixture, scopeSource: source, scopeDefaultSourceId: null, scopeSources: undefined };
     vi.mocked(hasSpectrum).mockReturnValue(spectrum);
     const target = mountLayout(skin);
     const stub = target.querySelector('.spectrum-panel-stub'); expect(stub).not.toBeNull();
@@ -843,7 +843,7 @@ describe('SDR hardware scope snippet routing (MOR-2358; MOR-2545 PR2 extends hos
   });
 
   it('keeps declaration-derived suppression when the workspace subtracts scope controls', () => {
-    vi.mocked(getScopeSource).mockReturnValue('hardware');
+    rt.caps = { ...capsFixture, scopeDefaultSourceId: 'radio' };
     const plan = resolveSurfacePlan(sdrTestLayout, readWorkspace({ version: 1, visibleSurfaces: { 'scope-controls': [] } }).workspace);
     const target = mountLayout('sdr-test', plan);
     const stub = target.querySelector('.spectrum-panel-stub');

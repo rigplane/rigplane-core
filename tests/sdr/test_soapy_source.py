@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 from rigplane.sdr import IqBlock, IqSource
+from rigplane.sdr.iq_scope import IqFftScope
 from rigplane.sdr.soapy_source import SoapyIqSource
 from rigplane.sdr.types import SdrConfig
 from rigplane.testing.timing import wait_until
@@ -66,6 +67,11 @@ class _FakeDevice:
 
     def setSampleRate(self, direction: int, channel: int, rate: int) -> None:
         self._record("setSampleRate", direction, channel, rate)
+        self.sample_rate = self._harness.hardware_sample_rate or rate
+
+    def getSampleRate(self, direction: int, channel: int) -> float:
+        self._record("getSampleRate", direction, channel)
+        return self.sample_rate
 
     def setGainMode(self, direction: int, channel: int, automatic: bool) -> None:
         self._record("setGainMode", direction, channel, automatic)
@@ -130,6 +136,7 @@ class _FakeSoapyHarness:
         self.sleeps: list[float] = []
         self.frequency_ranges = [(24_000_000.0, 1_766_000_000.0)]
         self.ppm_supported = True
+        self.hardware_sample_rate: int | None = None
 
     def record(self, name: str, *call_args: Any) -> None:
         with self.lock:
@@ -294,6 +301,7 @@ def test_open_configure_call_sequence_and_blocks(
         "setFrequency",
         "setupStream",
         "activateStream",
+        "getSampleRate",
         "getFrequencyRange",
     ]
     names = soapy.names()
@@ -321,6 +329,33 @@ def test_open_configure_call_sequence_and_blocks(
     assert np.all(first.samples == 0.0)
     assert np.all(second.samples == 1.0)
     assert set(collector.threads) == {"SoapyIqSource-reader"}
+
+
+def test_rate_readback_drives_status_and_fft_geometry(
+    soapy: _FakeSoapyHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    soapy.hardware_sample_rate = 2_000_000
+    source = _make_source(soapy, sample_rate_hz=2_400_000)
+    source.set_center_freq(7_100_000)
+    collector = _Collector()
+    source.on_block(collector)
+    source.open()
+    fft = IqFftScope(start_worker=False, fft_size=1024)
+    frames = []
+    fft.on_frame(frames.append)
+    try:
+        block = collector.wait_for(1)[0]
+        assert source.sample_rate_hz == block.sample_rate_hz == 2_000_000
+        fft.feed(block)
+        fft.process_pending()
+        assert (frames[-1].start_freq_hz, frames[-1].end_freq_hz) == (
+            6_100_000,
+            8_100_000,
+        )
+        assert "requested 2400000 Hz and is streaming at 2000000 Hz" in caplog.text
+    finally:
+        source.close()
+        fft.close()
 
 
 def test_no_tune_before_center_requested(soapy: _FakeSoapyHarness) -> None:

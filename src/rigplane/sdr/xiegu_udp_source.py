@@ -79,7 +79,9 @@ class XieguUdpIqSource:
         self._opened_at_s = 0.0
         self._last_valid_s: float | None = None
         self._next_tune_s = 0.0
-        self._start_allowed_until: float | None = None
+        # Standalone callers supply a settled capture center. The controller
+        # installs its RX interlock before opening a station-managed source.
+        self._start_allowed_until: float | None = float("inf")
 
     def set_start_allowed_until(self, deadline_s: float | None) -> None:
         with self._lock:

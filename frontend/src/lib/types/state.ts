@@ -397,6 +397,7 @@ export interface MonitorMuteSavedAfPublic {
 export interface SdrStatusPublic {
   state: "disabled" | "starting" | "streaming" | "reconnecting" | "error";
   device: string;
+  deviceId?: string | null;
   sampleRateHz: number;
   spanHz: number;
   txFrozen: boolean;

@@ -21,6 +21,7 @@ from rigplane.sdr.types import (
     SoapySourceSpec,
 )
 from rigplane.testing.timing import await_until
+from rigplane.web.protocol import decode_scope_frame_v2
 from rigplane.web.server import WebConfig, WebServer
 from test_audio_scope_dispatch import _seed_audio_facts
 from test_web_server_coverage import _store_observation
@@ -59,9 +60,14 @@ async def test_registered_source_kind_builds_iq_scope_provider() -> None:
             ),
         )
 
-        server.scope_hub.capabilities("iq_fft")
-
-        assert server._iq_scope_source._provider is provider
+        subscription = await server.scope_hub.subscribe(
+            Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
+        )
+        try:
+            assert server._iq_scope_source._provider is provider
+            assert provider.is_open
+        finally:
+            await subscription.close()
     finally:
         sdr_runtime._SOURCE_KINDS.pop(spec.kind, None)
 
@@ -276,7 +282,9 @@ async def test_iq_status_counts_actual_overflow_blocks_and_resets():
         await subscription.close()
 
 
-async def test_iq_status_retains_open_error_until_successful_retry(monkeypatch):
+async def test_iq_status_retains_open_error_until_successful_retry(
+    monkeypatch, virtual_clock
+):
     provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48_000)
     server = make_server(provider)
 
@@ -284,26 +292,26 @@ async def test_iq_status_retains_open_error_until_successful_retry(monkeypatch):
         raise RuntimeError("device unavailable")
 
     monkeypatch.setattr(provider, "open", fail_open)
-    with pytest.raises(RuntimeError, match="device unavailable"):
-        await server.scope_hub.subscribe(
-            Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
-        )
-    status = server._sdr_status_payload()
-    assert status["state"] == "error"
-    assert status["reasonCode"] == "unknown"
-    assert not server._iq_scope_source.active
-    await server._iq_scope_source.stop()
-    assert server._sdr_status_payload()["reasonCode"] == "unknown"
-    monkeypatch.undo()
     subscription = await server.scope_hub.subscribe(
         Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
     )
-    assert server._sdr_status_payload()["reasonCode"] == "unknown"
-    server._iq_scope_source._emit(
-        ScopeFrame(0, 0, 14_080_000, 14_128_000, bytes(689), False)
-    )
-    assert server._sdr_status_payload()["lastError"] is None
-    await subscription.close()
+    try:
+        status = server._sdr_status_payload()
+        assert status["state"] == "error"
+        assert status["reasonCode"] == "unknown"
+        assert not server._iq_scope_source.active
+        await virtual_clock.elapse(0)
+        monkeypatch.undo()
+        await virtual_clock.elapse(2.1)
+        assert provider.is_open
+        assert server._sdr_status_payload()["reasonCode"] == "unknown"
+        server._iq_scope_source._emit(
+            ScopeFrame(0, 0, 14_080_000, 14_128_000, bytes(689), False)
+        )
+        assert server._sdr_status_payload()["lastError"] is None
+        assert decode_scope_frame_v2(await subscription.receive()).source == "iq_fft"
+    finally:
+        await subscription.close()
     assert server._sdr_status_payload()["lastError"] is None
     assert server._sdr_status_payload()["state"] == "disabled"
 

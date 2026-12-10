@@ -10,6 +10,7 @@ import asyncio
 import errno
 import json
 import logging
+import math
 import sys
 import tempfile
 import threading
@@ -25,6 +26,7 @@ from typing import Any, Callable
 from rigplane.core._optional_deps import _require_numpy, _require_soapysdr
 
 from .descriptors import (
+    SOAPY_DISCOVERY_RULES,
     IqDevicePath,
     IqDiscoveryReason,
     IqParameterValue,
@@ -121,34 +123,26 @@ def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDisco
         if dict(soapy.KwargsFromString(args)) == params:
             serial = observed.get("serial")
             is_remote = "remote" in (driver, params["driver"])
-            remote_endpoint = (
-                params.get("remote")
-                if params["driver"] == "remote"
-                and observed.get("remote:driver") == "sdrplay"
-                else None
-            )
             hardware_name = params.get("hardware")
             physical_id = None
             preference = 0
-            if (
-                serial
-                and (
-                    remote_endpoint or (not is_remote and params["driver"] == "sdrplay")
-                )
-                and any(
-                    "rspduo" in name.casefold() for name in (label, hardware_name or "")
-                )
-            ):
-                # SoapyRemote forwards SDRplay's hardware serial across endpoints.
-                physical_id = f"soapy:sdrplay:rspduo:{serial}"
-                # Prefer Single Tuner, then a direct connection for the same mode.
-                single_tuner = params.get("mode") == "ST"
-                preference = 2 * int(single_tuner) + int(not remote_endpoint)
-                label = f"SDRplay RSPduo ({serial})"
-                hardware_name = "RSPduo"
-                if remote_endpoint:
-                    label = f"Remote {label}"
-            elif is_remote:
+            for rule in SOAPY_DISCOVERY_RULES:
+                if (
+                    all(observed.get(key) == value for key, value in rule.match.items())
+                    and all(observed.get(key) for key in rule.required)
+                    and any(
+                        rule.hardware_name.casefold() in name.casefold()
+                        for name in (label, hardware_name or "")
+                    )
+                ):
+                    physical_id = f"soapy:{rule.identity}:{serial}"
+                    preference = rule.preference + rule.preference_values.get(
+                        observed.get(rule.preference_key, ""), 0
+                    )
+                    label = f"{rule.label} ({serial})"
+                    hardware_name = rule.hardware_name
+                    break
+            if physical_id is None and is_remote:
                 serial = None
             config: dict[str, IqParameterValue] = {"device_args": args}
             if rate is not None:
@@ -264,7 +258,7 @@ class _SoapySession:
         center_freq_hz: int | None,
         sample_rate_hz: int,
         gain_db: float | None,
-    ) -> None:
+    ) -> bool:
         """Push rate/gain/frequency once per ``generation``.
 
         ``center_freq_hz is None`` (no centre requested yet) skips
@@ -272,7 +266,7 @@ class _SoapySession:
         and gain still apply.
         """
         if generation == self._applied_generation:
-            return
+            return False
         self._device.setSampleRate(self._rx, 0, sample_rate_hz)
         if gain_db is None:
             self._device.setGainMode(self._rx, 0, True)
@@ -284,6 +278,13 @@ class _SoapySession:
                 center_freq_hz = int(center_freq_hz / (1.0 + self._ppm * 1e-6))
             self._device.setFrequency(self._rx, 0, center_freq_hz)
         self._applied_generation = generation
+        return True
+
+    def read_sample_rate(self) -> int:
+        rate = self._device.getSampleRate(self._rx, 0)
+        if not math.isfinite(rate) or round(rate) <= 0:
+            raise ValueError("SoapySDR returned an invalid RX sample rate")
+        return round(rate)
 
     def open_stream(self, cf32: int) -> None:
         """Set up and activate the CF32 RX stream."""
@@ -380,7 +381,9 @@ class SoapyIqSource:
         self._lock = threading.Lock()
         self._center_freq = 0
         self._center_requested = False
-        self._sample_rate: int = int(config.sample_rate_hz)
+        self._requested_sample_rate = int(config.sample_rate_hz)
+        self._effective_sample_rate: int | None = None
+        self._reported_rate_mismatch: tuple[int, int] | None = None
         self._gain_db = config.gain_db
         self._config_generation = 1
         self._frequency_range: tuple[int, int] | None = None
@@ -403,6 +406,8 @@ class SoapyIqSource:
         if self._is_open:
             return
         self._is_open = True
+        with self._lock:
+            self._effective_sample_rate = None
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._reader_loop,
@@ -453,14 +458,14 @@ class SoapyIqSource:
     def set_sample_rate(self, hz: int) -> None:
         """Request a new sample rate; applied on the reader thread."""
         with self._lock:
-            self._sample_rate = int(hz)
+            self._requested_sample_rate = int(hz)
             self._config_generation += 1
 
     @property
     def sample_rate_hz(self) -> int:
         """Current sample rate in Hz."""
         with self._lock:
-            return self._sample_rate
+            return self._effective_sample_rate or self._requested_sample_rate
 
     def set_gain(self, db: float | None) -> None:
         """Request a gain change; ``None`` enables device AGC."""
@@ -565,8 +570,10 @@ class SoapyIqSource:
             hw_ppm=hw_ppm,
         )
         try:
-            session.apply_config(*self._config_snapshot())
+            generation, center, rate, gain = self._config_snapshot()
+            session.apply_config(generation, center, rate, gain)
             session.open_stream(sdr.SOAPY_SDR_CF32)
+            self._record_sample_rate(session, rate)
 
             ranges = device.getFrequencyRange(sdr.SOAPY_SDR_RX, 0)
             with self._lock:
@@ -586,9 +593,20 @@ class SoapyIqSource:
             return (
                 self._config_generation,
                 center,
-                self._sample_rate,
+                self._requested_sample_rate,
                 self._gain_db,
             )
+
+    def _record_sample_rate(self, session: _SoapySession, requested: int) -> None:
+        effective = session.read_sample_rate()
+        with self._lock:
+            self._effective_sample_rate = effective
+        mismatch = (requested, effective) if effective != requested else None
+        if mismatch is not None and mismatch != self._reported_rate_mismatch:
+            logger.warning(
+                "SoapySDR requested %d Hz and is streaming at %d Hz", *mismatch
+            )
+        self._reported_rate_mismatch = mismatch
 
     def _stream_loop(self, session: _SoapySession) -> bool:
         """Read blocks until stopped or a device error; returns liveness."""
@@ -598,7 +616,8 @@ class SoapyIqSource:
         pending_overflow = False
         while not self._stop.is_set():
             generation, center, rate, gain = self._config_snapshot()
-            session.apply_config(generation, center, rate, gain)
+            if session.apply_config(generation, center, rate, gain):
+                self._record_sample_rate(session, rate)
 
             result = session.read(self._buffer, self._block_size, self._read_timeout_us)
             ret = result.ret
@@ -615,7 +634,7 @@ class SoapyIqSource:
             block = IqBlock(
                 samples=self._buffer[:ret].copy(),
                 center_freq_hz=center or 0,
-                sample_rate_hz=rate,
+                sample_rate_hz=self.sample_rate_hz,
                 timestamp_s=last_samples_at,
                 overflow=pending_overflow,
             )

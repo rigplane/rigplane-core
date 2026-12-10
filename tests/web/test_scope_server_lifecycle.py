@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import socket
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,17 +17,27 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.radio_scope_source import RadioScopeSource
 from rigplane.runtime.scope_session import ScopeSession
 from rigplane.scope import ScopeFrame
-from rigplane.scope.models import Subscription, View
+from rigplane.scope.models import FollowView, Subscription, View
+from rigplane.sdr.descriptors import (
+    IqDevicePath,
+    IqDiscoveryResult,
+    IqProviderDiscovery,
+    choose_device_paths,
+)
 from rigplane.sdr.fake import FakeIqSource
-from rigplane.sdr.types import SdrConfig
+from rigplane.sdr.runtime import parse_iq_source_spec
+from rigplane.sdr.types import SdrConfig, UdpIqSourceSpec
+from rigplane.sdr.xiegu_udp_source import XieguUdpIqSource
 from rigplane.testing.timing import await_until
 from rigplane.web import server as web_server
+from rigplane.web.api_contract import IQ_DEVICES_PATH
 from rigplane.web.handlers.audio import AudioBroadcaster
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_subscription
 from rigplane.web.scope_sources import WebScopePcmTap
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import SdrStatusPublic
 
 from test_audio_scope_dispatch import _seed_audio_facts
 from test_handlers_coverage import _RelayRadio
@@ -33,6 +45,170 @@ from tests.web.test_scope_hub_channel import Socket, Writer
 from tests.web.test_sdr_scope_source import _run_cmd_web
 from test_web_server import _addr
 from test_web_server_coverage import _scope_radio
+
+
+@pytest.mark.timeout(15)
+async def test_iq_device_switch_recovers_occupied_port_with_existing_subscription(
+    monkeypatch, virtual_clock, caplog
+):
+    lan = resolve_radio_profile(model="G7250").iq_lan
+    assert lan is not None
+    initial = parse_iq_source_spec(
+        lan.protocol, {"host": "127.0.0.1", **lan.wire_params()}
+    )
+    assert isinstance(initial, UdpIqSourceSpec)
+    initial = replace(initial, receive_port=0)
+    before = FakeIqSource(
+        center_freq_hz=14_100_000, sample_rate_hz=initial.sample_rate_hz
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+        occupied.bind(("0.0.0.0", 0))
+        port = int(occupied.getsockname()[1])
+        replacement = replace(initial, receive_port=port)
+        udp = XieguUdpIqSource(replacement, clock=virtual_clock)
+        paths = (
+            IqDevicePath(
+                lan.protocol,
+                "Device A",
+                {
+                    "host": initial.host,
+                    **lan.wire_params(),
+                    "receive_port": initial.receive_port,
+                },
+            ),
+            IqDevicePath(
+                lan.protocol,
+                "Device B",
+                {"host": replacement.host, **lan.wire_params(), "receive_port": port},
+            ),
+        )
+        monkeypatch.setattr(
+            web_server,
+            "discover_iq_sources",
+            AsyncMock(
+                return_value=IqDiscoveryResult({}, choose_device_paths(paths, ()))
+            ),
+        )
+        server = WebServer(
+            None,
+            WebConfig(
+                host="127.0.0.1",
+                port=0,
+                radio_model="G7250",
+                scope_source="sdr",
+                iq_source=initial,
+                iq_source_factory=lambda spec: udp if spec == replacement else before,
+            ),
+        )
+        await server.start()
+        _seed_audio_facts(server, frequency=14_100_000)
+        host, http_port = _addr(server)
+        url = f"http://{host}:{http_port}{IQ_DEVICES_PATH}"
+        subscription = await server.scope_hub.subscribe(
+            Subscription("iq_fft", None, View(14_090_000, 14_110_000), 100, 20)
+        )
+        try:
+            async with (
+                aiohttp.ClientSession() as first,
+                aiohttp.ClientSession() as second,
+            ):
+                async with first.get(url) as response:
+                    assert response.status == 200
+                    a, b = (await response.json())["devices"]
+                async with first.post(url, json={"id": a["id"]}) as response:
+                    assert response.status == 200
+                status = SdrStatusPublic.model_validate(
+                    server.build_public_state()["sdr"]
+                )
+                assert status.deviceId == a["id"]
+                before.pump(4)
+                await await_until(
+                    lambda: server.scope_hub.health("iq_fft").last_pixels_at is not None
+                )
+                async with second.post(url, json={"id": b["id"]}) as response:
+                    assert response.status == 503
+                    assert "free its receive port" in (await response.json())["message"]
+                status = SdrStatusPublic.model_validate(
+                    server.build_public_state()["sdr"]
+                )
+                assert (status.deviceId, status.device, status.reasonCode) == (
+                    b["id"],
+                    "Device B",
+                    "device_busy",
+                )
+                assert status.fallbackSourceId is None
+                assert not before.is_open and not udp.is_open
+                assert "IQ device selection failed" in caplog.text
+                assert server.scope_hub.health("iq_fft").last_pixels_at is None
+
+                occupied.close()
+                await virtual_clock.elapse(web_server._IQ_START_RETRY_S + 0.1)
+                assert udp.bound_receive_port == port
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as radio:
+                    packet = bytes(replacement.samples_per_datagram * 4)
+                    for _ in range(30):
+                        radio.sendto(packet, ("127.0.0.1", port))
+                    await await_until(
+                        lambda: (
+                            server.scope_hub.health("iq_fft").last_pixels_at is not None
+                        )
+                    )
+                frame = decode_scope_frame_v2(await subscription.receive())
+                assert frame.source == "iq_fft" and frame.pixels and frame.seq > 1
+                async with first.get(url) as response:
+                    assert (await response.json())["devices"][1]["id"] == b["id"]
+                status = SdrStatusPublic.model_validate(
+                    server.build_public_state()["sdr"]
+                )
+                assert (status.deviceId, status.state) == (b["id"], "streaming")
+        finally:
+            await subscription.close()
+            await server.stop()
+        assert not udp.is_open
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "message"),
+    [
+        (IqProviderDiscovery("unknown", "timeout"), 503, "timed out"),
+        (IqProviderDiscovery("module_missing", "not_probed"), 503, "provider module"),
+        (IqProviderDiscovery("available", "empty"), 200, None),
+    ],
+)
+async def test_iq_inventory_preserves_provider_outcome(
+    monkeypatch, caplog, provider, status, message
+):
+    monkeypatch.setattr(
+        web_server,
+        "discover_iq_sources",
+        AsyncMock(return_value=IqDiscoveryResult({"soapy": provider}, ())),
+    )
+    server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
+    await server.start()
+    try:
+        host, port = _addr(server)
+        async with aiohttp.ClientSession() as client:
+            async with client.get(f"http://{host}:{port}{IQ_DEVICES_PATH}") as response:
+                assert response.status == status
+                inventory = await response.json()
+        assert inventory["devices"] == []
+        assert inventory["providers"]["soapy"] == {
+            "availability": provider.availability,
+            "state": provider.state,
+            "reason": provider.reason,
+        }
+        if message is None:
+            assert inventory["message"] is None
+            assert "IQ discovery (soapy)" not in caplog.text
+        else:
+            assert message in inventory["message"]
+            assert (
+                f"IQ discovery (soapy): availability={provider.availability}"
+                in caplog.text
+            )
+            assert f"state={provider.state}" in caplog.text
+    finally:
+        await server.stop()
 
 
 async def test_streamed_scope_mode_change_requests_the_passband_geometry_readback():
@@ -127,6 +303,11 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries(m
     tap = WebScopePcmTap(server)
     server._audio_scope_source = AudioFftSource(tap, tap.facts, fft_size=2048)
     await server.start()
+    lease = await server.scope_hub.subscribe(
+        Subscription("iq_fft", None, FollowView("vfo", 12_000), 100, 20)
+    )
+    assert lease.granted.coverage is None
+    await lease.close()
     assert server._sdr_status_payload()["reasonCode"] == "binding_missing"
     assert server._sdr_status_payload()["fallbackSourceId"] == "audio_fft"
     fallback_targets = [("audio_fft", None)]
