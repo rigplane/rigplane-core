@@ -68,7 +68,11 @@ export function projectManagedTx(
   // (`observedPtt: 'unknown'`, no debt of its own) likewise keeps the
   // retained claim as uncertain risk — with its own idle phase and no
   // intent — until positive RX evidence (`observedPtt: 'off'` with no
-  // release owed) arrives; the caller owns that retention flag.
+  // release owed) arrives; the caller owns that retention flag. A radio
+  // without TX readback (`txReadback: 'unsupported'`) never observes RX:
+  // there an unobserved RX is not a pending observation, and a fresh
+  // document is read by its own facts alone, never by the retained claim.
+  const txReadback = managed.txReadback ?? 'supported';
   const owed = managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
   const radioTx = stale ? 'unknown' : observedPtt;
   const intent: ManagedTxIntent = stale ? null
@@ -80,7 +84,7 @@ export function projectManagedTx(
     : radioTx === 'on'
       ? 'confirmed-on'
       : managed.releaseRequired || managed.intent.kind !== 'rx' ? 'uncertain'
-        : retainedClaim && observedPtt !== 'off' ? 'uncertain' : 'none';
+        : retainedClaim && observedPtt !== 'off' && txReadback !== 'unsupported' ? 'uncertain' : 'none';
   // A notice is not a failed state: older servers carried the MOR-5433
   // notices in `lastError`, so those codes read as `notice` here too —
   // the one place that classification happens.
@@ -95,7 +99,7 @@ export function projectManagedTx(
   else phase = radioTx === 'on' ? 'active' : 'key-confirm-pending';
   return Object.freeze({
     phase, intent, radioTx, txRisk,
-    txReadback: managed.txReadback ?? 'supported',
+    txReadback,
     fault, notice, faultDetail: null, fresh: !stale,
     releaseRequired: managed.releaseRequired,
     configuredSeconds: managed.tot.configuredSeconds,

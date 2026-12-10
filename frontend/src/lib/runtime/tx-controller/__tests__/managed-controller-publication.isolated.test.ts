@@ -6,7 +6,9 @@
  * managed-TX state differs in some field from the one it last delivered.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ManagedTransmitDocument, ManagedTransmitIntent } from '$lib/types/managed-transmit';
+import type {
+  ManagedTransmitDocument, ManagedTransmitIntent, TxReadbackSupport,
+} from '$lib/types/managed-transmit';
 import {
   invalidateManagedTransmit, managedTransmitAppliedRevision, receiveManagedTransmitSnapshot,
 } from '$lib/stores/managed-transmit.svelte';
@@ -31,6 +33,7 @@ vi.mock('$lib/runtime/adapters/tx-adapter', () => ({ getTxAudioControl: () => ({
 type DocumentInput = {
   intent?: ManagedTransmitIntent; observedPtt?: 'on' | 'off' | 'unknown';
   releaseRequired?: boolean; lastError?: string | null;
+  txReadback?: TxReadbackSupport;
   lastOperation?: 'ptt_on' | 'transmit_on' | 'force_receive';
   configuredSeconds?: number | null; remainingMs?: number | null;
 };
@@ -44,6 +47,7 @@ const document = (input: DocumentInput = {}): ManagedTransmitDocument => {
     managedTransmit: {
       status: 'available', intent: input.intent ?? { kind: 'rx' },
       releaseRequired: input.releaseRequired ?? false, lastError: input.lastError ?? null,
+      txReadback: input.txReadback,
       lastActuation: input.lastOperation === undefined
         ? null
         : { operation: input.lastOperation, result: 'accepted', attemptId: 'attempt-1' },
@@ -262,6 +266,40 @@ describe('managed TX presentation tick with the real browser ticker and store (M
 
     controller.invalidate();
     expect(controller.snapshot()).toMatchObject({ fresh: false, radioTx: 'unknown', releaseRequired: false });
+    expect(txClaim(controller.snapshot())).toBe('none');
+  });
+
+  // MOR-5457 (review): a key is not a reconnect. The retained claim is
+  // armed by the stale gap alone; armed by any keyed snapshot, it would
+  // outlive an ordinary release that no readback confirms — for good on a
+  // radio without TX readback — as a false "release owed" claim.
+  it.each<[string, TxReadbackSupport | undefined]>([
+    ['with TX readback', undefined],
+    ['without TX readback', 'unsupported'],
+  ])('an ordinary release leaves no claim on a radio %s', (_readback, txReadback) => {
+    const { controller } = start();
+    receive({ intent: { kind: 'ptt', owner: 'operator' }, observedPtt: 'unknown', releaseRequired: true, txReadback });
+    tick(1);
+    receive({ observedPtt: 'unknown', releaseRequired: false, txReadback });
+    tick(1);
+    expect(txClaim(controller.snapshot())).toBe('none');
+  });
+
+  // MOR-5457 (review): a radio without TX readback never observes RX, so
+  // its fresh document settles the debt by its own stated facts. The gap
+  // keeps the hollow claim there as on any radio, but the retained claim
+  // alone must not keep a fresh debt-free document reading `owed`.
+  it('after the gap a radio without TX readback reads its fresh debt-free document by its own facts, not by the retained claim', () => {
+    const { controller } = start();
+    receive({ intent: { kind: 'ptt', owner: 'operator' }, observedPtt: 'unknown', releaseRequired: true, txReadback: 'unsupported' });
+    tick(1);
+    controller.invalidate();
+    expect(controller.snapshot()).toMatchObject({ fresh: false, radioTx: 'unknown', txRisk: 'uncertain' });
+    expect(txClaim(controller.snapshot())).toBe('owed');
+
+    receive({ observedPtt: 'unknown', releaseRequired: false, txReadback: 'unsupported' });
+    tick(1);
+    expect(controller.snapshot()).toMatchObject({ fresh: true, phase: 'idle', radioTx: 'unknown', txRisk: 'none' });
     expect(txClaim(controller.snapshot())).toBe('none');
   });
 

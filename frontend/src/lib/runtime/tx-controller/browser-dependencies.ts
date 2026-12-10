@@ -102,11 +102,16 @@ export function createManagedBrowserDependencies() {
       }
     });
   };
-  // MOR-5457: the retained claim survives a fresh document that has not
-  // yet observed RX, and dies on positive RX evidence, on an explicit
-  // clear (intentional disconnect / radio change), or on a document that
-  // states its own TX facts. It is claim-only (see `projectManagedTx`):
-  // it never carries intent into gesture routing or PTT admission.
+  // MOR-5457: the retained claim is armed by the reconnect gap alone — a
+  // STALE document whose last server truth was keyed or owed. A fresh
+  // keyed document does not arm it (a key is not a reconnect): armed
+  // there, the claim outlived an ordinary release on a radio whose
+  // readback never says `off`, as a permanent false "release owed". It
+  // dies on positive RX evidence or on an explicit clear (intentional
+  // disconnect / radio change), and `projectManagedTx` consults it only
+  // on a radio whose readback can still observe that RX. It is
+  // claim-only (see `projectManagedTx`): it never carries intent into
+  // gesture routing or PTT admission.
   let retainedClaim = false;
   let claimSuppressed = false;
   const dependencies: ManagedTxDependencies = {
@@ -123,11 +128,14 @@ export function createManagedBrowserDependencies() {
       }
       if (document?.managedTransmit.status === 'available') {
         const managed = document.managedTransmit;
-        const positiveRx = !stale && managed.intent.kind === 'rx'
-          && document.txObservation.observedPtt === 'off' && !managed.releaseRequired;
-        if (positiveRx) retainedClaim = false;
-        else if (managed.releaseRequired || managed.intent.kind !== 'rx'
-          || document.txObservation.observedPtt === 'on') retainedClaim = true;
+        const observedPtt = document.txObservation.observedPtt;
+        const owed = managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
+        const positiveRx = managed.intent.kind === 'rx' && observedPtt === 'off' && !managed.releaseRequired;
+        if (stale) {
+          if (owed) retainedClaim = true;
+        } else if (positiveRx) {
+          retainedClaim = false;
+        }
       }
       return projectManagedTx(
         document, stale, managedTransmitRemainingMs(), retainedClaim,
