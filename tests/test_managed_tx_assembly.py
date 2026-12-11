@@ -1463,7 +1463,9 @@ async def test_a_key_rearms_after_a_seed_failure_retired_the_port() -> None:
     await api.set_ptt(False)
 
 
-@pytest.mark.parametrize("answers_probe", (True, False), ids=("steps_refused", "probe_raises"))
+@pytest.mark.parametrize(
+    "answers_probe", (True, False), ids=("steps_refused", "probe_raises")
+)
 async def test_an_arm_that_raced_disconnect_is_not_reported(
     answers_probe: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
