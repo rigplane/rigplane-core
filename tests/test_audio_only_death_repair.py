@@ -23,9 +23,8 @@ excluded (``backend_id`` is not ``"rigplane"``). The tests below use the same
 from __future__ import annotations
 
 import asyncio
-import os
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import pytest
@@ -131,66 +130,100 @@ def _ephemeral_port_range() -> tuple[int, int]:
         return 49152, 65535
 
 
-# Repair-safe audio port lanes (MOR-5589): one lane per xdist worker, one
-# slot per stack, all below the ephemeral range.
-_FIXED_AUDIO_PORT_LANES = 8
-_FIXED_AUDIO_PORT_SLOTS = 256
-_claimed_audio_ports = 0
-
-
-def _claim_repair_safe_audio_port() -> int:
-    """A free local audio port the kernel never auto-assigns (MOR-5589).
+def _claim_repair_safe_audio_port() -> tuple[int, socket.socket]:
+    """Claim a local audio port no parallel run can take (MOR-5589).
 
     The audio repair rebinds the session's fixed ``_audio_local_port``
     after tearing the socket down; in between, a parallel worker's
     ``bind(port 0)`` could draw the just-freed port and fail the rebind
     with EADDRINUSE. Ports below the ephemeral range are never handed
-    out for ``bind(port 0)``, so no parallel test can take one during
-    the gap — only an explicit bind of the same number could, and each
-    xdist worker draws from its own lane, each stack its own slot, with
-    a bind check that the port is free when chosen.
+    out for ``bind(port 0)``, so the gap itself is safe — but two
+    processes on one host could still claim the same below-range port
+    explicitly. The claim is therefore held with a TCP socket bound to
+    the same number for the life of the stack: TCP and UDP port spaces
+    are separate, so it never blocks the product's UDP bind, yet any
+    other claimer — same process or another — meets EADDRINUSE and
+    moves on. The kernel serializes the claims, so no lanes, slots, or
+    counters are needed. Returns the port and its holder; the holder
+    stays open until the test ends.
     """
-    global _claimed_audio_ports
     low, _ = _ephemeral_port_range()
-    worker = os.environ.get("PYTEST_XDIST_WORKER", "")
-    lane = int(worker[2:]) if worker.startswith("gw") and worker[2:].isdigit() else 0
-    lane %= _FIXED_AUDIO_PORT_LANES
-    for attempt in range(_FIXED_AUDIO_PORT_SLOTS):
-        slot = (_claimed_audio_ports + attempt) % _FIXED_AUDIO_PORT_SLOTS
-        port = low - 1 - (lane * _FIXED_AUDIO_PORT_SLOTS + slot)
-        if port < 1024:
-            break
+    port = low - 1
+    while port > 1024:
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            holder.bind(("127.0.0.1", port))
+        except OSError:
+            holder.close()
+            port -= 1
+            continue
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError:
+            holder.close()
+            port -= 1
             continue
         finally:
             probe.close()
-        _claimed_audio_ports += attempt + 1
-        return port
+        return port, holder
     raise AssertionError(f"no free non-ephemeral local audio port below {low}")
 
 
-@pytest.fixture(autouse=True)
-def _repair_safe_audio_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give every stack a non-ephemeral fixed audio port (MOR-5589).
+def _pin_audio_pending_socket(radio: object, port: int) -> None:
+    """Point the login-reserved audio socket at the claimed port (MOR-5589).
 
-    Wraps ``_start_simulator_stack`` so each radio's repair rebinds a
-    port the kernel never hands out for ``bind(port 0)``. The simulator
-    re-learns the client on every audio open, so the first repair
-    retargets its stream to the new port within the same session.
+    The audio transport connects lazily on the first ``start_rx``, so the
+    socket login reserved is still unconsumed here: close it and reserve
+    a new one bound to the claimed port before first use. The simulator
+    starts streaming only at the client's audio open and re-learns the
+    client on every open, so the first open from the claimed port
+    retargets its stream. The initial socket and every repair rebind
+    then share one number: a leaked original fails the rebind instead
+    of passing silently.
     """
+    pending = radio._audio_sock_pending  # noqa: SLF001
+    assert pending is not None, (
+        "audio transport already connected before the fixture pinned it"
+    )
+    pending.close()
+    host = getattr(radio, "_local_bind_host", None) or "127.0.0.1"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((host, port))
+    radio._audio_sock_pending = sock  # noqa: SLF001
+    radio._audio_local_port = port  # noqa: SLF001
+
+
+@pytest.fixture(autouse=True)
+def _repair_safe_audio_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Give every stack one claimed audio port, held for its life (MOR-5589).
+
+    Wraps ``_start_simulator_stack`` so the initial audio socket and
+    every repair rebind share a port below the ephemeral range, held
+    across processes by a TCP socket until the test ends.
+    """
+    holders: list[socket.socket] = []
     real_start = soak_driver._start_simulator_stack
 
     async def _start_with_fixed_audio_port(*args: Any, **kwargs: Any) -> Any:
-        stack = await real_start(*args, **kwargs)
-        stack.radio._audio_local_port = _claim_repair_safe_audio_port()  # noqa: SLF001
+        port, holder = _claim_repair_safe_audio_port()
+        holders.append(holder)
+        try:
+            stack = await real_start(*args, **kwargs)
+        except BaseException:
+            holder.close()
+            raise
+        _pin_audio_pending_socket(stack.radio, port)
         return stack
 
     monkeypatch.setattr(
         soak_driver, "_start_simulator_stack", _start_with_fixed_audio_port
     )
+    yield
+    for holder in holders:
+        holder.close()
 
 
 async def _drive_rx_silent(radio: Any, heartbeat: float | None = None) -> float:
