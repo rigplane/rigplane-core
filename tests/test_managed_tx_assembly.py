@@ -1373,6 +1373,30 @@ def _arm_failures(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     ]
 
 
+async def test_arm_failure_record_does_not_include_exception_or_path(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    radio = await _connected()
+    runtime = radio._managed_tx_runtime
+    assert runtime is not None
+    caplog.clear()
+
+    with caplog.at_level(logging.ERROR, logger="rigplane.runtime.radio"):
+        try:
+            raise OSError("/Users/operator/private/serial-device")
+        except OSError:
+            radio._report_managed_tx_arm_failure(runtime, "request_fresh_ptt")
+
+    failures = _arm_failures(caplog)
+    assert len(failures) == 1
+    record = failures[0]
+    assert "request_fresh_ptt" in record.getMessage()
+    assert "IC-7610" in record.getMessage()
+    assert "the radio did not report its PTT state" in record.getMessage()
+    assert "/Users/operator" not in record.getMessage()
+    assert record.exc_info is None
+
+
 @pytest.mark.parametrize("model", ("IC-7610", "IC-7300", "FTX-1"))
 async def test_a_key_arms_on_demand_after_a_connect_time_probe_failure(
     model: str, caplog: pytest.LogCaptureFixture
@@ -1527,3 +1551,18 @@ async def test_an_on_demand_rearm_for_a_retired_runtime_builds_nothing() -> None
     assert radio._managed_tx_runtime is None
     assert len(radio.probes) == 1  # connect's probe; no fresh arming attempt
     assert radio.provider.log == ["read_ptt"]  # no capture, no seed
+
+
+async def test_queued_rearm_does_not_recreate_runtime_after_disconnect() -> None:
+    radio = await _connected(answers_probe=False)
+    runtime = radio._managed_tx_runtime
+    assert runtime is not None
+
+    async with radio._managed_tx_arm_lock:
+        queued = asyncio.create_task(radio._rearm_managed_tx_on_demand(runtime))
+        await asyncio.sleep(0)
+        radio._managed_tx_runtime = None
+    await queued
+
+    assert radio._managed_tx_runtime is None
+    assert len(radio.probes) == 1

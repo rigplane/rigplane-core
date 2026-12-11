@@ -1328,7 +1328,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             self._managed_tx_runtime = runtime
         step = "ptt_probe"
-        error: BaseException | None = None
         armed = False
         try:
             if await self._managed_tx_provider_answers_ptt():
@@ -1348,12 +1347,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     armed = (
                         await runtime.request_fresh_ptt()
                     ).outcome is TxOutcome.APPLIED
-        except Exception as exc:
-            error = exc
+        except Exception:
+            pass
         if armed:
             runtime.note_arm_failure(None)
             return
-        self._report_managed_tx_arm_failure(runtime, step, error)
+        self._report_managed_tx_arm_failure(runtime, step)
         # Degrade, never disappear.  A step-4 failure has already retired the
         # port and marked the (new) provider not-ready, so this is a no-op
         # there; the probe and capture paths need it stated explicitly.
@@ -1367,7 +1366,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
 
     def _report_managed_tx_arm_failure(
-        self, runtime: ManagedRadioRuntime, step: str, error: BaseException | None
+        self, runtime: ManagedRadioRuntime, step: str
     ) -> None:
         """The one record of a failed arm, wherever the arm was attempted.
 
@@ -1401,7 +1400,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self.model,
             step,
             reason,
-            exc_info=error,
         )
 
     async def _rearm_managed_tx_on_demand(self, runtime: ManagedRadioRuntime) -> None:
@@ -1412,12 +1410,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         ahead of its refusal. The identity check is the disconnect race: a key
         in flight while ``disconnect()`` retires this runtime must not build a
         second one over a session that is going away — only ``connect()``
-        brings a runtime back (:meth:`rearm_managed_tx`). Past the check this
-        is the ordinary re-arm, lock and all.
+        brings a runtime back. Check identity after acquiring the arm lock,
+        because disconnect can retire the runtime while this request waits.
         """
-        if self._managed_tx_runtime is not runtime:
-            return
-        await self.rearm_managed_tx()
+        async with self._managed_tx_arm_lock:
+            if (
+                self._managed_tx_runtime is runtime
+                and not runtime.shutdown_pending
+                and self._civ_transport is not None
+                and not self._managed_tx_binding_is_live()
+            ):
+                await self._run_managed_tx_arm()
 
     async def _shutdown_managed_tx(self) -> None:
         """Stop supervised TX while the CI-V path can still carry the OFF.
