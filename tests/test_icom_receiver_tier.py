@@ -18,11 +18,14 @@ Hardware-smoke pending — these tests verify wire-bytes only.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from rigplane.core.exceptions import ReceiverNotSelectedError
 from rigplane.radio import IcomRadio
 from rigplane.radio_protocol import ReceiverBankCapable, VfoSlotCapable
+from rigplane.testing.timing import VirtualClock
 
 from test_radio import MockTransport, _wrap_civ_in_udp
 from _helpers import observe_selected_receiver
@@ -34,13 +37,27 @@ from rigplane_testkit.leaked_radio_guard import fake_connected
 # ---------------------------------------------------------------------------
 
 
+async def _select(radio: IcomRadio, receiver: int | str, clock: VirtualClock) -> None:
+    """Select, then move the clock past the answer window, so a lost ACK fails
+    the test instead of leaving it waiting on a clock nobody advances."""
+    task = asyncio.ensure_future(radio.select_receiver(receiver))
+    await clock.elapse(0.05)
+    assert task.done(), "select_receiver is still waiting after its answer window"
+    task.result()
+
+
 @pytest.fixture
 def mock_transport() -> MockTransport:
     return MockTransport()
 
 
 def _make_radio(model: str, mock_transport: MockTransport) -> IcomRadio:
-    """Build a connected IcomRadio for ``model`` wired to ``mock_transport``."""
+    """Build a connected IcomRadio for ``model`` wired to ``mock_transport``.
+
+    ``timeout=0.05`` is the real 50 ms CI-V answer window; tests that wait
+    for an ACK run on the ``virtual_clock`` fixture so a loaded host cannot
+    let that window expire while the answer is already queued (MOR-5603).
+    """
     r = IcomRadio("192.168.1.100", model=model, timeout=0.05)
     r._civ_transport = mock_transport
     r._ctrl_transport = mock_transport
@@ -171,49 +188,64 @@ class TestReceiverCount:
 class TestSelectReceiver:
     @pytest.mark.asyncio
     async def test_ic7610_main_emits_0xD0(
-        self, ic7610: IcomRadio, mock_transport: MockTransport
+        self,
+        ic7610: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver(0)
+        await _select(ic7610, 0, virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_MAIN_7610 in frames
         assert ic7610._radio_state.active == "MAIN"
 
     @pytest.mark.asyncio
     async def test_ic7610_sub_emits_0xD1(
-        self, ic7610: IcomRadio, mock_transport: MockTransport
+        self,
+        ic7610: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver(1)
+        await _select(ic7610, 1, virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_SUB_7610 in frames
         assert ic7610._radio_state.active == "SUB"
 
     @pytest.mark.asyncio
     async def test_ic7610_by_name_main(
-        self, ic7610: IcomRadio, mock_transport: MockTransport
+        self,
+        ic7610: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver("main")
+        await _select(ic7610, "main", virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_MAIN_7610 in frames
 
     @pytest.mark.asyncio
     async def test_ic7610_by_name_sub_case_insensitive(
-        self, ic7610: IcomRadio, mock_transport: MockTransport
+        self,
+        ic7610: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver("SUB")
+        await _select(ic7610, "SUB", virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_SUB_7610 in frames
 
     @pytest.mark.asyncio
     async def test_ic9700_sub_emits_0xD1(
-        self, ic9700: IcomRadio, mock_transport: MockTransport
+        self,
+        ic9700: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         """IC-9700 uses the same 0x07 0xD0/0xD1 MAIN/SUB scheme as IC-7610."""
         mock_transport.queue_response(ACK_IC9700)
-        await ic9700.select_receiver(1)
+        await _select(ic9700, 1, virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_SUB_9700 in frames
 
@@ -267,10 +299,13 @@ class TestGetActiveReceiver:
 
     @pytest.mark.asyncio
     async def test_ic7610_after_select_sub_returns_one(
-        self, ic7610: IcomRadio, mock_transport: MockTransport
+        self,
+        ic7610: IcomRadio,
+        mock_transport: MockTransport,
+        virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver(1)
+        await _select(ic7610, 1, virtual_clock)
         assert await ic7610.get_active_receiver() == 1
 
     @pytest.mark.asyncio
