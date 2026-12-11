@@ -45,11 +45,11 @@ from rigplane_testkit.sim.serve import (
 
 from _perf_helpers import fast_connect
 from testkit.test_simulator_audio import (
-    _PT_I_AM_HERE,
     _audio_openclose,
     _await_client_seq_value,
     _claim,
     _open_audio,
+    _take_i_am_here,
     _tx_audio,
     _udp,
 )
@@ -526,8 +526,11 @@ async def _open_audio_after_elapse(
         delay,
         "audio AYT",
     )
-    iah = await _recv_queued(client, "audio IAH")
-    assert struct.unpack_from("<H", iah, 4)[0] == _PT_I_AM_HERE
+    # RX audio an earlier stream sent to a recycled local port may still be queued
+    # ahead of the reply; wait for the I-Am-Here itself (MOR-5618).
+    iah = await await_until(
+        lambda: _take_i_am_here(client), timeout=2.0, description="audio IAH"
+    )
     await _send_and_arm(
         received,
         lambda: client.send(_audio_openclose(seq=0), radio.audio_port),
@@ -673,6 +676,33 @@ async def test_audio_tx_capture_spanning_a_format_change_is_flagged(
         resp = await s.client.get("/audio/tx.wav")
         assert resp.status == 409
         assert await resp.json() == {"ok": False, "outcome": "format_mixed"}
+
+
+@pytest.mark.parametrize("response_delay", [0.0, 0.05])
+async def test_open_audio_after_elapse_skips_rx_audio_ahead_of_the_reply(
+    virtual_clock: VirtualClock, response_delay: float
+) -> None:
+    """RX audio still in flight to a recycled local port arrives ahead of the
+    I-Am-Here: the open waits for the reply behind it (MOR-5618)."""
+    async with _stack() as s:
+        radio = s.inner.backend.radio
+        radio.response_delay = response_delay
+        received = _receive_counter(radio)
+        client = await _udp()
+        try:
+            for _ in range(5):
+                client.queue.put_nowait(bytes(1388))  # type 0: an RX data packet
+            radio_id = await _open_audio_after_elapse(
+                client, radio, virtual_clock, response_delay, received
+            )
+            assert radio_id != 0
+            await await_until(
+                lambda: radio.audio_last_client_seq is not None,
+                timeout=2.0,
+                description="audio open registered",
+            )
+        finally:
+            client.close()
 
 
 async def test_audio_tx_capture_without_a_learned_format_is_flagged() -> None:
