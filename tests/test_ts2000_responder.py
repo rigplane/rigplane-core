@@ -500,6 +500,9 @@ async def test_serve_cli_opt_in_through_real_listener(monkeypatch, setting):
     args = _build_parser().parse_args(flags)
     monkeypatch.setattr("rigplane.cli.create_radio", lambda config: radio)
     monkeypatch.setattr(RigctldServer, "start", capture_started)
+    # serve's --log-level default would stay set on the "rigplane" logger and
+    # hide DEBUG records from later tests in this worker.
+    monkeypatch.setattr("rigplane.cli._apply_log_level", lambda args: None)
     task = asyncio.create_task(_run(args))
     writer = None
     try:
