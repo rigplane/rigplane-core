@@ -227,6 +227,10 @@ RigctldConfig(
     wsjtx_data_mode: int | None = None,
     wsjtx_data_mod_input: int | None = None,
     command_rate_limit: float | None = None,
+    ts2000: bool = False,
+    ts2000_host: str = "127.0.0.1",
+    ts2000_port: int = 4533,
+    rigctld_enabled: bool = True,
 )
 ```
 
@@ -245,6 +249,10 @@ RigctldConfig(
 | `wsjtx_data_mode` | `int \| None` | `None` | Explicit DATA sub-mode for packet modes |
 | `wsjtx_data_mod_input` | `int \| None` | `None` | Optional DATAx modulation source |
 | `command_rate_limit` | `float \| None` | `None` | Max commands/second per client; `None` = unlimited |
+| `ts2000` | `bool` | `False` | Enable the receive-only TS-2000 TCP facade |
+| `ts2000_host` | `str` | `"127.0.0.1"` | TS-2000 listen address |
+| `ts2000_port` | `int` | `4533` | TS-2000 TCP port |
+| `rigctld_enabled` | `bool` | `True` | Enable the Hamlib rigctld listener; independent of `ts2000` |
 
 ---
 

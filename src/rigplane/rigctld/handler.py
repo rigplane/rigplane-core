@@ -57,6 +57,7 @@ from ..core.tx_interlock_contract import (
     TxInterlockCommandFamily,
     TxInterlockDisposition,
 )
+from ..core.tx_observation import ObservedPtt, project_observed_ptt
 from ..core.tx_safety import (
     BACKEND_MAX_KEY_DOWN_SECONDS,
     TxOutcome,
@@ -2137,17 +2138,10 @@ class RigctldHandler:
     async def _cmd_get_observed_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         path = FieldPath.global_("tx_state", "ptt")
         self._ensure_fresh((path,), reason="ts2000.IF")
-        try:
-            # IF reports observations, never a pending write's PTT overlay.
-            observed = self._state_store.snapshot().field(path)
-        except KeyError:
+        observed = project_observed_ptt(self._state_store.snapshot())
+        if observed is ObservedPtt.UNKNOWN:
             return _err(HamlibError.ENAVAIL)
-        if (
-            observed.freshness is not FreshnessState.FRESH
-            or type(observed.value) is not bool
-        ):
-            return _err(HamlibError.ENAVAIL)
-        return RigctldResponse(values=[str(int(observed.value))])
+        return RigctldResponse(values=["1" if observed is ObservedPtt.ON else "0"])
 
     async def _cmd_get_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         # Validate VFO arg (rejects ``t VFOB`` on single-RX, unknown labels).

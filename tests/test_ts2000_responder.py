@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -12,27 +14,28 @@ import pytest
 from rigplane.cli import (
     _apply_managed_runtime_defaults,
     _build_parser,
-    _cmd_serve,
     _cmd_web,
+    _run,
 )
+from rigplane.backends.rigctld_client.observations import (
+    RigctldClientObservationAdapter,
+)
+from rigplane.core import state_store as state_store_module
+from rigplane.core.command_service import PendingOverlay
 from rigplane.core.radio_state import RadioState
-from rigplane.core.state_pipeline_contracts import (
-    FieldPath,
-    Observation,
-    SourceMetadata,
-)
-from rigplane.core.state_store import StateStore
+from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_store import FreshnessState, StateStore
+from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
 from rigplane.profiles import resolve_radio_profile
-from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
-from rigplane.rigctld.handler import RigctldHandler
+from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 class Radio:
     connected = radio_ready = control_connected = True
 
-    def __init__(self, model="IC-7610"):
+    def __init__(self, model="IC-7610", *, clock=time.monotonic):
         self.profile = resolve_radio_profile(model=model)
         self.radio_state = RadioState()
         self.radio_state.main.freq = 14_074_000
@@ -42,6 +45,8 @@ class Radio:
         self.radio_state.sub.mode = "CW"
         self.radio_state.sub.filter = 1
         self.state_store = StateStore()
+        self.entered = self.exited = False
+        self.observations = RigctldClientObservationAdapter(self, clock=clock)
         self.observe_ptt(False)
         self.writes = []
         self.set_ptt = AsyncMock(side_effect=AssertionError("PTT dispatched"))
@@ -49,17 +54,22 @@ class Radio:
         self.send_raw = AsyncMock(side_effect=AssertionError("raw dispatched"))
         self.set_vfo = AsyncMock(side_effect=AssertionError("VFO switched"))
 
+    async def __aenter__(self):
+        self.entered = True
+        return self
+
+    async def __aexit__(self, *exc):
+        self.exited = True
+
     def observe_ptt(self, on):
-        self.state_store.apply(
-            Observation(
-                path=FieldPath.global_("tx_state", "ptt"),
-                value=on,
-                source=SourceMetadata(source="test", provider="tests"),
-                timestamp_monotonic=time.monotonic(),
-                max_age=60,
-                quality=("confirmed",),
+        observation = self.observations.observed_ptt_observation(on)
+        self.state_store.apply_current(observation)
+        if on is not None:
+            self.state_store.apply_current(
+                replace(
+                    observation, path=FieldPath.global_("tx_state", "ptt"), value=on
+                )
             )
-        )
 
     async def set_freq(self, freq, *, receiver=0):
         self.writes.append(("freq", freq, receiver))
@@ -196,8 +206,9 @@ async def test_single_receiver_capability_and_set_roundtrip(model, native_cw):
 
 
 @pytest.mark.asyncio
-async def test_if_fixed_fields_observed_ptt_and_unavailable_state():
-    radio = Radio()
+@pytest.mark.parametrize("model", ["IC-7610", "FTX-1", "TX-500"])
+async def test_if_fixed_fields_observed_ptt_and_unavailable_state(model):
+    radio = Radio(model)
     async with running(radio) as server:
         reader, writer = await connect(server)
         for on in (False, True):
@@ -210,6 +221,13 @@ async def test_if_fixed_fields_observed_ptt_and_unavailable_state():
             assert reply[13:28] == b"    +0000000000"
             assert reply[28:31] == (b"120" if on else b"020")
             assert reply[31:] == b"000000;"
+            radio.observe_ptt(None)
+            legacy = radio.state_store.snapshot().field(
+                FieldPath.global_("tx_state", "ptt")
+            )
+            assert legacy.value is on
+            assert legacy.freshness is FreshnessState.FRESH
+            await exchange(reader, writer, b"IF;", b"?;")
         radio.state_store.begin_provider_generation()
         await exchange(reader, writer, b"IF;", b"?;")
         radio.radio_state.main.freq = 0
@@ -221,15 +239,66 @@ async def test_if_fixed_fields_observed_ptt_and_unavailable_state():
 
 
 @pytest.mark.asyncio
-async def test_if_ptt_ignores_pending_write_overlay():
-    radio = Radio()
-    handler = RigctldHandler(radio, RigctldConfig(), state_store=radio.state_store)
-    handler._record_pending_overlay(
-        FieldPath.global_("tx_state", "ptt"), True, command_id="pending-key"
-    )
-    response = await handler.execute(RigctldCommand("IF", "get_observed_ptt"))
-    assert response.ok
-    assert response.values == ["0"]
+@pytest.mark.parametrize("model", ["IC-7610", "FTX-1", "TX-500"])
+@pytest.mark.parametrize("on", [False, True])
+async def test_if_ptt_rejects_expired_producer_evidence(monkeypatch, model, on):
+    clock = VirtualClock(start=time.monotonic())
+    clock.scope_to(monkeypatch, state_store_module)
+    radio = Radio(model, clock=clock)
+    radio.observe_ptt(on)
+    async with running(radio) as server:
+        reader, writer = await connect(server)
+        expected = (
+            b"IF00014074000    +0000000000" + (b"1" if on else b"0") + b"20000000;"
+        )
+        await exchange(reader, writer, b"IF;", expected)
+        field = radio.state_store.snapshot().field(OBSERVED_PTT_PATH)
+        clock.advance(field.max_age)
+        assert (
+            radio.state_store.snapshot().field(OBSERVED_PTT_PATH).freshness
+            is FreshnessState.FRESH
+        )
+        await exchange(reader, writer, b"IF;", b"?;")
+        await close(writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-7610", "FTX-1", "TX-500"])
+@pytest.mark.parametrize("on", [False, True])
+async def test_if_ptt_ignores_pending_write_overlay(monkeypatch, model, on):
+    radio = Radio(model)
+    radio.observe_ptt(on)
+    async with running(radio) as server:
+        handler = server._rig_handler
+        execute = handler.execute
+
+        async def with_pending_overlay(command, **kwargs):
+            for path, value in (
+                (FieldPath.global_("tx_state", "ptt"), not on),
+                (OBSERVED_PTT_PATH, ObservedPtt.OFF if on else ObservedPtt.ON),
+            ):
+                handler._command_service.record_pending_overlay(
+                    PendingOverlay(
+                        source="rigctld",
+                        session_id=kwargs["session_id"],
+                        command_id="pending-key",
+                        path=path,
+                        value=value,
+                        expires_at_monotonic=time.monotonic() + 60,
+                    )
+                )
+            return await execute(command, **kwargs)
+
+        monkeypatch.setattr(handler, "execute", with_pending_overlay)
+        reader, writer = await connect(server)
+        expected = (
+            b"IF00014074000    +0000000000" + (b"1" if on else b"0") + b"20000000;"
+        )
+        await exchange(reader, writer, b"IF;", expected)
+        radio.observe_ptt(None)
+        await exchange(reader, writer, b"IF;", b"?;")
+        radio.set_ptt.assert_not_called()
+        await close(writer)
 
 
 @pytest.mark.asyncio
@@ -384,22 +453,74 @@ async def test_ts2000_only_listener():
 
 
 @pytest.mark.asyncio
-async def test_serve_passes_listener_settings(monkeypatch):
-    serve = AsyncMock(side_effect=asyncio.CancelledError)
+@pytest.mark.parametrize("setting", ["disabled", "default", "custom"])
+async def test_serve_cli_opt_in_through_real_listener(monkeypatch, setting):
+    radio = Radio()
     captured = []
+    start = RigctldServer.start
 
-    class Server:
-        def __init__(self, radio, config):
-            captured.append(config)
+    async def capture_started(server):
+        await start(server)
+        captured.append(server)
 
-        serve_forever = serve
-
-    monkeypatch.setattr("rigplane.rigctld.server.RigctldServer", Server)
-    args = _build_parser().parse_args(["serve", "--ts2000", "--ingress-host", "::1"])
-    args.serve_host = "0.0.0.0"
-    assert await _cmd_serve(Radio(), args) == 0
-    assert captured[0].ts2000_host == "::1"
-    assert captured[0].ts2000_port == 4533
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        custom_port = probe.getsockname()[1]
+    flags = [
+        "--backend",
+        "rigctld",
+        "--host",
+        "127.0.0.1",
+        "--model",
+        "IC-7610",
+        "serve",
+        "--listen",
+        "127.0.0.1",
+        "--port",
+        "0",
+    ]
+    if setting != "disabled":
+        flags.append("--ts2000")
+    if setting != "default":
+        flags.extend(["--ts2000-port", str(custom_port), "--ingress-host", "127.0.0.1"])
+    port = 4533 if setting == "default" else custom_port
+    args = _build_parser().parse_args(flags)
+    monkeypatch.setattr("rigplane.cli.create_radio", lambda config: radio)
+    monkeypatch.setattr(RigctldServer, "start", capture_started)
+    task = asyncio.create_task(_run(args))
+    writer = None
+    try:
+        await await_until(lambda: captured or task.done(), timeout=5)
+        assert not task.done(), task.result()
+        server = captured[0]
+        assert radio.entered
+        assert server._server is not None
+        if setting == "disabled":
+            assert server._ts2000_server is None
+            with pytest.raises(OSError):
+                await asyncio.open_connection("127.0.0.1", port)
+        else:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            assert server._ts2000_server.sockets[0].getsockname()[:2] == (
+                "127.0.0.1",
+                port,
+            )
+            await exchange(reader, writer, b"FA;", b"FA00014074000;")
+        task.cancel()
+        assert await asyncio.wait_for(task, 5) == 0
+        assert radio.exited
+        assert server._server is None
+        assert server._ts2000_server is None
+        assert not server._client_tasks
+        if writer is not None:
+            assert await asyncio.wait_for(reader.read(), 2) == b""
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", port)
+    finally:
+        if writer is not None:
+            await close(writer)
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
 
 
 @pytest.mark.asyncio
@@ -407,27 +528,26 @@ async def test_serve_passes_listener_settings(monkeypatch):
 @pytest.mark.parametrize("host", [None, "::1"])
 async def test_web_station_listener_wiring_and_cleanup(monkeypatch, command, host):
     captured = []
-    stopped = AsyncMock()
+    ready = asyncio.Event()
+    start = RigctldServer.start
 
-    class CatServer:
-        def __init__(self, radio, config, **kwargs):
-            captured.append(config)
-
-        start = AsyncMock()
-        stop = stopped
+    async def capture_started(server):
+        await start(server)
+        captured.append(server)
 
     class WebServer:
         def __init__(self, radio, config):
             pass
 
         async def serve_forever(self, *, on_started=None):
-            raise asyncio.CancelledError
+            ready.set()
+            await asyncio.Event().wait()
 
-    monkeypatch.setattr("rigplane.rigctld.server.RigctldServer", CatServer)
+    monkeypatch.setattr(RigctldServer, "start", capture_started)
     monkeypatch.setattr("rigplane.web.server.WebServer", WebServer)
     monkeypatch.setattr("rigplane.cli._detect_loopback_hint", lambda: None)
     monkeypatch.setattr("rigplane.web.transport.webrtc.webrtc_available", lambda: False)
-    flags = [command, "--ts2000", "--ts2000-port", "14533"]
+    flags = [command, "--ts2000", "--ts2000-port", "0", "--rigctld-port", "0"]
     if command == "web":
         flags.append("--no-rigctld")
     if host:
@@ -435,12 +555,30 @@ async def test_web_station_listener_wiring_and_cleanup(monkeypatch, command, hos
     args = _build_parser().parse_args(flags)
     _apply_managed_runtime_defaults(args)
     args.web_bridge = None
-    assert await _cmd_web(Radio(), args) == 0
-    assert captured[0].ts2000
-    assert captured[0].ts2000_host == (host or "127.0.0.1")
-    assert captured[0].ts2000_port == 14533
-    assert captured[0].rigctld_enabled == (command == "station")
-    stopped.assert_awaited_once()
+    task = asyncio.create_task(_cmd_web(Radio(), args))
+    writer = None
+    try:
+        await await_until(lambda: ready.is_set() or task.done(), timeout=5)
+        assert not task.done(), task.result()
+        server = captured[0]
+        endpoint = server._ts2000_server.sockets[0].getsockname()[:2]
+        assert endpoint[0] == (host or "127.0.0.1")
+        assert (server._server is not None) == (command == "station")
+        reader, writer = await asyncio.open_connection(*endpoint)
+        await exchange(reader, writer, b"FA;", b"FA00014074000;")
+        task.cancel()
+        assert await asyncio.wait_for(task, 5) == 0
+        assert await asyncio.wait_for(reader.read(), 2) == b""
+        assert server._ts2000_server is None
+        assert server._server is None
+        assert not server._client_tasks
+        with pytest.raises(OSError):
+            await asyncio.open_connection(*endpoint)
+    finally:
+        if writer is not None:
+            await close(writer)
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
 
 
 @pytest.mark.asyncio
