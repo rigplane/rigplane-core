@@ -106,24 +106,31 @@ async def _await_reporting_waits(
 ) -> _T:
     """Await ``coro``; on timeout report where it kept waiting (MOR-5586).
 
-    Samples the awaited task's innermost frame every 50 ms. A bare
+    Samples the awaiting task's innermost frame every 50 ms. A bare
     ``wait_for`` timeout only shows where cancellation landed (usually the
-    datagram-endpoint await), never where the budgeted time went. Zero
-    samples means the loop itself never ticked during the budget. The
+    datagram-endpoint await), never where the budgeted time went. The
     timeout still fails the test: same budget, no retry.
     """
-    task = asyncio.ensure_future(coro)
     samples: list[tuple[str, int, str]] = []
 
-    async def _sample() -> None:
-        while not task.done():
+    async def _sample(task: asyncio.Task[Any]) -> None:
+        while True:
             await asyncio.sleep(0.05)
-            if not task.done():
-                samples.append(_innermost_wait(task))
+            samples.append(_innermost_wait(task))
 
-    sampler = asyncio.ensure_future(_sample())
+    async def _sampled() -> _T:
+        # ``coro`` stays inline in the task ``wait_for`` awaits, and nothing
+        # suspends after it returns, so the deadline races it as before.
+        task = asyncio.current_task()
+        assert task is not None
+        sampler = asyncio.ensure_future(_sample(task))
+        try:
+            return await coro
+        finally:
+            sampler.cancel()
+
     try:
-        return await asyncio.wait_for(task, timeout=timeout)
+        return await asyncio.wait_for(_sampled(), timeout=timeout)
     except TimeoutError as exc:
         counts: dict[tuple[str, int, str], int] = {}
         for sample in samples:
@@ -135,13 +142,10 @@ async def _await_reporting_waits(
                 for (file, line, func), seen in ranked
             )
         else:
-            spots = "no stack sample captured — the loop never ticked"
+            spots = "no stack sample captured within the budget"
         raise TimeoutError(
             f"{label} timed out after {timeout}s; waited at: {spots}"
         ) from exc
-    finally:
-        sampler.cancel()
-        await asyncio.gather(sampler, return_exceptions=True)
 
 
 @pytest_asyncio.fixture
