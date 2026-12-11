@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 
 import pytest
 
@@ -628,9 +629,8 @@ def test_forced_unkey_during_a_release_preserves_the_off_obligation(
     result = supervisor.force_unkey(other, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY)
     assert result.outcome is TxOutcome.IDEMPOTENT
     assert result.effects == ()
-    assert result.snapshot.lease_id == before.lease_id
-    assert (
-        result.snapshot.terminal_release_reason is TxReleaseReason.OPERATOR_FORCED_UNKEY
+    assert result.snapshot == replace(
+        before, terminal_release_reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
     )
 
 
@@ -656,6 +656,15 @@ def test_forced_unkey_sends_off_for_a_live_lease(
     )
     assert result.outcome is TxOutcome.ACCEPTED
     assert result.effects[0].kind is ProviderAttemptKind.WRITE_OFF
+    assert result.snapshot == replace(
+        before,
+        phase=TxPhase.RELEASE_REQUIRED,
+        release_reason=TxReleaseReason.OPERATOR_FORCED_UNKEY,
+        terminal_release_reason=TxReleaseReason.OPERATOR_FORCED_UNKEY,
+        release_attempt_count=1,
+        active_attempt=result.effects[0],
+        watchdog_deadline_monotonic=None,
+    )
     assert result.snapshot.lease_id == lease
 
 

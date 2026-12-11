@@ -697,10 +697,7 @@ class TestPin7ForceUnkeyIsUngated:
 
     def test_the_gates_it_does_keep(self) -> None:
         """Ungated on ownership, not on everything: the reason whitelist
-        stands, and a live lease is released (its OFF written), never
-        silently preempted (MOR-5567 rule 1: the key below was never
-        confirmed by a positive TX readback, so the state is unknown and
-        unknown never blocks)."""
+        stands, and the owner's release still writes OFF."""
         supervisor, now = self._supervisor()
         owner = TxOwner(TxSource.WEBSOCKET, "web-1")
         supervisor.replace_provider(1, ready=True)
@@ -709,13 +706,13 @@ class TestPin7ForceUnkeyIsUngated:
         with pytest.raises(ValueError):
             supervisor.force_unkey(owner, reason=TxReleaseReason.OPERATOR_RELEASE)
 
-        supervisor.request_on(owner)
-        assert (
-            supervisor.force_unkey(
-                owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
-            ).outcome
-            is TxOutcome.ACCEPTED
+        on = supervisor.request_on(owner).effects[0]
+        forced = supervisor.force_unkey(
+            owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
         )
+        assert forced.outcome is TxOutcome.ACCEPTED
+        off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+        assert off.kind is ProviderAttemptKind.WRITE_OFF
 
     async def test_the_privileged_facade_hardcodes_the_operator_reason(self) -> None:
         # CHARACTERISATION PIN 7b (ADR §3.10 item 6, §5): PrivilegedTxApi is

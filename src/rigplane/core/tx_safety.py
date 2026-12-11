@@ -485,12 +485,12 @@ class TxSafetySupervisor:
             if self._observation is not None and self._observation.value is RadioTx.OFF:
                 self._clear_managed()
                 return self._result(TxOutcome.APPLIED)
-            # A positive TX readback newer than the OFF write: the rig still
-            # reads keyed, so the OFF is owed again (MOR-5567 rule 1).
-            self._schedule_retry(
-                error or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
-            )
-            return self._result(TxOutcome.APPLIED)
+            if self._observation is not None and self._observation.value is RadioTx.ON:
+                self._schedule_retry(
+                    error
+                    or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
+                )
+                return self._result(TxOutcome.APPLIED)
         # No positive TX readback newer than the OFF write — the read failed
         # or came back unreadable, so the TX state is unknown, and unknown
         # never holds a release owed once the OFF is on the wire (MOR-5567

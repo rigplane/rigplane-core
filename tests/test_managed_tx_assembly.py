@@ -427,7 +427,6 @@ class _FakeCivLink:
 
 
 async def test_the_seeded_off_is_what_lets_a_key_through() -> None:
-    # Nothing polls PTT periodically, so ``request_on`` would answer
     radio = await _connected()
     api = ManagedTxApi.bind(radio, _OWNER)
     assert api is not None
@@ -461,15 +460,20 @@ async def test_a_failed_probe_keeps_managed_ptt_usable() -> None:
         await radio.disconnect()
 
 
-async def test_a_failed_probe_keeps_its_civ_session() -> None:
+async def test_a_rig_that_fails_the_probe_keeps_its_civ_session() -> None:
+    # The guard on the retirement trap. Retirement disconnects the CI-V
+    # transport, so an arming attempt that captures a port it cannot seed
+    # closes the socket ``connect()`` just opened and hands the caller back a
+    # radio that reports ``connected is False``. The probe runs on the
+    # ordinary command path, before any capture, so a rig that cannot answer
+    # never gets that far and keeps the session it just built.
     radio = await _connected(answers_probe=False)
-    try:
-        assert len(radio.probes) == 1
-        assert radio._civ_transport is not None
-        assert radio.connected
-        assert radio._managed_tx_armed_epoch == radio._civ_epoch
-    finally:
-        await radio.disconnect()
+
+    assert len(radio.probes) == 1  # exactly one probe, not a retry storm
+    assert radio._civ_transport is not None
+    assert radio.connected
+    # Never captured means never retired: the epoch is the one connect() left.
+    assert radio._managed_tx_armed_epoch == radio._civ_epoch
 
 
 async def test_a_failed_seed_keeps_the_provider_ready_and_unknown() -> None:

@@ -624,7 +624,7 @@ async def test_yaesu_held_key_direct_reconnect_released_by_authority_only(
 
 
 # ---------------------------------------------------------------------------
-# PTT cannot be read
+# PTT cannot be read — no blind writes, INFO only
 # ---------------------------------------------------------------------------
 
 
@@ -640,16 +640,10 @@ async def test_yaesu_silent_ptt_read_leaves_the_rig_untouched(
     assert fake.stop_cw_writes == 0
     assert await _authority_is_clean(composition)
     composition.validate_state_store(store)
-    records = [
-        record
-        for record in caplog.records
-        if "managed TX arming" in record.getMessage()
-    ]
-    assert len(records) == 1
-    assert records[0].levelno == logging.INFO
-    assert "read_transmit_state" in records[0].getMessage()
-    assert fake.model in records[0].getMessage()
-    assert records[0].exc_info is None
+    messages = _startup_unkey_records(caplog)
+    assert len(messages) == 1
+    assert "PTT unreadable at connect (timeout)" in messages[0]
+    assert caplog.records[-1].levelno == logging.INFO
     assert await _shutdown_terminated(composition) is ShutdownResult.TERMINATED
 
 
@@ -829,16 +823,13 @@ async def test_yaesu_unverified_ptt_reading_never_triggers_a_write(
     assert fake.stop_cw_writes == 0
     assert await _authority_is_clean(composition)
     composition.validate_state_store(store)
-    records = [
-        record
-        for record in caplog.records
-        if "managed TX arming" in record.getMessage()
-    ]
-    assert len(records) == 1
-    assert records[0].levelno == logging.INFO
-    assert "read_transmit_state" in records[0].getMessage()
-    assert fake.model in records[0].getMessage()
-    assert records[0].exc_info is None
+    messages = _startup_unkey_records(caplog)
+    assert len(messages) == 1
+    # An unverified reading that says ON is an operator-visible
+    # anomaly (review P2), not an INFO footnote: the rig may really be
+    # transmitting and Core refuses to act on it.
+    assert "without a verified readback" in messages[0]
+    assert caplog.records[-1].levelno == logging.WARNING
     await composition.shutdown(asyncio.Event())
 
 

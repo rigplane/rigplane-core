@@ -462,7 +462,7 @@ class ManagedTxComposition:
         # this process owns; provider_available() then issues the
         # force_receive under its own lock, before any ingress can key.
         try:
-            startup_release = await self._record_startup_release(event)
+            startup_release = await self._record_startup_release()
             await self._authority.provider_available(event.provider_generation)
         except BaseException:
             # Any abort — a failed publication or a cancellation of the
@@ -479,9 +479,7 @@ class ManagedTxComposition:
         if startup_release is not None:
             await self._log_startup_release(startup_release)
 
-    async def _record_startup_release(
-        self, event: _ProviderEvent
-    ) -> _StartupRelease | None:
+    async def _record_startup_release(self) -> _StartupRelease | None:
         """MOR-4186: record a release debt for a rig still keyed at the edge.
 
         Runs once at every provider activation — process start and every
@@ -504,7 +502,11 @@ class ManagedTxComposition:
         unconfirmed release keeps the authority's fail-closed retry
         policy and its visible release debt, surfaced by
         :meth:`_log_startup_release` as "may still be transmitting";
-        nothing here reports the rig as receiving.
+        nothing here reports the rig as receiving. A PTT read that
+        fails or is unreadable does nothing (no blind writes) and logs
+        at INFO; an unverified "transmitting" reading also leaves the
+        rig untouched and logs at WARNING. Never raises: this is part
+        of the connect path.
         """
         actuator = self._actuator
         if not isinstance(actuator, TransmitStateReadable):
@@ -531,16 +533,36 @@ class ManagedTxComposition:
                 return None
             reading = await actuator.read_transmit_state()
         except Exception:
-            self._arm_read_failed(event, model_label)
-            return None
-        if (
-            reading.value is None
-            or reading.failure is not None
-            or not reading.verified_readback
-        ):
-            self._arm_read_failed(event, model_label)
+            # Not an error: a radio whose PTT cannot be established is
+            # left untouched (no blind writes).
+            logger.info(
+                "managed_tx.startup_unkey: PTT read at connect failed; "
+                "leaving the rig untouched",
+                exc_info=True,
+            )
             return None
         if reading.value is not True:
+            if reading.value is None:
+                logger.info(
+                    "managed_tx.startup_unkey: PTT unreadable at connect "
+                    "(%s); leaving the rig untouched",
+                    reading.failure or "no value",
+                )
+            return None
+        if reading.failure is not None or not reading.verified_readback:
+            # The read contract: a returned value does not by itself prove
+            # a fresh physical-radio read, so an unverified "transmitting"
+            # is not the positive answer rule 4 requires.
+            logger.warning(
+                "managed_tx.startup_unkey: backend=%s model=%s PTT "
+                "reading at connect says transmitting without a "
+                "verified readback (failure=%s verified=%s); leaving "
+                "the rig untouched",
+                backend_label,
+                model_label,
+                reading.failure,
+                reading.verified_readback,
+            )
             return None
         try:
             await self._authority.submit_force_off()
@@ -555,23 +577,6 @@ class ManagedTxComposition:
             )
             return None
         return _StartupRelease(backend_label, model_label)
-
-    def _arm_read_failed(self, event: _ProviderEvent, model: str) -> None:
-        if (
-            not self._candidate_is_current(event)
-            or self._shutdown_task is not None
-            or self._authority.provider_retiring
-        ):
-            return
-        self._log_arm_read_failure(model)
-
-    @staticmethod
-    def _log_arm_read_failure(model: str) -> None:
-        logger.info(
-            "managed TX arming read_transmit_state unavailable for model=%s; "
-            "TX state is UNKNOWN",
-            model,
-        )
 
     async def _log_startup_release(self, release: _StartupRelease) -> None:
         """Log the startup release outcome from the post-availability state.

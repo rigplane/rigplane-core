@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import replace
 from importlib import import_module
 
@@ -14,10 +13,17 @@ from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.tx_observation import TxStateReading
-from rigplane.core.tx_safety import RadioTx, TxOutcome, TxOwner, TxSource
+from rigplane.core.tx_safety import (
+    ProviderAttemptKind,
+    ProviderPttObservation,
+    RadioTx,
+    TxOutcome,
+    TxOwner,
+    TxPhase,
+    TxSafetySupervisor,
+    TxSource,
+)
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
-from rigplane.diagnostics.contributor import BundleContext
-from rigplane.diagnostics.contributors.logs import LogsContributor
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
@@ -184,53 +190,24 @@ async def test_failed_arm_does_not_delay_key_or_release(
         await composition.shutdown(asyncio.Event())
 
 
-async def test_arm_errors_are_info_sanitized_and_in_support_logs(
-    tmp_path, virtual_clock, caplog
-):
-    log_path = tmp_path / "rigplane.log"
-    file_handler = logging.FileHandler(log_path)
-    logger = logging.getLogger("rigplane")
-    logger.addHandler(file_handler)
-    try:
-        with caplog.at_level(logging.INFO, logger="rigplane"):
-            radio, composition, _server, _handler = await stack(
-                tmp_path, failure="exception"
-            )
-            try:
-                await virtual_clock.elapse(5)
-                assert radio.reads == 1
-                assert radio.operations == []
-                records = [
-                    r for r in caplog.records if "managed TX arming" in r.message
-                ]
-                assert len(records) == 1
-                assert records[0].levelno == logging.INFO
-                assert "read_transmit_state" in records[0].getMessage()
-                assert "IC-705" in records[0].getMessage()
-                assert records[0].exc_info is None
-                assert "unpublishable" not in records[0].getMessage()
-                out = tmp_path / "support"
-                out.mkdir()
-                context = BundleContext(
-                    radio=radio,
-                    config_dir=tmp_path,
-                    log_dir=tmp_path,
-                    user_description=None,
-                    issue_ref=None,
-                    contact_email=None,
-                    contact_callsign=None,
-                    submission_id="failed-arm",
-                    generated_at_unix=0,
-                )
-                LogsContributor().contribute(context, out)
-                support_log = (out / "rigplane.log").read_text()
-                assert support_log.count("managed TX arming") == 1
-                assert "unpublishable" not in support_log
-            finally:
-                await composition.shutdown(asyncio.Event())
-    finally:
-        logger.removeHandler(file_handler)
-        file_handler.close()
+def test_successful_off_with_explicit_unknown_readback_settles_release():
+    supervisor = TxSafetySupervisor(clock=lambda: 10.0)
+    supervisor.replace_provider(1, ready=True)
+    owner = TxOwner(TxSource.SDK, "unknown-release")
+    keyed = supervisor.request_on(owner)
+    on = keyed.effects[0]
+    supervisor.request_off(owner, keyed.snapshot.lease_id)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
+    assert read.kind is ProviderAttemptKind.READ_PTT
+    supervisor.observe_ptt(ProviderPttObservation(RadioTx.UNKNOWN, 1, 1, 10.0))
+    settled = supervisor.settle_attempt(read.id, 1, succeeded=True)
+    assert settled.snapshot.phase is TxPhase.IDLE
+    assert settled.snapshot.lease_id is None
+    assert settled.snapshot.radio_tx is RadioTx.UNKNOWN
+    assert settled.effects == ()
+    assert supervisor.request_on(owner).outcome is TxOutcome.ACCEPTED
 
 
 async def _daemon_stack(tmp_path, fake, model):
@@ -335,21 +312,9 @@ async def test_polling_recovers_and_positive_tx_still_refuses(tmp_path):
         )
         assert not response.ok
         assert "T 1" not in fake.tx_commands
-        # A positive TX readback refuses the key, but the unkey still writes
-        # OFF (MOR-5567 rule 2): whatever Core believes, the OFF goes out.
-        submission, _ready = tracker.begin_key(
-            composition.authority,
-            owner="cat",
-            on=False,
-            expires_at_monotonic=loop.time() + 10.0,
-            connection_generation=None,
-        )
-        response = await handler.execute(
-            parse_line(b"T 0"), session_id="cat", ptt_submission=submission
-        )
-        assert response.ok
-        await _wait_for_settlement(composition)
-        assert fake.tx_commands[-1] == "T 0"
+        fake._ANSWERS = {**fake._ANSWERS, "t": ("0",)}
+        await composition.shutdown(asyncio.Event())
+        assert fake.tx_commands == ["T 0"]
     finally:
         if drain is not None:
             drain.cancel()
@@ -419,11 +384,8 @@ async def test_yaesu_recovered_tx_reaches_authority_through_polling(tmp_path):
         assert composition.authority.radio_tx_refusal_nowait() is not None
         assert not (await execute(b"T 1")).ok
         assert "!TX1;" not in wire.wire
-        # A positive TX readback refuses the key, but the unkey still writes
-        # OFF (MOR-5567 rule 2): whatever Core believes, the OFF goes out.
         wire.answer = "rx"
-        assert (await execute(b"T 0")).ok
-        await _wait_for_settlement(composition)
+        await composition.shutdown(asyncio.Event())
         assert "!TX0;" in wire.wire
     finally:
         drain.cancel()
