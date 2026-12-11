@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 
@@ -615,12 +616,13 @@ async def test_on_waits_for_the_older_release_before_touching_the_wire(
 ) -> None:
     """MOR-5576: the pending release is sent before the re-key's key-down.
 
-    However the older release settles, the ON attempt starts only after
-    it, and a late duplicate of the old release can no longer reach the
-    wire behind the new key (it would unkey the new transmission).
-    Deadlines come from the virtual clock, not the shared ``settle``
-    helper: the helper reads the real clock, which the realtime guard
-    refuses in a test outside the shrink-only baseline.
+    The ON attempt starts once the older release reaches the wire — it
+    never waits for the release to settle — and a late duplicate of the
+    old release can no longer reach the wire behind the new key (it
+    would unkey the new transmission). Deadlines come from the virtual
+    clock, not the shared ``settle`` helper: the helper reads the real
+    clock, which the realtime guard refuses in a test outside the
+    shrink-only baseline.
     """
     actuator = FakeActuator()
     started, allow_release = asyncio.Event(), asyncio.Event()
@@ -640,14 +642,129 @@ async def test_on_waits_for_the_older_release_before_touching_the_wire(
     assert started.is_set()
     new_settlement = asyncio.create_task(lane.settle(new, deadline_monotonic=deadline))
     await virtual_clock.elapse(0)
-    assert [call[1] for call in actuator.calls] == [ActuationOperation.FORCE_RECEIVE]
+    # The key is already out while the release is still unconfirmed:
+    # only the wire handoff was awaited, never the settlement.
+    assert [call[1] for call in actuator.calls] == [
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+    ]
+    assert not old_settlement.done()
+    new_settled = await new_settlement
+    assert new_settled is not None and new_settled.result is ActuationResult.ACCEPTED
     allow_release.set()
     old_settled = await old_settlement
     assert old_settled is not None and old_settled.result is release_result
-    new_settled = await new_settlement
-    assert new_settled is not None and new_settled.result is ActuationResult.ACCEPTED
     assert [call[1] for call in actuator.calls] == [
         ActuationOperation.FORCE_RECEIVE,
         ActuationOperation.PTT_ON,
     ]
     assert await lane.settle(old, deadline_monotonic=deadline) is None
+
+
+@pytest.mark.asyncio
+async def test_expired_release_is_sent_late_before_the_new_key(
+    virtual_clock: VirtualClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-5576 P1b: a release that expired before writing still goes first.
+
+    The clock advances past the release deadline while the loop is
+    starved, so the release settles REJECTED without touching the wire.
+    The newer key must still write OFF (late) before ON: without the
+    late send only the ON reaches the wire, and dispatching ON first
+    inverts the order. Past the expiry nothing needs the clock again.
+    """
+    actuator = FakeActuator()
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    old = effect(ActuationOperation.FORCE_RECEIVE, epoch=3, attempt="old-off")
+    new = effect(epoch=4, attempt="new-on")
+    old_settlement = asyncio.create_task(
+        lane.settle(old, deadline_monotonic=virtual_clock() + 1)
+    )
+    # Starve the loop past the release deadline without yielding: the
+    # release driver has not run, so nothing reached the wire yet.
+    virtual_clock.advance(30)
+    await virtual_clock.elapse(0)
+    old_settled = await old_settlement
+    assert old_settled is not None
+    assert old_settled.result is ActuationResult.REJECTED
+    assert old_settled.error == "deadline expired before dispatch"
+    assert actuator.calls == []
+
+    with caplog.at_level(
+        logging.INFO, logger="rigplane.runtime.managed_tx_effect_lane"
+    ):
+        new_settlement = asyncio.create_task(
+            lane.settle(new, deadline_monotonic=virtual_clock() + 1)
+        )
+        await virtual_clock.elapse(0)
+        new_settled = await new_settlement
+    assert new_settled is not None
+    assert new_settled.result is ActuationResult.ACCEPTED
+    assert [call[1] for call in actuator.calls] == [
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+    ]
+    assert [token for token, _ in actuator.calls] == [old.token, new.token]
+    # The late OFF is unconditional: no stale guard may refuse its write.
+    assert actuator.guards[0]() is True
+    late = [
+        record
+        for record in caplog.records
+        if record.name == "rigplane.runtime.managed_tx_effect_lane"
+        and "late release" in record.getMessage()
+    ]
+    assert len(late) == 1
+    assert late[0].levelno == logging.INFO
+    assert "old-off" in late[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_new_key_does_not_wait_for_release_confirmation(
+    virtual_clock: VirtualClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-5576 P1b: a written-but-unconfirmed release never blocks the key.
+
+    The release reaches the wire and then stalls (no ACK ever arrives
+    before the key goes out); the newer key still dispatches with the
+    clock frozen. Waiting for the release result instead would leave
+    the key undispatched here, and nothing would advance the clock.
+    """
+    actuator = FakeActuator()
+    release_stalls = asyncio.Event()
+
+    async def stalled_release() -> ActuationResult:
+        await release_stalls.wait()
+        return ActuationResult.ACCEPTED
+
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = stalled_release
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    deadline = virtual_clock() + 60
+    old = effect(ActuationOperation.FORCE_RECEIVE, epoch=3, attempt="old-off")
+    new = effect(epoch=4, attempt="new-on")
+    old_settlement = asyncio.create_task(lane.settle(old, deadline_monotonic=deadline))
+    await virtual_clock.elapse(0)
+    assert [call[1] for call in actuator.calls] == [ActuationOperation.FORCE_RECEIVE]
+
+    with caplog.at_level(
+        logging.INFO, logger="rigplane.runtime.managed_tx_effect_lane"
+    ):
+        new_settlement = asyncio.create_task(
+            lane.settle(new, deadline_monotonic=deadline)
+        )
+        await virtual_clock.elapse(0)
+        # The key is out while the release is still unconfirmed.
+        assert [call[1] for call in actuator.calls] == [
+            ActuationOperation.FORCE_RECEIVE,
+            ActuationOperation.PTT_ON,
+        ]
+        new_settled = await new_settlement
+    assert new_settled is not None
+    assert new_settled.result is ActuationResult.ACCEPTED
+    assert not old_settlement.done()
+    assert [
+        record for record in caplog.records if "late release" in record.getMessage()
+    ] == []
+    release_stalls.set()
+    old_settled = await old_settlement
+    assert old_settled is not None
+    assert old_settled.result is ActuationResult.ACCEPTED

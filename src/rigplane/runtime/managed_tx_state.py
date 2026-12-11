@@ -285,6 +285,17 @@ def _token(
     )
 
 
+def _refuse_for_force_release_debt(state: ManagedTxState) -> bool:
+    """Whether a key must wait for a non-ordinary release debt (MOR-5576).
+
+    Only the debt an ordinary release leaves behind (``PTT_RELEASE``)
+    admits a rapid re-key. A ``FORCE_RELEASE`` debt — the startup unkey,
+    a failed key, a link loss — refuses exactly as before. The release
+    plan already tells the two apart, so no new flag is needed.
+    """
+    return state.release_required and state.release_plan is not ReleasePlan.PTT_RELEASE
+
+
 def _on(
     state: ManagedTxState,
     event: PttDown | TransmitOn,
@@ -378,6 +389,16 @@ def reduce_managed_tx(
                     else ManagedTxRefusalReason.OTHER
                 ),
             )
+        # MOR-5576: only the debt of an ordinary release admits a rapid
+        # re-key. A FORCE_RELEASE debt (startup unkey, failed key, link
+        # loss) still refuses exactly as before; the release plan already
+        # tells the two apart, so no new flag is needed.
+        if _refuse_for_force_release_debt(state):
+            return ManagedTxTransition(
+                state,
+                ManagedTxOutcome.REJECTED,
+                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
+            )
         return _on(
             state,
             event,
@@ -393,6 +414,12 @@ def reduce_managed_tx(
                 state,
                 ManagedTxOutcome.REJECTED,
                 reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
+            )
+        if _refuse_for_force_release_debt(state):
+            return ManagedTxTransition(
+                state,
+                ManagedTxOutcome.REJECTED,
+                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
             )
         return _on(
             state,

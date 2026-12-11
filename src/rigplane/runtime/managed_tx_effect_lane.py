@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from rigplane.runtime.managed_tx_state import (
@@ -28,6 +29,19 @@ _PoisonGeneration: TypeAlias = Callable[[int], Awaitable[None]]
 _ON_OPERATIONS = frozenset({ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON})
 _ON_SLOT = "on"
 _FORCE_SLOT = "force_receive"
+
+logger = logging.getLogger(__name__)
+
+
+def _lane_mandated_current() -> bool:
+    """Currency for a lane-mandated late release (MOR-5576).
+
+    OFF-before-ON is unconditional once admission committed the newer
+    key: the lane retires the older release's own stale guard, so a
+    late OFF can never be refused its wire turn.
+    """
+
+    return True
 
 
 @runtime_checkable
@@ -81,6 +95,9 @@ class _Claim:
     started: bool = False
     poisoned: bool = False
     isolation: tuple[asyncio.Task[None], ...] = ()
+    #: Set once the actuator task is created, i.e. the effect reached
+    #: the wire handoff. Never requires the settlement (ACK/readback).
+    dispatched: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class ManagedTxEffectLane:
@@ -99,6 +116,11 @@ class ManagedTxEffectLane:
         self._lock = asyncio.Lock()
         self._on_lane = asyncio.Lock()
         self._claims: dict[_ClaimKey, _Claim] = {}
+        # Every claimed release still owed its wire handoff, including
+        # ones that already settled without dispatching (expired or
+        # cancelled before the write). An ON sweep retires them; a newer
+        # release claim supersedes older entries for the same owed OFF.
+        self._unwritten_releases: dict[_ClaimKey, EffectToken] = {}
         self._slots: dict[_Slot, tuple[EffectToken, _Operation]] = {}
         self._scope = (-1, -1)
         self._latest_on_epoch = 0
@@ -218,6 +240,13 @@ class ManagedTxEffectLane:
             claim = _Claim(token, operation, deadline, loop.create_future(), is_current)
             self._claims[(token, operation)] = claim
             if operation is ActuationOperation.FORCE_RECEIVE:
+                scope = (token.provider_generation, token.effect_epoch)
+                for key in tuple(self._unwritten_releases):
+                    owed = self._unwritten_releases[key]
+                    if (owed.provider_generation, owed.effect_epoch) < scope:
+                        del self._unwritten_releases[key]
+                self._unwritten_releases[(token, operation)] = token
+            if operation is ActuationOperation.FORCE_RECEIVE:
                 active_ons = tuple(
                     active
                     for active in self._claims.values()
@@ -255,23 +284,84 @@ class ManagedTxEffectLane:
         try:
             if claim.operation in _ON_OPERATIONS:
                 async with self._on_lane:
-                    # Admission has already committed the new intent. Give older
-                    # unkeys their bounded turn on the wire before starting ON's
-                    # attempt budget, regardless of how they settle.
-                    while releases := tuple(
-                        active.result
-                        for active in self._claims.values()
-                        if active.operation is ActuationOperation.FORCE_RECEIVE
-                        and active.token.effect_epoch < claim.token.effect_epoch
-                    ):
-                        waiting_since = self._clock()
-                        await asyncio.wait(releases)
-                        claim.deadline += self._clock() - waiting_since
+                    await self._release_older_unkeys_first(claim)
                     await self._invoke(claim)
             else:
                 await self._invoke(claim)
         except asyncio.CancelledError:
             pass
+
+    async def _release_older_unkeys_first(self, claim: _Claim) -> None:
+        """Write every older owed release before this key touches the wire.
+
+        MOR-5576: admission already committed the new intent, so an older
+        release keeps its bounded turn on the wire. The key waits only
+        for the release's wire handoff, never for its settlement: a
+        release whose ACK never arrives still lets the key through. A
+        release that never reached the wire in time (expired or
+        cancelled before dispatch) is written late here, ahead of the
+        key, and reported at INFO. Retiring every taken-over release
+        before the key dispatches means a late OFF can never land after
+        the new ON.
+        """
+        scope = (claim.token.provider_generation, claim.token.effect_epoch)
+
+        def is_older(token: EffectToken) -> bool:
+            return (token.provider_generation, token.effect_epoch) < scope
+
+        live = [
+            active
+            for active in self._claims.values()
+            if active.operation is ActuationOperation.FORCE_RECEIVE
+            and is_older(active.token)
+            and not active.dispatched.is_set()
+        ]
+        for active in live:
+            try:
+                await asyncio.wait_for(
+                    active.dispatched.wait(),
+                    timeout=max(0.0, claim.deadline - self._clock()),
+                )
+            except asyncio.TimeoutError:
+                break
+        async with self._lock:
+            self._latest_on_epoch = max(self._latest_on_epoch, claim.token.effect_epoch)
+            late: list[EffectToken] = []
+            for key in tuple(self._unwritten_releases):
+                owed = self._unwritten_releases[key]
+                if is_older(owed):
+                    late.append(self._unwritten_releases.pop(key))
+            late.sort(key=lambda owed: (owed.provider_generation, owed.effect_epoch))
+            for key in tuple(self._claims):
+                active = self._claims.get(key)
+                if (
+                    active is not None
+                    and active.operation is ActuationOperation.FORCE_RECEIVE
+                    and is_older(active.token)
+                    and not active.dispatched.is_set()
+                ):
+                    self._displace_locked(
+                        active,
+                        before="superseded before dispatch by a newer key",
+                        after="superseded after dispatch by a newer key",
+                    )
+        for owed in late:
+            logger.info(
+                "managed TX late release: force_receive attempt %s reached "
+                "the wire late, ahead of the newer key",
+                owed.attempt_id,
+            )
+            provider = asyncio.create_task(
+                self._actuator.actuate(
+                    owed,
+                    ActuationOperation.FORCE_RECEIVE,
+                    is_current=_lane_mandated_current,
+                )
+            )
+            provider.add_done_callback(self._harvest)
+            # One loop turn issues the OFF write before the ON dispatch
+            # below creates its own provider task (creation order).
+            await asyncio.sleep(0)
 
     async def _invoke(self, claim: _Claim) -> None:
         if claim.result.done():
@@ -323,6 +413,12 @@ class ManagedTxEffectLane:
                     is_current=lambda: self._is_current(claim),
                 )
             )
+            # The wire handoff happened; the waiters for this effect only
+            # need the handoff, never the settlement. A release owed its
+            # write leaves the unwritten set exactly here, so whatever is
+            # left in it never reached the wire.
+            claim.dispatched.set()
+            self._unwritten_releases.pop((claim.token, claim.operation), None)
             provider = claim.provider
         done, _ = await asyncio.wait(
             (provider,), timeout=max(0.0, claim.deadline - self._clock())
