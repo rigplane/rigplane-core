@@ -1677,7 +1677,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="HOST",
         help=(
-            "Bind host shared by the rigctld and TCI listeners "
+            "Bind host shared by the rigctld, TCI and TS-2000 listeners "
             "(default: loopback for TCI; rigctld keeps 127.0.0.1 managed, "
             "else 0.0.0.0, when the flag is absent)"
         ),
@@ -1899,7 +1899,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="HOST",
         help=(
-            "Bind host shared by the rigctld and TCI listeners "
+            "Bind host shared by the rigctld, TCI and TS-2000 listeners "
             "(default: loopback for TCI; rigctld keeps 127.0.0.1 managed, "
             "else 0.0.0.0, when the flag is absent)"
         ),
@@ -2027,6 +2027,19 @@ def _build_parser() -> argparse.ArgumentParser:
     # probe — record how your radio answers, into one file you can send to us
     _add_probe_subparser(sub)
 
+    for cat_parser in (web_p, station_p):
+        cat_parser.add_argument(
+            "--ts2000",
+            action="store_true",
+            default=False,
+            help="Enable the receive-only TS-2000 TCP facade",
+        )
+        cat_parser.add_argument(
+            "--ts2000-port",
+            type=int,
+            default=4533,
+            help="TS-2000 TCP port (default: 4533)",
+        )
     return p
 
 
@@ -2898,6 +2911,10 @@ async def _run(args: argparse.Namespace) -> int:
             tci_port = getattr(args, "web_tci_port", 50001)
             bindings.append(("0.0.0.0", tci_port))
             bindings.append(("127.0.0.1", tci_port))
+        if getattr(args, "ts2000", False):
+            bindings.append(
+                (getattr(args, "ingress_host", None) or "127.0.0.1", args.ts2000_port)
+            )
         try:
             check_ports_available(bindings)
         except RuntimeError as exc:
@@ -5077,7 +5094,7 @@ async def _cmd_web(
             "rigctld parity; TCI has no authentication)",
             tci_host,
         )
-    if getattr(args, "web_rigctld", False):
+    if getattr(args, "web_rigctld", False) or getattr(args, "ts2000", False):
         from rigplane.rigctld.contract import RigctldConfig
         from rigplane.rigctld.server import RigctldServer
 
@@ -5094,6 +5111,10 @@ async def _cmd_web(
             wsjtx_compat=wsjtx_compat,
             wsjtx_data_mode=wsjtx_data_mode,
             wsjtx_data_mod_input=wsjtx_data_mod_input,
+            rigctld_enabled=getattr(args, "web_rigctld", False),
+            ts2000=getattr(args, "ts2000", False),
+            ts2000_host=getattr(args, "ingress_host", None) or "127.0.0.1",
+            ts2000_port=getattr(args, "ts2000_port", 4533),
         )
         # The bundled seat shared by `web` and `station` tolerates a radio
         # that is still in its connect-time identity hold: a failed start-up
@@ -5121,6 +5142,16 @@ async def _cmd_web(
             # serial multiple-access. EACCES (privileged ports), EMFILE (fd
             # exhaustion), etc. are equally a misconfigured environment that
             # must surface, not be masked.
+            if rigctld_config.ts2000:
+                server._runtime_last_error = f"CAT listener bind failed: {exc}"
+                logger.error(
+                    "CAT listener startup failed (rigctld enabled=%s, TS-2000 %s:%d): %s",
+                    rigctld_config.rigctld_enabled,
+                    rigctld_config.ts2000_host,
+                    rigctld_config.ts2000_port,
+                    exc,
+                )
+                raise
             server._runtime_last_error = f"rigctld bind failed: {exc}"
             if exc.errno == errno.EADDRINUSE:
                 logger.error(
@@ -5144,9 +5175,16 @@ async def _cmd_web(
             raise
         else:
             rigctld_server = candidate
-            rigctld_addr = f"{rigctld_host}:{rigctld_port}"
-            server._runtime_rigctld_addr = rigctld_addr
-            if managed_tx_composition is not None:
+            if rigctld_config.rigctld_enabled:
+                rigctld_addr = f"{rigctld_host}:{rigctld_port}"
+                server._runtime_rigctld_addr = rigctld_addr
+            if rigctld_config.ts2000:
+                logger.info(
+                    "TS-2000 facade on %s:%d",
+                    rigctld_config.ts2000_host,
+                    rigctld_config.ts2000_port,
+                )
+            if managed_tx_composition is not None and rigctld_config.rigctld_enabled:
                 # MOR-3536: /api/v1/rigctl keys as the client's session, which
                 # only the managed authority enforces; unmanaged, it stays off.
                 server.attach_rigctl_channel(candidate.open_channel)

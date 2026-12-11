@@ -25,6 +25,15 @@ from rigplane.commands.command_spec import CatCommandSpec
 from rigplane.rig_loader import load_rig
 
 
+def test_ts2000_eleven_digit_frequency():
+    parser = CatCommandParser("FA{freq:011d};")
+    assert format_command(parser.template, freq=14_025_000) == "FA00014025000;"
+    assert parser.parse("FA00014025000;") == {"freq": 14_025_000}
+    for invalid in ("FA014025000;", "FA000014025000;", "FA00014025x00;"):
+        with pytest.raises(CatParseError):
+            parser.parse(invalid)
+
+
 # ---------------------------------------------------------------------------
 # format_command
 # ---------------------------------------------------------------------------

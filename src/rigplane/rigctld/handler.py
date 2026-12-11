@@ -57,6 +57,7 @@ from ..core.tx_interlock_contract import (
     TxInterlockCommandFamily,
     TxInterlockDisposition,
 )
+from ..core.tx_observation import ObservedPtt, project_observed_ptt
 from ..core.tx_safety import (
     BACKEND_MAX_KEY_DOWN_SECONDS,
     TxOutcome,
@@ -2134,6 +2135,14 @@ class RigctldHandler:
     # PTT commands
     # ------------------------------------------------------------------
 
+    async def _cmd_get_observed_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
+        path = FieldPath.global_("tx_state", "ptt")
+        self._ensure_fresh((path,), reason="ts2000.IF")
+        observed = project_observed_ptt(self._state_store.snapshot())
+        if observed is ObservedPtt.UNKNOWN:
+            return _err(HamlibError.ENAVAIL)
+        return RigctldResponse(values=["1" if observed is ObservedPtt.ON else "0"])
+
     async def _cmd_get_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         # Validate VFO arg (rejects ``t VFOB`` on single-RX, unknown labels).
         # The Icom radio exposes a single global PTT state — there is no
@@ -3733,6 +3742,7 @@ RigctldHandler._DISPATCH = {
     "get_mode": RigctldHandler._cmd_get_mode,
     "set_mode": RigctldHandler._cmd_set_mode,
     "get_ptt": RigctldHandler._cmd_get_ptt,
+    "get_observed_ptt": RigctldHandler._cmd_get_observed_ptt,
     "set_ptt": RigctldHandler._cmd_set_ptt,
     "get_vfo": RigctldHandler._cmd_get_vfo,
     "set_vfo": RigctldHandler._cmd_set_vfo,
