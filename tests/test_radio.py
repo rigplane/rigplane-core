@@ -1333,9 +1333,7 @@ class TestPtt:
         read = supervisor.settle_attempt(
             off.id, off.provider_generation, succeeded=True
         ).effects[0]
-        supervisor.settle_attempt(
-            read.id, read.provider_generation, succeeded=True
-        )
+        supervisor.settle_attempt(read.id, read.provider_generation, succeeded=True)
         assert supervisor.snapshot.phase is tx.TxPhase.IDLE
 
     @pytest.mark.asyncio
