@@ -116,3 +116,12 @@ Offline, this checkout established the integration hooks and example status,
 but supplied no vendored module licence texts or platform bundles to audit;
 exact shipped versions, transitive dependencies and redistribution compliance
 remain unverified.
+
+## What ships today, and the RTL-SDR ruling
+
+Checked 2026-12-11 against the build records of the 0.10.0-beta.32 candidate desktop installers
+(macOS, Windows x64/arm64, Linux x64/arm64): they contain no Soapy module and no native SDR
+library (no SoapySDR, librtlsdr, libairspy, libhackrf or SDRplay API).
+
+Ruling for now: librtlsdr (GPL-2.0-or-later) is not bundled. RTL-SDR support, when it comes, uses a
+user-installed driver, as SDRplay does. Revisit only when RTL-SDR work is actually planned.
