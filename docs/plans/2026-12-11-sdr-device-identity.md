@@ -75,3 +75,44 @@ retain ordinary ordering, health, retry, and TX guards. Replace tests that
 accept sequence-based identity with the cases above plus restart, replug,
 enumeration reorder, and ambiguity cases. Pro #2666/#2667 wait for this Core
 contract; implementation and hardware validation are outside this note.
+
+## Should SDRs have data-driven profiles?
+
+**Partly: yes to a small known-device table feeding the existing descriptors,
+with their single identity contract.** Full radio-style profiles would duplicate
+the rates, gain ranges, antennas and frequency ranges exposed by the
+[SoapySDR device API](https://pothosware.github.io/SoapySDR/doxygen/latest/classSoapySDR_1_1Device.html),
+subject to each module's implementation.
+
+Put model/name matching, friendly labels, default sample rate, preference/reason
+and declarative quirks (RSPduo tuner modes) in one data file. Exclude capability
+ranges, live state, per-unit identities, endpoints and executable device logic;
+validate defaults at runtime and preserve explicit user selection.
+Offline inspection confirms `src/rigplane/sdr/descriptors.py: IqKnownPath`
+supports matching, model, preference/reason and a fallback rate;
+`src/rigplane/sdr/runtime.py: discover_iq_sources` has `known_paths=()` but no
+production data source. A loader and label/quirk fields remain to be added;
+`src/rigplane/sdr/soapy_source.py: _inspect_soapy` currently hardcodes RSPduo
+handling. Core does not yet query all the runtime capabilities above.
+`rigs/examples/sdrplay_rspdx.toml` proposes a native-API radio backend;
+repository reference search found no runtime consumer.
+
+With that plumbing, an SDR supported by a compatible Soapy module should need
+only a row. The substantial cost is packaging modules/dependencies, ABI/licence
+checks per platform and discovery/stream/reconnect validation; missing driver
+support still needs code. Keep Core MIT; Pro owns packaging, and a module's
+permissive licence does not clear its dependencies for distribution.
+
+Upstream checks online found the following; these are not bundle clearance:
+
+| Device | Soapy module | Native dependency |
+| --- | --- | --- |
+| SDRplay | [SoapySDRPlay3: MIT](https://github.com/pothosware/SoapySDRPlay3#licensing-information) | Proprietary SDRplay API; MOR-5509 requires user installation, never bundling. EULA/redistribution terms not verified here. |
+| RTL-SDR | [SoapyRTLSDR: MIT](https://github.com/pothosware/SoapyRTLSDR#licensing-information) | [librtlsdr: GPL-2.0-or-later](https://github.com/osmocom/rtl-sdr/blob/master/src/librtlsdr.c); requires a distribution decision beyond the module's MIT label. |
+| Airspy | [SoapyAirspy: MIT](https://github.com/pothosware/SoapyAirspy) | [libairspy: BSD-3-Clause](https://github.com/airspy/airspyone_host/blob/master/libairspy/src/airspy.c). |
+| HackRF | [SoapyHackRF: MIT](https://github.com/pothosware/SoapyHackRF) | [libhackrf: BSD-3-Clause](https://github.com/greatscottgadgets/hackrf/blob/main/host/libhackrf/src/hackrf.c); this does not classify other HackRF components. |
+
+Offline, this checkout established the integration hooks and example status,
+but supplied no vendored module licence texts or platform bundles to audit;
+exact shipped versions, transitive dependencies and redistribution compliance
+remain unverified.
