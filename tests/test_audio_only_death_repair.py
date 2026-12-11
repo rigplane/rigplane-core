@@ -37,6 +37,7 @@ from rigplane.audio.session import (
     AudioSessionState,
 )
 from rigplane.core.exceptions import ConnectionError as CoreConnectionError
+from rigplane.runtime import _control_phase
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime._connection_state import RadioConnectionState
 from scripts.soak import soak_driver
@@ -170,39 +171,15 @@ def _claim_repair_safe_audio_port() -> tuple[int, socket.socket]:
     raise AssertionError(f"no free non-ephemeral local audio port below {low}")
 
 
-def _pin_audio_pending_socket(radio: object, port: int) -> None:
-    """Point the login-reserved audio socket at the claimed port (MOR-5589).
-
-    The audio transport connects lazily on the first ``start_rx``, so the
-    socket login reserved is still unconsumed here: close it and reserve
-    a new one bound to the claimed port before first use. The simulator
-    starts streaming only at the client's audio open and re-learns the
-    client on every open, so the first open from the claimed port
-    retargets its stream. The initial socket and every repair rebind
-    then share one number: a leaked original fails the rebind instead
-    of passing silently.
-    """
-    pending = radio._audio_sock_pending  # noqa: SLF001
-    assert pending is not None, (
-        "audio transport already connected before the fixture pinned it"
-    )
-    pending.close()
-    host = getattr(radio, "_local_bind_host", None) or "127.0.0.1"
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((host, port))
-    radio._audio_sock_pending = sock  # noqa: SLF001
-    radio._audio_local_port = port  # noqa: SLF001
-
-
 @pytest.fixture(autouse=True)
 def _repair_safe_audio_port(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[None]:
     """Give every stack one claimed audio port, held for its life (MOR-5589).
 
-    Wraps ``_start_simulator_stack`` so the initial audio socket and
-    every repair rebind share a port below the ephemeral range, held
-    across processes by a TCP socket until the test ends.
+    Wraps ``_start_simulator_stack`` so the product's own login bind
+    takes the claimed below-ephemeral port for audio (CI-V keeps port
+    0), held across processes by a TCP socket until the test ends.
     """
     holders: list[socket.socket] = []
     real_start = soak_driver._start_simulator_stack
@@ -210,13 +187,35 @@ def _repair_safe_audio_port(
     async def _start_with_fixed_audio_port(*args: Any, **kwargs: Any) -> Any:
         port, holder = _claim_repair_safe_audio_port()
         holders.append(holder)
+        # Shim ``_control_phase._socket`` alone (other modules keep
+        # their own reference): binds through it are exactly the
+        # login CI-V/audio pair, so the second takes the claimed
+        # port, which the product records, advertises and reuses.
+        real_module, binds = _control_phase._socket, [0]
+
+        class _ClaimSocket(real_module.socket):  # type: ignore[misc]
+            def bind(self, addr: Any) -> None:
+                host, bport, *rest = addr
+                if bport == 0:
+                    binds[0] += 1
+                    if binds[0] % 2 == 0:
+                        addr = (host, port, *rest)
+                return super().bind(addr)
+
+        class _Shim:
+            socket = _ClaimSocket
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_module, name)
+
+        _control_phase._socket = _Shim()  # type: ignore[assignment]
         try:
-            stack = await real_start(*args, **kwargs)
+            return await real_start(*args, **kwargs)
         except BaseException:
             holder.close()
             raise
-        _pin_audio_pending_socket(stack.radio, port)
-        return stack
+        finally:
+            _control_phase._socket = real_module
 
     monkeypatch.setattr(
         soak_driver, "_start_simulator_stack", _start_with_fixed_audio_port
