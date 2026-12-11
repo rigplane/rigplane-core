@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 
@@ -182,6 +183,32 @@ async def test_started_timeout_is_uncertain_and_poisons_generation_once() -> Non
     assert poisoned == [7]
     assert not lane._claims
     release.set()
+
+
+@pytest.mark.asyncio
+async def test_release_that_expires_in_a_stalled_transport_is_logged(
+    caplog: pytest.LogCaptureFixture,
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-5576: a release that may never have been sent is not silent."""
+    actuator = FakeActuator()
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = blocking_action(
+        asyncio.Event(), asyncio.Event()
+    )
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    with caplog.at_level(logging.INFO, "rigplane.runtime.managed_tx_effect_lane"):
+        pending = asyncio.create_task(
+            lane.settle(
+                effect(ActuationOperation.FORCE_RECEIVE),
+                deadline_monotonic=virtual_clock() + 3.0,
+            )
+        )
+        await virtual_clock.elapse(3.0)
+        settled = await pending
+    assert settled is not None and settled.error == "attempt deadline expired"
+    [record] = [r for r in caplog.records if "may not have reached" in r.message]
+    assert record.levelno == logging.INFO
+    assert "attempt-1: transport FakeActuator stalled for 3.0 s" in record.message
 
 
 @pytest.mark.asyncio

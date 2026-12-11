@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ _PoisonGeneration: TypeAlias = Callable[[int], Awaitable[None]]
 _ON_OPERATIONS = frozenset({ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON})
 _ON_SLOT = "on"
 _FORCE_SLOT = "force_receive"
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -312,12 +315,23 @@ class ManagedTxEffectLane:
                 )
             )
             provider = claim.provider
+        dispatched_at = self._clock()
         done, _ = await asyncio.wait(
-            (provider,), timeout=max(0.0, claim.deadline - self._clock())
+            (provider,), timeout=max(0.0, claim.deadline - dispatched_at)
         )
         if not done:
             provider.cancel()
             provider.add_done_callback(self._harvest)
+            if claim.operation is ActuationOperation.FORCE_RECEIVE:
+                # A release can expire while still queued behind a stalled
+                # exchange, and a newer key then supersedes it (MOR-5576).
+                logger.info(
+                    "managed TX release attempt %s: transport %s stalled for "
+                    "%.1f s; the release may not have reached the radio",
+                    claim.token.attempt_id,
+                    type(self._actuator).__name__,
+                    self._clock() - dispatched_at,
+                )
             return _Outcome(ActuationResult.UNCERTAIN, "attempt deadline expired", True)
         try:
             result = provider.result()
