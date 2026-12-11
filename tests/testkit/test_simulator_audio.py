@@ -835,11 +835,16 @@ async def test_audio_port_silence_blacks_out_only_the_audio_port(
         await _open_audio(client, server)
         await _await_rx_frame(client)
 
+        before = time.monotonic()
         server.audio_port_silence(at=0.0, for_seconds=0.5)
         await await_until(
             lambda: server._audio_silent_until > 0,
             description="audio silence window to arm",
         )
+        after = time.monotonic()
+        # The window lasts exactly what was asked, whatever a loaded host does to the
+        # waits below: its end was set between ``before`` and ``after``, 0.5 s ahead.
+        assert before + 0.5 <= server._audio_silent_until <= after + 0.5
         await _drain(client)  # pre-window packets still arriving
         sent_while_silent = server.audio_rx_frames_sent
         client.send(_ayt(), server.audio_port)
