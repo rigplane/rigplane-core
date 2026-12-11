@@ -491,6 +491,13 @@ class ManagedRadioRuntime:
             pass
         except BaseException as exc:
             error = exc
+        async with self._lifecycle_lock:
+            settled = self._tx_safety.settle_unconfirmable_release()
+        if settled.outcome is TxOutcome.APPLIED:
+            # The OFF is on the wire and teardown drops every observation, so
+            # the readback is unknowable: the release settles here rather than
+            # latching on a supervisor nothing will ever service again.
+            self._note_unknown_release_readback(transition.snapshot)
         async with self._lifecycle_change:
             async with self._lifecycle_lock:
                 task = self._begin_retirement()

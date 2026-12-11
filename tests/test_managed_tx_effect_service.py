@@ -199,7 +199,7 @@ async def test_poison_deadline_retirement_barrier_and_late_failure_are_inert() -
 
 
 @pytest.mark.asyncio
-async def test_failed_off_retries_and_unknown_readback_does_not_block_rekey() -> None:
+async def test_failed_off_and_stale_readback_remain_durable_and_retryable() -> None:
     now = [10.0]
     supervisor, acquire = _acquire(11, now)
     calls: list[tuple[str, int]] = []
@@ -239,17 +239,13 @@ async def test_failed_off_retries_and_unknown_readback_does_not_block_rekey() ->
     now[0] += 0.02
     await service(supervisor, supervisor.tick())
     stale = supervisor.snapshot
-    assert stale.phase is tx.TxPhase.IDLE
-    assert stale.release_last_error is None
-    assert stale.lease_id is None
+    assert stale.phase is tx.TxPhase.FAULTED
+    assert stale.release_last_error == "read_ptt_unconfirmed"
     now[0] += 0.02
     await service(supervisor, supervisor.tick())
     assert supervisor.snapshot.phase is tx.TxPhase.IDLE
-    assert calls == [("on", 11), ("read", 11), ("off", 11), ("off", 11), ("read", 11)]
-    await service(supervisor, supervisor.request_on(_OWNER))
-    await service(supervisor, _release(supervisor))
-    assert calls[-4:] == [("on", 11), ("read", 11), ("off", 11), ("read", 11)]
-    assert supervisor.snapshot.phase is tx.TxPhase.IDLE
+    retry = [("off", 11), ("read", 11)]
+    assert calls == [("on", 11), ("read", 11), ("off", 11)] + retry * 2
 
 
 @pytest.mark.asyncio

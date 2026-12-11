@@ -195,6 +195,11 @@ class _Release:
     attempts: int = 0
     retry_due: float | None = None
     error: str | None = None
+    # A WRITE_OFF settled successfully at least once under this release: the
+    # OFF is on the wire, so a readback that can never arrive must not keep
+    # the obligation latched (MOR-5567 rules 1-2). A release without it may
+    # still owe the OFF itself, and stays.
+    off_on_wire: bool = False
 
 
 _SYSTEM_RELEASE_REASONS = frozenset(
@@ -407,11 +412,17 @@ class TxSafetySupervisor:
     def emergency_release(self, *, reason: TxReleaseReason) -> TxTransition:
         if reason not in _SYSTEM_RELEASE_REASONS:
             raise ValueError("unqualified release requires a trusted system reason")
-        return (
-            self._release_current(reason)
-            if self._lease
-            else self.force_unkey(TxOwner(TxSource.INTERNAL, "system"), reason=reason)
-        )
+        if self._lease:
+            return self._release_current(reason)
+        if self._observation is None:
+            # Never observed: there is no key this supervisor can account for,
+            # so a system lane (shutdown) must not mint a release obligation
+            # onto a rig it knows nothing about — nothing is written and no
+            # lease is left behind on a supervisor nothing will service again.
+            # Adopting the never-observed key is the operator's own
+            # ``force_unkey`` (MOR-1182), never the system lane's.
+            return self._result(TxOutcome.NOOP)
+        return self.force_unkey(TxOwner(TxSource.INTERNAL, "system"), reason=reason)
 
     def force_unkey(self, owner: TxOwner, *, reason: TxReleaseReason) -> TxTransition:
         """Send OFF through the existing release lane, including unowned TX."""
@@ -477,6 +488,7 @@ class TxSafetySupervisor:
             if not succeeded:
                 self._schedule_retry(error or "write_off_failed")
                 return self._result(TxOutcome.APPLIED)
+            self._release = replace(self._release, off_on_wire=True)
             return self._result(
                 TxOutcome.APPLIED,
                 (self._start(ProviderAttemptKind.READ_PTT, self._read_timeout, now),),
@@ -491,12 +503,17 @@ class TxSafetySupervisor:
                     or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
                 )
                 return self._result(TxOutcome.APPLIED)
-        # No positive TX readback newer than the OFF write — the read failed
-        # or came back unreadable, so the TX state is unknown, and unknown
-        # never holds a release owed once the OFF is on the wire (MOR-5567
-        # rules 1-2). The stale observation goes with it.
-        self._observation = None
-        self._clear_managed()
+        if not succeeded:
+            # The confirmation read itself failed: the OFF is on the wire but
+            # the readback is unknown, and unknown never holds a release owed
+            # once the OFF is written (MOR-5567 rules 1-2). The stale
+            # observation goes with the lease.
+            self._observation = None
+            self._clear_managed()
+            return self._result(TxOutcome.APPLIED)
+        # A read that succeeded without a confirming readback proves nothing:
+        # the OFF stays owed and the retry ladder keeps driving (MOR-1204).
+        self._schedule_retry(error or "read_ptt_unconfirmed")
         return self._result(TxOutcome.APPLIED)
 
     def tick(self) -> TxTransition:
@@ -521,6 +538,27 @@ class TxSafetySupervisor:
     def retire_driver(self) -> None:
         """The driver of ``tick`` is gone; stop claiming a watchdog with it."""
         self._driven = False
+
+    def settle_unconfirmable_release(self) -> TxTransition:
+        """Terminal settle for a release whose readback can never arrive.
+
+        A torn-down runtime drops every observation, so once the OFF write is
+        on the wire the confirmation is unknowable — and an unknown readback
+        never holds a release owed once the OFF is written (MOR-5567 rules
+        1-2). The stale observation goes with the lease. A release whose OFF
+        never landed, or with an attempt still in flight, is untouched: the
+        rig may still be keyed, and the honest terminal keeps that obligation
+        latched (``uncertainShutdown``) rather than laundering it into idle.
+        """
+        if (
+            self._release is None
+            or self._active is not None
+            or not self._release.off_on_wire
+        ):
+            return self._result(TxOutcome.NOOP)
+        self._observation = None
+        self._clear_managed()
+        return self._result(TxOutcome.APPLIED)
 
     def _release_current(self, reason: TxReleaseReason) -> TxTransition:
         now = self._clock()

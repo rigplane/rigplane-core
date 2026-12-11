@@ -15,7 +15,6 @@ from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.tx_safety import (
     ProviderAttemptKind,
-    ProviderPttObservation,
     RadioTx,
     TxOutcome,
     TxOwner,
@@ -190,7 +189,7 @@ async def test_failed_arm_does_not_delay_key_or_release(
         await composition.shutdown(asyncio.Event())
 
 
-def test_successful_off_with_explicit_unknown_readback_settles_release():
+def test_successful_off_with_failed_readback_settles_release():
     supervisor = TxSafetySupervisor(clock=lambda: 10.0)
     supervisor.replace_provider(1, ready=True)
     owner = TxOwner(TxSource.SDK, "unknown-release")
@@ -201,8 +200,11 @@ def test_successful_off_with_explicit_unknown_readback_settles_release():
     assert off.kind is ProviderAttemptKind.WRITE_OFF
     read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
     assert read.kind is ProviderAttemptKind.READ_PTT
-    supervisor.observe_ptt(ProviderPttObservation(RadioTx.UNKNOWN, 1, 1, 10.0))
-    settled = supervisor.settle_attempt(read.id, 1, succeeded=True)
+    # The producer's real "readback unknown" shape: the effect service settles
+    # the confirmation read as failed when no authoritative answer came back.
+    settled = supervisor.settle_attempt(
+        read.id, 1, succeeded=False, error="read_ptt_failed"
+    )
     assert settled.snapshot.phase is TxPhase.IDLE
     assert settled.snapshot.lease_id is None
     assert settled.snapshot.radio_tx is RadioTx.UNKNOWN
