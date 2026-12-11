@@ -23,8 +23,6 @@ excluded (``backend_id`` is not ``"rigplane"``). The tests below use the same
 from __future__ import annotations
 
 import asyncio
-import gc
-import logging
 import os
 import socket
 from collections.abc import Awaitable, Callable
@@ -122,59 +120,76 @@ def _kill_client_audio_only(radio: object) -> object:
     return audio_t
 
 
-logger = logging.getLogger(__name__)
+def _ephemeral_port_range() -> tuple[int, int]:
+    """Kernel range handed out for ``bind(port 0)`` (MOR-5589)."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            low, high = (int(v) for v in f.read().split())
+            return low, high
+    except (OSError, ValueError):
+        # No procfs (macOS): ephemeral ports are 49152-65535.
+        return 49152, 65535
 
 
-def _describe_udp_port_holders(port: int) -> str:
-    """Who holds this UDP port right now (MOR-5589 diagnostics).
+# Repair-safe audio port lanes (MOR-5589): one lane per xdist worker, one
+# slot per stack, all below the ephemeral range.
+_FIXED_AUDIO_PORT_LANES = 8
+_FIXED_AUDIO_PORT_SLOTS = 256
+_claimed_audio_ports = 0
 
-    Read-only: the kernel UDP rows for the port, the descriptors of this
-    process still referring to those inodes, and the live asyncio
-    transports owning them. A foreign holder — e.g. a parallel test
-    that bound port 0 and drew this just-freed port — shows as "no
-    local holder". Never raises; "n/a ..." where ``/proc`` is absent.
+
+def _claim_repair_safe_audio_port() -> int:
+    """A free local audio port the kernel never auto-assigns (MOR-5589).
+
+    The audio repair rebinds the session's fixed ``_audio_local_port``
+    after tearing the socket down; in between, a parallel worker's
+    ``bind(port 0)`` could draw the just-freed port and fail the rebind
+    with EADDRINUSE. Ports below the ephemeral range are never handed
+    out for ``bind(port 0)``, so no parallel test can take one during
+    the gap — only an explicit bind of the same number could, and each
+    xdist worker draws from its own lane, each stack its own slot, with
+    a bind check that the port is free when chosen.
     """
-    try:
-        with open("/proc/net/udp") as f:
-            next(f)
-            rows = [line.split() for line in f]
-    except OSError as exc:
-        return f"n/a ({exc})"
-    tag = f"{port:04X}"
-    ends = [r for r in rows if len(r) > 9 and r[1].split(":")[1] == tag]
-    if not ends:
-        return f"port {port}: no kernel row, nothing holds it on this host"
-    inodes = {r[9] for r in ends}
-    holders: dict[int, str] = {}
-    try:
-        names = os.listdir("/proc/self/fd")
-    except OSError:
-        names = []
-    for name in names:
+    global _claimed_audio_ports
+    low, _ = _ephemeral_port_range()
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "")
+    lane = int(worker[2:]) if worker.startswith("gw") and worker[2:].isdigit() else 0
+    lane %= _FIXED_AUDIO_PORT_LANES
+    for attempt in range(_FIXED_AUDIO_PORT_SLOTS):
+        slot = (_claimed_audio_ports + attempt) % _FIXED_AUDIO_PORT_SLOTS
+        port = low - 1 - (lane * _FIXED_AUDIO_PORT_SLOTS + slot)
+        if port < 1024:
+            break
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            target = os.readlink(f"/proc/self/fd/{name}")
+            probe.bind(("127.0.0.1", port))
         except OSError:
             continue
-        if target.startswith("socket:[") and target[8:-1] in inodes:
-            holders[int(name)] = target
-    live = []
-    for obj in gc.get_objects():
-        sock = getattr(obj, "_sock", None)
-        if (
-            isinstance(sock, socket.socket)
-            and sock.fileno() in holders
-            and "Transport" in type(obj).__name__
-        ):
-            live.append(f"{type(obj).__name__} fd={sock.fileno()}")
-    kernel = "; ".join(f"{r[1]} inode={r[9]}" for r in ends)
-    if not holders:
-        return (
-            f"port {port}: no local holder "
-            f"(kernel rows: {kernel}); held elsewhere on this host"
-        )
-    return (
-        f"port {port}: kernel rows: {kernel}; "
-        f"local fds: {holders}; transports: {live or 'none'}"
+        finally:
+            probe.close()
+        _claimed_audio_ports += attempt + 1
+        return port
+    raise AssertionError(f"no free non-ephemeral local audio port below {low}")
+
+
+@pytest.fixture(autouse=True)
+def _repair_safe_audio_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every stack a non-ephemeral fixed audio port (MOR-5589).
+
+    Wraps ``_start_simulator_stack`` so each radio's repair rebinds a
+    port the kernel never hands out for ``bind(port 0)``. The simulator
+    re-learns the client on every audio open, so the first repair
+    retargets its stream to the new port within the same session.
+    """
+    real_start = soak_driver._start_simulator_stack
+
+    async def _start_with_fixed_audio_port(*args: Any, **kwargs: Any) -> Any:
+        stack = await real_start(*args, **kwargs)
+        stack.radio._audio_local_port = _claim_repair_safe_audio_port()  # noqa: SLF001
+        return stack
+
+    monkeypatch.setattr(
+        soak_driver, "_start_simulator_stack", _start_with_fixed_audio_port
     )
 
 
@@ -1358,18 +1373,7 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
         reader_started = asyncio.Event()
 
         async def _dead_ensure(*, reestablish: bool = True) -> None:
-            try:
-                await orig_ensure(reestablish=reestablish)
-            except CoreConnectionError:
-                # MOR-5589: name the port holder on a rebind failure.
-                # Diagnostics only: the error is re-raised unchanged.
-                local_port = getattr(radio, "_audio_local_port", 0)
-                logger.warning(
-                    "dead-leg rebuild failed; local audio port %d holders: %s",
-                    local_port,
-                    _describe_udp_port_holders(local_port),
-                )
-                raise
+            await orig_ensure(reestablish=reestablish)
             # The new leg is dead on arrival, but the call succeeds: the
             # radio accepted the handshake yet sends no RX frames. The RX
             # callback is only (re-)registered by reestablish below, so no
