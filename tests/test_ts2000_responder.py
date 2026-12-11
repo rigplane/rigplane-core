@@ -20,6 +20,7 @@ from rigplane.cli import (
 from rigplane.backends.rigctld_client.observations import (
     RigctldClientObservationAdapter,
 )
+from rigplane.core import command_service as command_service_module
 from rigplane.core import state_store as state_store_module
 from rigplane.core.command_service import PendingOverlay
 from rigplane.core.radio_state import RadioState
@@ -242,8 +243,8 @@ async def test_if_fixed_fields_observed_ptt_and_unavailable_state(model):
 @pytest.mark.parametrize("model", ["IC-7610", "FTX-1", "TX-500"])
 @pytest.mark.parametrize("on", [False, True])
 async def test_if_ptt_rejects_expired_producer_evidence(monkeypatch, model, on):
-    clock = VirtualClock(start=time.monotonic())
-    clock.scope_to(monkeypatch, state_store_module)
+    clock = VirtualClock(start=100)
+    monkeypatch.setattr(state_store_module.FreshnessClock, "now", lambda _: clock())
     radio = Radio(model, clock=clock)
     radio.observe_ptt(on)
     async with running(radio) as server:
@@ -266,7 +267,10 @@ async def test_if_ptt_rejects_expired_producer_evidence(monkeypatch, model, on):
 @pytest.mark.parametrize("model", ["IC-7610", "FTX-1", "TX-500"])
 @pytest.mark.parametrize("on", [False, True])
 async def test_if_ptt_ignores_pending_write_overlay(monkeypatch, model, on):
-    radio = Radio(model)
+    clock = VirtualClock(start=100)
+    monkeypatch.setattr(state_store_module.FreshnessClock, "now", lambda _: clock())
+    clock.scope_to(monkeypatch, command_service_module)
+    radio = Radio(model, clock=clock)
     radio.observe_ptt(on)
     async with running(radio) as server:
         handler = server._rig_handler
@@ -284,9 +288,16 @@ async def test_if_ptt_ignores_pending_write_overlay(monkeypatch, model, on):
                         command_id="pending-key",
                         path=path,
                         value=value,
-                        expires_at_monotonic=time.monotonic() + 60,
+                        expires_at_monotonic=clock() + 60,
                     )
                 )
+            overlays = handler._command_service.pending_overlays(
+                source="rigctld", session_id=kwargs["session_id"]
+            )
+            assert {overlay.path: overlay.value for overlay in overlays} == {
+                FieldPath.global_("tx_state", "ptt"): not on,
+                OBSERVED_PTT_PATH: ObservedPtt.OFF if on else ObservedPtt.ON,
+            }
             return await execute(command, **kwargs)
 
         monkeypatch.setattr(handler, "execute", with_pending_overlay)
@@ -351,7 +362,8 @@ async def test_inflight_read_is_cancelled_on_disconnect(end):
 
 @pytest.mark.asyncio
 async def test_fragmentation_invalid_commands_and_connection_local_view():
-    async with running() as server:
+    radio = Radio()
+    async with running(radio) as server:
         reader, writer = await connect(server)
         other_reader, other_writer = await connect(server)
         writer.write(b"F")
@@ -363,6 +375,7 @@ async def test_fragmentation_invalid_commands_and_connection_local_view():
             b"FA00014074000;FR1;?;?;AI0;?;?;?;?;?;?;?;FA00014074000;",
         )
         await exchange(other_reader, other_writer, b"FR;MD;", b"FR0;MD2;")
+        assert radio.writes == []
         await close(other_writer)
         await close(writer)
 
