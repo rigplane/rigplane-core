@@ -157,11 +157,26 @@ def test_matching_ptt_up_returns_rx_with_release_effect_and_debt() -> None:
     assert result.effects[0].token.effect_epoch == result.state.effect_epoch
 
 
-def test_on_is_rejected_while_release_debt_is_outstanding() -> None:
-    state = ManagedTxState(release_plan=ReleasePlan.FORCE_RELEASE)
-    result = reduce_managed_tx(state, TransmitOn(1, "tx", 10, 190))
-    assert result.outcome is ManagedTxOutcome.REJECTED
-    assert result.state == state
+@pytest.mark.parametrize(
+    "event", [ptt_down(owner="web-2"), TransmitOn(1, "tx", 20, 200)]
+)
+def test_on_is_admitted_while_release_debt_is_outstanding(
+    event: PttDown | TransmitOn,
+) -> None:
+    """MOR-5576: a pending release never refuses a new key.
+
+    The old debt is superseded by the new over's own release debt; the
+    still-unconfirmed release effect keeps its wire turn in the effect
+    lane (it settles stale against the new pending effect).
+    """
+    state = ManagedTxState(release_plan=ReleasePlan.FORCE_RELEASE, effect_epoch=4)
+    result = reduce_managed_tx(state, event)
+    assert result.outcome is ManagedTxOutcome.ACCEPTED
+    assert result.state.effect_epoch == 5
+    assert result.state.release_required is True
+    assert result.state.release_plan is ReleasePlan.PTT_RELEASE
+    assert result.state.tx_started_at_monotonic is not None
+    assert result.effects == (result.state.pending_effect,)
 
 
 def test_force_off_always_fences_debt_and_repeated_call_replaces_effect() -> None:

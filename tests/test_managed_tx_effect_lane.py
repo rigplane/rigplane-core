@@ -601,3 +601,53 @@ async def test_new_epoch_does_not_cancel_or_stale_running_unkey() -> None:
     await settle(lane, effect(epoch=5, attempt="new-on"))
     assert not guard() and not actuator.guards[-2]()
     assert await settle(lane, late) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "release_result",
+    [ActuationResult.ACCEPTED, ActuationResult.REJECTED, ActuationResult.UNCERTAIN],
+    ids=["accepted", "rejected", "uncertain"],
+)
+async def test_on_waits_for_the_older_release_before_touching_the_wire(
+    virtual_clock: VirtualClock,
+    release_result: ActuationResult,
+) -> None:
+    """MOR-5576: the pending release is sent before the re-key's key-down.
+
+    However the older release settles, the ON attempt starts only after
+    it, and a late duplicate of the old release can no longer reach the
+    wire behind the new key (it would unkey the new transmission).
+    Deadlines come from the virtual clock, not the shared ``settle``
+    helper: the helper reads the real clock, which the realtime guard
+    refuses in a test outside the shrink-only baseline.
+    """
+    actuator = FakeActuator()
+    started, allow_release = asyncio.Event(), asyncio.Event()
+
+    async def release_action() -> ActuationResult:
+        started.set()
+        await allow_release.wait()
+        return release_result
+
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = release_action
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    deadline = virtual_clock() + 1
+    old = effect(ActuationOperation.FORCE_RECEIVE, epoch=3, attempt="old-off")
+    new = effect(epoch=4, attempt="new-on")
+    old_settlement = asyncio.create_task(lane.settle(old, deadline_monotonic=deadline))
+    await virtual_clock.elapse(0)
+    assert started.is_set()
+    new_settlement = asyncio.create_task(lane.settle(new, deadline_monotonic=deadline))
+    await virtual_clock.elapse(0)
+    assert [call[1] for call in actuator.calls] == [ActuationOperation.FORCE_RECEIVE]
+    allow_release.set()
+    old_settled = await old_settlement
+    assert old_settled is not None and old_settled.result is release_result
+    new_settled = await new_settlement
+    assert new_settled is not None and new_settled.result is ActuationResult.ACCEPTED
+    assert [call[1] for call in actuator.calls] == [
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+    ]
+    assert await lane.settle(old, deadline_monotonic=deadline) is None

@@ -861,12 +861,9 @@ class ManagedTxAuthority:
         self, token: EffectToken, operation: ActuationOperation | AbortOperation
     ) -> bool:
         if operation is ActuationOperation.FORCE_RECEIVE:
-            return (
-                not (self._closing or self._closed or self._terminated)
-                and not (
-                    self._shutdown_termination is not None
-                    and self._shutdown_termination.is_set()
-                )
+            return not (self._closing or self._closed or self._terminated) and not (
+                self._shutdown_termination is not None
+                and self._shutdown_termination.is_set()
             )
         pending = self._state.pending_effect
         if isinstance(operation, AbortOperation):
