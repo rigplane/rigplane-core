@@ -115,6 +115,7 @@ _ALLOWED_PLACEHOLDERS: frozenset[str] = frozenset(
 # Maps placeholder name (optionally with format spec) to a named regex group.
 # Each entry: (name_prefix, regex_pattern, type_converter)
 _PLACEHOLDER_REGEX: dict[str, tuple[str, Any]] = {
+    "freq:011d": (r"(?P<freq>[0-9]{11})", int),
     "freq:09d": (r"(?P<freq>\d{9})", int),
     "freq:03d": (r"(?P<freq>\d{3})", int),
     "raw:03d": (r"(?P<raw>\d{3})", int),

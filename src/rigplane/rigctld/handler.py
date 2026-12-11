@@ -2134,6 +2134,21 @@ class RigctldHandler:
     # PTT commands
     # ------------------------------------------------------------------
 
+    async def _cmd_get_observed_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
+        path = FieldPath.global_("tx_state", "ptt")
+        self._ensure_fresh((path,), reason="ts2000.IF")
+        try:
+            # IF reports observations, never a pending write's PTT overlay.
+            observed = self._state_store.snapshot().field(path)
+        except KeyError:
+            return _err(HamlibError.ENAVAIL)
+        if (
+            observed.freshness is not FreshnessState.FRESH
+            or type(observed.value) is not bool
+        ):
+            return _err(HamlibError.ENAVAIL)
+        return RigctldResponse(values=[str(int(observed.value))])
+
     async def _cmd_get_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         # Validate VFO arg (rejects ``t VFOB`` on single-RX, unknown labels).
         # The Icom radio exposes a single global PTT state — there is no
@@ -3733,6 +3748,7 @@ RigctldHandler._DISPATCH = {
     "get_mode": RigctldHandler._cmd_get_mode,
     "set_mode": RigctldHandler._cmd_set_mode,
     "get_ptt": RigctldHandler._cmd_get_ptt,
+    "get_observed_ptt": RigctldHandler._cmd_get_observed_ptt,
     "set_ptt": RigctldHandler._cmd_set_ptt,
     "get_vfo": RigctldHandler._cmd_get_vfo,
     "set_vfo": RigctldHandler._cmd_set_vfo,
