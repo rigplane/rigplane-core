@@ -38,6 +38,7 @@ import re
 import struct
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1051,14 +1052,23 @@ async def _wait_rf(web: WebServer, expected: RfState, deadline_s: float) -> None
         await asyncio.sleep(0.05)
 
 
-async def _wait_released(composition: ManagedTxComposition) -> None:
-    """Wait until Core holds and owes no TX (see _RELEASE_DEBT_GRACE_S)."""
+async def _wait_released(
+    composition: ManagedTxComposition,
+    detail: Callable[[], str] | None = None,
+) -> None:
+    """Wait until Core holds and owes no TX (see _RELEASE_DEBT_GRACE_S).
+
+    ``detail`` names the failure's surroundings on the next timeout
+    (MOR-5596): the simulator's PTT state, the OFF writes that reached
+    the wire, the readback seen and the clients still attached.
+    """
     end = time.monotonic() + _RELEASE_DEBT_GRACE_S
     while True:
         state = (await composition.authority.snapshot()).state
         if state.intent.kind is ManagedTxIntentKind.RX and not state.release_required:
             return
-        assert time.monotonic() < end, f"release still owed: {state}"
+        extra = f" {detail()}" if detail is not None else ""
+        assert time.monotonic() < end, f"release still owed: {state}{extra}"
         await asyncio.sleep(0.1)
 
 
