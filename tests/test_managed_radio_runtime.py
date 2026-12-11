@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Callable, Iterator
 from dataclasses import FrozenInstanceError
 
@@ -659,7 +660,9 @@ async def test_failed_and_cancelled_fresh_reads_invalidate_and_release_lane(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_is_terminal_and_cleans_up_exactly_once() -> None:
+async def test_shutdown_is_terminal_and_cleans_up_exactly_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = ProviderLifecycle()
     serviced: list[TxTransition] = []
     releases = 0
@@ -694,16 +697,34 @@ async def test_shutdown_is_terminal_and_cleans_up_exactly_once() -> None:
     generation, observer = provider.bindings[-1]
     serviced.clear()
 
-    first = await rt.shutdown(release_provider=release)
-    second = await rt.shutdown(release_provider=release)
+    with caplog.at_level(
+        logging.WARNING, logger="rigplane.runtime.managed_radio_runtime"
+    ):
+        first = await rt.shutdown(release_provider=release)
+        second = await rt.shutdown(release_provider=release)
     observer(ProviderPttObservation(RadioTx.ON, generation, 2, 10.0))
 
     assert first is second
     assert len(serviced) == provider.unbinds == releases == 1
     assert rt.tx_snapshot.provider_generation == 2 and not rt.tx_snapshot.provider_ready
+    # MOR-5567 rules 1-2: the OFF write settled and the confirming readback
+    # never landed (shutdown drops the observation), so the TX state is
+    # unknown — and an unknown readback releases the lease instead of
+    # latching it, but never silently: the notice-only tx_state_unknown is
+    # logged once, as the post-key case records it.
+    assert rt.tx_snapshot.phase is TxPhase.IDLE
     assert rt.tx_snapshot.radio_tx is RadioTx.UNKNOWN
-    assert rt.tx_snapshot.lease_id == first.snapshot.lease_id
-    assert rt.tx_snapshot.terminal_release_reason is TxReleaseReason.SERVER_SHUTDOWN
+    assert rt.tx_snapshot.lease_id is None
+    assert first.snapshot.lease_id is not None
+    assert first.snapshot.terminal_release_reason is TxReleaseReason.SERVER_SHUTDOWN
+    notices = [
+        record
+        for record in caplog.records
+        if "TX state unknown, radio not answering" in record.getMessage()
+    ]
+    assert len(notices) == 1
+    assert notices[0].levelno == logging.WARNING
+    assert "tx_state_unknown" in notices[0].getMessage()
     assert (await rt.replace_provider(ready=True)).outcome is TxOutcome.NOT_READY
     assert (await rt.request_fresh_ptt()).outcome is TxOutcome.NOT_READY
     assert (await rt.set_provider_ready(ready=True)).outcome is TxOutcome.NOT_READY
