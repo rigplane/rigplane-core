@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.3] - 2026-12-11
+
 ### Added
 
 - `GET /api/v1/scope/summary` reports a compact numeric summary of fresh scope frames, with
