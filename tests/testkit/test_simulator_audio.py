@@ -387,11 +387,19 @@ async def _recv_type(client: _UdpClient, ptype: int, timeout: float = 2.0) -> by
 
 
 async def _recv_i_am_here(client: _UdpClient) -> bytes:
-    """Receive the I-Am-Here reply, skipping RX audio queued ahead of it."""
-    while True:
-        pkt = await client.recv()
-        if struct.unpack_from("<H", pkt, 4)[0] == _PT_I_AM_HERE:
-            return pkt
+    """Receive the I-Am-Here reply, skipping RX audio queued ahead of it.
+
+    One 2 s bound for the whole wait, not per datagram: a stream that keeps
+    arriving cannot stretch it.
+    """
+
+    async def _skip_to_reply() -> bytes:
+        while True:
+            pkt = await client.queue.get()
+            if struct.unpack_from("<H", pkt, 4)[0] == _PT_I_AM_HERE:
+                return pkt
+
+    return await asyncio.wait_for(_skip_to_reply(), 2.0)
 
 
 def _take_i_am_here(client: _UdpClient) -> bytes | None:
