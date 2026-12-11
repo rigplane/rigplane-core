@@ -82,7 +82,7 @@ asyncio.run(main())
 
 ## Optional TS-2000 TCP facade
 
-Enable `--ts2000` on `serve`, `web`, or `station` for loggers such as N1MM+
+Enable `--ts2000` on `web` or `station` for loggers such as N1MM+
 that speak Kenwood CAT over TCP. The default endpoint is `127.0.0.1:4533`;
 `--ts2000-port` changes the port and `--ingress-host` explicitly changes its
 bind address. There is no login. Binding a requested listener must succeed
@@ -96,8 +96,7 @@ rigplane --model IC-7610 --host 192.168.1.10 web --ts2000
 `src/rigplane/rigctld/server.py: RigctldServer.start` shares one in-process
 handler, state services, command service and queue between the two listeners;
 it does not open another radio connection. The facade uses the same readiness,
-capability and write guards as rigctld. `--read-only` on `serve` rejects its
-frequency and mode setters too. This facade is receive-only: `TX`, `RX`, `KY`
+capability and write guards as rigctld. This facade is receive-only: `TX`, `RX`, `KY`
 and every command outside the allowlist below return `?;` without dispatching
 a radio command. TS-2000 connections do not trigger WSJT-X prewarming.
 

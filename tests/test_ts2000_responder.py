@@ -442,7 +442,7 @@ async def test_bind_failure_closes_earlier_listener():
         await occupied.wait_closed()
 
 
-@pytest.mark.parametrize("command", ["serve", "web", "station"])
+@pytest.mark.parametrize("command", ["web", "station"])
 def test_cli_configuration(command):
     parser = _build_parser()
     args = parser.parse_args([command])
@@ -467,14 +467,23 @@ async def test_ts2000_only_listener():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("setting", ["disabled", "default", "custom"])
-async def test_serve_cli_opt_in_through_real_listener(monkeypatch, setting):
+async def test_web_cli_opt_in_through_real_listener(monkeypatch, setting):
     radio = Radio()
     captured = []
+    ready = asyncio.Event()
     start = RigctldServer.start
 
     async def capture_started(server):
         await start(server)
         captured.append(server)
+
+    class WebServer:
+        def __init__(self, radio, config):
+            pass
+
+        async def serve_forever(self, **kwargs):
+            ready.set()
+            await asyncio.Event().wait()
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -486,10 +495,12 @@ async def test_serve_cli_opt_in_through_real_listener(monkeypatch, setting):
         "127.0.0.1",
         "--model",
         "IC-7610",
-        "serve",
-        "--listen",
+        "web",
+        "--host",
         "127.0.0.1",
         "--port",
+        "0",
+        "--rigctld-port",
         "0",
     ]
     if setting != "disabled":
@@ -498,15 +509,24 @@ async def test_serve_cli_opt_in_through_real_listener(monkeypatch, setting):
         flags.extend(["--ts2000-port", str(custom_port), "--ingress-host", "127.0.0.1"])
     port = 4533 if setting == "default" else custom_port
     args = _build_parser().parse_args(flags)
+    args.web_bridge = None
     monkeypatch.setattr("rigplane.cli.create_radio", lambda config: radio)
     monkeypatch.setattr(RigctldServer, "start", capture_started)
-    # serve's --log-level default would stay set on the "rigplane" logger and
-    # hide DEBUG records from later tests in this worker.
+    monkeypatch.setattr("rigplane.web.server.WebServer", WebServer)
+    monkeypatch.setattr("rigplane.cli._detect_loopback_hint", lambda: None)
+    monkeypatch.setattr("rigplane.web.transport.webrtc.webrtc_available", lambda: False)
+    # Managed TX composition is outside this receive-only CLI wiring contract.
+    monkeypatch.setattr("rigplane.cli.ManagedTxComposition", lambda *a, **kw: None)
+    monkeypatch.setattr("rigplane.cli.install_managed_tx_composition", lambda *a: None)
+    monkeypatch.setattr(
+        "rigplane._platformdirs_migration.migrate_legacy_platformdirs", lambda: None
+    )
+    # Keep CLI log levels from hiding DEBUG records in later tests in this worker.
     monkeypatch.setattr("rigplane.cli._apply_log_level", lambda args: None)
     task = asyncio.create_task(_run(args))
     writer = None
     try:
-        await await_until(lambda: captured or task.done(), timeout=5)
+        await await_until(lambda: ready.is_set() or task.done(), timeout=5)
         assert not task.done(), task.result()
         server = captured[0]
         assert radio.entered

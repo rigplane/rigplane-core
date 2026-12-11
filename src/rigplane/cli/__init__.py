@@ -2027,7 +2027,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # probe — record how your radio answers, into one file you can send to us
     _add_probe_subparser(sub)
 
-    for cat_parser in (serve_p, web_p, station_p):
+    for cat_parser in (web_p, station_p):
         cat_parser.add_argument(
             "--ts2000",
             action="store_true",
@@ -2040,13 +2040,6 @@ def _build_parser() -> argparse.ArgumentParser:
             default=4533,
             help="TS-2000 TCP port (default: 4533)",
         )
-    serve_p.add_argument(
-        "--ingress-host",
-        default=None,
-        metavar="HOST",
-        help="TS-2000 bind host (default: 127.0.0.1)",
-    )
-
     return p
 
 
@@ -2929,15 +2922,7 @@ async def _run(args: argparse.Namespace) -> int:
             return 1
     elif args.command == "serve":
         try:
-            bindings = [(args.serve_host, args.serve_port)]
-            if getattr(args, "ts2000", False):
-                bindings.append(
-                    (
-                        getattr(args, "ingress_host", None) or "127.0.0.1",
-                        args.ts2000_port,
-                    )
-                )
-            check_ports_available(bindings)
+            check_ports_available([(args.serve_host, args.serve_port)])
         except RuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
@@ -4802,9 +4787,6 @@ async def _cmd_serve(radio: Radio, args: argparse.Namespace) -> int:
         cache_ttl=args.cache_ttl,
         wsjtx_compat=args.wsjtx_compat,
         command_rate_limit=getattr(args, "rate_limit", None),
-        ts2000=getattr(args, "ts2000", False),
-        ts2000_host=getattr(args, "ingress_host", None) or "127.0.0.1",
-        ts2000_port=getattr(args, "ts2000_port", 4533),
     )
     _print_startup_banner(
         radio=radio,
