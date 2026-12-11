@@ -1315,6 +1315,27 @@ class TestPtt:
             provider_generation=7, observer=supervisor.observe_ptt
         )
         await _route_ptt(radio, b"\x00")
+        # The rebind's OFF is accepted as globally newer truth (radio_tx
+        # flips), but it must not END the release: the OFF WRITE is still
+        # owed, and no reply may suppress it (MOR-5567 rule 2). Only the
+        # confirming readback after the written OFF may settle it.
+        assert supervisor.snapshot.radio_tx is tx.RadioTx.OFF
+        assert supervisor.snapshot.phase is tx.TxPhase.RELEASE_REQUIRED
+
+        # The owed OFF is still written, and the already-accepted OFF
+        # readback ends the release only after that write.
+        attempt = supervisor.snapshot.active_attempt
+        assert attempt is not None
+        off = supervisor.settle_attempt(
+            attempt.id, attempt.provider_generation, succeeded=False
+        ).effects[0]
+        assert off.kind is tx.ProviderAttemptKind.WRITE_OFF
+        read = supervisor.settle_attempt(
+            off.id, off.provider_generation, succeeded=True
+        ).effects[0]
+        supervisor.settle_attempt(
+            read.id, read.provider_generation, succeeded=True
+        )
         assert supervisor.snapshot.phase is tx.TxPhase.IDLE
 
     @pytest.mark.asyncio

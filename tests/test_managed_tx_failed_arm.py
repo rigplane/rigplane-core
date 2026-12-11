@@ -27,6 +27,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_state import ActuationOperation, ActuationResult
+from rigplane.runtime.managed_tx_submission import ManagedPttTracker
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import attach_managed_tx_composition
@@ -35,8 +36,13 @@ from test_icom7610_serial_radio import (
     _connect_driven,
     _disconnect_driven,
     _drive_task,
+    _elapse_until,
 )
-from test_managed_tx_production_fake_wire import _http_tx_command, _wait_for_settlement
+from test_managed_tx_production_fake_wire import (
+    _drain_managed_positive_queue,
+    _http_tx_command,
+    _wait_for_settlement,
+)
 from test_startup_state_gate import _TcpRigctldServer
 from tx_observation_fakes import ScriptedCatTransport
 
@@ -53,6 +59,11 @@ class ArmReadRadio:
 
     async def set_ptt(self, _on: bool) -> None:
         raise AssertionError("raw PTT bypass")
+
+    def abort_applicable(self, _operation) -> bool:
+        # A CW-less voice fake: like the rigctld client, no abort primitive
+        # exists, so the release lane must not dispatch one (MOR-4352).
+        return False
 
     async def read_transmit_state(self) -> TxStateReading:
         self.reads += 1
@@ -94,28 +105,82 @@ async def test_failed_arm_does_not_delay_key_or_release(
     tmp_path, virtual_clock, model, ingress, failure
 ):
     radio, composition, server, handler = await stack(tmp_path, model, failure)
+    drain = asyncio.create_task(_drain_managed_positive_queue(server))
+    tracker = ManagedPttTracker()
+
+    async def tx_command(command: str) -> None:
+        if ingress == "web":
+            operation = "transmit_on" if command == "T 1" else "force_off"
+            task = asyncio.ensure_future(_http_tx_command(server, operation))
+        elif command == "T 1":
+            submission, ready = tracker.begin_key(
+                composition.authority,
+                owner="cat",
+                on=True,
+                expires_at_monotonic=asyncio.get_running_loop().time() + 10.0,
+                connection_generation=radio,
+            )
+            task = asyncio.ensure_future(
+                handler.execute(
+                    parse_line(b"T 1"),
+                    session_id="cat",
+                    ptt_submission=submission,
+                    ptt_ready=ready,
+                )
+            )
+        else:
+            submission, _ready = tracker.begin_key(
+                composition.authority,
+                owner="cat",
+                on=False,
+                expires_at_monotonic=asyncio.get_running_loop().time() + 10.0,
+                connection_generation=None,
+            )
+            task = asyncio.ensure_future(
+                handler.execute(
+                    parse_line(b"T 0"),
+                    session_id="cat",
+                    ptt_submission=submission,
+                )
+            )
+        await _drive_task(
+            virtual_clock,
+            task,
+            total=10,
+            step=0.01,
+            description=f"managed TX {command} through the {ingress} ingress",
+        )
+        if ingress == "rigctld":
+            assert (await task).ok
+
+    async def settle(description: str) -> None:
+        task = asyncio.ensure_future(_wait_for_settlement(composition))
+        await _drive_task(
+            virtual_clock, task, total=5, step=0.01, description=description
+        )
+        await task
+
     try:
         await virtual_clock.elapse(5)
         assert radio.reads == 1
         assert radio.operations == []
         for _ in range(2):
-            if ingress == "web":
-                await _http_tx_command(server, "transmit_on")
-                on = ActuationOperation.TRANSMIT_ON
-            else:
-                assert (await handler.execute(parse_line(b"T 1"), session_id="cat")).ok
-                on = ActuationOperation.PTT_ON
-            await _wait_for_settlement(composition)
+            await tx_command("T 1")
+            on = (
+                ActuationOperation.TRANSMIT_ON
+                if ingress == "web"
+                else ActuationOperation.PTT_ON
+            )
+            await settle("the key to settle")
             assert radio.operations[-1] is on
-            if ingress == "web":
-                await _http_tx_command(server, "force_off")
-            else:
-                assert (await handler.execute(parse_line(b"T 0"), session_id="cat")).ok
-            await _wait_for_settlement(composition)
+            await tx_command("T 0")
+            await settle("the release to settle")
             assert radio.operations[-1] is ActuationOperation.FORCE_RECEIVE
         assert radio.operations == [on, ActuationOperation.FORCE_RECEIVE] * 2
         assert radio.reads == 1
     finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
         await composition.shutdown(asyncio.Event())
 
 
@@ -188,8 +253,10 @@ async def test_silent_daemon_read_timeout_cannot_lose_teardown_off(
     fake = _TcpRigctldServer(silent="t")
     await fake.start()
     radio = composition = None
+    drain = None
     try:
         radio, composition, server = await _daemon_stack(tmp_path, fake, model)
+        drain = asyncio.create_task(_drain_managed_positive_queue(server))
         assert fake.t_commands == 1
         assert fake.connections == 2
         assert radio._ptt_read_demoted
@@ -207,6 +274,9 @@ async def test_silent_daemon_read_timeout_cannot_lose_teardown_off(
         assert fake.tx_commands[-1] == "T 0"
         assert fake.t_commands == 1
     finally:
+        if drain is not None:
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
         if composition is not None:
             termination = asyncio.Event()
             termination.set()
@@ -220,8 +290,10 @@ async def test_polling_recovers_and_positive_tx_still_refuses(tmp_path):
     fake = _TcpRigctldServer(refuse="t")
     await fake.start()
     radio = composition = None
+    drain = None
     try:
         radio, composition, server = await _daemon_stack(tmp_path, fake, "IC-7300")
+        drain = asyncio.create_task(_drain_managed_positive_queue(server))
         generation = composition._active_provider.provider_generation
         assert composition.authority.radio_tx_refusal_nowait() is None
         fake.refuse = None
@@ -246,12 +318,42 @@ async def test_polling_recovers_and_positive_tx_still_refuses(tmp_path):
             command_queue=server.command_queue,
             command_service=server._http_command_service,
         )
-        assert not (await handler.execute(parse_line(b"T 1"), session_id="cat")).ok
+        tracker = ManagedPttTracker()
+        loop = asyncio.get_running_loop()
+        submission, ready = tracker.begin_key(
+            composition.authority,
+            owner="cat",
+            on=True,
+            expires_at_monotonic=loop.time() + 10.0,
+            connection_generation=radio,
+        )
+        response = await handler.execute(
+            parse_line(b"T 1"),
+            session_id="cat",
+            ptt_submission=submission,
+            ptt_ready=ready,
+        )
+        assert not response.ok
         assert "T 1" not in fake.tx_commands
-        assert (await handler.execute(parse_line(b"T 0"), session_id="cat")).ok
+        # A positive TX readback refuses the key, but the unkey still writes
+        # OFF (MOR-5567 rule 2): whatever Core believes, the OFF goes out.
+        submission, _ready = tracker.begin_key(
+            composition.authority,
+            owner="cat",
+            on=False,
+            expires_at_monotonic=loop.time() + 10.0,
+            connection_generation=None,
+        )
+        response = await handler.execute(
+            parse_line(b"T 0"), session_id="cat", ptt_submission=submission
+        )
+        assert response.ok
         await _wait_for_settlement(composition)
         assert fake.tx_commands[-1] == "T 0"
     finally:
+        if drain is not None:
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
         # The fake's release confirmation must observe RX after its OFF.
         fake._ANSWERS = {**fake._ANSWERS, "t": ("0",)}
         if composition is not None:
@@ -280,6 +382,25 @@ async def test_yaesu_recovered_tx_reaches_authority_through_polling(tmp_path):
         ),
     )
     _, composition, server, handler = await stack(tmp_path, radio=radio)
+    drain = asyncio.create_task(_drain_managed_positive_queue(server))
+    tracker = ManagedPttTracker()
+    loop = asyncio.get_running_loop()
+
+    async def execute(command: bytes):
+        submission, ready = tracker.begin_key(
+            composition.authority,
+            owner="cat",
+            on=command == b"T 1",
+            expires_at_monotonic=loop.time() + 10.0,
+            connection_generation=radio if command == b"T 1" else None,
+        )
+        return await handler.execute(
+            parse_line(command),
+            session_id="cat",
+            ptt_submission=submission,
+            ptt_ready=ready,
+        )
+
     try:
         assert composition.authority.radio_tx_refusal_nowait() is None
         generation = composition._active_provider.provider_generation
@@ -296,13 +417,17 @@ async def test_yaesu_recovered_tx_reaches_authority_through_polling(tmp_path):
         await poller._emit_medium_observations()
         assert composition._active_provider.provider_generation == generation
         assert composition.authority.radio_tx_refusal_nowait() is not None
-        assert not (await handler.execute(parse_line(b"T 1"), session_id="cat")).ok
+        assert not (await execute(b"T 1")).ok
         assert "!TX1;" not in wire.wire
+        # A positive TX readback refuses the key, but the unkey still writes
+        # OFF (MOR-5567 rule 2): whatever Core believes, the OFF goes out.
         wire.answer = "rx"
-        assert (await handler.execute(parse_line(b"T 0"), session_id="cat")).ok
+        assert (await execute(b"T 0")).ok
         await _wait_for_settlement(composition)
         assert "!TX0;" in wire.wire
     finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
         wire.answer = "rx"
         await composition.shutdown(asyncio.Event())
         await radio.disconnect()
@@ -366,6 +491,20 @@ async def silent_serial(request, monkeypatch, virtual_clock):
         device="/dev/fake", civ_link=link, _enumerate_serial_ports_fn=lambda: []
     )
     await _connect_driven(radio, virtual_clock, total=10)
+    # Serial connects arm only a mounted composition; the supervisor under
+    # test here is armed by ``CoreRadio._complete_connect`` on the legacy
+    # path, so drive that same entry point explicitly. The silent link fails
+    # the arm probe — the failed arm must still publish a ready provider
+    # with an UNKNOWN TX state (MOR-5567).
+    arm = asyncio.create_task(radio._arm_managed_tx())
+    await _drive_task(
+        virtual_clock,
+        arm,
+        total=10,
+        step=0.01,
+        description="the managed TX arm past a silent PTT probe",
+    )
+    await arm
     try:
         assert radio.tx_snapshot.provider_ready
         assert radio.tx_snapshot.radio_tx is RadioTx.UNKNOWN
@@ -421,8 +560,13 @@ async def test_serial_teardown_sends_off_even_when_core_observes_rx(
     link.queue_response(
         build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0x1C, sub=0, data=b"\x00")
     )
-    await virtual_clock.elapse(0)
-    assert radio.tx_snapshot.radio_tx is RadioTx.OFF
+    await _elapse_until(
+        virtual_clock,
+        lambda: radio.tx_snapshot.radio_tx is RadioTx.OFF,
+        total=5,
+        step=0.01,
+        description="the RX observation to land",
+    )
     stopping = asyncio.create_task(getattr(radio, teardown)())
     await _drive_task(
         virtual_clock,
@@ -446,25 +590,45 @@ async def test_delayed_pre_key_off_cannot_suppress_release(
     prekey = asyncio.create_task(radio.read_transmit_state())
     keyed = released = None
     try:
-        await virtual_clock.elapse(0)
-        assert link.read_written.is_set()
+        await _elapse_until(
+            virtual_clock,
+            link.read_written.is_set,
+            total=5,
+            step=0.01,
+            description="the pre-key read to reach the wire",
+        )
         link.finish_on.clear()
         owner = TxOwner(TxSource.SDK, "delayed")
         keyed = asyncio.create_task(runtime.request_on(owner))
-        await virtual_clock.elapse(0)
-        assert link.on_written.is_set()
+        await _elapse_until(
+            virtual_clock,
+            link.on_written.is_set,
+            total=5,
+            step=0.01,
+            description="the key write to reach the wire",
+        )
         released = asyncio.create_task(
             runtime.request_off(owner, radio.tx_snapshot.lease_id)
         )
-        await virtual_clock.elapse(0)
-        assert link.on_cancelled.is_set()
+        await _elapse_until(
+            virtual_clock,
+            link.on_cancelled.is_set,
+            total=5,
+            step=0.01,
+            description="the release to cancel the in-flight key write",
+        )
         link.queue_response(
             build_civ_frame(
                 CONTROLLER_ADDR, radio._radio_addr, 0x1C, sub=0, data=b"\x00"
             )
         )
-        await virtual_clock.elapse(0)
-        assert radio.tx_snapshot.radio_tx is RadioTx.OFF
+        await _elapse_until(
+            virtual_clock,
+            lambda: radio.tx_snapshot.radio_tx is RadioTx.OFF,
+            total=5,
+            step=0.01,
+            description="the delayed pre-key OFF reply to land",
+        )
         assert radio.tx_snapshot.lease_id is not None
         link.finish_on.set()
         await _drive_task(

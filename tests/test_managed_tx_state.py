@@ -138,14 +138,27 @@ def test_idempotent_on_preserves_tot_debt_pending_effect_and_diagnostics() -> No
         assert result.effects == ()
 
 
-@pytest.mark.parametrize("kind", ["rx", "ptt", "transmit"])
+@pytest.mark.parametrize("kind", ["ptt", "transmit"])
 def test_ptt_up_requires_the_current_ptt_owner(kind: str) -> None:
     transmit = reduce_managed_tx(ManagedTxState(), TransmitOn(7, "tx", 10, 190)).state
-    state = {"rx": ManagedTxState(), "ptt": keyed(), "transmit": transmit}[kind]
+    state = {"ptt": keyed(), "transmit": transmit}[kind]
     owner = "web-2" if kind == "ptt" else "web-1"
     result = reduce_managed_tx(state, PttUp(owner, 7, "off"))
     assert result.outcome is ManagedTxOutcome.REJECTED
     assert result.state == state
+
+
+def test_ptt_up_on_clean_rx_still_writes_off() -> None:
+    # MOR-5567 rule 2: an unkey writes OFF whatever Core believes — the rig
+    # may be keyed by someone this process does not track. The release debt
+    # is the ordinary one, so a rapid re-key is still admitted (MOR-5576).
+    result = reduce_managed_tx(ManagedTxState(), PttUp("web-1", 7, "off"))
+    assert result.outcome is ManagedTxOutcome.ACCEPTED
+    assert result.state.intent == ManagedTxIntent.rx()
+    assert result.state.release_plan is ReleasePlan.PTT_RELEASE
+    assert result.effects == (result.state.pending_effect,)
+    assert result.effects[0].operation is ActuationOperation.FORCE_RECEIVE
+    assert result.effects[0].token.effect_epoch == result.state.effect_epoch
 
 
 def test_matching_ptt_up_returns_rx_with_release_effect_and_debt() -> None:

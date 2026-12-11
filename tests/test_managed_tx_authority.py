@@ -1751,8 +1751,11 @@ async def test_provider_config_and_unreduced_mutations_signal_subscribers() -> N
         assert (await managed.set_tot_seconds(30)).timeout_seconds == 30
         assert len(changes) == 1, changes
         changes.clear()
-        assert await managed.ptt_up("nobody") is ManagedTxOutcome.REJECTED
-        assert changes == []
+        # An unkey nobody owns still writes OFF (MOR-5567 rule 2) — a real
+        # mutation, so subscribers fire for the admission and the settle.
+        assert await managed.ptt_up("nobody") is ManagedTxOutcome.ACCEPTED
+        assert len(changes) == 2
+        changes.clear()
 
         # The no-generation ptt_up replacement mutates outside _reduce_locked.
         assert await managed.ptt_down("owner-a") is ManagedTxOutcome.ACCEPTED

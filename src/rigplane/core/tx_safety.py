@@ -481,14 +481,16 @@ class TxSafetySupervisor:
                 TxOutcome.APPLIED,
                 (self._start(ProviderAttemptKind.READ_PTT, self._read_timeout, now),),
             )
-        if (
-            self._observation
-            and self._observation.value is RadioTx.OFF
-            and self._release.boundary.accepts(self._observation)
-        ):
-            self._clear_managed()
-            return self._result(TxOutcome.APPLIED)
-        if not self._release.boundary.accepts(self._observation):
+        if self._release.boundary.accepts(self._observation):
+            if self._observation is not None and self._observation.value is RadioTx.OFF:
+                self._clear_managed()
+                return self._result(TxOutcome.APPLIED)
+            # A positive TX readback newer than the OFF write: the rig still
+            # reads keyed, so the OFF is owed again (MOR-5567 rule 1).
+        elif not succeeded:
+            # The confirming read failed outright. The OFF is already on the
+            # wire, and an unknown readback never holds a release owed — the
+            # stale observation goes with it.
             self._observation = None
             self._clear_managed()
             return self._result(TxOutcome.APPLIED)

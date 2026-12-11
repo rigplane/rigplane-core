@@ -634,9 +634,10 @@ class TestPin7ForceUnkeyIsUngated:
     the states the ordinary release refuses.
 
     "Ungated" is scoped: no ownership match, no lease requirement, no fresh
-    PTT read first (MOR-1182). The reason whitelist and the never-preempt-a-
-    live-lease rule are *not* skipped, and are pinned alongside so a mutation
-    that removes them cannot hide behind this pin's name.
+    PTT read first (MOR-1182). The reason whitelist is *not* skipped, and a
+    live lease is released through the ordinary lane (its OFF is written),
+    never refused or silently preempted; both are pinned alongside so a
+    mutation that removes them cannot hide behind this pin's name.
     """
 
     @staticmethod
@@ -695,8 +696,11 @@ class TestPin7ForceUnkeyIsUngated:
         assert len(forced.effects) == 1
 
     def test_the_gates_it_does_keep(self) -> None:
-        """Ungated on ownership, not on everything: the reason whitelist and
-        the never-preempt-a-live-lease rule stand."""
+        """Ungated on ownership, not on everything: the reason whitelist
+        stands, and a live lease is released (its OFF written), never
+        silently preempted (MOR-5567 rule 1: the key below was never
+        confirmed by a positive TX readback, so the state is unknown and
+        unknown never blocks)."""
         supervisor, now = self._supervisor()
         owner = TxOwner(TxSource.WEBSOCKET, "web-1")
         supervisor.replace_provider(1, ready=True)
@@ -710,7 +714,7 @@ class TestPin7ForceUnkeyIsUngated:
             supervisor.force_unkey(
                 owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
             ).outcome
-            is TxOutcome.BUSY
+            is TxOutcome.ACCEPTED
         )
 
     async def test_the_privileged_facade_hardcodes_the_operator_reason(self) -> None:

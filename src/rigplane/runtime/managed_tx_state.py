@@ -429,20 +429,37 @@ def reduce_managed_tx(
         )
 
     if isinstance(event, PttUp):
-        if state.intent != ManagedTxIntent.ptt(event.owner_token):
-            return ManagedTxTransition(state, ManagedTxOutcome.REJECTED)
-        effect = ManagedTxEffect(
-            ActuationOperation.FORCE_RECEIVE,
-            _token(state, event.provider_generation, event.attempt_id),
-        )
-        next_state = replace(
-            state,
-            intent=ManagedTxIntent.rx(),
-            tx_started_at_monotonic=None,
-            tot_deadline_monotonic=None,
-            pending_effect=effect,
-        )
-        return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
+        if state.intent == ManagedTxIntent.ptt(event.owner_token):
+            effect = ManagedTxEffect(
+                ActuationOperation.FORCE_RECEIVE,
+                _token(state, event.provider_generation, event.attempt_id),
+            )
+            next_state = replace(
+                state,
+                intent=ManagedTxIntent.rx(),
+                tx_started_at_monotonic=None,
+                tot_deadline_monotonic=None,
+                pending_effect=effect,
+            )
+            return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
+        if state.intent.kind is ManagedTxIntentKind.RX:
+            # MOR-5567 rule 2: an unkey writes OFF whatever Core believes —
+            # the rig may be keyed by someone this process does not track.
+            effect = ManagedTxEffect(
+                ActuationOperation.FORCE_RECEIVE,
+                _token(state, event.provider_generation, event.attempt_id),
+            )
+            next_state = replace(
+                state,
+                release_plan=(
+                    state.release_plan
+                    if state.release_plan is not None
+                    else ReleasePlan.PTT_RELEASE
+                ),
+                pending_effect=effect,
+            )
+            return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
+        return ManagedTxTransition(state, ManagedTxOutcome.REJECTED)
 
     if isinstance(event, RetryForceReceive):
         if (
