@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ _PoisonGeneration: TypeAlias = Callable[[int], Awaitable[None]]
 _ON_OPERATIONS = frozenset({ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON})
 _ON_SLOT = "on"
 _FORCE_SLOT = "force_receive"
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -101,7 +104,12 @@ class ManagedTxEffectLane:
         self._claims: dict[_ClaimKey, _Claim] = {}
         self._slots: dict[_Slot, tuple[EffectToken, _Operation]] = {}
         self._scope = (-1, -1)
-        self._latest_on_epoch = 0
+        # Newest key epoch that completed its lane turn (MOR-5576): a
+        # newer key on the wire retires older releases' re-sends
+        # (retransmits, duplicates) so a late OFF can never land after
+        # the new ON. It never blocks an older release that has not
+        # settled yet — the claim alone makes nothing stale.
+        self._settled_on_epoch = 0
         self._release_token: EffectToken | None = None
         self._isolation: tuple[int, asyncio.Task[None], bool] | None = None
         self._displaced: dict[asyncio.Task[None], _Claim] = {}
@@ -182,7 +190,7 @@ class ManagedTxEffectLane:
                 return None
             if (
                 operation is ActuationOperation.FORCE_RECEIVE
-                and token.effect_epoch < self._latest_on_epoch
+                and token.effect_epoch < self._settled_on_epoch
             ):
                 return None
             scope = (token.provider_generation, token.effect_epoch)
@@ -214,8 +222,6 @@ class ManagedTxEffectLane:
                 ):
                     return None
                 self._slots[slot] = (token, operation)
-            if operation in _ON_OPERATIONS:
-                self._latest_on_epoch = max(self._latest_on_epoch, token.effect_epoch)
             loop = asyncio.get_running_loop()
             claim = _Claim(token, operation, deadline, loop.create_future(), is_current)
             self._claims[(token, operation)] = claim
@@ -309,12 +315,23 @@ class ManagedTxEffectLane:
                 )
             )
             provider = claim.provider
+        dispatched_at = self._clock()
         done, _ = await asyncio.wait(
-            (provider,), timeout=max(0.0, claim.deadline - self._clock())
+            (provider,), timeout=max(0.0, claim.deadline - dispatched_at)
         )
         if not done:
             provider.cancel()
             provider.add_done_callback(self._harvest)
+            if claim.operation is ActuationOperation.FORCE_RECEIVE:
+                # A release can expire while still queued behind a stalled
+                # exchange, and a newer key then supersedes it (MOR-5576).
+                logger.info(
+                    "managed TX release attempt %s: transport %s stalled for "
+                    "%.1f s; the release may not have reached the radio",
+                    claim.token.attempt_id,
+                    type(self._actuator).__name__,
+                    self._clock() - dispatched_at,
+                )
             return _Outcome(ActuationResult.UNCERTAIN, "attempt deadline expired", True)
         try:
             result = provider.result()
@@ -334,10 +351,17 @@ class ManagedTxEffectLane:
         )
 
     def _is_current(self, claim: _Claim) -> bool:
+        # MOR-5576: a newer key being claimed never makes an older
+        # release stale — the release keeps its wire turn (the transport
+        # queue orders FORCE_RECEIVE before the key), and its late
+        # settlement lands stale against the new over by token mismatch
+        # in the reducer. Once a newer key completed its lane turn, an
+        # older release's re-send (retransmit, duplicate settle) retires
+        # instead of reaching the wire behind the new ON.
         if claim.operation is ActuationOperation.FORCE_RECEIVE:
-            return claim.token.effect_epoch >= self._latest_on_epoch and (
-                claim.is_current is None or claim.is_current()
-            )
+            if claim.token.effect_epoch < self._settled_on_epoch:
+                return False
+            return claim.is_current is None or claim.is_current()
         return (
             self._claims.get((claim.token, claim.operation)) is claim
             and not claim.result.done()
@@ -353,6 +377,10 @@ class ManagedTxEffectLane:
             if claim.result.done():
                 return
             self._claims.pop((claim.token, claim.operation), None)
+            if claim.operation in _ON_OPERATIONS:
+                self._settled_on_epoch = max(
+                    self._settled_on_epoch, claim.token.effect_epoch
+                )
             if poison:
                 isolation = self._isolate_locked(claim)
         if isolation is not None:

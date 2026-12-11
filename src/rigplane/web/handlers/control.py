@@ -71,7 +71,6 @@ from ...runtime.managed_tx_state import (
     ManagedTxOutcome,
     ManagedTxRefusalReason,
     submission_refusal_reason,
-    submission_refused_for_release_debt,
 )
 from ..protocol import (  # noqa: TID251
     decode_json,
@@ -326,25 +325,6 @@ def _queue_refused_for_ptt_holder(
         and not pending.cancelled()
         and pending.exception() is None
         and _ptt_refusal_names_holder(pending.result(), owner)
-    )
-
-
-def _queue_refused_for_release_debt(
-    exc: BaseException, pending: asyncio.Task[Any] | None
-) -> bool:
-    """Bind the releasing wording to the queue's admission-rejection path only."""
-    if (
-        not isinstance(exc, CommandError)
-        or isinstance(exc, CommandRejectedError)
-        or str(exc) != POSITIVE_TX_ADMISSION_REJECTED
-    ):
-        return False
-    return (
-        pending is not None
-        and pending.done()
-        and not pending.cancelled()
-        and pending.exception() is None
-        and submission_refused_for_release_debt(pending.result())
     )
 
 
@@ -2092,10 +2072,6 @@ class ControlHandler:
                 raise _ManagedPttRefused(
                     _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                 ) from exc
-            if _queue_refused_for_release_debt(exc, pending):
-                raise _ManagedPttRefused(
-                    _PTT_RELEASING, ManagedTxRefusalReason.RELEASE_IN_PROGRESS
-                ) from exc
             reason = (
                 ManagedTxRefusalReason.OTHER
                 if isinstance(exc, CommandError)
@@ -2110,6 +2086,8 @@ class ControlHandler:
                 and pending.exception() is None
             ):
                 reason = submission_refusal_reason(pending.result(), self._tx_owner)
+                if reason is ManagedTxRefusalReason.RELEASE_IN_PROGRESS:
+                    raise _ManagedPttRefused(_PTT_RELEASING, reason) from exc
             raise _ManagedPttRefused(
                 "managed transmit authority unavailable", reason
             ) from exc
@@ -2117,10 +2095,6 @@ class ControlHandler:
             if _ptt_refusal_names_holder(submission, self._tx_owner):
                 raise _ManagedPttRefused(
                     _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
-                )
-            if submission_refused_for_release_debt(submission):
-                raise _ManagedPttRefused(
-                    _PTT_RELEASING, ManagedTxRefusalReason.RELEASE_IN_PROGRESS
                 )
             raise _ManagedPttRefused(
                 "managed PTT admission rejected",

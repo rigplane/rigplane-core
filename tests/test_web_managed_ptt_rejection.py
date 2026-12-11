@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -43,7 +45,10 @@ from rigplane.web.server import WebConfig, WebServer
 _HOLDER_CONFLICT = "another client is transmitting"
 _UNAVAILABLE = "managed transmit authority unavailable"
 _ADMISSION_REJECTED = "managed PTT admission rejected"
-_RELEASING = "the previous transmission is still being released"
+
+WIRE = json.loads(
+    (Path(__file__).parent / "fixtures/managed-tx-refusal-wire.json").read_text()
+)
 
 
 class _LoopClock:
@@ -522,30 +527,43 @@ async def test_key_down_is_admitted_once_the_previous_release_settles() -> None:
 
 
 @pytest.mark.parametrize("queued", (False, True), ids=("direct", "queued"))
-async def test_ptt_refusal_reports_release_debt_without_waiting(queued: bool) -> None:
+async def test_rekey_is_admitted_while_the_release_is_still_pending(
+    queued: bool,
+) -> None:
+    """MOR-5576: a quick re-key is admitted while the release is pending.
+
+    The owed release is still sent first (FORCE_RECEIVE precedes the new
+    PTT_ON in the lane), and the new key holds its own release debt.
+    """
     stack = _QueueStack()
     gate: asyncio.Event | None = None
     release: ManagedTxSubmission | None = None
     try:
         await _key(stack, stack.handler("a"))
+        assert await asyncio.wait_for(stack.lane.started.get(), 5.0)
         gate = stack.lane.block_next()
         release = await stack.authority.submit_ptt(False, "websocket-a")
+        old = await asyncio.wait_for(stack.lane.started.get(), 5.0)
+        assert old.operation is ActuationOperation.FORCE_RECEIVE
         state = (await stack.authority.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert state.release_required
         handler = stack.handler("b") if queued else _direct_handler(stack, "b")
-        with pytest.raises(CommandRejectedError, match=_RELEASING):
-            await asyncio.wait_for(
-                _run_ptt_on(stack, handler)
-                if queued
-                else handler._enqueue_command("ptt_on", {}),
-                timeout=1.0,
-            )
-        assert not gate.is_set()
-        assert all(
-            effect.operation is not ActuationOperation.PTT_ON
-            for effect in stack.lane.effects[1:]
+        keyed = await asyncio.wait_for(
+            _run_ptt_on(stack, handler)
+            if queued
+            else handler._enqueue_command("ptt_on", {}),
+            timeout=5.0,
         )
+        assert keyed == {}
+        assert not gate.is_set()
+        assert stack.authority.tx_holder_nowait() == "websocket-b"
+        assert (await stack.authority.snapshot()).state.release_required
+        assert [effect.operation for effect in stack.lane.effects] == [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+            ActuationOperation.PTT_ON,
+        ]
     finally:
         if gate is not None:
             gate.set()
@@ -559,19 +577,21 @@ async def test_ptt_refusal_reports_release_debt_without_waiting(queued: bool) ->
     ((True, False), (True, True), (False, False)),
     ids=("debt", "shared_admission_rejection", "real_error"),
 )
-async def test_poller_logs_only_release_debt_without_traceback(
+async def test_poller_admits_a_key_while_release_debt_is_pending(
     release_debt: bool,
     shared_rejection: bool,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """MOR-5576: a key queued while the release is pending is admitted.
+
+    The debt case now succeeds, so the poller logs no refusal line at
+    all; any other failure still logs one line with a traceback.
+    """
     if shared_rejection:
         rejection = "test admission rejection"
         monkeypatch.setattr(
             "rigplane.runtime._poller_types.POSITIVE_TX_ADMISSION_REJECTED", rejection
-        )
-        monkeypatch.setattr(
-            "rigplane.web.radio_poller.POSITIVE_TX_ADMISSION_REJECTED", rejection
         )
     stack = _QueueStack()
     gate: asyncio.Event | None = None
@@ -607,19 +627,23 @@ async def test_poller_logs_only_release_debt_without_traceback(
         await _wait_barrier(stack.enqueued)
         caplog.set_level("INFO", logger="rigplane.web.radio_poller")
         runner = asyncio.create_task(stack.poller._run())
-        with pytest.raises(CommandRejectedError):
-            await request
+        if release_debt:
+            assert await request == {}
+        else:
+            with pytest.raises(CommandRejectedError):
+                await request
         await _wait_barrier(queried)
         records = [
             record
             for record in caplog.records
             if record.name == "rigplane.web.radio_poller" and "cmd " in record.message
         ]
-        assert len(records) == 1
-        assert bool(records[0].exc_info) is not release_debt
         if release_debt:
-            assert _RELEASING in records[0].getMessage()
-        else:
+            assert records == []
+            return
+        assert len(records) == 1
+        assert records[0].exc_info is not None
+        if not shared_rejection:
             assert "unexpected executor failure" in caplog.text
     finally:
         if runner is not None:
@@ -651,10 +675,14 @@ async def _ws_command(
     return envelope
 
 
-async def test_ws_key_down_during_an_unconfirmed_release_says_it_is_releasing(
+async def test_ws_rekey_during_an_unconfirmed_release_is_admitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """MOR-3810: the releasing refusal reaches the client's envelope."""
+    """MOR-5576: the re-key reaches the client's envelope as admitted.
+
+    The owed release is still sent first (FORCE_RECEIVE precedes the new
+    PTT_ON in the lane) and settles without touching the new over.
+    """
     stack = _QueueStack()
     releases: list[ManagedTxSubmission] = []
     submit_ptt = stack.authority.submit_ptt
@@ -672,30 +700,85 @@ async def test_ws_key_down_during_an_unconfirmed_release_says_it_is_releasing(
         assert (await _ws_command(stack, holder, holder_ws, "1", "ptt_on"))["ok"]
         gate = stack.lane.block_next()
         assert (await _ws_command(stack, holder, holder_ws, "2", "ptt_off"))["ok"]
+        assert await asyncio.wait_for(stack.lane.started.get(), 5.0)
+        old = await asyncio.wait_for(stack.lane.started.get(), 5.0)
+        assert old.operation is ActuationOperation.FORCE_RECEIVE
         assert (await stack.authority.snapshot()).state.release_required
 
         ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
-        refused = await _ws_command(stack, stack.handler("b", ws=ws), ws, "3", "ptt_on")
-        assert refused["ok"] is False
-        assert _RELEASING in refused["message"]
-        keyed = [ActuationOperation.PTT_ON, ActuationOperation.FORCE_RECEIVE]
+        admitted = await _ws_command(
+            stack, stack.handler("b", ws=ws), ws, "3", "ptt_on"
+        )
+        assert admitted["ok"] is True
+        assert not gate.is_set()
+        keyed = [
+            ActuationOperation.PTT_ON,
+            ActuationOperation.FORCE_RECEIVE,
+            ActuationOperation.PTT_ON,
+        ]
         assert [effect.operation for effect in stack.lane.effects] == keyed
 
         gate.set()
         await releases[0].wait_settlement()
-        assert (await stack.authority.snapshot()).state.release_required is False
-        admitted = await _ws_command(
-            stack, stack.handler("b", ws=ws), ws, "4", "ptt_on"
+        state = (await stack.authority.snapshot()).state
+        assert state.intent == ManagedTxIntent.ptt("websocket-b")
+        assert state.release_required is True
+        released = await _ws_command(
+            stack, stack.handler("b", ws=ws), ws, "4", "ptt_off"
         )
-        assert admitted["ok"] is True
-        assert [effect.operation for effect in stack.lane.effects] == [
-            *keyed,
-            ActuationOperation.PTT_ON,
-        ]
+        assert released["ok"] is True
+        assert (await stack.authority.snapshot()).state.release_required is False
         stack.radio.set_ptt.assert_not_awaited()
     finally:
         if gate is not None:
             gate.set()
         for release in releases:
             await release.wait_settlement()
+        await _release(stack.authority)
+
+
+async def test_ws_key_down_during_force_release_debt_says_it_is_releasing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MOR-5576: startup/link-loss debt keeps the release-specific refusal.
+
+    Only an ordinary release admits a rapid re-key; a FORCE_RELEASE
+    debt still refuses with release_in_progress, and the queued
+    WebSocket path keeps the release-specific message instead of the
+    generic authority-unavailable one. The full envelope is pinned
+    against the shared wire fixture through the live queue.
+    """
+    from rigplane.diagnostics._logging import _DIAGNOSTIC_FORMATTER
+
+    stack = _QueueStack()
+    gate: asyncio.Event | None = None
+    unkey: ManagedTxSubmission | None = None
+    try:
+        gate = stack.lane.block_next()
+        unkey = await stack.authority.submit_force_off()
+        state = (await stack.authority.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.RX
+        assert state.release_plan is ReleasePlan.FORCE_RELEASE
+        ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+        refused = await _ws_command(
+            stack, stack.handler("b", ws=ws), ws, "refusal-1", "ptt_on"
+        )
+        assert refused == WIRE["wsReleasing"]
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "rigplane.web.handlers.control"
+            and record.getMessage().startswith("control: command 'ptt_on' failed:")
+        ]
+        assert len(records) == 1
+        line = _DIAGNOSTIC_FORMATTER.format(records[0])
+        assert line.endswith(
+            f"control: command 'ptt_on' failed: {refused['message']}"
+            f" code={refused['code']}"
+        )
+    finally:
+        if gate is not None:
+            gate.set()
+        if unkey is not None:
+            await unkey.wait_settlement()
         await _release(stack.authority)
