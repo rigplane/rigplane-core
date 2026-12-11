@@ -488,6 +488,7 @@ class _RigctldCommandExecutor:
                 provider_generation=self.handler._provider_generation_capture(),
             )
         except ManagedKeyRefused as exc:
+            logger.warning("rigctld: %s", exc)
             raise _RigctldCommandFailure(HamlibError.ERJCTED) from exc
         except ManagedKeySetupError as exc:
             raise _RigctldCommandFailure(HamlibError.EINTERNAL) from exc
@@ -2403,7 +2404,7 @@ class RigctldHandler:
             # The arm-failure reason (MOR-5567) names *why* the rig is not
             # keyable; the bare outcome never did. The wire answer is the
             # fixed RPRT error either way — hamlib carries no reason string.
-            reason = getattr(managed.supervisor, "arm_failure_reason", None)
+            reason = transition.arm_failure_reason
             logger.warning(
                 "rigctld: managed TX rejected PTT ON: %s",
                 transition.outcome if reason is None else reason,

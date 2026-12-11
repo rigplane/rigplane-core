@@ -118,6 +118,13 @@ class ManagedTxProjection:
     configured_tot_seconds: float | None
     remaining_tot_seconds: float | None
     provider_generation: int | None
+    arm_failure_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedTxArmResult:
+    provider_generation: int | None
+    failure_reason: str | None = None
 
 
 _SubmissionCompletion = asyncio.Task[
@@ -214,6 +221,7 @@ class ManagedTxAuthority:
         attempt_timeout_seconds: float = ATTEMPT_TIMEOUT_S,
         retry_delay_seconds: float = RETRY_DELAY_S,
         radio_tx: RadioTxProbe | None = None,
+        arm_provider: Callable[[], Awaitable[ManagedTxArmResult]] | None = None,
     ) -> None:
         if not 0 < attempt_timeout_seconds < float("inf") or not 0 < (
             retry_delay_seconds
@@ -273,6 +281,8 @@ class ManagedTxAuthority:
         # Core's own TX last ended. A TX the radio reports after that refuses
         # every TX start; it never blocks force_off.
         self._radio_tx = radio_tx
+        self._arm_provider = arm_provider
+        self._arm_failure_reason: str | None = None
         self._idle_since = float("-inf")
         self._scheduler_task = asyncio.create_task(self._scheduler())
 
@@ -446,6 +456,24 @@ class ManagedTxAuthority:
                     await asyncio.wait((started,))
                 if ready is not None:
                     await asyncio.wait((ready,))
+                expected_generation = generation
+                if self._arm_provider is not None:
+                    arm = await self._arm_provider()
+                    if (
+                        arm.failure_reason is not None
+                        or arm.provider_generation is None
+                        or (
+                            generation is not None
+                            and arm.provider_generation != generation
+                        )
+                    ):
+                        return ManagedTxTransition(
+                            self._state,
+                            ManagedTxOutcome.REJECTED,
+                            reason=ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
+                            arm_failure_reason=arm.failure_reason,
+                        ), None
+                    expected_generation = arm.provider_generation
                 # The admission lock is taken BEFORE ``self._lock`` so an
                 # admitted frame's push and this keying transition can never
                 # interleave.
@@ -459,7 +487,7 @@ class ManagedTxAuthority:
                                 controller_ticket
                             )
                         if not (
-                            self._provider_generation == generation
+                            self._provider_generation == expected_generation
                             and self._abort_fence.is_current(token)
                             and self._abort_fence.remove(token)
                         ):
@@ -1058,7 +1086,12 @@ class ManagedTxAuthority:
             self._config_store.config.timeout_seconds,
             remaining,
             self._provider_generation,
+            self._arm_failure_reason,
         )
+
+    def note_arm_failure(self, reason: str | None) -> None:
+        self._arm_failure_reason = reason
+        self._notify_changed_locked()
 
     def start_provider_unavailable(self) -> asyncio.Task[None]:
         """Invalidate provider authority before returning and own cleanup."""

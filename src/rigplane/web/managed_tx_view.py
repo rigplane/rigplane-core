@@ -73,7 +73,7 @@ def build_managed_tx_view(
             "status": "available",
             "intent": _intent_view(state.intent),
             "releaseRequired": state.release_required,
-            "lastError": state.last_error,
+            "lastError": state.last_error or projection.arm_failure_reason,
             "notice": state.notice,
             "txReadback": tx_readback,
             "lastActuation": (

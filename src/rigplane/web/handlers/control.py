@@ -2085,7 +2085,15 @@ class ControlHandler:
                 and not pending.cancelled()
                 and pending.exception() is None
             ):
-                reason = submission_refusal_reason(pending.result(), self._tx_owner)
+                refused = pending.result()
+                reason = submission_refusal_reason(refused, self._tx_owner)
+                if (
+                    isinstance(refused, ManagedTxSubmission)
+                    and refused.transition.arm_failure_reason
+                ):
+                    raise _ManagedPttRefused(
+                        refused.transition.arm_failure_reason, reason
+                    ) from exc
                 if reason is ManagedTxRefusalReason.RELEASE_IN_PROGRESS:
                     raise _ManagedPttRefused(_PTT_RELEASING, reason) from exc
             raise _ManagedPttRefused(
@@ -2096,8 +2104,13 @@ class ControlHandler:
                 raise _ManagedPttRefused(
                     _PTT_HOLDER_CONFLICT, ManagedTxRefusalReason.TX_HELD_BY_OTHER
                 )
+            detail = (
+                submission.transition.arm_failure_reason
+                if isinstance(submission, ManagedTxSubmission)
+                else None
+            )
             raise _ManagedPttRefused(
-                "managed PTT admission rejected",
+                detail or "managed PTT admission rejected",
                 submission_refusal_reason(submission, self._tx_owner),
             )
         server, radio = self._server, self._radio

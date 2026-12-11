@@ -249,6 +249,7 @@ class ManagedTxTransition:
     outcome: ManagedTxOutcome
     effects: tuple[ManagedTxEffect, ...] = ()
     reason: ManagedTxRefusalReason | None = None
+    arm_failure_reason: str | None = None
 
 
 def submission_refusal_reason(

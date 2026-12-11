@@ -641,9 +641,13 @@ async def test_yaesu_silent_ptt_read_leaves_the_rig_untouched(
     assert await _authority_is_clean(composition)
     composition.validate_state_store(store)
     messages = _startup_unkey_records(caplog)
-    assert len(messages) == 1
-    assert "PTT unreadable at connect (timeout)" in messages[0]
-    assert caplog.records[-1].levelno == logging.INFO
+    assert messages == []
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "managed TX arming failed" in errors[0].getMessage()
+    assert "request_fresh_ptt" in errors[0].getMessage()
+    assert "FTX-1" in errors[0].getMessage()
+    assert errors[0].exc_info is None
     assert await _shutdown_terminated(composition) is ShutdownResult.TERMINATED
 
 

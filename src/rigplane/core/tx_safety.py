@@ -158,6 +158,7 @@ class TxSafetySnapshot:
     # field must never advertise one (MOR-1191).
     watchdog_enabled: bool
     external_conflict: bool
+    arm_failure_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +166,7 @@ class TxTransition:
     outcome: TxOutcome
     snapshot: TxSafetySnapshot
     effects: tuple[TxEffect, ...] = ()
+    arm_failure_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

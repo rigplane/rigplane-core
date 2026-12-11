@@ -1408,7 +1408,10 @@ async def test_a_key_arms_on_demand_after_a_connect_time_probe_failure(
         radio = await _connected(answers_probe=False, model=model)
         runtime = radio._managed_tx_runtime
         assert runtime is not None
-        assert runtime.arm_failure_reason == "the radio did not answer the PTT probe"
+        assert (
+            runtime.tx_snapshot.arm_failure_reason
+            == "the radio did not answer the PTT probe"
+        )
         radio.answers_probe = True
 
         api = ManagedTxApi.bind(radio, _OWNER)
@@ -1421,7 +1424,7 @@ async def test_a_key_arms_on_demand_after_a_connect_time_probe_failure(
     assert len(radio.probes) == 2  # connect's probe, then the on-demand one
     # The arm ran against the same runtime the facade already held.
     assert radio._managed_tx_runtime is runtime
-    assert runtime.arm_failure_reason is None  # cleared by the successful arm
+    assert runtime.tx_snapshot.arm_failure_reason is None
     # Exactly one error record: connect's failure, carrying step and model.
     failures = _arm_failures(caplog)
     assert len(failures) == 1
@@ -1450,7 +1453,8 @@ async def test_a_key_whose_on_demand_arm_fails_is_refused_with_the_reason(
     assert len(radio.probes) == 2  # the press retried the arm exactly once
     runtime = radio._managed_tx_runtime
     assert runtime is not None
-    assert runtime.arm_failure_reason == "the radio did not answer the PTT probe"
+    assert transition.arm_failure_reason == "the radio did not answer the PTT probe"
+    assert runtime.tx_snapshot.arm_failure_reason == transition.arm_failure_reason
     failures = _arm_failures(caplog)
     assert len(failures) == 2  # connect's attempt and the press's, one each
     for record in failures:
@@ -1511,7 +1515,7 @@ async def test_an_arm_that_raced_disconnect_is_not_reported(
     assert _arm_failures(caplog) == []
     # The reason connect's own failure left is legitimate and stays; the
     # raced arm neither adds a record nor touches it.
-    assert runtime.arm_failure_reason == (
+    assert runtime.tx_snapshot.arm_failure_reason == (
         None if answers_probe else "the radio did not answer the PTT probe"
     )
 
@@ -1566,3 +1570,62 @@ async def test_queued_rearm_does_not_recreate_runtime_after_disconnect() -> None
 
     assert radio._managed_tx_runtime is None
     assert len(radio.probes) == 1
+
+
+@pytest.mark.parametrize("model", ("IC-7610", "IC-7300", "FTX-1"))
+@pytest.mark.parametrize("release", (False, True), ids=("two-presses", "release"))
+async def test_presses_wait_for_the_seed_and_release_cancels_them(
+    model: str, release: bool
+) -> None:
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowSeed(_Provider):
+        async def _request_authoritative_ptt_read(
+            self, *, provider_generation: int, observer: _Observer
+        ) -> None:
+            entered.set()
+            await finish.wait()
+            await super()._request_authoritative_ptt_read(
+                provider_generation=provider_generation, observer=observer
+            )
+
+    provider = SlowSeed([])
+    radio = _AssembledRadio(provider, model=model)
+    _LIVE.append(radio)
+    connect = asyncio.create_task(radio.connect())
+    await entered.wait()
+    api = ManagedTxApi.bind(radio, _OWNER)
+    assert api is not None
+    runtime = radio._managed_tx_runtime
+    assert runtime is not None
+    started: asyncio.Queue[None] = asyncio.Queue()
+
+    async def press():
+        started.put_nowait(None)
+        return await api.set_ptt(True)
+
+    presses = [asyncio.create_task(press()) for _ in range(1 if release else 2)]
+    try:
+        for _ in presses:
+            await started.get()
+        assert not any(task.done() for task in presses)
+        assert "ptt(on)" not in provider.log
+        if release:
+            await api.set_ptt(False)
+        finish.set()
+        await connect
+        results = await asyncio.gather(*presses, return_exceptions=True)
+        if release:
+            assert all(isinstance(result, asyncio.CancelledError) for result in results)
+            assert "ptt(on)" not in provider.log
+        else:
+            assert {result.outcome for result in results} == {  # type: ignore[union-attr]
+                TxOutcome.ACCEPTED,
+                TxOutcome.IDEMPOTENT,
+            }
+            assert provider.log.count("ptt(on)") == 1
+            await api.set_ptt(False)
+        assert len(radio.probes) == 1
+    finally:
+        finish.set()
+        await asyncio.gather(connect, *presses, return_exceptions=True)

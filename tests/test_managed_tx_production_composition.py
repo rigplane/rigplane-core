@@ -1,8 +1,10 @@
 import ast
 import asyncio
 import dataclasses
+import logging
 from collections.abc import Callable
 from pathlib import Path
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -20,6 +22,7 @@ from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.core.tx_observation import (
     OBSERVED_PTT_PATH,
     ObservedPtt,
+    TxStateReading,
     project_observed_ptt,
 )
 from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource
@@ -27,6 +30,7 @@ from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.profiles import CwTextSendCancelledError
 from rigplane.rig_loader import load_rig
 from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
+from rigplane.testing.timing import await_until
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxActuator
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -49,6 +53,7 @@ from rigplane.web.web_startup import (
 )
 from rigplane.profiles import resolve_radio_profile
 from rigplane.web.radio_poller import RadioPoller
+from rigplane.web.managed_tx_view import build_managed_tx_view
 from test_managed_tx_authority import FakeClock, authority
 
 
@@ -67,6 +72,301 @@ class RecordingActuator:
             return ActuationResult.REJECTED
         self.operations.append(operation)
         return ActuationResult.ACCEPTED
+
+
+class ArmingActuator(RecordingActuator):
+    def __init__(self, model: str) -> None:
+        super().__init__()
+        self.profile = resolve_radio_profile(model=model)
+        self.model = self.profile.model
+        self.capabilities = set(self.profile.capabilities)
+        self.fail_read = False
+        self.reads = 0
+        self.read_started = asyncio.Event()
+        self.read_gate: asyncio.Event | None = None
+
+    async def read_transmit_state(self) -> TxStateReading:
+        self.reads += 1
+        self.read_started.set()
+        if self.read_gate is not None:
+            await self.read_gate.wait()
+        if self.fail_read:
+            raise OSError("/Users/operator/private/radio-device")
+        return TxStateReading(value=False, verified_readback=True)
+
+
+def arm_errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and "managed TX arming failed" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("model", ("IC-7610", "IC-7300", "FTX-1"))
+@pytest.mark.parametrize("retry_fails", (False, True))
+async def test_production_arm_retry_has_typed_reason_and_one_sanitized_record(
+    tmp_path, caplog: pytest.LogCaptureFixture, model: str, retry_fails: bool
+) -> None:
+    actuator = ArmingActuator(model)
+    actuator.fail_read = True
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
+    store = StateStore()
+    store.begin_provider_generation()
+    try:
+        await composition.bind_state_store(store)
+        await composition.transport_ready(actuator)
+        failed_snapshot = await composition.authority.snapshot()
+        reason = "the radio did not report its PTT state"
+        assert failed_snapshot.arm_failure_reason == reason
+        view = build_managed_tx_view(
+            failed_snapshot, ObservedPtt.UNKNOWN, sampled_at=datetime.now(UTC)
+        )
+        assert view["managedTransmit"]["lastError"] == reason
+        actuator.fail_read = retry_fails
+        receipt = await composition.authority.submit_ptt(True, "operator")
+        await receipt.wait_settlement()
+        assert receipt.outcome is (
+            ManagedTxOutcome.REJECTED if retry_fails else ManagedTxOutcome.ACCEPTED
+        )
+        assert receipt.transition.arm_failure_reason == (
+            reason if retry_fails else None
+        )
+        assert actuator.reads == 2
+        errors = arm_errors(caplog)
+        assert len(errors) == (2 if retry_fails else 1)
+        for record in errors:
+            assert model in record.getMessage()
+            assert "request_fresh_ptt" in record.getMessage()
+            assert reason in record.getMessage()
+            assert "/Users/operator" not in record.getMessage()
+            assert record.exc_info is None
+        if retry_fails:
+            assert ActuationOperation.PTT_ON not in actuator.operations
+            actuator.fail_read = False
+            retried = await composition.authority.submit_ptt(True, "operator")
+            await retried.wait_settlement()
+            assert retried.outcome is ManagedTxOutcome.ACCEPTED
+            assert receipt.transition.arm_failure_reason == reason
+        assert (await composition.authority.snapshot()).arm_failure_reason is None
+        assert failed_snapshot.arm_failure_reason == reason
+    finally:
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.parametrize("model", ("X6100", "TX-500"))
+async def test_arming_does_not_require_a_readback_the_profile_does_not_support(
+    tmp_path, caplog: pytest.LogCaptureFixture, model: str
+) -> None:
+    actuator = ArmingActuator(model)
+    assert "tx_readback" not in actuator.capabilities
+    actuator.fail_read = True
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
+    store = StateStore()
+    store.begin_provider_generation()
+    try:
+        await composition.bind_state_store(store)
+        await composition.transport_ready(actuator)
+        receipt = await composition.authority.submit_ptt(True, "operator")
+        await receipt.wait_settlement()
+        assert receipt.outcome is ManagedTxOutcome.ACCEPTED
+        assert actuator.reads == 1
+        assert arm_errors(caplog) == []
+    finally:
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.parametrize("model", ("IC-7610", "IC-7300", "FTX-1"))
+@pytest.mark.parametrize("release", (False, True), ids=("two-presses", "release"))
+@pytest.mark.parametrize("at_connect", (False, True), ids=("retry", "connect"))
+async def test_production_presses_share_arm_and_release_cancels_pending_key(
+    tmp_path, model: str, release: bool, at_connect: bool
+) -> None:
+    actuator = ArmingActuator(model)
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
+    store = StateStore()
+    store.begin_provider_generation()
+    await composition.bind_state_store(store)
+    if not at_connect:
+        actuator.fail_read = True
+        await composition.transport_ready(actuator)
+        actuator.fail_read = False
+        actuator.read_started.clear()
+    actuator.read_gate = asyncio.Event()
+    connect = asyncio.create_task(composition.transport_ready(actuator))
+    if at_connect:
+        await actuator.read_started.wait()
+    started: asyncio.Queue[None] = asyncio.Queue()
+
+    async def press():
+        started.put_nowait(None)
+        return await composition.authority.submit_ptt(True, "operator")
+
+    presses = [asyncio.create_task(press()) for _ in range(2)]
+    try:
+        for _ in presses:
+            await started.get()
+        assert not any(task.done() for task in presses)
+        await actuator.read_started.wait()
+        if release:
+            up = await composition.authority.submit_ptt(False, "operator")
+            await up.wait_settlement()
+        actuator.read_gate.set()
+        await connect
+        results = await asyncio.gather(*presses, return_exceptions=True)
+        if release:
+            assert all(isinstance(result, asyncio.CancelledError) for result in results)
+            assert ActuationOperation.PTT_ON not in actuator.operations
+        else:
+            for result in results:
+                assert result.outcome is ManagedTxOutcome.ACCEPTED
+                await result.wait_settlement()
+            assert actuator.operations.count(ActuationOperation.PTT_ON) == 1
+        assert actuator.reads == (1 if at_connect else 2)
+    finally:
+        actuator.read_gate.set()
+        await asyncio.gather(connect, *presses, return_exceptions=True)
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.parametrize("shutdown", (False, True), ids=("disconnect", "shutdown"))
+@pytest.mark.parametrize("at_connect", (False, True), ids=("retry", "connect"))
+async def test_production_queued_press_cannot_arm_a_disconnecting_provider(
+    tmp_path, caplog: pytest.LogCaptureFixture, shutdown: bool, at_connect: bool
+) -> None:
+    actuator = ArmingActuator("FTX-1")
+    actuator.fail_read = True
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
+    store = StateStore()
+    store.begin_provider_generation()
+    await composition.bind_state_store(store)
+    if not at_connect:
+        await composition.transport_ready(actuator)
+    actuator.read_gate = asyncio.Event()
+    actuator.read_started.clear()
+    caplog.clear()
+    connect = asyncio.create_task(composition.transport_ready(actuator))
+    if at_connect:
+        await actuator.read_started.wait()
+    press = composition.authority.start_ptt_submission(True, "operator")
+    await actuator.read_started.wait()
+    disconnect = asyncio.create_task(
+        composition.shutdown(asyncio.Event())
+        if shutdown
+        else composition.release_command_path(actuator, 5, eligible=True)
+    )
+    try:
+        await await_until(
+            lambda: (
+                composition._shutdown_task is not None
+                if shutdown
+                else composition.authority.provider_retiring
+            ),
+            timeout=1,
+            description="disconnect fencing the command path",
+        )
+        queued = composition.authority.start_ptt_submission(True, "operator")
+        actuator.read_gate.set()
+        await connect
+        await disconnect
+        await asyncio.gather(press, queued, return_exceptions=True)
+        assert composition.command_path_identity is None
+        assert composition._active_provider is None
+        assert actuator.reads == (1 if at_connect else 2)
+        assert ActuationOperation.PTT_ON not in actuator.operations
+        assert arm_errors(caplog) == []
+    finally:
+        actuator.read_gate.set()
+        await asyncio.gather(connect, press, disconnect, return_exceptions=True)
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.parametrize("ingress", ("web", "rigctld"))
+async def test_production_arm_refusal_reason_survives_the_command_queue(
+    tmp_path, caplog: pytest.LogCaptureFixture, ingress: str
+) -> None:
+    from rigplane.core.state_pipeline_contracts import CommandIntent
+    from rigplane.rigctld import handler as rigctld_handler
+    from rigplane.rigctld.contract import HamlibError
+    from rigplane.runtime._poller_types import (
+        POSITIVE_TX_ADMISSION_REJECTED,
+        execute_command_queue_entry,
+        execute_positive_tx_queue_entry,
+    )
+    from rigplane.runtime.managed_tx_submission import ManagedPttTracker
+    from rigplane.web.handlers.control import _ManagedPttRefused
+    from test_web_managed_tx_ingress import _handler
+
+    actuator = ArmingActuator("FTX-1")
+    actuator.fail_read = True
+    composition = ManagedTxComposition(actuator, config_path=tmp_path / "tx.json")
+    store = StateStore()
+    store.begin_provider_generation()
+    await composition.bind_state_store(store)
+    await composition.transport_ready(actuator)
+    reason = "the radio did not report its PTT state"
+    try:
+        if ingress == "web":
+            handler, server, _ = _handler(composition.authority)
+            enqueue = server.enqueue_managed_positive_tx
+
+            async def rejected_queue(**kwargs):
+                await enqueue(**kwargs)
+                raise CommandError(POSITIVE_TX_ADMISSION_REJECTED)
+
+            server.enqueue_managed_positive_tx = rejected_queue
+            with pytest.raises(_ManagedPttRefused, match=reason):
+                await handler._enqueue_command("ptt_on", {})
+        else:
+            queue = CommandQueue()
+            submission, ready = ManagedPttTracker().begin_key(
+                composition.authority,
+                owner="operator",
+                on=True,
+                expires_at_monotonic=asyncio.get_running_loop().time() + 10,
+                connection_generation=object(),
+            )
+            executor = rigctld_handler._RigctldCommandExecutor(
+                SimpleNamespace(
+                    _managed_tx_authority=composition.authority,
+                    _command_queue=queue,
+                    _provider_generation_capture=lambda: store.provider_generation,
+                )
+            )
+            pending_token = rigctld_handler._RIGCTLD_PTT_SUBMISSION.set(submission)
+            ready_token = rigctld_handler._RIGCTLD_PTT_READY.set(ready)
+            try:
+                execute = asyncio.create_task(
+                    executor._execute_managed_ptt(
+                        CommandIntent(
+                            "key",
+                            "set_ptt",
+                            {"ptt": True, "session_id": "operator"},
+                            "rigctld",
+                        )
+                    )
+                )
+            finally:
+                rigctld_handler._RIGCTLD_PTT_SUBMISSION.reset(pending_token)
+                rigctld_handler._RIGCTLD_PTT_READY.reset(ready_token)
+            await queue.wait()
+            entry = queue.take_entry()
+            assert entry is not None
+            with pytest.raises(CommandError, match=POSITIVE_TX_ADMISSION_REJECTED):
+                await execute_command_queue_entry(
+                    entry, execute_positive_tx_queue_entry
+                )
+            with pytest.raises(rigctld_handler._RigctldCommandFailure) as refusal:
+                await execute
+            assert refusal.value.error is HamlibError.ERJCTED
+            assert any(
+                reason in record.getMessage() and record.levelno == logging.WARNING
+                for record in caplog.records
+            )
+        assert ActuationOperation.PTT_ON not in actuator.operations
+    finally:
+        await composition.shutdown(asyncio.Event())
 
 
 class LegacyRadio:

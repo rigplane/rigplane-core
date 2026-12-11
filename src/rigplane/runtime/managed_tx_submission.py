@@ -248,6 +248,9 @@ async def execute_managed_ptt(
             if ready is not None and not ready.done():
                 ready.set_result(None)
             receipt = await submission
+            if receipt.outcome is ManagedTxOutcome.REJECTED:
+                detail = receipt.transition.arm_failure_reason or receipt.outcome
+                raise ManagedKeyRefused(f"managed PTT ON refused: {detail}")
             await completion
     except asyncio.CancelledError as exc:
         if task is not None and task.cancelling() > cancelling:
@@ -259,8 +262,6 @@ async def execute_managed_ptt(
                 completion.cancel()
             await asyncio.gather(completion, return_exceptions=True)
 
-    if on and receipt.outcome is ManagedTxOutcome.REJECTED:
-        raise ManagedKeyRefused(f"managed PTT ON refused: {receipt.outcome}")
     return receipt
 
 

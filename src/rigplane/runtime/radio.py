@@ -1368,22 +1368,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     def _report_managed_tx_arm_failure(
         self, runtime: ManagedRadioRuntime, step: str
     ) -> None:
-        """The one record of a failed arm, wherever the arm was attempted.
-
-        Connect, recovery and the on-demand arm of MOR-5567 all run
-        :meth:`_run_managed_tx_arm`, so this single call site is the whole
-        error-reporting path: one ``logger.error`` per failure carrying the
-        failing step and the radio model, which is what a host application's
-        log-scraping reporter (e.g. a Sentry logging integration) forwards.
-        The same plain reason is published on the runtime
-        (:meth:`~rigplane.runtime.managed_radio_runtime.ManagedRadioRuntime.arm_failure_reason`),
-        which is what web, rigctld and the CLI show alongside the refusal.
-
-        The exception case: an arm that failed only because ``disconnect()``
-        began underneath it is not an error — ``shutdown_pending`` makes the
-        steps answer not-ready by design, and reporting it would page somebody
-        for a normal teardown.
-        """
         if runtime.shutdown_pending:
             logger.debug(
                 "managed TX arming for %s did not complete at %s: the radio "
@@ -1402,7 +1386,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             reason,
         )
 
-    async def _rearm_managed_tx_on_demand(self, runtime: ManagedRadioRuntime) -> None:
+    async def _rearm_managed_tx_on_demand(
+        self, runtime: ManagedRadioRuntime
+    ) -> str | None:
         """Re-arm because a key found ``runtime`` without a live provider.
 
         The on-demand half of MOR-5567, called by
@@ -1421,6 +1407,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 and not self._managed_tx_binding_is_live()
             ):
                 await self._run_managed_tx_arm()
+                return runtime.tx_snapshot.arm_failure_reason
+            return None
 
     async def _shutdown_managed_tx(self) -> None:
         """Stop supervised TX while the CI-V path can still carry the OFF.

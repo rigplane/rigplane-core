@@ -1654,6 +1654,58 @@ async def _ready_runtime(
     return runtime
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ("IC-7610", "IC-7300", "FTX-1"))
+async def test_ctrl_c_during_managed_arming_cancels_the_key(
+    model: str, capsys, monkeypatch
+) -> None:
+    from test_managed_tx_assembly import _AssembledRadio, _Observer
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowSeed(_Provider):
+        async def _request_authoritative_ptt_read(
+            self, *, provider_generation: int, observer: _Observer
+        ) -> None:
+            entered.set()
+            await finish.wait()
+            await super()._request_authoritative_ptt_read(
+                provider_generation=provider_generation, observer=observer
+            )
+
+    provider = SlowSeed([])
+    radio = _AssembledRadio(provider, model=model)
+    connect = asyncio.create_task(radio.connect())
+    await entered.wait()
+    api = ManagedTxApi.bind(radio, cli_module._CLI_TX_OWNER)
+    assert api is not None
+    requested = asyncio.Event()
+    request_on = api.supervisor.request_on
+
+    async def observed_request(owner):
+        requested.set()
+        return await request_on(owner)
+
+    monkeypatch.setattr(api.supervisor, "request_on", observed_request)
+    try:
+        with _armed_for_ptt_hold() as arm:
+            hold = asyncio.create_task(cli_module._hold_ptt(radio, api, None, arm))
+            await requested.wait()
+            handler = signal.getsignal(signal.SIGINT)
+            assert callable(handler)
+            handler(signal.SIGINT, None)
+            finish.set()
+            assert await hold == 130
+        finish.set()
+        await connect
+        assert "ptt(on)" not in provider.log
+        assert "PTT ON" not in capsys.readouterr().out
+    finally:
+        finish.set()
+        await asyncio.gather(connect, return_exceptions=True)
+        await radio.disconnect()
+
+
 async def _process_gone(runtime: ManagedRadioRuntime) -> None:
     """The keying process dies: its ticker stops, its lease is never released."""
     ticker = runtime._tick_task

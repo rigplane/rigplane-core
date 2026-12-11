@@ -19,6 +19,7 @@ from rigplane.core.tx_safety import (
     TxSafetySupervisor,
     TxTransition,
 )
+from rigplane.runtime.managed_tx_fence import TxAbortFence
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,8 @@ class ManagedRadioRuntime:
         self._tick_interval = tick_interval_seconds
         self._tick_task: asyncio.Task[None] | None = None
         self._arm_failure_reason: str | None = None
+        self._arm_task: asyncio.Task[str | None] | None = None
+        self._pending_keys = TxAbortFence()
         self._effect_host = _ManagedTxEffectHost(
             self._clock, self._host_write, self._host_read, self._host_retire
         )
@@ -96,7 +99,9 @@ class ManagedRadioRuntime:
 
     @property
     def tx_snapshot(self) -> TxSafetySnapshot:
-        return self._tx_safety.snapshot
+        return replace(
+            self._tx_safety.snapshot, arm_failure_reason=self._arm_failure_reason
+        )
 
     @property
     def shutdown_pending(self) -> bool:
@@ -107,16 +112,6 @@ class ManagedRadioRuntime:
         error worth reporting.
         """
         return self._shutdown_pending
-
-    @property
-    def arm_failure_reason(self) -> str | None:
-        """Plain-text reason the last arm failed, or ``None`` once armed.
-
-        Written by the radio's arming path (:meth:`note_arm_failure`), read by
-        every ingress that refuses a key with ``NOT_READY`` so the refusal can
-        say *why* instead of naming only the outcome.
-        """
-        return self._arm_failure_reason
 
     def note_arm_failure(self, reason: str | None) -> None:
         """Record why arming failed; ``None`` clears it on a successful arm."""
@@ -194,7 +189,11 @@ class ManagedRadioRuntime:
             self._tx_safety.retire_driver()
 
     def _not_ready(self) -> TxTransition:
-        return TxTransition(TxOutcome.NOT_READY, self.tx_snapshot)
+        return TxTransition(
+            TxOutcome.NOT_READY,
+            self.tx_snapshot,
+            arm_failure_reason=self._arm_failure_reason,
+        )
 
     def _observe_ptt(self, observation: ProviderPttObservation) -> None:
         if (
@@ -385,34 +384,9 @@ class ManagedRadioRuntime:
         async with self._lifecycle_lock:
             return self._not_ready() if self._shutdown_pending else transition
 
-    async def _arm_on_demand(self) -> None:
-        """Give a key the arm connect could not complete, before refusing it.
-
-        A key that finds no live provider binding used to be refused
-        ``NOT_READY`` on the spot, and stayed refused until the next connect
-        re-armed (MOR-5567). Now the first key after a failed or never-attempted
-        arm asks the owning radio to re-arm — the radio's own
-        ``rearm_managed_tx``, serialised against connect and recovery by the
-        radio-side arm lock — and only a key whose arming *still* did not
-        produce a live binding is refused, by the unchanged check in
-        :meth:`request_on` below.
-
-        The check here runs outside ``_lifecycle_lock`` on purpose: the re-arm
-        re-enters this runtime through ``replace_provider``/``request_fresh_ptt``,
-        which take both lifecycle locks. It is a pre-check only — the
-        authoritative readiness decision stays the locked one in
-        :meth:`request_on`, so a retirement that races the re-arm still fails
-        closed.
-
-        Only the key path does this. Unkeys never arm: an unkey refused for a
-        missing provider is the outcome management exists to prevent. A
-        runtime already shutting down does not arm either — keying a rig the
-        process is abandoning is the worst outcome. The hook itself is
-        optional: lifecycles that predate it (test doubles, embedders) keep
-        the exact pre-MOR-5567 refusal.
-        """
-        if self._shutdown_pending or self._host_is_current(self._provider_generation):
-            return
+    async def _arm_on_demand(self) -> str | None:
+        if self._shutdown_pending:
+            return None
         lifecycle = self._provider_lifecycle
         rearm = (
             getattr(lifecycle, "_rearm_managed_tx_on_demand", None)
@@ -420,19 +394,52 @@ class ManagedRadioRuntime:
             else None
         )
         if rearm is None:
-            return
-        await rearm(self)
+            return self._arm_failure_reason
+        task = self._arm_task
+        if task is None or task.done():
+            task = asyncio.create_task(rearm(self))
+            task.add_done_callback(self._harvest_arm)
+            self._arm_task = task
+        return await asyncio.shield(task)
+
+    @staticmethod
+    def _harvest_arm(task: asyncio.Task[str | None]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    @staticmethod
+    def _key_scope(owner: TxOwner) -> str:
+        return f"{owner.source.value}:{owner.session_id}"
 
     async def request_on(self, owner: TxOwner) -> TxTransition:
-        await self._arm_on_demand()
-        async with self._lifecycle_lock:
-            if self._shutdown_pending or not self._host_is_current(
-                self._provider_generation
-            ):
-                return self._not_ready()
-            transition = self._tx_safety.request_on(owner)
-            if self._tick_task is None and transition.snapshot.lease_id is not None:
-                self._tick_task = asyncio.create_task(self._tick_loop())
+        task = asyncio.current_task()
+        assert task is not None
+        token = self._pending_keys.issue()
+
+        def cancel() -> None:
+            task.cancel()
+
+        self._pending_keys.register(token, cancel, scope=self._key_scope(owner))
+        try:
+            arm_failure_reason = await self._arm_on_demand()
+            async with self._lifecycle_lock:
+                if not self._pending_keys.remove(token):
+                    return TxTransition(TxOutcome.STALE, self.tx_snapshot)
+                if self._shutdown_pending or not self._host_is_current(
+                    self._provider_generation
+                ):
+                    return replace(
+                        self._not_ready(), arm_failure_reason=arm_failure_reason
+                    )
+                transition = self._tx_safety.request_on(owner)
+                if transition.outcome is TxOutcome.NOT_READY:
+                    transition = replace(
+                        self._not_ready(), arm_failure_reason=arm_failure_reason
+                    )
+                if self._tick_task is None and transition.snapshot.lease_id is not None:
+                    self._tick_task = asyncio.create_task(self._tick_loop())
+        finally:
+            self._pending_keys.remove(token)
         await self._service_effects(transition)
         return transition
 
@@ -453,6 +460,7 @@ class ManagedRadioRuntime:
     async def release_owner(
         self, owner: TxOwner, *, reason: TxReleaseReason
     ) -> TxTransition:
+        await self._pending_keys.cancel_scope(self._key_scope(owner))
         async with self._lifecycle_lock:
             if self._shutdown_pending:
                 return TxTransition(TxOutcome.IDEMPOTENT, self.tx_snapshot)
@@ -473,6 +481,7 @@ class ManagedRadioRuntime:
         purpose is a rig that will not stop transmitting. The loop retires
         itself on the confirming observation, as it does for every other lease.
         """
+        await self._pending_keys.force_off()
         async with self._lifecycle_lock:
             if self._shutdown_pending:
                 return TxTransition(TxOutcome.IDEMPOTENT, self.tx_snapshot)
@@ -494,6 +503,7 @@ class ManagedRadioRuntime:
                     self._complete_shutdown(transition, release_provider)
                 )
                 self._shutdown_task = task
+        await self._pending_keys.force_off()
         transition, error = await asyncio.shield(task)
         if error is not None:
             raise error

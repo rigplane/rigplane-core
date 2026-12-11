@@ -134,7 +134,7 @@ from rigplane.core.radio_protocol import (  # noqa: E402
     radio_audio_ready,
     serial_identity_hold,
 )
-from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource  # noqa: E402
+from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource, TxTransition  # noqa: E402
 from rigplane.core.types import Mode, get_audio_capabilities  # noqa: E402
 from rigplane.profiles import resolve_radio_profile  # noqa: E402
 from rigplane.runtime.managed_tx_authority import (  # noqa: E402
@@ -3903,6 +3903,7 @@ class _PttArm:
 
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     signum: int | None = None
+    pending_key: asyncio.Task[TxTransition | None] | None = None
 
     @property
     def exit_code(self) -> int:
@@ -3926,6 +3927,8 @@ def _armed_for_ptt_hold() -> Iterator[_PttArm]:
         # Recorded synchronously: ``stop`` is only set on the loop's next pass,
         # which is already too late for the check ahead of the key.
         arm.signum = signum
+        if arm.pending_key is not None:
+            arm.pending_key.cancel()
         loop.call_soon_threadsafe(arm.stop.set)
 
     restore = [(sig, signal.getsignal(sig)) for sig in _PTT_HOLD_SIGNALS]
@@ -3950,7 +3953,9 @@ async def _ptt_hold(arm: _PttArm, seconds: float | None) -> bool:
     return True
 
 
-async def _ptt_release(radio: Radio, managed: ManagedTxApi | None) -> str | None:
+async def _ptt_release(
+    radio: Radio, managed: ManagedTxApi | None, *, pending_key: bool = False
+) -> str | None:
     """Unkey; return an operator-facing reason when the rig may still be keyed."""
     try:
         if managed is None:
@@ -3960,6 +3965,12 @@ async def _ptt_release(radio: Radio, managed: ManagedTxApi | None) -> str | None
     except Exception as exc:  # noqa: BLE001 — a failed unkey is reported, not raised
         return f"unkey failed ({exc!r})"
     if transition.outcome in _TX_KEY_ACCEPTED:
+        return None
+    if (
+        pending_key
+        and transition.outcome is TxOutcome.STALE
+        and transition.snapshot.lease_id is None
+    ):
         return None
     # A bare ``ptt off`` may legitimately find nothing to release, and escalates
     # to a forced unkey (``_ptt_force_unkey``). This path must never escalate.
@@ -4071,16 +4082,54 @@ async def _hold_ptt(
         # transmitted needs no unkey, and keying on the way out of the process
         # is the one outcome the ordering exists to prevent.
         return arm.exit_code
-    if managed is None:
+
+    async def request_key() -> TxTransition | None:
+        if managed is not None:
+            return await managed.set_ptt(True)
         await radio.set_ptt(True)
-    else:
-        transition = await managed.set_ptt(True)
+        return None
+
+    key = asyncio.create_task(request_key())
+    arm.pending_key = key
+    if arm.signum is not None:
+        key.cancel()
+    transition = None
+    try:
+        try:
+            transition = await key
+        except asyncio.CancelledError:
+            if arm.signum is None:
+                raise
+        if arm.signum is not None:
+            key.cancel()
+            await asyncio.gather(key, return_exceptions=True)
+            try:
+                failure = await asyncio.wait_for(
+                    _ptt_release(radio, managed, pending_key=True),
+                    timeout=_PTT_RELEASE_TIMEOUT,
+                )
+            except TimeoutError:
+                failure = f"unkey timed out after {_PTT_RELEASE_TIMEOUT:g} s"
+            if failure is not None:
+                print(
+                    f"Error: {failure}; the radio may still be transmitting.",
+                    file=sys.stderr,
+                )
+                return 1
+            return arm.exit_code
+    finally:
+        arm.pending_key = None
+        if not key.done():
+            key.cancel()
+            await asyncio.gather(key, return_exceptions=True)
+    if managed is not None:
+        assert transition is not None
         if transition.outcome not in _TX_KEY_ACCEPTED:
             # Announcing a transmission here would tell the operator the rig
             # is keyed when the supervisor refused the key. The arm-failure
             # reason (MOR-5567) is plainer than the outcome enum when arming
             # is why the key was refused.
-            reason = getattr(managed.supervisor, "arm_failure_reason", None)
+            reason = transition.arm_failure_reason
             detail = reason if reason is not None else str(transition.outcome)
             print(
                 f"Error: managed TX refused PTT on ({detail}).",
