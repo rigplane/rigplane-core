@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -43,6 +45,10 @@ from rigplane.web.server import WebConfig, WebServer
 _HOLDER_CONFLICT = "another client is transmitting"
 _UNAVAILABLE = "managed transmit authority unavailable"
 _ADMISSION_REJECTED = "managed PTT admission rejected"
+
+WIRE = json.loads(
+    (Path(__file__).parent / "fixtures/managed-tx-refusal-wire.json").read_text()
+)
 
 
 class _LoopClock:
@@ -728,4 +734,51 @@ async def test_ws_rekey_during_an_unconfirmed_release_is_admitted(
             gate.set()
         for release in releases:
             await release.wait_settlement()
+        await _release(stack.authority)
+
+
+async def test_ws_key_down_during_force_release_debt_says_it_is_releasing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MOR-5576: startup/link-loss debt keeps the release-specific refusal.
+
+    Only an ordinary release admits a rapid re-key; a FORCE_RELEASE
+    debt still refuses with release_in_progress, and the queued
+    WebSocket path keeps the release-specific message instead of the
+    generic authority-unavailable one. The full envelope is pinned
+    against the shared wire fixture through the live queue.
+    """
+    from rigplane.diagnostics._logging import _DIAGNOSTIC_FORMATTER
+
+    stack = _QueueStack()
+    gate: asyncio.Event | None = None
+    unkey: ManagedTxSubmission | None = None
+    try:
+        gate = stack.lane.block_next()
+        unkey = await stack.authority.submit_force_off()
+        state = (await stack.authority.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.RX
+        assert state.release_plan is ReleasePlan.FORCE_RELEASE
+        ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+        refused = await _ws_command(
+            stack, stack.handler("b", ws=ws), ws, "refusal-1", "ptt_on"
+        )
+        assert refused == WIRE["wsReleasing"]
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "rigplane.web.handlers.control"
+            and record.getMessage().startswith("control: command 'ptt_on' failed:")
+        ]
+        assert len(records) == 1
+        line = _DIAGNOSTIC_FORMATTER.format(records[0])
+        assert line.endswith(
+            f"control: command 'ptt_on' failed: {refused['message']}"
+            f" code={refused['code']}"
+        )
+    finally:
+        if gate is not None:
+            gate.set()
+        if unkey is not None:
+            await unkey.wait_settlement()
         await _release(stack.authority)

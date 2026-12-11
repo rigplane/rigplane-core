@@ -237,6 +237,7 @@ _TX_OWNER_PARAM = "_tx_owner"
 # Refusal wording when a rejected PTT receipt proves another owner held (MOR-3684).
 _PTT_HOLDER_CONFLICT = "another client is transmitting"
 # Refusal wording when a rejected PTT receipt proves a release is owed (MOR-3810).
+_PTT_RELEASING = "the previous transmission is still being released"
 
 
 class _ManagedPttRefused(CommandRejectedError):
@@ -2085,6 +2086,8 @@ class ControlHandler:
                 and pending.exception() is None
             ):
                 reason = submission_refusal_reason(pending.result(), self._tx_owner)
+                if reason is ManagedTxRefusalReason.RELEASE_IN_PROGRESS:
+                    raise _ManagedPttRefused(_PTT_RELEASING, reason) from exc
             raise _ManagedPttRefused(
                 "managed transmit authority unavailable", reason
             ) from exc
