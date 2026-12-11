@@ -104,6 +104,7 @@ class ProviderPttObservation:
     provider_generation: int
     ptt_observation_seq: int
     observed_at_monotonic: float
+    requested_at_monotonic: float | None = None
 
     def __post_init__(self) -> None:
         if self.value is RadioTx.UNKNOWN:
@@ -114,6 +115,10 @@ class ProviderPttObservation:
             raise ValueError("ptt_observation_seq must be positive")
         if not isfinite(self.observed_at_monotonic):
             raise ValueError("observed_at_monotonic must be finite")
+        if self.requested_at_monotonic is not None and not isfinite(
+            self.requested_at_monotonic
+        ):
+            raise ValueError("requested_at_monotonic must be finite")
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +189,10 @@ class _Boundary:
             observation.provider_generation == self.generation
             and observation.ptt_observation_seq > self.sequence
             and observation.observed_at_monotonic >= self.not_before
+            and (
+                observation.requested_at_monotonic is None
+                or observation.requested_at_monotonic >= self.not_before
+            )
         )
 
 
@@ -363,6 +372,7 @@ class TxSafetySupervisor:
         self._observation = observation
         if (
             self._release
+            and self._release.attempts > 0
             and observation.value is RadioTx.OFF
             and self._release.boundary.accepts(observation)
         ):
@@ -507,6 +517,13 @@ class TxSafetySupervisor:
                 TxOutcome.APPLIED,
                 (self._start(ProviderAttemptKind.READ_PTT, self._read_timeout, now),),
             )
+        if (
+            self._release.requested_reason is TxReleaseReason.OPERATOR_RELEASE
+            and not self._release.boundary.accepts(self._observation)
+        ):
+            self._observation = None
+            self._clear_managed()
+            return self._result(TxOutcome.APPLIED)
         self._schedule_retry(
             error or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
         )

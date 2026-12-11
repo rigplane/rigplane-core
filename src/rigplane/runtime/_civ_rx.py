@@ -276,11 +276,12 @@ class _ManagedTxPortToken:
     transport: Any
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _AuthoritativePttRead:
     observer: Callable[[ProviderPttObservation], None]
     token: _ManagedTxPortToken
     managed: bool
+    requested_at_monotonic: float
 
 
 _CMD14_RECEIVER_LEVEL_FIELDS = {
@@ -931,17 +932,6 @@ class CivRuntime:
         no effect service. What follows is read from those modules, not
         exercised by any test here.
 
-        ``core/tx_safety.py: TxSafetySupervisor`` emits this read with its
-        ``_read_timeout``, and ``runtime/radio.py: CoreRadio.__init__``
-        derives ``_civ_get_timeout`` as ``min(timeout, 2.0)``. Both are 2.0 s
-        under shipped defaults, and the supervisor stamps its deadline first —
-        so on a timeout the effect service's deadline has already expired and
-        ``managed_tx_effect_service.py: _Service._wait`` poisons the attempt
-        instead of settling it, retiring the managed-TX provider generation.
-        On a timeout, ``settle_attempt`` is reached only when the radio was
-        built with a timeout below 2.0 s; a read that answers in time settles
-        normally, which is every ordinary one.
-
         The orphaned refusal lands in the tracker's ACK backlog. Under
         MOR-1980 that displaced the mis-charge rather than ending it, because
         ``_execute_civ_raw`` still claimed from the backlog; MOR-1977 unit A
@@ -967,7 +957,7 @@ class CivRuntime:
                 )
             elif not self._managed_tx_port_is_current(token):
                 return False
-            read = _AuthoritativePttRead(observer, token, managed)
+            read = _AuthoritativePttRead(observer, token, managed, time.monotonic())
             if token.transport is None or not self._ptt_read_is_current(read):
                 return False
             self._active_ptt_read = read
@@ -2235,10 +2225,11 @@ class CivRuntime:
         record_response: Callable[[], None] | None = None,
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
+        ptt_request = None
         if is_directed_ptt_reply(frame, self._host._radio_addr):
             # Owed-reply accounting is generation-independent (a stale-generation
             # answer still settles its debt); liveness below is not.
-            self._ptt_reply_ledger.note_reply(frame)
+            ptt_request = self._ptt_reply_ledger.note_reply(frame)
         if generation != self._host._civ_epoch:
             return
         if frame.from_addr != self._host._radio_addr:
@@ -2341,6 +2332,9 @@ class CivRuntime:
             ordered_ingress=transport is not None and transport.ordered_ingress is True,
         ):
             claimed = self._claim_civ_data_transaction(event)
+        if claimed is not None and isinstance(claimed.owner, _AuthoritativePttRead):
+            if ptt_request is not None and ptt_request.dispatched_at is not None:
+                claimed.owner.requested_at_monotonic = ptt_request.dispatched_at
         if event.type is CivEventType.NAK:
             self._record_refused_reads()
         if event.type is CivEventType.RESPONSE and not isinstance(
@@ -2348,6 +2342,9 @@ class CivRuntime:
         ):
             self._emit_authoritative_ptt(
                 frame,
+                requested_at_monotonic=(
+                    ptt_request.dispatched_at if ptt_request is not None else None
+                ),
                 source_generation=(
                     generation
                     if self._active_rx_source_generation is None
@@ -2366,6 +2363,7 @@ class CivRuntime:
         *,
         source_generation: int,
         expected: _AuthoritativePttRead | None = None,
+        requested_at_monotonic: float | None = None,
     ) -> bool:
         """Publish only exact, generation-bound CI-V PTT state responses."""
         observer = self._ptt_observer
@@ -2388,6 +2386,11 @@ class CivRuntime:
             provider_generation=provider_generation,
             ptt_observation_seq=self._ptt_observation_seq,
             observed_at_monotonic=time.monotonic(),
+            requested_at_monotonic=(
+                expected.requested_at_monotonic
+                if expected is not None
+                else requested_at_monotonic
+            ),
         )
         try:
             observer(observation)

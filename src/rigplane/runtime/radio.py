@@ -296,8 +296,6 @@ _DEFAULT_CACHE_TTL: dict[str, float] = {"freq": 10.0, "mode": 10.0, "rf_power": 
 _UDP_ERROR_THRESHOLD: int = 3
 
 _MANAGED_TX_PROBE_TIMEOUT_S: float = 0.5
-_MANAGED_TX_ARM_RETRIES = 3
-_MANAGED_TX_ARM_RETRY_DELAY_S = 1.0
 
 # Deadline for the managed-TX teardown waits (MOR-1016): the shutdown that
 # carries a held lease's OFF out through a still-open CI-V path, and the
@@ -850,7 +848,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # Serialises the arming steps, so two callers cannot both find the
         # binding dead and both replace the provider.
         self._managed_tx_arm_lock = asyncio.Lock()
-        self._managed_tx_arm_task: asyncio.Task[None] | None = None
         # Typed identity of the radio that answered on the link. Information
         # only: nothing waits for it and nothing is refused because of it.
         self._connection_identity: RadioIdentity | None = None
@@ -1231,7 +1228,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 provider_lifecycle=self,
             )
             self._managed_tx_runtime = runtime
-        await self._cancel_managed_tx_arm()
         transport = self._civ_transport
         epoch = self._civ_epoch
         step = "replace_provider"
@@ -1262,49 +1258,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         ):
             return
         self._log_managed_tx_arm_failure(step)
-        if self._managed_tx_binding_is_live():
-            self._managed_tx_arm_task = asyncio.create_task(
-                self._retry_managed_tx_arm(runtime, transport, epoch),
-                name="managed-tx-arm-retry",
-            )
 
     def _log_managed_tx_arm_failure(self, step: str) -> None:
-        logger.error(
-            "managed TX arming failed at %s for model=%s; TX state is UNKNOWN",
+        logger.info(
+            "managed TX arming read unavailable at %s for model=%s; TX state is UNKNOWN",
             step,
             self.model,
         )
-
-    async def _retry_managed_tx_arm(
-        self, runtime: ManagedRadioRuntime, transport: object, epoch: int
-    ) -> None:
-        for _ in range(_MANAGED_TX_ARM_RETRIES):
-            await asyncio.sleep(_MANAGED_TX_ARM_RETRY_DELAY_S)
-            if (
-                runtime._shutdown_pending
-                or self._civ_transport is not transport
-                or self._civ_epoch != epoch
-            ):
-                return
-            try:
-                result = await runtime.request_fresh_ptt(retire_on_failure=False)
-                if result.outcome is TxOutcome.APPLIED:
-                    return
-            except Exception:
-                pass
-            if (
-                runtime._shutdown_pending
-                or self._civ_transport is not transport
-                or self._civ_epoch != epoch
-            ):
-                return
-            self._log_managed_tx_arm_failure("request_fresh_ptt")
-
-    async def _cancel_managed_tx_arm(self) -> None:
-        task, self._managed_tx_arm_task = self._managed_tx_arm_task, None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
     async def _shutdown_managed_tx(self) -> None:
         """Stop supervised TX while the CI-V path can still carry the OFF.
@@ -1337,7 +1297,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         composition = self._managed_tx_composition
         if composition is not None:
             return
-        await self._cancel_managed_tx_arm()
         runtime = self._managed_tx_runtime
         if runtime is None:
             return
@@ -1389,7 +1348,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if transport is not None:
                     await composition.transport_unavailable(transport)
             return
-        await self._cancel_managed_tx_arm()
         runtime = self._managed_tx_runtime
         if runtime is None:
             return

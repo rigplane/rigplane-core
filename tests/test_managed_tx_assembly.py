@@ -486,49 +486,25 @@ async def test_a_failed_seed_keeps_the_provider_ready_and_unknown() -> None:
         assert (await api.set_ptt(True)).outcome is TxOutcome.ACCEPTED
         assert "ptt(on)" in radio.provider.log
         assert "ptt(off)" not in radio.provider.log
-        radio.provider = _Provider(radio.provider.log)
         await api.set_ptt(False)
         assert "ptt(off)" in radio.provider.log
         assert radio._managed_tx_runtime is runtime
+        assert (await api.set_ptt(True)).outcome is TxOutcome.ACCEPTED
+        await api.set_ptt(False)
+        assert radio.provider.log.count("ptt(on)") == 2
+        assert radio.provider.log.count("ptt(off)") == 2
     finally:
         await radio.disconnect()
 
 
-@pytest.mark.parametrize("teardown", ["_park_managed_tx", "_shutdown_managed_tx"])
-async def test_arm_retries_are_read_only_bounded_and_cancelled(
-    virtual_clock, teardown: str
-) -> None:
-    radio = await _connected(_MutePtt([]))
-    try:
-        task = radio._managed_tx_arm_task
-        assert task is not None
-        await virtual_clock.elapse(4)
-        assert task.done()
-        assert radio.provider.log == ["read_ptt"] * 4
-        assert radio.tx_snapshot is not None
-        assert radio.tx_snapshot.provider_ready
-        await radio.disconnect()
-        radio = await _connected(_MutePtt([]))
-        task = radio._managed_tx_arm_task
-        assert task is not None and not task.done()
-        await getattr(radio, teardown)()
-        assert task.cancelled()
-        before = list(radio.provider.log)
-        await virtual_clock.elapse(5)
-        assert radio.provider.log == before
-    finally:
-        await radio.disconnect()
-
-
-async def test_arm_retry_recovers_without_replacing_the_provider(virtual_clock) -> None:
+async def test_failed_arm_does_not_start_an_independent_read_retry(virtual_clock) -> None:
     radio = await _connected(_MutePtt([]))
     try:
         generation = radio.tx_snapshot.provider_generation
-        radio.provider = _Provider([])
-        await virtual_clock.elapse(1.1)
-        assert radio.tx_snapshot.provider_generation == generation
-        assert radio.tx_snapshot.radio_tx is RadioTx.OFF
+        await virtual_clock.elapse(5)
         assert radio.provider.log == ["read_ptt"]
+        assert radio.tx_snapshot.provider_ready
+        assert radio.tx_snapshot.provider_generation == generation
     finally:
         await radio.disconnect()
 

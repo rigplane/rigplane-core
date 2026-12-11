@@ -468,11 +468,13 @@ def test_unchanged_ready_does_not_bypass_retry_due(
     assert supervisor.tick().effects == ()
 
 
-def test_release_read_failure_schedules_retry(
+def test_system_release_read_failure_schedules_retry(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
     lease, on = acquire(supervisor, clock, owner)
-    supervisor.request_off(owner, lease)
+    supervisor.request_off(
+        owner, lease, reason=TxReleaseReason.CONTROL_TRANSPORT_LOST
+    )
     off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
     read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
     failed = supervisor.settle_attempt(read.id, 1, succeeded=False)

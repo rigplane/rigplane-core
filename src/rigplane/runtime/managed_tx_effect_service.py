@@ -73,6 +73,11 @@ class _Service:
         done, _ = await asyncio.wait(
             (task,), timeout=max(0.0, deadline - self._host._clock())
         )
+        if not done and claim.effect.kind is tx.ProviderAttemptKind.READ_PTT:
+            task.cancel()
+            done, _ = await asyncio.wait(
+                (task,), timeout=claim.effect.timeout_seconds
+            )
         if not done:
             return await self._poison(claim)
         async with self._lock:
