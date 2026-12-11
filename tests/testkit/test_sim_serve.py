@@ -49,6 +49,7 @@ from testkit.test_simulator_audio import (
     _audio_openclose,
     _await_client_seq_value,
     _claim,
+    _close_audio,
     _open_audio,
     _tx_audio,
     _udp,
@@ -390,6 +391,7 @@ async def test_audio_tx_capture_routes() -> None:
                 timeout=2.0,
                 description="tx frames sunk",
             )
+            await _close_audio(client, radio, seq=3)
         finally:
             client.close()
             ctrl.close()
@@ -435,6 +437,7 @@ async def _stream_tx_frame(radio, payload: bytes) -> None:
             timeout=2.0,
             description="tx frame sunk",
         )
+        await _close_audio(client, radio)
     finally:
         client.close()
 
@@ -538,6 +541,32 @@ async def _open_audio_after_elapse(
     return struct.unpack_from("<I", iah, 8)[0]
 
 
+async def _close_audio_after_elapse(
+    client,
+    radio,
+    clock: VirtualClock,
+    delay: float,
+    received: Callable[[], int],
+    *,
+    seq: int = 2,
+) -> None:
+    """``_close_audio`` with the simulator's ``response_delay`` driven past."""
+    await _send_and_arm(
+        received,
+        lambda: client.send(
+            _audio_openclose(seq=seq, open_stream=False), radio.audio_port
+        ),
+        clock,
+        delay,
+        "audio OpenClose(close)",
+    )
+    await await_until(
+        lambda: radio._audio_client is None,  # noqa: SLF001
+        timeout=2.0,
+        description="audio RX stopped",
+    )
+
+
 async def _stream_tx_frame_after_elapse(
     radio,
     payload: bytes,
@@ -562,6 +591,7 @@ async def _stream_tx_frame_after_elapse(
             timeout=2.0,
             description="tx frame sunk",
         )
+        await _close_audio_after_elapse(client, radio, clock, delay, received)
     finally:
         client.close()
 
@@ -594,6 +624,7 @@ async def test_audio_tx_capture_reports_the_learned_tx_format() -> None:
         )
         pcm = bytes(range(256)) * 4
         await _stream_tx_frame(radio, pcm)
+        assert radio._audio_client is None  # noqa: SLF001
 
         body = await (await s.client.get("/audio/tx")).json()
         assert (body["sample_rate"], body["channels"], body["codec"]) == (
@@ -675,6 +706,64 @@ async def test_audio_tx_capture_spanning_a_format_change_is_flagged(
         assert await resp.json() == {"ok": False, "outcome": "format_mixed"}
 
 
+@pytest.mark.timeout(30)
+async def test_stream_tx_frame_after_elapse_stops_rx_before_port_reuse(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing the temporary audio client stops the simulator's RX stream
+    first; otherwise a second client reusing that local port receives a
+    stale type-0 RX burst before its I-Am-Here reply (MOR-5618)."""
+    real_udp = _udp
+    closed = asyncio.Event()
+    reused_port: int | None = None
+
+    async def _reusing_udp():
+        nonlocal reused_port
+        if reused_port is None:
+            client = await real_udp()
+            assert client.transport is not None
+            reused_port = client.transport.get_extra_info("sockname")[1]
+            orig_lost = client.connection_lost
+
+            def _on_lost(exc: Exception | None) -> None:
+                orig_lost(exc)
+                closed.set()
+
+            client.connection_lost = _on_lost  # type: ignore[method-assign]
+            return client
+        await closed.wait()
+        return await real_udp(reused_port)
+
+    async with _stack() as s:
+        radio = s.inner.backend.radio
+        radio.response_delay = 0.05
+        received = _receive_counter(radio)
+        ctrl = await real_udp()
+        try:
+            await _control_roundtrip(
+                ctrl, _login(), radio, virtual_clock, 0.05, received
+            )
+            await _control_roundtrip(
+                ctrl,
+                _conninfo_tx_format(tx_codec=0x04, tx_sample_rate=48000),
+                radio,
+                virtual_clock,
+                0.05,
+                received,
+            )
+            monkeypatch.setattr(sys.modules[__name__], "_udp", _reusing_udp)
+            await _stream_tx_frame_after_elapse(
+                radio, bytes(range(256)) * 2, virtual_clock, 0.05, received
+            )
+            await _stream_tx_frame_after_elapse(
+                radio, bytes(range(256)) * 2, virtual_clock, 0.05, received
+            )
+            assert len(radio.audio_tx_frames) == 2
+            assert radio._audio_client is None  # noqa: SLF001
+        finally:
+            ctrl.close()
+
+
 async def test_audio_tx_capture_without_a_learned_format_is_flagged() -> None:
     """A client that streamed with a bare conninfo (rate 0, never sent by
     a real client) taught the sink no format: the routes must flag that
@@ -732,6 +821,7 @@ async def test_audio_tx_owner_renegotiates_after_another_client_is_busy() -> Non
             with wave.open(io.BytesIO(await resp.read()), "rb") as wav:
                 assert wav.getframerate() == 16000
                 assert wav.readframes(wav.getnframes()) == pcm
+            await _close_audio(audio, radio)
         finally:
             for client in (ctrl_a, ctrl_b, audio):
                 client.close()
@@ -740,7 +830,8 @@ async def test_audio_tx_owner_renegotiates_after_another_client_is_busy() -> Non
 async def test_audio_tx_session_end_forgets_format_but_keeps_snapshots() -> None:
     async with _stack() as s:
         radio = s.inner.backend.radio
-        ctrl_a, ctrl_b, audio = await _udp(), await _udp(), await _udp()
+        ctrl_a, ctrl_b = await _udp(), await _udp()
+        audio_a, audio_b = await _udp(), await _udp()
         try:
             ctrl_a.send(_login(), radio.control_port)
             await ctrl_a.recv()
@@ -749,8 +840,8 @@ async def test_audio_tx_session_end_forgets_format_but_keeps_snapshots() -> None
                 radio.control_port,
             )
             await ctrl_a.recv()
-            radio_id = await _open_audio(audio, radio)
-            audio.send(_tx_audio(1, 0, bytes(64), radio_id), radio.audio_port)
+            radio_id = await _open_audio(audio_a, radio)
+            audio_a.send(_tx_audio(1, 0, bytes(64), radio_id), radio.audio_port)
             await _await_client_seq_value(radio, 1)
 
             ctrl_a.send(
@@ -765,8 +856,8 @@ async def test_audio_tx_session_end_forgets_format_but_keeps_snapshots() -> None
             await ctrl_b.recv()
             ctrl_b.send(_bare_conninfo(), radio.control_port)
             await ctrl_b.recv()
-            radio_id = await _open_audio(audio, radio)
-            audio.send(_tx_audio(2, 0, bytes(64), radio_id), radio.audio_port)
+            radio_id = await _open_audio(audio_b, radio)
+            audio_b.send(_tx_audio(2, 0, bytes(64), radio_id), radio.audio_port)
             await _await_client_seq_value(radio, 2)
             first, second = radio.audio_tx_frames
             assert first.tx_format == TxAudioFormat(0x04, 48000)
@@ -779,8 +870,9 @@ async def test_audio_tx_session_end_forgets_format_but_keeps_snapshots() -> None
             resp = await s.client.get("/audio/tx.wav?since=1")
             assert resp.status == 409
             assert await resp.json() == {"ok": False, "outcome": "format_unknown"}
+            await _close_audio(audio_b, radio, seq=3)
         finally:
-            for client in (ctrl_a, ctrl_b, audio):
+            for client in (ctrl_a, ctrl_b, audio_a, audio_b):
                 client.close()
 
 
@@ -824,6 +916,7 @@ async def test_audio_tx_unknown_then_known_format_refuses_whole_export() -> None
             with wave.open(io.BytesIO(await resp.read()), "rb") as wav:
                 assert wav.getframerate() == 16000
                 assert wav.readframes(wav.getnframes()) == pcm
+            await _close_audio(audio, radio, seq=3)
         finally:
             ctrl.close()
             audio.close()

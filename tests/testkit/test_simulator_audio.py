@@ -208,10 +208,10 @@ class _StampedUdpClient(_UdpClient):
         super().datagram_received(data, addr)
 
 
-async def _udp() -> _StampedUdpClient:
+async def _udp(port: int = 0) -> _StampedUdpClient:
     c = _StampedUdpClient()
     await asyncio.get_running_loop().create_datagram_endpoint(
-        lambda: c, local_addr=(_HOST, 0)
+        lambda: c, local_addr=(_HOST, port)
     )
     return c
 
@@ -266,6 +266,18 @@ async def _open_audio(client: _UdpClient, server: MockIcomRadio) -> int:
     assert struct.unpack_from("<H", iah, 4)[0] == _PT_I_AM_HERE
     client.send(_audio_openclose(seq=0), server.audio_port)
     return struct.unpack_from("<I", iah, 8)[0]
+
+
+async def _close_audio(
+    client: _UdpClient, server: MockIcomRadio, *, seq: int = 2
+) -> None:
+    """Audio OpenClose(close), awaited until the simulator stops RX."""
+    client.send(_audio_openclose(seq=seq, open_stream=False), server.audio_port)
+    await await_until(
+        lambda: server._audio_client is None,  # noqa: SLF001
+        timeout=2.0,
+        description="audio RX stopped",
+    )
 
 
 async def _open_audio_as(
