@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from types import SimpleNamespace
-from typing import get_args
+from typing import Any, TypeVar, get_args
 
 import pytest
 import pytest_asyncio
@@ -74,6 +74,74 @@ async def _request_audio_retry(radio, ingress: str, *, receiver: int = 0) -> dic
     assert response["id"] == "retry-audio"
     assert response["ok"] is True
     return response["result"]
+
+
+_T = TypeVar("_T")
+
+
+def _innermost_wait(task: asyncio.Task[Any]) -> tuple[str, int, str]:
+    """Innermost Python frame of a suspended task (MOR-5586).
+
+    ``Task.get_stack`` reports only the outermost frame on this
+    interpreter, so walk the ``cr_await`` chain to the frame that is
+    really parked.
+    """
+    frame = None
+    coro: Any = task.get_coro()
+    while coro is not None and hasattr(coro, "cr_frame"):
+        current = coro.cr_frame
+        if current is None:
+            break
+        frame = current
+        nxt = getattr(coro, "cr_await", None)
+        coro = nxt if hasattr(nxt, "cr_frame") else None
+    if frame is None:
+        return ("?", 0, "?")
+    code = frame.f_code
+    return (code.co_filename, frame.f_lineno, code.co_name)
+
+
+async def _await_reporting_waits(
+    label: str, coro: Coroutine[Any, Any, _T], *, timeout: float = 2.0
+) -> _T:
+    """Await ``coro``; on timeout report where it kept waiting (MOR-5586).
+
+    Samples the awaited task's innermost frame every 50 ms. A bare
+    ``wait_for`` timeout only shows where cancellation landed (usually the
+    datagram-endpoint await), never where the budgeted time went. Zero
+    samples means the loop itself never ticked during the budget. The
+    timeout still fails the test: same budget, no retry.
+    """
+    task = asyncio.ensure_future(coro)
+    samples: list[tuple[str, int, str]] = []
+
+    async def _sample() -> None:
+        while not task.done():
+            await asyncio.sleep(0.05)
+            if not task.done():
+                samples.append(_innermost_wait(task))
+
+    sampler = asyncio.ensure_future(_sample())
+    try:
+        return await asyncio.wait_for(task, timeout=timeout)
+    except TimeoutError as exc:
+        counts: dict[tuple[str, int, str], int] = {}
+        for sample in samples:
+            counts[sample] = counts.get(sample, 0) + 1
+        ranked = sorted(counts.items(), key=lambda item: -item[1])[:3]
+        if ranked:
+            spots = ", ".join(
+                f"{func} ({file.split('/')[-1]}:{line}, {seen}/{len(samples)})"
+                for (file, line, func), seen in ranked
+            )
+        else:
+            spots = "no stack sample captured — the loop never ticked"
+        raise TimeoutError(
+            f"{label} timed out after {timeout}s; waited at: {spots}"
+        ) from exc
+    finally:
+        sampler.cancel()
+        await asyncio.gather(sampler, return_exceptions=True)
 
 
 @pytest_asyncio.fixture
@@ -871,10 +939,12 @@ async def test_tx_rebuild_after_spent_repair_rearms_held_rx(
     lease = None
     try:
         if ingress == "session":
-            lease = await asyncio.wait_for(session.acquire_tx("tx"), timeout=2.0)
+            lease = await _await_reporting_waits(
+                "session.acquire_tx", session.acquire_tx("tx")
+            )
             assert session.state is AudioSessionState.RX_TX
         else:
-            await asyncio.wait_for(radio.start_tx(), timeout=2.0)
+            await _await_reporting_waits("radio.start_tx", radio.start_tx())
         stream = radio._audio_stream
         transport = radio._audio_transport
         assert stream is not None and stream.state is AudioState.TRANSMITTING
