@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from types import SimpleNamespace
+from dataclasses import replace
+from importlib import import_module
 
 import pytest
 
-from rigplane.core.state_pipeline_contracts import (
-    FieldPath,
-    Observation,
-    SourceMetadata,
-)
-from rigplane.core.state_store import StateStore
+from rigplane.backends.ic705 import Ic705SerialRadio
+from rigplane.backends.ic7300 import Ic7300SerialRadio
+from rigplane.backends.icom7610 import Icom7610SerialRadio
+from rigplane.backends.rigctld_client.radio import RigctldClientRadio
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.tx_observation import TxStateReading
+from rigplane.core.tx_safety import RadioTx, TxOutcome, TxOwner, TxSource
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.diagnostics.contributor import BundleContext
 from rigplane.diagnostics.contributors.logs import LogsContributor
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rigctld.contract import RigctldConfig
@@ -23,9 +27,18 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_state import ActuationOperation, ActuationResult
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import attach_managed_tx_composition
+from test_icom7610_serial_radio import (
+    _FakeSerialCivLink,
+    _connect_driven,
+    _disconnect_driven,
+    _drive_task,
+)
 from test_managed_tx_production_fake_wire import _http_tx_command, _wait_for_settlement
+from test_startup_state_gate import _TcpRigctldServer
+from tx_observation_fakes import ScriptedCatTransport
 
 
 class ArmReadRadio:
@@ -37,31 +50,15 @@ class ArmReadRadio:
         self.failure = failure
         self.reads = 0
         self.operations = []
-        self.retry_started = asyncio.Event()
-        self.retry_release = asyncio.Event()
-        self.retry_cancelled = asyncio.Event()
-        self.block_retry = False
-        self.value: bool | None = None
 
     async def set_ptt(self, _on: bool) -> None:
         raise AssertionError("raw PTT bypass")
 
     async def read_transmit_state(self) -> TxStateReading:
         self.reads += 1
-        if self.block_retry and self.reads > 1:
-            self.retry_started.set()
-            try:
-                await self.retry_release.wait()
-            except asyncio.CancelledError:
-                self.retry_cancelled.set()
-                raise
         if self.failure == "exception":
-            raise TimeoutError("private detail: /Users/private/radio")
-        return TxStateReading(
-            value=self.value,
-            failure="timeout" if self.value is None else None,
-            verified_readback=self.value is not None,
-        )
+            raise TimeoutError("unpublishable provider detail")
+        return TxStateReading(value=None, failure="timeout")
 
     async def actuate(self, _token, operation, *, is_current):
         if not is_current():
@@ -70,8 +67,8 @@ class ArmReadRadio:
         return ActuationResult.ACCEPTED
 
 
-async def stack(tmp_path, model="IC-705", failure="unknown"):
-    radio = ArmReadRadio(model, failure)
+async def stack(tmp_path, model="IC-705", failure="unknown", *, radio=None):
+    radio = radio if radio is not None else ArmReadRadio(model, failure)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
@@ -98,30 +95,31 @@ async def test_failed_arm_does_not_delay_key_or_release(
 ):
     radio, composition, server, handler = await stack(tmp_path, model, failure)
     try:
+        await virtual_clock.elapse(5)
+        assert radio.reads == 1
         assert radio.operations == []
-        radio.block_retry = True
-        await virtual_clock.elapse(1.1)
-        assert radio.retry_started.is_set()
-        assert not radio.retry_release.is_set()
-        if ingress == "web":
-            await _http_tx_command(server, "ptt_on")
-        else:
-            assert (await handler.execute(parse_line("T 1"), session_id="cat")).ok
-        await _wait_for_settlement(composition)
-        assert radio.operations == [ActuationOperation.PTT_ON]
-        if ingress == "web":
-            await _http_tx_command(server, "force_off")
-        else:
-            assert (await handler.execute(parse_line("T 0"), session_id="cat")).ok
-        await _wait_for_settlement(composition)
-        assert radio.operations[-1] is ActuationOperation.FORCE_RECEIVE
-        assert not radio.retry_release.is_set()
+        for _ in range(2):
+            if ingress == "web":
+                await _http_tx_command(server, "transmit_on")
+                on = ActuationOperation.TRANSMIT_ON
+            else:
+                assert (await handler.execute(parse_line(b"T 1"), session_id="cat")).ok
+                on = ActuationOperation.PTT_ON
+            await _wait_for_settlement(composition)
+            assert radio.operations[-1] is on
+            if ingress == "web":
+                await _http_tx_command(server, "force_off")
+            else:
+                assert (await handler.execute(parse_line(b"T 0"), session_id="cat")).ok
+            await _wait_for_settlement(composition)
+            assert radio.operations[-1] is ActuationOperation.FORCE_RECEIVE
+        assert radio.operations == [on, ActuationOperation.FORCE_RECEIVE] * 2
+        assert radio.reads == 1
     finally:
         await composition.shutdown(asyncio.Event())
-    assert radio.retry_cancelled.is_set()
 
 
-async def test_arm_errors_are_bounded_sanitized_and_in_support_logs(
+async def test_arm_errors_are_info_sanitized_and_in_support_logs(
     tmp_path, virtual_clock, caplog
 ):
     log_path = tmp_path / "rigplane.log"
@@ -129,133 +127,361 @@ async def test_arm_errors_are_bounded_sanitized_and_in_support_logs(
     logger = logging.getLogger("rigplane")
     logger.addHandler(file_handler)
     try:
-        radio, composition, _server, _handler = await stack(
-            tmp_path, failure="exception"
-        )
-        try:
-            await virtual_clock.elapse(4)
-            assert radio.reads == 4
-            assert radio.operations == []
-            errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-            assert len(errors) == 4
-            for record in errors:
-                assert "read_transmit_state" in record.getMessage()
-                assert "IC-705" in record.getMessage()
-                assert record.exc_info is None
-                assert "/Users/" not in record.getMessage()
-            out = tmp_path / "support"
-            out.mkdir()
-            LogsContributor().contribute(SimpleNamespace(log_dir=tmp_path), out)
-            support_log = (out / "rigplane.log").read_text()
-            assert support_log.count("managed TX arming failed") == 4
-            assert "/Users/" not in support_log
-        finally:
-            await composition.shutdown(asyncio.Event())
+        with caplog.at_level(logging.INFO, logger="rigplane"):
+            radio, composition, _server, _handler = await stack(
+                tmp_path, failure="exception"
+            )
+            try:
+                await virtual_clock.elapse(5)
+                assert radio.reads == 1
+                assert radio.operations == []
+                records = [
+                    r for r in caplog.records if "managed TX arming" in r.message
+                ]
+                assert len(records) == 1
+                assert records[0].levelno == logging.INFO
+                assert "read_transmit_state" in records[0].getMessage()
+                assert "IC-705" in records[0].getMessage()
+                assert records[0].exc_info is None
+                assert "unpublishable" not in records[0].getMessage()
+                out = tmp_path / "support"
+                out.mkdir()
+                context = BundleContext(
+                    radio=radio,
+                    config_dir=tmp_path,
+                    log_dir=tmp_path,
+                    user_description=None,
+                    issue_ref=None,
+                    contact_email=None,
+                    contact_callsign=None,
+                    submission_id="failed-arm",
+                    generated_at_unix=0,
+                )
+                LogsContributor().contribute(context, out)
+                support_log = (out / "rigplane.log").read_text()
+                assert support_log.count("managed TX arming") == 1
+                assert "unpublishable" not in support_log
+            finally:
+                await composition.shutdown(asyncio.Event())
     finally:
         logger.removeHandler(file_handler)
         file_handler.close()
 
 
+async def _daemon_stack(tmp_path, fake, model):
+    radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=0.5, model=model)
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    await radio.connect()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    server.command_queue.bind_connection_generation(lambda: radio)
+    await composition.bind_state_store(server.command_state_store)
+    attach_managed_tx_composition(server, composition)
+    return radio, composition, server
+
+
+@pytest.mark.parametrize("model", ["IC-7300", "FTX-1"])
 @pytest.mark.parametrize("teardown", ["disconnect", "shutdown"])
-async def test_disconnect_cancels_inflight_retry_without_an_error(
-    tmp_path, virtual_clock, caplog, teardown
+async def test_silent_daemon_read_timeout_cannot_lose_teardown_off(
+    tmp_path, model, teardown
 ):
-    radio, composition, _server, _handler = await stack(tmp_path)
-    radio.block_retry = True
-    await virtual_clock.elapse(1.1)
-    assert radio.retry_started.is_set()
-    caplog.clear()
+    fake = _TcpRigctldServer(silent="t")
+    await fake.start()
+    radio = composition = None
     try:
+        radio, composition, server = await _daemon_stack(tmp_path, fake, model)
+        assert fake.t_commands == 1
+        assert fake.connections == 2
+        assert radio._ptt_read_demoted
+        await _http_tx_command(server, "transmit_on")
+        await _wait_for_settlement(composition)
+        assert fake.tx_commands[-1] == "T 1"
+        async with VirtualClock.on_running_loop() as clock:
+            await clock.elapse(5)
+        assert await radio.get_freq() == 14074000
+        assert fake.t_commands == 1
         if teardown == "disconnect":
-            await composition.transport_unavailable(radio)
+            await radio.disconnect()
         else:
             await composition.shutdown(asyncio.Event())
-        assert radio.retry_cancelled.is_set()
-        await virtual_clock.elapse(5)
-        assert not [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert radio.reads == 2
-        assert ActuationOperation.PTT_ON not in radio.operations
+        assert fake.tx_commands[-1] == "T 0"
+        assert fake.t_commands == 1
     finally:
-        await composition.shutdown(asyncio.Event())
+        if composition is not None:
+            termination = asyncio.Event()
+            termination.set()
+            await composition.shutdown(termination)
+        if radio is not None:
+            await radio.disconnect()
+        await fake.stop()
 
 
-async def test_read_retry_recovers_and_positive_tx_still_refuses(
-    tmp_path, virtual_clock
-):
-    radio, composition, server, handler = await stack(tmp_path)
+async def test_polling_recovers_and_positive_tx_still_refuses(tmp_path):
+    fake = _TcpRigctldServer(refuse="t")
+    await fake.start()
+    radio = composition = None
     try:
+        radio, composition, server = await _daemon_stack(tmp_path, fake, "IC-7300")
         generation = composition._active_provider.provider_generation
-        radio.value = True
-        await virtual_clock.elapse(1.1)
-        assert radio.reads == 2
-        assert composition._arm_retry_task.done()
-        assert composition._active_provider.provider_generation == generation
-        assert radio.operations == []
-        server.command_state_store.apply_current(
-            Observation(
-                path=FieldPath.global_("tx_state", "ptt"),
-                value=True,
-                source=SourceMetadata(source="poll_response", provider="test"),
-                timestamp_monotonic=asyncio.get_running_loop().time(),
-                max_age=30,
-            )
+        assert composition.authority.radio_tx_refusal_nowait() is None
+        fake.refuse = None
+        fake._ANSWERS = {**fake._ANSWERS, "t": ("1",)}
+
+        def publish(observations):
+            for observation in observations:
+                server._http_command_service.apply_observation(observation)
+
+        poller = radio.create_observation_poller(callback=publish)
+        poller.bind_provider_generation(
+            capture=lambda: server.command_state_store.provider_generation
         )
-        response = await handler.execute(parse_line("T 1"), session_id="cat")
-        assert not response.ok
-        assert radio.operations == []
-        # An operator release remains available with positive external TX.
-        assert (await handler.execute(parse_line("T 0"), session_id="cat")).ok
+        await poller._poll_medium()
+        assert composition._active_provider.provider_generation == generation
+        assert composition.authority.radio_tx_refusal_nowait() is not None
+        handler = RigctldHandler(
+            radio,
+            RigctldConfig(),
+            state_store=server.command_state_store,
+            managed_tx_authority=composition.authority,
+            command_queue=server.command_queue,
+            command_service=server._http_command_service,
+        )
+        assert not (await handler.execute(parse_line(b"T 1"), session_id="cat")).ok
+        assert "T 1" not in fake.tx_commands
+        assert (await handler.execute(parse_line(b"T 0"), session_id="cat")).ok
         await _wait_for_settlement(composition)
-        assert radio.operations[-1] is ActuationOperation.FORCE_RECEIVE
+        assert fake.tx_commands[-1] == "T 0"
     finally:
+        # The fake's release confirmation must observe RX after its OFF.
+        fake._ANSWERS = {**fake._ANSWERS, "t": ("0",)}
+        if composition is not None:
+            await composition.shutdown(asyncio.Event())
+        if radio is not None:
+            await radio.disconnect()
+        await fake.stop()
+
+
+async def test_yaesu_recovered_tx_reaches_authority_through_polling(tmp_path):
+    radio = YaesuCatRadio("/dev/fake", profile="ftx1")
+    wire = ScriptedCatTransport(radio)
+    wire.answer = "silence"
+    path = FieldPath.global_("tx_state", "ptt")
+    profile = radio.profile
+    acquisition = profile.state_acquisition
+    assert acquisition is not None
+    radio._profile_cache = replace(
+        profile,
+        state_acquisition=replace(
+            acquisition,
+            capabilities=tuple(
+                item for item in acquisition.capabilities if item.path == path
+            ),
+            field_policies={path: acquisition.policy_for(path)},
+        ),
+    )
+    _, composition, server, handler = await stack(tmp_path, radio=radio)
+    try:
+        assert composition.authority.radio_tx_refusal_nowait() is None
+        generation = composition._active_provider.provider_generation
+
+        def publish(observations):
+            for observation in observations:
+                server._http_command_service.apply_observation(observation)
+
+        poller = radio.create_observation_poller(callback=publish)
+        poller.bind_provider_generation(
+            capture=lambda: server.command_state_store.provider_generation
+        )
+        wire.answer = "tx_cat"
+        await poller._emit_medium_observations()
+        assert composition._active_provider.provider_generation == generation
+        assert composition.authority.radio_tx_refusal_nowait() is not None
+        assert not (await handler.execute(parse_line(b"T 1"), session_id="cat")).ok
+        assert "!TX1;" not in wire.wire
+        wire.answer = "rx"
+        assert (await handler.execute(parse_line(b"T 0"), session_id="cat")).ok
+        await _wait_for_settlement(composition)
+        assert "!TX0;" in wire.wire
+    finally:
+        wire.answer = "rx"
         await composition.shutdown(asyncio.Event())
+        await radio.disconnect()
 
 
-async def test_startup_read_racing_command_path_retirement_is_not_an_error(
-    tmp_path, virtual_clock, caplog
+class _PttWire(_FakeSerialCivLink):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.on_written = asyncio.Event()
+        self.on_cancelled = asyncio.Event()
+        self.finish_on = asyncio.Event()
+        self.finish_on.set()
+        self.read_written = asyncio.Event()
+
+    async def send_written(self, frame, *, is_current=None):
+        await super().send_written(frame, is_current=is_current)
+        parsed = parse_civ_frame(frame)
+        if parsed.command == 0x1C and parsed.sub == 0:
+            if not parsed.data:
+                self.read_written.set()
+            elif parsed.data == b"\x01":
+                self.on_written.set()
+                try:
+                    await self.finish_on.wait()
+                except asyncio.CancelledError:
+                    self.on_cancelled.set()
+                    await self.finish_on.wait()
+
+    @property
+    def ptt_writes(self):
+        return [
+            bool(frame.data[0])
+            for raw in self.sent_frames
+            if (frame := parse_civ_frame(raw)).command == 0x1C
+            and frame.sub == 0
+            and frame.data
+        ]
+
+
+@pytest.fixture(
+    params=[
+        (Ic705SerialRadio, 0xA4),
+        (Ic7300SerialRadio, 0x94),
+        (Icom7610SerialRadio, 0x98),
+    ]
+)
+async def silent_serial(request, monkeypatch, virtual_clock):
+    for name in (
+        "rigplane.runtime.radio",
+        "rigplane.runtime._civ_rx",
+        "rigplane.core.civ",
+        "rigplane.backends._icom_serial_base",
+        "rigplane.runtime.managed_radio_runtime",
+    ):
+        module = import_module(name)
+        virtual_clock.scope_to(monkeypatch, module)
+        monkeypatch.setattr(module, "asyncio", asyncio)
+    cls, model_id = request.param
+    link = _PttWire(model_id=model_id)
+    radio = cls(
+        device="/dev/fake", civ_link=link, _enumerate_serial_ports_fn=lambda: []
+    )
+    await _connect_driven(radio, virtual_clock, total=10)
+    try:
+        assert radio.tx_snapshot.provider_ready
+        assert radio.tx_snapshot.radio_tx is RadioTx.UNKNOWN
+        yield radio, link
+    finally:
+        link.finish_on.set()
+        await _disconnect_driven(radio, virtual_clock)
+
+
+async def test_post_key_real_read_timeout_preserves_wire_off(
+    silent_serial, virtual_clock
 ):
-    radio = ArmReadRadio("IC-705", "unknown")
-    radio.reads = 1
-    radio.block_retry = True
-    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
-    store = StateStore()
-    store.begin_provider_generation()
-    await composition.transport_ready(radio)
-    activation = asyncio.create_task(composition.bind_state_store(store))
-    await radio.retry_started.wait()
-    retirement = asyncio.create_task(
-        composition.release_command_path(radio, 5, eligible=True)
+    radio, link = silent_serial
+    runtime = radio._managed_tx_runtime
+    owner = TxOwner(TxSource.SDK, "timeout")
+    generation = radio.tx_snapshot.provider_generation
+    for _ in range(2):
+        keyed = asyncio.create_task(runtime.request_on(owner))
+        await _drive_task(
+            virtual_clock,
+            keyed,
+            total=5,
+            step=0.01,
+            description="unanswered post-key PTT read",
+        )
+        assert (await keyed).outcome is TxOutcome.ACCEPTED
+        assert radio.tx_snapshot.provider_ready
+        assert radio.tx_snapshot.provider_generation == generation
+        assert radio.tx_snapshot.active_attempt is None
+        released = asyncio.create_task(
+            runtime.request_off(owner, radio.tx_snapshot.lease_id)
+        )
+        await _drive_task(
+            virtual_clock,
+            released,
+            total=5,
+            step=0.01,
+            description="OFF followed by unanswered confirmation",
+        )
+        await released
+        assert link.ptt_writes[-2:] == [True, False]
+        assert radio.tx_snapshot.lease_id is None
+    assert link.ptt_writes == [True, False, True, False]
+
+
+@pytest.mark.parametrize(
+    "teardown", ["soft_disconnect", "disconnect", "_shutdown_managed_tx"]
+)
+async def test_serial_teardown_sends_off_even_when_core_observes_rx(
+    silent_serial, virtual_clock, teardown
+):
+    radio, link = silent_serial
+    link.queue_response(
+        build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0x1C, sub=0, data=b"\x00")
     )
     await virtual_clock.elapse(0)
-    assert composition.authority.provider_retiring
-    radio.retry_release.set()
-    try:
-        await activation
-        await retirement
-        assert not [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert composition._arm_retry_task is None
-    finally:
-        await composition.shutdown(asyncio.Event())
+    assert radio.tx_snapshot.radio_tx is RadioTx.OFF
+    stopping = asyncio.create_task(getattr(radio, teardown)())
+    await _drive_task(
+        virtual_clock,
+        stopping,
+        total=7,
+        step=0.01,
+        description="unconditional OFF before serial teardown",
+    )
+    await stopping
+    assert link.ptt_writes == [False]
 
 
-async def test_reconnect_starts_a_new_read_retry_without_gating_ptt(
-    tmp_path, virtual_clock
+async def test_delayed_pre_key_off_cannot_suppress_release(
+    silent_serial, virtual_clock
 ):
-    radio, composition, server, _handler = await stack(tmp_path)
+    radio, link = silent_serial
+    runtime = radio._managed_tx_runtime
+    # Let the failed startup probe's reply debt expire before the next read.
+    await virtual_clock.elapse(radio._civ_runtime._ptt_reply_ledger.lifetime + 0.01)
+    link.read_written.clear()
+    prekey = asyncio.create_task(radio.read_transmit_state())
+    keyed = released = None
     try:
-        first = composition._arm_retry_task
-        generation = composition._active_provider.provider_generation
-        await composition.transport_unavailable(radio)
-        assert first.cancelled()
-        server.command_state_store.begin_provider_generation()
-        await composition.transport_ready(object())
-        assert composition._active_provider.provider_generation > generation
-        assert composition._arm_retry_task is not first
-        await _http_tx_command(server, "ptt_on")
-        await _wait_for_settlement(composition)
-        assert radio.operations[-1] is ActuationOperation.PTT_ON
-        await _http_tx_command(server, "force_off")
-        await _wait_for_settlement(composition)
-        assert radio.operations[-1] is ActuationOperation.FORCE_RECEIVE
+        await virtual_clock.elapse(0)
+        assert link.read_written.is_set()
+        link.finish_on.clear()
+        owner = TxOwner(TxSource.SDK, "delayed")
+        keyed = asyncio.create_task(runtime.request_on(owner))
+        await virtual_clock.elapse(0)
+        assert link.on_written.is_set()
+        released = asyncio.create_task(
+            runtime.request_off(owner, radio.tx_snapshot.lease_id)
+        )
+        await virtual_clock.elapse(0)
+        assert link.on_cancelled.is_set()
+        link.queue_response(
+            build_civ_frame(
+                CONTROLLER_ADDR, radio._radio_addr, 0x1C, sub=0, data=b"\x00"
+            )
+        )
+        await virtual_clock.elapse(0)
+        assert radio.tx_snapshot.radio_tx is RadioTx.OFF
+        assert radio.tx_snapshot.lease_id is not None
+        link.finish_on.set()
+        await _drive_task(
+            virtual_clock,
+            released,
+            total=5,
+            step=0.01,
+            description="release after delayed pre-key OFF reply",
+        )
+        await released
+        await keyed
+        await prekey
+        assert link.ptt_writes == [True, False]
     finally:
-        await composition.shutdown(asyncio.Event())
+        link.finish_on.set()
+        tasks = [task for task in (keyed, released, prekey) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

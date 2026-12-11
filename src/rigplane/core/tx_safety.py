@@ -104,7 +104,6 @@ class ProviderPttObservation:
     provider_generation: int
     ptt_observation_seq: int
     observed_at_monotonic: float
-    requested_at_monotonic: float | None = None
 
     def __post_init__(self) -> None:
         if self.value is RadioTx.UNKNOWN:
@@ -115,10 +114,6 @@ class ProviderPttObservation:
             raise ValueError("ptt_observation_seq must be positive")
         if not isfinite(self.observed_at_monotonic):
             raise ValueError("observed_at_monotonic must be finite")
-        if self.requested_at_monotonic is not None and not isfinite(
-            self.requested_at_monotonic
-        ):
-            raise ValueError("requested_at_monotonic must be finite")
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,10 +184,6 @@ class _Boundary:
             observation.provider_generation == self.generation
             and observation.ptt_observation_seq > self.sequence
             and observation.observed_at_monotonic >= self.not_before
-            and (
-                observation.requested_at_monotonic is None
-                or observation.requested_at_monotonic >= self.not_before
-            )
         )
 
 
@@ -370,13 +361,6 @@ class TxSafetySupervisor:
         ):
             return self._result(TxOutcome.STALE)
         self._observation = observation
-        if (
-            self._release
-            and self._release.attempts > 0
-            and observation.value is RadioTx.OFF
-            and self._release.boundary.accepts(observation)
-        ):
-            self._clear_managed()
         return self._result(TxOutcome.APPLIED)
 
     def request_on(self, owner: TxOwner) -> TxTransition:
@@ -426,35 +410,15 @@ class TxSafetySupervisor:
         return (
             self._release_current(reason)
             if self._lease
-            else self._result(TxOutcome.NOOP)
+            else self.force_unkey(TxOwner(TxSource.INTERNAL, "system"), reason=reason)
         )
 
     def force_unkey(self, owner: TxOwner, *, reason: TxReleaseReason) -> TxTransition:
-        """Adopt an unowned key so the durable OFF has a lease to run under.
-
-        The minted lease is a release obligation, never a key-down: it exists
-        only so the OFF inherits the retry ladder, generation-change survival
-        and readiness-loss parking every managed release already gets, and it
-        self-clears on the confirming observation.
-
-        This must never gate on ``TxPhase.EXTERNAL_UNOWNED`` nor require a
-        fresh PTT read first. A supervisor in a freshly started process has no
-        observation at all, so it reports ``IDLE``/``UNKNOWN`` while the rig is
-        keyed -- exactly the case this exists for (MOR-1182) -- and the read
-        that would settle the question may be broken by the same fault. Live
-        leases are refused rather than preempted; preemption is MOR-1179's
-        territory, reached by exposing ``emergency_release``.
-        """
+        """Send OFF through the existing release lane, including unowned TX."""
         if reason not in _FORCE_UNKEY_REASONS:
             raise ValueError("forced unkey requires a trusted or operator reason")
-        if self._release is not None:
-            # A durable OFF is already owed; routing this through
-            # ``_release_current`` would rewrite a foreign terminal reason.
-            return self._result(TxOutcome.IDEMPOTENT)
         if self._lease is not None:
-            return self._result(TxOutcome.BUSY)
-        if self._active is not None:
-            return self._result(TxOutcome.BUSY)
+            return self._release_current(reason)
         if not self._ready or self._generation is None:
             return self._result(TxOutcome.NOT_READY)
         now = self._clock()
@@ -518,9 +482,13 @@ class TxSafetySupervisor:
                 (self._start(ProviderAttemptKind.READ_PTT, self._read_timeout, now),),
             )
         if (
-            self._release.requested_reason is TxReleaseReason.OPERATOR_RELEASE
-            and not self._release.boundary.accepts(self._observation)
+            self._observation
+            and self._observation.value is RadioTx.OFF
+            and self._release.boundary.accepts(self._observation)
         ):
+            self._clear_managed()
+            return self._result(TxOutcome.APPLIED)
+        if not self._release.boundary.accepts(self._observation):
             self._observation = None
             self._clear_managed()
             return self._result(TxOutcome.APPLIED)
@@ -553,17 +521,25 @@ class TxSafetySupervisor:
         self._driven = False
 
     def _release_current(self, reason: TxReleaseReason) -> TxTransition:
-        if self._release:
-            self._release = replace(self._release, terminal_reason=reason)
-            return self._result(TxOutcome.IDEMPOTENT)
         now = self._clock()
-        self._begin_release(reason, now)
+        if self._release:
+            outcome = TxOutcome.IDEMPOTENT
+            self._release = replace(
+                self._release,
+                terminal_reason=reason,
+                attempts=0,
+                boundary=self._boundary(now),
+                retry_due=now,
+            )
+        else:
+            outcome = TxOutcome.ACCEPTED
+            self._begin_release(reason, now)
         if self._active:
             return self._result(
-                TxOutcome.ACCEPTED,
+                outcome,
                 self._cancel(self._active, now),
             )
-        return self._result(TxOutcome.ACCEPTED, self._service_release(force=True))
+        return self._result(outcome, self._service_release(force=True))
 
     def _begin_release(
         self, reason: TxReleaseReason, now: float, error: str | None = None

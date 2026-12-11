@@ -75,9 +75,7 @@ class _Service:
         )
         if not done and claim.effect.kind is tx.ProviderAttemptKind.READ_PTT:
             task.cancel()
-            done, _ = await asyncio.wait(
-                (task,), timeout=claim.effect.timeout_seconds
-            )
+            done, _ = await asyncio.wait((task,), timeout=claim.effect.timeout_seconds)
         if not done:
             return await self._poison(claim)
         async with self._lock:
@@ -139,7 +137,10 @@ class _Service:
 
     async def _retire(self, claim: _Claim) -> None:
         try:
-            await self._host.retire(claim.effect.provider_generation)
+            try:
+                await self._host.write(claim.effect.provider_generation, False)
+            finally:
+                await self._host.retire(claim.effect.provider_generation)
         finally:
             async with self._lock:
                 self._finish(claim)

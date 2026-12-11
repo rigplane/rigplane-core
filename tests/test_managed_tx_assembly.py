@@ -497,7 +497,9 @@ async def test_a_failed_seed_keeps_the_provider_ready_and_unknown() -> None:
         await radio.disconnect()
 
 
-async def test_failed_arm_does_not_start_an_independent_read_retry(virtual_clock) -> None:
+async def test_failed_arm_does_not_start_an_independent_read_retry(
+    virtual_clock,
+) -> None:
     radio = await _connected(_MutePtt([]))
     try:
         generation = radio.tx_snapshot.provider_generation
@@ -547,7 +549,7 @@ async def test_a_fresh_epoch_re_arms_the_very_same_runtime() -> None:
     await radio.connect()
 
     assert radio._managed_tx_runtime is runtime
-    assert radio.provider.log == ["read_ptt", "read_ptt"]
+    assert radio.provider.log == ["read_ptt", "ptt(off)", "read_ptt", "read_ptt"]
     snapshot = radio.tx_snapshot
     assert snapshot is not None
     assert (snapshot.provider_ready, snapshot.radio_tx) == (True, RadioTx.OFF)
@@ -677,6 +679,7 @@ async def test_soft_disconnect_parks_the_provider_and_recovery_re_arms_it() -> N
     assert transition.outcome is TxOutcome.NOT_READY
     assert transition.snapshot.lease_id is None
     assert "ptt(on)" not in radio.provider.log
+    assert radio.provider.log.count("ptt(off)") == 1
 
     # What ``soft_reconnect`` then does: a rebuilt CI-V port on a fresh
     # generation, and the re-arm it drives before any consumer's recovery (that

@@ -220,7 +220,10 @@ from rigplane.core.tx_observation import (
 from rigplane.core.tx_safety import (
     RadioTx,
     TxOutcome,
+    TxOwner,
+    TxReleaseReason,
     TxSafetySnapshot,
+    TxSource,
 )
 from rigplane.runtime.meter_cal import interpolate_swr
 from rigplane.commands.bound import BoundCommands
@@ -1327,20 +1330,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._civ_runtime.reset_managed_tx_generations()
 
     async def _park_managed_tx(self) -> None:
-        """Refuse keys for the length of a CI-V gap, without unpublishing.
-
-        ``soft_disconnect`` takes the data path down and expects it back, so
-        the runtime outlives it — but in between, a lease granted on the
-        strength of a provider still marked ready would have its WRITE_ON land
-        on a socket that is already closing, which is a key the supervisor
-        believes in and the rig never saw. Marking the provider not-ready first
-        makes ``request_on`` answer ``NOT_READY`` for the length of the gap,
-        and turns a lease held across it into the release that
-        :meth:`rearm_managed_tx` services against the repaired port.
-
-        Bounded and fail-soft: a gate that will not shut is not a reason to
-        refuse to tear down the path it guards.
-        """
+        """Send OFF before parking the provider for a CI-V gap."""
         composition = self._managed_tx_composition
         if composition is not None:
             async with self._managed_tx_arm_lock:
@@ -1352,10 +1342,19 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if runtime is None:
             return
         try:
-            await asyncio.wait_for(
-                runtime.set_provider_ready(ready=False),
-                timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
-            )
+            try:
+                await asyncio.wait_for(
+                    runtime.force_unkey(
+                        TxOwner(TxSource.INTERNAL, "transport"),
+                        reason=TxReleaseReason.CONTROL_TRANSPORT_LOST,
+                    ),
+                    timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
+                )
+            finally:
+                await asyncio.wait_for(
+                    runtime.set_provider_ready(ready=False),
+                    timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
+                )
         except Exception:
             logger.warning(
                 "managed TX did not park for %s ahead of soft_disconnect",
@@ -2020,8 +2019,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         keeps the session open on the control port.
 
         Managed TX is parked, not shut down (MOR-1016): the runtime survives
-        the gap and is re-armed against the repaired port, so the only thing
-        that changes here is that it stops accepting keys — see
+        the gap and is re-armed against the repaired port — see
         :meth:`_park_managed_tx`.
         """
         self._cancel_identity_read()

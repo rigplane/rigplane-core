@@ -640,11 +640,16 @@ async def test_yaesu_silent_ptt_read_leaves_the_rig_untouched(
     assert fake.stop_cw_writes == 0
     assert await _authority_is_clean(composition)
     composition.validate_state_store(store)
-    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
-    assert len(errors) == 1
-    assert "read_transmit_state" in errors[0].getMessage()
-    assert fake.model in errors[0].getMessage()
-    assert errors[0].exc_info is None
+    records = [
+        record
+        for record in caplog.records
+        if "managed TX arming" in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert "read_transmit_state" in records[0].getMessage()
+    assert fake.model in records[0].getMessage()
+    assert records[0].exc_info is None
     assert await _shutdown_terminated(composition) is ShutdownResult.TERMINATED
 
 
@@ -824,11 +829,16 @@ async def test_yaesu_unverified_ptt_reading_never_triggers_a_write(
     assert fake.stop_cw_writes == 0
     assert await _authority_is_clean(composition)
     composition.validate_state_store(store)
-    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
-    assert len(errors) == 1
-    assert "read_transmit_state" in errors[0].getMessage()
-    assert fake.model in errors[0].getMessage()
-    assert errors[0].exc_info is None
+    records = [
+        record
+        for record in caplog.records
+        if "managed TX arming" in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert "read_transmit_state" in records[0].getMessage()
+    assert fake.model in records[0].getMessage()
+    assert records[0].exc_info is None
     await composition.shutdown(asyncio.Event())
 
 
