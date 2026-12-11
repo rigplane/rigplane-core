@@ -487,16 +487,16 @@ class TxSafetySupervisor:
                 return self._result(TxOutcome.APPLIED)
             # A positive TX readback newer than the OFF write: the rig still
             # reads keyed, so the OFF is owed again (MOR-5567 rule 1).
-        elif not succeeded:
-            # The confirming read failed outright. The OFF is already on the
-            # wire, and an unknown readback never holds a release owed — the
-            # stale observation goes with it.
-            self._observation = None
-            self._clear_managed()
+            self._schedule_retry(
+                error or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
+            )
             return self._result(TxOutcome.APPLIED)
-        self._schedule_retry(
-            error or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
-        )
+        # No positive TX readback newer than the OFF write — the read failed
+        # or came back unreadable, so the TX state is unknown, and unknown
+        # never holds a release owed once the OFF is on the wire (MOR-5567
+        # rules 1-2). The stale observation goes with it.
+        self._observation = None
+        self._clear_managed()
         return self._result(TxOutcome.APPLIED)
 
     def tick(self) -> TxTransition:
