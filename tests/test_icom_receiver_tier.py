@@ -18,6 +18,8 @@ Hardware-smoke pending — these tests verify wire-bytes only.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from rigplane.core.exceptions import ReceiverNotSelectedError
@@ -33,6 +35,15 @@ from rigplane_testkit.leaked_radio_guard import fake_connected
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+async def _select(radio: IcomRadio, receiver: int | str, clock: VirtualClock) -> None:
+    """Select, then move the clock past the answer window, so a lost ACK fails
+    the test instead of leaving it waiting on a clock nobody advances."""
+    task = asyncio.ensure_future(radio.select_receiver(receiver))
+    await clock.elapse(0.05)
+    assert task.done(), "select_receiver is still waiting after its answer window"
+    task.result()
 
 
 @pytest.fixture
@@ -183,7 +194,7 @@ class TestSelectReceiver:
         virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver(0)
+        await _select(ic7610, 0, virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_MAIN_7610 in frames
         assert ic7610._radio_state.active == "MAIN"
@@ -196,7 +207,7 @@ class TestSelectReceiver:
         virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver(1)
+        await _select(ic7610, 1, virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_SUB_7610 in frames
         assert ic7610._radio_state.active == "SUB"
@@ -209,7 +220,7 @@ class TestSelectReceiver:
         virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver("main")
+        await _select(ic7610, "main", virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_MAIN_7610 in frames
 
@@ -221,7 +232,7 @@ class TestSelectReceiver:
         virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver("SUB")
+        await _select(ic7610, "SUB", virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_SUB_7610 in frames
 
@@ -234,7 +245,7 @@ class TestSelectReceiver:
     ) -> None:
         """IC-9700 uses the same 0x07 0xD0/0xD1 MAIN/SUB scheme as IC-7610."""
         mock_transport.queue_response(ACK_IC9700)
-        await ic9700.select_receiver(1)
+        await _select(ic9700, 1, virtual_clock)
         frames = _civ_bytes(mock_transport.sent_packets)
         assert SEL_SUB_9700 in frames
 
@@ -294,7 +305,7 @@ class TestGetActiveReceiver:
         virtual_clock: VirtualClock,
     ) -> None:
         mock_transport.queue_response(ACK_IC7610)
-        await ic7610.select_receiver(1)
+        await _select(ic7610, 1, virtual_clock)
         assert await ic7610.get_active_receiver() == 1
 
     @pytest.mark.asyncio
