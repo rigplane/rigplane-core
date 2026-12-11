@@ -23,7 +23,8 @@ excluded (``backend_id`` is not ``"rigplane"``). The tests below use the same
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import socket
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import pytest
@@ -36,6 +37,7 @@ from rigplane.audio.session import (
     AudioSessionState,
 )
 from rigplane.core.exceptions import ConnectionError as CoreConnectionError
+from rigplane.runtime import _control_phase
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime._connection_state import RadioConnectionState
 from scripts.soak import soak_driver
@@ -116,6 +118,111 @@ def _kill_client_audio_only(radio: object) -> object:
     assert udp is not None, "client audio transport has no UDP endpoint"
     udp.close()
     return audio_t
+
+
+def _ephemeral_port_range() -> tuple[int, int]:
+    """Kernel range handed out for ``bind(port 0)`` (MOR-5589)."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            low, high = (int(v) for v in f.read().split())
+            return low, high
+    except (OSError, ValueError):
+        # No procfs (macOS): ephemeral ports are 49152-65535.
+        return 49152, 65535
+
+
+def _claim_repair_safe_audio_port() -> tuple[int, socket.socket]:
+    """Claim a local audio port no parallel run can take (MOR-5589).
+
+    The audio repair rebinds the session's fixed ``_audio_local_port``
+    after tearing the socket down; in between, a parallel worker's
+    ``bind(port 0)`` could draw the just-freed port and fail the rebind
+    with EADDRINUSE. Ports below the ephemeral range are never handed
+    out for ``bind(port 0)``, so the gap itself is safe — but two
+    processes on one host could still claim the same below-range port
+    explicitly. The claim is therefore held with a TCP socket bound to
+    the same number for the life of the stack: TCP and UDP port spaces
+    are separate, so it never blocks the product's UDP bind, yet any
+    other claimer — same process or another — meets EADDRINUSE and
+    moves on. The kernel serializes the claims, so no lanes, slots, or
+    counters are needed. Returns the port and its holder; the holder
+    stays open until the test ends.
+    """
+    low, _ = _ephemeral_port_range()
+    port = low - 1
+    while port > 1024:
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            holder.bind(("127.0.0.1", port))
+        except OSError:
+            holder.close()
+            port -= 1
+            continue
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            holder.close()
+            port -= 1
+            continue
+        finally:
+            probe.close()
+        return port, holder
+    raise AssertionError(f"no free non-ephemeral local audio port below {low}")
+
+
+@pytest.fixture(autouse=True)
+def _repair_safe_audio_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Give every stack one claimed audio port, held for its life (MOR-5589).
+
+    Wraps ``_start_simulator_stack`` so the product's own login bind
+    takes the claimed below-ephemeral port for audio (CI-V keeps port
+    0), held across processes by a TCP socket until the test ends.
+    """
+    holders: list[socket.socket] = []
+    real_start = soak_driver._start_simulator_stack
+
+    async def _start_with_fixed_audio_port(*args: Any, **kwargs: Any) -> Any:
+        port, holder = _claim_repair_safe_audio_port()
+        holders.append(holder)
+        # Shim ``_control_phase._socket`` alone (other modules keep
+        # their own reference): binds through it are exactly the
+        # login CI-V/audio pair, so the second takes the claimed
+        # port, which the product records, advertises and reuses.
+        real_module, binds = _control_phase._socket, [0]
+
+        class _ClaimSocket(real_module.socket):  # type: ignore[misc]
+            def bind(self, addr: Any) -> None:
+                host, bport, *rest = addr
+                if bport == 0:
+                    binds[0] += 1
+                    if binds[0] % 2 == 0:
+                        addr = (host, port, *rest)
+                return super().bind(addr)
+
+        class _Shim:
+            socket = _ClaimSocket
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_module, name)
+
+        _control_phase._socket = _Shim()  # type: ignore[assignment]
+        try:
+            return await real_start(*args, **kwargs)
+        except BaseException:
+            holder.close()
+            raise
+        finally:
+            _control_phase._socket = real_module
+
+    monkeypatch.setattr(
+        soak_driver, "_start_simulator_stack", _start_with_fixed_audio_port
+    )
+    yield
+    for holder in holders:
+        holder.close()
 
 
 async def _drive_rx_silent(radio: Any, heartbeat: float | None = None) -> float:
