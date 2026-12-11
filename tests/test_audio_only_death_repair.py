@@ -309,6 +309,14 @@ async def test_rx_silent_repairs_but_soft_reconnect_and_error_watchdog_do_not() 
             assert heartbeat is not None
             async with asyncio.timeout(RESUME_BOUND_S):
                 audio_t = _kill_client_audio_only(radio)
+                # Settle the dead leg's reader and playout before the silence
+                # decision (MOR-5548, MOR-5584): the playout timer still holds
+                # pre-death frames, and its callback can land after the episode
+                # opens, so the repair reads "frames resumed" and stops before
+                # its first teardown. ``stop_rx`` drops the held frames and
+                # cancels that timer.
+                await radio.stop_rx()
+                _drain(sub)
                 t_death = await _drive_rx_silent(radio, heartbeat)
                 assert silent_seen.is_set()
                 assert repair_tasks, "rx_silent did not start a repair task"
