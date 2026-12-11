@@ -240,7 +240,6 @@ class ManagedTxAuthority:
         # both); unkeying, settlement, scheduler and shutdown never take it.
         self._tx_admission_lock = asyncio.Lock()
         self._state = ManagedTxState()
-        self._latest_on_epoch = 0
         self._change_listeners: set[ManagedTxChangeListener] = set()
         self._provider_generation = provider_generation
         self._generation_high_water = (
@@ -654,10 +653,8 @@ class ManagedTxAuthority:
                     error=error,
                 )
             )
-        # A rejected key-down returns the held state; ``release_required``
-        # with an RX intent is what marks the release as still owed
-        # (MOR-3810). The empty effect list still schedules the
-        # ``force_receive`` retry when ``_execute`` refreshes the retry.
+        # The empty effect list still schedules the owed release retry
+        # when ``_execute`` refreshes the retry.
         return ManagedTxTransition(rejected.state, ManagedTxOutcome.REJECTED)
 
     async def _start_ptt_operation(
@@ -865,8 +862,7 @@ class ManagedTxAuthority:
     ) -> bool:
         if operation is ActuationOperation.FORCE_RECEIVE:
             return (
-                token.effect_epoch >= self._latest_on_epoch
-                and not (self._closing or self._closed or self._terminated)
+                not (self._closing or self._closed or self._terminated)
                 and not (
                     self._shutdown_termination is not None
                     and self._shutdown_termination.is_set()
@@ -1527,8 +1523,13 @@ class ManagedTxAuthority:
         self._state = transition.state
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
-        if was_clean and self._state.intent.kind is not ManagedTxIntentKind.RX:
-            self._latest_on_epoch = self._state.effect_epoch
+        if (
+            changed
+            and isinstance(event, (PttDown, TransmitOn))
+            and transition.outcome is ManagedTxOutcome.ACCEPTED
+        ):
+            self._retry_due = None
+            self._not_transmitting_due = None
         if self._state_is_clean_locked():
             if not was_clean:
                 self._idle_since = self._clock()

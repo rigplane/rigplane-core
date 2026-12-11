@@ -214,8 +214,6 @@ class ManagedTxEffectLane:
                 ):
                     return None
                 self._slots[slot] = (token, operation)
-            if operation in _ON_OPERATIONS:
-                self._latest_on_epoch = max(self._latest_on_epoch, token.effect_epoch)
             loop = asyncio.get_running_loop()
             claim = _Claim(token, operation, deadline, loop.create_future(), is_current)
             self._claims[(token, operation)] = claim
@@ -223,7 +221,8 @@ class ManagedTxEffectLane:
                 active_ons = tuple(
                     active
                     for active in self._claims.values()
-                    if active is not claim and active.operation in _ON_OPERATIONS
+                    if active.operation in _ON_OPERATIONS
+                    and active.token.effect_epoch <= token.effect_epoch
                 )
                 claim.isolation = tuple(self._displaced)
                 for active in active_ons:
@@ -256,6 +255,18 @@ class ManagedTxEffectLane:
         try:
             if claim.operation in _ON_OPERATIONS:
                 async with self._on_lane:
+                    # Admission has already committed the new intent. Give older
+                    # unkeys their bounded turn on the wire before starting ON's
+                    # attempt budget, regardless of how they settle.
+                    while releases := tuple(
+                        active.result
+                        for active in self._claims.values()
+                        if active.operation is ActuationOperation.FORCE_RECEIVE
+                        and active.token.effect_epoch < claim.token.effect_epoch
+                    ):
+                        waiting_since = self._clock()
+                        await asyncio.wait(releases)
+                        claim.deadline += self._clock() - waiting_since
                     await self._invoke(claim)
             else:
                 await self._invoke(claim)
@@ -300,6 +311,10 @@ class ManagedTxEffectLane:
         async with self._lock:
             if not self._is_current(claim):
                 return _Outcome(ActuationResult.REJECTED, "stale before dispatch")
+            if claim.operation in _ON_OPERATIONS:
+                # Invalidate the wire currency of any older release task that
+                # outlived its attempt deadline before this key can be written.
+                self._latest_on_epoch = claim.token.effect_epoch
             claim.started = True
             claim.provider = asyncio.create_task(
                 self._actuator.actuate(

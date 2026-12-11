@@ -261,8 +261,6 @@ def submission_refusal_reason(
     reason = getattr(transition, "reason", None)
     if isinstance(reason, ManagedTxRefusalReason):
         return reason
-    if submission_refused_for_release_debt(submission):
-        return ManagedTxRefusalReason.RELEASE_IN_PROGRESS
     intent = getattr(getattr(transition, "state", None), "intent", None)
     owner_token = getattr(intent, "owner_token", None)
     if (
@@ -272,25 +270,6 @@ def submission_refusal_reason(
     ):
         return ManagedTxRefusalReason.TX_HELD_BY_OTHER
     return ManagedTxRefusalReason.OTHER
-
-
-def submission_refused_for_release_debt(submission: object) -> bool:
-    """Whether a refused receipt proves a release is still owed (MOR-3810).
-
-    Only the receipt's immutable transition state is evidence (the MOR-3684
-    discipline): a rejected key-down returns the held state, and
-    ``release_required`` together with an RX intent means a release is
-    being sought, not a latched transmit (which also owes a release) or a
-    missing authority.
-    """
-    state = getattr(getattr(submission, "transition", None), "state", None)
-    return (
-        getattr(submission, "outcome", None) is ManagedTxOutcome.REJECTED
-        and state is not None
-        and bool(getattr(state, "release_required", False))
-        and getattr(getattr(state, "intent", None), "kind", None)
-        is ManagedTxIntentKind.RX
-    )
 
 
 def _token(
@@ -389,14 +368,12 @@ def reduce_managed_tx(
     if isinstance(event, PttDown):
         if state.intent == ManagedTxIntent.ptt(event.owner_token):
             return ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
-        if state.intent.kind is not ManagedTxIntentKind.RX or state.release_required:
+        if state.intent.kind is not ManagedTxIntentKind.RX:
             return ManagedTxTransition(
                 state,
                 ManagedTxOutcome.REJECTED,
                 reason=(
-                    ManagedTxRefusalReason.RELEASE_IN_PROGRESS
-                    if state.intent.kind is ManagedTxIntentKind.RX
-                    else ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                    ManagedTxRefusalReason.TX_HELD_BY_OTHER
                     if state.intent.kind is ManagedTxIntentKind.PTT
                     else ManagedTxRefusalReason.OTHER
                 ),
@@ -411,15 +388,11 @@ def reduce_managed_tx(
     if isinstance(event, TransmitOn):
         if state.intent.kind is ManagedTxIntentKind.TRANSMIT:
             return ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
-        if state.intent.kind is not ManagedTxIntentKind.RX or state.release_required:
+        if state.intent.kind is not ManagedTxIntentKind.RX:
             return ManagedTxTransition(
                 state,
                 ManagedTxOutcome.REJECTED,
-                reason=(
-                    ManagedTxRefusalReason.RELEASE_IN_PROGRESS
-                    if state.intent.kind is ManagedTxIntentKind.RX
-                    else ManagedTxRefusalReason.TX_HELD_BY_OTHER
-                ),
+                reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
             )
         return _on(
             state,
