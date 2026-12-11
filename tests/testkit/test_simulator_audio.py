@@ -383,6 +383,19 @@ async def _recv_type(client: _UdpClient, ptype: int, timeout: float = 2.0) -> by
             return pkt
 
 
+async def _await_rx_frame(client: _UdpClient) -> bytes:
+    """Wait until an RX audio datagram arrives on ``client`` and return it."""
+
+    def _take() -> bytes:
+        while not client.queue.empty():
+            pkt = client.queue.get_nowait()
+            if len(pkt) > AUDIO_HEADER_SIZE:
+                return pkt
+        return b""
+
+    return await await_until(_take, description="simulator RX audio frame")
+
+
 def _u16be(pkt: bytes, off: int) -> int:
     return struct.unpack_from(">H", pkt, off)[0]
 
@@ -820,11 +833,20 @@ async def test_audio_port_silence_blacks_out_only_the_audio_port(
     ctrl = await _udp()
     try:
         await _open_audio(client, server)
-        assert _rx_frames(await _collect_audio(client, 0.1))
+        await _await_rx_frame(client)
 
+        before = time.monotonic()
         server.audio_port_silence(at=0.0, for_seconds=0.5)
-        await asyncio.sleep(0.02)  # the window arms on the next loop tick
+        await await_until(
+            lambda: server._audio_silent_until > 0,
+            description="audio silence window to arm",
+        )
+        after = time.monotonic()
+        # The window lasts exactly what was asked, whatever a loaded host does to the
+        # waits below: its end was set between ``before`` and ``after``, 0.5 s ahead.
+        assert before + 0.5 <= server._audio_silent_until <= after + 0.5
         await _drain(client)  # pre-window packets still arriving
+        sent_while_silent = server.audio_rx_frames_sent
         client.send(_ayt(), server.audio_port)
         await client.expect_silence(0.12)
         client.send(_ping(), server.audio_port)
@@ -833,16 +855,18 @@ async def test_audio_port_silence_blacks_out_only_the_audio_port(
         ctrl.send(_ayt(), server.control_port)  # control port unaffected
         assert struct.unpack_from("<H", await ctrl.recv(), 4)[0] == _PT_I_AM_HERE
 
-        await asyncio.sleep(0.35)  # window expired
+        await await_until(
+            lambda: server.audio_rx_frames_sent > sent_while_silent,
+            description="RX audio to resume after silence window",
+        )
         client.send(_ayt(), server.audio_port)
         await _recv_type(client, _PT_I_AM_HERE)
 
-        frames = _rx_frames(await _collect_audio(client, 0.2))
-        assert frames  # RX resumed with the window
+        frame = await _await_rx_frame(client)
         # Both sequences keep stepping through the silence while nothing is
         # sent, modelling the recorded outage where the client saw lost
         # packets (`audio_rx_frames_sent` counts only sent packets).
-        assert _u16be(frames[0][1], 0x12) > 24
+        assert _u16be(frame, 0x12) > 24
     finally:
         ctrl.close()
 
