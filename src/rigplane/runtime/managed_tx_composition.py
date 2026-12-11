@@ -39,6 +39,8 @@ from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 logger = logging.getLogger(__name__)
 
 _PTT_PATH = FieldPath.global_("tx_state", "ptt")
+_ARM_RETRIES = 3
+_ARM_RETRY_DELAY_S = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +183,7 @@ class ManagedTxComposition:
         self._transition_lock = asyncio.Lock()
         self._transition_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
+        self._arm_retry_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[ShutdownResult] | None = None
 
     @property
@@ -299,6 +302,7 @@ class ManagedTxComposition:
     async def _release_transport_locked(self, identity: object) -> None:
         if self._live_transport_identity is not identity:
             return
+        await self._cancel_arm_retry()
         if self._active_provider is not None:
             submission = await self._authority.submit_force_off()
             await submission.wait_settlement()
@@ -379,6 +383,7 @@ class ManagedTxComposition:
         observation_generation = int(store.provider_generation)
         if observation_generation != self._observation_generation:
             return
+        await self._cancel_arm_retry()
         self._next_provider_generation += 1
         event = _ProviderEvent(
             self._next_provider_generation, observation_generation, identity
@@ -462,7 +467,7 @@ class ManagedTxComposition:
         # this process owns; provider_available() then issues the
         # force_receive under its own lock, before any ingress can key.
         try:
-            startup_release = await self._record_startup_release()
+            startup_release = await self._record_startup_release(event)
             await self._authority.provider_available(event.provider_generation)
         except BaseException:
             # Any abort — a failed publication or a cancellation of the
@@ -479,7 +484,9 @@ class ManagedTxComposition:
         if startup_release is not None:
             await self._log_startup_release(startup_release)
 
-    async def _record_startup_release(self) -> _StartupRelease | None:
+    async def _record_startup_release(
+        self, event: _ProviderEvent
+    ) -> _StartupRelease | None:
         """MOR-4186: record a release debt for a rig still keyed at the edge.
 
         Runs once at every provider activation — process start and every
@@ -502,11 +509,7 @@ class ManagedTxComposition:
         unconfirmed release keeps the authority's fail-closed retry
         policy and its visible release debt, surfaced by
         :meth:`_log_startup_release` as "may still be transmitting";
-        nothing here reports the rig as receiving. A PTT read that
-        fails or is unreadable does nothing (no blind writes) and logs
-        at INFO; an unverified "transmitting" reading also leaves the
-        rig untouched and logs at WARNING. Never raises: this is part
-        of the connect path.
+        nothing here reports the rig as receiving.
         """
         actuator = self._actuator
         if not isinstance(actuator, TransmitStateReadable):
@@ -533,36 +536,16 @@ class ManagedTxComposition:
                 return None
             reading = await actuator.read_transmit_state()
         except Exception:
-            # Not an error: a radio whose PTT cannot be established is
-            # left untouched (no blind writes).
-            logger.info(
-                "managed_tx.startup_unkey: PTT read at connect failed; "
-                "leaving the rig untouched",
-                exc_info=True,
-            )
+            self._arm_read_failed(event, model_label)
+            return None
+        if (
+            reading.value is None
+            or reading.failure is not None
+            or not reading.verified_readback
+        ):
+            self._arm_read_failed(event, model_label)
             return None
         if reading.value is not True:
-            if reading.value is None:
-                logger.info(
-                    "managed_tx.startup_unkey: PTT unreadable at connect "
-                    "(%s); leaving the rig untouched",
-                    reading.failure or "no value",
-                )
-            return None
-        if reading.failure is not None or not reading.verified_readback:
-            # The read contract: a returned value does not by itself prove
-            # a fresh physical-radio read, so an unverified "transmitting"
-            # is not the positive answer rule 4 requires.
-            logger.warning(
-                "managed_tx.startup_unkey: backend=%s model=%s PTT "
-                "reading at connect says transmitting without a "
-                "verified readback (failure=%s verified=%s); leaving "
-                "the rig untouched",
-                backend_label,
-                model_label,
-                reading.failure,
-                reading.verified_readback,
-            )
             return None
         try:
             await self._authority.submit_force_off()
@@ -577,6 +560,63 @@ class ManagedTxComposition:
             )
             return None
         return _StartupRelease(backend_label, model_label)
+
+    def _arm_read_failed(self, event: _ProviderEvent, model: str) -> None:
+        if (
+            not self._candidate_is_current(event)
+            or self._shutdown_task is not None
+            or self._authority.provider_retiring
+        ):
+            return
+        self._log_arm_read_failure(model)
+        self._arm_retry_task = asyncio.create_task(
+            self._retry_arm_read(event, model), name="managed-tx-arm-retry"
+        )
+        self._arm_retry_task.add_done_callback(self._harvest)
+
+    @staticmethod
+    def _log_arm_read_failure(model: str) -> None:
+        logger.error(
+            "managed TX arming failed at read_transmit_state for model=%s; "
+            "TX state is UNKNOWN",
+            model,
+        )
+
+    async def _retry_arm_read(self, event: _ProviderEvent, model: str) -> None:
+        actuator = self._actuator
+        if not isinstance(actuator, TransmitStateReadable):
+            return
+        for _ in range(_ARM_RETRIES):
+            await asyncio.sleep(_ARM_RETRY_DELAY_S)
+            if (
+                not self._candidate_is_current(event)
+                or self._shutdown_task is not None
+                or self._authority.provider_retiring
+            ):
+                return
+            try:
+                reading = await actuator.read_transmit_state()
+                if (
+                    reading.value is not None
+                    and reading.failure is None
+                    and reading.verified_readback
+                ):
+                    return
+            except Exception:
+                pass
+            if (
+                not self._candidate_is_current(event)
+                or self._shutdown_task is not None
+                or self._authority.provider_retiring
+            ):
+                return
+            self._log_arm_read_failure(model)
+
+    async def _cancel_arm_retry(self) -> None:
+        task, self._arm_retry_task = self._arm_retry_task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _log_startup_release(self, release: _StartupRelease) -> None:
         """Log the startup release outcome from the post-availability state.
@@ -616,6 +656,8 @@ class ManagedTxComposition:
         )
 
     def _poison_active(self) -> None:
+        if self._arm_retry_task is not None:
+            self._arm_retry_task.cancel()
         event = self._active_provider
         if event is None:
             return
@@ -652,6 +694,7 @@ class ManagedTxComposition:
     async def _retire_once(self, event: _ProviderEvent) -> None:
         if event.provider_generation in self._retired_generations:
             return
+        await self._cancel_arm_retry()
         await self._retire_provider(event)
         self._retired_generations.add(event.provider_generation)
 
@@ -677,6 +720,7 @@ class ManagedTxComposition:
 
     async def _complete_shutdown(self, termination: asyncio.Event) -> ShutdownResult:
         try:
+            await self._cancel_arm_retry()
             task = self._transition_task
             if task is not None:
                 await asyncio.shield(task)

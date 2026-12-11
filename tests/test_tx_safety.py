@@ -115,14 +115,23 @@ def settle_on(
     return effect
 
 
-def test_on_requires_ready_authoritative_off(
+def test_on_refuses_positive_tx_readback(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
     assert supervisor.request_on(owner).outcome is TxOutcome.NOT_READY
     supervisor.replace_provider(1, ready=True)
-    assert supervisor.request_on(owner).outcome is TxOutcome.RADIO_NOT_OFF
     observe(supervisor, clock, RadioTx.ON)
     assert supervisor.request_on(owner).outcome is TxOutcome.RADIO_NOT_OFF
+
+
+def test_unknown_tx_does_not_refuse_on(
+    supervisor: TxSafetySupervisor, owner: TxOwner
+) -> None:
+    supervisor.replace_provider(1, ready=True)
+    result = supervisor.request_on(owner)
+    assert result.outcome is TxOutcome.ACCEPTED
+    assert result.snapshot.radio_tx is RadioTx.UNKNOWN
+    assert result.effects[0].kind is ProviderAttemptKind.WRITE_ON
 
 
 def test_acquire_emits_one_bounded_on_and_fixed_watchdog(
@@ -472,14 +481,15 @@ def test_release_read_failure_schedules_retry(
     assert supervisor.tick().effects[0].kind is ProviderAttemptKind.WRITE_OFF
 
 
-def test_acquisition_read_failure_fails_closed(
+def test_acquisition_read_failure_does_not_force_off(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
     _, on = acquire(supervisor, clock, owner)
     read = settle_on(supervisor, on)
     result = supervisor.settle_attempt(read.id, 1, succeeded=False)
-    assert result.effects[0].kind is ProviderAttemptKind.WRITE_OFF
-    assert result.snapshot.release_reason is TxReleaseReason.CONTROL_TRANSPORT_LOST
+    assert result.effects == ()
+    assert result.snapshot.release_reason is None
+    assert result.snapshot.owner == owner
 
 
 @pytest.mark.parametrize("settle_on_first", [False, True])

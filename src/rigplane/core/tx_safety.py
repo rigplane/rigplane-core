@@ -381,7 +381,7 @@ class TxSafetySupervisor:
             return self._result(TxOutcome.BUSY)
         if not self._ready or self._generation is None:
             return self._result(TxOutcome.NOT_READY)
-        if not self._observation or self._observation.value is not RadioTx.OFF:
+        if self._observation and self._observation.value is RadioTx.ON:
             return self._result(TxOutcome.RADIO_NOT_OFF)
         now = self._clock()
         self._lease = _Lease(self._id_factory(), owner)
@@ -493,15 +493,6 @@ class TxSafetySupervisor:
             )
 
         if not self._release:
-            if attempt.kind is ProviderAttemptKind.READ_PTT and not succeeded:
-                self._begin_release(
-                    TxReleaseReason.CONTROL_TRANSPORT_LOST,
-                    now,
-                    error or "read_ptt_failed",
-                )
-                return self._result(
-                    TxOutcome.APPLIED, self._service_release(force=True, now=now)
-                )
             return self._result(TxOutcome.APPLIED)
 
         if self._release.attempts == 0:

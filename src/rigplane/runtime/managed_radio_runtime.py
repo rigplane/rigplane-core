@@ -316,7 +316,9 @@ class ManagedRadioRuntime:
                 raise error
             return transition
 
-    async def request_fresh_ptt(self) -> TxTransition:
+    async def request_fresh_ptt(
+        self, *, retire_on_failure: bool = True
+    ) -> TxTransition:
         async with self._lifecycle_change:
             async with self._lifecycle_lock:
                 generation = self._provider_generation
@@ -335,6 +337,10 @@ class ManagedRadioRuntime:
                     return self._not_ready()
                 if error is None and self._observation_version != version:
                     return TxTransition(TxOutcome.APPLIED, self.tx_snapshot)
+                if not retire_on_failure:
+                    if error is not None:
+                        raise error
+                    raise RuntimeError("provider returned no authoritative PTT")
                 retirement_task = self._begin_retirement()
                 self._advance_provider()
             retirement_error = await self._await_retirement(retirement_task)
