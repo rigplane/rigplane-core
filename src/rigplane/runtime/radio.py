@@ -312,6 +312,16 @@ _MANAGED_TX_PROBE_TIMEOUT_S: float = 0.5
 # the remaining headroom covers ticker cancellation and port retirement.
 _MANAGED_TX_TEARDOWN_TIMEOUT_S: float = 5.0
 
+# Plain-text reason a key is refused when managed-TX arming failed at a step
+# (MOR-5567). Keyed by the ``step`` labels ``_run_managed_tx_arm`` uses; the
+# runtime carries the entry to every ingress that renders a ``NOT_READY``
+# refusal, so the operator reads why instead of "provider_not_ready".
+_MANAGED_TX_ARM_FAILURE_REASONS: dict[str, str] = {
+    "ptt_probe": "the radio did not answer the PTT probe",
+    "replace_provider": "the managed TX port could not be captured",
+    "request_fresh_ptt": "the radio did not report its PTT state",
+}
+
 
 async def _managed_tx_provider_released_by_disconnect() -> None:
     """``ManagedRadioRuntime.shutdown``'s release hook, deliberately empty.
@@ -1318,6 +1328,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             self._managed_tx_runtime = runtime
         step = "ptt_probe"
+        error: BaseException | None = None
+        armed = False
         try:
             if await self._managed_tx_provider_answers_ptt():
                 step = "replace_provider"
@@ -1333,22 +1345,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         self._civ_transport,
                     )
                     step = "request_fresh_ptt"
-                    if (await runtime.request_fresh_ptt()).outcome is TxOutcome.APPLIED:
-                        return
-            logger.error(
-                "managed TX arming for %s did not complete at %s; TX stays "
-                "refused until a later connect re-arms it",
-                runtime.target_id,
-                step,
-            )
-        except Exception:
-            logger.error(
-                "managed TX arming for %s raised at %s; TX stays refused until "
-                "a later connect re-arms it",
-                runtime.target_id,
-                step,
-                exc_info=True,
-            )
+                    armed = (
+                        await runtime.request_fresh_ptt()
+                    ).outcome is TxOutcome.APPLIED
+        except Exception as exc:
+            error = exc
+        if armed:
+            runtime.note_arm_failure(None)
+            return
+        self._report_managed_tx_arm_failure(runtime, step, error)
         # Degrade, never disappear.  A step-4 failure has already retired the
         # port and marked the (new) provider not-ready, so this is a no-op
         # there; the probe and capture paths need it stated explicitly.
@@ -1360,6 +1365,59 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 runtime.target_id,
                 exc_info=True,
             )
+
+    def _report_managed_tx_arm_failure(
+        self, runtime: ManagedRadioRuntime, step: str, error: BaseException | None
+    ) -> None:
+        """The one record of a failed arm, wherever the arm was attempted.
+
+        Connect, recovery and the on-demand arm of MOR-5567 all run
+        :meth:`_run_managed_tx_arm`, so this single call site is the whole
+        error-reporting path: one ``logger.error`` per failure carrying the
+        failing step and the radio model, which is what a host application's
+        log-scraping reporter (e.g. a Sentry logging integration) forwards.
+        The same plain reason is published on the runtime
+        (:meth:`~rigplane.runtime.managed_radio_runtime.ManagedRadioRuntime.arm_failure_reason`),
+        which is what web, rigctld and the CLI show alongside the refusal.
+
+        The exception case: an arm that failed only because ``disconnect()``
+        began underneath it is not an error — ``shutdown_pending`` makes the
+        steps answer not-ready by design, and reporting it would page somebody
+        for a normal teardown.
+        """
+        if runtime.shutdown_pending:
+            logger.debug(
+                "managed TX arming for %s did not complete at %s: the radio "
+                "is disconnecting",
+                runtime.target_id,
+                step,
+            )
+            return
+        reason = _MANAGED_TX_ARM_FAILURE_REASONS[step]
+        runtime.note_arm_failure(reason)
+        logger.error(
+            "managed TX arming failed for %s (model %s) at %s: %s",
+            runtime.target_id,
+            self.model,
+            step,
+            reason,
+            exc_info=error,
+        )
+
+    async def _rearm_managed_tx_on_demand(self, runtime: ManagedRadioRuntime) -> None:
+        """Re-arm because a key found ``runtime`` without a live provider.
+
+        The on-demand half of MOR-5567, called by
+        :meth:`~rigplane.runtime.managed_radio_runtime.ManagedRadioRuntime.request_on`
+        ahead of its refusal. The identity check is the disconnect race: a key
+        in flight while ``disconnect()`` retires this runtime must not build a
+        second one over a session that is going away — only ``connect()``
+        brings a runtime back (:meth:`rearm_managed_tx`). Past the check this
+        is the ordinary re-arm, lock and all.
+        """
+        if self._managed_tx_runtime is not runtime:
+            return
+        await self.rearm_managed_tx()
 
     async def _shutdown_managed_tx(self) -> None:
         """Stop supervised TX while the CI-V path can still carry the OFF.

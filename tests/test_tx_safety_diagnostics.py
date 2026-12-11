@@ -182,6 +182,7 @@ async def test_the_payload_carries_the_supervisors_own_lease_owner_and_watchdog(
     assert payload["provider"] == {
         "generation": snapshot.provider_generation,
         "ready": True,
+        "notReadyReason": None,
     }
     assert payload["watchdog"]["armed"] is True
     assert payload["watchdog"]["deadlineMonotonic"] == pytest.approx(
@@ -233,6 +234,25 @@ async def test_an_acked_key_with_no_observation_is_not_confirmed_rf() -> None:
     assert confirmed["phase"] == "keyed"
     assert confirmed["rfConfirmed"] is True
     assert confirmed["radioTx"] == "on"
+
+
+async def test_the_provider_block_names_the_arm_failure_reason() -> None:
+    """MOR-5567: a failed arm's plain reason rides the diagnostics document.
+
+    The web half of "the user sees why": the radio's arming path records the
+    reason on the runtime, and the ``txSafety`` block carries it next to the
+    ``ready`` flag that refuses the key. A healthy arm reports ``None``.
+    """
+    radio, runtime = await _armed(_Provider([]))
+    runtime.note_arm_failure("the radio did not answer the PTT probe")
+
+    payload = build_tx_safety_payload(radio)
+
+    assert payload["provider"]["ready"] is True
+    assert (
+        payload["provider"]["notReadyReason"]
+        == "the radio did not answer the PTT probe"
+    )
 
 
 async def test_a_driven_release_only_lease_advertises_no_armed_watchdog() -> None:

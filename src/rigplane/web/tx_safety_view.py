@@ -83,6 +83,12 @@ def build_tx_safety_payload(
     if not isinstance(snapshot, TxSafetySnapshot):
         return {"status": "no_snapshot", "ingress": ingress}
     view = _snapshot_view(snapshot, time.monotonic() if now is None else now)
+    # The plain reason the provider is not keyable after a failed arm
+    # (MOR-5567); ``None`` on a healthy arm. Read off the supervisor, not the
+    # snapshot: the reason belongs to the radio's arming path, not the reducer.
+    view["provider"]["notReadyReason"] = getattr(
+        supervisor, "arm_failure_reason", None
+    )
     return {"status": "managed", **view, "ingress": ingress}
 
 

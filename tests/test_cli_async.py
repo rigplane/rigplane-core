@@ -669,6 +669,29 @@ class TestCmdPttManagedIngress:
         assert radio.bare_writes == []
 
     @pytest.mark.asyncio
+    async def test_a_key_refused_for_a_failed_arm_prints_the_reason(
+        self, held, capsys
+    ) -> None:
+        # MOR-5567: when arming is why the key was refused, the operator reads
+        # the plain reason, not the ``provider_not_ready`` enum.
+        log: list[str] = []
+        runtime = ManagedRadioRuntime(
+            "cli-arm-failure",
+            service_factory=managed_tx_effect_service,
+            provider_lifecycle=_Provider(log),
+        )
+        runtime.note_arm_failure("the radio did not answer the PTT probe")
+        radio = _RuntimeRadio(runtime)
+
+        rc = await _cmd_ptt(radio, Namespace(state="on", hold_seconds=None))
+
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "the radio did not answer the PTT probe" in captured.err
+        assert log == []  # refused before any write
+
+    @pytest.mark.asyncio
     async def test_a_refused_release_with_no_privileged_surface_exits_non_zero(
         self, capsys
     ) -> None:

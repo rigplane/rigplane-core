@@ -4077,9 +4077,13 @@ async def _hold_ptt(
         transition = await managed.set_ptt(True)
         if transition.outcome not in _TX_KEY_ACCEPTED:
             # Announcing a transmission here would tell the operator the rig
-            # is keyed when the supervisor refused the key.
+            # is keyed when the supervisor refused the key. The arm-failure
+            # reason (MOR-5567) is plainer than the outcome enum when arming
+            # is why the key was refused.
+            reason = getattr(managed.supervisor, "arm_failure_reason", None)
+            detail = reason if reason is not None else str(transition.outcome)
             print(
-                f"Error: managed TX refused PTT on ({transition.outcome}).",
+                f"Error: managed TX refused PTT on ({detail}).",
                 file=sys.stderr,
             )
             return 1

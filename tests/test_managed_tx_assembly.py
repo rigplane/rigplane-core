@@ -284,8 +284,9 @@ class _AssembledRadio(CoreRadio):
         *,
         answers_probe: bool = True,
         host: str = "127.0.0.1",
+        model: str = "IC-7610",
     ) -> None:
-        super().__init__(host, model="IC-7610")
+        super().__init__(host, model=model)
         self.provider = provider
         self.answers_probe = answers_probe
         self.probes: list[bytes] = []
@@ -365,9 +366,10 @@ async def _connected(
     *,
     answers_probe: bool = True,
     host: str = "127.0.0.1",
+    model: str = "IC-7610",
 ) -> _AssembledRadio:
     radio = _AssembledRadio(
-        provider or _Provider([]), answers_probe=answers_probe, host=host
+        provider or _Provider([]), answers_probe=answers_probe, host=host, model=model
     )
     _LIVE.append(radio)
     await radio.connect()
@@ -1354,3 +1356,172 @@ async def test_a_recovery_rearm_cannot_arm_a_switched_off_radio(
 
     assert radio.managed_tx is None
     assert radio._managed_tx_runtime is None
+
+
+# ===========================================================================
+# MOR-5567 -- a key arms on demand; only a failed arm refuses, with a reason
+# ===========================================================================
+
+
+def _arm_failures(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """The one error record an arm failure may emit (MOR-5567)."""
+    return [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and "managed TX arming failed" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("model", ("IC-7610", "IC-7300", "FTX-1"))
+async def test_a_key_arms_on_demand_after_a_connect_time_probe_failure(
+    model: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The silent refusal this issue removes: connect's arm failed at the
+    # probe, and every key used to be refused until the *next connect*. The
+    # first key now retries the arm itself and keys when it lands.
+    with caplog.at_level(logging.ERROR, logger="rigplane.runtime.radio"):
+        radio = await _connected(answers_probe=False, model=model)
+        runtime = radio._managed_tx_runtime
+        assert runtime is not None
+        assert runtime.arm_failure_reason == "the radio did not answer the PTT probe"
+        radio.answers_probe = True
+
+        api = ManagedTxApi.bind(radio, _OWNER)
+        assert api is not None
+        transition = await api.set_ptt(True)
+
+    assert transition.outcome is TxOutcome.ACCEPTED
+    assert transition.snapshot.lease_id is not None
+    assert "ptt(on)" in radio.provider.log
+    assert len(radio.probes) == 2  # connect's probe, then the on-demand one
+    # The arm ran against the same runtime the facade already held.
+    assert radio._managed_tx_runtime is runtime
+    assert runtime.arm_failure_reason is None  # cleared by the successful arm
+    # Exactly one error record: connect's failure, carrying step and model.
+    failures = _arm_failures(caplog)
+    assert len(failures) == 1
+    message = failures[0].getMessage()
+    assert "ptt_probe" in message and model in message
+
+    await api.set_ptt(False)
+
+
+async def test_a_key_whose_on_demand_arm_fails_is_refused_with_the_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The rig still answers nothing: the press retries the arm once, fails
+    # again, and only then is refused -- with the plain reason on the runtime
+    # and one error record per failure, never a silent NOT_READY.
+    with caplog.at_level(logging.ERROR, logger="rigplane.runtime.radio"):
+        radio = await _connected(answers_probe=False)
+        api = ManagedTxApi.bind(radio, _OWNER)
+        assert api is not None
+
+        transition = await api.set_ptt(True)
+
+    assert transition.outcome is TxOutcome.NOT_READY
+    assert transition.snapshot.lease_id is None
+    assert radio.provider.log == []  # nothing reached the wire
+    assert len(radio.probes) == 2  # the press retried the arm exactly once
+    runtime = radio._managed_tx_runtime
+    assert runtime is not None
+    assert runtime.arm_failure_reason == "the radio did not answer the PTT probe"
+    failures = _arm_failures(caplog)
+    assert len(failures) == 2  # connect's attempt and the press's, one each
+    for record in failures:
+        message = record.getMessage()
+        assert "ptt_probe" in message and "IC-7610" in message
+
+
+async def test_a_key_rearms_after_a_seed_failure_retired_the_port() -> None:
+    # The deeper failure mode: the probe answered, the port was captured, and
+    # the seed read failed -- so the port was retired and the CI-V transport
+    # went with it. A key pressed while the data path is still down is refused
+    # without an arming attempt (there is nothing to arm against); the first
+    # key after the path is repaired arms and keys.
+    radio = await _connected(_MutePtt([]))
+    assert radio._civ_transport is None
+    api = ManagedTxApi.bind(radio, _OWNER)
+    assert api is not None
+
+    transition = await api.set_ptt(True)
+
+    assert transition.outcome is TxOutcome.NOT_READY
+    assert len(radio.probes) == 1  # no transport: no fresh probe either
+
+    # The data watchdog's repair: a fresh port and a rig that answers reads.
+    radio.provider = _Provider(radio.provider.log)
+    radio._civ_transport = _CivPort()  # type: ignore[assignment]
+
+    transition = await api.set_ptt(True)
+
+    assert transition.outcome is TxOutcome.ACCEPTED
+    assert "ptt(on)" in radio.provider.log
+    assert len(radio.probes) == 2
+
+    await api.set_ptt(False)
+
+
+@pytest.mark.parametrize("answers_probe", (True, False), ids=("steps_refused", "probe_raises"))
+async def test_an_arm_that_raced_disconnect_is_not_reported(
+    answers_probe: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Both failure shapes -- the steps answering not-ready, and the probe
+    # raising -- are ordinary when they happen because ``disconnect()`` began
+    # underneath the arm. Neither may produce the error record a host would
+    # page on.
+    radio = await _connected(answers_probe=answers_probe)
+    runtime = radio._managed_tx_runtime
+    assert runtime is not None
+    await runtime.shutdown(
+        release_provider=radio_module._managed_tx_provider_released_by_disconnect
+    )
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG, logger="rigplane.runtime.radio"):
+        await radio._run_managed_tx_arm()
+
+    assert _arm_failures(caplog) == []
+    # The reason connect's own failure left is legitimate and stays; the
+    # raced arm neither adds a record nor touches it.
+    assert runtime.arm_failure_reason == (
+        None if answers_probe else "the radio did not answer the PTT probe"
+    )
+
+
+async def test_a_key_during_shutdown_neither_arms_nor_reports(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A key racing disconnect must not key a rig the process is abandoning:
+    # no arming attempt, no error record, just the refusal.
+    radio = await _connected(answers_probe=False)
+    runtime = radio._managed_tx_runtime
+    assert runtime is not None
+    await runtime.shutdown(
+        release_provider=radio_module._managed_tx_provider_released_by_disconnect
+    )
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG, logger="rigplane.runtime.radio"):
+        transition = await runtime.request_on(_OWNER)
+
+    assert transition.outcome is TxOutcome.NOT_READY
+    assert len(radio.probes) == 1  # connect's probe; the press added none
+    assert _arm_failures(caplog) == []
+
+
+async def test_an_on_demand_rearm_for_a_retired_runtime_builds_nothing() -> None:
+    # The disconnect race from the runtime's side: a key in flight while
+    # ``disconnect()`` retired the runtime must not build a second one over a
+    # session that is going away -- only ``connect()`` brings a runtime back.
+    radio = await _connected()
+    stale = radio._managed_tx_runtime
+    assert stale is not None
+    radio._managed_tx_runtime = None  # what disconnect() leaves behind
+
+    await radio._rearm_managed_tx_on_demand(stale)
+
+    assert radio._managed_tx_runtime is None
+    assert len(radio.probes) == 1  # connect's probe; no fresh arming attempt
+    assert radio.provider.log == ["read_ptt"]  # no capture, no seed

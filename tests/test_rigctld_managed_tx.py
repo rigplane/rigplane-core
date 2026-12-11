@@ -198,6 +198,27 @@ async def test_a_refused_key_answers_rprt_and_never_reaches_the_rig(
     assert _warned(caplog, "rejected PTT ON")
 
 
+async def test_a_key_refused_for_a_failed_arm_names_the_reason(
+    managed: _MakeManaged, caplog: pytest.LogCaptureFixture
+) -> None:
+    """MOR-5567: the refusal says *why*, not just that the provider is unready.
+
+    The wire answer stays the fixed ``RPRT`` error — hamlib carries no reason
+    string — so the server-side record is where the operator reads it.
+    """
+    rig = await managed()
+    await rig.runtime.set_provider_ready(ready=False)
+    rig.runtime.note_arm_failure("the radio did not answer the PTT probe")
+
+    with caplog.at_level(logging.WARNING):
+        resp = await rig.handler.execute(_ptt("1"), session_id=_SESSION)
+
+    assert resp.error == HamlibError.ERJCTED
+    assert rig.wire == []
+    assert _warned(caplog, "rejected PTT ON")
+    assert _warned(caplog, "the radio did not answer the PTT probe")
+
+
 # ---------------------------------------------------------------------------
 # The unkey
 # ---------------------------------------------------------------------------

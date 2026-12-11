@@ -88,6 +88,7 @@ class ManagedRadioRuntime:
         self._shutdown_pending, self._shutdown_timeout = False, shutdown_timeout_seconds
         self._tick_interval = tick_interval_seconds
         self._tick_task: asyncio.Task[None] | None = None
+        self._arm_failure_reason: str | None = None
         self._effect_host = _ManagedTxEffectHost(
             self._clock, self._host_write, self._host_read, self._host_retire
         )
@@ -96,6 +97,30 @@ class ManagedRadioRuntime:
     @property
     def tx_snapshot(self) -> TxSafetySnapshot:
         return self._tx_safety.snapshot
+
+    @property
+    def shutdown_pending(self) -> bool:
+        """Whether ``shutdown`` has begun; read-only, for the arming owner.
+
+        The radio's arming path reads this to tell a genuine arm failure apart
+        from one that merely raced ``disconnect()``: only the first is an
+        error worth reporting.
+        """
+        return self._shutdown_pending
+
+    @property
+    def arm_failure_reason(self) -> str | None:
+        """Plain-text reason the last arm failed, or ``None`` once armed.
+
+        Written by the radio's arming path (:meth:`note_arm_failure`), read by
+        every ingress that refuses a key with ``NOT_READY`` so the refusal can
+        say *why* instead of naming only the outcome.
+        """
+        return self._arm_failure_reason
+
+    def note_arm_failure(self, reason: str | None) -> None:
+        """Record why arming failed; ``None`` clears it on a successful arm."""
+        self._arm_failure_reason = reason
 
     async def _service_effects(self, transition: TxTransition) -> None:
         if transition.effects:
@@ -360,7 +385,46 @@ class ManagedRadioRuntime:
         async with self._lifecycle_lock:
             return self._not_ready() if self._shutdown_pending else transition
 
+    async def _arm_on_demand(self) -> None:
+        """Give a key the arm connect could not complete, before refusing it.
+
+        A key that finds no live provider binding used to be refused
+        ``NOT_READY`` on the spot, and stayed refused until the next connect
+        re-armed (MOR-5567). Now the first key after a failed or never-attempted
+        arm asks the owning radio to re-arm — the radio's own
+        ``rearm_managed_tx``, serialised against connect and recovery by the
+        radio-side arm lock — and only a key whose arming *still* did not
+        produce a live binding is refused, by the unchanged check in
+        :meth:`request_on` below.
+
+        The check here runs outside ``_lifecycle_lock`` on purpose: the re-arm
+        re-enters this runtime through ``replace_provider``/``request_fresh_ptt``,
+        which take both lifecycle locks. It is a pre-check only — the
+        authoritative readiness decision stays the locked one in
+        :meth:`request_on`, so a retirement that races the re-arm still fails
+        closed.
+
+        Only the key path does this. Unkeys never arm: an unkey refused for a
+        missing provider is the outcome management exists to prevent. A
+        runtime already shutting down does not arm either — keying a rig the
+        process is abandoning is the worst outcome. The hook itself is
+        optional: lifecycles that predate it (test doubles, embedders) keep
+        the exact pre-MOR-5567 refusal.
+        """
+        if self._shutdown_pending or self._host_is_current(self._provider_generation):
+            return
+        lifecycle = self._provider_lifecycle
+        rearm = (
+            getattr(lifecycle, "_rearm_managed_tx_on_demand", None)
+            if lifecycle is not None
+            else None
+        )
+        if rearm is None:
+            return
+        await rearm(self)
+
     async def request_on(self, owner: TxOwner) -> TxTransition:
+        await self._arm_on_demand()
         async with self._lifecycle_lock:
             if self._shutdown_pending or not self._host_is_current(
                 self._provider_generation
