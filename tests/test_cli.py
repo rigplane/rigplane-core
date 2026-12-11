@@ -2882,13 +2882,14 @@ class TestProductionManagedTxComposition:
             ["--host", "1.2.3.4", "--model", "IC-7610", "web", "--no-rigctld"]
         )
         radio = self._Radio()
+        listening_factory = MagicMock()
         with (
             patch("rigplane.cli.create_radio", return_value=radio),
             patch("rigplane.cli.check_ports_available"),
             patch("rigplane.cli._cmd_web", new_callable=AsyncMock) as command,
         ):
             command.return_value = 0
-            result = await _run(args)
+            result = await _run(args, listening_pipeline_factory=listening_factory)
 
         assert result == 0
         assert radio.entered
@@ -2897,7 +2898,11 @@ class TestProductionManagedTxComposition:
         backstop = command.await_args.kwargs["shutdown_backstop"]
         assert isinstance(backstop, _ShutdownBackstop)
         command.assert_awaited_once_with(
-            radio, args, managed_tx_composition=composition, shutdown_backstop=backstop
+            radio,
+            args,
+            managed_tx_composition=composition,
+            shutdown_backstop=backstop,
+            listening_pipeline_factory=listening_factory,
         )
 
     @pytest.mark.asyncio

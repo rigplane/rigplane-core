@@ -11,9 +11,12 @@ get per-client codecs.
 from __future__ import annotations
 
 import json
+import asyncio
 import struct
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from rigplane.audio_bus import AudioBus
 from rigplane.radio_protocol import AudioCapable
@@ -237,6 +240,11 @@ class TestAudioFormatAck:
                 "sample_rate": 48000,
                 "channels": 1,
                 "frame_ms": 20,
+                "rx_noise_suppression": {
+                    "supported": False,
+                    "applied": False,
+                    "error": "unavailable",
+                },
             }
         ]
 
@@ -266,3 +274,270 @@ class TestAudioFormatAck:
         frame = handler._frame_queue.get_nowait()
         assert frame[1] == AUDIO_CODEC_PCM16
         assert frame[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+
+
+def _suppression_ack(ws: MagicMock) -> dict[str, Any]:
+    messages = [json.loads(c.args[0]) for c in ws.send_text.await_args_list]
+    return [m for m in messages if m["type"] == "audio_format"][-1][
+        "rx_noise_suppression"
+    ]
+
+
+class _ListeningPipeline:
+    def __init__(self) -> None:
+        self.resets = 0
+        self.closes = 0
+
+    def process(self, samples: Any, sample_rate: int) -> Any:
+        pytest.fail("slice 1 must leave RX frames unprocessed")
+
+    def reset(self) -> None:
+        self.resets += 1
+
+    def close(self) -> None:
+        self.closes += 1
+
+
+class TestListeningContract:
+    async def test_cli_provider_reaches_web_subscriber(self) -> None:
+        from rigplane.cli import _build_parser, _cmd_web
+        from rigplane.web.server import WebConfig, WebServer
+
+        assert WebConfig().listening_pipeline_factory is None
+        factory = MagicMock(side_effect=_ListeningPipeline)
+        servers: list[WebServer] = []
+
+        def make_server(radio: Any, config: WebConfig) -> WebServer:
+            server = WebServer(None, config)
+            server.serve_forever = AsyncMock(side_effect=asyncio.CancelledError)
+            servers.append(server)
+            return server
+
+        args = _build_parser().parse_args(["web", "--no-rigctld", "--no-tci"])
+        args.web_bridge = None
+        radio, _ = _make_radio()
+        with (
+            patch("rigplane.web.server.WebServer", side_effect=make_server),
+            patch("rigplane.cli._detect_loopback_hint", return_value=None),
+        ):
+            assert await _cmd_web(radio, args, listening_pipeline_factory=factory) == 0
+        ws = _make_ws()
+        handler = AudioHandler(ws, None, servers[0]._audio_broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "rx_noise_suppression": True}
+        )
+        assert _suppression_ack(ws) == {
+            "supported": True,
+            "applied": True,
+            "error": None,
+        }
+        factory.assert_called_once_with()
+        await handler._stop_rx()
+
+    @pytest.mark.parametrize("with_provider", [False, True])
+    async def test_default_off(self, with_provider: bool) -> None:
+        radio, bus = _make_radio()
+        factory = MagicMock(side_effect=_ListeningPipeline) if with_provider else None
+        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._handle_control({"type": "audio_start"})
+        assert _suppression_ack(ws) == {
+            "supported": with_provider,
+            "applied": False,
+            "error": None if with_provider else "unavailable",
+        }
+        assert not broadcaster._client_listening[id(handler._frame_queue)].requested
+        if factory is not None:
+            factory.assert_not_called()
+        await handler._stop_rx()
+
+    @pytest.mark.parametrize("value", [None, 0, 1, "true", "false", [], {}])
+    @pytest.mark.parametrize("message_type", ["audio_start", "audio_config"])
+    async def test_strict_bool(self, value: Any, message_type: str) -> None:
+        radio, _ = _make_radio()
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=_ListeningPipeline
+        )
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "rx_noise_suppression": True}
+        )
+        queue = handler._frame_queue
+        ws.send_text.reset_mock()
+        await handler._handle_control(
+            {"type": message_type, "rx_noise_suppression": value}
+        )
+        reply = json.loads(ws.send_text.await_args.args[0])
+        assert reply["type"] == "error"
+        assert reply["code"] == "invalid_type"
+        assert reply["field"] == "rx_noise_suppression"
+        assert handler._frame_queue is queue
+        assert broadcaster._client_listening[id(queue)].requested is True
+        await handler._stop_rx()
+
+    async def test_mono_live_toggle_is_independent_and_frames_stay_raw(self) -> None:
+        radio, bus = _make_radio()
+        created: list[_ListeningPipeline] = []
+
+        def factory() -> _ListeningPipeline:
+            pipeline = _ListeningPipeline()
+            created.append(pipeline)
+            return pipeline
+
+        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        other = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control({"type": "audio_start"})
+        await other._handle_control({"type": "audio_start"})
+        # A listening-only config must not consult controller or dual-RX routing.
+        handler._controller = MagicMock()
+        handler._controller_ticket = MagicMock()
+        handler._controller.validate.side_effect = AssertionError("radio command path")
+        await handler._handle_control(
+            {"type": "audio_config", "rx_noise_suppression": True}
+        )
+        assert _suppression_ack(ws) == {
+            "supported": True,
+            "applied": True,
+            "error": None,
+        }
+        state = broadcaster._client_listening[id(handler._frame_queue)]
+        assert state.requested and state.pipelines == created
+        assert len(created) == 1 and created[0].resets == 1
+        assert not broadcaster._client_listening[id(other._frame_queue)].requested
+        await _inject(bus, handler._frame_queue, other._frame_queue)
+        for client in (handler, other):
+            assert client._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+        await handler._handle_control(
+            {"type": "audio_config", "rx_noise_suppression": False}
+        )
+        assert _suppression_ack(ws)["applied"] is False
+        assert not state.requested and state.pipelines == []
+        assert created[0].closes == 1
+        await handler._stop_rx()
+        await other._stop_rx()
+
+    async def test_missing_provider_never_applies_request(self) -> None:
+        radio, _ = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        for message_type in ("audio_start", "audio_config"):
+            await handler._handle_control(
+                {"type": message_type, "rx_noise_suppression": True}
+            )
+            assert _suppression_ack(ws) == {
+                "supported": False,
+                "applied": False,
+                "error": "unavailable",
+            }
+            assert broadcaster._client_listening[id(handler._frame_queue)].requested
+        await handler._stop_rx()
+
+    @pytest.mark.parametrize("failure", ["create", "reset"])
+    @pytest.mark.parametrize("message_type", ["audio_start", "audio_config"])
+    async def test_provider_error_closes_partial_channel_set(
+        self, failure: str, message_type: str
+    ) -> None:
+        radio, _ = _make_radio(codec=AudioCodec.PCM_2CH_16BIT)
+        first, second = _ListeningPipeline(), _ListeningPipeline()
+        if failure == "reset":
+            second.reset = MagicMock(side_effect=RuntimeError("provider detail"))
+        factory = MagicMock(
+            side_effect=[
+                first,
+                RuntimeError("provider detail") if failure == "create" else second,
+            ]
+        )
+        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        if message_type == "audio_config":
+            await handler._handle_control({"type": "audio_start"})
+        await handler._handle_control(
+            {"type": message_type, "rx_noise_suppression": True}
+        )
+        assert _suppression_ack(ws) == {
+            "supported": True,
+            "applied": False,
+            "error": "provider_error",
+        }
+        assert first.closes == 1
+        assert second.closes == (1 if failure == "reset" else 0)
+        assert broadcaster._client_listening[id(handler._frame_queue)].pipelines == []
+        await handler._stop_rx()
+
+    @pytest.mark.parametrize("teardown", ["stop", "reap", "rearm"])
+    async def test_owned_channels_close_on_teardown(self, teardown: str) -> None:
+        radio, _ = _make_radio(codec=AudioCodec.PCM_2CH_16BIT)
+        created = [_ListeningPipeline(), _ListeningPipeline()]
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=MagicMock(side_effect=created)
+        )
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "rx_noise_suppression": True}
+        )
+        assert _suppression_ack(ws)["applied"] is True
+        assert [p.resets for p in created] == [1, 1]
+        old_id = id(handler._frame_queue)
+        created[0].close = MagicMock(side_effect=RuntimeError("close failed"))
+        if teardown == "reap":
+            ws.is_alive.return_value = False
+            assert await broadcaster.reap_dead_clients() == 1
+        elif teardown == "rearm":
+            await handler._handle_control({"type": "audio_start"})
+            assert _suppression_ack(ws)["applied"] is False
+        else:
+            await handler._handle_control({"type": "audio_stop"})
+        created[0].close.assert_called_once()
+        assert created[1].closes == 1
+        assert old_id not in broadcaster._client_listening
+        await handler._stop_rx()
+
+    async def test_absent_live_flag_turns_off(self) -> None:
+        radio, _ = _make_radio()
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=_ListeningPipeline
+        )
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "rx_noise_suppression": True}
+        )
+        assert _suppression_ack(ws)["applied"] is True
+        await handler._handle_control({"type": "audio_config"})
+        assert _suppression_ack(ws)["applied"] is False
+        assert not broadcaster._client_listening[id(handler._frame_queue)].requested
+        await handler._stop_rx()
+
+    async def test_format_change_replaces_channels_and_reports_provider_failure(
+        self,
+    ) -> None:
+        radio, bus = _make_radio()
+        original = _ListeningPipeline()
+        replacement = _ListeningPipeline()
+        factory = MagicMock(
+            side_effect=[original, replacement, RuntimeError("missing")]
+        )
+        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "rx_noise_suppression": True}
+        )
+        assert _suppression_ack(ws)["applied"] is True
+        radio.audio_codec = AudioCodec.PCM_2CH_16BIT
+        broadcaster.invalidate_codec_state()
+        await _inject(bus, handler._frame_queue)
+        assert await await_until(
+            lambda: _suppression_ack(ws)["error"] == "provider_error"
+        )
+        assert _suppression_ack(ws)["applied"] is False
+        assert original.closes == replacement.closes == 1
+        assert replacement.resets == 1
+        await handler._stop_rx()
