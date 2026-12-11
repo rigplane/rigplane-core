@@ -511,6 +511,9 @@ async def windowed_sdk(request):
     sim = _ScopeWindowSimulator(
         scope_stream=True,
         dual_receiver=profile.receiver_count > 1,
+        # Single-receiver AB-scheme profiles bind VFO A with letter-form
+        # select (07 00) at connect; the fake must accept it like the radio.
+        vfo_ab=profile.receiver_count == 1 and profile.vfo_scheme == "ab",
         radio_addr=profile.civ_addr,
     )
     sim.profile = profile
@@ -583,6 +586,9 @@ async def test_capture_read_failure_degrades_through_scope_ws(
     sim = _ScopeWindowSimulator(
         scope_stream=True,
         dual_receiver=profile.receiver_count > 1,
+        # Single-receiver AB-scheme profiles bind VFO A with letter-form
+        # select (07 00) at connect; the fake must accept it like the radio.
+        vfo_ab=profile.receiver_count == 1 and profile.vfo_scheme == "ab",
         radio_addr=profile.civ_addr,
         capture_civ_frames=True,
     )
@@ -633,8 +639,6 @@ async def test_capture_read_failure_degrades_through_scope_ws(
             return sim._civ_nak(from_addr, sim._radio_addr)
         return dispatch(cmd, payload, from_addr)
 
-    monkeypatch.setattr(sim, "_dispatch_civ", one_shot)
-
     read_receiver = radio._read_scope_receiver
 
     async def capture_then_mark(target):
@@ -651,11 +655,19 @@ async def test_capture_read_failure_degrades_through_scope_ws(
                 capture_done = True
             events.append(f"capture {target} end reads={failed_reads}")
 
+    # The scope session binds this reader when the server builds the scope
+    # hub during start(), so the wrapper must be installed before the
+    # server starts. The simulator fault below arms only after the server
+    # is up instead.
     monkeypatch.setattr(radio, "_read_scope_receiver", capture_then_mark)
     radio._radio_state.main.freq = radio._radio_state.sub.freq = 14_100_000
     caplog.set_level(logging.WARNING)
     try:
         async with web(radio) as (_, client, base, protocols, _):
+            # server.start() awaited the initial-state fetch and the
+            # connect-time VFO-A attempt before yielding, so arming the
+            # fault here keeps connect-time commands out of its window.
+            monkeypatch.setattr(sim, "_dispatch_civ", one_shot)
             async with client.ws_connect(
                 base + "/api/v1/scope", protocols=protocols
             ) as ws:
@@ -679,7 +691,13 @@ async def test_capture_read_failure_degrades_through_scope_ws(
                 half = profile.scope_span_presets_hz[3] if refuse_span_write else 50_000
                 view = (14_100_000 - half, 14_100_000 + half)
                 if initial.coverage is not None:
-                    assert (initial.coverage.start_hz, initial.coverage.end_hz) == view
+                    assert (
+                        initial.coverage.start_hz,
+                        initial.coverage.end_hz,
+                    ) == view, (
+                        f"grant={initial.coverage} failed_reads={failed_reads} "
+                        f"capture_done={capture_done} events={events}"
+                    )
                 first = await _frame_with(ws, view)
                 second = await _frame_with(ws, view)
                 assert first.pixels and second.pixels and second.seq > first.seq
