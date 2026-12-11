@@ -52,7 +52,11 @@ def _ptt_sets(sim: MockIcomRadio) -> list[bool]:
     sets = []
     for raw in sim.civ_frames_received:
         frame = parse_civ_frame(raw)
-        if frame.command == 0x1C and frame.sub == 0 and frame.data in (b"\x00", b"\x01"):
+        if (
+            frame.command == 0x1C
+            and frame.sub == 0
+            and frame.data in (b"\x00", b"\x01")
+        ):
             sets.append(frame.data == b"\x01")
     return sets
 
