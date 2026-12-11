@@ -413,13 +413,18 @@ async def test_rx_nchannel_downmix_reaches_browser_over_audio_websocket(
                 message = json.loads(payload)
                 if message["type"] == "audio_format":
                     audio_format = message
+        broadcaster = server._audio_broadcaster
+        (queue,) = broadcaster._clients.values()
         assert audio_format == {
             "type": "audio_format",
-            "codec": "pcm16",
-            "sample_rate": 48_000,
-            "channels": 1,
-            "frame_ms": 20,
+            **broadcaster.negotiated_rx_format(queue),
         }
+        assert (
+            audio_format["codec"],
+            audio_format["sample_rate"],
+            audio_format["channels"],
+            audio_format["frame_ms"],
+        ) == ("pcm16", 48_000, 1, 20)
 
         driver = radio._serial_audio_driver
         assert captured["channels"] == open_channels  # opened device-native
