@@ -639,7 +639,21 @@ async def test_delayed_pre_key_off_cannot_suppress_release(
             description="release after delayed pre-key OFF reply",
         )
         await released
+        await _drive_task(
+            virtual_clock,
+            keyed,
+            total=5,
+            step=0.01,
+            description="the key write and its owed OFF to settle",
+        )
         await keyed
+        await _drive_task(
+            virtual_clock,
+            prekey,
+            total=5,
+            step=0.01,
+            description="the pre-key read to settle its OFF readback",
+        )
         await prekey
         assert link.ptt_writes == [True, False]
     finally:

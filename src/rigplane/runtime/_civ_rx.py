@@ -800,7 +800,9 @@ class CivRuntime:
     @property
     def _ptt_reply_ledger(self) -> PttReplyLedger:
         if self._ptt_ledger is None:
-            self._ptt_ledger = PttReplyLedger(answer_window=self._host._civ_get_timeout)
+            self._ptt_ledger = PttReplyLedger(
+                clock=time.monotonic, answer_window=self._host._civ_get_timeout
+            )
         return self._ptt_ledger
 
     def _note_ptt_dispatch(
