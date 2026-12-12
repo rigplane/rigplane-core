@@ -744,6 +744,7 @@ class CoreRadioSessionLifecycle:
         # Resident connect runner + coalescing.
         self._connect_task: asyncio.Task[None] | None = None
         self._recover_task: asyncio.Task[None] | None = None
+        self._recovery_handoff: asyncio.Task[None] | None = None
         self._recovery_waiters: dict[asyncio.Task[None], asyncio.Task[None]] = {}
         # Recovery runs a preempting replacement cancelled on purpose
         # (:meth:`supersede_recovery`); lets every coalesced caller tell that
@@ -885,12 +886,17 @@ class CoreRadioSessionLifecycle:
     # ------------------------------------------------------------------
 
     async def connect(self) -> None:
-        recovery = self._recover_task
-        if recovery is not None and not recovery.done():
-            await recovery
+        while (
+            (handoff := self._recovery_handoff) is not None
+            and handoff is not asyncio.current_task()
+            and not handoff.done()
+        ):
+            await self._await_recovery(handoff)
+        while (recovery := self._recover_task) is not None and not recovery.done():
+            await self._await_recovery(recovery)
         # T9: coalesce a concurrent/duplicate connect onto the in-flight one.
         if self._connect_task is not None and not self._connect_task.done():
-            await self._connect_task
+            await self._await_recovery(self._connect_task)
             return
         if self._state is LifecycleState.CONNECTED:
             return
@@ -923,6 +929,11 @@ class CoreRadioSessionLifecycle:
                 )
                 self._emit(LifecycleState.DISCONNECTED)
             raise
+        finally:
+            self._connecting_started = None
+            self._cooldown_deadline = None
+            if self._state not in (LifecycleState.CONNECTED, LifecycleState.DISCONNECTED):
+                self._emit(LifecycleState.DISCONNECTED)
 
     async def _connect_loop(self) -> None:
         attempt = 0
@@ -1253,7 +1264,7 @@ class CoreRadioSessionLifecycle:
     async def _teardown(self, *, reason: LifecycleErrorReason, shutdown: bool) -> None:
         # Cancel any in-flight resident runner / recovery task first so their
         # own ``finally`` release does not race ours.
-        for task_attr in ("_connect_task", "_recover_task"):
+        for task_attr in ("_connect_task", "_recovery_handoff", "_recover_task"):
             task = getattr(self, task_attr)
             if task is not None and not task.done():
                 task.cancel()
@@ -1283,20 +1294,36 @@ class CoreRadioSessionLifecycle:
     # ------------------------------------------------------------------
 
     def is_current_recovery_awaited_by(self, task: asyncio.Task[None]) -> bool:
-        recovery = self._recover_task
-        return (
-            recovery is not None
-            and asyncio.current_task() is recovery
-            and self._recovery_waiters.get(task) is recovery
-        )
+        return self._recovery_waiters.get(task) is asyncio.current_task()
+
+    def track_recovery_handoff(
+        self, task: asyncio.Task[None], *, supersedes: asyncio.Task[None] | None = None
+    ) -> None:
+        """Publish the detached owner before it starts transport cleanup."""
+        if supersedes is not None:
+            self._superseded_recoveries.add(supersedes)
+        self._recovery_handoff = task
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if self._recovery_handoff is done:
+                self._recovery_handoff = None
+
+        task.add_done_callback(finished)
 
     def recovery_in_flight(self) -> bool:
         """A recovery run is under way: a caller coalesces onto it, never starts one."""
-        recovery = self._recover_task
-        return recovery is not None and not recovery.done()
+        return any(
+            task is not None and not task.done()
+            for task in (self._recovery_handoff, self._recover_task)
+        )
 
-    def supersede_recovery(self) -> None:
-        """Cancel the in-flight recovery run because a replacement takes over.
+    def supersede_recovery(
+        self, waiter: asyncio.Task[None] | None = None
+    ) -> asyncio.Task[None] | None:
+        """Cancel and return the shared run a replacement supersedes.
+
+        With ``waiter``, supersede that detached owner's current dependency,
+        including a connect it joined before recovery started.
 
         A coalesced :meth:`soft_reconnect` caller that was not itself
         cancelled then sees ``RigplaneConnectionError`` ("superseded") instead
@@ -1306,25 +1333,38 @@ class CoreRadioSessionLifecycle:
         ``CancelledError`` there.  No-op when no run is in flight.
         """
         recovery = self._recover_task
+        if waiter is not None:
+            recovery = self._recovery_waiters.get(waiter, recovery)
         if recovery is not None and not recovery.done():
             self._superseded_recoveries.add(recovery)
             recovery.cancel()
+            return recovery
+        return None
 
     async def soft_reconnect(self) -> None:
+        handoff = self._recovery_handoff
+        if handoff is not None and handoff is not asyncio.current_task() and not handoff.done():
+            await self._await_recovery(handoff)
+            return
         connecting = self._connect_task
         if connecting is not None and not connecting.done():
-            await connecting
+            await self._await_recovery(connecting)
             return
         # Coalesce concurrent recovery onto the in-flight one.
         recovery = self._recover_task
         if recovery is None or recovery.done():
             recovery = asyncio.ensure_future(self._run_recover())
             self._recover_task = recovery
+        await self._await_recovery(recovery)
+
+    async def _await_recovery(self, recovery: asyncio.Task[None]) -> None:
         caller = asyncio.current_task()
         if caller is not None:
             self._recovery_waiters[caller] = recovery
         try:
-            await recovery
+            await asyncio.shield(recovery)
+            if recovery in self._superseded_recoveries:
+                raise RigplaneConnectionError("session recovery was superseded")
         except asyncio.CancelledError:
             if (
                 recovery in self._superseded_recoveries
@@ -1343,6 +1383,16 @@ class CoreRadioSessionLifecycle:
                 self._recover_task = None
 
     async def _run_recover(self) -> None:
+        try:
+            await self._recover_loop()
+        finally:
+            self._recovery_attempt = None
+            self._connecting_started = None
+            self._cooldown_deadline = None
+            if self._state not in (LifecycleState.CONNECTED, LifecycleState.DISCONNECTED):
+                self._emit(LifecycleState.DISCONNECTED)
+
+    async def _recover_loop(self) -> None:
         last_exc: BaseException | None = None
         for attempt in range(1, self._max_recovery_attempts + 1):
             self._recovery_attempt = attempt

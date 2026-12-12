@@ -11,6 +11,7 @@ import pytest
 
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.civ import PttReplyLedger
+from rigplane.core.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.types import CivFrame
 from rigplane.runtime import (
@@ -192,6 +193,526 @@ async def test_soft_reconnect_joins_a_connect_already_in_flight(
         await lifecycle.disconnect()
 
 
+async def test_detached_cleanup_defers_a_failed_connect(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    mechanism = FakeMechanism()
+    mechanism.queue_exception(RigplaneConnectionError("connect failed"))
+    mechanism.set_soft_reconnect_failures(1)
+    lifecycle = CoreRadioSessionLifecycle(mechanism, max_recovery_attempts=1)
+    radio._session_lifecycle = lifecycle
+    runtime = radio._civ_runtime
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def cleanup() -> None:
+        entered.set()
+        await finish.wait()
+
+    released = mechanism.release
+
+    async def release() -> None:
+        await runtime.stop_data_watchdog()
+        await released()
+
+    monkeypatch.setattr(radio, "_force_cleanup_civ", cleanup)
+    mechanism.release = release
+    owner = runtime._spawn_recovery_task()
+    connect = None
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        connect = asyncio.create_task(radio.connect())
+        await virtual_clock.elapse(0)
+        assert mechanism.connect_calls == 0, "connect ran inside detached cleanup"
+        assert radio._connect_lock.locked()
+        assert not connect.done()
+        finish.set()
+        await virtual_clock.elapse(0)
+        assert owner.done() and not owner.cancelled()
+        assert connect.done(), "the failed connect and detached owner did not settle"
+        with pytest.raises(RigplaneConnectionError, match="connect failed"):
+            await connect
+        await owner
+        assert not radio._connect_lock.locked()
+        assert not runtime._handoff_in_progress()
+        assert lifecycle.state is LifecycleState.DISCONNECTED
+        assert mechanism.release_calls == 2
+        assert not mechanism.claimed
+        await lifecycle.soft_reconnect()
+        assert mechanism.soft_reconnect_calls == 2
+        assert lifecycle.state is LifecycleState.CONNECTED
+        assert not runtime._handoff_in_progress()
+    finally:
+        finish.set()
+        tasks = [task for task in (owner, connect) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+async def test_failed_connect_release_does_not_join_its_recovery_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    mechanism = FakeMechanism()
+    mechanism.queue_exception(RigplaneConnectionError("connect failed"))
+    lifecycle = CoreRadioSessionLifecycle(mechanism)
+    radio._session_lifecycle = lifecycle
+    runtime = radio._civ_runtime
+    entered, fail = asyncio.Event(), asyncio.Event()
+    releasing, finish_release = asyncio.Event(), asyncio.Event()
+    attempt = mechanism.connect_attempt
+    dependency: list[bool] = []
+    owner = None
+    released = mechanism.release
+
+    async def connect_attempt():
+        entered.set()
+        await fail.wait()
+        return await attempt()
+
+    async def release() -> None:
+        assert owner is not None
+        dependent = lifecycle.is_current_recovery_awaited_by(owner)
+        dependency.append(dependent)
+        releasing.set()
+        await finish_release.wait()
+        # On the old head, stop before constructing the recursive cancel graph.
+        # The assertion below still fails on its missing dependency tracking.
+        if dependent:
+            await runtime.stop_data_watchdog()
+        await released()
+
+    mechanism.connect_attempt = connect_attempt
+    mechanism.release = release
+    monkeypatch.setattr(radio, "_force_cleanup_civ", AsyncMock())
+    connect = asyncio.create_task(radio.connect())
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        owner = runtime._spawn_recovery_task()
+        await virtual_clock.elapse(0)
+        assert not owner.done()
+        fail.set()
+        await virtual_clock.elapse(0)
+        assert releasing.is_set()
+        assert dependency == [True], "release cannot recognize its dependent watchdog"
+        finish_release.set()
+        await virtual_clock.elapse(0)
+        assert connect.done() and owner.done(), "reciprocal waits did not settle"
+        with pytest.raises(RigplaneConnectionError, match="connect failed"):
+            await connect
+        await owner
+        assert not owner.cancelled()
+        assert not radio._connect_lock.locked()
+        assert lifecycle.state is LifecycleState.DISCONNECTED
+        assert not runtime._handoff_in_progress()
+        assert mechanism.release_calls == 1
+        assert not mechanism.claimed
+        await lifecycle.soft_reconnect()
+        assert mechanism.soft_reconnect_calls == 1
+        assert not runtime._handoff_in_progress()
+    finally:
+        fail.set()
+        finish_release.set()
+        await virtual_clock.elapse(0)
+        tasks = [task for task in (connect, owner) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+@pytest.mark.parametrize("join_method", ["connect", "soft_reconnect"])
+async def test_cancelled_joiner_does_not_abort_recovery_release(
+    virtual_clock: VirtualClock,
+    join_method: str,
+) -> None:
+    radio = CoreRadio("test.invalid")
+    mechanism = FakeMechanism()
+    mechanism.queue_ok()
+    lifecycle = CoreRadioSessionLifecycle(mechanism, max_recovery_attempts=1)
+    radio._session_lifecycle = lifecycle
+    await lifecycle.connect()
+    mechanism.set_soft_reconnect_failures(1)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    released = mechanism.release
+
+    async def release() -> None:
+        entered.set()
+        await finish.wait()
+        await released()
+
+    mechanism.release = release
+    recovery = asyncio.create_task(lifecycle.soft_reconnect())
+    joiner = None
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        assert lifecycle.state is LifecycleState.CLOSING
+        owner = lifecycle._recover_task
+        assert owner is not None
+        joiner = asyncio.create_task(getattr(lifecycle, join_method)())
+        await virtual_clock.elapse(0)
+        assert not joiner.done()
+        joiner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await joiner
+        assert owner.cancelling() == 0, "joiner cancellation reached the recovery owner"
+        assert not owner.done()
+        assert not recovery.done()
+        finish.set()
+        await virtual_clock.elapse(0)
+        assert recovery.done()
+        with pytest.raises(RigplaneConnectionError, match="exhausted"):
+            await recovery
+        assert not owner.cancelled()
+        assert mechanism.release_calls == 1
+        assert lifecycle.state is LifecycleState.DISCONNECTED
+        assert not radio._civ_runtime._handoff_in_progress()
+        await lifecycle.soft_reconnect()
+        assert mechanism.soft_reconnect_calls == 2
+        assert lifecycle.state is LifecycleState.CONNECTED
+        assert not radio._civ_runtime._handoff_in_progress()
+    finally:
+        finish.set()
+        tasks = [task for task in (recovery, joiner) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+async def test_cancelled_soft_reconnect_joiner_does_not_abort_connect(
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = CoreRadio("test.invalid")
+    mechanism = FakeMechanism()
+    mechanism.queue_ok()
+    lifecycle = CoreRadioSessionLifecycle(mechanism)
+    radio._session_lifecycle = lifecycle
+    entered, finish = asyncio.Event(), asyncio.Event()
+    attempt = mechanism.connect_attempt
+
+    async def connect_attempt():
+        entered.set()
+        await finish.wait()
+        return await attempt()
+
+    mechanism.connect_attempt = connect_attempt
+    connecting = asyncio.create_task(lifecycle.connect())
+    joiner = None
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        owner = lifecycle._connect_task
+        assert owner is not None
+        assert lifecycle.state is LifecycleState.CONNECTING
+        joiner = asyncio.create_task(lifecycle.soft_reconnect())
+        await virtual_clock.elapse(0)
+        assert not joiner.done()
+        joiner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await joiner
+        assert owner.cancelling() == 0, "joiner cancellation reached the connect owner"
+        assert not owner.done()
+        finish.set()
+        await virtual_clock.elapse(0)
+        assert connecting.done()
+        await connecting
+        assert not owner.cancelled()
+        assert lifecycle.state is LifecycleState.CONNECTED
+        assert not radio._civ_runtime._handoff_in_progress()
+        await lifecycle.soft_reconnect()
+        assert mechanism.soft_reconnect_calls == 1
+        assert not radio._civ_runtime._handoff_in_progress()
+    finally:
+        finish.set()
+        tasks = [task for task in (connecting, joiner) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+@pytest.mark.parametrize("join_method", ["connect", "soft_reconnect"])
+async def test_cancelled_handoff_joiner_leaves_detached_owner_running(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+    join_method: str,
+) -> None:
+    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    mechanism = FakeMechanism()
+    lifecycle = CoreRadioSessionLifecycle(mechanism)
+    radio._session_lifecycle = lifecycle
+    runtime = radio._civ_runtime
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def cleanup() -> None:
+        entered.set()
+        await finish.wait()
+
+    monkeypatch.setattr(radio, "_force_cleanup_civ", cleanup)
+    owner = runtime._spawn_recovery_task()
+    joiner = None
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        joiner = asyncio.create_task(getattr(radio, join_method)())
+        await virtual_clock.elapse(0)
+        assert not joiner.done()
+        joiner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await joiner
+        assert owner.cancelling() == 0
+        assert not owner.done()
+        assert not radio._connect_lock.locked()
+        finish.set()
+        await virtual_clock.elapse(0)
+        assert owner.done() and not owner.cancelled()
+        await owner
+        assert lifecycle.state is LifecycleState.CONNECTED
+        assert not runtime._handoff_in_progress()
+        await radio.soft_reconnect()
+        assert mechanism.soft_reconnect_calls == 2
+        assert not runtime._handoff_in_progress()
+    finally:
+        finish.set()
+        tasks = [task for task in (owner, joiner) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+async def test_connect_joiner_observes_superseded_recovery_and_cleared_closing(
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = CoreRadio("test.invalid")
+    mechanism = FakeMechanism()
+    mechanism.queue_ok()
+    lifecycle = CoreRadioSessionLifecycle(mechanism, max_recovery_attempts=1)
+    radio._session_lifecycle = lifecycle
+    await lifecycle.connect()
+    mechanism.set_soft_reconnect_failures(1)
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def release() -> None:
+        entered.set()
+        await finish.wait()
+
+    mechanism.release = release
+    recovery = asyncio.create_task(lifecycle.soft_reconnect())
+    joiner = None
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        assert lifecycle.state is LifecycleState.CLOSING
+        joiner = asyncio.create_task(lifecycle.connect())
+        await virtual_clock.elapse(0)
+        assert not joiner.done()
+        lifecycle.supersede_recovery()
+        await virtual_clock.elapse(0)
+        assert recovery.done() and joiner.done()
+        for task in (recovery, joiner):
+            with pytest.raises(RigplaneConnectionError, match="superseded"):
+                await task
+        assert lifecycle.state is LifecycleState.DISCONNECTED
+        assert not radio._civ_runtime._handoff_in_progress()
+        await lifecycle.soft_reconnect()
+        assert mechanism.soft_reconnect_calls == 2
+        assert lifecycle.state is LifecycleState.CONNECTED
+        assert not radio._civ_runtime._handoff_in_progress()
+    finally:
+        finish.set()
+        tasks = [task for task in (recovery, joiner) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+@pytest.mark.parametrize("join_method", ["connect", "soft_reconnect"])
+async def test_handoff_joiner_observes_supersession_even_if_predecessor_returns(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+    join_method: str,
+) -> None:
+    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    mechanism = FakeMechanism()
+    lifecycle = CoreRadioSessionLifecycle(mechanism)
+    radio._session_lifecycle = lifecycle
+    runtime = radio._civ_runtime
+    entered, never = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def recover() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await never.wait()
+
+    mechanism.soft_reconnect_once = recover
+    monkeypatch.setattr(radio, "_force_cleanup_civ", AsyncMock())
+    first = runtime._spawn_recovery_task()
+    second = joiner = None
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        joiner = asyncio.create_task(getattr(lifecycle, join_method)())
+        await virtual_clock.elapse(0)
+        assert not joiner.done()
+        second = runtime._spawn_recovery_task(preempt=first)
+        await virtual_clock.elapse(0)
+        assert first.done() and second.done() and joiner.done()
+        assert not first.cancelled(), "the predecessor should have consumed supersession"
+        assert first.exception() is None
+        with pytest.raises(RigplaneConnectionError, match="superseded"):
+            await joiner
+        await second
+        assert calls == 2
+        assert lifecycle.state is LifecycleState.CONNECTED
+        assert not runtime._handoff_in_progress()
+    finally:
+        never.set()
+        tasks = [task for task in (first, second, joiner) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+async def test_cancelled_connect_owner_clears_connecting(
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = CoreRadio("test.invalid")
+    mechanism = FakeMechanism()
+    lifecycle = CoreRadioSessionLifecycle(mechanism)
+    radio._session_lifecycle = lifecycle
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def connect_attempt():
+        entered.set()
+        await finish.wait()
+        raise AssertionError("the cancelled connect must not finish its attempt")
+
+    mechanism.connect_attempt = connect_attempt
+    connecting = asyncio.create_task(lifecycle.connect())
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        assert lifecycle.state is LifecycleState.CONNECTING
+        owner = lifecycle._connect_task
+        assert owner is not None
+        owner.cancel()
+        await virtual_clock.elapse(0)
+        assert connecting.done()
+        with pytest.raises(asyncio.CancelledError):
+            await connecting
+        assert mechanism.release_calls == 1
+        assert lifecycle.state is LifecycleState.DISCONNECTED
+        assert not radio._civ_runtime._handoff_in_progress()
+        await lifecycle.soft_reconnect()
+        assert mechanism.soft_reconnect_calls == 1
+        assert not radio._civ_runtime._handoff_in_progress()
+    finally:
+        connecting.cancel()
+        await asyncio.gather(connecting, return_exceptions=True)
+        await lifecycle.disconnect()
+
+
+@pytest.mark.parametrize("owner_kind", ["recovery", "connect"])
+async def test_preemption_waits_for_the_shielded_owner_to_finish_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+    owner_kind: str,
+) -> None:
+    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    radio._conn_state = RadioConnectionState.CONNECTED
+    mechanism = FakeMechanism()
+    lifecycle = CoreRadioSessionLifecycle(mechanism)
+    radio._session_lifecycle = lifecycle
+    runtime = radio._civ_runtime
+    entered, releasing = asyncio.Event(), asyncio.Event()
+    finish, never = asyncio.Event(), asyncio.Event()
+    calls = 0
+    cleanup = AsyncMock()
+    dependency: list[bool] = []
+    first = None
+
+    async def parked_owner() -> None:
+        entered.set()
+        try:
+            await never.wait()
+        finally:
+            assert first is not None
+            dependency.append(lifecycle.is_current_recovery_awaited_by(first))
+            releasing.set()
+            await finish.wait()
+            await runtime.stop_data_watchdog()
+
+    async def recover() -> None:
+        nonlocal calls
+        calls += 1
+        if owner_kind == "recovery" and calls == 1:
+            await parked_owner()
+
+    attempt = mechanism.connect_attempt
+
+    async def connect_attempt():
+        await parked_owner()
+        return await attempt()
+
+    mechanism.soft_reconnect_once = recover
+    monkeypatch.setattr(radio, "_force_cleanup_civ", cleanup)
+    connecting = None
+    if owner_kind == "connect":
+        mechanism.connect_attempt = connect_attempt
+        connecting = asyncio.create_task(lifecycle.connect())
+        await virtual_clock.elapse(0)
+    first = runtime._spawn_recovery_task()
+    second = None
+    try:
+        await virtual_clock.elapse(0)
+        assert entered.is_set()
+        superseded = (
+            lifecycle._recover_task if owner_kind == "recovery" else lifecycle._connect_task
+        )
+        assert superseded is not None
+        second = runtime._spawn_recovery_task(preempt=first)
+        await virtual_clock.elapse(0)
+        assert releasing.is_set()
+        assert dependency == [True], "preempted owner lost its teardown dependency"
+        assert superseded.cancelling() == 1, "preemption forwarded a second owner cancellation"
+        assert not first.done()
+        assert not second.done()
+        assert cleanup.await_count == 1, "replacement cleanup overlapped its predecessor"
+        finish.set()
+        await virtual_clock.elapse(0)
+        assert first.done() and second.done()
+        await asyncio.gather(first, second, return_exceptions=True)
+        assert not second.cancelled()
+        assert second.exception() is None
+        assert calls == (2 if owner_kind == "recovery" else 1)
+        assert cleanup.await_count == 2
+        assert lifecycle.state is LifecycleState.CONNECTED
+        assert not runtime._handoff_in_progress()
+    finally:
+        finish.set()
+        never.set()
+        tasks = [task for task in (first, second, connecting) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await lifecycle.disconnect()
+        radio._conn_state = RadioConnectionState.DISCONNECTED
+
+
 async def test_transport_watchdog_retains_stall_until_recovery_finishes(
     monkeypatch: pytest.MonkeyPatch,
     virtual_clock: VirtualClock,
@@ -272,6 +793,55 @@ async def test_data_watchdog_retains_stall_until_recovery_finishes(
         )
         radio._conn_state = RadioConnectionState.DISCONNECTED
         radio._civ_transport = None
+
+
+@pytest.mark.parametrize("interruption", ["owner", "epoch"])
+async def test_data_watchdog_rechecks_ownership_after_control_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+    interruption: str,
+) -> None:
+    radio = CoreRadio("test.invalid")
+    radio._civ_transport = MockTransport()
+    radio._conn_state = RadioConnectionState.CONNECTED
+    radio._last_civ_data_received = virtual_clock() - 2
+    radio._last_civ_send_monotonic = virtual_clock() - 1
+    runtime = radio._civ_runtime
+    entered, finish = asyncio.Event(), asyncio.Event()
+    owner_finish = asyncio.Event()
+    owner = None
+
+    async def probe() -> None:
+        entered.set()
+        await finish.wait()
+
+    monkeypatch.setattr(runtime, "_probe_control_session", probe)
+    send = AsyncMock()
+    monkeypatch.setattr(radio, "_send_open_close", send)
+    monkeypatch.setattr(_civ_rx, "_CIV_DATA_WATCHDOG_TIMEOUT", 0.5)
+    watcher = asyncio.create_task(runtime._civ_data_watchdog_loop())
+    try:
+        await virtual_clock.elapse(0.25)
+        assert entered.is_set()
+        if interruption == "owner":
+            owner = asyncio.create_task(owner_finish.wait())
+            runtime._reconnect_task = owner
+        else:
+            runtime.advance_generation("test owner replaced session during probe")
+        finish.set()
+        await virtual_clock.elapse(0)
+        send.assert_not_awaited()
+        assert not radio._civ_recovering
+    finally:
+        finish.set()
+        owner_finish.set()
+        tasks = [task for task in (watcher, owner) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        runtime._reconnect_task = None
+        radio._civ_transport = None
+        radio._conn_state = RadioConnectionState.DISCONNECTED
 
 
 @pytest.mark.parametrize("retire_before_start", [False, True])

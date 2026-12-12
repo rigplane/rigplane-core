@@ -34,6 +34,7 @@ import struct
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1326,6 +1327,8 @@ async def test_preempting_recovery_survives_predecessor_teardown(
 async def test_preempted_recovery_tail_does_not_cancel_coalesced_waiter(
     radio: IcomRadio,
     transport: MockTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
     """MOR-3350 P1: a waiter on a preempted tail is not cancelled with it.
 
@@ -1339,6 +1342,7 @@ async def test_preempted_recovery_tail_does_not_cancel_coalesced_waiter(
     own: it keeps waiting and returns normally once the replacement
     recovery completes (the stub restores ``_civ_transport``/CONNECTED).
     """
+    monkeypatch.setattr(civ_rx_module, "time", SimpleNamespace(monotonic=virtual_clock))
     radio._conn_state = RadioConnectionState.CONNECTED
     radio._civ_recovering = False
     radio._civ_runtime._reconnect_task = None
@@ -1349,6 +1353,7 @@ async def test_preempted_recovery_tail_does_not_cancel_coalesced_waiter(
     radio._ctrl_transport = ctrl
     entered = asyncio.Event()
     entered_second = asyncio.Event()
+    restore = asyncio.Event()
     never = asyncio.Event()
     cleanup_calls = 0
     calls = 0
@@ -1373,10 +1378,10 @@ async def test_preempted_recovery_tail_does_not_cancel_coalesced_waiter(
             entered.set()
             await never.wait()
             return
-        # Replacement's fresh recovery restores the CI-V path.
+        entered_second.set()
+        await restore.wait()
         radio._civ_transport = transport
         radio._connected = True
-        entered_second.set()
 
     mech = radio._session_lifecycle._mech
     mech.soft_reconnect_once = parked_tail_attempt  # type: ignore[method-assign]
@@ -1389,10 +1394,8 @@ async def test_preempted_recovery_tail_does_not_cancel_coalesced_waiter(
             radio._civ_runtime.request_recovery_now("busy=0 (first)")
             first = radio._civ_runtime._reconnect_task
             assert first is not None
-            try:
-                await asyncio.wait_for(entered.wait(), 10.0)
-            except asyncio.TimeoutError:
-                pytest.fail("the first recovery never reached its tail")
+            await virtual_clock.elapse(0)
+            assert entered.is_set(), "the first recovery never reached its tail"
             waiter = asyncio.create_task(
                 radio._civ_runtime._wait_for_civ_transport_recovery(timeout=5.0)
             )
@@ -1400,27 +1403,29 @@ async def test_preempted_recovery_tail_does_not_cancel_coalesced_waiter(
             # waiter only waits. It kicks no second soft_reconnect of its own,
             # so it never joins (and can never be cancelled with) the tail.
             assert radio._session_lifecycle._recover_task is not None
-            for _ in range(20):
-                await asyncio.sleep(0)
+            await virtual_clock.elapse(0)
             assert radio._civ_runtime._fast_reconnect_task is None
             assert not waiter.done()
             radio._civ_runtime.request_recovery_now("busy=0 (second)")
             second = radio._civ_runtime._reconnect_task
             assert second is not None and second is not first
-            # The replacement supersedes the shared tail; the waiter coalesced
-            # onto it was never cancelled itself and must not end cancelled.
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert not waiter.cancelled(), (
-                "preempting a recovery tail cancelled an unrelated waiter"
-            )
-            await asyncio.wait_for(waiter, 5.0)
+            await virtual_clock.elapse(0.5)
+            assert first.done(), "the predecessor did not exit"
+            assert entered_second.is_set(), "the replacement did not reach restoration"
+            assert radio._civ_transport is None
+            assert not waiter.done(), "the poll returned before CI-V restoration"
+            restore.set()
+            await virtual_clock.elapse(0.25)
+            assert waiter.done()
+            await waiter
             assert not waiter.cancelled()
-            await asyncio.wait_for(second, 10.0)
-            assert entered_second.is_set(), "the replacement recovery never completed"
+            assert second.done(), "the replacement recovery never completed"
+            await second
+            assert radio._civ_transport is transport
             assert calls == 2
     finally:
         never.set()
+        restore.set()
         await _cancel_recovery_tasks(
             first, second, waiter, radio._session_lifecycle._recover_task
         )

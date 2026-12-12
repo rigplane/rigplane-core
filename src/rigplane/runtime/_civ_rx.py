@@ -1195,20 +1195,7 @@ class CivRuntime:
         elif rc_task is not current and not owned_recovery:
             self._reconnect_task = None
 
-        # Forget the poller's in-flight fast-reconnect task without cancelling
-        # it (MOR-2083). The task only awaits the lifecycle's shared
-        # ``_recover_task`` (``CoreRadioSessionLifecycle.soft_reconnect`` does
-        # ``await recovery``), and cancelling a task that awaits another task
-        # forwards the cancel to the awaited one — so cancelling here would
-        # kill the shared recovery. This teardown can even run from inside
-        # that very recovery: the stalled-transport branch of
-        # ``ControlPhaseRuntime.soft_reconnect`` calls ``_force_cleanup_civ``
-        # → ``stop_data_watchdog`` from within ``_run_recover``, which would
-        # self-cancel the run in progress (cf. #1217 invariant 2 above, which
-        # is why ``_reconnect_task`` uses ``is_current_recovery_awaited_by``).
-        # The task ends by itself when the recovery ends or the lifecycle's
-        # own disconnect cancels it; forgetting the reference only makes a
-        # later wait start a fresh kick instead of reusing a stale one.
+        # Forget the poller's fast-reconnect handle (MOR-2083).
         self._fast_reconnect_task = None
 
     def advance_generation(self, reason: str) -> None:
@@ -1753,7 +1740,13 @@ class CivRuntime:
                         # standby radio answers renewals while CI-V stays
                         # quiet and must never escalate on this probe.
                         self._host._civ_stream_ready = False
+                        probe_epoch = self._host._civ_epoch
                         dead = await self._probe_control_session()
+                        if (
+                            self._handoff_in_progress()
+                            or self._host._civ_epoch != probe_epoch
+                        ):
+                            continue
                         if dead == "reject":
                             logger.warning(
                                 "civ-data-watchdog: control session dead "
@@ -1869,6 +1862,9 @@ class CivRuntime:
             ),
             name="civ-watchdog-recover",
         )
+        self._host._session_lifecycle.track_recovery_handoff(
+            self._reconnect_task, supersedes=preempt
+        )
         if preempt is not None:
             self._pending_replacement = (self._reconnect_task, preempt)
         return self._reconnect_task
@@ -1951,12 +1947,11 @@ class CivRuntime:
         on exhaustion, routes through CLOSING + full release (after which the
         control session is gone and re-arming below correctly no-ops).
 
-        ``preempt`` is a tail-parked recovery run this task replaces: it is
-        cancelled and awaited first, so the new run never starts its work
-        while the old one is still unwinding (the lifecycle coalesces
-        ``soft_reconnect()`` onto a shared task that is only cleared when the
-        cancelled run finishes). The slot already holds the new task — the old
-        run's ``finally`` only clears the slot when it still holds itself.
+        ``preempt`` is a tail-parked recovery run this task replaces. Its shared
+        lifecycle run is superseded and awaited before cancelling the shielded
+        predecessor waiter. Both finish before replacement cleanup starts.
+        The slot already holds the new task — the old run's ``finally`` only
+        clears the slot when it still holds itself.
 
         Re-arms in ``finally`` after uncancelled recovery (#1217). A released
         control session has no stream to watch.
@@ -1973,7 +1968,9 @@ class CivRuntime:
                 # Mark the shared lifecycle run as superseded first, so
                 # callers coalesced onto it (not the predecessor) get a
                 # recoverable ConnectionError rather than a foreign cancel.
-                self._host._session_lifecycle.supersede_recovery()
+                superseded = self._host._session_lifecycle.supersede_recovery(preempt)
+                if superseded is not None:
+                    await asyncio.gather(superseded, return_exceptions=True)
                 preempt.cancel()
                 await asyncio.gather(preempt, return_exceptions=True)
                 pending = self._pending_replacement
