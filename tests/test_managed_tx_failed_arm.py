@@ -33,7 +33,7 @@ from rigplane.runtime.managed_tx_composition import (
 )
 from rigplane.runtime.managed_tx_state import ActuationOperation, ActuationResult
 from rigplane.runtime.managed_tx_submission import ManagedPttTracker
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import attach_managed_tx_composition
 from test_icom7610_serial_radio import (
@@ -237,6 +237,13 @@ async def test_silent_daemon_read_timeout_cannot_lose_teardown_off(
         radio, composition, server = await _daemon_stack(tmp_path, fake, model)
         drain = asyncio.create_task(_drain_managed_positive_queue(server))
         assert fake.t_commands == 1
+        # The reopen after the timed-out ``t`` is an async server-side accept: wait
+        # for it instead of asserting the count on the same tick (MOR-5634).
+        await await_until(
+            lambda: fake.connections == 2,
+            timeout=30.0,
+            description="the timed-out read's reopen reaching the fake",
+        )
         assert fake.connections == 2
         assert radio._ptt_read_demoted
         await _http_tx_command(server, "transmit_on")
