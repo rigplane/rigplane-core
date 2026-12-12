@@ -41,11 +41,14 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
 from rigplane.backends.ic705.serial import Ic705SerialRadio, XieguSerialRadio
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.backends.yaesu_cat.transport import CatCommandRejected
 from rigplane.commands import parse_civ_frame
 from rigplane.core.state_store import StateStore
 from rigplane.profiles import get_radio_profile
@@ -55,6 +58,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
     ActuationResult,
@@ -62,6 +66,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxIntentKind,
     ManagedTxOutcome,
 )
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import attach_managed_tx_composition
 from test_icom7610_serial_radio import _FakeSerialCivLink
@@ -401,6 +406,39 @@ def test_xiegu_actuator_declares_stop_cw_not_applicable(model: str) -> None:
 def test_ic705_actuator_declares_stop_cw_applicable() -> None:
     radio = Ic705SerialRadio(device="/dev/null")
     assert radio.abort_applicable(AbortOperation.STOP_CW) is True
+
+
+def test_ic7300_actuator_declares_stop_cw_applicable() -> None:
+    radio = IcomRadio("", model="IC-7300")
+    assert radio.profile.supports_command("stop_cw")
+    assert radio.abort_applicable(AbortOperation.STOP_CW) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+async def test_ftx1_abort_uses_declared_send_cw_and_retains_real_refusals(
+    refused: bool,
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = YaesuCatRadio("/dev/null", profile="ftx1")
+    radio._transport._connected = True
+    radio._transport.write = AsyncMock(
+        side_effect=CatCommandRejected("Radio refused CW stop") if refused else None
+    )
+    assert not radio.supports_command("stop_cw")
+    assert radio.supports_command("send_cw")
+    assert radio.abort_applicable(AbortOperation.STOP_CW) is True
+
+    failed = await ManagedTxEffectLane(radio, clock=virtual_clock).settle_abort(
+        EffectToken(1, 1, "cw-stop"),
+        AbortOperation.STOP_CW,
+        deadline_monotonic=virtual_clock() + 1.0,
+    )
+
+    assert (failed is not None) is refused
+    if failed is not None:
+        assert failed.operation is AbortOperation.STOP_CW
+    assert radio._transport.write.await_args.args == ("KY00;",)
 
 
 @pytest.mark.parametrize("model", ["G7250", "X6200"])

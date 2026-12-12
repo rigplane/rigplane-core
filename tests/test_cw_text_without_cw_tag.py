@@ -10,13 +10,18 @@ Transports are mocked: nothing reaches a port and nothing is keyed.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.commands.commander import Priority
 from rigplane.core.capabilities import CAP_CW
+from rigplane.core.exceptions import ConnectionError, TimeoutError
+from rigplane.core.types import CivFrame
 from rigplane.rig_loader import load_rig
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.radio import IcomRadio
@@ -41,7 +46,7 @@ def _radio(tmp_path: Path, cw_text: str = "") -> IcomRadio:
     radio = IcomRadio("192.0.2.1", profile=profile)
     radio._check_connected = lambda: None  # type: ignore[method-assign]  # noqa: SLF001
     radio._send_civ_expect = AsyncMock(  # type: ignore[method-assign]  # noqa: SLF001
-        return_value=SimpleNamespace(command=0xFB)
+        return_value=CivFrame(CONTROLLER_ADDR, radio._radio_addr, 0xFB)
     )
     return radio
 
@@ -121,13 +126,72 @@ async def test_disabled_profile_refused_alike_over_cli(
 
 
 @pytest.mark.asyncio
-async def test_http_stop_works_where_cw_text_can_be_sent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model", [None, "IC-7300"])
+@pytest.mark.parametrize("outcome", ["ack", "ng", "timeout", "transport"])
+async def test_http_stop_works_where_cw_text_can_be_sent(
+    tmp_path: Path,
+    model: str | None,
+    outcome: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     # A radio that sends CW text must also stop it over the same endpoint
     # set, cw tag or not (#4317 gate review).
-    radio = _radio(tmp_path)
-    radio._send_civ_raw = AsyncMock(  # type: ignore[method-assign]  # noqa: SLF001
-        return_value=SimpleNamespace(command=0xFB)
+    radio = _radio(tmp_path) if model is None else IcomRadio("", model=model)
+    radio._check_connected = lambda: None
+    reply = parse_civ_frame(
+        build_civ_frame(
+            CONTROLLER_ADDR, radio._radio_addr, 0xFA if outcome == "ng" else 0xFB
+        )
     )
+    error = {
+        "timeout": TimeoutError("CI-V response timed out"),
+        "transport": ConnectionError("Radio disconnected"),
+    }.get(outcome)
+    radio._send_civ_raw = AsyncMock(  # type: ignore[method-assign]  # noqa: SLF001
+        return_value=reply,
+        side_effect=error,
+    )
+    with caplog.at_level(logging.DEBUG, logger="rigplane.runtime.radio"):
+        writer = await _http_stop(radio)
+    assert writer.response_status == (500 if error else 200), writer.response_body
+    if error:
+        assert writer.response_body == {
+            "error": "command_failed",
+            "message": str(error),
+        }
+    else:
+        assert writer.response_body == {}
+        assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+    radio._send_civ_raw.assert_awaited_once_with(
+        radio._commands.stop_cw(to_addr=radio._radio_addr), priority=Priority.IMMEDIATE
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["ftx1", "g7250"])
+async def test_http_stop_respects_real_profile_commands(model: str) -> None:
+    if model == "ftx1":
+        radio = YaesuCatRadio("/dev/null", profile=model)
+        radio._transport._connected = True
+        radio._transport.write = AsyncMock()
+        assert not radio.supports_command("stop_cw")
+        assert radio.supports_command("send_cw")
+        writer = await _http_stop(radio)
+        assert writer.response_status == 200, writer.response_body
+        assert writer.response_body == {}
+        radio._transport.write.assert_awaited_once_with("KY00;")
+    else:
+        radio = IcomRadio("", model="G7250")
+        radio._check_connected = lambda: None
+        radio._send_civ_raw = AsyncMock()
+        assert "stop_cw" in radio.profile.absent_command_names
+        writer = await _http_stop(radio)
+        assert writer.response_status == 409, writer.response_body
+        assert writer.response_body["error"] == "unsupported_command"
+        radio._send_civ_raw.assert_not_awaited()
+
+
+async def _http_stop(radio: IcomRadio | YaesuCatRadio) -> _FakeWriter:
     srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))  # type: ignore[arg-type]
     writer = _FakeWriter()
     await srv._handle_http(  # noqa: SLF001
@@ -137,5 +201,4 @@ async def test_http_stop_works_where_cw_text_can_be_sent(tmp_path: Path) -> None
         headers={"content-length": "0"},
         reader=_reader_for(b""),
     )
-    assert writer.response_status == 200, writer.response_body
-    radio._send_civ_raw.assert_awaited_once()  # type: ignore[attr-defined]  # noqa: SLF001
+    return writer
