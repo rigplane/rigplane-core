@@ -281,3 +281,31 @@ async def test_full_connect_replaces_the_retired_pump(
             sock.close()
         radio._civ_transport = None
         radio._conn_state = RadioConnectionState.DISCONNECTED
+
+
+async def test_a_stop_swallowed_by_managed_tx_arming_still_stops_the_tail(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+) -> None:
+    """The managed-TX runtime may eat a cancellation while it shuts down; the
+    connect tail must still stop before the initial fetch."""
+    radio = CoreRadio("test.invalid", model="IC-7610", auto_reconnect=False)
+    parked = asyncio.Event()
+
+    async def arming_that_swallows_a_stop() -> None:
+        try:
+            parked.set()
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return
+
+    fetch = AsyncMock()
+    monkeypatch.setattr(radio, "_arm_managed_tx", arming_that_swallows_a_stop)
+    monkeypatch.setattr(radio, "_fetch_initial_state", fetch)
+    tail = asyncio.create_task(radio._complete_connect())
+    await parked.wait()
+    tail.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tail
+    assert tail.cancelled() is True
+    assert fetch.await_count == 0

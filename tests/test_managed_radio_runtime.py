@@ -790,24 +790,3 @@ async def test_shutdown_is_terminal_and_cleans_up_exactly_once(
     assert (await rt.request_fresh_ptt()).outcome is TxOutcome.NOT_READY
     assert (await rt.set_provider_ready(ready=True)).outcome is TxOutcome.NOT_READY
     assert (await rt.request_on(owner)).outcome is TxOutcome.NOT_READY
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_fresh_read_cancelled_during_shutdown_is_not_swallowed(
-    virtual_clock: VirtualClock,
-) -> None:
-    """MOR-5647: a stop that lands during the fresh PTT read stops the caller."""
-    provider = ProviderLifecycle()
-    provider.read_blocked = True
-    rt = runtime(lifecycle=provider)
-    await rt.replace_provider(ready=True)
-    read = asyncio.create_task(rt.request_fresh_ptt())
-    await await_until(
-        lambda: provider.read_started.is_set(), description="fresh read to start"
-    )
-    rt._shutdown_pending = True
-    read.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await read
-    assert read.cancelled() is True

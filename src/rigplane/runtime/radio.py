@@ -2334,6 +2334,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         epoch = self._civ_epoch
         await self._arm_managed_tx()
+        # The managed-TX runtime answers NOT_READY while it shuts down, even
+        # to a caller that was cancelled meanwhile. A stop of this tail (the
+        # watchdog stops a recovery) must not run on into the fetch (MOR-5647).
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise asyncio.CancelledError
         if self._connect_tail_pending:
             return  # the radio is not answering yet; its first answer runs this
         await self._fetch_initial_state()
