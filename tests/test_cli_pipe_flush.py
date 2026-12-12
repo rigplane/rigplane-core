@@ -29,7 +29,10 @@ def test_radio_command_output_survives_piped_stdout() -> None:
 
         import rigplane.cli
 
-        async def _fake_run(args):
+        factory = object()
+
+        async def _fake_run(args, *, listening_pipeline_factory=None):
+            assert listening_pipeline_factory is factory
             print("MOR3010_MARKER status-ok")
             return 0
 
@@ -40,7 +43,7 @@ def test_radio_command_output_survives_piped_stdout() -> None:
             "--serial-port", "/dev/null",
             "status",
         ]
-        rigplane.cli.main()
+        rigplane.cli.main(listening_pipeline_factory=factory)
         """
     )
 
