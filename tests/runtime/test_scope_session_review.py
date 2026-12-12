@@ -2508,3 +2508,4 @@ async def test_web_fixture_heartbeats_its_controller_session(windowed_sdk, monke
             lambda: len(beats) >= 2,
             description="the fixture's controller heartbeats reached the server",
         )
+        assert len(beats) >= 2
