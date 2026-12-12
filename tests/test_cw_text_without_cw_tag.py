@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.backends.yaesu_cat.transport import CatTransportError
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.commander import Priority
 from rigplane.core.capabilities import CAP_CW
@@ -25,10 +26,13 @@ from rigplane.core.types import CivFrame
 from rigplane.rig_loader import load_rig
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer, _serialize_cw_text
+from rigplane_testkit.yaesu import FakeCatRadio
 from test_cw_text_admission import _cli, _http, _ws
 from test_cw_text_capability import _MINIMAL_TOML
 from test_web_cw_http_control import _FakeWriter, _reader_for
+from test_yaesu_audio import FakeAudioDriver
 
 UNSUPPORTED = "CW Text Test does not support sending CW text yet"
 
@@ -189,6 +193,45 @@ async def test_http_stop_respects_real_profile_commands(model: str) -> None:
         assert writer.response_status == 409, writer.response_body
         assert writer.response_body["error"] == "unsupported_command"
         radio._send_civ_raw.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_http_ftx1_stop_with_idle_keyer_succeeds() -> None:
+    """MOR-5656: an idle FTX-1 answers "?;" to KY00; -- nothing to stop.
+
+    Real ``YaesuCatRadio`` over the TCP ``FakeCatRadio`` refusing ``KY``;
+    RED on ea36aca14c (HTTP 500 command_failed).
+    """
+    fake = FakeCatRadio()
+    fake.reject("KY")
+    await fake.start()
+    try:
+        radio = YaesuCatRadio(
+            device=fake.device_url,
+            profile="ftx1",
+            audio_driver=FakeAudioDriver(),  # type: ignore[arg-type]
+        )
+        try:
+            await radio.connect()
+            assert await await_until(lambda: radio.connected, timeout=5.0)
+            writer = await _http_stop(radio)
+            assert await await_until(lambda: "KY00;" in fake.commands, timeout=5.0)
+        finally:
+            await radio.disconnect()
+    finally:
+        await fake.stop()
+    assert writer.response_status == 200, writer.response_body
+    assert writer.response_body == {}
+
+
+@pytest.mark.asyncio
+async def test_http_ftx1_stop_transport_error_stays_an_error() -> None:
+    radio = YaesuCatRadio("/dev/null", profile="ftx1")
+    radio._transport._connected = True
+    radio._transport.write = AsyncMock(side_effect=CatTransportError("port closed"))
+    writer = await _http_stop(radio)
+    assert writer.response_status == 500, writer.response_body
+    radio._transport.write.assert_awaited_once_with("KY00;")
 
 
 async def _http_stop(radio: IcomRadio | YaesuCatRadio) -> _FakeWriter:
