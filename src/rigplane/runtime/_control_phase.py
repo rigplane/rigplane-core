@@ -564,12 +564,10 @@ class ControlPhaseRuntime:
             h._advance_civ_generation("connect")
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
-            await civ_rt.stop_pump()
             civ_rt.start_pump()
             civ_rt.start_data_watchdog()
             civ_rt.start_worker()
         else:
-            await h._stop_civ_rx_pump()
             h._start_civ_rx_pump()
             h._start_civ_data_watchdog()
             h._start_civ_worker()
