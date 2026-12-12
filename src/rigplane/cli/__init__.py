@@ -2704,6 +2704,7 @@ async def _run_web_station_with_busy_hold(
     *,
     managed_tx_composition: ManagedTxCompositionPort | None,
     shutdown_backstop: _ShutdownBackstop | None,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
 ) -> int:
     """Run web/station when the radio publishes a start-up busy signal.
 
@@ -2741,6 +2742,7 @@ async def _run_web_station_with_busy_hold(
                 args,
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=shutdown_backstop,
+                listening_pipeline_factory=listening_pipeline_factory,
             )
         except BaseException as exc:
             await session.__aexit__(type(exc), exc, exc.__traceback__)
@@ -2757,6 +2759,7 @@ async def _run_web_station_with_busy_hold(
             managed_tx_composition=managed_tx_composition,
             shutdown_backstop=shutdown_backstop,
             startup_enter=enter_task,
+            listening_pipeline_factory=listening_pipeline_factory,
         )
     except BaseException as exc:
         await _settle_background_enter(enter_task)
@@ -2978,6 +2981,7 @@ async def _run(
                 args,
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=backstop,
+                listening_pipeline_factory=listening_pipeline_factory,
             )
         async with session:
             if args.command == "audio" and args.audio_command == "caps":

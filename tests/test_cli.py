@@ -3213,6 +3213,61 @@ class TestStartupBusyHoldOrdering:
         assert len(radio.exits) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("command", ["web", "station"])
+    @pytest.mark.parametrize("busy", [False, True], ids=["immediate", "busy-hold"])
+    async def test_listening_pipeline_factory_reaches_cmd_web(
+        self, command: str, busy: bool
+    ) -> None:
+        """The injected provider survives BOTH start-up orderings.
+
+        CoreRadio exposes ``startup_busy_hold_event`` even when the first
+        connect completes immediately, so ``_run`` always routes through
+        ``_run_web_station_with_busy_hold``; the factory must reach
+        ``_cmd_web`` on the immediate branch and on the busy-hold branch
+        alike, for ``web`` and ``station``.
+        """
+
+        import asyncio
+
+        from rigplane.cli import _run
+
+        radio = _BusyHoldRadio()
+        composition = _busy_hold_composition()
+        argv = ["--host", "1.2.3.4", "--model", "IC-7610", command]
+        if command == "web":
+            argv.append("--no-rigctld")
+        args = _build_parser().parse_args(argv)
+        factory = MagicMock(name="listening_pipeline_factory")
+        p1, p2, p3, p4 = self._patches(radio, composition)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch("rigplane.cli._cmd_web", new_callable=AsyncMock) as cmd_web,
+        ):
+            cmd_web.return_value = 0
+            if busy:
+                radio.startup_busy_hold_event.set()
+            else:
+                radio._grant.set()
+            result = await asyncio.wait_for(
+                _run(args, listening_pipeline_factory=factory), timeout=10.0
+            )
+
+        assert result == 0
+        cmd_web.assert_awaited_once()
+        kwargs = cmd_web.await_args.kwargs
+        assert kwargs["listening_pipeline_factory"] is factory
+        if busy:
+            assert isinstance(kwargs["startup_enter"], asyncio.Task)
+            assert radio.enter_cancelled is True
+        else:
+            assert "startup_enter" not in kwargs
+            composition.transport_ready.assert_awaited_once_with(radio)
+        assert len(radio.exits) == 1
+
+    @pytest.mark.asyncio
     async def test_busy_first_connect_starts_cmd_web_before_the_grant(self) -> None:
         """A busy first connect lets _cmd_web start while it keeps running."""
 

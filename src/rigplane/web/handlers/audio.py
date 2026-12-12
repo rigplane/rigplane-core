@@ -79,11 +79,16 @@ from ...capabilities import CAP_MOD_INPUT_ROUTING, CAP_TX
 __all__ = [
     "AudioBroadcaster",
     "AudioHandler",
+    "AudioRxFormat",
     "AudioTxFormat",
     "ListeningPipeline",
     "ListeningPipelineFactory",
+    "RxNoiseSuppressionRequest",
+    "RxNoiseSuppressionStatus",
     "RxPcmTapSource",
     "audio_tx_format_message",
+    "parse_rx_noise_suppression_request",
+    "rx_noise_suppression_status",
 ]
 
 logger = logging.getLogger(__name__)
@@ -168,6 +173,68 @@ def audio_tx_format_message(opus_decode: bool, sample_rate: int) -> AudioTxForma
         opus_decode=opus_decode,
         sample_rate=sample_rate,
     )
+
+
+# The closed set of ``rx_noise_suppression`` error values on the wire:
+# ``unavailable`` when no listening-pipeline provider is configured,
+# ``provider_error`` when the provider failed to build/reset a channel set.
+RxNoiseSuppressionError = Literal["unavailable", "provider_error"]
+
+
+class RxNoiseSuppressionRequest(TypedDict):
+    """The listening opt-in parsed from ``audio_start`` / ``audio_config``.
+
+    The wire extension is one optional boolean; parsing resolves the
+    absent key to ``False`` and rejects any non-boolean value (the
+    handler answers that with the ``invalid_type`` error)."""
+
+    rx_noise_suppression: bool
+
+
+class RxNoiseSuppressionStatus(TypedDict):
+    """The ``rx_noise_suppression`` acknowledgement nested in ``audio_format``.
+
+    ``supported`` reports whether a listening-pipeline provider is
+    configured; ``applied`` whether this client's RX stream currently owns
+    live pipelines; ``error`` is the closed set
+    :data:`RxNoiseSuppressionError` or ``None``."""
+
+    supported: bool
+    applied: bool
+    error: RxNoiseSuppressionError | None
+
+
+class AudioRxFormat(TypedDict):
+    """The ``audio_format`` ack payload (MOR-584 + listening opt-in) as ONE
+    typed producer output — the RX twin of :class:`AudioTxFormat`."""
+
+    codec: Literal["opus", "pcm16"]
+    sample_rate: int
+    channels: int
+    frame_ms: int
+    rx_noise_suppression: RxNoiseSuppressionStatus
+
+
+def parse_rx_noise_suppression_request(
+    msg: dict[str, Any],
+) -> RxNoiseSuppressionRequest | None:
+    """Parse the opt-in extension of an ``audio_start``/``audio_config`` message.
+
+    Returns ``None`` when the field is present but not a boolean — the
+    handler answers that with the ``invalid_type`` error. The absent key
+    resolves to ``False``: the feature is opt-in per client.
+    """
+    value = msg.get("rx_noise_suppression", False)
+    if not isinstance(value, bool):
+        return None
+    return RxNoiseSuppressionRequest(rx_noise_suppression=value)
+
+
+def rx_noise_suppression_status(
+    *, supported: bool, applied: bool, error: RxNoiseSuppressionError | None
+) -> RxNoiseSuppressionStatus:
+    """Build the ``rx_noise_suppression`` acknowledgement object."""
+    return RxNoiseSuppressionStatus(supported=supported, applied=applied, error=error)
 
 
 def audio_candidate_record(candidate: AudioCandidate) -> AudioDeviceCandidateRecord:
@@ -523,7 +590,7 @@ ListeningPipelineFactory = Callable[[], ListeningPipeline]
 class _ClientListeningState:
     requested: bool = False
     pipelines: list[ListeningPipeline] = field(default_factory=list)
-    error: str | None = None
+    error: RxNoiseSuppressionError | None = None
 
 
 class AudioBroadcaster:
@@ -1228,7 +1295,7 @@ class AudioBroadcaster:
             return adaptive.codec
         return self._client_rx_codec.get(client_id, self._web_codec)
 
-    def negotiated_rx_format(self, queue: asyncio.Queue[bytes]) -> dict[str, Any]:
+    def negotiated_rx_format(self, queue: asyncio.Queue[bytes]) -> AudioRxFormat:
         """Describe the egress format a subscribed client will receive.
 
         Backs the ``audio_format`` ack sent after ``audio_start``
@@ -1239,23 +1306,23 @@ class AudioBroadcaster:
         codec = self._client_egress_codec(id(queue))
         listening = self._client_listening.get(id(queue))
         supported = self._listening_pipeline_factory is not None
-        return {
-            "codec": "opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
-            "sample_rate": self._sample_rate,
-            "channels": self._channels,
-            "frame_ms": 20,
-            "rx_noise_suppression": {
-                "supported": supported,
-                "applied": bool(listening and listening.pipelines),
-                "error": (
+        return AudioRxFormat(
+            codec="opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
+            sample_rate=self._sample_rate,
+            channels=self._channels,
+            frame_ms=20,
+            rx_noise_suppression=rx_noise_suppression_status(
+                supported=supported,
+                applied=bool(listening and listening.pipelines),
+                error=(
                     "unavailable"
                     if not supported
                     else listening.error
                     if listening
                     else None
                 ),
-            },
-        }
+            ),
+        )
 
     @staticmethod
     def _close_listening_pipelines(state: _ClientListeningState) -> None:
@@ -2180,12 +2247,14 @@ class AudioHandler:
 
         if msg_type == "audio_start":
             if direction == "rx":
-                if not await self._validate_rx_noise_suppression(msg):
+                suppression = parse_rx_noise_suppression_request(msg)
+                if suppression is None:
+                    await self._send_rx_noise_suppression_type_error()
                     return
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
                     identity=_parse_client_identity(msg),
-                    rx_noise_suppression=msg.get("rx_noise_suppression", False),
+                    rx_noise_suppression=suppression["rx_noise_suppression"],
                 )
             elif direction == "tx":
                 if self._controller is not None and self._controller_ticket is not None:
@@ -2269,11 +2338,13 @@ class AudioHandler:
             elif direction == "tx":
                 await self._stop_tx(reason="client request", force=True)
         elif msg_type == "audio_config":
-            if not await self._validate_rx_noise_suppression(msg):
+            suppression = parse_rx_noise_suppression_request(msg)
+            if suppression is None:
+                await self._send_rx_noise_suppression_type_error()
                 return
             if self._rx_active and self._broadcaster is not None:
                 self._broadcaster.configure_client_listening(
-                    self._frame_queue, msg.get("rx_noise_suppression", False)
+                    self._frame_queue, suppression["rx_noise_suppression"]
                 )
                 await self._send_json(
                     {
@@ -2287,9 +2358,8 @@ class AudioHandler:
         elif msg_type == "audio_stats":
             self._handle_audio_stats(msg)
 
-    async def _validate_rx_noise_suppression(self, msg: dict[str, Any]) -> bool:
-        if isinstance(msg.get("rx_noise_suppression", False), bool):
-            return True
+    async def _send_rx_noise_suppression_type_error(self) -> None:
+        """Reject a non-boolean ``rx_noise_suppression`` request field."""
         await self._send_json(
             {
                 "type": "error",
@@ -2298,7 +2368,6 @@ class AudioHandler:
                 "message": "rx_noise_suppression must be a boolean",
             }
         )
-        return False
 
     def _handle_audio_stats(self, msg: dict[str, Any]) -> None:
         """Record the client's periodic link-quality report (MOR-585).
