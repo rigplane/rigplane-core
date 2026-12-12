@@ -570,12 +570,17 @@ async def test_terminal_retirement_failure_is_latched(
     assert not pending.done()
     provider.retire_release.set()
 
-    with pytest.raises(type(error)) as first:
-        await pending
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as first:
+            await pending
+        assert first.value is error
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await pending
     with pytest.raises(type(error)) as second:
         await rt.replace_provider(ready=True)
 
-    assert first.value is second.value is error
+    assert second.value is error
     assert provider.retirements == [1] and rt._provider_state == "invalidating"
     assert not rt._lifecycle_lock.locked()
     assert rt.tx_snapshot.provider_generation == 3 and not rt.tx_snapshot.provider_ready
@@ -772,6 +777,38 @@ async def test_cancelled_fresh_read_reraises_before_not_ready(
         provider.read_release.set()
         await asyncio.gather(shutdown, return_exceptions=True)
     assert rt.tx_snapshot.provider_ready is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_fresh_read_that_swallows_cancellation_still_retires(
+    virtual_clock: VirtualClock,
+) -> None:
+    class SwallowingRead(ProviderLifecycle):
+        async def _request_authoritative_ptt_read(
+            self,
+            *,
+            provider_generation: int,
+            observer: Callable[[ProviderPttObservation], None],
+        ) -> None:
+            self.read_started.set()
+            try:
+                await self.read_release.wait()
+            except asyncio.CancelledError:
+                observer(ProviderPttObservation(RadioTx.OFF, provider_generation, 2, 10.0))
+
+    provider = SwallowingRead()
+    provider.read_release.clear()
+    rt = runtime(lifecycle=provider)
+    await rt.replace_provider(ready=True)
+    read = asyncio.create_task(rt.request_fresh_ptt())
+    await await_until(lambda: provider.read_started.is_set(), description="fresh read to start")
+
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await read
+    assert provider.retirements == [1]
+    assert not rt.tx_snapshot.provider_ready
 
 
 @pytest.mark.asyncio
