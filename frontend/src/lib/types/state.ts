@@ -397,11 +397,31 @@ export interface MonitorMuteSavedAfPublic {
 export interface SdrStatusPublic {
   state: "disabled" | "starting" | "streaming" | "reconnecting" | "error";
   device: string;
+  deviceId?: string | null;
+  deviceFrameSeq?: number | null;
   sampleRateHz: number;
   spanHz: number;
   txFrozen: boolean;
   overflowCount: number;
   lastError: string | null;
+  sourceKind?: string | null;
+  reasonCode?:
+    | (
+        | "binding_missing"
+        | "native_loader_failed"
+        | "module_missing"
+        | "vendor_api_missing"
+        | "vendor_api_unavailable"
+        | "remote_connection_refused"
+        | "no_device"
+        | "device_busy"
+        | "stream_stalled"
+        | "unknown"
+      )
+    | null;
+  message?: string | null;
+  externalCenterHz?: number | null;
+  externalMode?: string | null;
 }
 /**
  * Structured RX-audio failure facts, served by ``GET

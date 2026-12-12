@@ -14,8 +14,8 @@ import math
 import time
 from typing import Callable
 
-from .protocol import IqScopeSink, IqSource
-from .types import IqDisplaySettings
+from .protocol import IqScopeSink, IqSource, IqStartGuard
+from .types import IqDisplaySettings, IqRetune
 
 __all__ = [
     "DEFAULT_SPAN_DIVISOR",
@@ -43,15 +43,15 @@ class SdrScopeController:
 
     Independent-source frequency decisions run in SDR RF space: radio VFO
     + ``config.freq_offset_hz`` (the frequency the SDR must see; view
-    centers passed to the sink are in this space too). Slaved sources
-    reject that display offset and use the radio VFO directly. ``ppm``
+    centers passed to the sink are in this space too). Slaved sources use
+    the offset for the view and the observed VFO for acquisition. ``ppm``
     and ``invert_spectrum`` belong to the source/sink wiring — this
     controller does no DSP.
 
     Decision rules, evaluated on every :meth:`on_radio_state` and
     :meth:`tick`:
 
-    * The source range is checked first: when the RF frequency lies
+    * The source range is checked first: when the acquisition frequency lies
       outside ``source.frequency_range_hz()`` no retune and no view
       call happen, and :attr:`frequency_in_range` reports ``False``.
       A slaved source also records centre ``0`` (frequency unknown).
@@ -86,7 +86,8 @@ class SdrScopeController:
         config: Display settings. ``span_hz=None`` selects a quarter of
             the sample rate for independent sources. For slaved sources
             it selects the usable bandwidth (falling back to, and clamped
-            to, the sample rate) minus twice the absolute centre offset.
+            to, the sample rate) minus twice the distance between the
+            capture centre and the display centre.
             The effective span is sent once, at construction.
         clock: Monotonic time source, injectable for determinism.
         tx_hold_s: Seconds to keep the sink TX-frozen after the radio
@@ -111,13 +112,14 @@ class SdrScopeController:
 
         self._span_hz: int
         if self._facts.tuning == "slaved":
-            if config.freq_offset_hz != 0:
-                raise ValueError("freq_offset_hz is not supported for a slaved source")
             usable_hz = min(
                 self._facts.usable_bandwidth_hz or source.sample_rate_hz,
                 source.sample_rate_hz,
             )
-            symmetric_span_hz = usable_hz - 2 * abs(self._facts.center_offset_hz)
+            display_displacement_hz = (
+                self._facts.center_offset_hz - config.freq_offset_hz
+            )
+            symmetric_span_hz = usable_hz - 2 * abs(display_displacement_hz)
             if config.span_hz is None:
                 if symmetric_span_hz <= 0:
                     raise ValueError(
@@ -146,6 +148,8 @@ class SdrScopeController:
         self._tx_observed = False
         self._tx_sink_active = False
         self._tx_release_at: float | None = None
+        self._rx_until_s: float | None = None
+        self._external_retune: IqRetune | None = None
 
         sink.set_span(self._span_hz)
 
@@ -162,6 +166,8 @@ class SdrScopeController:
     @property
     def target_frequency_hz(self) -> int | None:
         """Latest desired RF frequency, including the configured IF offset."""
+        if self._external_retune is not None:
+            return self._external_retune.center_freq_hz
         return (
             None
             if self._freq_hz is None
@@ -193,7 +199,19 @@ class SdrScopeController:
         """
         return self._frequency_in_range
 
-    def on_radio_state(self, freq_hz: int | None, tx_active: bool) -> None:
+    @property
+    def external_retune(self) -> IqRetune | None:
+        return self._external_retune
+
+    def on_external_retune(self, event: IqRetune) -> None:
+        self._external_retune = event
+        self._retune_pending = False
+        self._frequency_in_range = True
+        self._set_view_center(event.center_freq_hz)
+
+    def on_radio_state(
+        self, freq_hz: int | None, tx_active: bool, rx_until_s: float | None = None
+    ) -> None:
         """Feed one radio state snapshot (VFO frequency, TX state).
 
         A rising TX edge freezes the sink immediately; a falling edge
@@ -203,25 +221,35 @@ class SdrScopeController:
         sources and records centre ``0`` for slaved sources.
         """
         now = self._clock()
+        if isinstance(self._source, IqStartGuard):
+            self._source.set_start_allowed_until(None)
+        self._rx_until_s = rx_until_s
+        rx_confirmed = not isinstance(self._source, IqStartGuard) or (
+            rx_until_s is not None and now < rx_until_s
+        )
 
         if tx_active:
             self._tx_release_at = None
             if not self._tx_sink_active:
                 self._sink.set_tx_active(True)
                 self._tx_sink_active = True
-        elif self._tx_observed:
+        elif self._tx_observed and rx_confirmed:
             self._tx_release_at = now + self._tx_hold_s
-        self._tx_observed = tx_active
+        if tx_active or rx_confirmed:
+            self._tx_observed = tx_active
 
         self._release_tx_if_due(now)
 
         if freq_hz is not None:
+            if freq_hz != self._freq_hz:
+                self._external_retune = None
             self._freq_hz = int(freq_hz)
-        elif self._facts.tuning == "slaved":
+        elif self._facts.tuning == "slaved" and self._external_retune is None:
             self._freq_hz = None
             if self._source.center_freq_hz != 0:
                 self._source.set_center_freq(0)
         self._apply_frequency(now)
+        self._update_start_guard()
 
     def tick(self) -> None:
         """Apply due deferred actions at the current clock time.
@@ -233,6 +261,13 @@ class SdrScopeController:
         now = self._clock()
         self._release_tx_if_due(now)
         self._apply_frequency(now)
+        self._update_start_guard()
+
+    def _update_start_guard(self) -> None:
+        if isinstance(self._source, IqStartGuard):
+            self._source.set_start_allowed_until(
+                None if self._tx_sink_active else self._rx_until_s
+            )
 
     def _release_tx_if_due(self, now: float) -> None:
         release_at = self._tx_release_at
@@ -244,13 +279,14 @@ class SdrScopeController:
             self._tx_sink_active = False
 
     def _apply_frequency(self, now: float) -> None:
-        if self._freq_hz is None:
+        if self._freq_hz is None or self._external_retune is not None:
             return
         rf_hz = self._freq_hz + self._config.freq_offset_hz
 
         source = self._source
         low_hz, high_hz = source.frequency_range_hz()
-        if not low_hz <= rf_hz <= high_hz:
+        tuning_hz = self._freq_hz if self._facts.tuning == "slaved" else rf_hz
+        if not low_hz <= tuning_hz <= high_hz:
             self._retune_pending = False
             self._frequency_in_range = False
             if self._facts.tuning == "slaved" and source.center_freq_hz != 0:
@@ -259,7 +295,7 @@ class SdrScopeController:
         self._frequency_in_range = True
 
         if self._facts.tuning == "slaved":
-            center_hz = rf_hz + self._facts.center_offset_hz
+            center_hz = self._freq_hz + self._facts.center_offset_hz
             if center_hz != source.center_freq_hz:
                 source.set_center_freq(center_hz)
             self._retune_pending = False

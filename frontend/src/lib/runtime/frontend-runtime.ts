@@ -41,6 +41,7 @@ import { audioManager } from '$lib/audio/audio-manager';
 import { makeAudioRoutingHandlers } from './commands/panel-commands';
 import { clearLegacyPendingModInputRestore } from './adapters/mod-input-auto.svelte';
 import { derivePresentationCapabilities } from './adapters/presentation-capabilities';
+import { resolveScopeSourceId } from './adapters/scope-adapter';
 import { systemController } from './system-controller';
 import { scopeController } from './scope-controller.svelte';
 import type { ScopeController, ScopeSource } from './scope-controller.svelte';
@@ -330,7 +331,7 @@ class FrontendRuntime {
 
     // Discovery may temporarily lack an optional provider; configured selection
     // remains authoritative and its demand is retried through the scope channel.
-    scopeController.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
+    scopeController.configureSources(caps.scopeSources ?? [], resolveScopeSourceId(caps));
     const presentationCaps = derivePresentationCapabilities(caps);
     this._defaultScopeSource = presentationCaps.scope.defaultSource;
     presentationResources.configure('hardware-scope', {

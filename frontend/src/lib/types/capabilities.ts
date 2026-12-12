@@ -616,6 +616,27 @@ function normalizeBreakInChoices(raw: Record<string, unknown>): void {
   raw.breakInChoices = Object.freeze(choices);
 }
 
+const SCOPE_SOURCE_IDS = ['radio', 'iq_fft', 'audio_fft'] as const;
+type ScopeSourceKind = typeof SCOPE_SOURCE_IDS[number];
+
+export function isScopeSourceId(value: unknown): value is ScopeSourceKind {
+  return SCOPE_SOURCE_IDS.some(source => source === value);
+}
+
+/** Configured selection is distinct from source availability, including failed optional providers. */
+export function resolveScopeSourceId(caps: Pick<Capabilities, 'scopeDefaultSourceId' | 'scopeSources' | 'scopeSource'> | null): ScopeSourceKind | null {
+  const configured = caps?.scopeDefaultSourceId;
+  if (isScopeSourceId(configured)) return configured;
+  const legacy = caps?.scopeSource === 'sdr' ? 'iq_fft' : caps?.scopeSource === 'hardware' ? 'radio'
+    : caps?.scopeSource === 'audio_fft' ? 'audio_fft' : null;
+  const sources = caps?.scopeSources;
+  if (configured != null) {
+    if (legacy !== null) return legacy;
+    if (sources?.includes('iq_fft')) return 'iq_fft';
+  }
+  return sources ? SCOPE_SOURCE_IDS.find(source => sources.includes(source)) ?? null : legacy;
+}
+
 export function validateCapabilities(value: unknown): Capabilities {
   const raw = requireRecord(value, '$');
 

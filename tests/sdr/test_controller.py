@@ -277,11 +277,16 @@ def test_slaved_follows_vfo_immediately_without_debounce_or_duplicate_retune() -
     assert source.retune_calls == [7_183_000, 7_184_000]
 
 
-def test_slaved_rejects_display_offset() -> None:
-    with pytest.raises(ValueError, match="freq_offset_hz"):
-        make_slaved_controller(
-            config=SdrConfig(device_args="driver=fake", freq_offset_hz=1000)
-        )
+def test_slaved_display_offset_only_changes_view_geometry() -> None:
+    controller, source, sink, _clock = make_slaved_controller(
+        config=SdrConfig(device_args="driver=fake", freq_offset_hz=1000)
+    )
+    controller.on_radio_state(7_100_000, False)
+
+    assert source.center_freq_hz == 7_108_000
+    assert controller.target_frequency_hz == 7_101_000
+    assert sink.of("view") == [7_101_000]
+    assert controller.span_hz == 26_000
 
 
 def test_slaved_unknown_frequency_clears_centre_then_recovers() -> None:

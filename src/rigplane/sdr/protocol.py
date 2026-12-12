@@ -11,7 +11,7 @@ from typing import Callable, Protocol, runtime_checkable
 
 from rigplane.scope import ScopeFrame
 
-from .types import IqBlock, IqSourceFacts
+from .types import IqBlock, IqFailureReason, IqRetune, IqSourceFacts
 
 __all__ = ["IqSource", "IqScopeSink"]
 
@@ -22,7 +22,9 @@ class IqSource(Protocol):
 
     Lifecycle: ``open()`` → configure/setters → blocks stream to the
     single ``on_block`` callback → ``close()``. The callback runs on the
-    source's own reader thread; consumers must not block it.
+    source's own reader thread; consumers must not block it. Sources that
+    observe tuning changes from another program also implement
+    :class:`IqRetuneSource`.
     """
 
     def open(self) -> None:
@@ -82,6 +84,32 @@ class IqSource(Protocol):
         not block.
         """
         ...
+
+
+@runtime_checkable
+class IqRetuneSource(Protocol):
+    """Optional source events. The source updates its centre and block metadata.
+
+    Report external changes independently of blocks, including mode-only
+    changes. Local setter acknowledgements are not external events.
+    """
+
+    def on_retune(self, callback: Callable[[IqRetune], None] | None) -> None: ...
+
+
+@runtime_checkable
+class IqStartGuard(Protocol):
+    """Optional interlock for providers whose acquisition can tune a radio."""
+
+    def set_start_allowed_until(self, deadline_s: float | None) -> None: ...
+
+
+@runtime_checkable
+class IqFailureSource(Protocol):
+    """Optional reason for an asynchronous provider failure, cleared on recovery."""
+
+    @property
+    def failure_reason(self) -> IqFailureReason | None: ...
 
 
 @runtime_checkable

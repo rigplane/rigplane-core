@@ -79,6 +79,13 @@ class XieguUdpIqSource:
         self._opened_at_s = 0.0
         self._last_valid_s: float | None = None
         self._next_tune_s = 0.0
+        # Standalone callers supply a settled capture center. The controller
+        # installs its RX interlock before opening a station-managed source.
+        self._start_allowed_until: float | None = float("inf")
+
+    def set_start_allowed_until(self, deadline_s: float | None) -> None:
+        with self._lock:
+            self._start_allowed_until = deadline_s
 
     def open(self) -> None:
         with self._lock:
@@ -91,7 +98,7 @@ class XieguUdpIqSource:
             except OSError as exc:
                 sock.close()
                 raise OSError(
-                    f"bind UDP receive port {self._spec.receive_port}: {exc}"
+                    exc.errno, f"bind UDP receive port {self._spec.receive_port}: {exc}"
                 ) from exc
 
             now = self._clock()
@@ -367,7 +374,13 @@ class XieguUdpIqSource:
         with self._lock:
             if self._thread is not threading.current_thread():
                 return
-            if not self._is_open or self._center_freq == 0 or now < self._next_tune_s:
+            if (
+                not self._is_open
+                or self._start_allowed_until is None
+                or self._clock() >= self._start_allowed_until
+                or self._center_freq == 0
+                or now < self._next_tune_s
+            ):
                 return
             last_valid = self._last_valid_s
             silence_since = self._opened_at_s if last_valid is None else last_valid

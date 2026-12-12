@@ -1,4 +1,4 @@
-import type { Capabilities, ControlRange } from '../types/capabilities';
+import { isScopeSourceId, resolveScopeSourceId, type Capabilities, type ControlRange } from '../types/capabilities';
 
 // Capabilities accepted from the generation-gated WebSocket full snapshot.
 // MOR-4213: raw, like `radio.current`: a snapshot is only ever replaced as a
@@ -80,16 +80,15 @@ export function hasSpectrum(): boolean {
 
 export function hasAnyScope(): boolean {
   // True if hardware scope OR audio FFT scope available
-  return (capabilities?.scope ?? false) || (capabilities?.scopeSources?.length ?? 0) > 0 || getScopeSource() === 'audio_fft';
+  return capabilities?.scope === true || capabilities?.scopeSources?.some(isScopeSourceId) === true
+    || getScopeSource() === 'audio_fft';
 }
 
 export function getScopeSource(): string | null {
-  const selected = capabilities?.scopeDefaultSourceId;
-  if (selected != null) return selected === 'audio_fft' ? 'audio_fft' : 'hardware';
-  const sources = capabilities?.scopeSources;
-  if (sources) return sources.includes('radio') || sources.includes('iq_fft') ? 'hardware'
-    : sources.includes('audio_fft') ? 'audio_fft' : null;
-  return capabilities?.scopeSource ?? null;
+  const selected = resolveScopeSourceId(capabilities);
+  if (selected === 'iq_fft' && capabilities?.scopeSources === undefined
+    && capabilities?.scopeDefaultSourceId == null) return 'sdr';
+  return selected === 'iq_fft' || selected === 'radio' ? 'hardware' : selected;
 }
 
 export function isAudioFftScope(): boolean {

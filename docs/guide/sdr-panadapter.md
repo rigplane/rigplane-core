@@ -28,10 +28,17 @@ rigplane --model IC-7610 --host radio.example web \
 (Radio connection flags — `--model`, `--host` — go before `web`.
 `--listen` after `web` sets only the web server's own bind address.)
 
-With `--sdr-device` given, the spectrum display prefers the SDR while its
-frames flow. `--scope-source` (`auto`/`hardware`/`sdr`/`audio_fft`) picks the
-source explicitly; the default `auto` uses the SDR when configured, else the
-radio's hardware scope, else the audio FFT.
+Both `web` and `station` accept `--iq-source` with a JSON object containing
+`kind` and `params`. For example, use
+`--iq-source '{"kind":"soapy","params":{"device_args":"driver=rtlsdr"}}'`.
+Radio LAN IQ uses the wire settings from the radio profile and takes the LAN
+host in `params`.
+
+The default `--scope-source auto` prefers a configured SDR, then the radio
+scope, then audio FFT. Choose a device under **IQ devices** in the panorama
+toolbar. RigPlane chooses its path and shows the reason and sample rate.
+If the SDR fails, the display falls back to the radio scope or audio FFT
+when available. The toolbar keeps the SDR error visible during recovery.
 
 ## RTL-SDR notes
 
@@ -84,7 +91,11 @@ A radio's own LAN IQ can replace a separate SDR: Xiegu UDP carries 48,000 comple
 The public state payload carries a live `sdr` object
 (`state_schema.py: SdrStatusPublic`): `state` (`disabled`, `starting`,
 `streaming`, `reconnecting`, or `error` with the message in `lastError`),
-plus `device`, `sampleRateHz`, `spanHz`, `txFrozen` and `overflowCount`.
+plus `sourceKind`, a safe `device` label, `sampleRateHz`, `spanHz`, `txFrozen`
+and `overflowCount`. `reasonCode` and `message` describe a failure, and
+`fallbackSourceId` identifies the available fallback. Providers that report
+retunes by another program supply `externalCenterHz` and, when known,
+`externalMode`.
 
 ## Environment variables
 

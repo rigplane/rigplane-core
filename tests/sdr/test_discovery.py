@@ -19,6 +19,7 @@ from rigplane.sdr.descriptors import (
     IqParameter,
     IqProviderDiscovery,
     IqSourceDescriptor,
+    SoapyDiscoveryRule,
     choose_device_paths,
 )
 
@@ -357,6 +358,34 @@ def _fake_soapy(monkeypatch, registrations, enumerate_):
     )
 
 
+def test_soapy_discovery_ranks_aliases_declared_in_metadata(monkeypatch):
+    rule = SoapyDiscoveryRule(
+        {"driver": "example"},
+        "two-rx",
+        "example:two-rx",
+        "Example Receiver",
+        0,
+        "path",
+        {"preferred": 5},
+    )
+    monkeypatch.setattr(soapy_source, "SOAPY_DISCOVERY_RULES", (rule,))
+    _fake_soapy(
+        monkeypatch,
+        {"example": ""},
+        lambda _: [
+            dict(driver="example", label="Two-RX", serial="42", path=path)
+            for path in ("alternate", "preferred")
+        ],
+    )
+    discovery = soapy_source._inspect_soapy("driver=example")
+    assert len(discovery.paths) == 2
+    (selected,) = choose_device_paths(discovery.paths, ())
+    spec = runtime.parse_iq_source_spec(selected.kind, selected.path)
+    assert isinstance(spec, SoapySourceSpec)
+    assert selected.label == "Example Receiver (42)"
+    assert "path=preferred" in spec.config.device_args.split(",")
+
+
 def test_soapy_reports_busy_when_enumeration_exposes_it(monkeypatch):
     def busy(_args: Any):
         raise OSError(errno.EBUSY, "device in use")
@@ -390,10 +419,12 @@ def test_soapy_retains_names_and_device_arguments(monkeypatch):
 
 
 def test_soapy_picks_one_single_tuner_path_per_remote_rspduo(monkeypatch):
-    receivers = (
-        ("tcp://192.0.2.1:55132", "A"),
-        ("tcp://192.0.2.1:55132", "B"),
-        ("tcp://192.0.2.1:55133", "A"),
+    primary = "tcp://192.0.2.1:55132"
+    alternate = "tcp://192.0.2.1:55133"
+    paths = (
+        (primary, "A", ("DT", "MA")),
+        (primary, "B", ("DT", "MA", "ST")),
+        (alternate, "A", ("DT", "MA", "ST")),
     )
     _fake_soapy(
         monkeypatch,
@@ -407,15 +438,19 @@ def test_soapy_picks_one_single_tuner_path_per_remote_rspduo(monkeypatch):
                 "mode": mode,
                 "label": f"SDRplay {serial} RSPduo ({mode})",
             }
-            for endpoint, serial in receivers
-            for mode in ("DT", "MA", "ST")
+            for endpoint, serial, modes in paths
+            for mode in modes
         ],
     )
     discovery = soapy_source._inspect_soapy("driver=remote")
     sources = choose_device_paths(discovery.paths, ())
-    assert len(sources) == len(receivers)
-    assert len({source.label for source in sources}) == len(receivers)
-    for (endpoint, serial), source in zip(receivers, sources, strict=True):
+    assert {source.label for source in sources} == {
+        "Remote SDRplay RSPduo (A)",
+        "Remote SDRplay RSPduo (B)",
+    }
+    for (endpoint, serial), source in zip(
+        ((alternate, "A"), (primary, "B")), sources, strict=True
+    ):
         spec = runtime.parse_iq_source_spec(source.kind, source.path)
         assert isinstance(spec, SoapySourceSpec)
         args = dict(part.split("=", 1) for part in spec.config.device_args.split(","))
@@ -535,3 +570,24 @@ async def test_soapy_discovery_reaps_child_on_timeout(
     await virtual_clock.elapse(1.0)
     assert (await pending).providers["soapy"].state == "timeout"
     assert calls == ["communicate", "kill", "wait"]
+
+
+def test_remote_native_load_failure_is_not_a_missing_module(monkeypatch):
+    module = SimpleNamespace(
+        KwargsFromString=lambda args: {"driver": "remote"},
+        listModules=lambda: ["/effective/libremoteSupport.so"],
+        loadModule=lambda path: "dependent library not found",
+        getLoaderResult=lambda path: {},
+    )
+    monkeypatch.setattr(soapy_source, "import_module", lambda name: module)
+    result = soapy_source._inspect_soapy("driver=remote")
+    assert result.availability == "native_loader_failed"
+
+
+def test_discovery_choice_reports_configured_rate_ahead_of_catalog():
+    from rigplane.sdr.descriptors import choose_device_paths
+
+    path = IqDevicePath("soapy", "Device", {"sample_rate_hz": 2_400_000})
+    catalog = IqKnownPath("soapy", "Device", 10, "Native driver", 2_048_000)
+    [choice] = choose_device_paths([path], [catalog])
+    assert choice.sample_rate_hz == choice.path["sample_rate_hz"] == 2_400_000

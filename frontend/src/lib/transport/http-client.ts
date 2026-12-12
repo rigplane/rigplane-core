@@ -37,3 +37,36 @@ export async function fetchMemoryPage(request: MemoryPageRequest, signal?: Abort
   if (!res.ok) throw new Error(`fetchMemoryPage: ${res.status}`);
   return res.json() as Promise<MemoryPageDto>;
 }
+
+export interface IqDeviceChoice {
+  id: string;
+  label: string;
+  sampleRateHz: number | null;
+  reason: string;
+  busy: boolean;
+}
+
+export interface IqDeviceInventory {
+  devices: IqDeviceChoice[];
+  providers: Record<string, { availability: string; state: string; reason: string | null }>;
+  message: string | null;
+}
+
+export async function fetchIqDevices(): Promise<IqDeviceInventory> {
+  const res = await fetchApiResponse(`${BASE}/scope/iq-devices`);
+  const result = await res.json() as IqDeviceInventory;
+  if (!res.ok) throw new Error(result.message ?? 'Could not discover IQ devices.');
+  return result;
+}
+
+export async function selectIqDevice(id: string): Promise<void> {
+  const res = await apiFetch(`${BASE}/scope/iq-devices`, {
+    method: 'POST',
+    headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  });
+  if (!res.ok) {
+    const error = await res.json() as { message?: string };
+    throw new Error(error.message ?? 'Could not select the IQ device.');
+  }
+}

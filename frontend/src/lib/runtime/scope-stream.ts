@@ -276,7 +276,11 @@ export class ScopeStream {
   /** The controller's one binary ingress routes already-qualified frames here. */
   ingress(ingressed: ScopeIngressResult, receivedAt?: number): void {
     if (this.disposed || this.detach === null) return;
-    if (!ingressed.ok) { this.reset(); this.malformed?.(ingressed.reason); return; }
+    if (!ingressed.ok) {
+      if (ingressed.reason !== 'source') this.reset();
+      this.malformed?.(ingressed.reason);
+      return;
+    }
     const subscription = this.matchingSubscription(ingressed.geometry);
     if ((this.subscriptionKey !== null && subscription === null) || subscription?.maxFps === 0) return;
     this.accept({ ...ingressed, geometry: { ...ingressed.geometry, mode: this.context.mode ?? 0 } }, receivedAt);

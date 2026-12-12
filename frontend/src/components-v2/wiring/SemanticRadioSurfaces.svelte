@@ -41,7 +41,8 @@
   import { t } from '$lib/i18n';
   import { getFieldStatus } from '$lib/state/field-status';
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
-  import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
+  import { hasCapability } from '$lib/stores/capabilities.svelte';
+  import { resolveScopeSourceId } from '$lib/runtime/adapters/scope-adapter';
   import { MemoryListController } from '$lib/runtime/memory-list.svelte';
   import { presentationResources, runtime } from '$lib/runtime';
   import * as componentKitActivation from '../../component-kits/activation';
@@ -1425,10 +1426,11 @@
   //
   // MOR-2442 — a bare consumer passes `scopeManaged` instead of `children`,
   // so hardware detection must not demand the hosted snippet.
+  let selectedScopeId = $derived(resolveScopeSourceId(runtime.caps));
   let scopeFrameSource = $derived(
     displayFrameSource ?? (displayAudioScope && runtime.caps?.audioFftAvailable ? 'audio-fft'
       : (hostedChildren !== undefined || scopeManaged)
-        && getScopeSource() === 'hardware' ? 'hardware' : undefined),
+        && (selectedScopeId === 'radio' || selectedScopeId === 'iq_fft') ? 'hardware' : undefined),
   );
   let managedScope = $derived(
     scopeFrameSource === 'hardware'
@@ -1532,7 +1534,8 @@
       && runtime.state?.providerGeneration === runtime.caps?.providerGeneration
   ));
 
-  $effect(() => {
+  // Publish authority before child scope effects can start the shared channel.
+  $effect.pre(() => {
     const source = scopeFrameSource;
     if (source === undefined) return;
     const authority = scopeAuthority;

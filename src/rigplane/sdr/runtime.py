@@ -26,9 +26,17 @@ import math
 import os
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from dataclasses import asdict, dataclass, replace
 from typing import Any
+from urllib.parse import urlsplit
 
 from rigplane.core.env_config import get_sdr_env_overrides
 
@@ -42,7 +50,13 @@ from .descriptors import (
     choose_device_paths,
 )
 from .protocol import IqSource
-from .types import IqSourceSpec, SdrConfig, SoapySourceSpec, UdpIqSourceSpec
+from .types import (
+    IqSourceError,
+    IqSourceSpec,
+    SdrConfig,
+    SoapySourceSpec,
+    UdpIqSourceSpec,
+)
 
 __all__ = [
     "SPAN_LIMIT_RATIO",
@@ -51,6 +65,7 @@ __all__ = [
     "default_source_factory",
     "discover_iq_sources",
     "list_iq_source_descriptors",
+    "matches_soapy_device",
     "parse_iq_source_spec",
     "register_source_kind",
     "remote_only_env_updates",
@@ -145,15 +160,51 @@ def resolve_legacy_sdr_options(
 
 _DEBIAN_MODULES_GLOB = "/usr/lib/*/SoapySDR/modules0.8"
 _REMOTE_MODULE_LIB = "libremoteSupport.so"
+_SOAPY_REMOTE_PORT = 55132
+
+
+def _soapy_device_pairs(device_args: str) -> Iterator[tuple[str, str]]:
+    for part in device_args.split(","):
+        key, sep, value = part.partition("=")
+        if sep:
+            yield key.strip(), value.strip()
 
 
 def uses_remote_driver(device_args: str) -> bool:
     """Whether a SoapySDR kwargs string selects ``driver=remote``."""
-    for part in device_args.split(","):
-        key, sep, value = part.partition("=")
-        if sep and key.strip() == "driver" and value.strip() == "remote":
-            return True
-    return False
+    return ("driver", "remote") in _soapy_device_pairs(device_args)
+
+
+def _soapy_remote_endpoint(value: str) -> tuple[str, str, int] | None:
+    try:
+        url = urlsplit(value if "://" in value else f"tcp://{value}")
+        if url.hostname and not (url.username or url.path or url.query or url.fragment):
+            port = url.port
+            return (
+                url.scheme,
+                url.hostname,
+                _SOAPY_REMOTE_PORT if port is None else port,
+            )
+    except ValueError:
+        pass
+    return None
+
+
+def matches_soapy_device(configured: str, discovered: str) -> bool:
+    """Match configured selectors against the expanded kwargs from enumeration."""
+    required = dict(_soapy_device_pairs(configured))
+    observed = dict(_soapy_device_pairs(discovered))
+    if (
+        required.get("driver") == "remote"
+        and "remote" in required
+        and "remote" in observed
+    ):
+        endpoint = _soapy_remote_endpoint(required["remote"])
+        if endpoint is not None and endpoint == _soapy_remote_endpoint(
+            observed["remote"]
+        ):
+            required.pop("remote")
+    return bool(required) and required.items() <= observed.items()
 
 
 def remote_only_env_updates(
@@ -229,7 +280,18 @@ def default_source_factory(config: SdrConfig) -> IqSource:
     apply_remote_only_env(config.device_args)
     from .soapy_source import SoapyIqSource
 
-    return SoapyIqSource(config)
+    try:
+        return SoapyIqSource(config)
+    except ImportError as exc:
+        cause = exc.__cause__ or exc
+        if isinstance(cause, ModuleNotFoundError) and cause.name in (
+            "SoapySDR",
+            "numpy",
+        ):
+            raise IqSourceError("binding_missing") from exc
+        raise IqSourceError("native_loader_failed") from exc
+    except (OSError, RuntimeError) as exc:
+        raise IqSourceError("native_loader_failed") from exc
 
 
 _ParseSpec = Callable[[Mapping[str, Any]], IqSourceSpec]

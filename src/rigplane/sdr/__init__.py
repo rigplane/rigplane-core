@@ -11,9 +11,11 @@ from __future__ import annotations
 from .controller import SdrScopeController
 from .fake import FakeIqSource
 from .iq_scope import IqFftScope
-from .protocol import IqScopeSink, IqSource
+from .protocol import IqRetuneSource, IqScopeSink, IqSource
 from .types import (
     IqBlock,
+    IqDisplayConfig,
+    IqRetune,
     IqSourceFacts,
     IqSourceSpec,
     SdrConfig,
@@ -24,6 +26,9 @@ from .types import (
 __all__ = [
     "FakeIqSource",
     "IqBlock",
+    "IqDisplayConfig",
+    "IqRetune",
+    "IqRetuneSource",
     "IqFftScope",
     "IqScopeSink",
     "IqSource",

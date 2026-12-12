@@ -53,6 +53,18 @@ describe('capabilities store', () => {
     expect(store.isAudioFftScope()).toBe(expected === 'audio_fft');
   });
 
+  it('skips unknown scope identifiers from a newer station', () => {
+    const caps = makeCaps({ scope: false, scopeSources: ['network_fft'] });
+    const newer = { ...caps, scopeDefaultSourceId: 'network_fft' };
+    store.setCapabilities(newer as unknown as Capabilities);
+    expect(store.getScopeSource()).toBeNull();
+    expect(store.hasAnyScope()).toBe(false);
+    store.setCapabilities({
+      ...newer, scopeSources: ['network_fft', 'audio_fft'],
+    } as unknown as Capabilities);
+    expect(store.isAudioFftScope()).toBe(true);
+  });
+
   it('starts with null capabilities', () => {
     expect(store.getCapabilities()).toBeNull();
   });

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Generic, TypeVar, overload
@@ -25,6 +26,8 @@ from .models import (
 )
 from .resample import max_hold
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class ScopeHealth:
@@ -32,12 +35,16 @@ class ScopeHealth:
     last_pixels_at: float | None = None
     out_of_range: bool = False
     coverage: Coverage | None = None
+    # The first usable wire frame since registration or explicit restart.
+    first_pixels_seq: int | None = None
 
 
 @dataclass
 class _Source:
     plugin: ScopeSourcePlugin
     on_demand: Callable[[ScopeDemand], Awaitable[None]] | None = None
+    retry_interval: float | None = None
+    retry_task: asyncio.Task[None] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     clients: set[HubSubscription | NativeScopeSubscription] = field(default_factory=set)
     unsubscribe: Callable[[], None] | None = None
@@ -124,11 +131,16 @@ class _Subscription(Generic[_Delivery]):
 
     def _discard(self) -> None:
         self._closed = True
+        self._clear_frames()
+        self._ready.set()
+
+    def _clear_frames(self) -> None:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
         self._latest = self._pending = None
-        self._ready.set()
+        self._last_delivery = None
+        self._ready.clear()
 
 
 class HubSubscription(_Subscription[tuple[GrantedSubscription, bytes]]):
@@ -197,10 +209,34 @@ class ScopeHub:
         plugin: ScopeSourcePlugin,
         *,
         on_demand: Callable[[ScopeDemand], Awaitable[None]] | None = None,
+        retry_interval: float | None = None,
     ) -> None:
         if source_id in self._sources:
             raise ValueError(f"duplicate scope source: {source_id}")
-        self._sources[source_id] = _Source(plugin, on_demand)
+        self._sources[source_id] = _Source(plugin, on_demand, retry_interval)
+
+    async def restart(self, source_id: str, configure: Callable[[], None]) -> None:
+        """Reconfigure under the source lock and retain its subscriptions."""
+        source = self._sources[source_id]
+
+        async def transition() -> None:
+            demanded = any(client._max_fps > 0 for client in source.clients)
+            self._detach(source)
+            source.health.clear()
+            for client in source.clients:
+                client._clear_frames()
+            try:
+                await self._stop(source)
+                configure()
+                if demanded:
+                    await self._start(source_id, source)
+            except Exception:
+                if demanded:
+                    self._schedule_retry(source_id, source)
+                raise
+
+        async with source.lock:
+            await _finish(transition())
 
     def capabilities(self, source_id: str) -> SourceCapabilities:
         return self._sources[source_id].plugin.capabilities()
@@ -231,18 +267,13 @@ class ScopeHub:
             first = positive and not any(
                 client._max_fps > 0 for client in source.clients
             )
-            if first and source.stop_pending:
-                await _finish(self._stop(source))
             try:
                 if first:
-                    source.generation += 1
-                    generation = source.generation
-                    source.unsubscribe = source.plugin.on_frame(
-                        lambda frame: self._receive_frame(
-                            request.source_id, source, generation, frame
-                        )
-                    )
-                    await source.plugin.start()
+                    try:
+                        await self._start(request.source_id, source)
+                    except Exception:
+                        if source.retry_interval is None:
+                            raise
                 subscription: HubSubscription | NativeScopeSubscription
                 if isinstance(request, ScopeTarget):
                     # MAIN needs no view change. SUB acquires dual output as a WS
@@ -273,14 +304,61 @@ class ScopeHub:
                     source.clients.remove(subscription)
                     await _finish(self._notify_demand(source))
                     raise
+                if positive and source.unsubscribe is None:
+                    self._schedule_retry(request.source_id, source)
                 return subscription
             except BaseException:
-                if first:
+                if first and source.unsubscribe is not None:
                     try:
                         self._detach(source)
                     finally:
                         await _finish(self._stop(source))
                 raise
+
+    async def _start(self, source_id: str, source: _Source) -> None:
+        if source.stop_pending:
+            await _finish(self._stop(source))
+        source.generation += 1
+        generation = source.generation
+        try:
+            source.unsubscribe = source.plugin.on_frame(
+                lambda frame: self._receive_frame(source_id, source, generation, frame)
+            )
+            await source.plugin.start()
+        except BaseException:
+            try:
+                self._detach(source)
+            finally:
+                await _finish(self._stop(source))
+            raise
+
+    def _schedule_retry(self, source_id: str, source: _Source) -> None:
+        interval = source.retry_interval
+        if interval is None or source.retry_task is not None:
+            return
+
+        async def retry() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(interval)
+                    async with source.lock:
+                        if source.unsubscribe is not None or not any(
+                            client._max_fps > 0 for client in source.clients
+                        ):
+                            return
+                        try:
+                            await self._start(source_id, source)
+                        except Exception:
+                            logger.debug(
+                                "Scope source %s start failed", source_id, exc_info=True
+                            )
+                        else:
+                            return
+            finally:
+                if source.retry_task is asyncio.current_task():
+                    source.retry_task = None
+
+        source.retry_task = self._loop.create_task(retry())
 
     async def _subscribe_view(
         self, source: _Source, request: Subscription, apply_width: bool
@@ -352,13 +430,15 @@ class ScopeHub:
             try:
                 await self._notify_demand(source)
             finally:
-                if not any(c._max_fps > 0 for c in source.clients) and (
-                    source.unsubscribe is not None or source.stop_pending
-                ):
-                    try:
-                        self._detach(source)
-                    finally:
-                        await _finish(self._stop(source))
+                if not any(c._max_fps > 0 for c in source.clients):
+                    if source.retry_task is not None:
+                        task, source.retry_task = source.retry_task, None
+                        task.cancel()
+                    if source.unsubscribe is not None or source.stop_pending:
+                        try:
+                            self._detach(source)
+                        finally:
+                            await _finish(self._stop(source))
 
     @staticmethod
     async def _notify_demand(source: _Source) -> None:
@@ -402,15 +482,20 @@ class ScopeHub:
         if generation != source.generation or not source.clients:
             return
         now = self._loop.time()
+        seq = source.sequences.get(frame.receiver, 0) + 1
+        source.sequences[frame.receiver] = seq
+        wire_seq = seq % (2**32)
         previous = source.health.get(frame.receiver, ScopeHealth())
+        first_pixels_seq = previous.first_pixels_seq
+        if first_pixels_seq is None and frame.pixels and not frame.out_of_range:
+            first_pixels_seq = wire_seq
         source.health[frame.receiver] = ScopeHealth(
             now,
             now if frame.pixels else previous.last_pixels_at,
             frame.out_of_range,
             frame.coverage,
+            first_pixels_seq,
         )
-        seq = source.sequences.get(frame.receiver, 0) + 1
-        source.sequences[frame.receiver] = seq
         encoded: dict[tuple[int, View, Coverage | None], bytes] = {}
         native_width = (
             frame.native_width
@@ -487,7 +572,7 @@ class ScopeHub:
                         pixels,
                         frame.out_of_range,
                         frame.epoch,
-                        seq % (2**32),
+                        wire_seq,
                         None,
                     )
                 )

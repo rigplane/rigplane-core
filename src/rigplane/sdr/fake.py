@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-from .types import IqBlock, IqSourceFacts
+from .types import IqBlock, IqRetune, IqSourceFacts
 
 __all__ = ["FakeIqSource"]
 
@@ -82,6 +82,7 @@ class FakeIqSource:
 
         self._gain_db: float | None = None
         self._callback: Callable[[IqBlock], None] | None = None
+        self._retune_callback: Callable[[IqRetune], None] | None = None
         self._is_open = False
         self._overflow = False
         self._sample_index = 0
@@ -156,6 +157,15 @@ class FakeIqSource:
     def on_block(self, callback: Callable[[IqBlock], None] | None) -> None:
         """Set (or clear with ``None``) the single block callback."""
         self._callback = callback
+
+    def on_retune(self, callback: Callable[[IqRetune], None] | None) -> None:
+        self._retune_callback = callback
+
+    def retune_externally(self, event: IqRetune) -> None:
+        self.set_center_freq(event.center_freq_hz)
+        callback = self._retune_callback
+        if callback is not None:
+            callback(event)
 
     def pump(self, n_blocks: int) -> None:
         """Generate and deliver ``n_blocks`` blocks synchronously.

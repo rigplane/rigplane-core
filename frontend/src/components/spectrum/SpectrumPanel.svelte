@@ -166,6 +166,16 @@
   let sdrSource = $derived(selectedScopeId === 'iq_fft');
   let sdrState = $derived(sdrSource ? runtime.state?.sdr ?? null : null);
   let sdrTxFrozen = $derived(sdrState?.txFrozen === true);
+  let iqDeviceFrameSeq = $derived(sdrState?.deviceFrameSeq ?? null);
+  let lastIqFrameSeq = $state<number | null>(null);
+  let displayedIqDeviceId = $derived(lastIqFrameSeq !== null && matchesIqDeviceFrame(lastIqFrameSeq)
+    ? sdrState?.deviceId : null);
+
+  function matchesIqDeviceFrame(seq: number): boolean {
+    // Status and pixels arrive on different sockets. The first usable
+    // sequence identifies the device even across the uint32 wire wrap.
+    return iqDeviceFrameSeq !== null && ((seq - iqDeviceFrameSeq) >>> 0) < 0x80000000;
+  }
   // Every source the info payload advertises next to the selected SDR
   // source; the selector renders itself only when more than one exists.
   let sdrOtherSources = $derived.by(() => {
@@ -1733,6 +1743,7 @@
   function clearSample(): void {
     const hadSample = samplePlaneLive;
     samplePlaneLive = false;
+    lastIqFrameSeq = null;
     cancelScopeGestures();
     dxSpots = [];
     if (hadSample) spectrumPush = null;
@@ -1745,6 +1756,19 @@
     waterfallClear?.(options);
     sampleIdentity += 1;
   }
+
+  $effect.pre(() => {
+    if (iqDeviceFrameSeq === null) return;
+    untrack(() => {
+      // Reset the trace, peak hold and waterfall when the device changes.
+      // If its frame already arrived, feed it to the fresh sample plane.
+      const stream = runtime.scope.stream('hardware');
+      const slot = stream.selectedSlot;
+      const frame = slot ? stream.latest(slot) : null;
+      retirePanorama();
+      if (slot && frame && matchesIqDeviceFrame(frame.seq)) acceptScopeFrame?.(frame, slot);
+    });
+  });
 
   $effect(() => {
     if (!scopeTraceVisible) untrack(clearSample);
@@ -1812,6 +1836,7 @@
         if (geometry === null) return;
         // Follow the qualified display slot (the geometry's own slot).
         if (slotKey !== scopeSlotKey(geometry.sourceId, geometry.receiver)) return;
+        if (sdrSource && iqDeviceFrameSeq !== null && !matchesIqDeviceFrame(frame.seq)) return;
         // MOR-4532: a frame after a settled grant is the settled geometry
         // (the grant is re-sent before the frame that settles it).
         const target = `${geometry.sourceId}:${geometry.receiver}`;
@@ -1829,6 +1854,7 @@
         if (pixels === null) { clearSample(); return; }
         paintedSlot = slotKey;
         samplePlaneLive = true;
+        if (sdrSource) lastIqFrameSeq = frame.seq;
         spectrumPush?.(pixels, token);
         // MOR-3158: a TX-frozen SDR source adds no waterfall row — the
         // panorama holds its last pre-transmit image under the TX marker;
@@ -1924,19 +1950,20 @@
   style:--scope-passband-fill={resolvedColorRoles.passbandFill}
   style:--scope-passband-edge={resolvedColorRoles.passbandEdge}
 >
-  <!-- MOR-3158: the SDR toolbar status wraps whatever indicator snippet the
-       layout supplied (unchanged for every other source) and adds the
-       source badge plus, when more than one source is advertised, the
-       display-only source selector — mounted only for `scopeSource ===
-       'sdr'` so hardware and audio-FFT sessions render unchanged. -->
-  {#snippet sdrToolbarStatus()}
-    {#if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
-    <ScopeSourceBadge source="sdr" sdr={sdrState} />
-    <ScopeSourceSelector sources={[...sdrOtherSources, 'sdr']} active="sdr" />
+  {#snippet sdrScopeStatus()}
+    {#if sdrSource}
+      <ScopeSourceBadge source="sdr" sdr={sdrState} />
+      <ScopeSourceSelector sources={[...sdrOtherSources, 'sdr']} active="sdr"
+        deviceId={displayedIqDeviceId}
+        activeSampleRateHz={sdrState?.state === 'streaming' ? sdrState.sampleRateHz : undefined}
+        deviceSelection={runtime.caps?.scopeSources?.includes('iq_fft') === true} />
+      {#if sdrState?.message}<span role="status">{sdrState.message}</span>{/if}
+      {#if sdrState?.externalCenterHz != null}<span role="status">Retuned by another program</span>{/if}
+    {/if}
   {/snippet}
   {#snippet panelScopeStatus()}
-    {#if sdrSource}{@render sdrToolbarStatus()}
-    {:else if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
+    {#if scopeStatusIndicator}{@render scopeStatusIndicator()}{/if}
+    {@render sdrScopeStatus()}
     {#if scopeError}
       <span class="scope-refusal" role="status" title={scopeError}>
         <StatusIndicator active color="amber" label={t('core.scope.viewRefused', { reason: scopeError })} />
@@ -1966,7 +1993,9 @@
   {:else if !hideToolbar}
     <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
   {/if}
-  {#if (audioFft || hideToolbar) && scopeError}{@render panelScopeStatus()}{/if}
+  {#if audioFft || hideToolbar}
+    {#if scopeError}{@render panelScopeStatus()}{:else}{@render sdrScopeStatus()}{/if}
+  {/if}
   <div
     class="spectrum-split-region"
     bind:this={splitRegion}

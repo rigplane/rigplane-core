@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from rigplane.scope.hub import HubSubscription
 from rigplane.scope.models import GrantedSubscription, ScopeTarget
+from rigplane.sdr.types import IQ_FAILURE_MESSAGES
 from rigplane.ws import WS_OP_TEXT
 
 from ..protocol import (  # noqa: TID251
@@ -120,8 +121,6 @@ class ScopeHandler:
                 if self._server._stopping:
                     raise RuntimeError("scope server is stopping")
                 hub = self._server.scope_hub
-                if request.source_id == "iq_fft":
-                    self._server._register_iq_scope_source(hub)
                 # Only a NEW requestSeq applies its follow width; a re-sent
                 # subscription (resize, visibility, fps) and requestSeq 0
                 # carry the width as context. No requestSeq: as before.
@@ -147,7 +146,17 @@ class ScopeHandler:
                     raise
                 stream.sender = asyncio.create_task(self._sender(subscription, grant))
         except Exception as exc:
-            error: dict[str, object] = {"type": "error", "message": str(exc)}
+            reason = (
+                self._server._sdr_status_payload()["reasonCode"]
+                if self._server is not None
+                and target is not None
+                and target.source_id == "iq_fft"
+                else None
+            )
+            error: dict[str, object] = {
+                "type": "error",
+                "message": IQ_FAILURE_MESSAGES[reason] if reason else str(exc),
+            }
             if target is not None:
                 error.update(sourceId=target.source_id, receiver=target.receiver)
             await self._ws.send_text(encode_json(error))
