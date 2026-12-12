@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,6 +23,7 @@ from rigplane.runtime import (
     session_lifecycle,
 )
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.radio import CoreRadio
 from rigplane.runtime.session_lifecycle import CoreRadioSessionLifecycle, LifecycleState
@@ -370,6 +372,14 @@ async def test_full_connect_sends_owed_off_before_a_stuck_initial_fetch(
         "read_transmit_state",
         AsyncMock(return_value=TxStateReading(value=None, failure="timeout")),
     )
+    # The authority reads ``time.monotonic()`` for its retry deadline: put it on
+    # the virtual clock so the OFF retry follows the same time as the loop.
+    virtual_clock.scope_to(monkeypatch, managed_tx_authority)
+    # Start from a whole second and step by a binary fraction: ``retry_due - now``
+    # is then exact, so a due retry is never a few ulps short of due while the
+    # loop's own timer already counts as expired.
+    start = virtual_clock()
+    await virtual_clock.elapse(math.ceil(start) - start)
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     radio._managed_tx_composition = composition
     await composition.bind_state_store(radio._state_store)
@@ -394,7 +404,7 @@ async def test_full_connect_sends_owed_off_before_a_stuck_initial_fetch(
             virtual_clock,
             completion.done if tail_pending else entered.is_set,
             total=2.0,
-            step=0.05,
+            step=0.0625,
             description="full-connect initial fetch",
         )
         off = radio._commands.ptt_off(to_addr=radio._radio_addr)
@@ -416,7 +426,7 @@ async def test_full_connect_sends_owed_off_before_a_stuck_initial_fetch(
                 virtual_clock,
                 lambda: wire.count(off) > before,
                 total=3.0,
-                step=0.05,
+                step=0.0625,
                 description="retry of the unconfirmed OFF",
             )
             assert composition.authority.snapshot_nowait().state.release_required
