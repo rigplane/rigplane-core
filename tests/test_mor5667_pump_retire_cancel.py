@@ -252,7 +252,8 @@ async def test_stop_pump_propagates_outer_cancel_after_cleanup(
 @pytest.mark.parametrize("with_pump", [False, True])
 @virtual_clock
 async def test_stop_pump_ignores_handled_cancellation(
-    clock: VirtualClock, with_pump: bool,
+    clock: VirtualClock,
+    with_pump: bool,
 ) -> None:
     radio = CoreRadio("test.invalid", model="IC-705")
 
