@@ -23,7 +23,6 @@ from rigplane.runtime import (
     session_lifecycle,
 )
 from rigplane.runtime._connection_state import RadioConnectionState
-from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.radio import CoreRadio
 from rigplane.runtime.session_lifecycle import CoreRadioSessionLifecycle, LifecycleState
