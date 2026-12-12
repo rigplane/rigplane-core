@@ -338,6 +338,19 @@ export class ScopeController {
     this._sentSubscriptions.delete(key);
   }
 
+  /**
+   * MOR-5640: the operator's explicit "turn the panorama on". The server
+   * reads 0x27 0x10 (panel scope) and 0x27 0x11 (waveform output) and
+   * re-sends the enable only for what reads OFF — a radio in its menu
+   * (both read ON) gets no write, the automatic menu guard stays the only
+   * thing binding automatic writes. Returns false when the scope channel
+   * is not connected (nothing was asked).
+   */
+  requestPanoramaEnable(): boolean {
+    if (this._channel?.state !== 'connected') return false;
+    return this._channel.sendRaw({ type: 'enable' });
+  }
+
   private _installBinding(binding: ChannelBinding): void {
     const { source, channel } = binding;
     binding.revision = this._authorityRevision;

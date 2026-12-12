@@ -94,6 +94,35 @@ class ScopeHandler:
         if failure is not None:
             raise failure
 
+    async def _enable(self) -> None:
+        """The operator's explicit "turn the panorama on" (MOR-5640).
+
+        Reads 0x27 0x10 (panel scope) and 0x27 0x11 (waveform output) and
+        re-sends the enable only for what reads OFF — the deliberate user
+        action that MAY write ``scope_on`` though the radio-is-authority
+        adoption governs automatic writes. The automatic menu guard is
+        untouched: it binds only the monitor's and the reconnect's writes.
+        """
+        session = (
+            self._server._radio_scope_session if self._server is not None else None
+        )
+        if session is None:
+            raise ValueError("scope control is unavailable")
+        state = await session.user_enable()
+        await self._ws.send_text(
+            encode_json(
+                {
+                    "type": "enable_result",
+                    # The 0x27 0x10 / 0x27 0x11 readbacks the decision was
+                    # made from; ``enabled`` tells whether the OFF ones
+                    # were re-sent an enable.
+                    "scopeOn": state.scope_on,
+                    "outputOn": state.output_on,
+                    "enabled": not state.scope_on or not state.output_on,
+                }
+            )
+        )
+
     async def _handle_control(self, text: str) -> None:
         target: ScopeTarget | None = None
         try:
@@ -108,6 +137,8 @@ class ScopeHandler:
                     pass
                 target = decode_scope_unsubscribe(text)
                 await self._unsubscribe(target)
+            elif kind == "enable":
+                await self._enable()
             elif kind == "subscribe":
                 try:
                     target = decode_scope_target(text)

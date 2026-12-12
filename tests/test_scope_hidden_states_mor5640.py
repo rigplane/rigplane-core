@@ -1,0 +1,637 @@
+"""MOR-5640: state-based panorama-hidden verdicts and the explicit enable.
+
+Until now the overlay guessed one message ("scope is off on the radio —
+menu") for every hidden case. The session now says WHY the demanded
+panorama is hidden — the radio's panel scope reads OFF (0x27 0x10), its
+waveform output reads OFF (0x27 0x11), or both read ON while frames stop
+(``silent``, the MOR-3690 menu case) — the watchdog publishes the cause
+as its own fact (``radioHealth.scopeHiddenCause``), and a flip to hidden
+is logged at info and leaves a breadcrumb carrying the last 0x27
+0x10/0x11 readbacks, the age of the newest frame, and whether the newest
+pixel-bearing frames were all-zero.
+
+The operator's "turn the panorama on" button is the scope WebSocket's
+``enable`` control message: it reads 0x27 0x10/0x11 back and re-sends the
+enable ONLY for what reads OFF. Being the user's explicit action, it may
+write ``scope_on`` though the radio-is-authority adoption (MOR-4385)
+governs automatic writes; the automatic menu guard stays unchanged.
+
+The monitor tests run against three radio profiles (IC-705, IC-7610,
+IC-9700) with faked hardware, on the suite's VirtualClock.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+from typing import Any
+
+
+import pytest
+
+from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.diagnostics import breadcrumbs
+from rigplane.runtime.scope_session import (
+    ScopeHiddenDiagnostics,
+    ScopeSession,
+    ScopeState,
+)
+from rigplane.scope import ScopeFrame
+from rigplane.testing.timing import VirtualClock
+from rigplane.web.handlers.scope import ScopeHandler
+from rigplane.web.server import WebServer
+from test_web_server_coverage import (
+    _elapse_scope_windows,
+    _feed_scope_health,
+    _live_scope_frame,
+    _scope_hidden_verdict,
+    _scope_radio,
+    _virtual_scope_server,
+    _zero_scope_frame,
+)
+
+SCOPE_HIDDEN_CAUSE_PATH = FieldPath.parse("health.health.scope_hidden_cause")
+
+
+def _scope_hidden_cause(srv: WebServer) -> object:
+    """The published scope-hidden-cause fact value, or None if never set."""
+    for field in srv.command_state_store.snapshot().fields:
+        if field.path == SCOPE_HIDDEN_CAUSE_PATH:
+            return field.value
+    return None
+
+
+async def _run_monitor(srv: WebServer, coro) -> None:
+    monitor = asyncio.create_task(srv._scope_health_monitor())  # noqa: SLF001
+    try:
+        await coro
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+
+
+def _fresh_civ(radio: object, clock: VirtualClock) -> None:
+    """CI-V poll traffic keeps flowing while the radio sits in its menu."""
+    radio.last_valid_frame_monotonic = clock()  # type: ignore[attr-defined]
+
+
+def _refuse_scope_flag_writes(session: ScopeSession, *names: str) -> None:
+    """Model a radio that KEEPS the setting off: it refuses (NAKs) Core's
+    automatic re-assert of the given 0x27 0x10 / 0x27 0x11 writes, so the
+    readback stays OFF across monitor windows."""
+    from rigplane.core.exceptions import CommandRejectedError
+
+    real_write = session._write  # noqa: SLF001
+
+    async def refuse(name, value, receiver) -> None:
+        if name in names:
+            raise CommandRejectedError(f"radio keeps {name} off")
+        await real_write(name, value, receiver)
+
+    session._write = refuse  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# Session-level: the cause behind a hidden verdict
+# ---------------------------------------------------------------------------
+
+
+class _Writer:
+    """Read/write fake for session-level tests (the radio's 0x27 surface)."""
+
+    def __init__(self, state: ScopeState | None = None) -> None:
+        self.state = state or ScopeState(True, True)
+        self.writes: list[tuple[str, bool, int]] = []
+
+    async def read(self) -> ScopeState:
+        return self.state
+
+    async def write(self, name, value, receiver) -> None:
+        self.writes.append((name, value, receiver))
+        if name != "fixed_edge":
+            self.state = replace(self.state, **{name: value})
+
+
+async def _demanded_session(
+    clock: VirtualClock, writer: _Writer
+) -> ScopeSession:
+    session = ScopeSession(
+        writer.read,
+        writer.write,
+        ready=True,
+        clock=clock,
+        silence_seconds=1,
+        disable_grace_seconds=0,
+    )
+    await session.set_output(True)
+    return session
+
+
+async def test_scope_off_readback_is_named_not_silent(virtual_clock) -> None:
+    """0x27 0x10 reads OFF: the verdict is hidden with cause scope_off."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    # The radio reports its panel scope off; the adoption takes it (MOR-4385).
+    session.observe("scope_on", False)
+    virtual_clock.advance(5)
+
+    fact = session.health(civ_flowing=True)
+
+    assert fact.hidden is True
+    assert fact.cause == "scope_off"
+    # The menu guard stays the silent branch's own: this verdict arms nothing.
+    assert not session.menu_guard_active()
+
+
+async def test_output_off_readback_is_named_not_silent(virtual_clock) -> None:
+    """0x27 0x11 reads OFF: the verdict is hidden with cause output_off.
+
+    Before MOR-5640 this case was never judged (hidden was None): the
+    overlay fell back to the generic disconnect message.
+    """
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    session.observe("output_on", False)
+    virtual_clock.advance(5)
+
+    fact = session.health(civ_flowing=True)
+
+    assert fact.hidden is True
+    assert fact.cause == "output_off"
+
+
+async def test_both_on_without_frames_is_silent(virtual_clock) -> None:
+    """Both readbacks ON, frames stop, CI-V flows: the menu case, silent."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    virtual_clock.advance(5)
+
+    fact = session.health(civ_flowing=True)
+
+    assert fact.hidden is True
+    assert fact.cause == "silent"
+    assert session.menu_guard_active()  # unchanged: the guard stays this branch
+
+
+async def test_no_active_demand_is_never_judged(virtual_clock) -> None:
+    """A restored-off output with no subscribers keeps the None verdict."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    await session.set_output(False)
+    session.observe("output_on", False)
+    virtual_clock.advance(5)
+
+    fact = session.health(civ_flowing=True)
+
+    assert fact.hidden is None
+    assert fact.cause is None
+
+
+async def test_cause_clears_when_the_radio_reports_on_again(virtual_clock) -> None:
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    session.observe("scope_on", False)
+    virtual_clock.advance(5)
+    assert session.health(civ_flowing=True).cause == "scope_off"
+
+    session.observe("scope_on", True)
+    session.on_frame(_live_scope_frame())
+
+    fact = session.health(civ_flowing=True)
+    assert fact.hidden is False
+    assert fact.cause is None
+
+
+# ---------------------------------------------------------------------------
+# Session-level: diagnostics evidence (readbacks, frame age, all-zero)
+# ---------------------------------------------------------------------------
+
+
+async def test_hidden_diagnostics_carry_the_evidence(virtual_clock) -> None:
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    session.on_frame(_zero_scope_frame())
+    virtual_clock.advance(3)
+
+    diagnostics = session.hidden_diagnostics()
+
+    assert diagnostics == ScopeHiddenDiagnostics(
+        scope_on=True,
+        output_on=True,
+        seconds_since_frame=3,
+        last_frames_all_zero=True,
+    )
+
+
+async def test_diagnostics_frame_age_is_never_negative(virtual_clock) -> None:
+    """A frame stamped mid-write newer than `now` reads 0, not negative."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    session.on_frame(_live_scope_frame())
+
+    diagnostics = session.hidden_diagnostics(now=virtual_clock() - 5)
+
+    assert diagnostics.seconds_since_frame == 0
+
+
+async def test_diagnostics_without_frames_are_absent_evidence(virtual_clock) -> None:
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+
+    diagnostics = session.hidden_diagnostics()
+
+    assert diagnostics.seconds_since_frame is None
+    assert diagnostics.last_frames_all_zero is None
+
+
+async def test_all_zero_verdict_follows_only_pixel_bearing_frames(
+    virtual_clock,
+) -> None:
+    """An empty-payload frame is no blank evidence either way."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    session.on_frame(_zero_scope_frame())
+    session.on_frame(
+        ScopeFrame(0, 0, 14_000_000, 14_350_000, b"", True)
+    )
+    assert session.hidden_diagnostics().last_frames_all_zero is True
+    session.on_frame(_live_scope_frame())
+    assert session.hidden_diagnostics().last_frames_all_zero is False
+
+
+# ---------------------------------------------------------------------------
+# Session-level: the operator's explicit enable reads back, then writes OFFs
+# ---------------------------------------------------------------------------
+
+
+async def test_user_enable_writes_only_what_reads_off(virtual_clock) -> None:
+    """0x27 0x10 and 0x27 0x11 both read OFF: both get the enable."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    # The radio's panel scope and waveform output both read OFF now.
+    writer.state = ScopeState(False, False)
+    writer.writes.clear()
+
+    state = await session.user_enable()
+
+    assert state == ScopeState(False, False)
+    assert writer.writes == [
+        ("scope_on", True, 0),
+        ("output_on", True, 0),
+    ]
+
+
+async def test_user_enable_skips_what_already_reads_on(virtual_clock) -> None:
+    """Panel scope ON, waveform output OFF: only the output is re-sent."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    writer.state = ScopeState(True, False)
+    writer.writes.clear()
+
+    state = await session.user_enable()
+
+    assert state == ScopeState(True, False)
+    assert writer.writes == [("output_on", True, 0)]
+
+
+async def test_user_enable_writes_nothing_when_both_read_on(virtual_clock) -> None:
+    """The menu case: both read ON, so the explicit action stays quiet."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    writer.state = ScopeState(True, True)
+    writer.writes.clear()
+
+    state = await session.user_enable()
+
+    assert state == ScopeState(True, True)
+    assert writer.writes == []
+
+
+async def test_user_enable_may_write_scope_on_despite_adoption(virtual_clock) -> None:
+    """The user's explicit action MAY write scope_on: the radio-is-authority
+    adoption (MOR-4385) governs automatic writes, not this one. With no
+    active demand and the radio-reported OFF adopted as truth, no automatic
+    write ever re-asserts the panel scope — the button does."""
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    await session.set_output(False)  # the viewing session ends, restore runs
+    assert not session.active
+    # The radio's panel scope reads OFF now; with no demand the adoption
+    # keeps it and no automatic write re-asserts ON.
+    session.observe("scope_on", False)
+    writer.state = ScopeState(False, True)
+    writer.writes.clear()
+    await session.reconcile()
+    assert writer.writes == []
+
+    await session.user_enable()
+
+    assert writer.writes == [("scope_on", True, 0)]
+
+
+# ---------------------------------------------------------------------------
+# Watchdog level: the published cause, the info log and the breadcrumb,
+# over three radio profiles with faked hardware
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("model", ["IC-705", "IC-7610", "IC-9700"])
+async def test_menu_silence_publishes_the_silent_cause(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+) -> None:
+    """The menu case publishes cause=silent as its own fact, logs the
+    readbacks/frame-age/all-zero evidence at info, and leaves a breadcrumb."""
+    caplog.set_level("INFO", logger="rigplane.web.server")
+    crumbs: list[dict[str, Any]] = []
+    breadcrumbs.set_breadcrumb_sink(lambda **kw: crumbs.append(kw))
+    radio = _scope_radio()
+    radio.model = model
+    srv, _, _ = await _virtual_scope_server(monkeypatch, virtual_clock, radio=radio)
+    try:
+
+        async def scenario() -> None:
+            await _elapse_scope_windows(
+                virtual_clock,
+                3,
+                between=lambda: _fresh_civ(radio, virtual_clock),
+            )
+
+        await _run_monitor(srv, scenario())
+
+        assert _scope_hidden_verdict(srv) is True
+        assert _scope_hidden_cause(srv) == "silent"
+        health = srv.build_public_state()["radioHealth"]
+        assert health["scopeHidden"] is True
+        assert health["scopeHiddenCause"] == "silent"
+        # The flip's info log carries the readbacks and the frame evidence.
+        assert "hidden on the radio (menu)" in caplog.text
+        assert "0x27 0x10=True 0x27 0x11=True" in caplog.text
+        assert "all-zero=None" in caplog.text
+        # One breadcrumb for the flip, with the MOR-5640 evidence bundle.
+        assert len(crumbs) == 1
+        crumb = crumbs[0]
+        assert crumb["category"] == "scope.health"
+        assert crumb["level"] == "info"
+        assert crumb["data"]["cause"] == "silent"
+        assert crumb["data"]["scope_on_readback"] is True
+        assert crumb["data"]["output_on_readback"] is True
+        # No frame ever arrived on this session: both evidences are absent,
+        # never fabricated.
+        assert crumb["data"]["seconds_since_frame"] is None
+        assert crumb["data"]["last_frames_all_zero"] is None
+        assert "last frame never seen" in caplog.text
+    finally:
+        breadcrumbs.set_breadcrumb_sink(None)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("model", ["IC-705", "IC-7610", "IC-9700"])
+async def test_panel_scope_off_publishes_the_scope_off_cause(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+) -> None:
+    """The radio reports its panel scope OFF (0x27 0x10): the verdict is
+    hidden with cause=scope_off — never misread as the menu (silent).
+
+    The radio KEEPS the panel scope off (it refuses the automatic
+    re-assert): the verdict names the readback, not a transient.
+    """
+    caplog.set_level("INFO", logger="rigplane.web.server")
+    crumbs: list[dict[str, Any]] = []
+    breadcrumbs.set_breadcrumb_sink(lambda **kw: crumbs.append(kw))
+    radio = _scope_radio()
+    radio.model = model
+    srv, _, _ = await _virtual_scope_server(monkeypatch, virtual_clock, radio=radio)
+    session = srv._radio_scope_session  # noqa: SLF001
+    session.observe("scope_on", False)
+    _refuse_scope_flag_writes(session, "scope_on")
+    try:
+
+        async def scenario() -> None:
+            await _elapse_scope_windows(
+                virtual_clock,
+                2,
+                between=lambda: _fresh_civ(radio, virtual_clock),
+            )
+
+        await _run_monitor(srv, scenario())
+
+        assert _scope_hidden_verdict(srv) is True
+        assert _scope_hidden_cause(srv) == "scope_off"
+        assert srv.build_public_state()["radioHealth"]["scopeHiddenCause"] == (
+            "scope_off"
+        )
+        assert "0x27 0x10 reads off" in caplog.text
+        assert "hidden on the radio (menu)" not in caplog.text
+        # The automatic menu guard stays the silent branch's own: a scope-off
+        # verdict never arms it.
+        assert not session.menu_guard_active()
+        assert len(crumbs) == 1
+        assert crumbs[0]["data"]["cause"] == "scope_off"
+        assert crumbs[0]["data"]["scope_on_readback"] is False
+        assert crumbs[0]["data"]["output_on_readback"] is True
+    finally:
+        breadcrumbs.set_breadcrumb_sink(None)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("model", ["IC-705", "IC-7610", "IC-9700"])
+async def test_waveform_output_off_publishes_the_output_off_cause(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+) -> None:
+    """The radio reports its waveform output OFF (0x27 0x11): cause=output_off."""
+    caplog.set_level("INFO", logger="rigplane.web.server")
+    radio = _scope_radio()
+    radio.model = model
+    srv, _, _ = await _virtual_scope_server(monkeypatch, virtual_clock, radio=radio)
+    session = srv._radio_scope_session  # noqa: SLF001
+    session.observe("output_on", False)
+    _refuse_scope_flag_writes(session, "output_on")
+
+    async def scenario() -> None:
+        await _elapse_scope_windows(
+            virtual_clock,
+            2,
+            between=lambda: _fresh_civ(radio, virtual_clock),
+        )
+
+    await _run_monitor(srv, scenario())
+
+    assert _scope_hidden_verdict(srv) is True
+    assert _scope_hidden_cause(srv) == "output_off"
+    assert srv.build_public_state()["radioHealth"]["scopeHiddenCause"] == (
+        "output_off"
+    )
+    assert "0x27 0x11 reads off" in caplog.text
+
+
+@pytest.mark.timeout(30)
+async def test_all_zero_frames_are_named_in_the_flip_evidence(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The last pixel-bearing frames were all-zero when frames stopped:
+    the flip's log and breadcrumb say so."""
+    caplog.set_level("INFO", logger="rigplane.web.server")
+    crumbs: list[dict[str, Any]] = []
+    breadcrumbs.set_breadcrumb_sink(lambda **kw: crumbs.append(kw))
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    try:
+
+        async def scenario() -> None:
+            # One blank frame, then silence with CI-V still flowing.
+            _feed_scope_health(srv, _zero_scope_frame())  # noqa: SLF001
+            await _elapse_scope_windows(
+                virtual_clock,
+                3,
+                between=lambda: _fresh_civ(radio, virtual_clock),
+            )
+
+        await _run_monitor(srv, scenario())
+
+        assert _scope_hidden_verdict(srv) is True
+        assert _scope_hidden_cause(srv) == "silent"
+        assert "all-zero=True" in caplog.text
+        assert len(crumbs) == 1
+        assert crumbs[0]["data"]["last_frames_all_zero"] is True
+        assert crumbs[0]["data"]["seconds_since_frame"] is not None
+    finally:
+        breadcrumbs.set_breadcrumb_sink(None)
+
+
+@pytest.mark.timeout(30)
+async def test_recovery_clears_the_published_cause(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frames return: the verdict clears and the cause leaf clears with it."""
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+
+    async def scenario() -> None:
+        await _elapse_scope_windows(
+            virtual_clock,
+            3,
+            between=lambda: _fresh_civ(radio, virtual_clock),
+        )
+        assert _scope_hidden_verdict(srv) is True
+        await _elapse_scope_windows(
+            virtual_clock,
+            2,
+            between=lambda: _feed_scope_health(srv, _live_scope_frame()),  # noqa: SLF001
+        )
+
+    await _run_monitor(srv, scenario())
+
+    assert _scope_hidden_verdict(srv) is False
+    assert _scope_hidden_cause(srv) is None
+    health = srv.build_public_state()["radioHealth"]
+    assert health["scopeHidden"] is False
+    assert health["scopeHiddenCause"] is None
+
+
+# ---------------------------------------------------------------------------
+# The scope WebSocket ``enable`` control message (the user button)
+# ---------------------------------------------------------------------------
+
+
+class _FakeScopeSocket:
+    """The Connection stand-in the ScopeHandler answers on."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def send_text(self, text: str) -> None:
+        self.sent.append(json.loads(text))
+
+
+async def test_enable_message_writes_only_the_off_readbacks(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The button reads 0x27 0x10/0x11 and re-sends only what reads OFF."""
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    radio.get_scope_session_state.return_value = (False, True)
+    radio.enable_scope.reset_mock()
+    ws = _FakeScopeSocket()
+    handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
+
+    await handler._handle_control('{"type": "enable"}')  # noqa: SLF001
+
+    writes = radio.scope_writes
+    assert ("scope_on", True, 0) in writes
+    assert ("output_on", True, 0) not in writes
+    # The output re-enable would ride the fake's radio.enable_scope; the
+    # panel scope read ON, so no enable reaches the radio at all here.
+    assert radio.enable_scope.await_count == 0
+    assert ws.sent == [
+        {
+            "type": "enable_result",
+            "scopeOn": False,
+            "outputOn": True,
+            "enabled": True,
+        }
+    ]
+
+
+async def test_enable_message_is_quiet_when_both_read_on(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The menu case: both read ON — the explicit action writes nothing."""
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    radio.get_scope_session_state.return_value = (True, True)
+    radio.enable_scope.reset_mock()
+    ws = _FakeScopeSocket()
+    handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
+
+    await handler._handle_control('{"type": "enable"}')  # noqa: SLF001
+
+    assert radio.scope_writes == []
+    assert radio.enable_scope.await_count == 0
+    assert ws.sent == [
+        {
+            "type": "enable_result",
+            "scopeOn": True,
+            "outputOn": True,
+            "enabled": False,
+        }
+    ]
+
+
+async def test_enable_message_enables_both_when_both_read_off(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Panel scope and waveform output both OFF: both are re-sent, and the
+    waveform re-enable reaches the radio through the same write path a
+    deliberate viewer enable uses."""
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    radio.get_scope_session_state.return_value = (False, False)
+    radio.enable_scope.reset_mock()
+    ws = _FakeScopeSocket()
+    handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
+
+    await handler._handle_control('{"type": "enable"}')  # noqa: SLF001
+
+    assert ("scope_on", True, 0) in radio.scope_writes
+    assert ("output_on", True, 0) in radio.scope_writes
+    assert radio.enable_scope.await_count == 1
+    assert ws.sent == [
+        {
+            "type": "enable_result",
+            "scopeOn": False,
+            "outputOn": False,
+            "enabled": True,
+        }
+    ]
