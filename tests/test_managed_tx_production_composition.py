@@ -105,6 +105,7 @@ async def test_one_identity_graph_is_installed_and_shared(tmp_path) -> None:
         _radio=radio,
         _production_managed_tx_port=None,
         command_state_store=store,
+        _config=SimpleNamespace(emit_startup_event=False),
     )
     attach_managed_tx_composition(server, composition)
     assert server._production_managed_tx_port is composition
@@ -247,6 +248,7 @@ async def test_installed_radio_requires_exact_port_and_active_event_before_liste
         _radio=radio,
         _production_managed_tx_port=None,
         command_state_store=store,
+        _config=SimpleNamespace(emit_startup_event=False),
     )
 
     with patch("asyncio.start_server", new_callable=AsyncMock) as listener:
@@ -274,7 +276,9 @@ async def test_unmanaged_web_ignores_dynamic_mock_attrs_but_rejects_attachments(
         "rigplane.web.web_startup._start_web_server", new_callable=AsyncMock
     ) as start:
         for radio in (MagicMock(), SlotOnlyRadio(), None):
-            unmanaged = SimpleNamespace(_radio=radio)
+            unmanaged = SimpleNamespace(
+                _radio=radio, _config=SimpleNamespace(emit_startup_event=False)
+            )
             await start_web_server(unmanaged)
     assert start.await_count == 3
     assert all(call.args[1] is None for call in start.await_args_list)
@@ -282,6 +286,7 @@ async def test_unmanaged_web_ignores_dynamic_mock_attrs_but_rejects_attachments(
     attached_without_marker = SimpleNamespace(
         _radio=LegacyRadio(),
         _production_managed_tx_port=object(),
+        _config=SimpleNamespace(emit_startup_event=False),
     )
     with pytest.raises(RuntimeError, match="not installed"):
         await start_web_server(attached_without_marker)
@@ -299,6 +304,7 @@ async def test_web_only_validates_and_never_owns_composition_lifecycle() -> None
         _radio=radio,
         _production_managed_tx_port=None,
         command_state_store=store,
+        _config=SimpleNamespace(emit_startup_event=False),
     )
     attach_managed_tx_composition(server, port)
 
@@ -338,6 +344,7 @@ async def test_observation_generation_drift_poisons_before_listener(tmp_path) ->
         _radio=radio,
         _production_managed_tx_port=None,
         command_state_store=store,
+        _config=SimpleNamespace(emit_startup_event=False),
     )
     attach_managed_tx_composition(server, composition)
     store.begin_provider_generation()

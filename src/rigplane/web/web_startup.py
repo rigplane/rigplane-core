@@ -44,6 +44,7 @@ from ..runtime._state_queries import (
     scope_fixed_edge_slot,
 )
 from ..runtime.selected_read_fallback import SelectedReadFallback, query_wire_text
+from ..runtime.startup_steps import startup_event_output, startup_step
 from ..startup_abort import StartupAbortReason, startup_abort_reason_token
 from ..startup_checks import assert_radio_startup_ready
 from .discovery import DiscoveryResponder, RadioInfo  # noqa: TID251
@@ -795,7 +796,8 @@ async def _await_initial_state_acquisition(
 
 async def start_web_server(server: WebServer) -> None:
     managed_tx = _validate_managed_tx(server)
-    await _start_web_server(server, managed_tx)
+    with startup_event_output(server._config.emit_startup_event):
+        await _start_web_server(server, managed_tx)
 
 
 async def _start_web_server(
@@ -975,32 +977,35 @@ async def _start_web_server(
     server._state_store_freshness_task = asyncio.get_running_loop().create_task(
         server._state_freshness_service.run(), name="web-state-freshness"
     )
-    await _await_initial_state_acquisition(server, sweep=startup_sweep)
+    with startup_step("initial-state"):
+        await _await_initial_state_acquisition(server, sweep=startup_sweep)
     if startup_sweep and server._radio_poller is not None:
         await server._radio_poller.select_vfo_a_on_connect(
             read_only=server._config.read_only
         )
 
-    server._server = await asyncio.start_server(
-        server._accept_client,
-        host=server._config.host,
-        port=server._config.port,
-        ssl=ssl_ctx,
-        reuse_address=True,
-        # MOR-1572: deliberately NOT reuse_port. This is an exclusive TCP
-        # listener guarding a single radio session (same rationale as
-        # rigctld's listener, see rigctld/server.py) — SO_REUSEPORT let a
-        # second rigplane instance silently bind the same web port on
-        # macOS/BSD, so two instances raced for the same radio with no
-        # error and the operator saw a half-dead UI. It also undermined the
-        # check_ports_available() preflight (MOR-1437): an orphan holding
-        # the port with SO_REUSEPORT set could let the preflight probe bind
-        # successfully right alongside it. Contrast with the UDP discovery
-        # responder (web/discovery.py), which legitimately opts into
-        # SO_REUSEPORT so multiple co-located instances can each announce
-        # their own radio on the shared discovery port — that is a
-        # best-effort broadcast responder, not an exclusive session guard.
-    )
+    with startup_step("web-bind"):
+        server._server = await asyncio.start_server(
+            server._accept_client,
+            host=server._config.host,
+            port=server._config.port,
+            ssl=ssl_ctx,
+            reuse_address=True,
+            # MOR-1572: deliberately NOT reuse_port. This is an exclusive TCP
+            # listener guarding a single radio session (same rationale as
+            # rigctld's listener, see rigctld/server.py) — SO_REUSEPORT let
+            # a second rigplane instance silently bind the same web port on
+            # macOS/BSD, so two instances raced for the same radio with no
+            # error and the operator saw a half-dead UI. It also undermined
+            # the check_ports_available() preflight (MOR-1437): an orphan
+            # holding the port with SO_REUSEPORT set could let the
+            # preflight probe bind successfully right alongside it.
+            # Contrast with the UDP discovery responder (web/discovery.py),
+            # which legitimately opts into SO_REUSEPORT so multiple
+            # co-located instances can each announce their own radio on the
+            # shared discovery port — that is a best-effort broadcast
+            # responder, not an exclusive session guard.
+        )
     server._server_was_running = True
     addr = server._server.sockets[0].getsockname()
     scheme = "https" if ssl_ctx else "http"

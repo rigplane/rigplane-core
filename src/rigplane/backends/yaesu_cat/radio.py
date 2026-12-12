@@ -48,6 +48,7 @@ from ...runtime._connection_state import RadioConnectionState
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
 from ...runtime.managed_tx_fence import TxAbortFence
+from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 from ...runtime.managed_tx_state import (
     AbortOperation,
@@ -468,7 +469,8 @@ class YaesuCatRadio:
             if generation != self._identity_generation:
                 return
             try:
-                await self._transport.connect()
+                with startup_step("transport-open"):
+                    await self._transport.connect()
             except (CatTransportError, OSError) as exc:
                 cause = exc if isinstance(exc, OSError) else exc.__cause__
                 if not isinstance(cause, OSError):
@@ -493,9 +495,12 @@ class YaesuCatRadio:
         )
         self._identity_gate_running = True
         try:
-            answered = await self._read_identity_answer()
-            if answered is None:
-                answered = await self._sweep_identity_bauds(connect_bauds, generation)
+            with startup_step("identity-probe"):
+                answered = await self._read_identity_answer()
+                if answered is None:
+                    answered = await self._sweep_identity_bauds(
+                        connect_bauds, generation
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
