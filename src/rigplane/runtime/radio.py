@@ -2078,10 +2078,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     )
                 await self._civ_runtime.stop_data_watchdog()
                 await self._civ_runtime.stop_worker()
-                try:
-                    await self._civ_runtime.stop_pump()
-                except asyncio.CancelledError:
-                    pump_cancelled = True
+                pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                    self._civ_runtime.stop_pump()
+                )
                 await self._civ_transport.disconnect()
                 self._civ_resume_seq = self._civ_transport.send_seq
                 self._civ_transport = None
@@ -2110,11 +2109,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         logger.info("force_cleanup_civ: tearing down CI-V unconditionally")
         await self._civ_runtime.stop_data_watchdog()
         await self._civ_runtime.stop_worker()
-        pump_cancelled = False
-        try:
-            await self._civ_runtime.stop_pump()
-        except asyncio.CancelledError:
-            pump_cancelled = True
+        pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+            self._civ_runtime.stop_pump()
+        )
         if self._civ_transport is not None:
             try:
                 await self._civ_transport.disconnect()

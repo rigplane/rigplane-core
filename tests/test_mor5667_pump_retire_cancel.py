@@ -249,9 +249,10 @@ async def test_stop_pump_propagates_outer_cancel_after_cleanup(
         radio._conn_state = RadioConnectionState.DISCONNECTED
 
 
+@pytest.mark.parametrize("with_pump", [False, True])
 @virtual_clock
-async def test_stop_pump_checks_pending_cancellation_without_a_pump(
-    clock: VirtualClock,
+async def test_stop_pump_ignores_handled_cancellation(
+    clock: VirtualClock, with_pump: bool,
 ) -> None:
     radio = CoreRadio("test.invalid", model="IC-705")
 
@@ -270,8 +271,10 @@ async def test_stop_pump_checks_pending_cancellation_without_a_pump(
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             pass
+        if with_pump:
+            radio._civ_rx_task = asyncio.create_task(asyncio.Event().wait())
+            await clock.elapse(0)
         await radio._civ_runtime.stop_pump()
 
     task = asyncio.create_task(stop_after_cancel())
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    await task

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from .managed_tx_composition import release_managed_tx_before_retirement
@@ -1126,6 +1126,8 @@ class CivRuntime:
 
     async def stop_pump(self) -> None:
         """Stop CI-V receive pump and fail pending request futures."""
+        me = asyncio.current_task()
+        cancelling = me.cancelling() if me is not None else 0
         self._host._civ_request_tracker.fail_all(
             ConnectionError("CI-V RX pump stopped")
         )
@@ -1141,9 +1143,17 @@ class CivRuntime:
                 # Task.cancelling() discriminator IcomCommander._loop uses).
                 pass
         self._host._civ_rx_task = None
-        me = asyncio.current_task()
-        if me is not None and me.cancelling():
+        if me is not None and me.cancelling() > cancelling:
             raise asyncio.CancelledError
+
+    @staticmethod
+    async def defer_pump_cancellation(stop: Awaitable[None]) -> bool:
+        """Report cancellation so the caller can finish teardown first."""
+        try:
+            await stop
+        except asyncio.CancelledError:
+            return True
+        return False
 
     def start_data_watchdog(self) -> None:
         """Start CI-V data watchdog task."""

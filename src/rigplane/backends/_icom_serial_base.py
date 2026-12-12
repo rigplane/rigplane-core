@@ -721,7 +721,9 @@ class _IcomSerialRadioBase(CoreRadio):
             await self._stop_serial_audio_driver()
             if self._conn_state != RadioConnectionState.CONNECTED:
                 await self._stop_civ_worker()
-                await self._stop_civ_rx_pump()
+                pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                    self._stop_civ_rx_pump()
+                )
                 await self._serial_session.disconnect()
                 self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
                 self._civ_transport = None
@@ -729,11 +731,17 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_stream_ready = False
                 self._civ_recovering = False
                 self._serial_link_health.end_session()
+                if pump_cancelled:
+                    raise asyncio.CancelledError
                 return
-            await super().disconnect()
+            pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                super().disconnect()
+            )
             await self._serial_session.disconnect()
             self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
             self._serial_link_health.end_session()
+            if pump_cancelled:
+                raise asyncio.CancelledError
 
     async def soft_reconnect(self) -> None:
         if (
