@@ -1134,11 +1134,11 @@ class CivRuntime:
             try:
                 await self._host._civ_rx_task
             except asyncio.CancelledError:
-                # See MOR-2081: same discriminator IcomCommander._loop uses
-                # (#2145). item.future.cancelled()-style checks alone cannot
-                # tell "the rx task I just cancelled finished" from "this
-                # task itself was cancelled from outside" -- Task.cancelling()
-                # (3.11+) exposes this task's own pending cancel request.
+                # Either the pump we just cancelled finished, or this task was
+                # cancelled from outside and the pump swallowed the forwarded
+                # cancel. Both end here; a pending outer cancellation is
+                # re-raised below, once the pump is gone (MOR-2081: the same
+                # Task.cancelling() discriminator IcomCommander._loop uses).
                 pass
         self._host._civ_rx_task = None
         me = asyncio.current_task()
@@ -2199,7 +2199,9 @@ class CivRuntime:
                     if source_generation == self._host._civ_epoch:
                         self._host._last_civ_data_received = time.monotonic()
                         self._soft_recovery_epoch = None
-                        if not getattr(receiving_transport, "ingress_reanchoring", False):
+                        if not getattr(
+                            receiving_transport, "ingress_reanchoring", False
+                        ):
                             self._host._civ_stream_ready = True
                         self._host._civ_recovering = False
                     payload = pkt[CIV_HEADER_SIZE:]

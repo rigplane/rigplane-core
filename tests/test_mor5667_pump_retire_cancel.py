@@ -95,6 +95,7 @@ async def test_retired_pump_cannot_stamp_liveness_or_readiness(
         radio._civ_transport = None
         radio._conn_state = RadioConnectionState.DISCONNECTED
 
+
 @virtual_clock
 async def test_full_connect_replaces_the_retired_pump(
     clock: VirtualClock,
@@ -161,7 +162,6 @@ async def test_full_connect_replaces_the_retired_pump(
             sock.close()
         radio._civ_transport = None
         radio._conn_state = RadioConnectionState.DISCONNECTED
-
 
 
 class PausedReceive(IcomCivTransport):
@@ -245,10 +245,14 @@ async def test_stop_pump_propagates_outer_cancel_after_cleanup(
         task.cancel()
         pump.cancel()
         await asyncio.gather(task, pump, return_exceptions=True)
+        radio._civ_transport = None
+        radio._conn_state = RadioConnectionState.DISCONNECTED
 
 
 @virtual_clock
-async def test_stop_pump_checks_pending_cancellation_without_a_pump(clock: VirtualClock) -> None:
+async def test_stop_pump_checks_pending_cancellation_without_a_pump(
+    clock: VirtualClock,
+) -> None:
     radio = CoreRadio("test.invalid", model="IC-705")
 
     async def stop_after_cancel() -> None:
