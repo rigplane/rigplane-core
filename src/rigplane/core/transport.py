@@ -211,10 +211,17 @@ class IcomTransport:
         # The sequence number of the last packet of the current behind run:
         # copies of one old number are one step, not one each (MOR-4447).
         self._rx_behind_run_seq: int | None = None
+        # Distinct packets in the current behind run whose distance exceeds
+        # ``REORDER_WINDOW`` (evidence of a numbering discontinuity, MOR-5644).
+        self._rx_far_behind_run = 0
         # The delivery anchor a re-anchor displaced. A delayed copy of that
         # number still sits far above the live stream and so reads as a
         # forward jump; it is a replay, never an epoch change (MOR-4447).
         self._rx_retired_anchor: int | None = None
+        # Set whenever ordered ingress is accepting live packets (not in a
+        # behind-anchor drop run awaiting re-anchor, MOR-5644).
+        self._rx_ingress_ready_event: asyncio.Event = asyncio.Event()
+        self._rx_ingress_ready_event.set()
         self._udp_transport: asyncio.DatagramTransport | None = None
         self._udp_peer_addr: tuple[str, int] | None = None
         self._udp_close_event: asyncio.Event | None = None
@@ -273,6 +280,34 @@ class IcomTransport:
             late=self._rx_late,
             reanchored=self._rx_reanchored,
         )
+
+    @property
+    def ingress_reanchoring(self) -> bool:
+        """Whether ordered ingress is dropping far-behind packets awaiting re-anchor."""
+        return self.ordered_ingress and self._rx_far_behind_run >= 2
+
+    async def wait_for_ingress_ready(self, *, timeout: float) -> bool:
+        """Wait until ordered ingress is not dropping packets for a re-anchor.
+
+        Returns immediately when ingress is already accepting live packets.
+        Bounded by ``timeout``; returns ``False`` if the stream never delivers
+        enough packets to re-anchor before the deadline.
+        """
+        if not self.ingress_reanchoring:
+            return True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
+        while self.ingress_reanchoring:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(
+                    self._rx_ingress_ready_event.wait(), timeout=remaining
+                )
+            except asyncio.TimeoutError:
+                return not self.ingress_reanchoring
+        return True
 
     @property
     def queue_pressure(self) -> float:
@@ -350,6 +385,8 @@ class IcomTransport:
         self._rx_given_up.clear()
         self._rx_behind_run = 0
         self._rx_behind_run_seq = None
+        self._rx_far_behind_run = 0
+        self._rx_ingress_ready_event.set()
         self._rx_retired_anchor = None
         self.remote_id = 0
         while True:
@@ -1069,7 +1106,11 @@ class IcomTransport:
             if seq != self._rx_behind_run_seq:
                 self._rx_behind_run += 1
                 self._rx_behind_run_seq = seq
+                if behind > REORDER_WINDOW:
+                    self._rx_far_behind_run += 1
             if self._rx_behind_run <= REORDER_WINDOW:
+                if self._rx_far_behind_run >= 2:
+                    self._rx_ingress_ready_event.clear()
                 if seq in self._rx_given_up:
                     self._rx_late += 1
                 else:
@@ -1081,6 +1122,8 @@ class IcomTransport:
         else:
             self._rx_behind_run = 0
             self._rx_behind_run_seq = None
+            self._rx_far_behind_run = 0
+            self._rx_ingress_ready_event.set()
         if seq in self._rx_held:
             self._rx_duplicate += 1
             return
@@ -1109,6 +1152,8 @@ class IcomTransport:
         self._rx_given_up.clear()
         self._rx_behind_run = 0
         self._rx_behind_run_seq = None
+        self._rx_far_behind_run = 0
+        self._rx_ingress_ready_event.set()
         # The number the displaced epoch last consumed (its anchor packet,
         # when the epoch was a single stale-high marker): a delayed copy of
         # it reads as a forward jump from the live stream and must be

@@ -18,6 +18,7 @@ import contextlib
 import pytest
 
 from rigplane.commands import CONTROLLER_ADDR, parse_frequency_response
+from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.core.transport import REORDER_WINDOW
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -301,6 +302,150 @@ async def test_contiguous_burst_loss_stays_visible_and_civ_answers(
     finally:
         # MOR-4447: every teardown step runs even when an earlier one
         # raises — a failing disconnect must not strand the simulator.
+        with contextlib.suppress(Exception):
+            await radio.disconnect()
+        await sim.stop()
+
+
+@pytest.mark.parametrize(
+    "factory, model",
+    [(ic705_lan_fake, "IC-705"), (ic7610_lan_fake, "IC-7610")],
+    ids=["ic705", "ic7610"],
+)
+@_REALTIME
+async def test_radio_ready_waits_for_ingress_reanchor_with_delayed_open_marker(
+    factory, model: str
+) -> None:
+    """MOR-5644: radio_ready stays False until CI-V ingress has re-anchored.
+
+    With a delayed jumped-ahead open marker (~25 ms) and a realistic stream
+    rate (~6.5 ms/pkt, ~1.66 s to cross REORDER_WINDOW=256), the first
+    get_freq right after radio_ready becomes True must succeed without its
+    reply being dropped during the behind-run.
+    """
+    sim = factory(
+        single_owner=True,
+        keepalive_hold_s=30.0,
+        civ_tx_seq_jump=_JUMP,
+        open_marker_delay_s=0.025,
+        unsolicited_civ=True,
+        unsolicited_interval_s=0.0065,
+    )
+    await sim.start()
+    first = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model=model,
+        timeout=0.5,
+    )
+    second = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model=model,
+        timeout=5.0,
+    )
+    try:
+        with fast_connect():
+            await asyncio.wait_for(first.connect(), 10.0)
+            await _wait_connected(first)
+            await first.disconnect()
+            assert first.conn_state is RadioConnectionState.DISCONNECTED
+
+        await asyncio.wait_for(second.connect(), 10.0)
+        transport = second._civ_transport  # noqa: SLF001
+        assert transport is not None
+        assert second.conn_state is RadioConnectionState.CONNECTED
+        assert second.radio_ready is True
+        # Identity probe and managed-TX PTT read must both be answered
+        # during the startup connect() sequence, not dropped mid-reanchor.
+        assert second.connection_identity is not None
+        assert second.connection_identity.status is not RadioIdentityStatus.CHECKING
+        assert second.connection_identity.answered_id is not None
+        assert second.managed_tx is not None
+        assert not transport.ingress_reanchoring
+        assert transport.rx_order_stats.reanchored >= 1
+        sim.stall_for(10.0)
+        sim.set_frequency(_MARKER_HZ)
+        response = await asyncio.wait_for(second.send_civ(0x03), 5.0)
+        freq = await asyncio.wait_for(second.get_freq(), 5.0)
+        assert response is not None
+        assert response.to_addr == CONTROLLER_ADDR
+        assert parse_frequency_response(response) == _MARKER_HZ
+        assert freq > 0
+        stats = transport.rx_order_stats
+        assert stats.reanchored >= 1
+        assert stats.duplicate <= REORDER_WINDOW
+    finally:
+        with contextlib.suppress(Exception):
+            await second.disconnect()
+        with contextlib.suppress(Exception):
+            await first.disconnect()
+        await sim.stop()
+
+
+@_REALTIME
+async def test_ordinary_near_duplicates_do_not_drop_radio_ready_on_connect() -> None:
+    """MOR-5644: two ordinary near-duplicate packets must not suppress radio_ready.
+
+    After a valid identity reply during connect(), replaying two recent packets
+    within REORDER_WINDOW on the CI-V stream must leave ingress_reanchoring
+    False, radio_ready True, and the connection up.
+    """
+    sim = ic705_lan_fake(
+        single_owner=True,
+        keepalive_hold_s=30.0,
+        unsolicited_civ=False,
+    )
+    await sim.start()
+    radio = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-705",
+        timeout=0.5,
+    )
+    orig_probe = radio.probe_connection_identity
+    replayed_seqs: list[int] = []
+
+    async def _probe_then_replay_near_duplicates() -> bool:
+        answered = await orig_probe()
+        assert answered is True
+        transport = radio._civ_transport  # noqa: SLF001
+        assert transport is not None
+        nxt = transport._rx_next  # noqa: SLF001
+        assert nxt is not None
+        # Replay two distinct old sequence numbers well inside REORDER_WINDOW.
+        for offset in (2, 1):
+            old_seq = (nxt - offset) & 0xFFFF
+            replayed_seqs.append(old_seq)
+            pkt = bytearray(21)
+            pkt[0:4] = (21).to_bytes(4, "little")
+            pkt[4:6] = (0x00).to_bytes(2, "little")
+            pkt[6:8] = old_seq.to_bytes(2, "little")
+            pkt[8:12] = transport.remote_id.to_bytes(4, "little")
+            pkt[12:16] = transport.my_id.to_bytes(4, "little")
+            transport._handle_packet(bytes(pkt))  # noqa: SLF001
+        # Immediately after two ordinary near duplicates, readiness must not drop.
+        assert not transport.ingress_reanchoring
+        assert radio.radio_ready is True
+        return answered
+
+    radio.probe_connection_identity = _probe_then_replay_near_duplicates  # type: ignore[method-assign]
+    try:
+        with fast_connect():
+            await asyncio.wait_for(radio.connect(), 10.0)
+        transport = radio._civ_transport  # noqa: SLF001
+        assert transport is not None
+        assert len(replayed_seqs) == 2
+        assert radio.conn_state is RadioConnectionState.CONNECTED
+        assert radio.radio_ready is True
+        assert not transport.ingress_reanchoring
+    finally:
         with contextlib.suppress(Exception):
             await radio.disconnect()
         await sim.stop()

@@ -10,6 +10,7 @@ runs out. Timeouts run on the shared ``VirtualClock``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, patch
@@ -517,3 +518,106 @@ async def test_a_half_range_discontinuity_is_not_a_burst_loss(
     radio.deliver(anchor + 1)
     assert drain_seqs(transport) == [anchor + 1]
     assert transport.rx_order_stats == RxOrderStats(duplicate=1)
+
+
+async def test_ingress_reanchoring_tracks_behind_run_and_wakes_waiter(
+    transport: IcomTransport,
+) -> None:
+    """MOR-5644: ingress_reanchoring is True during a behind-run >= 2 and wakes waiters on re-anchor."""
+    assert not transport.ingress_reanchoring
+    assert await transport.wait_for_ingress_ready(timeout=1.0) is True
+
+    anchor = 20001
+    radio = _radio(transport, REORDER_WINDOW + 2, first_seq=1)
+    radio.sent[anchor] = wrap_civ_in_udp(_frame(0), seq=anchor)
+    radio.deliver(anchor)
+    assert drain_seqs(transport) == [anchor]
+    assert not transport.ingress_reanchoring
+
+    # A single stray duplicate does not mark ingress as re-anchoring.
+    radio.deliver(1)
+    assert not transport.ingress_reanchoring
+
+    # A second distinct behind packet starts the re-anchoring state.
+    radio.deliver(2)
+    assert transport.ingress_reanchoring
+
+    waiter = asyncio.create_task(transport.wait_for_ingress_ready(timeout=5.0))
+    await asyncio.sleep(0)
+    assert not waiter.done()
+
+    for seq in range(3, REORDER_WINDOW + 2):
+        radio.deliver(seq)
+
+    assert not transport.ingress_reanchoring
+    assert await waiter is True
+    assert transport.rx_order_stats.reanchored == 1
+
+
+async def test_wait_for_ingress_ready_returns_false_on_timeout_without_hanging(
+    transport: IcomTransport,
+) -> None:
+    """MOR-5644: if the stream never delivers enough packets to re-anchor, wait bounds cleanly."""
+    anchor = 20001
+    radio = _radio(transport, 3, first_seq=1)
+    radio.sent[anchor] = wrap_civ_in_udp(_frame(0), seq=anchor)
+    radio.deliver(anchor)
+    radio.deliver(1)
+    radio.deliver(2)
+    assert transport.ingress_reanchoring
+
+    assert await transport.wait_for_ingress_ready(timeout=0.0) is False
+    assert transport.ingress_reanchoring
+
+
+async def test_near_duplicates_within_reorder_window_do_not_set_ingress_reanchoring(
+    transport: IcomTransport,
+) -> None:
+    """MOR-5644: ordinary near duplicates inside REORDER_WINDOW leave ingress_reanchoring False."""
+    radio = _radio(transport, 10, first_seq=1)
+    for seq in range(1, 6):
+        radio.deliver(seq)
+    assert drain_seqs(transport) == [1, 2, 3, 4, 5]
+    assert not transport.ingress_reanchoring
+
+    # Replay two distinct recent packets well within REORDER_WINDOW.
+    radio.deliver(2)
+    radio.deliver(3)
+    assert not transport.ingress_reanchoring
+    assert await transport.wait_for_ingress_ready(timeout=0.0) is True
+    assert transport.rx_order_stats.duplicate == 2
+
+
+async def test_wait_for_ingress_ready_rechecks_predicate_after_spurious_wakeup(
+    transport: IcomTransport,
+) -> None:
+    """MOR-5644: if ingress drops again before a woken waiter resumes, keep waiting."""
+    anchor = 20001
+    radio = _radio(transport, REORDER_WINDOW + 4, first_seq=1)
+    radio.sent[anchor] = wrap_civ_in_udp(_frame(0), seq=anchor)
+    radio.sent[anchor + 1] = wrap_civ_in_udp(_frame(0), seq=anchor + 1)
+    radio.deliver(anchor)
+    assert drain_seqs(transport) == [anchor]
+
+    radio.deliver(1)
+    radio.deliver(2)
+    assert transport.ingress_reanchoring
+
+    waiter = asyncio.create_task(transport.wait_for_ingress_ready(timeout=5.0))
+    await asyncio.sleep(0)
+    assert not waiter.done()
+
+    # One forward packet wakes the event, then two far-behind packets re-enter
+    # re-anchoring before the waiter task gets to run.
+    radio.deliver(anchor + 1)
+    radio.deliver(3)
+    radio.deliver(4)
+    assert transport.ingress_reanchoring
+
+    await asyncio.sleep(0)
+    assert not waiter.done()
+
+    for seq in range(5, REORDER_WINDOW + 4):
+        radio.deliver(seq)
+    assert not transport.ingress_reanchoring
+    assert await waiter is True

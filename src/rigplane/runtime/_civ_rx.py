@@ -2182,7 +2182,8 @@ class CivRuntime:
                         continue
                     self._host._last_civ_data_received = time.monotonic()
                     self._soft_recovery_epoch = None
-                    self._host._civ_stream_ready = True
+                    if not getattr(receiving_transport, "ingress_reanchoring", False):
+                        self._host._civ_stream_ready = True
                     self._host._civ_recovering = False
                     payload = pkt[CIV_HEADER_SIZE:]
                     frames: list[tuple[bytes, CivFrame]] = []

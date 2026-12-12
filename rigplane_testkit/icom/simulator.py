@@ -687,6 +687,7 @@ class MockIcomRadio(AudioPortMixin):
         require_control_discovery: bool = False,
         data_capable_modes: frozenset[int] | None = None,
         civ_tx_seq_jump: int = 0,
+        open_marker_delay_s: float = 0.0,
         substream_discovery: Literal["i_am_here", "ping"] = "i_am_here",
         ignored_civ_commands: Iterable[tuple[int, int | None]] | None = None,
         span_preset_semantics: Literal["half_width", "full_width"] | None = None,
@@ -786,6 +787,7 @@ class MockIcomRadio(AudioPortMixin):
         # See the ctor docstring: the open marker's sequence number carries
         # this offset; the counter itself advances by one regardless.
         self.civ_tx_seq_jump: int = civ_tx_seq_jump
+        self.open_marker_delay_s: float = open_marker_delay_s
         self._ctl_mem_menu_items = _CTL_MEM_MENU_STARTUP_ITEMS.copy()
         if radio_addr == 0xA4:
             # IC-705 lan_probe: 01 16 01 28 is USB MOD Level (two BCD bytes).
@@ -2235,12 +2237,18 @@ class MockIcomRadio(AudioPortMixin):
                 self._arm_civ_silence_after_open()
                 if not self._civ_standby:
                     civ = self._civ_frame(to=0x00, frm=self._radio_addr, cmd=0x00)
-                    self._send(
-                        proto,
-                        self._wrap_civ(civ, sender_id, seq_shift=self.civ_tx_seq_jump),
-                        addr,
-                        "civ",
+                    marker = self._wrap_civ(
+                        civ, sender_id, seq_shift=self.civ_tx_seq_jump
                     )
+                    if self.open_marker_delay_s > 0:
+                        asyncio.get_running_loop().call_later(
+                            self.open_marker_delay_s,
+                            lambda m=marker, p=proto, a=addr: (
+                                self._civ_udp is not None and self._send(p, m, a, "civ")
+                            ),
+                        )
+                    else:
+                        self._send(proto, marker, addr, "civ")
                 key = (addr, sender_id)
                 if self._civ_gap_gate(
                     key, "openclose", data, addr, sender_id, seq, proto
