@@ -592,10 +592,11 @@ class TestUpstreamOpenGuard:
         finally:
             ch.close()
 
-    async def test_upstream_ignores_foreign_peers(self, tmp_path) -> None:
-        """Datagrams arriving on an upstream socket from any peer other than
-        the channel's radio endpoint (or before the endpoint is learned) are
-        neither recorded nor forwarded (MOR-5635)."""
+    async def test_upstream_ignores_foreign_peers_when_strict(self, tmp_path) -> None:
+        """With ``strict_upstream_source=True``, datagrams arriving on an
+        upstream socket from any ``(ip, port)`` other than the channel's
+        ``upstream_addr`` (or while ``upstream_addr`` is None) are counted in
+        ``foreign_dropped`` and neither recorded nor forwarded (MOR-5635)."""
         loop = asyncio.get_running_loop()
         radio_tr, _ = await loop.create_datagram_endpoint(
             _SinkProto, local_addr=("127.0.0.1", 0)
@@ -607,9 +608,13 @@ class TestUpstreamOpenGuard:
             asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
         )
         radio_port = radio_tr.get_extra_info("sockname")[1]
-        out = tmp_path / "foreign.jsonl"
+        out = tmp_path / "foreign_strict.jsonl"
         recorder = IcomSessionRecorder(
-            "localhost", radio_port, out, upstream_host="127.0.0.1"
+            "127.0.0.1",
+            radio_port,
+            out,
+            upstream_host="127.0.0.1",
+            strict_upstream_source=True,
         )
         await recorder.start()
         try:
@@ -638,7 +643,7 @@ class TestUpstreamOpenGuard:
                 timeout=2.0,
                 description="foreign upstream datagrams dropped",
             )
-            # Legitimate reply from the radio (resolved from "localhost") passes.
+            # Legitimate reply from the exact radio (ip, port) passes.
             radio_tr.sendto(
                 b"\x04" * 0x10,
                 ("127.0.0.1", recorder._channels["control"].upstream_port),
@@ -649,9 +654,69 @@ class TestUpstreamOpenGuard:
                 description="radio reply forwarded to client",
             )
             assert client_proto.received == [b"\x04" * 0x10]
+            assert recorder._channels["control"].foreign_dropped == 1
+            assert recorder._channels["civ"].foreign_dropped == 1
             rows = _read_rows(out)
             r2c_rows = [r for r in rows if r["dir"] == "r2c"]
             assert [r["hex"] for r in r2c_rows] == [(b"\x04" * 0x10).hex()]
+        finally:
+            await recorder.stop()
+            stranger_tr.close()
+            client_tr.close()
+            radio_tr.close()
+
+    async def test_upstream_default_records_unexpected_source(self, tmp_path) -> None:
+        """Default ``strict_upstream_source=False`` preserves real-radio
+        capture behaviour: datagrams from an unexpected source port or before
+        a stream channel's ``upstream_addr`` is set are still recorded and
+        forwarded."""
+        loop = asyncio.get_running_loop()
+        radio_tr, _ = await loop.create_datagram_endpoint(
+            _SinkProto, local_addr=("127.0.0.1", 0)
+        )
+        client_tr, client_proto = await loop.create_datagram_endpoint(
+            _SinkProto, local_addr=("127.0.0.1", 0)
+        )
+        stranger_tr, _ = await loop.create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
+        )
+        radio_port = radio_tr.get_extra_info("sockname")[1]
+        out = tmp_path / "foreign_default.jsonl"
+        recorder = IcomSessionRecorder("127.0.0.1", radio_port, out)
+        await recorder.start()
+        try:
+            client_tr.sendto(b"\x01" * 0x10, ("127.0.0.1", recorder.control_port))
+            await await_until(
+                lambda: recorder._channels["control"].client_addr is not None,
+                timeout=2.0,
+                description="control listener learned client address",
+            )
+            stranger_tr.sendto(
+                b"\x02" * 0x10,
+                ("127.0.0.1", recorder._channels["control"].upstream_port),
+            )
+            stranger_tr.sendto(
+                b"\x03" * 0x10,
+                ("127.0.0.1", recorder._channels["civ"].upstream_port),
+            )
+            await await_until(
+                lambda: (
+                    len(client_proto.received) == 1
+                    and len([r for r in _read_rows(out) if r["dir"] == "r2c"]) == 2
+                ),
+                timeout=2.0,
+                description="default recorder kept unexpected upstream datagrams",
+            )
+            assert client_proto.received == [b"\x02" * 0x10]
+            assert recorder._channels["control"].foreign_dropped == 0
+            assert recorder._channels["civ"].foreign_dropped == 0
+            r2c_rows = [
+                (r["port"], r["hex"]) for r in _read_rows(out) if r["dir"] == "r2c"
+            ]
+            assert set(r2c_rows) == {
+                ("control", (b"\x02" * 0x10).hex()),
+                ("civ", (b"\x03" * 0x10).hex()),
+            }
         finally:
             await recorder.stop()
             stranger_tr.close()

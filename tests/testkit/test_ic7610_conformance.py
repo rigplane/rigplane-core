@@ -668,7 +668,13 @@ async def test_handshake_structure_matches_ledger(tmp_path) -> None:
     mock = MockIcomRadio()
     await mock.start()
     out = tmp_path / "handshake.jsonl"
-    recorder = IcomSessionRecorder(_HOST, mock.control_port, out, upstream_host=_HOST)
+    recorder = IcomSessionRecorder(
+        _HOST,
+        mock.control_port,
+        out,
+        upstream_host=_HOST,
+        strict_upstream_source=True,
+    )
     await recorder.start()
     radio = IcomRadio(
         host=_HOST,
@@ -707,14 +713,22 @@ async def test_handshake_structure_matches_ledger(tmp_path) -> None:
     _assert_ledger_exact(observed, _is_handshake_key)
 
 
-async def test_handshake_ignores_foreign_upstream_are_you_there(tmp_path) -> None:
+async def test_handshake_ignores_foreign_upstream_are_you_there(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A stray Are-You-There from a non-radio peer on the control upstream
     socket must not be recorded as r2c traffic or shift handshake slots
     (MOR-5635)."""
     mock = MockIcomRadio()
     await mock.start()
     out = tmp_path / "handshake_foreign.jsonl"
-    recorder = IcomSessionRecorder(_HOST, mock.control_port, out, upstream_host=_HOST)
+    recorder = IcomSessionRecorder(
+        _HOST,
+        mock.control_port,
+        out,
+        upstream_host=_HOST,
+        strict_upstream_source=True,
+    )
     await recorder.start()
     loop = asyncio.get_running_loop()
     stranger, _ = await loop.create_datagram_endpoint(
@@ -728,45 +742,50 @@ async def test_handshake_ignores_foreign_upstream_are_you_there(tmp_path) -> Non
         model="IC-7610",
     )
 
-    def _saw_guid_conninfo() -> bool:
-        if not out.exists():
-            return False
-        return any(
-            row["dir"] == "r2c"
-            and row["port"] == "control"
-            and len(bytes.fromhex(row["hex"])) == 0x90
-            for line in out.read_text().splitlines()
-            if line and (row := json.loads(line))
-        )
+    dropped_before_inject: int | None = None
+    orig_record = recorder._record
 
-    async def _inject_stray_ayt() -> None:
-        await await_until(
-            _saw_guid_conninfo,
-            timeout=2.0,
-            description="radio GUID conninfo recorded before client conninfo",
-        )
-        stranger.sendto(_ayt(), (_HOST, recorder._channels["control"].upstream_port))
+    def _record_and_inject(direction: str, port: str, data: bytes) -> None:
+        nonlocal dropped_before_inject
+        orig_record(direction, port, data)
+        if (
+            dropped_before_inject is None
+            and direction == "r2c"
+            and port == "control"
+            and len(data) == 0x90
+        ):
+            dropped_before_inject = recorder._channels["control"].foreign_dropped
+            stranger.sendto(
+                _ayt(), (_HOST, recorder._channels["control"].upstream_port)
+            )
 
-    injector = asyncio.create_task(_inject_stray_ayt())
+    monkeypatch.setattr(recorder, "_record", _record_and_inject)
+    connected = False
     try:
         with fast_connect():
             await radio.connect()
-        await injector
+        connected = True
+        assert dropped_before_inject == 0, "expected GUID injection before any drop"
         await await_until(
             lambda: recorder._channels["control"].foreign_dropped >= 1,
             timeout=2.0,
             description="recorder ignored foreign upstream Are-You-There",
         )
-        await radio.disconnect()
     finally:
-        if not injector.done():
-            injector.cancel()
-        await asyncio.gather(injector, return_exceptions=True)
+        if connected:
+            await radio.disconnect()
         stranger.close()
         await recorder.stop()
         await mock.stop()
 
+    assert recorder._channels["control"].foreign_dropped == 1
     records = Recording.load(out).records
+    assert not any(
+        record.direction == "r2c"
+        and len(record.data) == 0x10
+        and struct.unpack_from("<H", record.data, 0x04)[0] == 0x03
+        for record in records
+    )
     civ_start = min(
         record.t
         for record in records
