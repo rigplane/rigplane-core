@@ -499,17 +499,24 @@ class TxSafetySupervisor:
             if self._observation is not None and self._observation.value is RadioTx.OFF:
                 self._clear_managed()
                 return self._result(TxOutcome.APPLIED)
-            if self._observation is not None and self._observation.value is RadioTx.ON:
-                self._schedule_retry(
-                    error
-                    or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
-                )
+            if (
+                succeeded
+                and self._observation is not None
+                and self._observation.value is RadioTx.ON
+            ):
+                # An ON that crosses the boundary holds the release only as
+                # evidence AGAINST confirmation (MOR-1204) — never against a
+                # failed read (MOR-5662, the ``not succeeded`` rule below).
+                self._schedule_retry(error or "read_ptt_unconfirmed")
                 return self._result(TxOutcome.APPLIED)
         if not succeeded:
             # The confirmation read itself failed: the OFF is on the wire but
             # the readback is unknown, and unknown never holds a release owed
-            # once the OFF is written (MOR-5567 rules 1-2). The stale
-            # observation goes with the lease.
+            # once the OFF is written (MOR-5567 rules 1-2). An ON observed
+            # between the boundary capture and the OFF write crosses the old
+            # boundary, but it predates the write: it can neither confirm the
+            # OFF nor hold the release (MOR-5662). The stale observation goes
+            # with the lease.
             self._observation = None
             self._clear_managed()
             return self._result(TxOutcome.APPLIED)
