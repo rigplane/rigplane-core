@@ -57,15 +57,35 @@ def _sim(factory, **kw) -> MockIcomRadio:
     )
 
 
-async def _wait_connected(radio: IcomRadio) -> None:
-    """Wait for CONNECTED and radio readiness after the numbering jump."""
+async def _wait_connected(radio: IcomRadio, *, reanchored: bool = False) -> None:
+    """Wait for CONNECTED and radio readiness, and optionally ingress re-anchor.
+
+    Under ``fast_connect()``, the 0.3 s post-open sleep before ``_flush_queue``
+    is skipped, leaving only a 10 ms flush window. If the jumped-ahead open
+    marker arrives after that flush, ``_civ_rx_loop`` marks ``radio_ready``
+    before the transport has re-anchored onto the live stream (while behind
+    packets are still being dropped as duplicates). Tests with a numbering jump
+    wait for ``rx_order_stats.reanchored >= 1`` explicitly.
+    """
     await await_until(
         lambda: (
-            radio.conn_state is RadioConnectionState.CONNECTED and radio.radio_ready
+            radio.conn_state is RadioConnectionState.CONNECTED
+            and radio.radio_ready
+            and (
+                not reanchored
+                or (
+                    radio._civ_transport is not None  # noqa: SLF001
+                    and radio._civ_transport.rx_order_stats.reanchored >= 1  # noqa: SLF001
+                )
+            )
         ),
         timeout=_READY_DEADLINE_S,
         interval=0.05,
-        description="radio CONNECTED after the numbering jump",
+        description=(
+            "radio CONNECTED and CI-V ingress re-anchored"
+            if reanchored
+            else "radio CONNECTED and ready"
+        ),
     )
 
 
@@ -91,14 +111,9 @@ async def test_stale_high_first_packet_reanchors_and_civ_answers(
     try:
         with fast_connect():
             await asyncio.wait_for(radio.connect(), 10.0)
-            await _wait_connected(radio)
+            await _wait_connected(radio, reanchored=True)
             transport = radio._civ_transport  # noqa: SLF001
             assert transport is not None
-            await await_until(
-                lambda: transport.rx_order_stats.reanchored >= 1,
-                timeout=_READY_DEADLINE_S,
-                description="CI-V ingress re-anchors onto the live stream",
-            )
             # Freeze drift before setting this simulator's marker. Read the
             # directed CI-V response itself so the cache cannot answer.
             sim.stall_for(10.0)
@@ -152,14 +167,14 @@ async def test_reconnect_within_15s_after_clean_disconnect_answers_promptly(
     try:
         with fast_connect():
             await asyncio.wait_for(first.connect(), 10.0)
-            await _wait_connected(first)
+            await _wait_connected(first, reanchored=True)
             await first.disconnect()
             assert first.conn_state is RadioConnectionState.DISCONNECTED
 
             # The new client connects at once (well within 15 s); the radio's
             # open marker again carries a jumped-ahead number.
             await asyncio.wait_for(second.connect(), 10.0)
-            await _wait_connected(second)
+            await _wait_connected(second, reanchored=True)
             freq = await asyncio.wait_for(second.get_freq(), 5.0)
         assert freq > 0
         stats = second._civ_transport.rx_order_stats  # noqa: SLF001
@@ -205,7 +220,7 @@ async def test_forward_wrapping_open_marker_reanchors_without_phantom_loss(
     try:
         with fast_connect():
             await asyncio.wait_for(radio.connect(), 10.0)
-            await _wait_connected(radio)
+            await _wait_connected(radio, reanchored=True)
             freq = await asyncio.wait_for(radio.get_freq(), 5.0)
         assert radio.conn_state is RadioConnectionState.CONNECTED
         assert radio.radio_ready
