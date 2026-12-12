@@ -149,6 +149,7 @@ from rigplane.runtime.managed_tx_composition import (  # noqa: E402
     ManagedTxCompositionPort,
     install_managed_tx_composition,
 )
+from rigplane.runtime.startup_steps import startup_step  # noqa: E402
 
 _AUDIO_FRAME_MS = 20
 _PCM_SAMPLE_WIDTH_BYTES = 2
@@ -5010,16 +5011,17 @@ async def _cmd_web(
         from rigplane.audio.bridge import LoopbackNotFoundError
 
         try:
-            await server.start_audio_bridge(
-                device_name=device_name,
-                tx_device_name=tx_device_name,
-                tx_enabled=not rx_only,
-                input_gain_db=getattr(args, "web_bridge_input_gain_db", 0.0),
-                output_gain_db=getattr(args, "web_bridge_output_gain_db", 0.0),
-                label=bridge_label,
-                max_retries=getattr(args, "web_bridge_max_retries", 5),
-                retry_base_delay=getattr(args, "web_bridge_retry_delay", 1.0),
-            )
+            with startup_step("audio-bridge"):
+                await server.start_audio_bridge(
+                    device_name=device_name,
+                    tx_device_name=tx_device_name,
+                    tx_enabled=not rx_only,
+                    input_gain_db=getattr(args, "web_bridge_input_gain_db", 0.0),
+                    output_gain_db=getattr(args, "web_bridge_output_gain_db", 0.0),
+                    label=bridge_label,
+                    max_retries=getattr(args, "web_bridge_max_retries", 5),
+                    retry_base_delay=getattr(args, "web_bridge_retry_delay", 1.0),
+                )
             direction = "RX only" if rx_only else "RX+TX"
             bridge_info = (
                 f"auto-enabled ({direction})" if is_auto else f"active ({direction})"
@@ -5053,10 +5055,14 @@ async def _cmd_web(
                 )
                 return 1
 
-    # Detect loopback device availability for hint (only when bridge not requested
-    # — i.e. when web_bridge was explicitly set to None, e.g. by tests).
+    # Detect loopback device availability for hint (only when bridge not
+    # requested — i.e. when web_bridge was explicitly set to None, e.g. by
+    # tests). Never on the managed path: station has no --bridge flag, so
+    # the hint names an option that does not exist there, and the
+    # synchronous PortAudio enumeration below has no timeout — it must not
+    # run before rigplane.runtime.started (MOR-5617).
     loopback_hint: str | None = None
-    if bridge_device is None:
+    if bridge_device is None and not managed_runtime:
         loopback_hint = _detect_loopback_hint()
 
     # Complete the WebRTC import before any bundled listener can accept requests.

@@ -40,6 +40,7 @@ from ...runtime.managed_tx_state import (
     EffectToken,
 )
 from .transport import RigctldCommandError, RigctldTransport
+from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
 if TYPE_CHECKING:
@@ -829,7 +830,8 @@ class RigctldClientRadio:
         self._transport.bind_provider_generation(advance=advance)
 
     async def connect(self) -> None:
-        await self._transport.connect()
+        with startup_step("transport-open"):
+            await self._transport.connect()
         self._intentional_disconnect = False
         # MOR-4456 P2: an explicit (re)connect — the operator's HTTP
         # disconnect/connect, power-on, or a fresh ``__aenter__`` — retires
