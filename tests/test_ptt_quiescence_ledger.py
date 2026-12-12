@@ -24,8 +24,10 @@ from rigplane.core.civ import (
 )
 from rigplane.core.exceptions import CommandError, TimeoutError
 from rigplane.core.transport import IcomTransport
+from rigplane.core.tx_observation import TX_READ_DEADLINE_SECONDS
 from rigplane.runtime import _civ_rx
 from rigplane.runtime.radio import CoreRadio, IcomRadio
+from rigplane.testing.timing import VirtualClock
 
 from rigplane_testkit.serial import CivSerialFake
 
@@ -274,6 +276,7 @@ async def test_poll_debt_outlives_waiters_and_sinks(radio, ending, monkeypatch):
     assert ledger.eligible() and ledger.quarantine_until == 0
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "queued,ending",
     [
@@ -288,9 +291,10 @@ async def test_poll_debt_outlives_waiters_and_sinks(radio, ending, monkeypatch):
     ],
 )
 async def test_invocation_context_survives_queue_and_timeout(
-    radio, monkeypatch, queued, ending
+    radio, monkeypatch, virtual_clock: VirtualClock, queued, ending
 ):
     runtime = radio._civ_runtime
+    monkeypatch.setattr(_civ_rx, "time", SimpleNamespace(monotonic=virtual_clock))
     entered, release = asyncio.Event(), asyncio.Event()
     original = runtime.execute_civ_raw
 
@@ -307,43 +311,62 @@ async def test_invocation_context_survives_queue_and_timeout(
     else:
         release.set()
     if ending == "pacing":
-        radio._last_civ_send_monotonic = _civ_rx.time.monotonic()
+        radio._last_civ_send_monotonic = virtual_clock()
         radio._civ_min_interval = 0.03
     if ending == "outer-sent":
         radio._civ_get_timeout = 1
+    runtime._ptt_ledger = PttReplyLedger(
+        clock=virtual_clock, answer_window=radio._civ_get_timeout
+    )
     task = asyncio.create_task(radio.read_transmit_state())
     try:
         if queued:
-            await asyncio.wait_for(entered.wait(), 1)
+            await virtual_clock.elapse(0)
+            assert entered.is_set()
         if ending in ("orphan", "pacing"):
             if ending == "pacing":
-                await asyncio.sleep(0)
+                await virtual_clock.elapse(0)
+                assert not radio._civ_transport.sent_packets
             await _inject(radio)
             release.set()
+            await virtual_clock.elapse(
+                radio._civ_min_interval if ending == "pacing" else 0
+            )
+            assert task.done()
             assert (await task).failure == "not-quiescent"
             assert not radio._civ_transport.sent_packets
         elif ending in ("broadcast", "unmapped"):
-            while not radio._civ_transport.sent_packets:
-                await asyncio.sleep(0)
+            await virtual_clock.elapse(0)
+            assert radio._civ_transport.sent_packets
             await _inject(radio, ending)
+            await virtual_clock.elapse(0)
+            assert task.done()
             assert (await task).failure == "unverifiable-provenance"
             assert runtime._ptt_reply_ledger.owed_count == 1
         elif ending == "outer-sent":
+            await virtual_clock.elapse(0)
+            assert radio._civ_transport.sent_packets
+            await virtual_clock.elapse(TX_READ_DEADLINE_SECONDS)
+            assert task.done()
             assert (await task).failure == "timeout"
             assert runtime._ptt_reply_ledger.owed_count == 1
         elif ending == "outer-timeout":
+            await virtual_clock.elapse(TX_READ_DEADLINE_SECONDS)
+            assert task.done()
             assert (await task).failure == "timeout"
             release.set()
-            await asyncio.sleep(0)
+            await virtual_clock.elapse(0)
             assert runtime._ptt_reply_ledger.owed_count == 0
         else:
             release.set()
-            while not radio._civ_transport.sent_packets:
-                await asyncio.sleep(0)
+            await virtual_clock.elapse(0)
+            assert radio._civ_transport.sent_packets
             await runtime.execute_civ_raw(
                 build_civ_frame(0x98, 0xE0, 0x1C, sub=0), False
             )
             frame = await _inject(radio)
+            await virtual_clock.elapse(radio._PTT_READBACK_SETTLE_S)
+            assert task.done()
             assert (await task).value is False
             assert runtime._ptt_reply_ledger.owed_count == 1
             await _inject(radio)
@@ -483,19 +506,32 @@ async def test_reconnect_retains_debt_and_stale_generation_accounting(radio, sta
     assert not runtime._ptt_reply_ledger.eligible()
 
 
-async def test_waiter_completion_charged_to_another_entry(radio):
+@pytest.mark.timeout(30)
+async def test_waiter_completion_charged_to_another_entry(
+    radio, monkeypatch, virtual_clock: VirtualClock
+):
+    monkeypatch.setattr(_civ_rx, "time", SimpleNamespace(monotonic=virtual_clock))
+    radio._civ_runtime._ptt_ledger = PttReplyLedger(
+        clock=virtual_clock, answer_window=radio._civ_get_timeout
+    )
     tracker = radio._civ_request_tracker
     earlier = tracker.register_response(request_key_from_frame(_request()))
     tracker.mark_sent(0.0, futures=(earlier,))  # MOR-4384: on the wire first
     reading = asyncio.create_task(radio.read_transmit_state())
-    while not radio._civ_transport.sent_packets:
-        await asyncio.sleep(0)
-    ledger = radio._civ_runtime._ptt_reply_ledger
-    ledger.note_written(ledger.note_dispatch(_request()))
-    first = await _inject(radio)
-    assert await earlier is first
-    await _inject(radio)
-    assert (await reading).failure == "unverifiable-provenance"
+    try:
+        await virtual_clock.elapse(0)
+        assert radio._civ_transport.sent_packets
+        ledger = radio._civ_runtime._ptt_reply_ledger
+        ledger.note_written(ledger.note_dispatch(_request()))
+        first = await _inject(radio)
+        assert await earlier is first
+        await _inject(radio)
+        await virtual_clock.elapse(0)
+        assert reading.done()
+        assert (await reading).failure == "unverifiable-provenance"
+    finally:
+        reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
 
 
 @pytest.mark.parametrize("ending", ["written", "cancel", "refuse"])
