@@ -791,6 +791,7 @@ class CivRuntime:
         self._ptt_read_lock = asyncio.Lock()
         self._active_ptt_read: _AuthoritativePttRead | None = None
         self._active_rx_source_generation: int | None = None
+        self._pump_source_generation: int | None = None
         self._civ_data_transaction: _CivDataTransaction | None = None
         self._managed_tx_ports: dict[int, _ManagedTxPortToken] = {}
         self._poisoned_managed_tx_generations: set[int] = set()
@@ -847,6 +848,7 @@ class CivRuntime:
         """Start always-on CI-V receive pump."""
         if self._host._civ_rx_task is None or self._host._civ_rx_task.done():
             source_generation = self._host._civ_epoch
+            self._pump_source_generation = source_generation
             store_provider_generation = self._host._state_store.provider_generation
             self._host._civ_rx_task = asyncio.create_task(
                 self._civ_rx_loop(
@@ -1110,6 +1112,18 @@ class CivRuntime:
         if retired_live_transport:
             self._host._civ_resume_seq = token.transport.send_seq
 
+    def retire_pump(self) -> None:
+        """Cancel and detach the previous receive pump."""
+        task = self._host._civ_rx_task
+        if task is not None and not task.done():
+            logger.warning(
+                "Retiring live CI-V pump: generation %s -> %s",
+                self._pump_source_generation,
+                self._host._civ_epoch,
+            )
+            task.cancel()
+        self._host._civ_rx_task = None
+
     async def stop_pump(self) -> None:
         """Stop CI-V receive pump and fail pending request futures."""
         self._host._civ_request_tracker.fail_all(
@@ -1125,10 +1139,11 @@ class CivRuntime:
                 # tell "the rx task I just cancelled finished" from "this
                 # task itself was cancelled from outside" -- Task.cancelling()
                 # (3.11+) exposes this task's own pending cancel request.
-                me = asyncio.current_task()
-                if me is not None and me.cancelling():
-                    raise
+                pass
         self._host._civ_rx_task = None
+        me = asyncio.current_task()
+        if me is not None and me.cancelling():
+            raise asyncio.CancelledError
 
     def start_data_watchdog(self) -> None:
         """Start CI-V data watchdog task."""
@@ -2156,7 +2171,8 @@ class CivRuntime:
         """Continuously consume CI-V transport packets and route events."""
         assert self._host._civ_transport is not None
         self._active_rx_source_generation = source_generation
-        self._host._last_civ_data_received = time.monotonic()
+        if source_generation == self._host._civ_epoch:
+            self._host._last_civ_data_received = time.monotonic()
         try:
             while self._host._civ_transport is not None:
                 receiving_transport = self._host._civ_transport
@@ -2180,11 +2196,12 @@ class CivRuntime:
                 for pkt in packets:
                     if len(pkt) <= CIV_HEADER_SIZE:
                         continue
-                    self._host._last_civ_data_received = time.monotonic()
-                    self._soft_recovery_epoch = None
-                    if not getattr(receiving_transport, "ingress_reanchoring", False):
-                        self._host._civ_stream_ready = True
-                    self._host._civ_recovering = False
+                    if source_generation == self._host._civ_epoch:
+                        self._host._last_civ_data_received = time.monotonic()
+                        self._soft_recovery_epoch = None
+                        if not getattr(receiving_transport, "ingress_reanchoring", False):
+                            self._host._civ_stream_ready = True
+                        self._host._civ_recovering = False
                     payload = pkt[CIV_HEADER_SIZE:]
                     frames: list[tuple[bytes, CivFrame]] = []
                     for frame_bytes in iter_civ_frames(payload):

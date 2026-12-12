@@ -564,6 +564,7 @@ class ControlPhaseRuntime:
             h._advance_civ_generation("connect")
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
+            civ_rt.retire_pump()
             civ_rt.start_pump()
             civ_rt.start_data_watchdog()
             civ_rt.start_worker()
@@ -868,20 +869,29 @@ class ControlPhaseRuntime:
             with _suppress(Exception):
                 await self._send_open_close(open_stream=False)
         # Stop tasks even if a failed attempt already cleared its transport.
+        pump_cancelled = False
         if civ_rt is not None:
             with _suppress(Exception):
                 await civ_rt.stop_data_watchdog()
             with _suppress(Exception):
                 await civ_rt.stop_worker()
-            with _suppress(Exception):
+            try:
                 await civ_rt.stop_pump()
+            except asyncio.CancelledError:
+                pump_cancelled = True
+            except Exception:
+                pass
         else:
             with _suppress(Exception):
                 await h._stop_civ_data_watchdog()
             with _suppress(Exception):
                 await h._stop_civ_worker()
-            with _suppress(Exception):
+            try:
                 await h._stop_civ_rx_pump()
+            except asyncio.CancelledError:
+                pump_cancelled = True
+            except Exception:
+                pass
         if civ_t is not None:
             with _suppress(Exception):
                 await civ_t.disconnect()
@@ -909,6 +919,8 @@ class ControlPhaseRuntime:
         h._conn_state = RadioConnectionState.DISCONNECTED
         h._civ_stream_ready = False
         h._civ_recovering = False
+        if pump_cancelled:
+            raise asyncio.CancelledError
 
     async def soft_reconnect(self) -> None:
         """Reconnect CI-V transport using existing control session."""

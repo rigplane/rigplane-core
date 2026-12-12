@@ -2068,6 +2068,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     self._audio_transport = None
 
             # Stop CI-V
+            pump_cancelled = False
             if self._civ_transport:
                 try:
                     await self._send_open_close(open_stream=False)
@@ -2077,7 +2078,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     )
                 await self._civ_runtime.stop_data_watchdog()
                 await self._civ_runtime.stop_worker()
-                await self._civ_runtime.stop_pump()
+                try:
+                    await self._civ_runtime.stop_pump()
+                except asyncio.CancelledError:
+                    pump_cancelled = True
                 await self._civ_transport.disconnect()
                 self._civ_resume_seq = self._civ_transport.send_seq
                 self._civ_transport = None
@@ -2094,6 +2098,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
+            if pump_cancelled:
+                raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:
         """Unconditionally tear down CI-V transport regardless of state.
@@ -2104,7 +2110,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         logger.info("force_cleanup_civ: tearing down CI-V unconditionally")
         await self._civ_runtime.stop_data_watchdog()
         await self._civ_runtime.stop_worker()
-        await self._civ_runtime.stop_pump()
+        pump_cancelled = False
+        try:
+            await self._civ_runtime.stop_pump()
+        except asyncio.CancelledError:
+            pump_cancelled = True
         if self._civ_transport is not None:
             try:
                 await self._civ_transport.disconnect()
@@ -2125,6 +2135,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         )
         self._civ_stream_ready = False
         self._civ_recovering = ctrl_alive
+        if pump_cancelled:
+            raise asyncio.CancelledError
 
     async def soft_reconnect(self) -> None:
         """Reconnect CI-V transport using the existing control session.
