@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Callable, Iterator
 from dataclasses import FrozenInstanceError
 
@@ -22,6 +23,7 @@ from rigplane.runtime.managed_radio_runtime import (
     ProviderTxLifecycle,
     TxService,
 )
+from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock, await_until
 from test_radio import MockTransport, _ptt_response
@@ -659,7 +661,69 @@ async def test_failed_and_cancelled_fresh_reads_invalidate_and_release_lane(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_is_terminal_and_cleans_up_exactly_once() -> None:
+async def test_shutdown_settles_off_with_confirmation_read_beyond_budget(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = ProviderLifecycle()
+    write = provider._write_managed_ptt
+
+    async def delayed_write(generation: int, on: bool) -> None:
+        if not on:
+            await asyncio.sleep(1.5)
+        await write(generation, on)
+
+    monkeypatch.setattr(provider, "_write_managed_ptt", delayed_write)
+    rt = ManagedRadioRuntime(
+        "radio-a",
+        service_factory=managed_tx_effect_service,
+        provider_lifecycle=provider,
+        clock=virtual_clock,
+    )
+    await acquire(rt)
+    provider.read_started.clear()
+    provider.read_blocked = True
+    shutdown = asyncio.create_task(
+        rt.shutdown(release_provider=lambda: asyncio.sleep(0))
+    )
+    try:
+        with caplog.at_level(
+            logging.WARNING, logger="rigplane.runtime.managed_radio_runtime"
+        ):
+            await virtual_clock.elapse(1.5)
+            assert provider.writes[-1] == (1, False)
+            assert provider.read_started.is_set()
+            assert rt.tx_snapshot.phase is TxPhase.RELEASE_CONFIRMING
+            assert not shutdown.done()
+            await virtual_clock.elapse(1.5)
+            assert shutdown.done()
+            await shutdown
+
+        assert provider.retirements == [1]
+        assert rt.tx_snapshot.phase is TxPhase.IDLE
+        assert rt.tx_snapshot.lease_id is None
+        assert rt.tx_snapshot.active_attempt is None
+        assert rt.tx_snapshot.radio_tx is RadioTx.UNKNOWN
+        notices = [
+            record
+            for record in caplog.records
+            if "tx_state_unknown" in record.getMessage()
+        ]
+        assert len(notices) == 1
+        assert notices[0].levelno == logging.WARNING
+    finally:
+        provider.read_release.set()
+        if not shutdown.done():
+            shutdown.cancel()
+        await virtual_clock.elapse(3.0)
+        await asyncio.gather(shutdown, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_is_terminal_and_cleans_up_exactly_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = ProviderLifecycle()
     serviced: list[TxTransition] = []
     releases = 0
@@ -694,16 +758,34 @@ async def test_shutdown_is_terminal_and_cleans_up_exactly_once() -> None:
     generation, observer = provider.bindings[-1]
     serviced.clear()
 
-    first = await rt.shutdown(release_provider=release)
-    second = await rt.shutdown(release_provider=release)
+    with caplog.at_level(
+        logging.WARNING, logger="rigplane.runtime.managed_radio_runtime"
+    ):
+        first = await rt.shutdown(release_provider=release)
+        second = await rt.shutdown(release_provider=release)
     observer(ProviderPttObservation(RadioTx.ON, generation, 2, 10.0))
 
     assert first is second
     assert len(serviced) == provider.unbinds == releases == 1
     assert rt.tx_snapshot.provider_generation == 2 and not rt.tx_snapshot.provider_ready
+    # MOR-5567 rules 1-2: the OFF write settled and the confirming readback
+    # never landed (shutdown drops the observation), so the TX state is
+    # unknown — and an unknown readback releases the lease instead of
+    # latching it, but never silently: the notice-only tx_state_unknown is
+    # logged once, as the post-key case records it.
+    assert rt.tx_snapshot.phase is TxPhase.IDLE
     assert rt.tx_snapshot.radio_tx is RadioTx.UNKNOWN
-    assert rt.tx_snapshot.lease_id == first.snapshot.lease_id
-    assert rt.tx_snapshot.terminal_release_reason is TxReleaseReason.SERVER_SHUTDOWN
+    assert rt.tx_snapshot.lease_id is None
+    assert first.snapshot.lease_id is not None
+    assert first.snapshot.terminal_release_reason is TxReleaseReason.SERVER_SHUTDOWN
+    notices = [
+        record
+        for record in caplog.records
+        if "TX state unknown, radio not answering" in record.getMessage()
+    ]
+    assert len(notices) == 1
+    assert notices[0].levelno == logging.WARNING
+    assert "tx_state_unknown" in notices[0].getMessage()
     assert (await rt.replace_provider(ready=True)).outcome is TxOutcome.NOT_READY
     assert (await rt.request_fresh_ptt()).outcome is TxOutcome.NOT_READY
     assert (await rt.set_provider_ready(ready=True)).outcome is TxOutcome.NOT_READY

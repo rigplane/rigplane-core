@@ -306,7 +306,10 @@ async def test_full_reconnect_real_path_arms_clean_fetch_once_select_once(
     # test show the OFF ahead of the fetch.
     await runtime.set_provider_ready(ready=True)
     await radio._shutdown_managed_tx()
-    assert radio.provider.log.count("ptt(off)") == 1
+    # The rearm's owed release wrote one OFF; the session teardown then
+    # writes its own OFF unconditionally — no "already released" shortcut
+    # may suppress the shutdown OFF (MOR-5567 rule 2).
+    assert radio.provider.log.count("ptt(off)") == 2
     assert radio._managed_tx_runtime is None
     mark = len(radio.provider.log)
 

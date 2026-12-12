@@ -229,6 +229,7 @@ async def test_run_dispatches_non_audio_commands(
             args,
             managed_tx_composition=radio._managed_tx_composition,
             shutdown_backstop=ANY,
+            listening_pipeline_factory=None,
         )
     else:
         handler.assert_awaited_once_with(radio, args)
@@ -283,6 +284,7 @@ async def test_run_web_uses_serial_backend_factory_config() -> None:
         args,
         managed_tx_composition=radio._managed_tx_composition,
         shutdown_backstop=ANY,
+        listening_pipeline_factory=None,
     )
 
 

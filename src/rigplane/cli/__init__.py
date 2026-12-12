@@ -41,7 +41,10 @@ from pathlib import Path
 import time
 import uuid
 import wave
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from rigplane.web.handlers.audio import ListeningPipelineFactory
 
 logger = logging.getLogger(__name__)
 
@@ -2702,6 +2705,7 @@ async def _run_web_station_with_busy_hold(
     *,
     managed_tx_composition: ManagedTxCompositionPort | None,
     shutdown_backstop: _ShutdownBackstop | None,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
 ) -> int:
     """Run web/station when the radio publishes a start-up busy signal.
 
@@ -2739,6 +2743,7 @@ async def _run_web_station_with_busy_hold(
                 args,
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=shutdown_backstop,
+                listening_pipeline_factory=listening_pipeline_factory,
             )
         except BaseException as exc:
             await session.__aexit__(type(exc), exc, exc.__traceback__)
@@ -2755,6 +2760,7 @@ async def _run_web_station_with_busy_hold(
             managed_tx_composition=managed_tx_composition,
             shutdown_backstop=shutdown_backstop,
             startup_enter=enter_task,
+            listening_pipeline_factory=listening_pipeline_factory,
         )
     except BaseException as exc:
         await _settle_background_enter(enter_task)
@@ -2798,7 +2804,11 @@ def _cmd_audio_usb_capture(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _run(args: argparse.Namespace) -> int:
+async def _run(
+    args: argparse.Namespace,
+    *,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+) -> int:
     wants_stats = bool(getattr(args, "stats", False))
     if args.command == "audio" and args.audio_command == "caps" and not wants_stats:
         return await _cmd_audio_caps(args)
@@ -2972,6 +2982,7 @@ async def _run(args: argparse.Namespace) -> int:
                 args,
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=backstop,
+                listening_pipeline_factory=listening_pipeline_factory,
             )
         async with session:
             if args.command == "audio" and args.audio_command == "caps":
@@ -3083,6 +3094,7 @@ async def _run(args: argparse.Namespace) -> int:
                     args,
                     managed_tx_composition=managed_tx_composition,
                     shutdown_backstop=backstop,
+                    listening_pipeline_factory=listening_pipeline_factory,
                 )
             elif args.command == "scope":
                 return await _cmd_scope(radio, args)
@@ -4833,6 +4845,7 @@ async def _cmd_web(
     managed_tx_composition: ManagedTxCompositionPort | None = None,
     shutdown_backstop: _ShutdownBackstop | None = None,
     startup_enter: asyncio.Task[Any] | None = None,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
 ) -> int:
     import pathlib
 
@@ -4946,6 +4959,7 @@ async def _cmd_web(
     if isinstance(_radio_model, str) and _radio_model:
         config_kwargs["radio_model"] = _radio_model
     config_kwargs["await_initial_state"] = True
+    config_kwargs["listening_pipeline_factory"] = listening_pipeline_factory
     config = WebConfig(**config_kwargs)
     _print_serial_identity_no_response(radio)
     _print_serial_baud_notice(radio)
@@ -5547,7 +5561,9 @@ def probe_main(
     return _run_probe(args, prog=prog)
 
 
-def main() -> None:
+def main(
+    *, listening_pipeline_factory: "ListeningPipelineFactory | None" = None
+) -> None:
     import logging
 
     parser = _build_parser()
@@ -5723,7 +5739,9 @@ def main() -> None:
         try:
             loop = asyncio.new_event_loop()
             try:
-                exit_code = loop.run_until_complete(_run(args))
+                exit_code = loop.run_until_complete(
+                    _run(args, listening_pipeline_factory=listening_pipeline_factory)
+                )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 # MOR-2875: a cancelled shutdown ends with the signal exit
                 # code, not a CancelledError traceback.

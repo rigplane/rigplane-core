@@ -220,7 +220,10 @@ from rigplane.core.tx_observation import (
 from rigplane.core.tx_safety import (
     RadioTx,
     TxOutcome,
+    TxOwner,
+    TxReleaseReason,
     TxSafetySnapshot,
+    TxSource,
 )
 from rigplane.runtime.meter_cal import interpolate_swr
 from rigplane.commands.bound import BoundCommands
@@ -295,12 +298,6 @@ _DEFAULT_CACHE_TTL: dict[str, float] = {"freq": 10.0, "mode": 10.0, "rf_power": 
 # Require >=3 consecutive errors before reporting ``connected = False``.
 _UDP_ERROR_THRESHOLD: int = 3
 
-# Deadline for the managed-TX arming probe (MOR-1016).  Deliberately shorter
-# than ``_civ_get_timeout``: by the time it runs the rig has already answered
-# a full initial-state fetch, so a PTT read that does not come back promptly
-# means the command is unsupported rather than merely slow — and the whole
-# point of the probe is to settle that *without* holding up ``connect()``.
-# Being wrong here costs supervised TX for one epoch, never the session.
 _MANAGED_TX_PROBE_TIMEOUT_S: float = 0.5
 
 # Deadline for the managed-TX teardown waits (MOR-1016): the shutdown that
@@ -840,12 +837,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         )
         self._session_lifecycle.add_event_listener(self._on_session_lifecycle_event)
         self._audio_runtime: AudioRecoveryRuntime = AudioRecoveryRuntime(self)
-        # Managed TX supervisor (MOR-1016).  Built once, by the first
-        # ``connect()`` that reaches ``_arm_managed_tx`` — never here: arming
-        # needs a live ``_civ_transport`` to capture, which does not exist
-        # until the control phase has run.  From that point on the member is
-        # non-None for the life of the radio: a failed arm degrades it to
-        # NOT_READY, never back to ``None`` (see ``_arm_managed_tx``).
         self._managed_tx_runtime: ManagedRadioRuntime | None = None
         self._managed_tx_composition: ManagedTxCompositionPort | None = None
         self._local_tx_work: LocalTxWorkRunner | None = None
@@ -1110,29 +1101,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return f"{self.backend_id}:{self._host}:{self._civ_port}"
 
     async def _managed_tx_provider_answers_ptt(self) -> bool:
-        """Ask the rig for PTT once, unmanaged, before any port is captured.
-
-        The guard on the retirement trap. ``request_fresh_ptt`` treats "the
-        provider could not prove PTT state" as grounds to retire the managed
-        port, and ``CivRuntime.retire_managed_tx_port`` implements retirement
-        by advancing the CI-V epoch and **disconnecting the transport itself**
-        — correct for a port that was armed and is now suspect, catastrophic
-        for one that failed its very first read: it would close the CI-V
-        socket ``connect()`` opened moments earlier and hand the caller back a
-        radio that reports ``connected is False``.
-
-        So the rig proves it answers ``0x1C 0x00`` on the ordinary command
-        path first, where a timeout costs one ``CommandError`` and nothing
-        else. Only then is the runtime given a port it can retire. A rig that
-        does not implement the command — or is not answering at all — never
-        reaches step 2, and keeps its session.
-
-        This narrows the trap rather than closing it: a rig that answers the
-        probe and then drops the seed reply still loses the socket. Closing it
-        for good means teaching either ``request_fresh_ptt`` or
-        ``retire_managed_tx_port`` that an unarmed port is not a suspect one,
-        which is a change to modules this PR does not touch.
-        """
+        """Ask the rig for PTT once on the ordinary command path."""
         civ = build_civ_frame(self._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0x00)
         try:
             await self._send_civ_expect(
@@ -1185,12 +1154,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Rebinding is not idempotent, and the cost of the redundant call is not
         a wasted round trip but the transport itself
         (:meth:`_managed_tx_binding_is_live`).
-
-        Past the guard this is arming unchanged — probe, capture, seed, and the
-        same degradation: a rig that cannot be supervised keeps its published
-        runtime and refuses TX rather than falling back to the unsupervised
-        legacy write (MOR-1193). Failures never propagate, so a caller on a
-        recovery path can await it without guarding.
 
         A radio with no CI-V transport is not re-armable at all, and that is
         what makes a disconnected one inert: :meth:`disconnect` clears the
@@ -1249,56 +1212,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 await self._run_managed_tx_arm()
 
     async def _run_managed_tx_arm(self) -> None:
-        """Build, bind and seed the managed TX runtime for this CI-V epoch.
-
-        Four steps, all of which must land before a key is allowed:
-
-        1. construct the runtime — once per *connect session*, never per arm,
-           so every ingress that already bound a facade keeps pointing at the
-           same supervisor across a reconnect, a re-arm or a soft_disconnect.
-           The session, not the radio, is the bound: :meth:`disconnect` shuts
-           the runtime down and clears it (PR4), and the next ``connect()``
-           builds a new one. A fresh runtime's provider generations start again
-           at 1, which is why teardown also clears the CI-V layer's
-           generation-keyed registry — marks left by the previous session would
-           otherwise read as this one's and fail every arm from here on
-           (:meth:`~rigplane.runtime._civ_rx.CivRuntime.reset_managed_tx_generations`);
-        2. prove the rig answers PTT reads at all
-           (:meth:`_managed_tx_provider_answers_ptt`) — the guard that keeps a
-           failed arm from costing the CI-V session;
-        3. ``replace_provider(ready=True)`` — captures the *current* CI-V
-           transport as the managed port, which is why this runs at the end of
-           ``connect()`` and never in ``__init__``;
-        4. ``request_fresh_ptt()`` — one CI-V ``0x1C 0x00`` whose answer seeds
-           the authoritative OFF observation. Not optional and not cosmetic:
-           nothing polls PTT periodically, and ``request_on`` refuses with
-           ``RADIO_NOT_OFF`` until an observation exists, so a runtime armed
-           without this step can never key at all.
-
-        Failure at any step never propagates: a rig that cannot supervise TX
-        must still be usable for RX, tuning and audio. It degrades to
-        provider-not-ready and *stays published* — dropping the runtime would
-        hand the next key to the legacy unsupervised ``set_ptt`` with no lease,
-        no owner and no watchdog, which is the exact bypass MOR-1193 closed.
-
-        Serialised by ``_managed_tx_arm_lock``, so the steps below never
-        interleave with a second attempt. A step-4 failure retires the managed
-        port, which advances the epoch by itself — so the radio is immediately
-        eligible for a fresh attempt on the next ``connect()``/rearm rather
-        than being latched off for good.
-
-        Ahead of all four sits the kill switch. ``RIGPLANE_MANAGED_TX=0``
-        returns before the construction, so there is no runtime to publish and
-        ``managed_tx`` answers ``None`` — which every ingress already reads as
-        "unmanaged" and routes around, back to the legacy ``set_ptt`` write.
-        That is a different thing from a failed arm, which keeps the runtime
-        and refuses keys, and it is deliberately the louder of the two: a
-        failed arm is the rig's doing and the operator gets refusals to show
-        for it, while this one silently removes the lease, the owner and the
-        watchdog from every key on the radio. So it warns on every connect for
-        as long as it is set, and the marker below stays unwritten so a later
-        connect made with the switch back on arms normally.
-        """
+        """Bind the command port and try to observe PTT without gating keys."""
         if not get_managed_tx_enabled():
             logger.warning(
                 "managed TX disabled by RIGPLANE_MANAGED_TX for %s: TX falls "
@@ -1317,49 +1231,43 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 provider_lifecycle=self,
             )
             self._managed_tx_runtime = runtime
-        step = "ptt_probe"
+        transport = self._civ_transport
+        epoch = self._civ_epoch
+        step = "replace_provider"
         try:
-            if await self._managed_tx_provider_answers_ptt():
-                step = "replace_provider"
-                bound = (await runtime.replace_provider(ready=True)).snapshot
-                if bound.provider_ready:
-                    # Identity of the port just captured, for the re-arm guard.
-                    # Recorded here rather than inside
-                    # ``_capture_managed_tx_port`` so a backend that overrides
-                    # that lifecycle hook cannot silently lose it.
-                    self._managed_tx_bound_port = (
-                        bound.provider_generation,
-                        self._civ_epoch,
-                        self._civ_transport,
-                    )
-                    step = "request_fresh_ptt"
-                    if (await runtime.request_fresh_ptt()).outcome is TxOutcome.APPLIED:
-                        return
-            logger.error(
-                "managed TX arming for %s did not complete at %s; TX stays "
-                "refused until a later connect re-arms it",
-                runtime.target_id,
-                step,
+            bound = (await runtime.replace_provider(ready=True)).snapshot
+            if not bound.provider_ready:
+                raise RuntimeError("provider capture failed")
+            epoch, transport = self._civ_epoch, self._civ_transport
+            self._managed_tx_bound_port = (
+                bound.provider_generation,
+                epoch,
+                transport,
             )
+            step = "ptt_probe"
+            if not await self._managed_tx_provider_answers_ptt():
+                raise RuntimeError("PTT probe failed")
+            step = "request_fresh_ptt"
+            if (
+                await runtime.request_fresh_ptt(retire_on_failure=False)
+            ).outcome is TxOutcome.APPLIED:
+                return
         except Exception:
-            logger.error(
-                "managed TX arming for %s raised at %s; TX stays refused until "
-                "a later connect re-arms it",
-                runtime.target_id,
-                step,
-                exc_info=True,
-            )
-        # Degrade, never disappear.  A step-4 failure has already retired the
-        # port and marked the (new) provider not-ready, so this is a no-op
-        # there; the probe and capture paths need it stated explicitly.
-        try:
-            await runtime.set_provider_ready(ready=False)
-        except Exception:
-            logger.debug(
-                "managed TX degrade-to-not-ready failed for %s",
-                runtime.target_id,
-                exc_info=True,
-            )
+            pass
+        if (
+            runtime._shutdown_pending
+            or self._civ_transport is not transport
+            or self._civ_epoch != epoch
+        ):
+            return
+        self._log_managed_tx_arm_failure(step)
+
+    def _log_managed_tx_arm_failure(self, step: str) -> None:
+        logger.info(
+            "managed TX arming read unavailable at %s for model=%s; TX state is UNKNOWN",
+            step,
+            self.model,
+        )
 
     async def _shutdown_managed_tx(self) -> None:
         """Stop supervised TX while the CI-V path can still carry the OFF.
@@ -1422,20 +1330,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._civ_runtime.reset_managed_tx_generations()
 
     async def _park_managed_tx(self) -> None:
-        """Refuse keys for the length of a CI-V gap, without unpublishing.
-
-        ``soft_disconnect`` takes the data path down and expects it back, so
-        the runtime outlives it — but in between, a lease granted on the
-        strength of a provider still marked ready would have its WRITE_ON land
-        on a socket that is already closing, which is a key the supervisor
-        believes in and the rig never saw. Marking the provider not-ready first
-        makes ``request_on`` answer ``NOT_READY`` for the length of the gap,
-        and turns a lease held across it into the release that
-        :meth:`rearm_managed_tx` services against the repaired port.
-
-        Bounded and fail-soft: a gate that will not shut is not a reason to
-        refuse to tear down the path it guards.
-        """
+        """Send OFF before parking the provider for a CI-V gap."""
         composition = self._managed_tx_composition
         if composition is not None:
             async with self._managed_tx_arm_lock:
@@ -1447,10 +1342,19 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if runtime is None:
             return
         try:
-            await asyncio.wait_for(
-                runtime.set_provider_ready(ready=False),
-                timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
-            )
+            try:
+                await asyncio.wait_for(
+                    runtime.force_unkey(
+                        TxOwner(TxSource.INTERNAL, "transport"),
+                        reason=TxReleaseReason.CONTROL_TRANSPORT_LOST,
+                    ),
+                    timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
+                )
+            finally:
+                await asyncio.wait_for(
+                    runtime.set_provider_ready(ready=False),
+                    timeout=_MANAGED_TX_TEARDOWN_TIMEOUT_S,
+                )
         except Exception:
             logger.warning(
                 "managed TX did not park for %s ahead of soft_disconnect",
@@ -2115,8 +2019,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         keeps the session open on the control port.
 
         Managed TX is parked, not shut down (MOR-1016): the runtime survives
-        the gap and is re-armed against the repaired port, so the only thing
-        that changes here is that it stops accepting keys — see
+        the gap and is re-armed against the repaired port — see
         :meth:`_park_managed_tx`.
         """
         self._cancel_identity_read()
