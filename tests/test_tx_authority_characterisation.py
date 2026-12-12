@@ -634,9 +634,10 @@ class TestPin7ForceUnkeyIsUngated:
     the states the ordinary release refuses.
 
     "Ungated" is scoped: no ownership match, no lease requirement, no fresh
-    PTT read first (MOR-1182). The reason whitelist and the never-preempt-a-
-    live-lease rule are *not* skipped, and are pinned alongside so a mutation
-    that removes them cannot hide behind this pin's name.
+    PTT read first (MOR-1182). The reason whitelist is *not* skipped, and a
+    live lease is released through the ordinary lane (its OFF is written),
+    never refused or silently preempted; both are pinned alongside so a
+    mutation that removes them cannot hide behind this pin's name.
     """
 
     @staticmethod
@@ -695,8 +696,8 @@ class TestPin7ForceUnkeyIsUngated:
         assert len(forced.effects) == 1
 
     def test_the_gates_it_does_keep(self) -> None:
-        """Ungated on ownership, not on everything: the reason whitelist and
-        the never-preempt-a-live-lease rule stand."""
+        """Ungated on ownership, not on everything: the reason whitelist
+        stands, and the owner's release still writes OFF."""
         supervisor, now = self._supervisor()
         owner = TxOwner(TxSource.WEBSOCKET, "web-1")
         supervisor.replace_provider(1, ready=True)
@@ -705,13 +706,13 @@ class TestPin7ForceUnkeyIsUngated:
         with pytest.raises(ValueError):
             supervisor.force_unkey(owner, reason=TxReleaseReason.OPERATOR_RELEASE)
 
-        supervisor.request_on(owner)
-        assert (
-            supervisor.force_unkey(
-                owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
-            ).outcome
-            is TxOutcome.BUSY
+        on = supervisor.request_on(owner).effects[0]
+        forced = supervisor.force_unkey(
+            owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
         )
+        assert forced.outcome is TxOutcome.ACCEPTED
+        off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+        assert off.kind is ProviderAttemptKind.WRITE_OFF
 
     async def test_the_privileged_facade_hardcodes_the_operator_reason(self) -> None:
         # CHARACTERISATION PIN 7b (ADR §3.10 item 6, §5): PrivilegedTxApi is

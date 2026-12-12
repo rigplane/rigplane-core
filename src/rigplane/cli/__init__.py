@@ -41,7 +41,10 @@ from pathlib import Path
 import time
 import uuid
 import wave
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from rigplane.web.handlers.audio import ListeningPipelineFactory
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +151,10 @@ from rigplane.runtime.managed_tx_composition import (  # noqa: E402
     ManagedTxComposition,
     ManagedTxCompositionPort,
     install_managed_tx_composition,
+)
+from rigplane.runtime.startup_steps import (  # noqa: E402
+    startup_event_output,
+    startup_step,
 )
 
 _AUDIO_FRAME_MS = 20
@@ -1677,7 +1684,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="HOST",
         help=(
-            "Bind host shared by the rigctld and TCI listeners "
+            "Bind host shared by the rigctld, TCI and TS-2000 listeners "
             "(default: loopback for TCI; rigctld keeps 127.0.0.1 managed, "
             "else 0.0.0.0, when the flag is absent)"
         ),
@@ -1899,7 +1906,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="HOST",
         help=(
-            "Bind host shared by the rigctld and TCI listeners "
+            "Bind host shared by the rigctld, TCI and TS-2000 listeners "
             "(default: loopback for TCI; rigctld keeps 127.0.0.1 managed, "
             "else 0.0.0.0, when the flag is absent)"
         ),
@@ -2027,6 +2034,19 @@ def _build_parser() -> argparse.ArgumentParser:
     # probe — record how your radio answers, into one file you can send to us
     _add_probe_subparser(sub)
 
+    for cat_parser in (web_p, station_p):
+        cat_parser.add_argument(
+            "--ts2000",
+            action="store_true",
+            default=False,
+            help="Enable the receive-only TS-2000 TCP facade",
+        )
+        cat_parser.add_argument(
+            "--ts2000-port",
+            type=int,
+            default=4533,
+            help="TS-2000 TCP port (default: 4533)",
+        )
     return p
 
 
@@ -2688,6 +2708,7 @@ async def _run_web_station_with_busy_hold(
     *,
     managed_tx_composition: ManagedTxCompositionPort | None,
     shutdown_backstop: _ShutdownBackstop | None,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
 ) -> int:
     """Run web/station when the radio publishes a start-up busy signal.
 
@@ -2725,6 +2746,7 @@ async def _run_web_station_with_busy_hold(
                 args,
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=shutdown_backstop,
+                listening_pipeline_factory=listening_pipeline_factory,
             )
         except BaseException as exc:
             await session.__aexit__(type(exc), exc, exc.__traceback__)
@@ -2741,6 +2763,7 @@ async def _run_web_station_with_busy_hold(
             managed_tx_composition=managed_tx_composition,
             shutdown_backstop=shutdown_backstop,
             startup_enter=enter_task,
+            listening_pipeline_factory=listening_pipeline_factory,
         )
     except BaseException as exc:
         await _settle_background_enter(enter_task)
@@ -2784,7 +2807,25 @@ def _cmd_audio_usb_capture(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _run(args: argparse.Namespace) -> int:
+async def _run(
+    args: argparse.Namespace,
+    *,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+) -> int:
+    with startup_event_output(
+        args.command in ("web", "station")
+        and bool(getattr(args, "managed_runtime", False))
+    ):
+        return await _run_with_startup_output(
+            args, listening_pipeline_factory=listening_pipeline_factory
+        )
+
+
+async def _run_with_startup_output(
+    args: argparse.Namespace,
+    *,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+) -> int:
     wants_stats = bool(getattr(args, "stats", False))
     if args.command == "audio" and args.audio_command == "caps" and not wants_stats:
         return await _cmd_audio_caps(args)
@@ -2898,6 +2939,10 @@ async def _run(args: argparse.Namespace) -> int:
             tci_port = getattr(args, "web_tci_port", 50001)
             bindings.append(("0.0.0.0", tci_port))
             bindings.append(("127.0.0.1", tci_port))
+        if getattr(args, "ts2000", False):
+            bindings.append(
+                (getattr(args, "ingress_host", None) or "127.0.0.1", args.ts2000_port)
+            )
         try:
             check_ports_available(bindings)
         except RuntimeError as exc:
@@ -2954,6 +2999,7 @@ async def _run(args: argparse.Namespace) -> int:
                 args,
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=backstop,
+                listening_pipeline_factory=listening_pipeline_factory,
             )
         async with session:
             if args.command == "audio" and args.audio_command == "caps":
@@ -3065,6 +3111,7 @@ async def _run(args: argparse.Namespace) -> int:
                     args,
                     managed_tx_composition=managed_tx_composition,
                     shutdown_backstop=backstop,
+                    listening_pipeline_factory=listening_pipeline_factory,
                 )
             elif args.command == "scope":
                 return await _cmd_scope(radio, args)
@@ -4815,6 +4862,7 @@ async def _cmd_web(
     managed_tx_composition: ManagedTxCompositionPort | None = None,
     shutdown_backstop: _ShutdownBackstop | None = None,
     startup_enter: asyncio.Task[Any] | None = None,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
 ) -> int:
     import pathlib
 
@@ -4928,6 +4976,7 @@ async def _cmd_web(
     if isinstance(_radio_model, str) and _radio_model:
         config_kwargs["radio_model"] = _radio_model
     config_kwargs["await_initial_state"] = True
+    config_kwargs["listening_pipeline_factory"] = listening_pipeline_factory
     config = WebConfig(**config_kwargs)
     _print_serial_identity_no_response(radio)
     _print_serial_baud_notice(radio)
@@ -4993,16 +5042,20 @@ async def _cmd_web(
         from rigplane.audio.bridge import LoopbackNotFoundError
 
         try:
-            await server.start_audio_bridge(
-                device_name=device_name,
-                tx_device_name=tx_device_name,
-                tx_enabled=not rx_only,
-                input_gain_db=getattr(args, "web_bridge_input_gain_db", 0.0),
-                output_gain_db=getattr(args, "web_bridge_output_gain_db", 0.0),
-                label=bridge_label,
-                max_retries=getattr(args, "web_bridge_max_retries", 5),
-                retry_base_delay=getattr(args, "web_bridge_retry_delay", 1.0),
-            )
+            with (
+                startup_event_output(config.emit_startup_event),
+                startup_step("audio-bridge"),
+            ):
+                await server.start_audio_bridge(
+                    device_name=device_name,
+                    tx_device_name=tx_device_name,
+                    tx_enabled=not rx_only,
+                    input_gain_db=getattr(args, "web_bridge_input_gain_db", 0.0),
+                    output_gain_db=getattr(args, "web_bridge_output_gain_db", 0.0),
+                    label=bridge_label,
+                    max_retries=getattr(args, "web_bridge_max_retries", 5),
+                    retry_base_delay=getattr(args, "web_bridge_retry_delay", 1.0),
+                )
             direction = "RX only" if rx_only else "RX+TX"
             bridge_info = (
                 f"auto-enabled ({direction})" if is_auto else f"active ({direction})"
@@ -5036,10 +5089,14 @@ async def _cmd_web(
                 )
                 return 1
 
-    # Detect loopback device availability for hint (only when bridge not requested
-    # — i.e. when web_bridge was explicitly set to None, e.g. by tests).
+    # Detect loopback device availability for hint (only when bridge not
+    # requested — i.e. when web_bridge was explicitly set to None, e.g. by
+    # tests). Never on the managed path: station has no --bridge flag, so
+    # the hint names an option that does not exist there, and the
+    # synchronous PortAudio enumeration below has no timeout — it must not
+    # run before rigplane.runtime.started (MOR-5617).
     loopback_hint: str | None = None
-    if bridge_device is None:
+    if bridge_device is None and not managed_runtime:
         loopback_hint = _detect_loopback_hint()
 
     # Complete the WebRTC import before any bundled listener can accept requests.
@@ -5077,7 +5134,7 @@ async def _cmd_web(
             "rigctld parity; TCI has no authentication)",
             tci_host,
         )
-    if getattr(args, "web_rigctld", False):
+    if getattr(args, "web_rigctld", False) or getattr(args, "ts2000", False):
         from rigplane.rigctld.contract import RigctldConfig
         from rigplane.rigctld.server import RigctldServer
 
@@ -5094,6 +5151,10 @@ async def _cmd_web(
             wsjtx_compat=wsjtx_compat,
             wsjtx_data_mode=wsjtx_data_mode,
             wsjtx_data_mod_input=wsjtx_data_mod_input,
+            rigctld_enabled=getattr(args, "web_rigctld", False),
+            ts2000=getattr(args, "ts2000", False),
+            ts2000_host=getattr(args, "ingress_host", None) or "127.0.0.1",
+            ts2000_port=getattr(args, "ts2000_port", 4533),
         )
         # The bundled seat shared by `web` and `station` tolerates a radio
         # that is still in its connect-time identity hold: a failed start-up
@@ -5121,6 +5182,16 @@ async def _cmd_web(
             # serial multiple-access. EACCES (privileged ports), EMFILE (fd
             # exhaustion), etc. are equally a misconfigured environment that
             # must surface, not be masked.
+            if rigctld_config.ts2000:
+                server._runtime_last_error = f"CAT listener bind failed: {exc}"
+                logger.error(
+                    "CAT listener startup failed (rigctld enabled=%s, TS-2000 %s:%d): %s",
+                    rigctld_config.rigctld_enabled,
+                    rigctld_config.ts2000_host,
+                    rigctld_config.ts2000_port,
+                    exc,
+                )
+                raise
             server._runtime_last_error = f"rigctld bind failed: {exc}"
             if exc.errno == errno.EADDRINUSE:
                 logger.error(
@@ -5144,9 +5215,16 @@ async def _cmd_web(
             raise
         else:
             rigctld_server = candidate
-            rigctld_addr = f"{rigctld_host}:{rigctld_port}"
-            server._runtime_rigctld_addr = rigctld_addr
-            if managed_tx_composition is not None:
+            if rigctld_config.rigctld_enabled:
+                rigctld_addr = f"{rigctld_host}:{rigctld_port}"
+                server._runtime_rigctld_addr = rigctld_addr
+            if rigctld_config.ts2000:
+                logger.info(
+                    "TS-2000 facade on %s:%d",
+                    rigctld_config.ts2000_host,
+                    rigctld_config.ts2000_port,
+                )
+            if managed_tx_composition is not None and rigctld_config.rigctld_enabled:
                 # MOR-3536: /api/v1/rigctl keys as the client's session, which
                 # only the managed authority enforces; unmanaged, it stays off.
                 server.attach_rigctl_channel(candidate.open_channel)
@@ -5503,7 +5581,9 @@ def probe_main(
     return _run_probe(args, prog=prog)
 
 
-def main() -> None:
+def main(
+    *, listening_pipeline_factory: "ListeningPipelineFactory | None" = None
+) -> None:
     import logging
 
     parser = _build_parser()
@@ -5679,7 +5759,9 @@ def main() -> None:
         try:
             loop = asyncio.new_event_loop()
             try:
-                exit_code = loop.run_until_complete(_run(args))
+                exit_code = loop.run_until_complete(
+                    _run(args, listening_pipeline_factory=listening_pipeline_factory)
+                )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 # MOR-2875: a cancelled shutdown ends with the signal exit
                 # code, not a CancelledError traceback.

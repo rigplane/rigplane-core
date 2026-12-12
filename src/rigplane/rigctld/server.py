@@ -200,6 +200,7 @@ class RigctldServer:
         self._config = config or RigctldConfig()
         self._clock = clock
         self._server: asyncio.Server | None = None
+        self._ts2000_server: asyncio.Server | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._client_count = 0
         self._next_client_id = 0
@@ -872,14 +873,31 @@ class RigctldServer:
                 store.begin_provider_generation()
                 self._fallback_state_store_attached = True
 
-        self._server = await asyncio.start_server(
-            self._accept_client,
-            host=self._config.host,
-            port=self._config.port,
-        )
+        try:
+            if self._config.rigctld_enabled:
+                self._server = await asyncio.start_server(
+                    self._accept_client,
+                    host=self._config.host,
+                    port=self._config.port,
+                )
+            if self._config.ts2000:
+                self._ts2000_server = await asyncio.start_server(
+                    self._accept_ts2000_client,
+                    host=self._config.ts2000_host,
+                    port=self._config.ts2000_port,
+                    limit=self._config.max_line_length,
+                )
+        except BaseException:
+            await self.stop()
+            raise
         self._server_was_running = True
-        addr = self._server.sockets[0].getsockname()
-        logger.info("rigctld listening on %s:%d", addr[0], addr[1])
+        for name, listener in (
+            ("rigctld", self._server),
+            ("TS-2000", self._ts2000_server),
+        ):
+            if listener is not None:
+                addr = listener.sockets[0].getsockname()
+                logger.info("%s listening on %s:%d", name, addr[0], addr[1])
         self._start_state_freshness_task()
         self._start_state_acquisition_drain_task()
 
@@ -933,8 +951,13 @@ class RigctldServer:
         # WSJT-X socket, and the managed TX lease that session holds is handed
         # back by the cancellation queued below. Shutdown must not leave a
         # transmitter keyed while it waits on a client that has nothing to say.
-        listener, self._server = self._server, None
-        if listener is not None:
+        listeners = [
+            listener
+            for listener in (self._server, self._ts2000_server)
+            if listener is not None
+        ]
+        self._server = self._ts2000_server = None
+        for listener in listeners:
             listener.close()
         self._server_was_running = False
 
@@ -944,7 +967,7 @@ class RigctldServer:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-        if listener is not None:
+        for listener in listeners:
             # Bounded (MOR-2875): since 3.12 a connection still open holds
             # wait_closed() until it goes.
             try:
@@ -962,9 +985,10 @@ class RigctldServer:
     async def serve_forever(self) -> None:
         """Start the server and block until cancelled or stop() is called."""
         await self.start()
-        assert self._server is not None
+        listener = self._server or self._ts2000_server
+        assert listener is not None
         try:
-            await self._server.serve_forever()
+            await listener.serve_forever()
         finally:
             await self.stop()
 
@@ -1040,6 +1064,22 @@ class RigctldServer:
         if self._admit(writer, lambda: self._handle_client(reader, writer)) is None:
             writer.close()
 
+    def _accept_ts2000_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        from .ts2000 import Ts2000Protocol  # noqa: PLC0415, TID251
+
+        task = self._admit(
+            writer,
+            lambda: self._handle_client(reader, writer, wire_protocol=Ts2000Protocol()),
+            prewarm=False,
+        )
+        if task is None:
+            writer.close()
+        else:
+            # A task cancelled before its first step never enters finally.
+            task.add_done_callback(lambda _: writer.close())
+
     def open_channel(
         self, reader: Any, writer: Any, owner: str
     ) -> asyncio.Task[None] | None:
@@ -1068,7 +1108,11 @@ class RigctldServer:
         return task
 
     def _admit(
-        self, writer: Any, start: Callable[[], Coroutine[Any, Any, None]]
+        self,
+        writer: Any,
+        start: Callable[[], Coroutine[Any, Any, None]],
+        *,
+        prewarm: bool = True,
     ) -> asyncio.Task[None] | None:
         """Start one client connection, or ``None`` at ``max_clients``."""
         if self._client_count >= self._config.max_clients:
@@ -1089,7 +1133,7 @@ class RigctldServer:
         # Optional WSJT-X compatibility pre-warm for first client:
         # if radio is in USB/LSB/RTTY with DATA off, enable DATA mode upfront
         # to avoid long CAT/PTT latency on first TX sequence.
-        if self._client_count == 1 and self._config.wsjtx_compat:
+        if prewarm and self._client_count == 1 and self._config.wsjtx_compat:
             self._spawn(self._wsjtx_compat_prewarm())
 
         task.add_done_callback(self._on_client_done)
@@ -1145,9 +1189,10 @@ class RigctldServer:
         writer: asyncio.StreamWriter,
         *,
         owner: str | None = None,
+        wire_protocol: Any = None,
     ) -> None:
         """Manage one client while receipt and ordered retirement stay separate."""
-        proto = self._protocol
+        proto = self._protocol if wire_protocol is None else wire_protocol
 
         peer = writer.get_extra_info("peername", ("?", 0))
         self._next_client_id += 1
@@ -1176,8 +1221,9 @@ class RigctldServer:
         graceful_quit = False
         # MOR-3562: a channel keys as its controller session, which outlives
         # it; a managed CAT key needs handback until a subsequent unkey is
-        # accepted. A TCP client is the owner and always releases.
-        release_on_close = owner is None
+        # accepted. A rigctld TCP client always releases; the TS-2000
+        # allowlist cannot acquire TX ownership.
+        release_on_close = owner is None and wire_protocol is None
         unkeys: set[asyncio.Task[ManagedTxSubmission]] = set()
         # MOR-2890: the HTTP guard inspects only the first non-blank line.
         first_command_line = True
@@ -1238,6 +1284,7 @@ class RigctldServer:
                     retirement=retirement,
                     ptt_submission=ptt_submission,
                     ptt_ready=ptt_ready,
+                    wire_protocol=wire_protocol,
                 )
             )
             task.add_done_callback(settle_unstarted)
@@ -1257,7 +1304,9 @@ class RigctldServer:
                 # ── read with idle timeout ───────────────────────────
                 try:
                     raw = await asyncio.wait_for(
-                        self._readline(reader),
+                        self._readline(reader, separator=proto.separator)
+                        if wire_protocol is not None
+                        else self._readline(reader),
                         timeout=self._config.client_timeout,
                     )
                 except asyncio.TimeoutError:
@@ -1276,7 +1325,7 @@ class RigctldServer:
                     logger.info("client #%d EOF", client_id)
                     break
 
-                if not raw:
+                if not raw and wire_protocol is None:
                     continue  # skip blank lines
 
                 if first_command_line:
@@ -1471,9 +1520,10 @@ class RigctldServer:
         retirement: asyncio.Future[None],
         ptt_submission: asyncio.Task[Any] | None,
         ptt_ready: asyncio.Future[None] | None,
+        wire_protocol: Any = None,
     ) -> None:
         """Execute one received line, then retire its reply in wire order."""
-        proto = self._protocol
+        proto = self._protocol if wire_protocol is None else wire_protocol
         started = time.monotonic()
         resp = None
         out = None
@@ -1488,14 +1538,20 @@ class RigctldServer:
                     try:
                         if not managed_off:
                             await asyncio.shield(predecessor_execution)
-                        handler_task = asyncio.create_task(
-                            self._handler_execute_call(
-                                cmd,
+
+                        def dispatch(inner: Any) -> Coroutine[Any, Any, Any]:
+                            return self._handler_execute_call(
+                                inner,
                                 session_id=session_id,
                                 predecessor=predecessor_execution,
                                 ptt_submission=ptt_submission,
                                 ptt_ready=ptt_ready,
                             )
+
+                        handler_task = asyncio.create_task(
+                            dispatch(cmd)
+                            if wire_protocol is None
+                            else proto.execute(cmd, dispatch)
                         )
                         resp = await asyncio.wait_for(
                             asyncio.shield(handler_task),
@@ -1573,8 +1629,10 @@ class RigctldServer:
     # Line reader
     # ------------------------------------------------------------------
 
-    async def _readline(self, reader: asyncio.StreamReader) -> bytes | None:
-        """Read one newline-terminated line, stripping the terminator.
+    async def _readline(
+        self, reader: asyncio.StreamReader, *, separator: bytes = b"\n"
+    ) -> bytes | None:
+        """Read one bounded command, stripping the selected terminator.
 
         Returns:
             Stripped bytes, or None on EOF.
@@ -1583,7 +1641,11 @@ class RigctldServer:
             ValueError: If the line exceeds max_line_length.
         """
         try:
-            line = await reader.readline()
+            line = (
+                await reader.readline()
+                if separator == b"\n"
+                else await reader.readuntil(separator)
+            )
         except asyncio.IncompleteReadError:
             # EOF arrived before a newline (abrupt disconnect).
             return None
@@ -1593,7 +1655,7 @@ class RigctldServer:
         if not line:
             return None  # clean EOF
 
-        stripped = line.rstrip(b"\r\n")
+        stripped = line.rstrip(b"\r\n") if separator == b"\n" else line[:-1]
         if len(stripped) > self._config.max_line_length:
             raise ValueError(
                 f"command line too long: {len(stripped)} bytes "

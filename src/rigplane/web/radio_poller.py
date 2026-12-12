@@ -120,7 +120,6 @@ from ..core.tx_target import (
 )
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
-from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
@@ -129,7 +128,6 @@ from ..runtime._state_queries import (
 )
 from ..runtime.managed_tx_ingress import bind_managed_tx
 from ..runtime.selected_read_fallback import SelectedReadFallback
-from ..runtime.managed_tx_state import submission_refused_for_release_debt
 from ..types import AudioCodec
 from ..runtime.tx_interlock import (
     DeferredTxCommandLane,
@@ -509,28 +507,6 @@ def _post_write_receiver_id(cmd: Any) -> str:
     """
 
     return "sub" if getattr(cmd, "receiver", 0) == 1 else "main"
-
-
-def _positive_tx_refused_for_release_debt(
-    exc: BaseException, entry: CommandQueueEntry
-) -> bool:
-    """Whether the failure is the expected owed-release refusal (MOR-3810).
-
-    Only the queue's admission-rejection path, proven by the entry's own
-    refused receipt — a key-down refused because the previous release is
-    still unconfirmed is routine, so it logs one line instead of a
-    traceback. Anything else keeps today's traceback.
-    """
-    if not isinstance(exc, CommandError) or str(exc) != POSITIVE_TX_ADMISSION_REJECTED:
-        return False
-    submission = entry.positive_tx_submission
-    return (
-        submission is not None
-        and submission.done()
-        and not submission.cancelled()
-        and submission.exception() is None
-        and submission_refused_for_release_debt(submission.result())
-    )
 
 
 # ``ensure_fresh``'s ``max_age`` asks "how old may the CURRENT StateStore
@@ -1861,20 +1837,12 @@ class RadioPoller:
                         )
                     except (ConnectionError, RadioConnectionError):
                         _backoff = min(_backoff + 0.5, _MAX_BACKOFF)
-                    except Exception as exc:
-                        if _positive_tx_refused_for_release_debt(exc, entry):
-                            logger.info(
-                                "radio-poller: cmd refused: %s: "
-                                "the previous transmission is still "
-                                "being released",
-                                type(cmd).__name__,
-                            )
-                        else:
-                            logger.warning(
-                                "radio-poller: cmd error: %s",
-                                type(cmd).__name__,
-                                exc_info=True,
-                            )
+                    except Exception:
+                        logger.warning(
+                            "radio-poller: cmd error: %s",
+                            type(cmd).__name__,
+                            exc_info=True,
+                        )
                     await asyncio.sleep(self._adaptive_gap())
 
                 # Keep the disconnected log and paced probes even when the

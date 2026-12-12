@@ -27,7 +27,8 @@ from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ManagedTxIntentKind,
     ManagedTxOutcome,
-    submission_refused_for_release_debt,
+    ManagedTxRefusalReason,
+    submission_refusal_reason,
 )
 from rigplane.testing.timing import VirtualClock
 
@@ -259,7 +260,7 @@ async def test_before_on_raise_leaves_rx_with_debt_and_no_ptt_on() -> None:
         )
         receipt = await submission
         assert receipt.outcome is REJECTED
-        assert submission_refused_for_release_debt(receipt) is True
+        assert submission_refusal_reason(receipt) is (ManagedTxRefusalReason.OTHER)
         state = (await managed.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert state.release_required is True
@@ -290,7 +291,7 @@ async def test_before_on_timeout_leaves_rx_with_debt_and_no_ptt_on() -> None:
         )
         receipt = await submission
         assert receipt.outcome is REJECTED
-        assert submission_refused_for_release_debt(receipt) is True
+        assert submission_refusal_reason(receipt) is (ManagedTxRefusalReason.OTHER)
         state = (await managed.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert state.release_required is True

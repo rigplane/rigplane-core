@@ -80,6 +80,55 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Optional TS-2000 TCP facade
+
+Enable `--ts2000` on `web` or `station` for loggers such as N1MM+
+that speak Kenwood CAT over TCP. The default endpoint is `127.0.0.1:4533`;
+`--ts2000-port` changes the port and `--ingress-host` explicitly changes its
+bind address. There is no login. Binding a requested listener must succeed
+for startup to continue. `web --no-rigctld --ts2000` runs the facade without
+the Hamlib TCP listener.
+
+```bash
+rigplane --model IC-7610 --host 192.168.1.10 web --ts2000
+```
+
+`src/rigplane/rigctld/server.py: RigctldServer.start` shares one in-process
+handler, state services, command service and queue between the two listeners;
+it does not open another radio connection. The facade uses the same readiness,
+capability and write guards as rigctld. This facade is receive-only: `TX`, `RX`, `KY`
+and every command outside the allowlist below return `?;` without dispatching
+a radio command. TS-2000 connections do not trigger WSJT-X prewarming.
+
+| Command | Facade behavior |
+|---------|-----------------|
+| `FA;`, `FB;` | Read A/B frequency as 11 decimal Hz digits |
+| `FA00014025000;`, `FB00007050000;` | Set the addressed frequency; success is silent |
+| `MD;`, `MD3;` | Read/set mode in the connection's A/B view; success is silent |
+| `IF;` | Fixed 38-byte status including terminator, with frequency, mode, local A/B view and observed RX/TX status; unavailable state returns `?;` |
+| `FR0;`, `FR1;`, `FR;` | Silently select/query a connection-local view (`FR0;` or `FR1;`); never select a physical VFO |
+| `AI0;`, `AI;` | Disable reports silently / answer `AI0;`; other settings return `?;`; no unsolicited reports |
+| `AG0;` | Fixed compatibility answer `AG0000;`; no gain control |
+
+Modes are `1` LSB, `2` USB, `3` CW, `4` FM, `5` AM, `6` RTTY, `7` CW reverse
+and `9` RTTY reverse. Packet LSB/USB/RTTY reads use their base mode codes.
+Other modes return `?;`. Unrepresented IF fields are neutral: four step
+spaces, zero RIT/XIT offset and flags, channel, scan, split, tone and shift.
+IF never substitutes an assumed RX for missing observed PTT state.
+
+The unavailable-B policy is in
+`src/rigplane/rigctld/ts2000.py: Ts2000Protocol._frequency`: when Core cannot
+read B, `FB;` returns `?;`. This includes explicit B on single-receiver
+profiles. Real N1MM+ RX acceptance remains pending; check whether `?;` causes
+the logger to stall or reconnect. If so, the compatibility choice may change
+to an `FB` response carrying the `FA` value. B setters remain subject to the
+shared capability routing.
+
+Wire fields follow the [Kenwood TS-2000 manual, appendix commands](https://www.kenwood.com/usa/Support/pdf/TS-2000-Owner-Manual.PDF#page=130).
+Local FR selection and fixed AG0 are facade choices. The executable contract
+is `tests/test_ts2000_responder.py`, including trace replay, shared state,
+receive-only dispatch checks across backend profiles and connection cleanup.
+
 ---
 
 ## `RigctldServer`
@@ -177,6 +226,10 @@ RigctldConfig(
     wsjtx_data_mode: int | None = None,
     wsjtx_data_mod_input: int | None = None,
     command_rate_limit: float | None = None,
+    ts2000: bool = False,
+    ts2000_host: str = "127.0.0.1",
+    ts2000_port: int = 4533,
+    rigctld_enabled: bool = True,
 )
 ```
 
@@ -195,6 +248,10 @@ RigctldConfig(
 | `wsjtx_data_mode` | `int \| None` | `None` | Explicit DATA sub-mode for packet modes |
 | `wsjtx_data_mod_input` | `int \| None` | `None` | Optional DATAx modulation source |
 | `command_rate_limit` | `float \| None` | `None` | Max commands/second per client; `None` = unlimited |
+| `ts2000` | `bool` | `False` | Enable the receive-only TS-2000 TCP facade |
+| `ts2000_host` | `str` | `"127.0.0.1"` | TS-2000 listen address |
+| `ts2000_port` | `int` | `4533` | TS-2000 TCP port |
+| `rigctld_enabled` | `bool` | `True` | Enable the Hamlib rigctld listener; independent of `ts2000` |
 
 ---
 

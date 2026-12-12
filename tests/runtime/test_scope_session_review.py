@@ -53,6 +53,31 @@ async def sdk():
         await sim.stop()
 
 
+_WS_TERMINAL_TYPES = frozenset(
+    {
+        aiohttp.WSMsgType.CLOSE,
+        aiohttp.WSMsgType.CLOSING,
+        aiohttp.WSMsgType.CLOSED,
+        aiohttp.WSMsgType.ERROR,
+    }
+)
+
+
+async def _receive_ws(ws, timeout=5, *, detail=None):
+    """Receive one WS message, failing at once on close or error instead of
+    letting a caller loop spin synchronously on aiohttp's cached CLOSED."""
+    message = await ws.receive(timeout=timeout)
+    if message.type in _WS_TERMINAL_TYPES:
+        extra = detail() if callable(detail) else (detail or "")
+        suffix = f" ({extra})" if extra else ""
+        raise AssertionError(
+            f"WebSocket closed unexpectedly: type={message.type.name} "
+            f"data={message.data!r} extra={message.extra!r} "
+            f"close_code={ws.close_code!r}{suffix}"
+        )
+    return message
+
+
 @asynccontextmanager
 async def web(radio):
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
@@ -63,13 +88,31 @@ async def web(radio):
             response = await client.post(
                 base + "/api/v1/controller", json={"kind": "browser"}
             )
-            key = (await response.json())["controller_key"]
+            grant_doc = await response.json()
+            key = grant_doc["controller_key"]
+            heartbeat_s = grant_doc["heartbeat_ms"] / 1000
             protocols = (f"rigplane-controller-v1.{key}",)
             async with client.ws_connect(
                 base + "/api/v1/ws", protocols=protocols
             ) as control:
                 await control.send_json({"type": "subscribe", "streams": ["state"]})
-                yield server, client, base, protocols, control
+
+                async def _heartbeat() -> None:
+                    while True:
+                        await asyncio.sleep(heartbeat_s)
+                        if control.closed:
+                            return
+                        try:
+                            await control.send_json({"type": "controller_heartbeat"})
+                        except (ConnectionError, aiohttp.ClientError):
+                            return
+
+                heartbeat = asyncio.create_task(_heartbeat())
+                try:
+                    yield server, client, base, protocols, control
+                finally:
+                    heartbeat.cancel()
+                    await asyncio.gather(heartbeat, return_exceptions=True)
     finally:
         await server.stop()
 
@@ -81,7 +124,7 @@ async def grant(ws, receiver=0, fps=20):
         )
     )
     while True:
-        message = await ws.receive(timeout=5)
+        message = await _receive_ws(ws, timeout=5)
         if message.type is aiohttp.WSMsgType.TEXT:
             assert '"error"' not in message.data
             return
@@ -164,14 +207,14 @@ async def test_mixed_journey_server_grants_follow_before_refusing_pinned_view(
                         )
                     )
                     while True:
-                        message = await ws.receive(timeout=5)
+                        message = await _receive_ws(ws, timeout=5)
                         if message.type is aiohttp.WSMsgType.TEXT:
                             assert '"error"' in message.data
                             break
                     for receiver in frames:
                         previous = frames[receiver][-1].seq
                         while True:
-                            message = await ws.receive(timeout=5)
+                            message = await _receive_ws(ws, timeout=5)
                             if message.type is aiohttp.WSMsgType.BINARY:
                                 frame = decode_scope_frame_v2(message.data)
                                 if frame.receiver == receiver and frame.seq > previous:
@@ -316,7 +359,7 @@ async def test_control_ws_refuses_legacy_span_preserving_subscription(sdk):
             await ws.send_str(subscription)
             async with asyncio.timeout(5):
                 while True:
-                    message = await ws.receive()
+                    message = await _receive_ws(ws, timeout=5)
                     if message.type is aiohttp.WSMsgType.TEXT:
                         assert decode_scope_granted(message.data) == granted
                         break
@@ -418,7 +461,17 @@ async def test_invalid_deferred_setting_cannot_poison_later_work(sdk, defer, set
 
 async def test_panel_output_readbacks_allow_sdk_reenable(sdk):
     radio, sim = sdk
-    await radio.enable_scope(policy="verify")
+    try:
+        await radio.enable_scope(policy="verify")
+    except CommandError as exc:
+        # MOR-5622: the fake NAKs every 0x27 from a client that is not the owner
+        # of its open CI-V stream. Name that state when the first read is refused.
+        pytest.fail(
+            f"{exc}; fake: stream open={sim._scope_owner_open} "
+            f"owner={sim._civ_owner_addr}/{sim._civ_owner_id:#x} "
+            f"refusal hook={sim.refused_civ_commands}; "
+            f"core: this client={radio._civ_transport.my_id:#x}"
+        )
     sim._scope_10 = sim._scope_11 = 0
     assert await radio.get_scope_session_state() == (False, False)
     assert not radio.scope_session().enabled
@@ -511,6 +564,9 @@ async def windowed_sdk(request):
     sim = _ScopeWindowSimulator(
         scope_stream=True,
         dual_receiver=profile.receiver_count > 1,
+        # Single-receiver AB-scheme profiles bind VFO A with letter-form
+        # select (07 00) at connect; the fake must accept it like the radio.
+        vfo_ab=profile.receiver_count == 1 and profile.vfo_scheme == "ab",
         radio_addr=profile.civ_addr,
     )
     sim.profile = profile
@@ -552,7 +608,7 @@ def _viewport_writes(sim) -> list:
 async def _subscribe(ws, subscription):
     await ws.send_str(encode_scope_subscription(subscription))
     while True:
-        message = await ws.receive(timeout=5)
+        message = await _receive_ws(ws, timeout=5)
         if message.type is aiohttp.WSMsgType.TEXT:
             assert '"error"' not in message.data, message.data
             return decode_scope_granted(message.data)
@@ -560,14 +616,58 @@ async def _subscribe(ws, subscription):
 
 async def _frame_with(ws, view, timeout=5):
     """The next binary wire frame whose view matches ``view`` exactly."""
-    async with asyncio.timeout(timeout):
-        while True:
-            message = await ws.receive(timeout=5)
-            if message.type is not aiohttp.WSMsgType.BINARY:
-                continue
-            frame = decode_scope_frame_v2(message.data)
-            if (frame.view_start_hz, frame.view_end_hz) == view:
-                return frame
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    seen: list[tuple[float, str]] = []
+    # Track event-loop lag with a periodic timer so a timeout or close
+    # distinguishes a stalled loop from a live loop receiving other views.
+    tick_s = 0.1
+    ticks = 0
+    max_lag_s = 0.0
+    last_tick = started
+    timer: asyncio.TimerHandle | None = None
+
+    def _on_tick() -> None:
+        nonlocal ticks, max_lag_s, last_tick, timer
+        now = loop.time()
+        lag = max(0.0, (now - last_tick) - tick_s)
+        if lag > max_lag_s:
+            max_lag_s = lag
+        ticks += 1
+        last_tick = now
+        timer = loop.call_later(tick_s, _on_tick)
+
+    def _summary() -> str:
+        now = loop.time()
+        elapsed = now - started
+        worst_lag = max(max_lag_s, max(0.0, (now - last_tick) - tick_s))
+        return (
+            f"want={view} elapsed={elapsed:.3f}s ticks={ticks} "
+            f"max_loop_lag={worst_lag:.3f}s seen_count={len(seen)} "
+            f"last_seen={seen[-10:]}"
+        )
+
+    timer = loop.call_later(tick_s, _on_tick)
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                message = await _receive_ws(ws, timeout=timeout, detail=_summary)
+                rel = round(loop.time() - started, 3)
+                if message.type is not aiohttp.WSMsgType.BINARY:
+                    seen.append((rel, f"{message.type.name}:{str(message.data)[:80]}"))
+                    continue
+                frame = decode_scope_frame_v2(message.data)
+                got = (frame.view_start_hz, frame.view_end_hz)
+                seen.append((rel, f"bin:{got}"))
+                if got == view:
+                    return frame
+    except asyncio.TimeoutError as exc:
+        raise asyncio.TimeoutError(
+            f"_frame_with timed out after {timeout}s ({_summary()})"
+        ) from exc
+    finally:
+        if timer is not None:
+            timer.cancel()
 
 
 @pytest.mark.parametrize(
@@ -583,6 +683,9 @@ async def test_capture_read_failure_degrades_through_scope_ws(
     sim = _ScopeWindowSimulator(
         scope_stream=True,
         dual_receiver=profile.receiver_count > 1,
+        # Single-receiver AB-scheme profiles bind VFO A with letter-form
+        # select (07 00) at connect; the fake must accept it like the radio.
+        vfo_ab=profile.receiver_count == 1 and profile.vfo_scheme == "ab",
         radio_addr=profile.civ_addr,
         capture_civ_frames=True,
     )
@@ -633,8 +736,6 @@ async def test_capture_read_failure_degrades_through_scope_ws(
             return sim._civ_nak(from_addr, sim._radio_addr)
         return dispatch(cmd, payload, from_addr)
 
-    monkeypatch.setattr(sim, "_dispatch_civ", one_shot)
-
     read_receiver = radio._read_scope_receiver
 
     async def capture_then_mark(target):
@@ -651,11 +752,19 @@ async def test_capture_read_failure_degrades_through_scope_ws(
                 capture_done = True
             events.append(f"capture {target} end reads={failed_reads}")
 
+    # The scope session binds this reader when the server builds the scope
+    # hub during start(), so the wrapper must be installed before the
+    # server starts. The simulator fault below arms only after the server
+    # is up instead.
     monkeypatch.setattr(radio, "_read_scope_receiver", capture_then_mark)
     radio._radio_state.main.freq = radio._radio_state.sub.freq = 14_100_000
     caplog.set_level(logging.WARNING)
     try:
         async with web(radio) as (_, client, base, protocols, _):
+            # server.start() awaited the initial-state fetch and the
+            # connect-time VFO-A attempt before yielding, so arming the
+            # fault here keeps connect-time commands out of its window.
+            monkeypatch.setattr(sim, "_dispatch_civ", one_shot)
             async with client.ws_connect(
                 base + "/api/v1/scope", protocols=protocols
             ) as ws:
@@ -679,7 +788,13 @@ async def test_capture_read_failure_degrades_through_scope_ws(
                 half = profile.scope_span_presets_hz[3] if refuse_span_write else 50_000
                 view = (14_100_000 - half, 14_100_000 + half)
                 if initial.coverage is not None:
-                    assert (initial.coverage.start_hz, initial.coverage.end_hz) == view
+                    assert (
+                        initial.coverage.start_hz,
+                        initial.coverage.end_hz,
+                    ) == view, (
+                        f"grant={initial.coverage} failed_reads={failed_reads} "
+                        f"capture_done={capture_done} events={events}"
+                    )
                 first = await _frame_with(ws, view)
                 second = await _frame_with(ws, view)
                 assert first.pixels and second.pixels and second.seq > first.seq
@@ -1641,7 +1756,7 @@ async def test_native_width_regrant_carries_native_coverage(windowed_sdk):
             native_width = None
             async with asyncio.timeout(5):
                 while native_width is None:
-                    message = await ws.receive(timeout=5)
+                    message = await _receive_ws(ws, timeout=5)
                     if message.type is aiohttp.WSMsgType.TEXT:
                         granted.append(decode_scope_granted(message.data))
                     elif message.type is aiohttp.WSMsgType.BINARY:
@@ -1824,7 +1939,7 @@ async def _grants(ws, until, timeout=10):
     grants = []
     async with asyncio.timeout(timeout):
         while True:
-            message = await ws.receive(timeout=5)
+            message = await _receive_ws(ws, timeout=5)
             if message.type is not aiohttp.WSMsgType.TEXT:
                 continue
             assert '"error"' not in message.data, message.data
@@ -1869,7 +1984,7 @@ async def _texts_until_frames(ws, view, count, timeout=10):
     documents = []
     async with asyncio.timeout(timeout):
         while count:
-            message = await ws.receive(timeout=5)
+            message = await _receive_ws(ws, timeout=5)
             if message.type is aiohttp.WSMsgType.TEXT:
                 documents.append(json.loads(message.data))
             elif message.type is aiohttp.WSMsgType.BINARY:
@@ -2167,7 +2282,7 @@ async def test_request_seq_buffered_delivery_never_reverses_a_settled_grant(
             seen = []
             async with asyncio.timeout(10):
                 while True:
-                    message = await ws.receive(timeout=5)
+                    message = await _receive_ws(ws, timeout=5)
                     if message.type is aiohttp.WSMsgType.TEXT:
                         seen.append(json.loads(message.data))
                     elif message.type is aiohttp.WSMsgType.BINARY:
@@ -2361,3 +2476,46 @@ async def test_request_seq_settled_request_on_another_target_leaves_this_one_pen
                 ws, lambda g: g.receiver == 0 and g.request_state == "settled"
             )
             assert len(_span_sets(sim)) == 1
+
+
+class _ClosedWs:
+    """A receiver that is already closed: like aiohttp, every read returns the
+    cached CLOSED message at once, without suspending."""
+
+    close_code = 1006
+
+    async def receive(self, timeout=None):
+        return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
+
+
+@pytest.mark.timeout(10)
+async def test_frame_with_fails_promptly_when_the_socket_is_closed():
+    """MOR-5619: on a closed socket _frame_with must raise at once; looping on
+    the cached CLOSED message never yields to the loop, so neither 5 s bound
+    could fire and only pytest-timeout ended the run."""
+    with pytest.raises(AssertionError, match="closed"):
+        await _frame_with(_ClosedWs(), (1, 2), timeout=2)
+
+
+async def test_web_fixture_heartbeats_its_controller_session(windowed_sdk, monkeypatch):
+    """MOR-5619: web() takes a browser controller session and must keep sending
+    the heartbeat the server asks for, so a slow run does not lose the session
+    to ControllerAuthority.TTL_MS and have /api/v1/scope closed mid-test."""
+    from rigplane.runtime.controller_authority import ControllerAuthority
+
+    monkeypatch.setattr(ControllerAuthority, "HEARTBEAT_MS", 50)
+    radio, _ = windowed_sdk
+    beats: list[object] = []
+    orig_heartbeat = ControllerAuthority.heartbeat
+
+    def counting_heartbeat(self, ticket):
+        beats.append(ticket)
+        return orig_heartbeat(self, ticket)
+
+    monkeypatch.setattr(ControllerAuthority, "heartbeat", counting_heartbeat)
+    async with web(radio):
+        await await_until(
+            lambda: len(beats) >= 2,
+            description="the fixture's controller heartbeats reached the server",
+        )
+        assert len(beats) >= 2

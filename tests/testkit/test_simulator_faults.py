@@ -7,8 +7,10 @@ events are observed on the wire, exactly as a real client would see them.
 """
 
 import asyncio
+import contextlib
 import struct
 import time
+from collections.abc import Iterator
 
 import pytest
 
@@ -574,6 +576,32 @@ async def test_civ_delay_leaves_control_traffic_untouched(server, client):
     assert time.monotonic() - started < 0.15
 
 
+@contextlib.contextmanager
+def _record_civ_sends(server: MockIcomRadio) -> Iterator[list[bytes]]:
+    """Record CI-V datagrams in the exact order the simulator emits them.
+
+    UDP keeps no order and a loaded WSL2 test host can reorder a tight
+    back-to-back loopback burst after ``sendto`` (see ``test_simulator_rx_wav``).
+    Observing at ``_civ_proto.send`` pins the simulator's own timer and emission
+    order without conflating it with OS loopback delivery, while the test still
+    drains and checks every reply over the real socket.
+    """
+    proto = server._civ_proto
+    assert proto is not None
+    real_send = proto.send
+    sent: list[bytes] = []
+
+    def recording_send(data: bytes, addr: tuple[str, int]) -> None:
+        sent.append(data)
+        real_send(data, addr)
+
+    proto.send = recording_send  # type: ignore[method-assign]
+    try:
+        yield sent
+    finally:
+        proto.send = real_send  # type: ignore[method-assign]
+
+
 async def test_delayed_burst_schedules_one_timer_per_packet(server, client):
     """Bounded scheduled work: jittered delay orders but never multiplies.
 
@@ -597,15 +625,17 @@ async def test_delayed_burst_schedules_one_timer_per_packet(server, client):
     count = 30
     loop.call_at = counting_call_at  # type: ignore[method-assign]
     try:
-        for seq in range(1, count + 1):
-            client.send(_freq_get(seq=seq), server.civ_port)
-        replies = [await client.recv(timeout=5.0) for _ in range(count)]
+        with _record_civ_sends(server) as sent:
+            for seq in range(1, count + 1):
+                client.send(_freq_get(seq=seq), server.civ_port)
+            replies = [await client.recv(timeout=5.0) for _ in range(count)]
     finally:
         loop.call_at = real_call_at  # type: ignore[method-assign]
     assert all(_is_freq_reply(reply) for reply in replies)
-    assert [struct.unpack_from("<H", reply, 0x06)[0] for reply in replies] == list(
+    assert [struct.unpack_from("<H", pkt, 0x06)[0] for pkt in sent] == list(
         range(1, count + 1)
     ), "jitter delays but never reorders"
+    assert sorted(replies, key=lambda r: struct.unpack_from("<H", r, 0x06)[0]) == sent
     assert scheduled == count, f"one timer per delayed packet, got {scheduled}"
     assert rule.held == 0
     await client.expect_silence(0.3)
@@ -621,7 +651,7 @@ async def test_preserve_order_survives_a_stall_between_decision_and_timer(
     On a loaded host the loop thread can be descheduled for longer than that
     between the plan reading the clock and the timer being armed. If the
     timer is armed with a *relative* delay, that pause shifts the packet's
-    real fire time past its successor's and the burst arrives shuffled
+    real fire time past its successor's and the burst leaves shuffled
     (seen on CI as ...14,16,15,17...). Simulate the pause on every other
     packet: the due times the plan chose must be the times the loop uses.
     """
@@ -644,9 +674,11 @@ async def test_preserve_order_survives_a_stall_between_decision_and_timer(
 
     plan.decide = decide_then_stall  # type: ignore[method-assign]
     count = 30
-    for seq in range(1, count + 1):
-        client.send(_freq_get(seq=seq), server.civ_port)
-    replies = [await client.recv(timeout=5.0) for _ in range(count)]
-    assert [struct.unpack_from("<H", reply, 0x06)[0] for reply in replies] == list(
+    with _record_civ_sends(server) as sent:
+        for seq in range(1, count + 1):
+            client.send(_freq_get(seq=seq), server.civ_port)
+        replies = [await client.recv(timeout=5.0) for _ in range(count)]
+    assert [struct.unpack_from("<H", pkt, 0x06)[0] for pkt in sent] == list(
         range(1, count + 1)
     ), "a stall after the decision clock-read must not reorder the burst"
+    assert sorted(replies, key=lambda r: struct.unpack_from("<H", r, 0x06)[0]) == sent

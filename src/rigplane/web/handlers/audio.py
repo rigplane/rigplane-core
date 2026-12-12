@@ -66,6 +66,8 @@ from ..transport import Connection  # noqa: TID251
 from ...ws import WS_OP_BINARY, WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from ...audio.session import TxLease
     from ...dsp.pipeline import DSPPipeline
     from ...radio_protocol import Radio
@@ -77,9 +79,16 @@ from ...capabilities import CAP_MOD_INPUT_ROUTING, CAP_TX
 __all__ = [
     "AudioBroadcaster",
     "AudioHandler",
+    "AudioRxFormat",
     "AudioTxFormat",
+    "ListeningPipeline",
+    "ListeningPipelineFactory",
+    "RxNoiseSuppressionRequest",
+    "RxNoiseSuppressionStatus",
     "RxPcmTapSource",
     "audio_tx_format_message",
+    "parse_rx_noise_suppression_request",
+    "rx_noise_suppression_status",
 ]
 
 logger = logging.getLogger(__name__)
@@ -164,6 +173,68 @@ def audio_tx_format_message(opus_decode: bool, sample_rate: int) -> AudioTxForma
         opus_decode=opus_decode,
         sample_rate=sample_rate,
     )
+
+
+# The closed set of ``rx_noise_suppression`` error values on the wire:
+# ``unavailable`` when no listening-pipeline provider is configured,
+# ``provider_error`` when the provider failed to build/reset a channel set.
+RxNoiseSuppressionError = Literal["unavailable", "provider_error"]
+
+
+class RxNoiseSuppressionRequest(TypedDict):
+    """The listening opt-in parsed from ``audio_start`` / ``audio_config``.
+
+    The wire extension is one optional boolean; parsing resolves the
+    absent key to ``False`` and rejects any non-boolean value (the
+    handler answers that with the ``invalid_type`` error)."""
+
+    rx_noise_suppression: bool
+
+
+class RxNoiseSuppressionStatus(TypedDict):
+    """The ``rx_noise_suppression`` acknowledgement nested in ``audio_format``.
+
+    ``supported`` reports whether a listening-pipeline provider is
+    configured; ``applied`` whether this client's RX stream currently owns
+    live pipelines; ``error`` is the closed set
+    :data:`RxNoiseSuppressionError` or ``None``."""
+
+    supported: bool
+    applied: bool
+    error: RxNoiseSuppressionError | None
+
+
+class AudioRxFormat(TypedDict):
+    """The ``audio_format`` ack payload (MOR-584 + listening opt-in) as ONE
+    typed producer output — the RX twin of :class:`AudioTxFormat`."""
+
+    codec: Literal["opus", "pcm16"]
+    sample_rate: int
+    channels: int
+    frame_ms: int
+    rx_noise_suppression: RxNoiseSuppressionStatus
+
+
+def parse_rx_noise_suppression_request(
+    msg: dict[str, Any],
+) -> RxNoiseSuppressionRequest | None:
+    """Parse the opt-in extension of an ``audio_start``/``audio_config`` message.
+
+    Returns ``None`` when the field is present but not a boolean — the
+    handler answers that with the ``invalid_type`` error. The absent key
+    resolves to ``False``: the feature is opt-in per client.
+    """
+    value = msg.get("rx_noise_suppression", False)
+    if not isinstance(value, bool):
+        return None
+    return RxNoiseSuppressionRequest(rx_noise_suppression=value)
+
+
+def rx_noise_suppression_status(
+    *, supported: bool, applied: bool, error: RxNoiseSuppressionError | None
+) -> RxNoiseSuppressionStatus:
+    """Build the ``rx_noise_suppression`` acknowledgement object."""
+    return RxNoiseSuppressionStatus(supported=supported, applied=applied, error=error)
 
 
 def audio_candidate_record(candidate: AudioCandidate) -> AudioDeviceCandidateRecord:
@@ -504,6 +575,24 @@ class _AudioBus(Protocol):
     def subscribe(self, name: str = "") -> _AudioSubscription: ...
 
 
+class ListeningPipeline(Protocol):
+    def process(self, samples: np.ndarray, sample_rate: int) -> np.ndarray: ...
+
+    def reset(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+ListeningPipelineFactory = Callable[[], ListeningPipeline]
+
+
+@dataclass
+class _ClientListeningState:
+    requested: bool = False
+    pipelines: list[ListeningPipeline] = field(default_factory=list)
+    error: RxNoiseSuppressionError | None = None
+
+
 class AudioBroadcaster:
     """Single-instance RX audio broadcaster shared by all AudioHandler clients.
 
@@ -522,6 +611,7 @@ class AudioBroadcaster:
         on_client_count_change: Callable[[], None] | None = None,
         on_rx_start_status_change: Callable[[], None] | None = None,
         adaptive_egress: bool = False,
+        listening_pipeline_factory: ListeningPipelineFactory | None = None,
     ) -> None:
         self.HIGH_WATERMARK = get_audio_broadcaster_high_watermark()
         self._radio = radio
@@ -535,6 +625,8 @@ class AudioBroadcaster:
         self._clients: dict[int, asyncio.Queue[bytes]] = {}
         self._client_ws: dict[int, Connection] = {}
         self._client_rx_codec: dict[int, int] = {}
+        self._listening_pipeline_factory = listening_pipeline_factory
+        self._client_listening: dict[int, _ClientListeningState] = {}
         # Stable per-browser identity supplied by the client on audio_start
         # (MOR-924 reconnect coalescing). When a browser's audio WS drops on
         # a soft_reconnect / audio re-arm and the client reconnects, the new
@@ -637,6 +729,7 @@ class AudioBroadcaster:
         preferred_rx_codec: int | None = None,
         identity: str | None = None,
         retry_start: bool = False,
+        rx_noise_suppression: bool = False,
     ) -> asyncio.Queue[bytes]:
         """Register a new WebSocket client and start relaying if first.
 
@@ -680,6 +773,7 @@ class AudioBroadcaster:
                     if old_ws is not None:
                         stale_ws.append(old_ws)
             self._clients[client_id] = queue
+            self._client_listening[client_id] = _ClientListeningState()
             if ws is not None:
                 self._client_ws[client_id] = ws
             if identity is not None:
@@ -715,6 +809,7 @@ class AudioBroadcaster:
                         await self._notify_relay_start_failure(
                             AudioLibraryMissingError(), client=ws
                         )
+            self.configure_client_listening(queue, rx_noise_suppression)
         # Close any superseded sockets OUTSIDE the lock — the close awaits a
         # drain and must never block subscribe under the broadcaster lock.
         for old_ws in stale_ws:
@@ -754,6 +849,9 @@ class AudioBroadcaster:
         self._clients.pop(client_id, None)
         self._client_identity.pop(client_id, None)
         self._client_rx_codec.pop(client_id, None)
+        listening = self._client_listening.pop(client_id, None)
+        if listening is not None:
+            self._close_listening_pipelines(listening)
         self._client_opus_transcoders.pop(client_id, None)
         self._client_opus_pcm_buffers.pop(client_id, None)
         self._client_link_quality.pop(client_id, None)
@@ -1140,6 +1238,10 @@ class AudioBroadcaster:
         # Format may have changed — drop partial reframing buffers so no
         # stale PCM concatenates across a codec/format switch (MOR-596).
         self._client_opus_pcm_buffers.clear()
+        for client_id, listening in self._client_listening.items():
+            self._configure_listening(listening, listening.requested)
+            if listening.requested:
+                self._send_format_ack(client_id)
         # Re-check DSP-on-Opus after the codec may have just flipped.
         # Issue #762.
         self._maybe_warn_dsp_opus_gate()
@@ -1193,7 +1295,7 @@ class AudioBroadcaster:
             return adaptive.codec
         return self._client_rx_codec.get(client_id, self._web_codec)
 
-    def negotiated_rx_format(self, queue: asyncio.Queue[bytes]) -> dict[str, Any]:
+    def negotiated_rx_format(self, queue: asyncio.Queue[bytes]) -> AudioRxFormat:
         """Describe the egress format a subscribed client will receive.
 
         Backs the ``audio_format`` ack sent after ``audio_start``
@@ -1202,12 +1304,62 @@ class AudioBroadcaster:
         payloads (#765).
         """
         codec = self._client_egress_codec(id(queue))
-        return {
-            "codec": "opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
-            "sample_rate": self._sample_rate,
-            "channels": self._channels,
-            "frame_ms": 20,
-        }
+        listening = self._client_listening.get(id(queue))
+        supported = self._listening_pipeline_factory is not None
+        return AudioRxFormat(
+            codec="opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
+            sample_rate=self._sample_rate,
+            channels=self._channels,
+            frame_ms=20,
+            rx_noise_suppression=rx_noise_suppression_status(
+                supported=supported,
+                applied=bool(listening and listening.pipelines),
+                error=(
+                    "unavailable"
+                    if not supported
+                    else listening.error
+                    if listening
+                    else None
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _close_listening_pipelines(state: _ClientListeningState) -> None:
+        pipelines, state.pipelines = state.pipelines, []
+        for pipeline in pipelines:
+            try:
+                pipeline.close()
+            except Exception:
+                logger.debug("audio: listening pipeline close failed", exc_info=True)
+
+    def _configure_listening(
+        self, state: _ClientListeningState, requested: bool
+    ) -> None:
+        self._close_listening_pipelines(state)
+        state.requested = requested
+        state.error = None
+        factory = self._listening_pipeline_factory
+        if not requested or factory is None:
+            return
+        try:
+            for _ in range(self._channels):
+                pipeline = factory()
+                state.pipelines.append(pipeline)
+                pipeline.reset()
+        except Exception:
+            self._close_listening_pipelines(state)
+            state.error = "provider_error"
+
+    def configure_client_listening(
+        self, queue: asyncio.Queue[bytes], requested: bool
+    ) -> None:
+        state = self._client_listening.get(id(queue))
+        if state is not None and (
+            state.requested != requested or state.error is not None
+        ):
+            self._configure_listening(state, requested)
+            self._client_opus_pcm_buffers.pop(id(queue), None)
 
     def record_client_stats(
         self,
@@ -1409,10 +1561,10 @@ class AudioBroadcaster:
             "opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
             client_id,
         )
-        self._send_adaptive_format_ack(client_id)
+        self._send_format_ack(client_id)
 
-    def _send_adaptive_format_ack(self, client_id: int) -> None:
-        """Send a fresh ``audio_format`` ack after an adaptive switch.
+    def _send_format_ack(self, client_id: int) -> None:
+        """Send a fresh ``audio_format`` ack.
 
         Advisory and fire-and-forget, like the ``audio_start`` ack
         (MOR-584): the browser decodes from the per-frame header codec
@@ -1434,7 +1586,7 @@ class AudioBroadcaster:
                 await ws.send_text(payload)
             except Exception:
                 logger.debug(
-                    "audio-broadcaster: adaptive audio_format ack failed",
+                    "audio-broadcaster: audio_format ack failed",
                     exc_info=True,
                 )
 
@@ -2095,9 +2247,14 @@ class AudioHandler:
 
         if msg_type == "audio_start":
             if direction == "rx":
+                suppression = parse_rx_noise_suppression_request(msg)
+                if suppression is None:
+                    await self._send_rx_noise_suppression_type_error()
+                    return
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
                     identity=_parse_client_identity(msg),
+                    rx_noise_suppression=suppression["rx_noise_suppression"],
                 )
             elif direction == "tx":
                 if self._controller is not None and self._controller_ticket is not None:
@@ -2181,9 +2338,36 @@ class AudioHandler:
             elif direction == "tx":
                 await self._stop_tx(reason="client request", force=True)
         elif msg_type == "audio_config":
+            suppression = parse_rx_noise_suppression_request(msg)
+            if suppression is None:
+                await self._send_rx_noise_suppression_type_error()
+                return
+            if self._rx_active and self._broadcaster is not None:
+                self._broadcaster.configure_client_listening(
+                    self._frame_queue, suppression["rx_noise_suppression"]
+                )
+                await self._send_json(
+                    {
+                        "type": "audio_format",
+                        **self._broadcaster.negotiated_rx_format(self._frame_queue),
+                    }
+                )
+            if "focus" not in msg and "split_stereo" not in msg:
+                return
             await self._handle_audio_config(msg)
         elif msg_type == "audio_stats":
             self._handle_audio_stats(msg)
+
+    async def _send_rx_noise_suppression_type_error(self) -> None:
+        """Reject a non-boolean ``rx_noise_suppression`` request field."""
+        await self._send_json(
+            {
+                "type": "error",
+                "code": "invalid_type",
+                "field": "rx_noise_suppression",
+                "message": "rx_noise_suppression must be a boolean",
+            }
+        )
 
     def _handle_audio_stats(self, msg: dict[str, Any]) -> None:
         """Record the client's periodic link-quality report (MOR-585).
@@ -2662,6 +2846,7 @@ class AudioHandler:
         *,
         preferred_rx_codec: int | None = None,
         identity: str | None = None,
+        rx_noise_suppression: bool = False,
     ) -> None:
         """Subscribe to audio broadcaster for RX frames (idempotent re-arm).
 
@@ -2683,6 +2868,7 @@ class AudioHandler:
             preferred_rx_codec=preferred_rx_codec,
             identity=identity,
             retry_start=True,
+            rx_noise_suppression=rx_noise_suppression,
         )
         if old_queue is not None:
             await self._broadcaster.unsubscribe(old_queue)
