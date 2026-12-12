@@ -518,7 +518,8 @@ class TxSafetySupervisor:
                 # A crossing ON holds a successful read unconfirmed. On a failed
                 # read, only an ON observed after the OFF write holds the release.
                 self._schedule_retry(
-                    error or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
+                    error
+                    or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
                 )
                 return self._result(TxOutcome.APPLIED)
         if not succeeded:
