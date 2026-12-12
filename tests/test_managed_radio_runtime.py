@@ -795,14 +795,18 @@ async def test_fresh_read_that_swallows_cancellation_still_retires(
             try:
                 await self.read_release.wait()
             except asyncio.CancelledError:
-                observer(ProviderPttObservation(RadioTx.OFF, provider_generation, 2, 10.0))
+                observer(
+                    ProviderPttObservation(RadioTx.OFF, provider_generation, 2, 10.0)
+                )
 
     provider = SwallowingRead()
     provider.read_release.clear()
     rt = runtime(lifecycle=provider)
     await rt.replace_provider(ready=True)
     read = asyncio.create_task(rt.request_fresh_ptt())
-    await await_until(lambda: provider.read_started.is_set(), description="fresh read to start")
+    await await_until(
+        lambda: provider.read_started.is_set(), description="fresh read to start"
+    )
 
     read.cancel()
     with pytest.raises(asyncio.CancelledError):

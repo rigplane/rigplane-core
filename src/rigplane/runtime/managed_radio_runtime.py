@@ -375,7 +375,11 @@ class ManagedRadioRuntime:
                     if cancelled:
                         raise asyncio.CancelledError
                     return self._not_ready()
-                if not cancelled and error is None and self._observation_version != version:
+                if (
+                    not cancelled
+                    and error is None
+                    and self._observation_version != version
+                ):
                     return TxTransition(TxOutcome.APPLIED, self.tx_snapshot)
                 if not retire_on_failure and not (cancelled and self._shutdown_pending):
                     if cancelled:
