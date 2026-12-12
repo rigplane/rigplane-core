@@ -366,6 +366,10 @@ class ManagedRadioRuntime:
                 error = exc
             async with self._lifecycle_lock:
                 if self._shutdown_pending:
+                    # A stop that lands during the read must still stop the
+                    # caller (MOR-5647): never turn it into NOT_READY.
+                    if isinstance(error, asyncio.CancelledError):
+                        raise error
                     return self._not_ready()
                 if not self._host_is_current(generation):
                     return self._not_ready()

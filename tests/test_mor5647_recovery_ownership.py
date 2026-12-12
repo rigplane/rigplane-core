@@ -26,9 +26,11 @@ from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
 from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock
+from rigplane import transport as transport_module
 from _helpers import wrap_civ_in_udp
 from test_icom7610_serial_radio import _elapse_until
 from test_radio import MockTransport
+from test_radio_connect import ConnectMockTransport, _FakeSocket, _build_login_response
 
 pytestmark = pytest.mark.timeout(30)
 
@@ -214,4 +216,68 @@ async def test_full_connect_sends_owed_off_before_a_stuck_initial_fetch(
         cleanup = await composition.authority.submit_force_off()
         await cleanup.wait_settlement()
         await composition.authority.close()
+        radio._conn_state = RadioConnectionState.DISCONNECTED
+
+
+async def test_full_connect_replaces_the_retired_pump(
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = CoreRadio("test.invalid", model="IC-705", auto_reconnect=False)
+    runtime = radio._civ_runtime
+    radio._civ_transport = MockTransport()
+    runtime.start_pump()
+    await virtual_clock.elapse(0)
+    retired = radio._civ_rx_task
+    assert retired is not None and not retired.done()
+    radio._ctrl_transport = ConnectMockTransport()
+    replacement = ConnectMockTransport()
+    phase = radio._control_phase
+    sockets = [_FakeSocket(("127.0.0.1", port)) for port in (50002, 50003)]
+    allocated = iter(sockets)
+    monkeypatch.setattr(
+        _control_phase,
+        "_socket",
+        SimpleNamespace(AF_INET=2, SOCK_DGRAM=2, socket=lambda *_: next(allocated)),
+    )
+    monkeypatch.setattr(phase, "_resolve_local_bind_host", lambda: "127.0.0.1")
+    monkeypatch.setattr(
+        phase, "_wait_for_packet", AsyncMock(return_value=_build_login_response())
+    )
+    monkeypatch.setattr(phase, "_receive_guid", AsyncMock(return_value=None))
+    monkeypatch.setattr(phase, "_receive_civ_port", AsyncMock(return_value=50002))
+    for name in (
+        "_send_token_ack",
+        "_send_conninfo",
+        "_send_open_close",
+        "_flush_queue",
+    ):
+        monkeypatch.setattr(phase, name, AsyncMock())
+    monkeypatch.setattr(phase, "_start_token_renewal", lambda: None)
+    monkeypatch.setattr(
+        radio, "probe_connection_identity", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(runtime, "start_worker", lambda: None)
+    monkeypatch.setattr(runtime, "start_data_watchdog", lambda: None)
+    monkeypatch.setattr(transport_module, "IcomCivTransport", lambda: replacement)
+    task = asyncio.create_task(phase._connect_once())
+    try:
+        await _elapse_until(
+            virtual_clock,
+            task.done,
+            total=2.0,
+            step=0.05,
+            description="full connect",
+        )
+        await task
+        assert retired.done()
+        assert radio._civ_rx_task is not retired
+        assert runtime._active_rx_source_generation == radio._civ_epoch
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runtime.stop_pump()
+        for sock in sockets:
+            sock.close()
+        radio._civ_transport = None
         radio._conn_state = RadioConnectionState.DISCONNECTED

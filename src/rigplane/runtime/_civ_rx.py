@@ -1110,6 +1110,21 @@ class CivRuntime:
         if retired_live_transport:
             self._host._civ_resume_seq = token.transport.send_seq
 
+    def retire_pump(self) -> None:
+        """Cancel the receive pump without waiting for it.
+
+        A full connect starts a new pump on the transport it just built. A pump
+        of the previous generation must not stay alive next to it: it re-reads
+        ``_civ_transport`` on every turn and would take the new session's
+        replies. Waiting for it (``stop_pump``) would swallow an external stop
+        that lands during the wait, so this only cancels it and drops the
+        reference; its own cleanup only clears its own generation (MOR-5647).
+        """
+        task = self._host._civ_rx_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._host._civ_rx_task = None
+
     async def stop_pump(self) -> None:
         """Stop CI-V receive pump and fail pending request futures."""
         self._host._civ_request_tracker.fail_all(
