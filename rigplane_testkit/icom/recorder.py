@@ -191,6 +191,7 @@ class _Channel:
         self.upstream_addr: tuple[str, int] | None = None
         self.client_addr: tuple[str, int] | None = None
         self.dropped = 0  # packets arrived before the upstream was known
+        self.foreign_dropped = 0  # upstream datagrams dropped by strict source check
         self.send_errors = 0  # upstream sends that raised (error_received)
 
     @property
@@ -292,6 +293,18 @@ class _UpstreamProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         ch = self._channel
+        if (
+            ch.recorder._strict_upstream_source
+            and (addr[0], addr[1]) != ch.upstream_addr
+        ):
+            ch.foreign_dropped += 1
+            logger.debug(
+                "%s: ignoring upstream datagram from unexpected peer %s (expected %s)",
+                ch.name,
+                addr,
+                ch.upstream_addr,
+            )
+            return
         # Record exactly what the radio sent, then rewrite if needed.
         ch.recorder._record("r2c", ch.name, data)
         out = ch.recorder._rewrite_outbound(ch.name, data)
@@ -331,6 +344,11 @@ class IcomSessionRecorder:
             ``listen_host``: a loopback listener bind cannot source packets
             to a radio on another host, and every send would fail with
             ``OSError``.
+        strict_upstream_source: When ``True``, accept an upstream datagram
+            only when its source ``(ip, port)`` equals the channel's
+            ``upstream_addr`` (exact match, no DNS lookup), counting others
+            in ``foreign_dropped`` without recording or forwarding them.
+            Defaults to ``False`` for real-radio captures.
     """
 
     def __init__(
@@ -343,6 +361,7 @@ class IcomSessionRecorder:
         listen_port: int = 0,
         upstream_port: int = 0,
         upstream_host: str = "0.0.0.0",
+        strict_upstream_source: bool = False,
     ) -> None:
         self._radio_host = radio_host
         self._radio_port = radio_port
@@ -351,6 +370,7 @@ class IcomSessionRecorder:
         self._listen_port = listen_port
         self._upstream_port = upstream_port
         self._upstream_host = upstream_host
+        self._strict_upstream_source = strict_upstream_source
         self._channels = {
             name: _Channel(self, name) for name in ("control", "civ", "audio")
         }
