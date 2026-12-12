@@ -87,6 +87,10 @@ class XieguUdpIqSource:
         with self._lock:
             self._start_allowed_until = deadline_s
 
+    @property
+    def resolved_spec(self) -> UdpIqSourceSpec:
+        return self._spec
+
     def open(self) -> None:
         with self._lock:
             if self._is_open:

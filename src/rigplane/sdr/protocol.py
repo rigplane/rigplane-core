@@ -11,7 +11,7 @@ from typing import Callable, Protocol, runtime_checkable
 
 from rigplane.scope import ScopeFrame
 
-from .types import IqBlock, IqFailureReason, IqRetune, IqSourceFacts
+from .types import IqBlock, IqFailureReason, IqRetune, IqSourceFacts, IqSourceSpec
 
 __all__ = ["IqSource", "IqScopeSink"]
 
@@ -83,6 +83,16 @@ class IqSource(Protocol):
         The callback is invoked on the source's reader thread; it must
         not block.
         """
+        ...
+
+
+@runtime_checkable
+class IqResolvedSource(Protocol):
+    """Optional acquisition readback, implemented by Soapy, UDP and the fake."""
+
+    @property
+    def resolved_spec(self) -> IqSourceSpec | None:
+        """Exact selector pinned by acquisition, or None when not established."""
         ...
 
 

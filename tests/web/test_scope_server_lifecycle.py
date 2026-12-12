@@ -27,7 +27,7 @@ from rigplane.sdr.descriptors import (
 )
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.runtime import parse_iq_source_spec
-from rigplane.sdr.types import SdrConfig, UdpIqSourceSpec
+from rigplane.sdr.types import SdrConfig, SoapySourceSpec, UdpIqSourceSpec
 from rigplane.sdr.xiegu_udp_source import XieguUdpIqSource
 from rigplane.testing.timing import await_until
 from rigplane.web import server as web_server
@@ -60,7 +60,9 @@ async def test_iq_device_switch_recovers_occupied_port_with_existing_subscriptio
     assert isinstance(initial, UdpIqSourceSpec)
     initial = replace(initial, receive_port=0)
     before = FakeIqSource(
-        center_freq_hz=14_100_000, sample_rate_hz=initial.sample_rate_hz
+        center_freq_hz=14_100_000,
+        sample_rate_hz=initial.sample_rate_hz,
+        resolved_spec=initial,
     )
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
         occupied.bind(("0.0.0.0", 0))
@@ -130,7 +132,7 @@ async def test_iq_device_switch_recovers_occupied_port_with_existing_subscriptio
                 status = SdrStatusPublic.model_validate(
                     server.build_public_state()["sdr"]
                 )
-                assert status.deviceId == a["id"]
+                assert status.deviceId == frame_a.device_id == a["id"]
                 assert status.deviceFrameSeq is not None
                 assert status.deviceFrameSeq <= frame_a.seq
                 async with second.post(url, json={"id": b["id"]}) as response:
@@ -173,6 +175,7 @@ async def test_iq_device_switch_recovers_occupied_port_with_existing_subscriptio
                     server.build_public_state()["sdr"]
                 )
                 assert (status.deviceId, status.state) == (b["id"], "streaming")
+                assert frame.device_id == status.deviceId != frame_a.device_id
                 assert status.deviceFrameSeq is not None
                 assert frame_a.seq < status.deviceFrameSeq <= frame.seq
         finally:
@@ -226,17 +229,19 @@ async def test_iq_inventory_preserves_provider_outcome(
 
 
 @pytest.mark.parametrize(
-    ("scenario", "args"),
+    ("scenario", "args", "identified"),
     [
-        ("found", "driver=remote,remote=127.0.0.1"),
-        ("found", "remote=127.0.0.1:55132,driver=remote,serial=A"),
-        ("empty", "driver=remote,remote=127.0.0.1"),
-        ("refused", "driver=remote,remote=127.0.0.1"),
+        ("found", "driver=remote,remote=127.0.0.1", False),
+        ("found", "driver=remote,remote=127.0.0.1", True),
+        ("found", "remote=127.0.0.1:55132,driver=remote,serial=A", True),
+        ("empty", "driver=remote,remote=127.0.0.1", False),
+        ("refused", "driver=remote,remote=127.0.0.1", False),
     ],
 )
 async def test_iq_inventory_probes_the_configured_soapy_remote(
-    monkeypatch, tmp_path, caplog, scenario, args
+    monkeypatch, tmp_path, caplog, scenario, args, identified
 ):
+    monkeypatch.setenv("SOAPY_SDR_LOG_LEVEL", "INFO")
     (tmp_path / "SoapySDR.py").write_text(
         r"""
 import os
@@ -262,8 +267,8 @@ class Device:
         scenario = os.environ["TEST_SOAPY_REMOTE_SCENARIO"]
         assert args["driver"] == "remote"
         assert args["remote"] in ("127.0.0.1", "127.0.0.1:55132")
-        if scenario == "refused":
-            os.write(2, b"[ERROR] SoapyRemote::findRemote(tcp://127.0.0.1:55132) "
+        if scenario == "refused" and os.environ.get("SOAPY_SDR_LOG_LEVEL") == "DEBUG":
+            os.write(2, b"[DEBUG] SoapyRemote::findRemote(tcp://127.0.0.1:55132) "
                         b"-- connect failed: Connection refused\n")
         if scenario != "found":
             return []
@@ -280,7 +285,22 @@ class Device:
         "PYTHONPATH", str(tmp_path) + (os.pathsep + pythonpath if pythonpath else "")
     )
     monkeypatch.setenv("TEST_SOAPY_REMOTE_SCENARIO", scenario)
-    provider = FakeIqSource(center_freq_hz=14_100_000, sample_rate_hz=48_000)
+    resolved = (
+        SoapySourceSpec(
+            SdrConfig(
+                "driver=remote,remote=tcp://127.0.0.1:55132,serial=A,mode=ST,"
+                "label=RSPduo (A),remote:driver=sdrplay",
+                sample_rate_hz=48_000,
+            )
+        )
+        if identified
+        else None
+    )
+    provider = FakeIqSource(
+        center_freq_hz=14_100_000,
+        sample_rate_hz=48_000,
+        resolved_spec=resolved,
+    )
     server = WebServer(
         None,
         WebConfig(
@@ -310,8 +330,9 @@ class Device:
             assert inventory["providers"]["soapy"]["state"] == "empty"
             assert inventory["message"] is None
         else:
-            first = inventory["devices"][0]
-            assert first["label"] == "Remote SDRplay RSPduo (A)"
+            assert inventory["devices"][0]["label"] == "Remote SDRplay RSPduo (A)"
+            # Inventory cannot identify which device an unresolved provider opened.
+            assert server._iq_device is None
             _seed_audio_facts(server, frequency=14_100_000)
             lease = await server.scope_hub.subscribe(
                 Subscription("iq_fft", None, View(14_090_000, 14_110_000), 100, 20)
@@ -324,7 +345,20 @@ class Device:
                 status = SdrStatusPublic.model_validate(
                     server.build_public_state()["sdr"]
                 )
-                assert frame.pixels and status.deviceId == first["id"]
+                assert frame.pixels and frame.device_id is not None
+                assert status.deviceId == (frame.device_id if identified else None)
+                async with aiohttp.ClientSession() as refreshed_client:
+                    async with refreshed_client.get(
+                        f"http://{host}:{port}{IQ_DEVICES_PATH}"
+                    ) as response:
+                        refreshed = (await response.json())["devices"]
+                if identified:
+                    assert refreshed[0]["id"] == frame.device_id
+                    assert (
+                        server._sdr_status_payload()["device"] == refreshed[0]["label"]
+                    )
+                else:
+                    assert server._iq_device is None
             finally:
                 await lease.close()
     finally:

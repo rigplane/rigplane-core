@@ -8,6 +8,7 @@ import math
 import time
 from collections.abc import Callable
 from typing import Literal
+from uuid import uuid4
 
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import (
@@ -19,10 +20,22 @@ from rigplane.scope.models import (
     View,
     ViewRequest,
 )
-from rigplane.sdr.iq_scope import IqFftScope
 from rigplane.sdr.controller import SdrScopeController
-from rigplane.sdr.protocol import IqFailureSource, IqRetuneSource, IqScopeSink, IqSource
-from rigplane.sdr.types import IqBlock, IqFailureReason, IqRetune, IqSourceError
+from rigplane.sdr.iq_scope import IqFftScope
+from rigplane.sdr.protocol import (
+    IqFailureSource,
+    IqResolvedSource,
+    IqRetuneSource,
+    IqScopeSink,
+    IqSource,
+)
+from rigplane.sdr.types import (
+    IqBlock,
+    IqFailureReason,
+    IqRetune,
+    IqSourceError,
+    IqSourceSpec,
+)
 
 FRAME_STALE_S = 2.0
 
@@ -64,8 +77,10 @@ class IqFftSource:
         provider_factory: Callable[[], IqSource] | None = None,
         controller_factory: Callable[[IqScopeSink], SdrScopeController] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
+        device_id: str | None = None,
     ) -> None:
         self._provider = provider
+        self._device_id = device_id or uuid4().hex
         self._provider_factory = provider_factory
         self._fft_size = fft_size
         self._width = native_width
@@ -84,6 +99,18 @@ class IqFftSource:
         self._overflow_count = 0
         self._failure_reason: IqFailureReason | None = None
         self._producer = self._make_producer() if provider is not None else None
+
+    @property
+    def device_id(self) -> str:
+        return self._device_id
+
+    @property
+    def resolved_spec(self) -> IqSourceSpec | None:
+        return (
+            self._provider.resolved_spec
+            if isinstance(self._provider, IqResolvedSource)
+            else None
+        )
 
     @property
     def producer(self) -> IqFftScope:
@@ -216,8 +243,22 @@ class IqFftSource:
             self._started_at = self._loop.time()
             if self._controller_factory is not None:
                 self._controller = self._controller_factory(_CaptureSink(self.producer))
-            self.producer.on_frame(self._emit)
-            provider.on_block(self._feed)
+            producer = self.producer
+            device_id = self.device_id
+            producer.on_frame(
+                lambda frame: (
+                    self._emit(frame, device_id=device_id)
+                    if self._producer is producer
+                    else None
+                )
+            )
+            provider.on_block(
+                lambda block: (
+                    self._feed(block, producer=producer)
+                    if self._producer is producer
+                    else None
+                )
+            )
             controller = self._controller
             loop = self._loop
             if controller is not None and isinstance(provider, IqRetuneSource):
@@ -281,6 +322,7 @@ class IqFftSource:
         if self._active or self._close_pending:
             raise RuntimeError("stop IQ acquisition before replacing its provider")
         self._provider = replacement._provider
+        self._device_id = replacement.device_id
         self._provider_factory = replacement._provider_factory
         self._controller_factory = replacement._controller_factory
         self._invert_spectrum = replacement._invert_spectrum
@@ -340,15 +382,15 @@ class IqFftSource:
 
         return unsubscribe
 
-    def _feed(self, block: IqBlock) -> None:
+    def _feed(self, block: IqBlock, *, producer: IqFftScope | None = None) -> None:
         if not self._active:
             return
         if block.overflow:
             self._overflow_count += 1
         if block.center_freq_hz != 0:
-            self.producer.feed(block)
+            (producer or self.producer).feed(block)
 
-    def _emit(self, frame: ScopeFrame) -> None:
+    def _emit(self, frame: ScopeFrame, *, device_id: str | None = None) -> None:
         if not self._active:
             return
         # A TX freeze before the first live capture has no measured frame
@@ -366,6 +408,7 @@ class IqFftSource:
             mode="free",
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
+            device_id=device_id or self.device_id,
         )
         for callback in tuple(self._callbacks):
             callback(native)

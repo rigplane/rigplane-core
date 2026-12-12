@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-from .types import IqBlock, IqRetune, IqSourceFacts
+from .types import IqBlock, IqRetune, IqSourceFacts, IqSourceSpec
 
 __all__ = ["FakeIqSource"]
 
@@ -61,12 +61,14 @@ class FakeIqSource:
         seed: int = 0,
         background_interval_s: float | None = None,
         facts: IqSourceFacts | None = None,
+        resolved_spec: IqSourceSpec | None = None,
     ) -> None:
         np = _import_numpy()
         self._np = np
         self._rng = np.random.default_rng(seed)
 
         self._facts = facts if facts is not None else IqSourceFacts()
+        self._resolved_spec = resolved_spec
         self._center_freq = int(center_freq_hz)
         self._sample_rate = int(sample_rate_hz)
         self._block_size = int(block_size)
@@ -90,6 +92,10 @@ class FakeIqSource:
         self._thread: threading.Thread | None = None
 
     # -- IqSource lifecycle ---------------------------------------------------
+
+    @property
+    def resolved_spec(self) -> IqSourceSpec | None:
+        return self._resolved_spec
 
     def open(self) -> None:
         """Open the source; starts the background thread when configured."""

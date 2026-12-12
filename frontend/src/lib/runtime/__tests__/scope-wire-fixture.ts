@@ -10,12 +10,14 @@ export function scopeWire(overrides: Partial<Omit<ScopeFrame, 'pixels'>> & { pix
   const identity = overrides.sourceId ?? 'scope';
   const pixels = overrides.pixels === undefined ? new Uint8Array([0, 64, 128, 255]) : overrides.pixels;
   const width = overrides.width ?? (pixels?.length || 4);
-  const buffer = new ArrayBuffer(56 + identity.length + (pixels?.length ?? 0));
+  const deviceId = overrides.deviceId;
+  const deviceLength = deviceId ? deviceId.length + 1 : 0;
+  const buffer = new ArrayBuffer(56 + identity.length + deviceLength + (pixels?.length ?? 0));
   const bytes = new Uint8Array(buffer);
   bytes.set(original.subarray(0, 56));
   const header = new DataView(buffer);
   header.setUint8(1, ['radio', 'audio_fft', 'iq_fft'].indexOf(overrides.source ?? 'radio'));
-  header.setUint8(2, (overrides.outOfRange ? 1 : 0) | (pixels ? 2 : 0));
+  header.setUint8(2, (overrides.outOfRange ? 1 : 0) | (pixels ? 2 : 0) | (deviceId ? 4 : 0));
   header.setUint8(3, identity.length);
   const receiver = overrides.receiver === undefined ? 0 : overrides.receiver;
   header.setUint16(4, receiver === null ? 65535 : receiver, true);
@@ -29,7 +31,11 @@ export function scopeWire(overrides: Partial<Omit<ScopeFrame, 'pixels'>> & { pix
   header.setFloat64(40, overrides.coverageStartHz ?? start, true);
   header.setFloat64(48, overrides.coverageEndHz ?? end, true);
   bytes.set(Array.from(identity, character => character.charCodeAt(0)), 56);
-  if (pixels) bytes.set(pixels, 56 + identity.length);
+  if (deviceId) {
+    bytes[56 + identity.length] = deviceId.length;
+    bytes.set(Array.from(deviceId, character => character.charCodeAt(0)), 57 + identity.length);
+  }
+  if (pixels) bytes.set(pixels, 56 + identity.length + deviceLength);
   return buffer;
 }
 export const scopeFixtures = {

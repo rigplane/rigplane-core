@@ -132,7 +132,7 @@ limiting, so sequence gaps can be intentional.
 ### Binary wire v2
 
 All multibyte fields are little-endian. The fixed header is 56 bytes, followed
-by the source ID and optional pixels. The encoder and decoder are
+by the source ID, optional device identity, and optional pixels. The encoder and decoder are
 `src/rigplane/web/protocol.py: encode_scope_frame_v2` and
 `src/rigplane/web/protocol.py: decode_scope_frame_v2`; portable examples and
 the standalone decoder are in `tests/fixtures/scope-wire/`.
@@ -141,7 +141,7 @@ the standalone decoder are in `tests/fixtures/scope-wire/`.
 | --- | --- | --- |
 | 0 | 1 | Message type `0x02` |
 | 1 | 1 | Source: radio `0`, audio FFT `1`, IQ FFT `2` |
-| 2 | 1 | Flags: bit 0 out of range, bit 1 pixels present |
+| 2 | 1 | Flags: bit 0 out of range, bit 1 pixels present, bit 2 device ID present |
 | 3 | 1 | Source ID length `L`, 1–255 |
 | 4 | 2 | Receiver uint16; `65535` means null |
 | 6 | 2 | Width uint16, 1–65535 |
@@ -153,10 +153,19 @@ the standalone decoder are in `tests/fixtures/scope-wire/`.
 | 40 | 8 | Coverage start float64 Hz |
 | 48 | 8 | Coverage end float64 Hz |
 | 56 | `L` | Printable ASCII source ID without spaces |
-| `56+L` | width or 0 | Pixel bytes when flag bit 1 is set |
+| `56+L` | 1 or 0 | Device ID length `D`, 1–255, when flag bit 2 is set |
+| `57+L` | `D` or 0 | Printable ASCII device ID without spaces, when flag bit 2 is set |
+| `56+L+E` | width or 0 | Pixel bytes when flag bit 1 is set |
 
 Equal coverage edges represent no covered range. The total length is
-`56 + L + (width if pixels are present else 0)`.
+`56 + L + E + (width if pixels are present else 0)`, where `E = 1 + D`
+when device identity is present, otherwise `E = 0`. IQ consumers need support
+for this extension; identity-free radio/audio frames retain their layout.
+The IQ producer supplies the same device ID in frames and SDR status
+(`src/rigplane/sdr/scope_source.py: IqFftSource`); it is independent of frame
+sequence. The browser selects a picker row only when the painted frame and
+status IDs match (`frontend/src/components/spectrum/SpectrumPanel.svelte:
+displayedIqDeviceId`).
 
 The headless simulator benchmark is
 `uv run python qa/bench/dogfood/scope_fps.py --radio simulator --transport sim --both`.

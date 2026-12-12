@@ -814,6 +814,7 @@ function freshPbtOnlyIc7300State() {
 
 /** Frame overrides encoded onto the real wire layout and fired through the fake channel. */
 type EmitOverrides = {
+  deviceId?: string | null;
   receiver?: number;
   mode?: number;
   startFreq?: number;
@@ -829,7 +830,7 @@ function encodeScopeWire(overrides: EmitOverrides): Uint8Array<ArrayBuffer> {
   const pixels = supplied?.length ? supplied : null;
   const iq = (runtimeHarness.state.currentCaps as { scopeSource?: string })?.scopeSource === 'sdr';
   return new Uint8Array(scopeWire({ source: iq ? 'iq_fft' : 'radio', receiver: iq ? null : overrides.receiver ?? 0,
-    sourceId: iq ? 'iq_fft' : 'radio', viewStartHz: overrides.startFreq ?? 14_000_000,
+    sourceId: iq ? 'iq_fft' : 'radio', deviceId: overrides.deviceId, viewStartHz: overrides.startFreq ?? 14_000_000,
     viewEndHz: overrides.endFreq ?? 14_100_000, seq: overrides.sequence ?? 1,
     coverageStartHz: overrides.coverageStartHz, coverageEndHz: overrides.coverageEndHz,
     outOfRange: overrides.outOfRange ?? false, pixels }));
@@ -3689,6 +3690,21 @@ describe('SDR scope source routing (MOR-3158)', () => {
     harnessChannels.scope!.fire(unknown);
     flushSync();
     expect(scopeControllerHarness.stream('hardware').latest('iq_fft:*')?.seq).toBe(1);
+    expect(scopeControllerHarness.snapshotHealth('hardware').frameSeen).toBe(true);
+    expect(target.querySelector('.spectrum-container canvas')).not.toBeNull();
+    const unknownMessage = encodeScopeWire({ sequence: 2 });
+    unknownMessage[0] = 0xff;
+    harnessChannels.scope!.fire(unknownMessage);
+    flushSync();
+    expect(scopeControllerHarness.stream('hardware').latest('iq_fft:*')?.seq).toBe(1);
+    expect(scopeControllerHarness.snapshotHealth('hardware').frameSeen).toBe(true);
+    expect(target.querySelector('.spectrum-container canvas')).not.toBeNull();
+    const unknownFlags = encodeScopeWire({ sequence: 2 });
+    unknownFlags[2] |= 8;
+    harnessChannels.scope!.fire(unknownFlags);
+    flushSync();
+    expect(scopeControllerHarness.snapshotHealth('hardware').frameSeen).toBe(true);
+    expect(target.querySelector('.spectrum-container canvas')).not.toBeNull();
     emitFrame({ sequence: 3 });
     expect(scopeControllerHarness.stream('hardware').latest('iq_fft:*')?.seq).toBe(3);
   });
@@ -3711,7 +3727,7 @@ describe('SDR scope source routing (MOR-3158)', () => {
         scopeSource: 'sdr', scopeDefaultSourceId: 'iq_fft', scopeSources: ['iq_fft'],
       });
       const target = mountPanel();
-      emitFrame({ sequence: 1 });
+      emitFrame({ sequence: 1, deviceId: 'a' });
       [...target.querySelectorAll('button')].find(button => button.textContent === 'IQ devices')!.click();
       const picker = () => target.querySelector<HTMLSelectElement>('select[aria-label="IQ device"]')!;
       await vi.waitFor(() => expect(picker()?.value).toBe('a'));
@@ -3733,14 +3749,15 @@ describe('SDR scope source routing (MOR-3158)', () => {
       flushSync();
       expect(picker().value).toBe('');
       spectrumRendererHarness.render.mockClear();
-      emitFrame({ sequence: 2, pixels: new Uint8Array(475).fill(64) });
+      emitFrame({ sequence: 2, deviceId: 'a', pixels: new Uint8Array(475).fill(64) });
       await flushWaterfallPaint();
       expect(picker().value).toBe('');
-      expect(spectrumRendererHarness.render).not.toHaveBeenCalled();
-      emitFrame({ sequence: 3, pixels: new Uint8Array(475).fill(128) });
+      emitFrame({ sequence: 3, deviceId: 'b', pixels: new Uint8Array(475).fill(128) });
       expect(picker().value).toBe('b');
       await vi.waitFor(() => expect(spectrumRendererHarness.render.mock.calls.at(-1)?.[1][0]).toBe(128));
-      emitFrame({ sequence: 4 });
+      emitFrame({ sequence: 4, deviceId: 'a' });
+      expect(picker().value).toBe('');
+      await vi.waitFor(() => expect(spectrumRendererHarness.render.mock.calls.at(-1)?.[1][0]).toBe(64));
       replaceSdrLeaf(sdrLeaf({ device: 'Device A', deviceId: 'a', deviceFrameSeq: 4 }));
       flushSync();
       expect(picker().value).toBe('a');

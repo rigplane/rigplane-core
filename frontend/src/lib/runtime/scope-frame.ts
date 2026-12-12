@@ -3,6 +3,7 @@ import type { ScopeGranted, ScopeRequestState, View } from './scope-view';
 export interface ScopeFrame {
   readonly source: 'radio' | 'audio_fft' | 'iq_fft';
   readonly sourceId: string;
+  readonly deviceId?: string | null;
   readonly receiver: number | null;
   readonly viewStartHz: number;
   readonly viewEndHz: number;
@@ -33,10 +34,20 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
   const source = (['radio', 'audio_fft', 'iq_fft'] as const)[wire.getUint8(1)];
   if (source === undefined) return { ok: false, reason: 'source' };
   const flags = wire.getUint8(2);
-  if ((flags & ~3) !== 0) return { ok: false, reason: 'flags' };
+  if ((flags & ~7) !== 0) return { ok: false, reason: 'flags' };
   const identityLength = wire.getUint8(3);
   const width = wire.getUint16(6, true);
-  const pixelOffset = 56 + identityLength;
+  let pixelOffset = 56 + identityLength;
+  let deviceId: string | undefined;
+  if ((flags & 4) !== 0) {
+    if (buffer.byteLength <= pixelOffset) return { ok: false, reason: 'source id' };
+    const length = wire.getUint8(pixelOffset++);
+    if (length === 0 || buffer.byteLength < pixelOffset + length) return { ok: false, reason: 'source id' };
+    const deviceIdentity = new Uint8Array(buffer, pixelOffset, length);
+    if (deviceIdentity.some(byte => byte < 33 || byte > 126)) return { ok: false, reason: 'source id' };
+    deviceId = String.fromCharCode(...deviceIdentity);
+    pixelOffset += length;
+  }
   const hasPixels = (flags & 2) !== 0;
   if (width === 0 || buffer.byteLength !== pixelOffset + (hasPixels ? width : 0)) {
     return { ok: false, reason: 'pixel length' };
@@ -59,6 +70,7 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
   const receiver = wire.getUint16(4, true);
   return { ok: true, frame: Object.freeze({
     source, sourceId: String.fromCharCode(...identity), epoch: wire.getUint32(8, true),
+    ...(deviceId === undefined ? {} : { deviceId }),
     receiver: receiver === 65535 ? null : receiver, seq: wire.getUint32(12, true),
     sentAtMs: sentTime === -1n ? null : Number(sentTime),
     viewStartHz: startHz, viewEndHz: endHz, coverageStartHz, coverageEndHz,

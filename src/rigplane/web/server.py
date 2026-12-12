@@ -2042,7 +2042,9 @@ class WebServer:
         if isinstance(self._radio_poller, RadioPoller):
             self._radio_poller.request_scope_mode_geometry_readback(receiver)
 
-    def _make_iq_scope_source(self, spec: IqSourceSpec) -> IqFftSource:
+    def _make_iq_scope_source(
+        self, spec: IqSourceSpec, *, device_id: str | None = None
+    ) -> IqFftSource:
         config = self._config.iq_display or IqDisplayConfig()
         loop = asyncio.get_running_loop()
         provider: IqSource | None = None
@@ -2069,6 +2071,7 @@ class WebServer:
             invert_spectrum=config.invert_spectrum,
             controller_factory=controller_factory,
             loop=loop,
+            device_id=device_id,
         )
 
     def register_scope_handler(self, handler: "ScopeHandler") -> None:
@@ -2143,7 +2146,9 @@ class WebServer:
         device = self._iq_device[0] if self._iq_device is not None else None
         frame_seq = (
             self._scope_hub.health("iq_fft").first_pixels_seq
-            if self._scope_hub is not None and device is not None
+            if self._scope_hub is not None
+            and source is not None
+            and source.resolved_spec is not None
             else None
         )
         rate = source.sample_rate_hz if source else 0
@@ -2181,8 +2186,8 @@ class WebServer:
             "externalCenterHz": retune.center_freq_hz if retune else None,
             "externalMode": retune.mode if retune else None,
         }
-        if device is not None and frame_seq is not None:
-            payload["deviceId"] = device["id"]
+        if source is not None and frame_seq is not None:
+            payload["deviceId"] = source.device_id
             payload["deviceFrameSeq"] = frame_seq
         return payload
 
@@ -5259,7 +5264,27 @@ class WebServer:
                     failures.append(f"{kind}: {message}")
             previous = self._iq_choices
             self._iq_choices = {}
-            configured = self._config.iq_source
+            source = self._iq_scope_source
+            resolved = source.resolved_spec if source is not None else None
+            candidates = [
+                (item, parse_iq_source_spec(item.kind, item.path))
+                for item in discovery.sources
+            ]
+            matching = [
+                item
+                for item, candidate in candidates
+                if resolved is not None
+                and (
+                    candidate == resolved
+                    or (
+                        isinstance(resolved, SoapySourceSpec)
+                        and isinstance(candidate, SoapySourceSpec)
+                        and matches_soapy_device(
+                            resolved.config.device_args, candidate.config.device_args
+                        )
+                    )
+                )
+            ]
             for item in discovery.sources:
                 path_params = dict(item.path)
                 if item.kind == "soapy" and isinstance(spec, SoapySourceSpec):
@@ -5269,18 +5294,9 @@ class WebServer:
                         extra_settings=spec.config.extra_settings,
                     )
                 candidate = parse_iq_source_spec(item.kind, path_params)
-                selected = self._iq_device
-                selected_spec = selected[1] if selected is not None else configured
-                active = candidate == selected_spec or (
-                    selected is None
-                    and isinstance(candidate, SoapySourceSpec)
-                    and isinstance(configured, SoapySourceSpec)
-                    and matches_soapy_device(
-                        configured.config.device_args, candidate.config.device_args
-                    )
-                )
+                active = len(matching) == 1 and item is matching[0]
                 choice_id = (
-                    (selected[0]["id"] if active and selected is not None else None)
+                    (source.device_id if active and source is not None else None)
                     or next(
                         (
                             key
@@ -5311,7 +5327,7 @@ class WebServer:
                     busy=item.busy,
                 )
                 self._iq_choices[choice_id] = (record, candidate)
-                if active and selected is None:
+                if active:
                     self._iq_device = (record, candidate)
             devices = [record for record, _ in self._iq_choices.values()]
         failed = bool(failures and not devices)
@@ -5352,7 +5368,7 @@ class WebServer:
                 return
             record, spec = choice
             hub = self.scope_hub
-            replacement = self._make_iq_scope_source(spec)
+            replacement = self._make_iq_scope_source(spec, device_id=record["id"])
             current = self._iq_scope_source
 
             def configure() -> None:

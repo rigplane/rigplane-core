@@ -277,7 +277,8 @@ export class ScopeStream {
   ingress(ingressed: ScopeIngressResult, receivedAt?: number): void {
     if (this.disposed || this.detach === null) return;
     if (!ingressed.ok) {
-      if (ingressed.reason !== 'source') this.reset();
+      if (ingressed.reason === 'source' || ingressed.reason === 'message type' || ingressed.reason === 'flags') return;
+      this.reset();
       this.malformed?.(ingressed.reason);
       return;
     }

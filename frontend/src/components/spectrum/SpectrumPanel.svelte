@@ -166,16 +166,9 @@
   let sdrSource = $derived(selectedScopeId === 'iq_fft');
   let sdrState = $derived(sdrSource ? runtime.state?.sdr ?? null : null);
   let sdrTxFrozen = $derived(sdrState?.txFrozen === true);
-  let iqDeviceFrameSeq = $derived(sdrState?.deviceFrameSeq ?? null);
-  let lastIqFrameSeq = $state<number | null>(null);
-  let displayedIqDeviceId = $derived(lastIqFrameSeq !== null && matchesIqDeviceFrame(lastIqFrameSeq)
-    ? sdrState?.deviceId : null);
-
-  function matchesIqDeviceFrame(seq: number): boolean {
-    // Status and pixels arrive on different sockets. The first usable
-    // sequence identifies the device even across the uint32 wire wrap.
-    return iqDeviceFrameSeq !== null && ((seq - iqDeviceFrameSeq) >>> 0) < 0x80000000;
-  }
+  let lastIqDeviceId = $state<string | null>(null);
+  let displayedIqDeviceId = $derived(lastIqDeviceId !== null && lastIqDeviceId === sdrState?.deviceId
+    ? lastIqDeviceId : null);
   // Every source the info payload advertises next to the selected SDR
   // source; the selector renders itself only when more than one exists.
   let sdrOtherSources = $derived.by(() => {
@@ -1743,7 +1736,7 @@
   function clearSample(): void {
     const hadSample = samplePlaneLive;
     samplePlaneLive = false;
-    lastIqFrameSeq = null;
+    lastIqDeviceId = null;
     cancelScopeGestures();
     dxSpots = [];
     if (hadSample) spectrumPush = null;
@@ -1756,19 +1749,6 @@
     waterfallClear?.(options);
     sampleIdentity += 1;
   }
-
-  $effect.pre(() => {
-    if (iqDeviceFrameSeq === null) return;
-    untrack(() => {
-      // Reset the trace, peak hold and waterfall when the device changes.
-      // If its frame already arrived, feed it to the fresh sample plane.
-      const stream = runtime.scope.stream('hardware');
-      const slot = stream.selectedSlot;
-      const frame = slot ? stream.latest(slot) : null;
-      retirePanorama();
-      if (slot && frame && matchesIqDeviceFrame(frame.seq)) acceptScopeFrame?.(frame, slot);
-    });
-  });
 
   $effect(() => {
     if (!scopeTraceVisible) untrack(clearSample);
@@ -1836,7 +1816,6 @@
         if (geometry === null) return;
         // Follow the qualified display slot (the geometry's own slot).
         if (slotKey !== scopeSlotKey(geometry.sourceId, geometry.receiver)) return;
-        if (sdrSource && iqDeviceFrameSeq !== null && !matchesIqDeviceFrame(frame.seq)) return;
         // MOR-4532: a frame after a settled grant is the settled geometry
         // (the grant is re-sent before the frame that settles it).
         const target = `${geometry.sourceId}:${geometry.receiver}`;
@@ -1850,11 +1829,12 @@
         if (traceStart && (sourceIsAudio ? 'audio_fft' : 'hardware') !== traceSource) trace?.stop('source_changed');
         const token = trace?.tokenForFrame(frame) ?? null;
         const pixels = frame.pixels;
-        if (paintedSlot !== null && paintedSlot !== slotKey) retirePanorama();
+        if ((paintedSlot !== null && paintedSlot !== slotKey)
+          || (sdrSource && lastIqDeviceId !== (frame.deviceId ?? null))) retirePanorama();
         if (pixels === null) { clearSample(); return; }
         paintedSlot = slotKey;
         samplePlaneLive = true;
-        if (sdrSource) lastIqFrameSeq = frame.seq;
+        if (sdrSource) lastIqDeviceId = frame.deviceId ?? null;
         spectrumPush?.(pixels, token);
         // MOR-3158: a TX-frozen SDR source adds no waterfall row — the
         // panorama holds its last pre-transmit image under the TX marker;

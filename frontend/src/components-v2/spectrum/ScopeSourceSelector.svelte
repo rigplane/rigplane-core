@@ -1,5 +1,6 @@
 <!-- The station supplies one preferred path per discovered IQ device. -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { fetchIqDevices, selectIqDevice, type IqDeviceChoice } from '$lib/transport/http-client';
   import { scopeSourceLabel, type ScopeSourceId } from './ScopeSourceBadge.svelte';
 
@@ -15,8 +16,16 @@
   let pending = $state(false);
   let error = $state('');
   let discoveryMessage = $state('');
+  let refreshedFor = $state<string | null>(null);
   let choice = $derived(devices?.find(device => device.id === deviceId));
   let selected = $derived(choice?.id ?? '');
+
+  $effect(() => {
+    if (!deviceSelection || pending || !deviceId || devices === null
+      || choice !== undefined || refreshedFor === deviceId) return;
+    refreshedFor = deviceId;
+    void untrack(discover);
+  });
 
   async function discover() {
     pending = true;

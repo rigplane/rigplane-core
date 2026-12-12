@@ -6,8 +6,7 @@ description: Drive the RigPlane spectrum display from an SDR (RTL-SDR first) —
 
 RigPlane can drive the spectrum display (`/api/v1/scope`) from a
 software-defined radio instead of the radio's built-in scope: a panadapter
-that follows the VFO as you tune, freezes while you transmit, and falls back
-to the hardware scope (or the audio FFT) if the SDR stops producing frames.
+that follows the VFO as you tune and freezes while you transmit.
 The documented setup uses SoapySDR's `driver=remote` to talk to a SoapySDR
 server. An RTL-SDR works today. Process-level plugin isolation depends on
 the effective SoapySDR search path described below.
@@ -37,8 +36,8 @@ host in `params`.
 The default `--scope-source auto` prefers a configured SDR, then the radio
 scope, then audio FFT. Choose a device under **IQ devices** in the panorama
 toolbar. RigPlane chooses its path and shows the reason and sample rate.
-If the SDR fails, the display falls back to the radio scope or audio FFT
-when available. The toolbar keeps the SDR error visible during recovery.
+If the SDR fails, the toolbar shows the error. To switch sources, restart
+with `--scope-source hardware` or `--scope-source audio_fft` as available.
 
 ## RTL-SDR notes
 
@@ -92,8 +91,11 @@ The public state payload carries a live `sdr` object
 (`state_schema.py: SdrStatusPublic`): `state` (`disabled`, `starting`,
 `streaming`, `reconnecting`, or `error` with the message in `lastError`),
 plus `sourceKind`, a safe `device` label, `sampleRateHz`, `spanHz`, `txFrozen`
-and `overflowCount`. `reasonCode` and `message` describe a failure, and
-`fallbackSourceId` identifies the available fallback. Providers that report
+and `overflowCount`. `reasonCode` and `message` describe a failure. The selected
+device's `deviceId` and `deviceFrameSeq` arrive once acquisition has resolved
+its selector and produced usable pixels. IQ frames carry the same opaque
+`deviceId` (`scope_source.py: IqFftSource`); sequence numbers only order frames.
+Providers that report
 retunes by another program supply `externalCenterHz` and, when known,
 `externalMode`.
 

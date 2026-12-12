@@ -12,7 +12,7 @@
  * null-source gate, the selector's single-source gate, or the TX
  * indicator's active gate — and a test below dies.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount, type ComponentProps } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import ScopeSourceBadge, {
@@ -25,6 +25,7 @@ import ScopeSourceSelector from '../ScopeSourceSelector.svelte';
 import SdrTxFrozenIndicator from '../SdrTxFrozenIndicator.svelte';
 import type { ScopeSourceId } from '../ScopeSourceBadge.svelte';
 import type { SdrStatusPublic } from '$lib/types/state';
+import type { IqDeviceInventory } from '$lib/transport/http-client';
 
 function sdr(overrides: Partial<SdrStatusPublic> = {}): SdrStatusPublic {
   return {
@@ -72,6 +73,28 @@ function mountSelector(props: ComponentProps<typeof ScopeSourceSelector>): HTMLE
   flushSync();
   return target;
 }
+
+it('refreshes a provisional inventory when acquisition establishes the painted device ID', async () => {
+  const device = { id: 'provisional', label: 'Device A', sampleRateHz: 48_000, reason: 'Discovered', busy: false };
+  const inventory: IqDeviceInventory = { devices: [device], providers: {}, message: null };
+  const fetch = vi.fn(async () => new Response(JSON.stringify(inventory)));
+  vi.stubGlobal('fetch', fetch);
+  try {
+    const state = new SvelteMap<string, string | null>([['deviceId', null]]);
+    const target = mountSelector({ sources: ['sdr'], active: 'sdr', deviceSelection: true,
+      get deviceId() { return state.get('deviceId'); } });
+    [...target.querySelectorAll('button')].find(button => button.textContent === 'IQ devices')!.click();
+    const picker = () => target.querySelector<HTMLSelectElement>('select[aria-label="IQ device"]');
+    await vi.waitFor(() => expect(picker()?.value).toBe(''));
+    device.id = 'producer-a';
+    state.set('deviceId', device.id);
+    flushSync();
+    await vi.waitFor(() => expect(picker()?.value).toBe('producer-a'));
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 function mountFrozen(props: ComponentProps<typeof SdrTxFrozenIndicator>): HTMLElement {
   const target = document.createElement('div');

@@ -11,6 +11,7 @@ import errno
 import json
 import logging
 import math
+import os
 import sys
 import tempfile
 import threading
@@ -31,8 +32,16 @@ from .descriptors import (
     IqDiscoveryReason,
     IqParameterValue,
     IqProviderDiscovery,
+    choose_device_paths,
 )
-from .types import IqBlock, IqFailureReason, IqSourceError, IqSourceFacts, SdrConfig
+from .types import (
+    IqBlock,
+    IqFailureReason,
+    IqSourceError,
+    IqSourceFacts,
+    SdrConfig,
+    SoapySourceSpec,
+)
 
 __all__ = ["SoapyIqSource"]
 
@@ -51,6 +60,72 @@ def _sdrplay_api_unavailable(message: str) -> bool:
     return "sdrplay_api_servicenotresponding" in text or (
         "sdrplay_api_open" in text and ("failed" in text or "error" in text)
     )
+
+
+def _soapy_device_paths(
+    soapy: Any,
+    filters: Mapping[str, str],
+    matches: list[Any],
+    drivers: set[str],
+    rate: int | None = None,
+) -> tuple[IqDevicePath, ...]:
+    driver = filters.get("driver")
+    rows: list[tuple[str, IqDevicePath]] = []
+    for match in matches:
+        observed = dict(match)
+        params = {**filters, **observed}
+        if params.get("driver") not in drivers:
+            continue
+        label = params.get("label") or params.get("driver") or "SoapySDR"
+        if "," in label and len(params) > 2:
+            params.pop("label", None)
+        args = soapy.KwargsToString(params)
+        if dict(soapy.KwargsFromString(args)) == params:
+            serial = observed.get("serial")
+            is_remote = "remote" in (driver, params["driver"])
+            hardware_name = params.get("hardware")
+            physical_id = None
+            preference = 0
+            for rule in SOAPY_DISCOVERY_RULES:
+                if (
+                    all(observed.get(key) == value for key, value in rule.match.items())
+                    and all(observed.get(key) for key in rule.required)
+                    and any(
+                        rule.hardware_name.casefold() in name.casefold()
+                        for name in (label, hardware_name or "")
+                    )
+                ):
+                    physical_id = f"soapy:{rule.identity}:{serial}"
+                    preference = rule.preference + rule.preference_values.get(
+                        observed.get(rule.preference_key, ""), 0
+                    )
+                    label = f"{rule.label} ({serial})"
+                    hardware_name = rule.hardware_name
+                    break
+            if physical_id is None and is_remote:
+                serial = None
+            config: dict[str, IqParameterValue] = {"device_args": args}
+            if rate is not None:
+                config["sample_rate_hz"] = rate
+            rows.append(
+                (
+                    args,
+                    IqDevicePath(
+                        "soapy",
+                        label,
+                        config,
+                        sample_rate_hz=rate,
+                        physical_id=physical_id,
+                        hardware_name=hardware_name,
+                        serial=serial,
+                        preference=preference,
+                    ),
+                )
+            )
+
+    counts = Counter(args for args, _ in rows)
+    unique = tuple(path for args, path in rows if counts[args] == 1)
+    return unique
 
 
 def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDiscovery:
@@ -114,61 +189,7 @@ def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDisco
             reason = "vendor_api_unavailable"
         return IqProviderDiscovery("available", "error", reason=reason)
 
-    rows: list[tuple[str, IqDevicePath]] = []
-    for match in matches:
-        observed = dict(match)
-        params = {**filters, **observed}
-        if params.get("driver") not in drivers:
-            continue
-        label = params.get("label") or params.get("driver") or "SoapySDR"
-        if "," in label and len(params) > 2:
-            params.pop("label", None)
-        args = soapy.KwargsToString(params)
-        if dict(soapy.KwargsFromString(args)) == params:
-            serial = observed.get("serial")
-            is_remote = "remote" in (driver, params["driver"])
-            hardware_name = params.get("hardware")
-            physical_id = None
-            preference = 0
-            for rule in SOAPY_DISCOVERY_RULES:
-                if (
-                    all(observed.get(key) == value for key, value in rule.match.items())
-                    and all(observed.get(key) for key in rule.required)
-                    and any(
-                        rule.hardware_name.casefold() in name.casefold()
-                        for name in (label, hardware_name or "")
-                    )
-                ):
-                    physical_id = f"soapy:{rule.identity}:{serial}"
-                    preference = rule.preference + rule.preference_values.get(
-                        observed.get(rule.preference_key, ""), 0
-                    )
-                    label = f"{rule.label} ({serial})"
-                    hardware_name = rule.hardware_name
-                    break
-            if physical_id is None and is_remote:
-                serial = None
-            config: dict[str, IqParameterValue] = {"device_args": args}
-            if rate is not None:
-                config["sample_rate_hz"] = rate
-            rows.append(
-                (
-                    args,
-                    IqDevicePath(
-                        "soapy",
-                        label,
-                        config,
-                        sample_rate_hz=rate,
-                        physical_id=physical_id,
-                        hardware_name=hardware_name,
-                        serial=serial,
-                        preference=preference,
-                    ),
-                )
-            )
-
-    counts = Counter(args for args, _ in rows)
-    unique = tuple(path for args, path in rows if counts[args] == 1)
+    unique = _soapy_device_paths(soapy, filters, matches, drivers, rate)
     if unique:
         return IqProviderDiscovery("available", "found", unique, reason=reason)
     return IqProviderDiscovery(
@@ -180,6 +201,7 @@ def _discovery_main() -> None:
     from .runtime import apply_remote_only_env, uses_remote_driver
 
     args, rate, root = json.load(sys.stdin)
+    os.environ["SOAPY_SDR_LOG_LEVEL"] = "DEBUG"
     apply_remote_only_env(args, create_root=lambda: root)
     result = _inspect_soapy(args, rate)
     if result.availability == "available" and result.state != "busy":
@@ -406,6 +428,12 @@ class SoapyIqSource:
         self._thread: threading.Thread | None = None
         self._callback_warned = False
         self._failure_reason: IqFailureReason | None = None
+        self._pinned_args: dict[str, str] | None = None
+        self._resolved_spec: SoapySourceSpec | None = None
+
+    @property
+    def resolved_spec(self) -> SoapySourceSpec | None:
+        return self._resolved_spec
 
     @property
     def failure_reason(self) -> IqFailureReason | None:
@@ -553,9 +581,24 @@ class SoapyIqSource:
     def _open_session(self) -> _SoapySession:
         """Open and fully configure the device; runs on the reader thread."""
         sdr = self._sdr
-        args = sdr.KwargsFromString(self._config.device_args)
+        args = self._pinned_args or dict(sdr.KwargsFromString(self._config.device_args))
+        matches = sdr.Device.enumerate(args)
+        if not matches:
+            raise IqSourceError("no_device")
+        paths = _soapy_device_paths(
+            sdr,
+            args,
+            matches,
+            {str(dict(row).get("driver", args.get("driver", ""))) for row in matches},
+        )
+        choices = choose_device_paths(paths, ())
+        if not choices:
+            raise IqSourceError("no_device")
+        selected_args = choices[0].path["device_args"]
+        assert isinstance(selected_args, str)
+        selected = dict(sdr.KwargsFromString(selected_args))
         try:
-            device = sdr.Device(args)
+            device = sdr.Device(selected)
         except RuntimeError as exc:
             message = str(exc).casefold()
             if "device or resource busy" in message or "device is busy" in message:
@@ -596,6 +639,11 @@ class SoapyIqSource:
         except BaseException:
             session.close()
             raise
+        self._pinned_args = selected
+        if selected.get("serial"):
+            self._resolved_spec = SoapySourceSpec(
+                replace(self._config, device_args=sdr.KwargsToString(selected))
+            )
         return session
 
     def _config_snapshot(self) -> tuple[int, int | None, int, float | None]:

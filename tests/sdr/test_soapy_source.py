@@ -137,6 +137,7 @@ class _FakeSoapyHarness:
         self.frequency_ranges = [(24_000_000.0, 1_766_000_000.0)]
         self.ppm_supported = True
         self.hardware_sample_rate: int | None = None
+        self.enumerated: list[dict[str, str]] | None = None
 
     def record(self, name: str, *call_args: Any) -> None:
         with self.lock:
@@ -176,6 +177,11 @@ class _FakeSoapyHarness:
     def device(self, args: dict[str, str]) -> _FakeDevice:
         return _FakeDevice(self, args)
 
+    def enumerate(self, args: dict[str, str]) -> list[dict[str, str]]:
+        if self.enumerated is None:
+            return [args]
+        return [row for row in self.enumerated if args.items() <= row.items()]
+
     def fake_sleep(self, seconds: float) -> None:
         with self.lock:
             self.sleeps.append(seconds)
@@ -189,7 +195,17 @@ class _FakeSoapyHarness:
         module.SOAPY_SDR_STREAM_ERROR = -2
         module.SOAPY_SDR_OVERFLOW = -4
         module.KwargsFromString = self.kwargs_from_string
-        module.Device = self.device
+        module.KwargsToString = lambda args: ",".join(
+            f"{k}={v}" for k, v in args.items()
+        )
+        module.Device = type(
+            "Device",
+            (),
+            {
+                "__new__": lambda cls, args: self.device(args),
+                "enumerate": staticmethod(self.enumerate),
+            },
+        )
         return module
 
 
@@ -256,6 +272,42 @@ def test_facts_are_independent_without_opening_device(
     assert source.is_open is False
 
 
+def test_bare_remote_selector_pins_the_acquired_device_on_reconnect(soapy):
+    from rigplane.sdr.types import IqSourceError
+
+    base = {
+        "driver": "remote",
+        "remote": "127.0.0.1",
+        "remote:driver": "sdrplay",
+    }
+
+    def rows(serial):
+        return [
+            {**base, "serial": serial, "mode": mode, "label": f"RSPduo ({serial})"}
+            for mode in ("DT", "ST")
+        ]
+
+    soapy.enumerated = rows("A") + rows("B")
+    source = _make_source(soapy)
+    session = source._open_session()
+    try:
+        assert soapy.devices[-1].args["serial"] == "A"
+        assert soapy.devices[-1].args["mode"] == "ST"
+        assert "serial=A" in source.resolved_spec.config.device_args
+    finally:
+        session.close()
+    soapy.enumerated = rows("B")
+    with pytest.raises(IqSourceError, match="Connect the IQ device"):
+        source._open_session()
+    assert len(soapy.devices) == 1
+    soapy.enumerated.extend(rows("A"))
+    session = source._open_session()
+    try:
+        assert soapy.devices[-1].args["serial"] == "A"
+    finally:
+        session.close()
+
+
 def test_imports_without_soapysdr_and_construction_raises() -> None:
     with _soapy_module(None):
         assert importlib.import_module("rigplane")
@@ -292,6 +344,8 @@ def test_open_configure_call_sequence_and_blocks(
         source.close()
 
     expected = [
+        "KwargsFromString",
+        "KwargsFromString",
         "KwargsFromString",
         "Device",
         "writeSetting",
@@ -371,6 +425,8 @@ def test_no_tune_before_center_requested(soapy: _FakeSoapyHarness) -> None:
         source.close()
 
     assert soapy.names()[: soapy.names().index("setupStream")] == [
+        "KwargsFromString",
+        "KwargsFromString",
         "KwargsFromString",
         "Device",
         "setSampleRate",

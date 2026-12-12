@@ -574,6 +574,7 @@ class ScopeHub:
                         frame.epoch,
                         wire_seq,
                         None,
+                        frame.device_id,
                     )
                 )
             client._offer((client.granted, encoded[key]))

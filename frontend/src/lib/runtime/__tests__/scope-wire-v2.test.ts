@@ -1,4 +1,4 @@
-import { loadScopeControlGolden, loadScopeWireGolden, scopeWireGoldenNames as names } from './scope-wire-fixture';
+import { loadScopeControlGolden, loadScopeWireGolden, scopeWire, scopeWireGoldenNames as names } from './scope-wire-fixture';
 import { describe, expect, it } from 'vitest';
 import { ingressScopeFrame, parseCurrentScopeFrame, parseScopeGranted } from '../adapters/scope-adapter';
 
@@ -6,6 +6,15 @@ const load = (name: string) => loadScopeWireGolden(name).buffer;
 const context = { source: 'radio' as const, sourceId: 'ignored-control-hint', epoch: 900, mode: 3 };
 
 describe('shared Python v2 scope wire fixtures', () => {
+  it('decodes the optional acquisition ID without copying pixels', () => {
+    const buffer = scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', deviceId: 'acquisition-b' });
+    const result = parseCurrentScopeFrame(buffer, context);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.frame.deviceId).toBe('acquisition-b');
+    expect(result.frame.pixels?.buffer).toBe(buffer);
+    expect(result.frame.pixels?.byteOffset).toBe(56 + 'iq_fft'.length + 1 + 'acquisition-b'.length);
+  });
   it('exposes the wire decoders from the pure frame contract', async () => {
     expect(await import('../scope-frame')).toMatchObject({ parseCurrentScopeFrame, parseScopeGranted });
   });
@@ -39,7 +48,7 @@ describe('shared Python v2 scope wire fixtures', () => {
   });
   it.each([
     ['source', (wire: DataView) => wire.setUint8(1, 3)],
-    ['flags', (wire: DataView) => wire.setUint8(2, 4)],
+    ['flags', (wire: DataView) => wire.setUint8(2, 8)],
     ['source id', (wire: DataView) => wire.setUint8(56, 32)],
     ['width', (wire: DataView) => wire.setUint16(6, 0, true)],
     ['sent time', (wire: DataView) => wire.setBigInt64(16, -2n, true)],
