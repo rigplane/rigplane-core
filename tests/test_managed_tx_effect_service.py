@@ -11,6 +11,7 @@ from rigplane.runtime.managed_radio_runtime import _ManagedTxEffectHost as Host
 from rigplane.runtime.managed_tx_effect_service import (
     managed_tx_effect_service as make_service,
 )
+from rigplane.testing.timing import await_until
 
 _OWNER = tx.TxOwner(tx.TxSource.SDK, "client")
 
@@ -258,7 +259,7 @@ async def test_uncancelled_write_off_poisons_at_metadata_attempt_deadline() -> N
     async def write(generation: int, on: bool) -> None:
         nonlocal cancellations
         calls.append(("on" if on else "off", generation))
-        if not on and calls.count(("off", generation)) == 1:
+        if not on:
             try:
                 await hang.wait()
             except asyncio.CancelledError:
@@ -285,15 +286,20 @@ async def test_uncancelled_write_off_poisons_at_metadata_attempt_deadline() -> N
     with patch.object(
         supervisor, "settle_attempt", wraps=supervisor.settle_attempt
     ) as settle:
-        budget = attempt.timeout_seconds / 2
+        budget = attempt.timeout_seconds * 2
         started = time.monotonic()
         try:
             await asyncio.wait_for(service(supervisor, release), budget)
+            await await_until(
+                lambda: bool(retirements) and not getattr(service, "_claims"),
+                timeout=budget,
+                description="timed-out OFF retirement to drain the claim barrier",
+            )
         finally:
             hang.set()
         elapsed = time.monotonic() - started
     assert residual <= elapsed < budget
-    assert settle.call_count == 0 and cancellations == 1 and retirements == [13]
+    assert settle.call_count == 0 and cancellations == 2 and retirements == [13]
     assert calls == [("on", 13), ("read", 13), ("off", 13), ("off", 13)]
     assert not getattr(service, "_claims")
 

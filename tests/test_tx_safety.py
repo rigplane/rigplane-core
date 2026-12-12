@@ -341,6 +341,49 @@ def test_off_write_success_reads_but_does_not_clear(
     assert result.snapshot.lease_id == lease
 
 
+def test_failed_shutdown_off_does_not_settle_an_earlier_success(
+    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
+) -> None:
+    lease, on = acquire(supervisor, clock, owner)
+    supervisor.request_off(owner, lease)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
+    clock.advance(0.01)
+    observe(supervisor, clock, RadioTx.ON, sequence=2)
+    supervisor.settle_attempt(read.id, 1, succeeded=True)
+
+    shutdown = supervisor.emergency_release(reason=TxReleaseReason.SERVER_SHUTDOWN)
+    off = shutdown.effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
+    failed = supervisor.settle_attempt(
+        off.id, 1, succeeded=False, error="shutdown_off_failed"
+    )
+    terminal = supervisor.settle_unconfirmable_release()
+
+    assert terminal.outcome is TxOutcome.NOOP
+    assert terminal.snapshot == failed.snapshot
+    assert terminal.snapshot.lease_id == lease
+    assert terminal.snapshot.phase is TxPhase.FAULTED
+    assert terminal.snapshot.release_last_error == "shutdown_off_failed"
+
+
+def test_provider_replacement_invalidates_successful_off_for_terminal_settlement(
+    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
+) -> None:
+    lease, on = acquire(supervisor, clock, owner)
+    supervisor.request_off(owner, lease)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    supervisor.settle_attempt(off.id, 1, succeeded=True)
+
+    replaced = supervisor.replace_provider(2, ready=False)
+    terminal = supervisor.settle_unconfirmable_release()
+
+    assert terminal.outcome is TxOutcome.NOOP
+    assert terminal.snapshot == replaced.snapshot
+    assert terminal.snapshot.lease_id == lease
+    assert terminal.snapshot.active_attempt is None
+
+
 @pytest.mark.parametrize(
     ("generation", "sequence", "at"),
     [(2, 2, 11.0), (1, 1, 11.0), (1, 2, 9.0)],
@@ -617,7 +660,7 @@ def test_unqualified_release_still_rejects_the_forced_unkey_reason(
         supervisor.emergency_release(reason=TxReleaseReason.OPERATOR_FORCED_UNKEY)
 
 
-def test_forced_unkey_during_a_release_preserves_the_off_obligation(
+def test_forced_unkey_during_a_release_keeps_its_terminal_reason(
     supervisor: TxSafetySupervisor,
     clock: Clock,
     owner: TxOwner,
@@ -629,8 +672,9 @@ def test_forced_unkey_during_a_release_preserves_the_off_obligation(
     result = supervisor.force_unkey(other, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY)
     assert result.outcome is TxOutcome.IDEMPOTENT
     assert result.effects == ()
-    assert result.snapshot == replace(
-        before, terminal_release_reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
+    assert result.snapshot == before
+    assert (
+        result.snapshot.terminal_release_reason is TxReleaseReason.CLIENT_DISCONNECTED
     )
 
 

@@ -23,6 +23,7 @@ from rigplane.runtime.managed_radio_runtime import (
     ProviderTxLifecycle,
     TxService,
 )
+from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock, await_until
 from test_radio import MockTransport, _ptt_response
@@ -657,6 +658,66 @@ async def test_failed_and_cancelled_fresh_reads_invalidate_and_release_lane(
     assert rt.tx_snapshot.provider_generation == 4
     assert rt.tx_snapshot.provider_ready is False
     assert (await rt.replace_provider(ready=False)).snapshot.provider_generation == 5
+
+
+@pytest.mark.asyncio
+async def test_shutdown_settles_off_with_confirmation_read_beyond_budget(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = ProviderLifecycle()
+    write = provider._write_managed_ptt
+
+    async def delayed_write(generation: int, on: bool) -> None:
+        if not on:
+            await asyncio.sleep(1.5)
+        await write(generation, on)
+
+    monkeypatch.setattr(provider, "_write_managed_ptt", delayed_write)
+    rt = ManagedRadioRuntime(
+        "radio-a",
+        service_factory=managed_tx_effect_service,
+        provider_lifecycle=provider,
+        clock=virtual_clock,
+    )
+    await acquire(rt)
+    provider.read_started.clear()
+    provider.read_blocked = True
+    shutdown = asyncio.create_task(
+        rt.shutdown(release_provider=lambda: asyncio.sleep(0))
+    )
+    try:
+        with caplog.at_level(
+            logging.WARNING, logger="rigplane.runtime.managed_radio_runtime"
+        ):
+            await virtual_clock.elapse(1.5)
+            assert provider.writes[-1] == (1, False)
+            assert provider.read_started.is_set()
+            assert rt.tx_snapshot.phase is TxPhase.RELEASE_CONFIRMING
+            assert not shutdown.done()
+            await virtual_clock.elapse(1.5)
+            assert shutdown.done()
+            await shutdown
+
+        assert provider.retirements == [1]
+        assert rt.tx_snapshot.phase is TxPhase.IDLE
+        assert rt.tx_snapshot.lease_id is None
+        assert rt.tx_snapshot.active_attempt is None
+        assert rt.tx_snapshot.radio_tx is RadioTx.UNKNOWN
+        notices = [
+            record
+            for record in caplog.records
+            if "tx_state_unknown" in record.getMessage()
+        ]
+        assert len(notices) == 1
+        assert notices[0].levelno == logging.WARNING
+    finally:
+        provider.read_release.set()
+        if not shutdown.done():
+            shutdown.cancel()
+        await virtual_clock.elapse(3.0)
+        await asyncio.gather(shutdown, return_exceptions=True)
 
 
 @pytest.mark.asyncio

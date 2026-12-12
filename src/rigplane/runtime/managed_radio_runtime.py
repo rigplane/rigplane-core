@@ -11,6 +11,7 @@ from rigplane.core.tx_safety import (
     BACKEND_MAX_KEY_DOWN_SECONDS,
     Clock,
     IdFactory,
+    ProviderAttemptKind,
     ProviderPttObservation,
     RadioTx,
     TxOutcome,
@@ -492,12 +493,18 @@ class ManagedRadioRuntime:
         except BaseException as exc:
             error = exc
         async with self._lifecycle_lock:
-            settled = self._tx_safety.settle_unconfirmable_release()
-        if settled.outcome is TxOutcome.APPLIED:
-            # The OFF is on the wire and teardown drops every observation, so
-            # the readback is unknowable: the release settles here rather than
-            # latching on a supervisor nothing will ever service again.
-            self._note_unknown_release_readback(transition.snapshot)
+            owed = self.tx_snapshot
+            attempt = owed.active_attempt
+            if (
+                attempt is not None
+                and attempt.kind is ProviderAttemptKind.READ_PTT
+                and owed.release_attempt_count > 0
+            ):
+                self._tx_safety.settle_attempt(
+                    attempt.id, attempt.provider_generation, succeeded=False
+                )
+            self._tx_safety.settle_unconfirmable_release()
+        self._note_unknown_release_readback(owed)
         async with self._lifecycle_change:
             async with self._lifecycle_lock:
                 task = self._begin_retirement()

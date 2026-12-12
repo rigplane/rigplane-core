@@ -138,7 +138,16 @@ class _Service:
     async def _retire(self, claim: _Claim) -> None:
         try:
             try:
-                await self._host.write(claim.effect.provider_generation, False)
+                off = asyncio.create_task(
+                    self._host.write(claim.effect.provider_generation, False)
+                )
+                off.add_done_callback(self._harvest)
+                timeout = max(0.0, claim.retirement_deadline - self._host._clock())
+                done, _ = await asyncio.wait((off,), timeout=timeout)
+                if done:
+                    await off
+                else:
+                    off.cancel()
             finally:
                 await self._host.retire(claim.effect.provider_generation)
         finally:

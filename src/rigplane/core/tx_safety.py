@@ -195,10 +195,7 @@ class _Release:
     attempts: int = 0
     retry_due: float | None = None
     error: str | None = None
-    # A WRITE_OFF settled successfully at least once under this release: the
-    # OFF is on the wire, so a readback that can never arrive must not keep
-    # the obligation latched (MOR-5567 rules 1-2). A release without it may
-    # still owe the OFF itself, and stays.
+    # The latest WRITE_OFF on the current provider settled successfully.
     off_on_wire: bool = False
 
 
@@ -333,7 +330,10 @@ class TxSafetySupervisor:
                 self._begin_release(TxReleaseReason.CONTROL_TRANSPORT_LOST, now)
             assert self._release is not None
             self._release = replace(
-                self._release, boundary=self._boundary(now), retry_due=now
+                self._release,
+                boundary=self._boundary(now),
+                retry_due=now,
+                off_on_wire=False,
             )
         return self._result(TxOutcome.APPLIED, self._service_release(force=ready))
 
@@ -429,7 +429,9 @@ class TxSafetySupervisor:
         if reason not in _FORCE_UNKEY_REASONS:
             raise ValueError("forced unkey requires a trusted or operator reason")
         if self._lease is not None:
-            return self._release_current(reason)
+            return self._release_current(
+                self._release.terminal_reason if self._release else reason
+            )
         if not self._ready or self._generation is None:
             return self._result(TxOutcome.NOT_READY)
         now = self._clock()
@@ -614,7 +616,11 @@ class TxSafetySupervisor:
             ProviderAttemptKind.WRITE_OFF, self._write_timeout, instant
         )
         self._release = replace(
-            release, attempts=release.attempts + 1, retry_due=None, error=None
+            release,
+            attempts=release.attempts + 1,
+            retry_due=None,
+            error=None,
+            off_on_wire=False,
         )
         return (attempt,)
 
