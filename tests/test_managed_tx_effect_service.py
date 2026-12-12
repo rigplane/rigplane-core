@@ -11,6 +11,7 @@ from rigplane.runtime.managed_radio_runtime import _ManagedTxEffectHost as Host
 from rigplane.runtime.managed_tx_effect_service import (
     managed_tx_effect_service as make_service,
 )
+from rigplane.testing.timing import await_until
 
 _OWNER = tx.TxOwner(tx.TxSource.SDK, "client")
 
@@ -137,7 +138,7 @@ async def test_poison_deadline_retirement_barrier_and_late_failure_are_inert() -
     async def write(generation: int, on: bool) -> None:
         nonlocal cancellations
         calls.append(("on" if on else "off", generation))
-        if generation == 9:
+        if generation == 9 and on:
             started.set()
             while not late_release.is_set():
                 try:
@@ -185,7 +186,7 @@ async def test_poison_deadline_retirement_barrier_and_late_failure_are_inert() -
             newer_call = asyncio.create_task(service(newer, transition))
             for _ in range(3):
                 await asyncio.sleep(0)
-            premature = calls != [("on", 9)]
+            premature = calls != [("on", 9), ("off", 9)]
             retire_release.set()
             await asyncio.wait_for(newer_call, 0.2)
             late_release.set()
@@ -194,7 +195,7 @@ async def test_poison_deadline_retirement_barrier_and_late_failure_are_inert() -
             late_release.set()
             retire_release.set()
     assert settle.call_count == 0 and cancellations >= 2 and retirements == 1
-    assert not premature and calls == [("on", 9), ("on", 10), ("read", 10)]
+    assert not premature and calls == [("on", 9), ("off", 9), ("on", 10), ("read", 10)]
     assert newer.snapshot.phase is tx.TxPhase.KEYED and not getattr(service, "_claims")
 
 
@@ -285,16 +286,21 @@ async def test_uncancelled_write_off_poisons_at_metadata_attempt_deadline() -> N
     with patch.object(
         supervisor, "settle_attempt", wraps=supervisor.settle_attempt
     ) as settle:
-        budget = attempt.timeout_seconds / 2
+        budget = attempt.timeout_seconds * 2
         started = time.monotonic()
         try:
             await asyncio.wait_for(service(supervisor, release), budget)
+            await await_until(
+                lambda: bool(retirements) and not getattr(service, "_claims"),
+                timeout=budget,
+                description="timed-out OFF retirement to drain the claim barrier",
+            )
         finally:
             hang.set()
         elapsed = time.monotonic() - started
     assert residual <= elapsed < budget
-    assert settle.call_count == 0 and cancellations == 1 and retirements == [13]
-    assert calls == [("on", 13), ("read", 13), ("off", 13)]
+    assert settle.call_count == 0 and cancellations == 2 and retirements == [13]
+    assert calls == [("on", 13), ("read", 13), ("off", 13), ("off", 13)]
     assert not getattr(service, "_claims")
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 
 import pytest
 
@@ -115,14 +116,23 @@ def settle_on(
     return effect
 
 
-def test_on_requires_ready_authoritative_off(
+def test_on_refuses_positive_tx_readback(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
     assert supervisor.request_on(owner).outcome is TxOutcome.NOT_READY
     supervisor.replace_provider(1, ready=True)
-    assert supervisor.request_on(owner).outcome is TxOutcome.RADIO_NOT_OFF
     observe(supervisor, clock, RadioTx.ON)
     assert supervisor.request_on(owner).outcome is TxOutcome.RADIO_NOT_OFF
+
+
+def test_unknown_tx_does_not_refuse_on(
+    supervisor: TxSafetySupervisor, owner: TxOwner
+) -> None:
+    supervisor.replace_provider(1, ready=True)
+    result = supervisor.request_on(owner)
+    assert result.outcome is TxOutcome.ACCEPTED
+    assert result.snapshot.radio_tx is RadioTx.UNKNOWN
+    assert result.effects[0].kind is ProviderAttemptKind.WRITE_ON
 
 
 def test_acquire_emits_one_bounded_on_and_fixed_watchdog(
@@ -331,6 +341,49 @@ def test_off_write_success_reads_but_does_not_clear(
     assert result.snapshot.lease_id == lease
 
 
+def test_failed_shutdown_off_does_not_settle_an_earlier_success(
+    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
+) -> None:
+    lease, on = acquire(supervisor, clock, owner)
+    supervisor.request_off(owner, lease)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
+    clock.advance(0.01)
+    observe(supervisor, clock, RadioTx.ON, sequence=2)
+    supervisor.settle_attempt(read.id, 1, succeeded=True)
+
+    shutdown = supervisor.emergency_release(reason=TxReleaseReason.SERVER_SHUTDOWN)
+    off = shutdown.effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
+    failed = supervisor.settle_attempt(
+        off.id, 1, succeeded=False, error="shutdown_off_failed"
+    )
+    terminal = supervisor.settle_unconfirmable_release()
+
+    assert terminal.outcome is TxOutcome.NOOP
+    assert terminal.snapshot == failed.snapshot
+    assert terminal.snapshot.lease_id == lease
+    assert terminal.snapshot.phase is TxPhase.FAULTED
+    assert terminal.snapshot.release_last_error == "shutdown_off_failed"
+
+
+def test_provider_replacement_invalidates_successful_off_for_terminal_settlement(
+    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
+) -> None:
+    lease, on = acquire(supervisor, clock, owner)
+    supervisor.request_off(owner, lease)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    supervisor.settle_attempt(off.id, 1, succeeded=True)
+
+    replaced = supervisor.replace_provider(2, ready=False)
+    terminal = supervisor.settle_unconfirmable_release()
+
+    assert terminal.outcome is TxOutcome.NOOP
+    assert terminal.snapshot == replaced.snapshot
+    assert terminal.snapshot.lease_id == lease
+    assert terminal.snapshot.active_attempt is None
+
+
 @pytest.mark.parametrize(
     ("generation", "sequence", "at"),
     [(2, 2, 11.0), (1, 1, 11.0), (1, 2, 9.0)],
@@ -356,15 +409,20 @@ def test_off_must_cross_every_release_boundary(
     assert result.snapshot.lease_id == lease
 
 
-def test_fresh_authoritative_off_is_only_release_clear(
+def test_fresh_off_cannot_clear_release_before_wire_off(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
-    lease, _ = acquire(supervisor, clock, owner)
+    lease, on = acquire(supervisor, clock, owner)
     supervisor.request_off(owner, lease)
     clock.advance(0.01)
     result = observe(supervisor, clock, RadioTx.OFF, sequence=2)
-    assert result.snapshot.lease_id is None
-    assert result.snapshot.phase is TxPhase.IDLE
+    assert result.snapshot.lease_id == lease
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
+    cleared = supervisor.settle_attempt(read.id, 1, succeeded=True)
+    assert cleared.snapshot.lease_id is None
+    assert cleared.snapshot.phase is TxPhase.IDLE
 
 
 def test_stale_attempt_callback_is_noop(
@@ -425,24 +483,24 @@ def test_ready_recovery_cannot_overlap_unsettled_lane(
     assert settled.effects[0].kind is ProviderAttemptKind.WRITE_OFF
 
 
-def test_authoritative_off_clears_managed_state_but_not_attempt_lane(
+def test_authoritative_off_preserves_release_and_attempt_lane(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
     lease, active = acquire(supervisor, clock, owner)
     supervisor.request_off(owner, lease)
     clock.advance(0.01)
     cleared = observe(supervisor, clock, RadioTx.OFF, sequence=2)
-    assert cleared.snapshot.lease_id is None
+    assert cleared.snapshot.lease_id == lease
     assert cleared.snapshot.active_attempt == active
-    assert supervisor.request_on(owner).outcome is TxOutcome.BUSY
-    assert (
-        supervisor.settle_attempt(active.id, 1, succeeded=False).outcome
-        is TxOutcome.APPLIED
-    )
+    assert supervisor.request_on(owner).outcome is TxOutcome.RELEASE_PENDING
+    off = supervisor.settle_attempt(active.id, 1, succeeded=False).effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
     assert (
         supervisor.settle_attempt(active.id, 1, succeeded=False).outcome
         is TxOutcome.STALE
     )
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
+    supervisor.settle_attempt(read.id, 1, succeeded=True)
     assert supervisor.request_on(owner).outcome is TxOutcome.ACCEPTED
 
 
@@ -459,27 +517,32 @@ def test_unchanged_ready_does_not_bypass_retry_due(
     assert supervisor.tick().effects == ()
 
 
-def test_release_read_failure_schedules_retry(
-    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
+@pytest.mark.parametrize("reason", list(TxReleaseReason))
+def test_release_read_failure_allows_another_key_after_wire_off(
+    supervisor: TxSafetySupervisor,
+    clock: Clock,
+    owner: TxOwner,
+    reason: TxReleaseReason,
 ) -> None:
     lease, on = acquire(supervisor, clock, owner)
-    supervisor.request_off(owner, lease)
+    supervisor.request_off(owner, lease, reason=reason)
     off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
     read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
     failed = supervisor.settle_attempt(read.id, 1, succeeded=False)
-    assert failed.snapshot.release_last_error == "read_ptt_failed"
-    clock.advance(0.25)
-    assert supervisor.tick().effects[0].kind is ProviderAttemptKind.WRITE_OFF
+    assert failed.snapshot.lease_id is None
+    assert failed.snapshot.radio_tx is RadioTx.UNKNOWN
+    assert supervisor.request_on(owner).outcome is TxOutcome.ACCEPTED
 
 
-def test_acquisition_read_failure_fails_closed(
+def test_acquisition_read_failure_does_not_force_off(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
     _, on = acquire(supervisor, clock, owner)
     read = settle_on(supervisor, on)
     result = supervisor.settle_attempt(read.id, 1, succeeded=False)
-    assert result.effects[0].kind is ProviderAttemptKind.WRITE_OFF
-    assert result.snapshot.release_reason is TxReleaseReason.CONTROL_TRANSPORT_LOST
+    assert result.effects == ()
+    assert result.snapshot.release_reason is None
+    assert result.snapshot.owner == owner
 
 
 @pytest.mark.parametrize("settle_on_first", [False, True])
@@ -524,10 +587,13 @@ def test_unowned_on_is_honest_and_not_auto_dekeyed(
 def test_on_after_release_clear_is_new_external_activity(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
-    lease, _ = acquire(supervisor, clock, owner)
+    lease, on = acquire(supervisor, clock, owner)
     supervisor.request_off(owner, lease)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
     clock.advance(0.01)
     observe(supervisor, clock, RadioTx.OFF, sequence=2)
+    supervisor.settle_attempt(read.id, 1, succeeded=True)
     clock.advance(0.01)
     result = observe(supervisor, clock, RadioTx.ON, sequence=3)
     assert result.snapshot.phase is TxPhase.EXTERNAL_UNOWNED
@@ -613,7 +679,7 @@ def test_forced_unkey_during_a_release_keeps_its_terminal_reason(
 
 
 @pytest.mark.parametrize("holder", ["same-owner", "foreign-owner"])
-def test_forced_unkey_never_preempts_a_live_lease(
+def test_forced_unkey_sends_off_for_a_live_lease(
     supervisor: TxSafetySupervisor,
     clock: Clock,
     owner: TxOwner,
@@ -632,25 +698,35 @@ def test_forced_unkey_never_preempts_a_live_lease(
         owner if holder == "same-owner" else other,
         reason=TxReleaseReason.OPERATOR_FORCED_UNKEY,
     )
-    assert result.outcome is TxOutcome.BUSY
-    assert result.effects == ()
-    assert result.snapshot == before
+    assert result.outcome is TxOutcome.ACCEPTED
+    assert result.effects[0].kind is ProviderAttemptKind.WRITE_OFF
+    assert result.snapshot == replace(
+        before,
+        phase=TxPhase.RELEASE_REQUIRED,
+        release_reason=TxReleaseReason.OPERATOR_FORCED_UNKEY,
+        terminal_release_reason=TxReleaseReason.OPERATOR_FORCED_UNKEY,
+        release_attempt_count=1,
+        active_attempt=result.effects[0],
+        watchdog_deadline_monotonic=None,
+    )
     assert result.snapshot.lease_id == lease
 
 
-def test_forced_unkey_is_busy_while_the_attempt_lane_settles(
+def test_forced_unkey_waits_for_the_attempt_then_sends_off(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
     lease, active = acquire(supervisor, clock, owner)
     supervisor.request_off(owner, lease)
     clock.advance(0.01)
     cleared = observe(supervisor, clock, RadioTx.OFF, sequence=2)
-    assert cleared.snapshot.lease_id is None
+    assert cleared.snapshot.lease_id == lease
     assert cleared.snapshot.active_attempt == active
     result = supervisor.force_unkey(owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY)
-    assert result.outcome is TxOutcome.BUSY
+    assert result.outcome is TxOutcome.IDEMPOTENT
     assert result.effects == ()
-    assert result.snapshot.lease_id is None
+    assert result.snapshot.lease_id == lease
+    off = supervisor.settle_attempt(active.id, 1, succeeded=False).effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
 
 
 @pytest.mark.parametrize(
@@ -752,7 +828,9 @@ def test_the_adopted_lease_self_clears_on_the_confirming_off(
     read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
     assert read.kind is ProviderAttemptKind.READ_PTT
     clock.advance(0.01)
-    cleared = observe(supervisor, clock, RadioTx.OFF, sequence=2)
+    observed = observe(supervisor, clock, RadioTx.OFF, sequence=2)
+    assert observed.snapshot.lease_id is not None
+    cleared = supervisor.settle_attempt(read.id, 1, succeeded=True)
     assert cleared.snapshot.phase is TxPhase.IDLE
     assert cleared.snapshot.lease_id is None
     assert cleared.snapshot.owner is None

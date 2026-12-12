@@ -11,7 +11,9 @@ from rigplane.core.tx_safety import (
     BACKEND_MAX_KEY_DOWN_SECONDS,
     Clock,
     IdFactory,
+    ProviderAttemptKind,
     ProviderPttObservation,
+    RadioTx,
     TxOutcome,
     TxOwner,
     TxReleaseReason,
@@ -19,6 +21,7 @@ from rigplane.core.tx_safety import (
     TxSafetySupervisor,
     TxTransition,
 )
+from rigplane.runtime.managed_tx_state import TX_STATE_UNKNOWN_LAST_ERROR
 
 logger = logging.getLogger(__name__)
 
@@ -98,8 +101,39 @@ class ManagedRadioRuntime:
         return self._tx_safety.snapshot
 
     async def _service_effects(self, transition: TxTransition) -> None:
-        if transition.effects:
-            await self._service(self._tx_safety, transition)
+        if not transition.effects:
+            return
+        await self._service(self._tx_safety, transition)
+        self._note_unknown_release_readback(transition.snapshot)
+
+    def _note_unknown_release_readback(self, owed: TxSafetySnapshot) -> None:
+        """Name the release that settled on an unknown readback (MOR-5567).
+
+        The supervisor clears the lease two ways after the OFF write: a
+        confirming OFF readback (``radio_tx`` stays OFF) or an unknown one
+        (the stale observation goes with the lease, so ``radio_tx`` reads
+        UNKNOWN). Only the second is reported here: the OFF is on the wire
+        but the radio never confirmed it. The line carries the same
+        notice-only ``tx_state_unknown`` code the post-key verdict records
+        (``managed_tx_state.TX_STATE_UNKNOWN_LAST_ERROR``), so the support
+        bundle's log shows it; pinned by
+        ``tests/test_managed_radio_runtime.py::
+        test_shutdown_is_terminal_and_cleans_up_exactly_once``.
+        """
+        settled = self.tx_snapshot
+        if (
+            owed.release_reason is not None
+            and owed.lease_id is not None
+            and settled.lease_id is None
+            and settled.radio_tx is RadioTx.UNKNOWN
+        ):
+            logger.warning(
+                "managed TX release for %s: the OFF write settled but the "
+                "readback never confirmed it (%s: TX state unknown, radio "
+                "not answering); the lease is released, nothing is blocked",
+                self.target_id,
+                TX_STATE_UNKNOWN_LAST_ERROR,
+            )
 
     async def _tick_loop(self) -> None:
         """The production driver of ``tick``: max key-down plus the timed retry.
@@ -316,7 +350,9 @@ class ManagedRadioRuntime:
                 raise error
             return transition
 
-    async def request_fresh_ptt(self) -> TxTransition:
+    async def request_fresh_ptt(
+        self, *, retire_on_failure: bool = True
+    ) -> TxTransition:
         async with self._lifecycle_change:
             async with self._lifecycle_lock:
                 generation = self._provider_generation
@@ -335,6 +371,10 @@ class ManagedRadioRuntime:
                     return self._not_ready()
                 if error is None and self._observation_version != version:
                     return TxTransition(TxOutcome.APPLIED, self.tx_snapshot)
+                if not retire_on_failure:
+                    if error is not None:
+                        raise error
+                    raise RuntimeError("provider returned no authoritative PTT")
                 retirement_task = self._begin_retirement()
                 self._advance_provider()
             retirement_error = await self._await_retirement(retirement_task)
@@ -452,6 +492,19 @@ class ManagedRadioRuntime:
             pass
         except BaseException as exc:
             error = exc
+        async with self._lifecycle_lock:
+            owed = self.tx_snapshot
+            attempt = owed.active_attempt
+            if (
+                attempt is not None
+                and attempt.kind is ProviderAttemptKind.READ_PTT
+                and owed.release_attempt_count > 0
+            ):
+                self._tx_safety.settle_attempt(
+                    attempt.id, attempt.provider_generation, succeeded=False
+                )
+            self._tx_safety.settle_unconfirmable_release()
+        self._note_unknown_release_readback(owed)
         async with self._lifecycle_change:
             async with self._lifecycle_lock:
                 task = self._begin_retirement()

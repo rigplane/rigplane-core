@@ -195,6 +195,8 @@ class _Release:
     attempts: int = 0
     retry_due: float | None = None
     error: str | None = None
+    # The latest WRITE_OFF on the current provider settled successfully.
+    off_on_wire: bool = False
 
 
 _SYSTEM_RELEASE_REASONS = frozenset(
@@ -328,7 +330,10 @@ class TxSafetySupervisor:
                 self._begin_release(TxReleaseReason.CONTROL_TRANSPORT_LOST, now)
             assert self._release is not None
             self._release = replace(
-                self._release, boundary=self._boundary(now), retry_due=now
+                self._release,
+                boundary=self._boundary(now),
+                retry_due=now,
+                off_on_wire=False,
             )
         return self._result(TxOutcome.APPLIED, self._service_release(force=ready))
 
@@ -361,12 +366,6 @@ class TxSafetySupervisor:
         ):
             return self._result(TxOutcome.STALE)
         self._observation = observation
-        if (
-            self._release
-            and observation.value is RadioTx.OFF
-            and self._release.boundary.accepts(observation)
-        ):
-            self._clear_managed()
         return self._result(TxOutcome.APPLIED)
 
     def request_on(self, owner: TxOwner) -> TxTransition:
@@ -381,7 +380,7 @@ class TxSafetySupervisor:
             return self._result(TxOutcome.BUSY)
         if not self._ready or self._generation is None:
             return self._result(TxOutcome.NOT_READY)
-        if not self._observation or self._observation.value is not RadioTx.OFF:
+        if self._observation and self._observation.value is RadioTx.ON:
             return self._result(TxOutcome.RADIO_NOT_OFF)
         now = self._clock()
         self._lease = _Lease(self._id_factory(), owner)
@@ -413,38 +412,26 @@ class TxSafetySupervisor:
     def emergency_release(self, *, reason: TxReleaseReason) -> TxTransition:
         if reason not in _SYSTEM_RELEASE_REASONS:
             raise ValueError("unqualified release requires a trusted system reason")
-        return (
-            self._release_current(reason)
-            if self._lease
-            else self._result(TxOutcome.NOOP)
-        )
+        if self._lease:
+            return self._release_current(reason)
+        if self._observation is None:
+            # Never observed: there is no key this supervisor can account for,
+            # so a system lane (shutdown) must not mint a release obligation
+            # onto a rig it knows nothing about — nothing is written and no
+            # lease is left behind on a supervisor nothing will service again.
+            # Adopting the never-observed key is the operator's own
+            # ``force_unkey`` (MOR-1182), never the system lane's.
+            return self._result(TxOutcome.NOOP)
+        return self.force_unkey(TxOwner(TxSource.INTERNAL, "system"), reason=reason)
 
     def force_unkey(self, owner: TxOwner, *, reason: TxReleaseReason) -> TxTransition:
-        """Adopt an unowned key so the durable OFF has a lease to run under.
-
-        The minted lease is a release obligation, never a key-down: it exists
-        only so the OFF inherits the retry ladder, generation-change survival
-        and readiness-loss parking every managed release already gets, and it
-        self-clears on the confirming observation.
-
-        This must never gate on ``TxPhase.EXTERNAL_UNOWNED`` nor require a
-        fresh PTT read first. A supervisor in a freshly started process has no
-        observation at all, so it reports ``IDLE``/``UNKNOWN`` while the rig is
-        keyed -- exactly the case this exists for (MOR-1182) -- and the read
-        that would settle the question may be broken by the same fault. Live
-        leases are refused rather than preempted; preemption is MOR-1179's
-        territory, reached by exposing ``emergency_release``.
-        """
+        """Send OFF through the existing release lane, including unowned TX."""
         if reason not in _FORCE_UNKEY_REASONS:
             raise ValueError("forced unkey requires a trusted or operator reason")
-        if self._release is not None:
-            # A durable OFF is already owed; routing this through
-            # ``_release_current`` would rewrite a foreign terminal reason.
-            return self._result(TxOutcome.IDEMPOTENT)
         if self._lease is not None:
-            return self._result(TxOutcome.BUSY)
-        if self._active is not None:
-            return self._result(TxOutcome.BUSY)
+            return self._release_current(
+                self._release.terminal_reason if self._release else reason
+            )
         if not self._ready or self._generation is None:
             return self._result(TxOutcome.NOT_READY)
         now = self._clock()
@@ -493,15 +480,6 @@ class TxSafetySupervisor:
             )
 
         if not self._release:
-            if attempt.kind is ProviderAttemptKind.READ_PTT and not succeeded:
-                self._begin_release(
-                    TxReleaseReason.CONTROL_TRANSPORT_LOST,
-                    now,
-                    error or "read_ptt_failed",
-                )
-                return self._result(
-                    TxOutcome.APPLIED, self._service_release(force=True, now=now)
-                )
             return self._result(TxOutcome.APPLIED)
 
         if self._release.attempts == 0:
@@ -512,13 +490,32 @@ class TxSafetySupervisor:
             if not succeeded:
                 self._schedule_retry(error or "write_off_failed")
                 return self._result(TxOutcome.APPLIED)
+            self._release = replace(self._release, off_on_wire=True)
             return self._result(
                 TxOutcome.APPLIED,
                 (self._start(ProviderAttemptKind.READ_PTT, self._read_timeout, now),),
             )
-        self._schedule_retry(
-            error or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
-        )
+        if self._release.boundary.accepts(self._observation):
+            if self._observation is not None and self._observation.value is RadioTx.OFF:
+                self._clear_managed()
+                return self._result(TxOutcome.APPLIED)
+            if self._observation is not None and self._observation.value is RadioTx.ON:
+                self._schedule_retry(
+                    error
+                    or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
+                )
+                return self._result(TxOutcome.APPLIED)
+        if not succeeded:
+            # The confirmation read itself failed: the OFF is on the wire but
+            # the readback is unknown, and unknown never holds a release owed
+            # once the OFF is written (MOR-5567 rules 1-2). The stale
+            # observation goes with the lease.
+            self._observation = None
+            self._clear_managed()
+            return self._result(TxOutcome.APPLIED)
+        # A read that succeeded without a confirming readback proves nothing:
+        # the OFF stays owed and the retry ladder keeps driving (MOR-1204).
+        self._schedule_retry(error or "read_ptt_unconfirmed")
         return self._result(TxOutcome.APPLIED)
 
     def tick(self) -> TxTransition:
@@ -544,18 +541,47 @@ class TxSafetySupervisor:
         """The driver of ``tick`` is gone; stop claiming a watchdog with it."""
         self._driven = False
 
+    def settle_unconfirmable_release(self) -> TxTransition:
+        """Terminal settle for a release whose readback can never arrive.
+
+        A torn-down runtime drops every observation, so once the OFF write is
+        on the wire the confirmation is unknowable — and an unknown readback
+        never holds a release owed once the OFF is written (MOR-5567 rules
+        1-2). The stale observation goes with the lease. A release whose OFF
+        never landed, or with an attempt still in flight, is untouched: the
+        rig may still be keyed, and the honest terminal keeps that obligation
+        latched (``uncertainShutdown``) rather than laundering it into idle.
+        """
+        if (
+            self._release is None
+            or self._active is not None
+            or not self._release.off_on_wire
+        ):
+            return self._result(TxOutcome.NOOP)
+        self._observation = None
+        self._clear_managed()
+        return self._result(TxOutcome.APPLIED)
+
     def _release_current(self, reason: TxReleaseReason) -> TxTransition:
-        if self._release:
-            self._release = replace(self._release, terminal_reason=reason)
-            return self._result(TxOutcome.IDEMPOTENT)
         now = self._clock()
-        self._begin_release(reason, now)
+        if self._release:
+            outcome = TxOutcome.IDEMPOTENT
+            self._release = replace(
+                self._release,
+                terminal_reason=reason,
+                attempts=0,
+                boundary=self._boundary(now),
+                retry_due=now,
+            )
+        else:
+            outcome = TxOutcome.ACCEPTED
+            self._begin_release(reason, now)
         if self._active:
             return self._result(
-                TxOutcome.ACCEPTED,
+                outcome,
                 self._cancel(self._active, now),
             )
-        return self._result(TxOutcome.ACCEPTED, self._service_release(force=True))
+        return self._result(outcome, self._service_release(force=True))
 
     def _begin_release(
         self, reason: TxReleaseReason, now: float, error: str | None = None
@@ -590,7 +616,11 @@ class TxSafetySupervisor:
             ProviderAttemptKind.WRITE_OFF, self._write_timeout, instant
         )
         self._release = replace(
-            release, attempts=release.attempts + 1, retry_due=None, error=None
+            release,
+            attempts=release.attempts + 1,
+            retry_due=None,
+            error=None,
+            off_on_wire=False,
         )
         return (attempt,)
 
