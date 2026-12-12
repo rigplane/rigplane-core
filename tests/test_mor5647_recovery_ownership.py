@@ -189,7 +189,13 @@ async def test_silent_connect_defers_one_tail_and_startup_read(
             )
         assert composition.command_path_identity is radio._civ_transport
     finally:
-        await composition.shutdown(asyncio.Event())
+        try:
+            await composition.shutdown(asyncio.Event())
+        finally:
+            await radio._stop_civ_rx_pump()
+            await radio._civ_transport.disconnect()
+            radio._civ_transport = None
+            radio._conn_state = RadioConnectionState.DISCONNECTED
 
 
 @pytest.mark.parametrize("stage", ["arm_lock", "transition_lock", "join", "prepare", "publication"])
