@@ -591,3 +591,69 @@ class TestUpstreamOpenGuard:
             assert "50004" in caplog.text
         finally:
             ch.close()
+
+    async def test_upstream_ignores_foreign_peers(self, tmp_path) -> None:
+        """Datagrams arriving on an upstream socket from any peer other than
+        the channel's radio endpoint (or before the endpoint is learned) are
+        neither recorded nor forwarded (MOR-5635)."""
+        loop = asyncio.get_running_loop()
+        radio_tr, _ = await loop.create_datagram_endpoint(
+            _SinkProto, local_addr=("127.0.0.1", 0)
+        )
+        client_tr, client_proto = await loop.create_datagram_endpoint(
+            _SinkProto, local_addr=("127.0.0.1", 0)
+        )
+        stranger_tr, _ = await loop.create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
+        )
+        radio_port = radio_tr.get_extra_info("sockname")[1]
+        out = tmp_path / "foreign.jsonl"
+        recorder = IcomSessionRecorder(
+            "localhost", radio_port, out, upstream_host="127.0.0.1"
+        )
+        await recorder.start()
+        try:
+            # Teach the recorder its client address on control.
+            client_tr.sendto(b"\x01" * 0x10, ("127.0.0.1", recorder.control_port))
+            await await_until(
+                lambda: recorder._channels["control"].client_addr is not None,
+                timeout=2.0,
+                description="control listener learned client address",
+            )
+            # Foreign datagram to control upstream (wrong source port) and to
+            # CI-V upstream (upstream_addr not learned yet) must be dropped.
+            stranger_tr.sendto(
+                b"\x02" * 0x10,
+                ("127.0.0.1", recorder._channels["control"].upstream_port),
+            )
+            stranger_tr.sendto(
+                b"\x03" * 0x10,
+                ("127.0.0.1", recorder._channels["civ"].upstream_port),
+            )
+            await await_until(
+                lambda: (
+                    recorder._channels["control"].foreign_dropped == 1
+                    and recorder._channels["civ"].foreign_dropped == 1
+                ),
+                timeout=2.0,
+                description="foreign upstream datagrams dropped",
+            )
+            # Legitimate reply from the radio (resolved from "localhost") passes.
+            radio_tr.sendto(
+                b"\x04" * 0x10,
+                ("127.0.0.1", recorder._channels["control"].upstream_port),
+            )
+            await await_until(
+                lambda: len(client_proto.received) == 1,
+                timeout=2.0,
+                description="radio reply forwarded to client",
+            )
+            assert client_proto.received == [b"\x04" * 0x10]
+            rows = _read_rows(out)
+            r2c_rows = [r for r in rows if r["dir"] == "r2c"]
+            assert [r["hex"] for r in r2c_rows] == [(b"\x04" * 0x10).hex()]
+        finally:
+            await recorder.stop()
+            stranger_tr.close()
+            client_tr.close()
+            radio_tr.close()

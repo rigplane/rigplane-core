@@ -41,8 +41,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
+import socket
 import struct
 import time
 from pathlib import Path
@@ -177,6 +179,20 @@ def redact_datagram(port: str, direction: str, data: bytes) -> tuple[bytes, list
     return bytes(pkt), labels
 
 
+def _resolve_host_ips(host: str) -> frozenset[str]:
+    """Resolved IP strings for a radio host (no DNS lookup for IP literals)."""
+    try:
+        return frozenset({str(ipaddress.ip_address(host))})
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
+    except OSError:
+        return frozenset({host})
+    ips = frozenset(str(info[4][0]) for info in infos)
+    return ips or frozenset({host})
+
+
 class _Channel:
     """One proxied UDP port: a client-facing listener plus an upstream socket."""
 
@@ -189,8 +205,10 @@ class _Channel:
         # (the control channel learns it from the constructor's radio
         # address, CI-V/audio from the status packet's advertised ports).
         self.upstream_addr: tuple[str, int] | None = None
+        self._upstream_peers: frozenset[tuple[str, int]] = frozenset()
         self.client_addr: tuple[str, int] | None = None
         self.dropped = 0  # packets arrived before the upstream was known
+        self.foreign_dropped = 0  # upstream datagrams from non-radio peers
         self.send_errors = 0  # upstream sends that raised (error_received)
 
     @property
@@ -253,6 +271,12 @@ class _Channel:
                 )
             return
         self.upstream_addr = (host, port)
+        ips = self.recorder._resolve_host(host)
+        self._upstream_peers = frozenset((ip, port) for ip in ips)
+
+    def accepts_upstream_addr(self, addr: tuple[str, int]) -> bool:
+        """True when ``addr`` matches the channel's learned radio endpoint."""
+        return (addr[0], addr[1]) in self._upstream_peers
 
     def close(self) -> None:
         for transport in (self.listener, self.upstream):
@@ -292,6 +316,15 @@ class _UpstreamProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         ch = self._channel
+        if not ch.accepts_upstream_addr(addr):
+            ch.foreign_dropped += 1
+            logger.debug(
+                "%s: ignoring upstream datagram from unexpected peer %s (expected %s)",
+                ch.name,
+                addr,
+                ch.upstream_addr,
+            )
+            return
         # Record exactly what the radio sent, then rewrite if needed.
         ch.recorder._record("r2c", ch.name, data)
         out = ch.recorder._rewrite_outbound(ch.name, data)
@@ -357,6 +390,14 @@ class IcomSessionRecorder:
         self._file: IO[str] | None = None
         self._t0 = 0.0
         self.records_written = 0
+        self._resolved_hosts: dict[str, frozenset[str]] = {}
+
+    def _resolve_host(self, host: str) -> frozenset[str]:
+        ips = self._resolved_hosts.get(host)
+        if ips is None:
+            ips = _resolve_host_ips(host)
+            self._resolved_hosts[host] = ips
+        return ips
 
     async def start(self) -> None:
         """Bind the listeners and upstream sockets, open the log."""

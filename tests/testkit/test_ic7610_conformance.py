@@ -56,6 +56,7 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.radio import IcomRadio
 from rigplane.rig_loader import load_rig
 from rigplane.scope import ScopeAssembler
+from rigplane.testing.timing import await_until
 
 from rigplane_testkit.icom import (
     _CMD_ACK,
@@ -73,6 +74,7 @@ from testkit.ic7610_fakes import ic7610_lan_fake, ic7610_usb_fake
 from testkit.test_simulator_drop_session import _login_and_claim
 from testkit.test_simulator_faults import (
     _UdpClient,
+    _ayt,
     _conninfo,
     _header,
     _login,
@@ -666,7 +668,7 @@ async def test_handshake_structure_matches_ledger(tmp_path) -> None:
     mock = MockIcomRadio()
     await mock.start()
     out = tmp_path / "handshake.jsonl"
-    recorder = IcomSessionRecorder(_HOST, mock.control_port, out)
+    recorder = IcomSessionRecorder(_HOST, mock.control_port, out, upstream_host=_HOST)
     await recorder.start()
     radio = IcomRadio(
         host=_HOST,
@@ -697,6 +699,79 @@ async def test_handshake_structure_matches_ledger(tmp_path) -> None:
     # do not place the first CI-V data. The t-cut below also drops this
     # session's own rows at/after civ_start (the disconnect exchange);
     # pings/idle are dropped by _control_steps.
+    sim_rows = _handshake_control_rows(records, civ_start)
+    recorded_rows = [
+        row for row in _load_control_windows() if row["window"] == "handshake"
+    ]
+    observed = _compare_handshake(recorded_rows, sim_rows)
+    _assert_ledger_exact(observed, _is_handshake_key)
+
+
+async def test_handshake_ignores_foreign_upstream_are_you_there(tmp_path) -> None:
+    """A stray Are-You-There from a non-radio peer on the control upstream
+    socket must not be recorded as r2c traffic or shift handshake slots
+    (MOR-5635)."""
+    mock = MockIcomRadio()
+    await mock.start()
+    out = tmp_path / "handshake_foreign.jsonl"
+    recorder = IcomSessionRecorder(_HOST, mock.control_port, out, upstream_host=_HOST)
+    await recorder.start()
+    loop = asyncio.get_running_loop()
+    stranger, _ = await loop.create_datagram_endpoint(
+        asyncio.DatagramProtocol, local_addr=(_HOST, 0)
+    )
+    radio = IcomRadio(
+        host=_HOST,
+        port=recorder.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-7610",
+    )
+
+    def _saw_guid_conninfo() -> bool:
+        if not out.exists():
+            return False
+        return any(
+            row["dir"] == "r2c"
+            and row["port"] == "control"
+            and len(bytes.fromhex(row["hex"])) == 0x90
+            for line in out.read_text().splitlines()
+            if line and (row := json.loads(line))
+        )
+
+    async def _inject_stray_ayt() -> None:
+        await await_until(
+            _saw_guid_conninfo,
+            timeout=2.0,
+            description="radio GUID conninfo recorded before client conninfo",
+        )
+        stranger.sendto(_ayt(), (_HOST, recorder._channels["control"].upstream_port))
+
+    injector = asyncio.create_task(_inject_stray_ayt())
+    try:
+        with fast_connect():
+            await radio.connect()
+        await injector
+        await await_until(
+            lambda: recorder._channels["control"].foreign_dropped >= 1,
+            timeout=2.0,
+            description="recorder ignored foreign upstream Are-You-There",
+        )
+        await radio.disconnect()
+    finally:
+        if not injector.done():
+            injector.cancel()
+        await asyncio.gather(injector, return_exceptions=True)
+        stranger.close()
+        await recorder.stop()
+        await mock.stop()
+
+    records = Recording.load(out).records
+    civ_start = min(
+        record.t
+        for record in records
+        if record.port == "civ" and extract_civ_frame(record.data) is not None
+    )
     sim_rows = _handshake_control_rows(records, civ_start)
     recorded_rows = [
         row for row in _load_control_windows() if row["window"] == "handshake"
