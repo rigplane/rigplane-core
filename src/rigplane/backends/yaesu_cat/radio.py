@@ -2259,6 +2259,12 @@ class YaesuCatRadio:
             ):
                 raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
             return ActuationResult.REJECTED
+        except CommandRejectedError:
+            # MOR-5656: "?;" to KY P1 0 means nothing is playing, so the
+            # stop has nothing to stop. Other refusals stay rejected.
+            if operation is AbortOperation.STOP_CW:
+                return ActuationResult.ACCEPTED
+            return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
         if operation is not ActuationOperation.FORCE_RECEIVE:
@@ -4533,7 +4539,11 @@ class YaesuCatRadio:
         # Ends every send admitted before this stop, then writes the stop
         # unfenced (stopping never keys).
         self._end_earlier_cw_text_sends()
-        await self._write("send_cw", type=self._cw_text_memory_type_code(), mem="0")
+        try:
+            await self._write("send_cw", type=self._cw_text_memory_type_code(), mem="0")
+        except CommandRejectedError:
+            # MOR-5656: "?;" means nothing is playing -- nothing to stop.
+            logger.debug("CW stop refused by the radio: nothing to stop")
 
     def _end_earlier_cw_text_sends(self) -> None:
         """End every send_cw_text admitted before now (MOR-3678)."""

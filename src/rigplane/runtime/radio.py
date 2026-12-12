@@ -229,6 +229,7 @@ from rigplane.runtime.meter_cal import interpolate_swr
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.command_map import CommandMap
 from rigplane.profiles import (
+    CwTextUnsupportedError,
     RadioProfile,
     admit_cw_text,
     admit_memory_write,
@@ -6339,10 +6340,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def stop_cw_text(self) -> None:
         """Stop CW sending."""
         self._check_connected()
+        if not self.profile.supports_command("stop_cw"):
+            raise CwTextUnsupportedError(
+                f"{self.profile.model} does not support stopping CW text"
+            )
         civ = self._commands.stop_cw(to_addr=self._radio_addr)
         resp = await self._send_civ_raw(civ, priority=Priority.IMMEDIATE)
         if resp is not None and parse_ack_nak(resp) is False:
-            raise CommandError("Radio rejected CW stop")
+            logger.debug("CW stop received NG: nothing to stop")
 
     async def power_control(self, on: bool) -> None:
         """Power the radio on or off.
