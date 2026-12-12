@@ -195,7 +195,12 @@ class PcmOpusTranscoder:
             raise AudioTranscodeError("Opus encoder returned non-bytes output.")
         return bytes(encoded)
 
-    def opus_to_pcm(self, opus_data: bytes | bytearray | memoryview) -> bytes:
+    def opus_to_pcm(
+        self,
+        opus_data: bytes | bytearray | memoryview,
+        *,
+        variable_frame: bool = False,
+    ) -> bytes:
         """Decode one Opus frame to PCM."""
         if self._backend is None:
             raise AudioCodecBackendError(_INSTALL_HINT)
@@ -208,14 +213,24 @@ class PcmOpusTranscoder:
             decoded = self._backend.decode(
                 self._decoder,
                 opus_frame,
-                self._fmt.frame_samples,
+                self._fmt.sample_rate * 120 // 1000
+                if variable_frame
+                else self._fmt.frame_samples,
             )
         except Exception as exc:
             raise AudioTranscodeError("Failed to decode Opus frame to PCM.") from exc
         if not isinstance(decoded, (bytes, bytearray, memoryview)):
             raise AudioTranscodeError("Opus decoder returned non-bytes output.")
         pcm_frame = bytes(decoded)
-        if len(pcm_frame) != self._fmt.frame_bytes:
+        if variable_frame:
+            if (
+                not pcm_frame
+                or len(pcm_frame) % (self._fmt.channels * 2)
+                or len(pcm_frame)
+                > self._fmt.sample_rate * 120 // 1000 * self._fmt.channels * 2
+            ):
+                raise AudioTranscodeError("Invalid variable-frame decoded PCM size.")
+        elif len(pcm_frame) != self._fmt.frame_bytes:
             raise AudioTranscodeError(
                 f"Decoded PCM frame size mismatch: expected {self._fmt.frame_bytes} "
                 f"bytes, got {len(pcm_frame)}."

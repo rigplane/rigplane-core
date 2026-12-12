@@ -304,7 +304,7 @@ class _ListeningPipeline:
         self.closes = 0
 
     def process(self, samples: Any, sample_rate: int) -> Any:
-        pytest.fail("slice 1 must leave RX frames unprocessed")
+        return samples * 0.25
 
     def reset(self) -> None:
         self.resets += 1
@@ -314,6 +314,36 @@ class _ListeningPipeline:
 
 
 class TestListeningContract:
+    @pytest.mark.parametrize("removed", [False, True])
+    async def test_deferred_refresh_ack_uses_live_subscription(
+        self, removed: bool
+    ) -> None:
+        radio, _ = _make_radio()
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=_ListeningPipeline
+        )
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "rx_noise_suppression": True}
+        )
+        broadcaster._refresh_codec_state()
+        tasks = tuple(broadcaster._ack_tasks)
+        assert tasks
+        await handler._handle_control(
+            {"type": "audio_config", "rx_noise_suppression": False}
+        )
+        assert _suppression_ack(ws)["applied"] is False
+        ws.send_text.reset_mock()
+        if removed:
+            await handler._stop_rx()
+        await asyncio.gather(*tasks)
+        if removed:
+            ws.send_text.assert_not_awaited()
+        else:
+            assert _suppression_ack(ws)["applied"] is False
+        await handler._stop_rx()
+
     async def test_cli_provider_reaches_web_subscriber(self) -> None:
         from rigplane.cli import _build_parser, _cmd_web
         from rigplane.web.server import WebConfig, WebServer
@@ -392,7 +422,7 @@ class TestListeningContract:
         assert broadcaster._client_listening[id(queue)].requested is True
         await handler._stop_rx()
 
-    async def test_mono_live_toggle_is_independent_and_frames_stay_raw(self) -> None:
+    async def test_mono_live_toggle_processes_only_opted_in_client(self) -> None:
         radio, bus = _make_radio()
         created: list[_ListeningPipeline] = []
 
@@ -424,8 +454,10 @@ class TestListeningContract:
         assert len(created) == 1 and created[0].resets == 1
         assert not broadcaster._client_listening[id(other._frame_queue)].requested
         await _inject(bus, handler._frame_queue, other._frame_queue)
-        for client in (handler, other):
-            assert client._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+        assert (
+            handler._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == b"\x80\x00" * 960
+        )
+        assert other._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
         await handler._handle_control(
             {"type": "audio_config", "rx_noise_suppression": False}
         )
@@ -724,14 +756,13 @@ class TestListeningOverRealAudioWebSocket:
             assert len(created) == 2  # one mono pipeline per opt-in arm
             assert created[0].closes == 1  # torn down by the live toggle off
 
-            # RX frames pass through unchanged for both clients.
             assert radio.rx_callback is not None
             radio.rx_callback(AudioPacket(ident=0x0080, send_seq=1, data=pcm))
-            for reader in (reader_a, reader_b):
+            for reader, expected in ((reader_a, b"\x0a\x00" * 960), (reader_b, pcm)):
                 opcode, frame = await _ws_recv_frame(reader, timeout=5)
                 assert opcode == WS_OP_BINARY
                 assert frame[0] == MSG_TYPE_AUDIO_RX
-                assert frame[AUDIO_HEADER_SIZE:] == pcm
+                assert frame[AUDIO_HEADER_SIZE:] == expected
         finally:
             for writer in writers:
                 await _close_ws(writer)

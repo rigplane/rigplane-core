@@ -125,6 +125,30 @@ class TestPcmOpusTranscoder:
             transcoder.opus_to_pcm(b"\xaa")
 
 
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("duration", [10, 40, 60, 120])
+def test_variable_opus_decode_preserves_actual_sample_count(
+    channels: int, duration: int
+) -> None:
+    backend = _FakeBackend()
+    pcm = b"\x01\x00" * (48 * duration * channels)
+    backend.decode = MagicMock(return_value=pcm)
+    transcoder = PcmOpusTranscoder(PcmAudioFormat(channels=channels), backend=backend)
+    assert transcoder.opus_to_pcm(b"opus", variable_frame=True) == pcm
+    assert backend.decode.call_args.args[2] == 5760
+    with pytest.raises(AudioTranscodeError, match="size mismatch"):
+        transcoder.opus_to_pcm(b"opus")
+
+
+@pytest.mark.parametrize("pcm", [b"", b"\x00", b"\x00" * 23044])
+def test_variable_opus_decode_rejects_invalid_pcm(pcm: bytes) -> None:
+    backend = _FakeBackend()
+    backend.decode = MagicMock(return_value=pcm)
+    transcoder = PcmOpusTranscoder(PcmAudioFormat(channels=2), backend=backend)
+    with pytest.raises(AudioTranscodeError):
+        transcoder.opus_to_pcm(b"opus", variable_frame=True)
+
+
 class TestRadioPcmHooks:
     @pytest.mark.asyncio
     async def test_push_audio_tx_pcm_internal_sends_raw_pcm(self) -> None:

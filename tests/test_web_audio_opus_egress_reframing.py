@@ -283,3 +283,381 @@ async def test_real_opus_frames_decode_back_to_20ms() -> None:
     decoder = create_pcm_opus_transcoder(sample_rate=48000, channels=2, frame_ms=20)
     for _, _, payload in frames:
         assert len(decoder.opus_to_pcm(payload)) == FRAME_BYTES
+
+
+class _ListeningGain:
+    def __init__(self) -> None:
+        self.inputs: list[Any] = []
+        self.closes = 0
+
+    def reset(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closes += 1
+
+    def process(self, samples: Any, sample_rate: int) -> Any:
+        assert sample_rate == 48000
+        assert samples.shape == (960,)
+        self.inputs.append(samples.copy())
+        return samples * 0.25
+
+
+@pytest.mark.parametrize("sample_rate", [8000, 16000, 48000])
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("source", ["pcm", "ulaw", "opus"])
+@pytest.mark.parametrize("output", [AUDIO_CODEC_PCM16, AUDIO_CODEC_OPUS])
+@pytest.mark.parametrize("numpy_only", [False, True])
+async def test_listening_only_dsp_preserves_digital_clients_and_taps(
+    sample_rate: int,
+    channels: int,
+    source: str,
+    output: int,
+    numpy_only: bool,
+    monkeypatch: Any,
+) -> None:
+    import numpy as np
+    import sys
+    from rigplane.audio._codecs import decode_ulaw_to_pcm16
+    from rigplane.audio._transcoder import create_pcm_opus_transcoder
+
+    polyphase = None
+    if numpy_only:
+        monkeypatch.setitem(sys.modules, "scipy.signal", None)
+    else:
+        from scipy.signal import resample_poly
+
+        polyphase = MagicMock(wraps=resample_poly)
+        monkeypatch.setattr("scipy.signal.resample_poly", polyphase)
+
+    codecs = {
+        "pcm": (AudioCodec.PCM_1CH_16BIT, AudioCodec.PCM_2CH_16BIT),
+        "ulaw": (AudioCodec.ULAW_1CH, AudioCodec.ULAW_2CH),
+        "opus": (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH),
+    }
+    radio, bus = _make_radio(codecs[source][channels - 1], sample_rate)
+    created: list[_ListeningGain] = []
+
+    def factory() -> _ListeningGain:
+        pipeline = _ListeningGain()
+        created.append(pipeline)
+        return pipeline
+
+    broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+    bridge = bus.subscribe(name="audio-bridge")
+    await bridge.start()
+    listener = await broadcaster.subscribe(
+        ws=_make_ws(), preferred_rx_codec=output, rx_noise_suppression=True
+    )
+    cable = await broadcaster.subscribe(
+        ws=_make_ws(), preferred_rx_codec=AUDIO_CODEC_PCM16
+    )
+    other = await broadcaster.subscribe(
+        ws=_make_ws(), preferred_rx_codec=AUDIO_CODEC_PCM16
+    )
+    taps: list[bytes] = []
+    broadcaster.set_pcm_tap(taps.append)
+    count = sample_rate // 50
+    samples = np.full((count, channels), 12000, dtype="<i2")
+    if channels == 2:
+        samples[:, 1] = -6000
+    raw = samples.tobytes()
+    packet = raw
+    if source == "ulaw":
+        packet = bytes([0x90, 0x20][:channels]) * count
+        raw = decode_ulaw_to_pcm16(packet)
+    elif source == "opus":
+        encoder = create_pcm_opus_transcoder(sample_rate=sample_rate, channels=channels)
+        packet = encoder.pcm_to_opus(raw)
+        reference = create_pcm_opus_transcoder(
+            sample_rate=sample_rate, channels=channels
+        )
+        raw = reference.opus_to_pcm(packet)
+    try:
+        await _inject(bus, [packet], queue=cable, expect_frames=1)
+        bridge_packet = bridge.get_nowait()
+        assert bridge_packet is not None and bridge_packet.data == packet
+        assert listener.qsize() == 1
+        for queue in (cable, other):
+            frame = queue.get_nowait()
+            assert frame[AUDIO_HEADER_SIZE:] == (packet if source == "opus" else raw)
+            assert frame[1] == (
+                AUDIO_CODEC_OPUS if source == "opus" else AUDIO_CODEC_PCM16
+            )
+        assert taps == ([] if source == "opus" else [raw])
+        frame = listener.get_nowait()
+        assert frame[1] == output
+        assert frame[4:6] == (sample_rate // 100).to_bytes(2, "little")
+        assert frame[6:8] == bytes([channels, 20])
+        processed = frame[AUDIO_HEADER_SIZE:]
+        if output == AUDIO_CODEC_OPUS:
+            decoder = create_pcm_opus_transcoder(
+                sample_rate=sample_rate, channels=channels
+            )
+            processed = decoder.opus_to_pcm(processed)
+        assert len(processed) == len(raw)
+        assert processed != raw
+        assert len(created) == channels
+        assert all(len(p.inputs) == 1 for p in created)
+        if polyphase is not None:
+            assert polyphase.call_count == (channels * 2 if sample_rate != 48000 else 0)
+        if channels == 2:
+            assert not np.array_equal(created[0].inputs[0], created[1].inputs[0])
+        assert (
+            np.linalg.norm(np.frombuffer(processed, dtype="<i2").astype(float))
+            < np.linalg.norm(np.frombuffer(raw, dtype="<i2").astype(float)) * 0.8
+        )
+    finally:
+        for queue in (listener, cable, other):
+            await broadcaster.unsubscribe(queue)
+        assert all(p.closes == 1 for p in created)
+        broadcaster.set_pcm_tap(None)
+        await broadcaster.release_relay_if_idle()
+        bridge.stop()
+
+
+async def test_listening_irregular_chunks_toggle_format_and_disconnect() -> None:
+    import numpy as np
+
+    radio, bus = _make_radio(AudioCodec.PCM_1CH_16BIT)
+    created: list[_ListeningGain] = []
+
+    def factory() -> _ListeningGain:
+        p = _ListeningGain()
+        created.append(p)
+        return p
+
+    broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+    listener = await broadcaster.subscribe(ws=_make_ws(), rx_noise_suppression=True)
+    cable = await broadcaster.subscribe(ws=_make_ws())
+    raw = np.arange(2400, dtype="<i2").tobytes()
+    try:
+        for chunk in (raw[:126], raw[126:1700], raw[1700:]):
+            await _inject(bus, [chunk], queue=cable, expect_frames=1)
+            cable.get_nowait()
+        frames = _drain(listener)
+        assert [ms for _, ms, _ in frames] == [20, 20]
+        actual = b"".join(payload for _, _, payload in frames)
+        expected = np.round(np.arange(1920) * 0.25).astype("<i2").tobytes()
+        assert actual == expected
+        broadcaster.configure_client_listening(listener, False)
+        assert created[0].closes == 1
+        with patch.object(
+            broadcaster,
+            "_process_client_listening",
+            side_effect=AssertionError("off path converted PCM"),
+        ) as conversion:
+            await _inject(bus, [b"\x12\x34" * 37], queue=cable, expect_frames=1)
+            conversion.assert_not_called()
+        cable.get_nowait()
+        assert _drain(listener) == [(AUDIO_CODEC_PCM16, 1, b"\x12\x34" * 37)]
+        broadcaster.configure_client_listening(listener, True)
+        await _inject(bus, [b"\x00\x40" * 480], queue=cable, expect_frames=1)
+        cable.get_nowait()
+        assert listener.empty()
+        radio.audio_sample_rate = 16000
+        broadcaster.invalidate_codec_state()
+        await _inject(bus, [b"\x00\x20" * 320], queue=cable, expect_frames=1)
+        cable.get_nowait()
+        assert len(_drain(listener)) == 1
+        assert created[1].closes == 1
+        assert len(created[2].inputs) == 1
+    finally:
+        await broadcaster.unsubscribe(listener)
+        await broadcaster.unsubscribe(cable)
+    assert all(p.closes == 1 for p in created)
+    assert not broadcaster._client_opus_pcm_buffers
+
+
+@pytest.mark.parametrize("failure", ["raise", "length", "nan"])
+async def test_listening_process_failure_reports_error_and_keeps_raw_delivery(
+    failure: str,
+) -> None:
+    import json
+    import numpy as np
+
+    class Broken(_ListeningGain):
+        def process(self, samples: Any, sample_rate: int) -> Any:
+            if failure == "raise":
+                raise RuntimeError("private provider detail")
+            if failure == "length":
+                return samples[:-1]
+            return samples * np.nan
+
+    pipeline = Broken()
+    radio, bus = _make_radio(AudioCodec.PCM_1CH_16BIT)
+    broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=lambda: pipeline)
+    ws = _make_ws()
+    listener = await broadcaster.subscribe(ws=ws, rx_noise_suppression=True)
+    cable = await broadcaster.subscribe(ws=_make_ws())
+    raw = b"\x00\x20" * 960
+    try:
+        await _inject(bus, [raw], queue=cable, expect_frames=1)
+        assert listener.get_nowait()[AUDIO_HEADER_SIZE:] == raw
+        assert cable.get_nowait()[AUDIO_HEADER_SIZE:] == raw
+        await asyncio.gather(*tuple(broadcaster._ack_tasks))
+        ack = json.loads(ws.send_text.await_args.args[0])
+        assert ack["rx_noise_suppression"] == {
+            "supported": True,
+            "applied": False,
+            "error": "provider_error",
+        }
+        assert pipeline.closes == 1
+        await _inject(bus, [raw], queue=cable, expect_frames=1)
+        assert listener.get_nowait()[AUDIO_HEADER_SIZE:] == raw
+    finally:
+        await broadcaster.unsubscribe(listener)
+        await broadcaster.unsubscribe(cable)
+
+
+async def test_listening_opus_decoder_history_survives_toggle_and_variable_packets() -> (
+    None
+):
+    import numpy as np
+    from rigplane.audio._transcoder import create_pcm_opus_transcoder
+
+    radio, bus = _make_radio(AudioCodec.OPUS_1CH)
+    created: list[_ListeningGain] = []
+
+    def factory() -> _ListeningGain:
+        p = _ListeningGain()
+        created.append(p)
+        return p
+
+    broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+    listener = await broadcaster.subscribe(
+        ws=_make_ws(), preferred_rx_codec=AUDIO_CODEC_PCM16
+    )
+    cable = await broadcaster.subscribe(ws=_make_ws())
+    reference = create_pcm_opus_transcoder(sample_rate=48000, channels=1)
+    encoders = {ms: create_pcm_opus_transcoder(frame_ms=ms) for ms in (10, 20, 40, 60)}
+    decoded: list[bytes] = []
+    try:
+        with patch(
+            _FACTORY, side_effect=AssertionError("default off decoded Opus")
+        ) as conversion:
+            await _inject(bus, [b"native-opus"], queue=cable, expect_frames=1)
+            assert cable.get_nowait()[AUDIO_HEADER_SIZE:] == b"native-opus"
+            assert listener.get_nowait()[AUDIO_HEADER_SIZE:] == b"native-opus"
+            conversion.assert_not_called()
+        for index, (ms, enabled) in enumerate(
+            ((20, True), (40, False), (10, True), (60, True), (10, True))
+        ):
+            broadcaster.configure_client_listening(listener, enabled)
+            pcm = (
+                (np.sin(np.arange(48 * ms) * 0.07 + index) * 8000)
+                .astype("<i2")
+                .tobytes()
+            )
+            packet = encoders[ms].pcm_to_opus(pcm)
+            expected = reference.opus_to_pcm(packet, variable_frame=True)
+            await _inject(bus, [packet], queue=cable, expect_frames=1)
+            assert cable.get_nowait()[AUDIO_HEADER_SIZE:] == packet
+            if enabled:
+                decoded.append(expected)
+                frames = _drain(listener)
+                assert all(
+                    codec == AUDIO_CODEC_PCM16 and duration == 20
+                    for codec, duration, _ in frames
+                )
+            else:
+                assert listener.get_nowait()[AUDIO_HEADER_SIZE:] == packet
+                assert created[0].closes == 1
+        assert len(created) == 2
+        observed = np.concatenate(created[1].inputs)
+        expected_samples = (
+            np.frombuffer(b"".join(decoded[1:]), dtype="<i2").astype(np.float32)
+            / 32768.0
+        )
+        np.testing.assert_array_equal(observed, expected_samples)
+        decoder = broadcaster._listening_opus_decoder
+        assert decoder is not None
+        broadcaster._refresh_codec_state()
+        assert broadcaster._listening_opus_decoder is None
+        assert created[1].closes == 1
+    finally:
+        await broadcaster.unsubscribe(listener)
+        await broadcaster.unsubscribe(cable)
+    assert broadcaster._listening_opus_decoder is None
+
+
+@pytest.mark.parametrize("boundary", ["decode", "encode"])
+async def test_listening_codec_failure_reports_error_without_touching_other_clients(
+    boundary: str,
+) -> None:
+    import json
+
+    source = AudioCodec.OPUS_1CH if boundary == "decode" else AudioCodec.PCM_1CH_16BIT
+    radio, bus = _make_radio(source)
+    pipeline = _ListeningGain()
+    broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=lambda: pipeline)
+    ws = _make_ws()
+    listener = await broadcaster.subscribe(
+        ws=ws, preferred_rx_codec=AUDIO_CODEC_OPUS, rx_noise_suppression=True
+    )
+    cable = await broadcaster.subscribe(
+        ws=_make_ws(), preferred_rx_codec=AUDIO_CODEC_PCM16
+    )
+    raw = b"bad-native-opus" if boundary == "decode" else b"\x00\x20" * 960
+    try:
+        with patch(_FACTORY, side_effect=RuntimeError("codec unavailable")):
+            await _inject(bus, [raw], queue=cable, expect_frames=1)
+        assert cable.get_nowait()[AUDIO_HEADER_SIZE:] == raw
+        frame = listener.get_nowait()
+        assert frame[AUDIO_HEADER_SIZE:] == raw
+        assert frame[1] == (
+            AUDIO_CODEC_OPUS if boundary == "decode" else AUDIO_CODEC_PCM16
+        )
+        await asyncio.gather(*tuple(broadcaster._ack_tasks))
+        assert json.loads(ws.send_text.await_args.args[0])["rx_noise_suppression"] == {
+            "supported": True,
+            "applied": False,
+            "error": "provider_error",
+        }
+        assert pipeline.closes == 1
+    finally:
+        await broadcaster.unsubscribe(listener)
+        await broadcaster.unsubscribe(cable)
+
+
+async def test_listening_adaptive_format_switch_resets_partial_pcm_and_provider() -> (
+    None
+):
+    from rigplane.audio._transcoder import create_pcm_opus_transcoder
+
+    radio, bus = _make_radio(AudioCodec.PCM_1CH_16BIT)
+    created: list[_ListeningGain] = []
+
+    def factory() -> _ListeningGain:
+        pipeline = _ListeningGain()
+        created.append(pipeline)
+        return pipeline
+
+    broadcaster = AudioBroadcaster(
+        radio, adaptive_egress=True, listening_pipeline_factory=factory
+    )
+    broadcaster._adaptive_monotonic = lambda: 1000.0
+    listener = await broadcaster.subscribe(
+        ws=_make_ws(), preferred_rx_codec=AUDIO_CODEC_OPUS, rx_noise_suppression=True
+    )
+    cable = await broadcaster.subscribe(ws=_make_ws())
+    client_id = id(listener)
+    try:
+        await _inject(bus, [b"\x00\x40" * 480], queue=cable, expect_frames=1)
+        cable.get_nowait()
+        assert listener.empty()
+        broadcaster._adaptive_switch(
+            client_id, broadcaster._client_adaptive[client_id], AUDIO_CODEC_OPUS, 1000.0
+        )
+        assert created[0].closes == 1
+        assert client_id not in broadcaster._client_opus_pcm_buffers
+        await _inject(bus, [b"\x00\x20" * 960], queue=cable, expect_frames=1)
+        assert len(created[1].inputs) == 1
+        assert (created[1].inputs[0] == 0.25).all()
+        frame = listener.get_nowait()
+        assert frame[1] == AUDIO_CODEC_OPUS
+        decoded = create_pcm_opus_transcoder().opus_to_pcm(frame[AUDIO_HEADER_SIZE:])
+        assert len(decoded) == 1920
+    finally:
+        await broadcaster.unsubscribe(listener)
+        await broadcaster.unsubscribe(cable)

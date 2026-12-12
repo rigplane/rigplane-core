@@ -38,6 +38,7 @@ from ...core.radio_protocol import serial_identity_hold
 from ...core.state_pipeline_contracts import FieldPath
 from ...core.state_store import FreshnessState, StateStore
 from ...dsp.tap_registry import TapHandle, TapRegistry
+from ...dsp.resample import resample_if_needed
 from ...env_config import (
     get_audio_broadcaster_high_watermark,
 )
@@ -666,6 +667,7 @@ class AudioBroadcaster:
         # Cleared on unsubscribe/reap, adaptive switch to PCM16, and any
         # codec-state refresh (sample rate / channel changes).
         self._client_opus_pcm_buffers: dict[int, bytearray] = {}
+        self._listening_opus_decoder: PcmOpusTranscoder | None = None
         # Per-client link-quality state (MOR-585, ADR §3.6): the latest
         # client-reported ``audio_stats`` snapshot plus the server-side
         # drop-oldest eviction counter for the bounded WS queue.  Stats
@@ -1238,6 +1240,8 @@ class AudioBroadcaster:
         # Format may have changed — drop partial reframing buffers so no
         # stale PCM concatenates across a codec/format switch (MOR-596).
         self._client_opus_pcm_buffers.clear()
+        self._client_opus_transcoders.clear()
+        self._listening_opus_decoder = None
         for client_id, listening in self._client_listening.items():
             self._configure_listening(listening, listening.requested)
             if listening.requested:
@@ -1285,10 +1289,12 @@ class AudioBroadcaster:
         initial, Opus only on sustained degradation) → client-requested
         (``preferred_rx_codec`` at negotiation) → profile policy default
         (``_resolve_web_rx_codec`` cached in ``_web_codec``) → PCM16.
-        Opus-native radios pass through un-decoded for every client —
-        there is no PCM to re-encode (issue #762).
+        Opus-native radios retain passthrough for clients without listening DSP.
         """
-        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+        listening = self._client_listening.get(client_id)
+        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH) and not (
+            listening and listening.pipelines
+        ):
             return AUDIO_CODEC_OPUS
         adaptive = self._client_adaptive.get(client_id)
         if adaptive is not None:
@@ -1360,6 +1366,37 @@ class AudioBroadcaster:
         ):
             self._configure_listening(state, requested)
             self._client_opus_pcm_buffers.pop(id(queue), None)
+            self._client_opus_transcoders.pop(id(queue), None)
+
+    def _fail_client_listening(self, client_id: int) -> None:
+        state = self._client_listening.get(client_id)
+        if state is None or not state.pipelines:
+            return
+        self._close_listening_pipelines(state)
+        state.error = "provider_error"
+        self._client_opus_pcm_buffers.pop(client_id, None)
+        self._client_opus_transcoders.pop(client_id, None)
+        self._send_format_ack(client_id)
+
+    def _process_client_listening(self, client_id: int, pcm: bytes) -> bytes:
+        import numpy as np
+
+        state = self._client_listening[client_id]
+        samples = np.frombuffer(pcm, dtype="<i2").reshape(-1, self._channels)
+        output = np.empty(samples.shape, dtype="<i2")
+        for channel, pipeline in enumerate(state.pipelines):
+            mono = samples[:, channel].astype(np.float32) / 32768.0
+            mono, _ = resample_if_needed(mono, self._sample_rate, 48000)
+            processed = np.asarray(pipeline.process(mono, 48000))
+            if processed.shape != mono.shape or not np.isfinite(processed).all():
+                raise ValueError("Invalid listening pipeline output")
+            processed, _ = resample_if_needed(processed, 48000, self._sample_rate)
+            if processed.shape != (len(samples),):
+                raise ValueError("Invalid listening resample output")
+            output[:, channel] = np.clip(
+                np.round(processed * 32768.0), -32768, 32767
+            ).astype("<i2")
+        return bytes(output.tobytes())
 
     def record_client_stats(
         self,
@@ -1553,9 +1590,11 @@ class AudioBroadcaster:
         state.degrade_since = None
         state.degrade_samples.clear()
         state.degrade_threshold_met = False
-        if codec != AUDIO_CODEC_OPUS:
-            self._client_opus_transcoders.pop(client_id, None)
-            self._client_opus_pcm_buffers.pop(client_id, None)
+        self._client_opus_transcoders.pop(client_id, None)
+        self._client_opus_pcm_buffers.pop(client_id, None)
+        listening = self._client_listening.get(client_id)
+        if listening is not None and listening.pipelines:
+            self._configure_listening(listening, listening.requested)
         logger.info(
             "audio-broadcaster: adaptive egress switch → %s (client=%d)",
             "opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
@@ -1573,15 +1612,15 @@ class AudioBroadcaster:
         atomically, so a text send may interleave with the sender loop's
         binary frames but never corrupt them.
         """
-        ws = self._client_ws.get(client_id)
-        queue = self._clients.get(client_id)
-        if ws is None or queue is None:
-            return
-        payload = encode_json(
-            {"type": "audio_format", **self.negotiated_rx_format(queue)}
-        )
 
         async def _send() -> None:
+            ws = self._client_ws.get(client_id)
+            queue = self._clients.get(client_id)
+            if ws is None or queue is None:
+                return
+            payload = encode_json(
+                {"type": "audio_format", **self.negotiated_rx_format(queue)}
+            )
             try:
                 await ws.send_text(payload)
             except Exception:
@@ -1602,25 +1641,23 @@ class AudioBroadcaster:
         client_id: int,
         pcm_data: bytes,
         frame_ms: int,
+        listening_pcm: bytes | None = None,
     ) -> list[tuple[int, int, bytes]]:
-        """Apply ONE client's RX transport encoding after PCM consumers run.
-
-        Sits downstream of the PCM spine (decode → DSP → tap fan-out):
-        only browser WS clients reach here.  The AudioBridge, FFT scope
-        and other taps consume PCM upstream and never touch these
-        encoders (T1a digital-path invariant).
-
-        Returns 0..N ``(codec, frame_ms, payload)`` frames.  PCM16 and
-        Opus-native pass-through stay strictly 1:1; Opus egress on PCM
-        radios buffers s16le per client and emits exact 20 ms Opus
-        frames (MOR-596) — radio packets are not Opus-frame-aligned, so
-        per-packet encode raised ``AudioFormatError`` on every frame and
-        silently fell back to PCM16.
-        """
-        if self._client_egress_codec(client_id) != AUDIO_CODEC_OPUS:
-            return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
-        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+        """Process opted-in listening PCM and emit 0..N transport frames."""
+        state = self._client_listening.get(client_id)
+        processing = bool(state and state.pipelines)
+        native_opus = self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH)
+        if native_opus and not processing:
             return [(AUDIO_CODEC_OPUS, frame_ms, pcm_data)]
+        if native_opus:
+            if listening_pcm is None:
+                return []
+            source_pcm = listening_pcm
+        else:
+            source_pcm = pcm_data
+        codec = self._client_egress_codec(client_id)
+        if not processing and codec != AUDIO_CODEC_OPUS:
+            return [(AUDIO_CODEC_PCM16, frame_ms, source_pcm)]
 
         key = (self._sample_rate, self._channels, OPUS_EGRESS_FRAME_MS)
         frame_bytes = (
@@ -1628,7 +1665,7 @@ class AudioBroadcaster:
         )
         try:
             entry = self._client_opus_transcoders.get(client_id)
-            if entry is None or entry[1] != key:
+            if codec == AUDIO_CODEC_OPUS and (entry is None or entry[1] != key):
                 entry = (
                     create_pcm_opus_transcoder(
                         sample_rate=self._sample_rate,
@@ -1639,13 +1676,23 @@ class AudioBroadcaster:
                 )
                 self._client_opus_transcoders[client_id] = entry
             buf = self._client_opus_pcm_buffers.setdefault(client_id, bytearray())
-            buf.extend(pcm_data)
+            buf.extend(source_pcm)
             frames: list[tuple[int, int, bytes]] = []
             while len(buf) >= frame_bytes:
                 chunk = bytes(buf[:frame_bytes])
                 del buf[:frame_bytes]
-                opus = entry[0].pcm_to_opus(chunk)
-                frames.append((AUDIO_CODEC_OPUS, OPUS_EGRESS_FRAME_MS, opus))
+                if processing:
+                    try:
+                        chunk = self._process_client_listening(client_id, chunk)
+                    except Exception:
+                        self._fail_client_listening(client_id)
+                        return self._encode_client_rx_frame(
+                            client_id, pcm_data, frame_ms
+                        )
+                if codec == AUDIO_CODEC_OPUS:
+                    assert entry is not None
+                    chunk = entry[0].pcm_to_opus(chunk)
+                frames.append((codec, OPUS_EGRESS_FRAME_MS, chunk))
             return frames
         except Exception as exc:
             if not self._browser_opus_warned:
@@ -1656,6 +1703,9 @@ class AudioBroadcaster:
                 self._browser_opus_warned = True
             self._client_opus_transcoders.pop(client_id, None)
             self._client_opus_pcm_buffers.pop(client_id, None)
+            if processing:
+                self._fail_client_listening(client_id)
+                return self._encode_client_rx_frame(client_id, pcm_data, frame_ms)
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
 
     async def _apply_phones_mix_off(self) -> None:
@@ -1960,6 +2010,24 @@ class AudioBroadcaster:
                 _bytes_per_sample = 2
                 _denom = max(1, self._sample_rate * self._channels * _bytes_per_sample)
                 _frame_ms = max(1, min((len(audio_data) * 1000) // _denom, 255))
+                listening_pcm: bytes | None = None
+                if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH) and (
+                    self._listening_opus_decoder is not None
+                    or any(state.pipelines for state in self._client_listening.values())
+                ):
+                    try:
+                        if self._listening_opus_decoder is None:
+                            self._listening_opus_decoder = create_pcm_opus_transcoder(
+                                sample_rate=self._sample_rate,
+                                channels=self._channels,
+                                frame_ms=OPUS_EGRESS_FRAME_MS,
+                            )
+                        listening_pcm = self._listening_opus_decoder.opus_to_pcm(
+                            audio_data, variable_frame=True
+                        )
+                    except Exception:
+                        for client_id in list(self._clients):
+                            self._fail_client_listening(client_id)
                 # Per-client egress encode (MOR-584): the PCM spine above
                 # (decode → DSP → taps) is shared; from here each browser
                 # WS client gets its own negotiated wire codec.  Pass-
@@ -1980,7 +2048,7 @@ class AudioBroadcaster:
                     if self._client_adaptive:
                         self._adaptive_evaluate(client_id)
                     out_frames = self._encode_client_rx_frame(
-                        client_id, audio_data, _frame_ms
+                        client_id, audio_data, _frame_ms, listening_pcm
                     )
                     for codec, hdr_frame_ms, payload in out_frames:
                         shared = payload is audio_data
@@ -2061,6 +2129,7 @@ class AudioBroadcaster:
                 pass
             self._relay_task = None
         await self._release_subscription()
+        self._listening_opus_decoder = None
         logger.info("audio-broadcaster: relay stopped")
 
 
