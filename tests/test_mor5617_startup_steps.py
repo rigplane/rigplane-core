@@ -108,7 +108,9 @@ async def test_cli_icom_serial_freq_json_stdout_is_one_object(
     }
 
 
-@pytest.mark.parametrize("error", [None, RuntimeError("boom"), asyncio.CancelledError()])
+@pytest.mark.parametrize(
+    "error", [None, RuntimeError("boom"), asyncio.CancelledError()]
+)
 def test_disabled_startup_output_preserves_timing_and_exceptions(
     capsys: pytest.CaptureFixture[str],
     error: BaseException | None,

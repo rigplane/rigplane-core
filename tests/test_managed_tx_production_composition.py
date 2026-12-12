@@ -276,7 +276,9 @@ async def test_unmanaged_web_ignores_dynamic_mock_attrs_but_rejects_attachments(
         "rigplane.web.web_startup._start_web_server", new_callable=AsyncMock
     ) as start:
         for radio in (MagicMock(), SlotOnlyRadio(), None):
-            unmanaged = SimpleNamespace(_radio=radio, _config=SimpleNamespace(emit_startup_event=False))
+            unmanaged = SimpleNamespace(
+                _radio=radio, _config=SimpleNamespace(emit_startup_event=False)
+            )
             await start_web_server(unmanaged)
     assert start.await_count == 3
     assert all(call.args[1] is None for call in start.await_args_list)

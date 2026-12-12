@@ -33,7 +33,9 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 STARTUP_STEP_EVENT_TYPE = "rigplane.startup.step"
-_startup_event_output: ContextVar[bool] = ContextVar("startup_event_output", default=False)
+_startup_event_output: ContextVar[bool] = ContextVar(
+    "startup_event_output", default=False
+)
 
 StartupStepName = Literal[
     "transport-open",
