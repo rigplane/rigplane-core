@@ -1007,6 +1007,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return False
         if self._civ_recovering or not self._civ_stream_ready:
             return False
+        civ_t = self._civ_transport
+        if civ_t is not None and getattr(civ_t, "ingress_reanchoring", False):
+            return False
         last = getattr(self, "_last_civ_data_received", None)
         if not isinstance(last, (int, float)):
             return False
