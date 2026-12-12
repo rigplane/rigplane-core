@@ -589,7 +589,7 @@ async def test_near_duplicates_within_reorder_window_do_not_set_ingress_reanchor
 
 
 async def test_wait_for_ingress_ready_rechecks_predicate_after_spurious_wakeup(
-    transport: IcomTransport,
+    transport: IcomTransport, virtual_clock: VirtualClock
 ) -> None:
     """MOR-5644: if ingress drops again before a woken waiter resumes, keep waiting."""
     anchor = 20001
@@ -603,19 +603,33 @@ async def test_wait_for_ingress_ready_rechecks_predicate_after_spurious_wakeup(
     radio.deliver(2)
     assert transport.ingress_reanchoring
 
+    event = transport._rx_ingress_ready_event  # noqa: SLF001
     waiter = asyncio.create_task(transport.wait_for_ingress_ready(timeout=5.0))
-    await asyncio.sleep(0)
+    # Settle until the waiter is parked on the event before waking it: on
+    # Python 3.11 asyncio.wait_for wraps event.wait() in an inner task, so a
+    # single sleep(0) leaves the waiter unregistered.
+    await virtual_clock.elapse(0)
+    parked = list(event._waiters)  # noqa: SLF001
+    assert len(parked) == 1
+    assert not parked[0].done()
     assert not waiter.done()
 
-    # One forward packet wakes the event, then two far-behind packets re-enter
-    # re-anchoring before the waiter task gets to run.
+    # One forward packet wakes the parked waiter, then two far-behind packets
+    # clear the event and re-enter re-anchoring before the waiter resumes.
     radio.deliver(anchor + 1)
+    assert parked[0].done()
     radio.deliver(3)
     radio.deliver(4)
     assert transport.ingress_reanchoring
+    assert not event.is_set()
 
-    await asyncio.sleep(0)
+    # Settle all woken callbacks (including Python 3.11's inner wait_for task):
+    # without the predicate re-check the waiter returns early here.
+    await virtual_clock.elapse(0)
     assert not waiter.done()
+    reparked = list(event._waiters)  # noqa: SLF001
+    assert len(reparked) == 1
+    assert reparked[0] is not parked[0]
 
     for seq in range(5, REORDER_WINDOW + 4):
         radio.deliver(seq)

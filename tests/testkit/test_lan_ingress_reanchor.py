@@ -18,8 +18,9 @@ import contextlib
 import pytest
 
 from rigplane.commands import CONTROLLER_ADDR, parse_frequency_response
-from rigplane.core.radio_protocol import RadioIdentityStatus
+from rigplane.core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from rigplane.core.transport import REORDER_WINDOW
+from rigplane.core.tx_safety import RadioTx
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.testing.timing import await_until
@@ -348,6 +349,24 @@ async def test_radio_ready_waits_for_ingress_reanchor_with_delayed_open_marker(
         model=model,
         timeout=5.0,
     )
+    identity_probes: list[tuple[bool, RadioIdentity | None]] = []
+    orig_probe = second.probe_connection_identity
+
+    async def _record_identity_probe() -> bool:
+        answered = await orig_probe()
+        identity_probes.append((answered, second.connection_identity))
+        return answered
+
+    ptt_probes: list[bool] = []
+    orig_ptt_probe = second._managed_tx_provider_answers_ptt  # noqa: SLF001
+
+    async def _record_ptt_probe() -> bool:
+        answered = await orig_ptt_probe()
+        ptt_probes.append(answered)
+        return answered
+
+    second.probe_connection_identity = _record_identity_probe  # type: ignore[method-assign]
+    second._managed_tx_provider_answers_ptt = _record_ptt_probe  # type: ignore[method-assign]  # noqa: SLF001
     try:
         with fast_connect():
             await asyncio.wait_for(first.connect(), 10.0)
@@ -360,12 +379,24 @@ async def test_radio_ready_waits_for_ingress_reanchor_with_delayed_open_marker(
         assert transport is not None
         assert second.conn_state is RadioConnectionState.CONNECTED
         assert second.radio_ready is True
-        # Identity probe and managed-TX PTT read must both be answered
-        # during the startup connect() sequence, not dropped mid-reanchor.
-        assert second.connection_identity is not None
-        assert second.connection_identity.status is not RadioIdentityStatus.CHECKING
-        assert second.connection_identity.answered_id is not None
+        # The first identity probe and the managed-TX PTT read must both
+        # answer during the production startup connect() sequence, not be
+        # dropped mid-reanchor and masked by a later background retry.
+        assert len(identity_probes) == 1
+        first_probe_answered, first_probe_identity = identity_probes[0]
+        assert first_probe_answered is True
+        assert first_probe_identity is not None
+        assert first_probe_identity.status not in (
+            RadioIdentityStatus.CHECKING,
+            RadioIdentityStatus.NO_RESPONSE,
+        )
+        assert first_probe_identity.answered_id is not None
+        assert second.connection_identity == first_probe_identity
         assert second.managed_tx is not None
+        assert ptt_probes == [True]
+        assert second.tx_snapshot is not None
+        assert second.tx_snapshot.provider_ready is True
+        assert second.tx_snapshot.radio_tx is RadioTx.OFF
         assert not transport.ingress_reanchoring
         assert transport.rx_order_stats.reanchored >= 1
         sim.stall_for(10.0)
