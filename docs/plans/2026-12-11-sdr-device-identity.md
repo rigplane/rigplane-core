@@ -10,18 +10,17 @@ refer to that commit, inspected with `git show` and the diff against
 The user manually chooses a generic SDR from enumeration. Generic SDRs are
 never automatically selected. RigIQ automatic detection is outside this scope.
 
-`src/rigplane/sdr/descriptors.py:175`, `choose_device_paths`, already owns the
-grouping key: model plus serial at line 188, ambiguity detection at line 197,
-and key selection at lines 202–208. A verified `physical_id` takes precedence;
+`choose_device_paths` in `src/rigplane/sdr/descriptors.py` already owns the
+grouping key: model plus serial, ambiguity detection, and key selection. A verified `physical_id` takes precedence;
 otherwise an unambiguous model/serial pair uses its sole known physical ID or
 the pair itself. Unresolved rows use an ordinal fallback. Today the key indexes
 `chosen` but is discarded when
-`IqDiscoveredSource` is returned at lines 225–237.
+`IqDiscoveredSource` is returned.
 
 Expose that decision as `IqDiscoveredSource.key`; descriptors alone own its
 opaque string representation, model/serial, verified aliases, and ambiguity.
 Consumers carry it unchanged. Move the Soapy identity-string construction at
-`src/rigplane/sdr/soapy_source.py:142` into descriptors, with the provider
+the Soapy discovery code in `src/rigplane/sdr/soapy_source.py` into descriptors, with the provider
 supplying observations. An enumeration ordinal is not a persistent device
 identity: unresolved ambiguity requires identification/reselection, never
 attaching a remembered choice to a new ordinal. No new identity registry.
@@ -30,10 +29,10 @@ attaching a remembered choice to a new ordinal. No new identity registry.
 
 | Consumer | Today at the parked commit | Required reuse |
 | --- | --- | --- |
-| **Status** | `src/rigplane/web/server.py:2105`, `_sdr_status_payload`, publishes `_iq_device`'s server-created ID/label once a first-pixels sequence exists (2143–2186). Discovery can supply that record. | Publish `deviceId` from acquisition's descriptors key and label from its descriptor record. Separate remembered selection from active identity; clear the latter on loss/reopen until verified. Discovery and sequences cannot establish identity. |
-| **Frames** | `src/rigplane/sdr/scope_source.py:361`, `IqFftSource._emit`, emits `NativeFrame` without device identity. `src/rigplane/scope/hub.py:485`, `_on_frame`, assigns sequences under shared source `iq_fft`. | Carry acquisition's confirmed key as `deviceId` through native frames, hub, wire encoding/decoding, and frontend frames. Preserve it with buffered pixels; never stamp old pixels with current status identity. Keep source category and ordering separate. |
-| **Picker** | `src/rigplane/web/server.py:5282`, `_serve_iq_devices`, reuses IDs by spec equality or generates UUIDs. `frontend/src/components-v2/spectrum/ScopeSourceSelector.svelte:18` compares row IDs; `frontend/src/components/spectrum/SpectrumPanel.svelte:171` infers identity from a sequence lower bound. | Set choice `id` to the descriptors key; submit and remember it unchanged. Paint pixels under a device label only when frame `deviceId` equals active status `deviceId`; hold/discard mismatches pending matching status. Include cached frames and both socket arrival orders. |
-| **Remote discovery** | `src/rigplane/web/server.py:5274` matches broad selectors to enumerated specs; line 5314 assigns `_iq_device` during listing. `src/rigplane/sdr/soapy_source.py:518` reconnects, opening original arguments at line 558: inventory can name A while acquisition opens B. | Return keyed inventory without changing active identity. Resolve the remembered key to its exact enumerated path before opening; verify opened-device observations through descriptors on every acquisition/reconnect. Only then publish that key in status/frames. Endpoints remain connection data, not hardware keys. |
+| **Status** | `_sdr_status_payload` in `src/rigplane/web/server.py` publishes the IQ device's server-created ID/label once a first-pixels sequence exists. Discovery can supply that record. | Publish `deviceId` from acquisition's descriptors key and label from its descriptor record. Separate remembered selection from active identity; clear the latter on loss/reopen until verified. Discovery and sequences cannot establish identity. |
+| **Frames** | `IqFftSource._emit` in `src/rigplane/sdr/scope_source.py` emits `NativeFrame` without device identity. `_on_frame` in `src/rigplane/scope/hub.py` assigns sequences under shared source `iq_fft`. | Carry acquisition's confirmed key as `deviceId` through native frames, hub, wire encoding/decoding, and frontend frames. Preserve it with buffered pixels; never stamp old pixels with current status identity. Keep source category and ordering separate. |
+| **Picker** | The IQ device listing handler in `src/rigplane/web/server.py` reuses IDs by spec equality or generates UUIDs. `frontend/src/components-v2/spectrum/ScopeSourceSelector.svelte` compares row IDs; `frontend/src/components/spectrum/SpectrumPanel.svelte` infers identity from a sequence lower bound. | Set choice `id` to the descriptors key; submit and remember it unchanged. Paint pixels under a device label only when frame `deviceId` equals active status `deviceId`; hold/discard mismatches pending matching status. Include cached frames and both socket arrival orders. |
+| **Remote discovery** | The IQ device listing handler in `src/rigplane/web/server.py` matches broad selectors to enumerated specs and assigns the active IQ device during listing. `_reader_loop` in `src/rigplane/sdr/soapy_source.py` reconnects, opening the original arguments in `_open_session`: inventory can name A while acquisition opens B. | Return keyed inventory without changing active identity. Resolve the remembered key to its exact enumerated path before opening; verify opened-device observations through descriptors on every acquisition/reconnect. Only then publish that key in status/frames. Endpoints remain connection data, not hardware keys. |
 
 ## Remembered choice and absence
 
@@ -51,11 +50,11 @@ Ambiguity blocks resumption pending explicit identification/reselection.
 
 1. **Refused SoapyRemote connection logging — separate small fix.** Reusing the
    key cannot reveal a filtered native log. In
-   `src/rigplane/sdr/soapy_source.py:179`, `_discovery_main`, enable native DEBUG
+   `_discovery_main` in `src/rigplane/sdr/soapy_source.py`, enable native DEBUG
    logging in the isolated probe before SoapySDR loads. Preserve the existing
    refusal reason/warning; verify with native logging or a level-aware fixture.
 2. **Unknown wire values hide a live trace — separate small fix.**
-   `frontend/src/lib/runtime/scope-stream.ts:277`, `ScopeStream.ingress`, must
+   `ScopeStream.ingress` in `frontend/src/lib/runtime/scope-stream.ts` must
    ignore unsupported source/type values before resetting caches or invoking
    the malformed callback that clears `frameSeen`. Verify that both unknown
    values leave the live trace visible.
