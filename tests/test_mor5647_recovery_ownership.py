@@ -197,7 +197,7 @@ async def test_detached_cleanup_defers_a_failed_connect(
     monkeypatch: pytest.MonkeyPatch,
     virtual_clock: VirtualClock,
 ) -> None:
-    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    radio = CoreRadio("test.invalid", model="IC-7610", auto_reconnect=False)
     mechanism = FakeMechanism()
     mechanism.queue_exception(RigplaneConnectionError("connect failed"))
     mechanism.set_soft_reconnect_failures(1)
@@ -257,7 +257,7 @@ async def test_failed_connect_release_does_not_join_its_recovery_waiter(
     monkeypatch: pytest.MonkeyPatch,
     virtual_clock: VirtualClock,
 ) -> None:
-    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    radio = CoreRadio("test.invalid", model="IC-7610", auto_reconnect=False)
     mechanism = FakeMechanism()
     mechanism.queue_exception(RigplaneConnectionError("connect failed"))
     lifecycle = CoreRadioSessionLifecycle(mechanism)
@@ -332,7 +332,7 @@ async def test_cancelled_joiner_does_not_abort_recovery_release(
     virtual_clock: VirtualClock,
     join_method: str,
 ) -> None:
-    radio = CoreRadio("test.invalid")
+    radio = CoreRadio("test.invalid", model="IC-7610")
     mechanism = FakeMechanism()
     mechanism.queue_ok()
     lifecycle = CoreRadioSessionLifecycle(mechanism, max_recovery_attempts=1)
@@ -390,7 +390,7 @@ async def test_cancelled_joiner_does_not_abort_recovery_release(
 async def test_cancelled_soft_reconnect_joiner_does_not_abort_connect(
     virtual_clock: VirtualClock,
 ) -> None:
-    radio = CoreRadio("test.invalid")
+    radio = CoreRadio("test.invalid", model="IC-7610")
     mechanism = FakeMechanism()
     mechanism.queue_ok()
     lifecycle = CoreRadioSessionLifecycle(mechanism)
@@ -445,7 +445,7 @@ async def test_cancelled_handoff_joiner_leaves_detached_owner_running(
     virtual_clock: VirtualClock,
     join_method: str,
 ) -> None:
-    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    radio = CoreRadio("test.invalid", model="IC-7610", auto_reconnect=False)
     mechanism = FakeMechanism()
     lifecycle = CoreRadioSessionLifecycle(mechanism)
     radio._session_lifecycle = lifecycle
@@ -492,7 +492,7 @@ async def test_cancelled_handoff_joiner_leaves_detached_owner_running(
 async def test_connect_joiner_observes_superseded_recovery_and_cleared_closing(
     virtual_clock: VirtualClock,
 ) -> None:
-    radio = CoreRadio("test.invalid")
+    radio = CoreRadio("test.invalid", model="IC-7610")
     mechanism = FakeMechanism()
     mechanism.queue_ok()
     lifecycle = CoreRadioSessionLifecycle(mechanism, max_recovery_attempts=1)
@@ -542,7 +542,7 @@ async def test_handoff_joiner_observes_supersession_even_if_predecessor_returns(
     virtual_clock: VirtualClock,
     join_method: str,
 ) -> None:
-    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    radio = CoreRadio("test.invalid", model="IC-7610", auto_reconnect=False)
     mechanism = FakeMechanism()
     lifecycle = CoreRadioSessionLifecycle(mechanism)
     radio._session_lifecycle = lifecycle
@@ -592,7 +592,7 @@ async def test_handoff_joiner_observes_supersession_even_if_predecessor_returns(
 async def test_cancelled_connect_owner_clears_connecting(
     virtual_clock: VirtualClock,
 ) -> None:
-    radio = CoreRadio("test.invalid")
+    radio = CoreRadio("test.invalid", model="IC-7610")
     mechanism = FakeMechanism()
     lifecycle = CoreRadioSessionLifecycle(mechanism)
     radio._session_lifecycle = lifecycle
@@ -634,7 +634,7 @@ async def test_preemption_waits_for_the_shielded_owner_to_finish_cleanup(
     virtual_clock: VirtualClock,
     owner_kind: str,
 ) -> None:
-    radio = CoreRadio("test.invalid", auto_reconnect=False)
+    radio = CoreRadio("test.invalid", model="IC-7610", auto_reconnect=False)
     radio._conn_state = RadioConnectionState.CONNECTED
     mechanism = FakeMechanism()
     lifecycle = CoreRadioSessionLifecycle(mechanism)
@@ -809,7 +809,7 @@ async def test_data_watchdog_rechecks_ownership_after_control_probe(
     virtual_clock: VirtualClock,
     interruption: str,
 ) -> None:
-    radio = CoreRadio("test.invalid")
+    radio = CoreRadio("test.invalid", model="IC-7610")
     radio._civ_transport = MockTransport()
     radio._conn_state = RadioConnectionState.CONNECTED
     radio._last_civ_data_received = virtual_clock() - 2
