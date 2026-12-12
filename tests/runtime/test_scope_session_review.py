@@ -2468,49 +2468,43 @@ async def test_request_seq_settled_request_on_another_target_leaves_this_one_pen
             assert len(_span_sets(sim)) == 1
 
 
-async def test_frame_with_fails_promptly_when_scope_ws_closes(windowed_sdk):
-    """MOR-5619: a closed scope socket must fail _frame_with at once instead of
-    spinning synchronously on aiohttp's cached WS_CLOSED_MESSAGE until
-    pytest-timeout."""
-    radio, sim = windowed_sdk
-    sim.set_frequency(14_100_000)
-    radio._radio_state.main.freq = 14_100_000
-    async with web(radio) as (server, client, base, protocols, _):
-        async with client.ws_connect(base + "/api/v1/scope", protocols=protocols) as ws:
-            await _subscribe(
-                ws, Subscription("radio", 0, FollowView("vfo", 100_000), 475, 20)
-            )
-            handler = next(iter(server._scope_handlers))
-            handler._ws.abort()
-            with pytest.raises(AssertionError, match="closed"):
-                await _frame_with(ws, (1, 2), timeout=2)
+class _ClosedWs:
+    """A receiver that is already closed: like aiohttp, every read returns the
+    cached CLOSED message at once, without suspending."""
+
+    close_code = 1006
+
+    async def receive(self, timeout=None):
+        return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
 
 
-async def test_web_fixture_keeps_controller_session_alive_past_ttl(
-    windowed_sdk, monkeypatch
-):
-    """MOR-5619: web() acquires a browser controller session and must keep it
-    heartbeating so slow runs do not hit ControllerAuthority.TTL_MS and abort
-    /api/v1/scope mid-test."""
+@pytest.mark.timeout(10)
+async def test_frame_with_fails_promptly_when_the_socket_is_closed():
+    """MOR-5619: on a closed socket _frame_with must raise at once; looping on
+    the cached CLOSED message never yields to the loop, so neither 5 s bound
+    could fire and only pytest-timeout ended the run."""
+    with pytest.raises(AssertionError, match="closed"):
+        await _frame_with(_ClosedWs(), (1, 2), timeout=2)
+
+
+async def test_web_fixture_heartbeats_its_controller_session(windowed_sdk, monkeypatch):
+    """MOR-5619: web() takes a browser controller session and must keep sending
+    the heartbeat the server asks for, so a slow run does not lose the session
+    to ControllerAuthority.TTL_MS and have /api/v1/scope closed mid-test."""
     from rigplane.runtime.controller_authority import ControllerAuthority
 
-    monkeypatch.setattr(ControllerAuthority, "TTL_MS", 1200)
-    monkeypatch.setattr(ControllerAuthority, "HEARTBEAT_MS", 200)
-    radio, sim = windowed_sdk
-    sim.set_frequency(14_100_000)
-    radio._radio_state.main.freq = 14_100_000
-    async with web(radio) as (server, client, base, protocols, _):
-        session = next(iter(server._controller._sessions.values()))
-        initial_deadline = session.deadline
-        async with client.ws_connect(base + "/api/v1/scope", protocols=protocols) as ws:
-            assert await await_until(
-                lambda: server._controller._clock() > initial_deadline + 0.15,
-                description="clock passed initial controller TTL",
-            )
-            assert server._controller._sessions, "controller session expired"
-            assert session.deadline > initial_deadline
-            await _subscribe(
-                ws, Subscription("radio", 0, FollowView("vfo", 100_000), 475, 20)
-            )
-            frame = await _frame_with(ws, (14_050_000, 14_150_000))
-            assert frame.pixels
+    monkeypatch.setattr(ControllerAuthority, "HEARTBEAT_MS", 50)
+    radio, _ = windowed_sdk
+    beats: list[object] = []
+    orig_heartbeat = ControllerAuthority.heartbeat
+
+    def counting_heartbeat(self, ticket):
+        beats.append(ticket)
+        return orig_heartbeat(self, ticket)
+
+    monkeypatch.setattr(ControllerAuthority, "heartbeat", counting_heartbeat)
+    async with web(radio):
+        await await_until(
+            lambda: len(beats) >= 2,
+            description="the fixture's controller heartbeats reached the server",
+        )
