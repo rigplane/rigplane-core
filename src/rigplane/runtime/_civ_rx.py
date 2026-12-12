@@ -29,6 +29,7 @@ from rigplane.core.civ import (
     request_key_from_frame,
 )
 from rigplane.commands.commander import IcomCommander, Priority
+from rigplane.runtime.session_lifecycle import LifecycleState
 from rigplane.commands.scope import SCOPE_SELECTOR_MAIN, SCOPE_SELECTOR_SUB
 from rigplane.commands import (
     CONTROLLER_ADDR,
@@ -1672,6 +1673,8 @@ class CivRuntime:
                     if recovering
                     else _CIV_DATA_WATCHDOG_TIMEOUT / 2
                 )
+                if self._handoff_in_progress():
+                    continue
 
                 now = time.monotonic()
                 if last_rx_advance is None:
@@ -1919,6 +1922,13 @@ class CivRuntime:
                 reason,
             )
             return False
+        if self._handoff_in_progress():
+            logger.info(
+                "civ-data-watchdog: notice deferred (%s): "
+                "a session owner is still running",
+                reason,
+            )
+            return False
         self._spawn_recovery_task(full_reconnect_reason=reason)
         return True
 
@@ -2156,7 +2166,8 @@ class CivRuntime:
         """Continuously consume CI-V transport packets and route events."""
         assert self._host._civ_transport is not None
         self._active_rx_source_generation = source_generation
-        self._host._last_civ_data_received = time.monotonic()
+        if source_generation == self._host._civ_epoch:
+            self._host._last_civ_data_received = time.monotonic()
         try:
             while self._host._civ_transport is not None:
                 receiving_transport = self._host._civ_transport
@@ -2180,10 +2191,11 @@ class CivRuntime:
                 for pkt in packets:
                     if len(pkt) <= CIV_HEADER_SIZE:
                         continue
-                    self._host._last_civ_data_received = time.monotonic()
-                    self._soft_recovery_epoch = None
-                    self._host._civ_stream_ready = True
-                    self._host._civ_recovering = False
+                    if source_generation == self._host._civ_epoch:
+                        self._host._last_civ_data_received = time.monotonic()
+                        self._soft_recovery_epoch = None
+                        self._host._civ_stream_ready = True
+                        self._host._civ_recovering = False
                     payload = pkt[CIV_HEADER_SIZE:]
                     frames: list[tuple[bytes, CivFrame]] = []
                     for frame_bytes in iter_civ_frames(payload):
@@ -4809,23 +4821,35 @@ class CivRuntime:
             )
 
     def _handoff_in_progress(self) -> bool:
-        """The data watchdog's detached recovery still owes the lifecycle its
-        recovery (``_watchdog_recover``): it is live and no lifecycle recovery
-        is running yet.
-        """
-        live = self._reconnect_task
-        if live is None or live.done():
-            return False
-        return not self._host._session_lifecycle.recovery_in_flight()
+        """An existing owner is connecting, releasing or recovering the session."""
+        host = self._host
+        lifecycle = host._session_lifecycle
+        return (
+            any(
+                task is not None and not task.done()
+                for task in (
+                    self._reconnect_task,
+                    host._reconnect_task,
+                    self._fast_reconnect_task,
+                )
+            )
+            or lifecycle.recovery_in_flight()
+            or lifecycle.state
+            in (
+                LifecycleState.CONNECTING,
+                LifecycleState.COOLDOWN,
+                LifecycleState.CLOSING,
+            )
+            or host._connect_lock.locked()
+        )
 
     async def _wait_for_civ_transport_recovery(
         self, timeout: "float | None" = None
     ) -> None:
         """Wait for CI-V transport recovery or trigger a fast soft-reconnect.
 
-        Never a second recovery beside the data watchdog's own hand-off
-        (MOR-5569): until that hand-off starts the lifecycle recovery, this
-        wait only waits.
+        While an existing owner releases or rebuilds the session, this wait
+        stays pending (MOR-5569, MOR-5647).
         """
         wait_timeout = (
             timeout
@@ -4856,17 +4880,8 @@ class CivRuntime:
             # rebuild-on-stall fix in ``soft_reconnect``, kicking it now makes
             # the poller actively drive recovery.
             #
-            # Not while the watchdog's own recovery still owes the lifecycle
-            # its hand-off (MOR-5569). Between ``_force_cleanup_civ`` and that
-            # ``soft_reconnect()`` the recovery releases the control session;
-            # a kick inside that release ran the lifecycle recovery as a
-            # second driver on the same transports. The re-login completed
-            # first, the release then lost the old socket's close
-            # confirmation behind the new endpoint, waited out its 1 s bound,
-            # and its tail (``conn_state = DISCONNECTED``) landed on the fresh
-            # session: the lifecycle stayed CONNECTED and nothing ever
-            # reconnected. Once the lifecycle recovery runs, a kick only
-            # coalesces onto it, as before.
+            # The pending poll waits while the existing recovery owner releases
+            # and rebuilds the link (MOR-5569, MOR-5647).
             stalled = civ_t is not None and not getattr(self._host, "_connected", False)
             if (
                 (civ_t is None or stalled)

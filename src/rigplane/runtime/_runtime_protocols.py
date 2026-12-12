@@ -55,11 +55,13 @@ class CivRuntimeHost(Protocol):
     # CI-V RX pump and watchdog tasks
     _civ_rx_task: "asyncio.Task[None] | None"
     _civ_data_watchdog_task: "asyncio.Task[None] | None"
+    _reconnect_task: "asyncio.Task[None] | None"
 
     # CI-V health / recovery state
     _civ_stream_ready: bool
     _civ_recovering: bool
     _civ_recovery_lock: asyncio.Lock
+    _connect_lock: asyncio.Lock
     _civ_recovery_wait_timeout: float
     _session_lifecycle: CoreRadioSessionLifecycle
 

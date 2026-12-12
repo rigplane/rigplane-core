@@ -127,6 +127,8 @@ async def watchdog_loop(radio: IcomRadio) -> None:
                 last_health_log = now
 
             if idle > radio._watchdog_timeout:
+                if radio._civ_runtime._handoff_in_progress():
+                    continue
                 logger.warning(
                     "Watchdog: no activity for %.1fs, triggering reconnect",
                     idle,

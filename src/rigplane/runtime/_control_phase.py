@@ -564,10 +564,12 @@ class ControlPhaseRuntime:
             h._advance_civ_generation("connect")
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
+            await civ_rt.stop_pump()
             civ_rt.start_pump()
             civ_rt.start_data_watchdog()
             civ_rt.start_worker()
         else:
+            await h._stop_civ_rx_pump()
             h._start_civ_rx_pump()
             h._start_civ_data_watchdog()
             h._start_civ_worker()
@@ -1657,23 +1659,6 @@ class ControlPhaseSessionMechanism:
         double) simply has nothing to tear down.  Same idiom as
         ``_stop_audio_watchdog`` in :meth:`ControlPhaseRuntime.disconnect`.
 
-        Side benefit worth naming, because it looks accidental otherwise: this
-        await also unwedges a 3.11-only teardown hang.  ``_arm_managed_tx``'s
-        PTT probe is the last thing ``connect()`` does, and when it times out
-        its ``asyncio.wait_for`` cancels the in-flight CI-V execute task.  On
-        3.12+ ``wait_for`` is built on ``asyncio.timeouts``, which unwinds the
-        probing task through ``__aexit__`` and costs enough loop ticks for the
-        commander worker to drain that cancelled execute before ``connect()``
-        returns.  3.11's future-juggling ``wait_for`` returns in fewer ticks,
-        so the worker is still parked on ``await execute_task`` when teardown
-        arrives — and ``IcomCommander._loop`` classifies the cancel it then
-        receives by ``item.future.cancelled()``, which the probe's timeout
-        already set.  The worker's own ``stop()`` cancel is read as the
-        caller's, swallowed by the ``continue``, and ``stop()`` waits on a
-        worker that has gone back to ``queue.get()`` forever.  Any yield before
-        the release closes that window; this one is here for the production
-        reason above, and the commander's cancel classification is the real
-        (pre-existing, managed-TX-independent) bug behind the hang.
         """
         shutdown = getattr(host, "_shutdown_managed_tx", None)
         if shutdown is None:

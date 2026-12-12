@@ -1909,11 +1909,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         ``end_external_cat_session()`` (managed-runtime crash/restart, a dropped
         Hamlib bridge) would keep cooperating pollers paused forever, freezing
         ``radio_state`` while rigctld/web serve a stale frequency.
-
-        Managed TX is armed last (MOR-1016): it captures the CI-V transport
-        this connect just built, and it must not delay the state fetch every
-        consumer waits on. It never raises — see :meth:`_arm_managed_tx` — so
-        ``connect()`` returns with ``managed_tx`` published either way.
         """
         async with self._connect_lock:
             if self.connected:
@@ -2331,13 +2326,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         connect, owner connect, the resident reconnect loop), so a full
         reconnect behaves exactly like a fresh connect.
         """
+        epoch = self._civ_epoch
+        await self._arm_managed_tx()
         if self._connect_tail_pending:
             return  # the radio is not answering yet; its first answer runs this
-        epoch = self._civ_epoch
         await self._fetch_initial_state()
         if self._civ_epoch != epoch:
             return
-        await self._arm_managed_tx()
         await self._scope_session_ready()
         # The web layer discards its VFO identity when the connection drops
         # and only the reconnect callback re-selects it (the soft path runs

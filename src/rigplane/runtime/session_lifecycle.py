@@ -885,6 +885,9 @@ class CoreRadioSessionLifecycle:
     # ------------------------------------------------------------------
 
     async def connect(self) -> None:
+        recovery = self._recover_task
+        if recovery is not None and not recovery.done():
+            await recovery
         # T9: coalesce a concurrent/duplicate connect onto the in-flight one.
         if self._connect_task is not None and not self._connect_task.done():
             await self._connect_task
@@ -1308,6 +1311,10 @@ class CoreRadioSessionLifecycle:
             recovery.cancel()
 
     async def soft_reconnect(self) -> None:
+        connecting = self._connect_task
+        if connecting is not None and not connecting.done():
+            await connecting
+            return
         # Coalesce concurrent recovery onto the in-flight one.
         recovery = self._recover_task
         if recovery is None or recovery.done():
