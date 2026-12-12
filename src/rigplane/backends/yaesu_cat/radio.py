@@ -2259,6 +2259,12 @@ class YaesuCatRadio:
             ):
                 raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
             return ActuationResult.REJECTED
+        except CommandRejectedError:
+            # MOR-5656: "?;" to KY P1 0 means nothing is playing, so the
+            # stop has nothing to stop. Other refusals stay rejected.
+            if operation is AbortOperation.STOP_CW:
+                return ActuationResult.ACCEPTED
+            return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
         if operation is not ActuationOperation.FORCE_RECEIVE:

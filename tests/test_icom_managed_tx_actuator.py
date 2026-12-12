@@ -104,8 +104,7 @@ async def test_manual_cw_stop_ng_is_an_idempotent_success(
         bytes.fromhex("fe fe 94 e0 17 ff fd"), priority=Priority.IMMEDIATE
     )
     assert any(
-        record.levelno == logging.DEBUG
-        and "nothing to stop" in record.getMessage()
+        record.levelno == logging.DEBUG and "nothing to stop" in record.getMessage()
         for record in caplog.records
     )
     assert not any(record.levelno >= logging.WARNING for record in caplog.records)
