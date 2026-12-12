@@ -469,8 +469,11 @@ export interface AudioCandidateSummaryPublic {
  *
  * Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
  * ``source`` and ``quality``. A declared read failure adds a
- * ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
- * that contradicts a profile availability condition.
+ * ``message`` to its unobserved entry, plus the ``messageKey`` locale-table
+ * code and its ``messageParams`` so receivers render the sentence in the
+ * operator's language (``message`` stays as the fallback for receivers
+ * that do not know the key). ``unavailableMode`` carries the mode that
+ * contradicts a profile availability condition.
  *
  * ``available`` and ``stale`` come from an observed entry's freshness
  * (``runtime_helpers._freshness_availability``). ``missing``,
@@ -489,6 +492,10 @@ export interface FieldStatusPublic {
   freshness: "unknown" | "fresh" | "stale";
   availability: "missing" | "available" | "stale" | "unavailable" | "undeclared";
   message?: string | null;
+  messageKey?: string | null;
+  messageParams?: {
+    [k: string]: string;
+  } | null;
   unavailableMode?: string | null;
   lastObservedMonotonic?: number | null;
   maxAge?: number | null;
