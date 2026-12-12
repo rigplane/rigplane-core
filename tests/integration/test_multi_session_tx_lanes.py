@@ -607,7 +607,15 @@ async def test_path6_operator_mic_held_through_a_remote_unkey_blocks_until_it_le
 
         arena.sim._set_simulated_ptt = acked_but_kept  # type: ignore[method-assign]  # noqa: SLF001
         assert (await a.primary.command("unkey", "ptt_off")).get("ok")
-        await _wait_released(arena.stack.composition)
+
+        def release_detail() -> str:
+            off_wire = sum(1 for _, on in arena.sim.ptt_set_writes if not on)
+            rf = resolve_rf_state(arena.web.command_state_store.snapshot())
+            ws = len(arena._clients)  # noqa: SLF001
+            rig = len(arena._rigs)  # noqa: SLF001
+            return f"sim_ptt={arena.sim.ptt_on} off_wire={off_wire} rf={rf} ws={ws} rig={rig}"
+
+        await _wait_released(arena.stack.composition, detail=release_detail)
         await _wait_tx_read_after_unkey(arena)
         writes = len(arena.sim.ptt_set_writes)
         for ws in (a.primary, b.primary, legacy):

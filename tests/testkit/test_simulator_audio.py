@@ -260,10 +260,14 @@ async def _server_with_guarded_dummy(
 
 
 async def _open_audio(client: _UdpClient, server: MockIcomRadio) -> int:
-    """AYT→IAH then the audio OpenClose(open); returns the radio id."""
+    """AYT→IAH then the audio OpenClose(open); returns the radio id.
+
+    RX audio an earlier stream sent to a recycled local port may still arrive
+    ahead of the reply (a real radio streams on after an unclean client exit
+    too); it is skipped, as Core's discovery skips it (MOR-5618).
+    """
     client.send(_ayt(), server.audio_port)
-    iah = await client.recv()
-    assert struct.unpack_from("<H", iah, 4)[0] == _PT_I_AM_HERE
+    iah = await _recv_i_am_here(client)
     client.send(_audio_openclose(seq=0), server.audio_port)
     return struct.unpack_from("<I", iah, 8)[0]
 
@@ -273,8 +277,7 @@ async def _open_audio_as(
 ) -> int:
     """AYT→IAH then the audio OpenClose(open) from ``sender_id``."""
     client.send(_ayt(), server.audio_port)
-    iah = await client.recv()
-    assert struct.unpack_from("<H", iah, 4)[0] == _PT_I_AM_HERE
+    iah = await _recv_i_am_here(client)
     client.send(_audio_open_as(sender_id), server.audio_port)
     return struct.unpack_from("<I", iah, 8)[0]
 
@@ -381,6 +384,45 @@ async def _recv_type(client: _UdpClient, ptype: int, timeout: float = 2.0) -> by
         pkt = await client.recv(timeout=max(0.05, deadline - time.monotonic()))
         if struct.unpack_from("<H", pkt, 4)[0] == ptype:
             return pkt
+
+
+async def _recv_i_am_here(client: _UdpClient) -> bytes:
+    """Receive the I-Am-Here reply, skipping RX audio queued ahead of it.
+
+    One 2 s bound for the whole wait, not per datagram: a stream that keeps
+    arriving cannot stretch it.
+    """
+
+    async def _skip_to_reply() -> bytes:
+        while True:
+            pkt = await client.queue.get()
+            if struct.unpack_from("<H", pkt, 4)[0] == _PT_I_AM_HERE:
+                return pkt
+
+    return await asyncio.wait_for(_skip_to_reply(), 2.0)
+
+
+def _take_i_am_here(client: _UdpClient) -> bytes | None:
+    """Pop queued packets up to the I-Am-Here reply; the ones before it are
+    RX audio still in flight to a recycled local port (MOR-5618)."""
+    while not client.queue.empty():
+        pkt = client.queue.get_nowait()
+        if struct.unpack_from("<H", pkt, 4)[0] == _PT_I_AM_HERE:
+            return pkt
+    return None
+
+
+async def _await_rx_frame(client: _UdpClient) -> bytes:
+    """Wait until an RX audio datagram arrives on ``client`` and return it."""
+
+    def _take() -> bytes:
+        while not client.queue.empty():
+            pkt = client.queue.get_nowait()
+            if len(pkt) > AUDIO_HEADER_SIZE:
+                return pkt
+        return b""
+
+    return await await_until(_take, description="simulator RX audio frame")
 
 
 def _u16be(pkt: bytes, off: int) -> int:
@@ -700,6 +742,19 @@ async def test_audio_port_handshake_and_no_stream_before_open(
     assert server.audio_rx_frames_sent == 0
 
 
+async def test_open_audio_skips_rx_audio_still_in_flight_ahead_of_the_reply(
+    server: MockIcomRadio, client: _UdpClient
+) -> None:
+    """A stream that ended on a port this client now owns can still deliver
+    RX audio first; the open waits for the I-Am-Here behind it (MOR-5618)."""
+    for _ in range(5):
+        client.queue.put_nowait(bytes(1388))  # type 0: an RX data packet
+    radio_id = await _open_audio(client, server)
+
+    assert radio_id != 0
+    await _await_audio_open(server)
+
+
 # ---------------------------------------------------------------------------
 # RX keeps flowing across a CI-V-only soft reconnect (recorded, MOR-3361)
 # ---------------------------------------------------------------------------
@@ -820,11 +875,20 @@ async def test_audio_port_silence_blacks_out_only_the_audio_port(
     ctrl = await _udp()
     try:
         await _open_audio(client, server)
-        assert _rx_frames(await _collect_audio(client, 0.1))
+        await _await_rx_frame(client)
 
+        before = time.monotonic()
         server.audio_port_silence(at=0.0, for_seconds=0.5)
-        await asyncio.sleep(0.02)  # the window arms on the next loop tick
+        await await_until(
+            lambda: server._audio_silent_until > 0,
+            description="audio silence window to arm",
+        )
+        after = time.monotonic()
+        # The window lasts exactly what was asked, whatever a loaded host does to the
+        # waits below: its end was set between ``before`` and ``after``, 0.5 s ahead.
+        assert before + 0.5 <= server._audio_silent_until <= after + 0.5
         await _drain(client)  # pre-window packets still arriving
+        sent_while_silent = server.audio_rx_frames_sent
         client.send(_ayt(), server.audio_port)
         await client.expect_silence(0.12)
         client.send(_ping(), server.audio_port)
@@ -833,16 +897,18 @@ async def test_audio_port_silence_blacks_out_only_the_audio_port(
         ctrl.send(_ayt(), server.control_port)  # control port unaffected
         assert struct.unpack_from("<H", await ctrl.recv(), 4)[0] == _PT_I_AM_HERE
 
-        await asyncio.sleep(0.35)  # window expired
+        await await_until(
+            lambda: server.audio_rx_frames_sent > sent_while_silent,
+            description="RX audio to resume after silence window",
+        )
         client.send(_ayt(), server.audio_port)
         await _recv_type(client, _PT_I_AM_HERE)
 
-        frames = _rx_frames(await _collect_audio(client, 0.2))
-        assert frames  # RX resumed with the window
+        frame = await _await_rx_frame(client)
         # Both sequences keep stepping through the silence while nothing is
         # sent, modelling the recorded outage where the client saw lost
         # packets (`audio_rx_frames_sent` counts only sent packets).
-        assert _u16be(frames[0][1], 0x12) > 24
+        assert _u16be(frame, 0x12) > 24
     finally:
         ctrl.close()
 

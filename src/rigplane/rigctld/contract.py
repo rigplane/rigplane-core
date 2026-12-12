@@ -535,3 +535,7 @@ class RigctldConfig:
     wsjtx_data_mode: int | None = None  # explicit DATA sub-mode for packet modes
     wsjtx_data_mod_input: int | None = None  # optional DATAx modulation source
     command_rate_limit: float | None = None  # max cmds/sec per client, None=unlimited
+    ts2000: bool = False
+    ts2000_host: str = "127.0.0.1"
+    ts2000_port: int = 4533
+    rigctld_enabled: bool = True

@@ -12,14 +12,6 @@ PR1 gave ``CoreRadio`` the real class member
    unsupervised ``set_ptt`` path -- because a radio that was never connected
    keeps ``self._managed_tx_runtime`` at its ``None`` default.
 
-PR2 makes it real: ``connect()`` builds the runtime, captures the CI-V
-transport it just opened and seeds the authoritative OFF, so a connected radio
-publishes a supervisor every ingress binds. What that adds here is the
-three-step handshake and, more importantly, its failure mode -- a rig that
-cannot be supervised must degrade to refusing TX, never back to ``None``,
-because ``None`` hands the next key to the unsupervised legacy write with no
-lease, no owner and no watchdog (MOR-1193).
-
 PR7 closes the series with the evidence and the escape hatch. The evidence is
 identity: one radio hands Web, CLI and SDK the *same* supervisor object, two
 radios stay isolated down to their leases, and exactly one module in the
@@ -334,13 +326,7 @@ class _AssembledRadio(CoreRadio):
 
 
 class _MutePtt(_Provider):
-    """A rig that passes the probe, captures its port, then goes quiet.
-
-    Exactly what ``CoreRadio._request_authoritative_ptt_read`` raises when the
-    response is not authoritative for the request -- the shape of a seed
-    failure on an already-captured port, which is the one that walks into the
-    retirement trap.
-    """
+    """A rig that passes the probe but cannot seed an authoritative reading."""
 
     async def _request_authoritative_ptt_read(
         self, *, provider_generation: int, observer: _Observer
@@ -441,10 +427,6 @@ class _FakeCivLink:
 
 
 async def test_the_seeded_off_is_what_lets_a_key_through() -> None:
-    # Nothing polls PTT periodically, so ``request_on`` would answer
-    # RADIO_NOT_OFF forever if arming skipped the ``request_fresh_ptt`` step.
-    # This is the test that pins step 3: drop the seed and every key on every
-    # managed rig is refused, silently and permanently.
     radio = await _connected()
     api = ManagedTxApi.bind(radio, _OWNER)
     assert api is not None
@@ -461,27 +443,21 @@ async def test_the_seeded_off_is_what_lets_a_key_through() -> None:
 # --- (b) a rig that cannot be supervised degrades, never disappears --------
 
 
-async def test_a_rig_that_never_answers_ptt_stays_managed_and_refuses_tx() -> None:
-    # A rig that does not implement 0x1C 0x00 at all: the probe settles it
-    # before any port is captured.
+async def test_a_failed_probe_keeps_managed_ptt_usable() -> None:
     radio = await _connected(answers_probe=False)
-
-    # connect() returned normally -- the arming failure never propagated --
-    # and the member is still published.
-    assert radio.managed_tx is not None
-    snapshot = radio.tx_snapshot
-    assert snapshot is not None
-    assert snapshot.provider_ready is False
-
-    api = ManagedTxApi.bind(radio, _OWNER)
-    assert api is not None  # NOT the legacy path: bind still finds a supervisor
-
-    transition = await api.set_ptt(True)
-
-    # Fail closed: refused for a stated reason, and nothing reached the wire.
-    assert transition.outcome is TxOutcome.NOT_READY
-    assert transition.snapshot.lease_id is None
-    assert radio.provider.log == []
+    try:
+        assert radio.managed_tx is not None
+        assert radio.tx_snapshot is not None
+        assert radio.tx_snapshot.provider_ready
+        assert radio.tx_snapshot.radio_tx is RadioTx.UNKNOWN
+        api = ManagedTxApi.bind(radio, _OWNER)
+        assert api is not None
+        assert (await api.set_ptt(True)).outcome is TxOutcome.ACCEPTED
+        await api.set_ptt(False)
+        assert "ptt(on)" in radio.provider.log
+        assert "ptt(off)" in radio.provider.log
+    finally:
+        await radio.disconnect()
 
 
 async def test_a_rig_that_fails_the_probe_keeps_its_civ_session() -> None:
@@ -500,32 +476,43 @@ async def test_a_rig_that_fails_the_probe_keeps_its_civ_session() -> None:
     assert radio._managed_tx_armed_epoch == radio._civ_epoch
 
 
-async def test_a_failed_seed_leaves_the_radio_armable_on_the_next_epoch() -> None:
-    # The residual exposure the probe narrows but cannot close: a rig that
-    # answers the probe and then drops the seed reply. The retirement fires,
-    # which advances the CI-V epoch by itself. That must read as "eligible
-    # again", not as a latched-off radio: the same runtime object arms cleanly
-    # next time, so every facade already bound to it starts working without
-    # rebinding.
+async def test_a_failed_seed_keeps_the_provider_ready_and_unknown() -> None:
     radio = await _connected(_MutePtt([]))
-    runtime = radio._managed_tx_runtime
-    assert runtime is not None
-    assert radio.tx_snapshot is not None
-    assert radio.tx_snapshot.provider_ready is False
-    # The stated cost: the retirement took the CI-V transport with it, so the
-    # data watchdog will reconnect. That reconnect is what supplies the next
-    # epoch -- the attempt is not silently retried on a dead port, and it is
-    # not latched off either.
-    assert radio._civ_transport is None
-    assert radio._managed_tx_armed_epoch != radio._civ_epoch
+    try:
+        runtime = radio._managed_tx_runtime
+        assert runtime is not None
+        assert radio.tx_snapshot is not None
+        assert radio.tx_snapshot.provider_ready
+        assert radio.tx_snapshot.radio_tx is RadioTx.UNKNOWN
+        assert radio._civ_transport is not None
+        api = ManagedTxApi.bind(radio, _OWNER)
+        assert api is not None
+        assert (await api.set_ptt(True)).outcome is TxOutcome.ACCEPTED
+        assert "ptt(on)" in radio.provider.log
+        assert "ptt(off)" not in radio.provider.log
+        await api.set_ptt(False)
+        assert "ptt(off)" in radio.provider.log
+        assert radio._managed_tx_runtime is runtime
+        assert (await api.set_ptt(True)).outcome is TxOutcome.ACCEPTED
+        await api.set_ptt(False)
+        assert radio.provider.log.count("ptt(on)") == 2
+        assert radio.provider.log.count("ptt(off)") == 2
+    finally:
+        await radio.disconnect()
 
-    radio.provider = _Provider(radio.provider.log)
-    await radio._arm_managed_tx()
 
-    assert radio._managed_tx_runtime is runtime
-    snapshot = radio.tx_snapshot
-    assert snapshot is not None
-    assert (snapshot.provider_ready, snapshot.radio_tx) == (True, RadioTx.OFF)
+async def test_failed_arm_does_not_start_an_independent_read_retry(
+    virtual_clock,
+) -> None:
+    radio = await _connected(_MutePtt([]))
+    try:
+        generation = radio.tx_snapshot.provider_generation
+        await virtual_clock.elapse(5)
+        assert radio.provider.log == ["read_ptt"]
+        assert radio.tx_snapshot.provider_ready
+        assert radio.tx_snapshot.provider_generation == generation
+    finally:
+        await radio.disconnect()
 
 
 # --- (d) one arming attempt per CI-V epoch ---------------------------------
@@ -566,7 +553,7 @@ async def test_a_fresh_epoch_re_arms_the_very_same_runtime() -> None:
     await radio.connect()
 
     assert radio._managed_tx_runtime is runtime
-    assert radio.provider.log == ["read_ptt", "read_ptt"]
+    assert radio.provider.log == ["read_ptt", "ptt(off)", "read_ptt", "read_ptt"]
     snapshot = radio.tx_snapshot
     assert snapshot is not None
     assert (snapshot.provider_ready, snapshot.radio_tx) == (True, RadioTx.OFF)
@@ -696,6 +683,7 @@ async def test_soft_disconnect_parks_the_provider_and_recovery_re_arms_it() -> N
     assert transition.outcome is TxOutcome.NOT_READY
     assert transition.snapshot.lease_id is None
     assert "ptt(on)" not in radio.provider.log
+    assert radio.provider.log.count("ptt(off)") == 1
 
     # What ``soft_reconnect`` then does: a rebuilt CI-V port on a fresh
     # generation, and the re-arm it drives before any consumer's recovery (that

@@ -187,7 +187,10 @@ from .handlers import (  # noqa: TID251
     DiagnosticsHandler,
     ScopeHandler,
 )
-from .handlers.audio import browser_tx_audio_facts  # noqa: TID251
+from .handlers.audio import (  # noqa: TID251
+    ListeningPipelineFactory,
+    browser_tx_audio_facts,
+)
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
 from ..core.host_guard import (  # noqa: TID251
@@ -1126,6 +1129,7 @@ class WebConfig:
     # PCM16↔Opus switching on detected slow/lossy links. Off (default) =
     # static MOR-584 per-connection codecs, never switched mid-stream.
     audio_adaptive_egress: bool = False
+    listening_pipeline_factory: ListeningPipelineFactory | None = None
     # Extra Host-header names admitted by the Host allowlist (MOR-2880).
     # Repeatable via the CLI's --allowed-host flag.
     allowed_hosts: tuple[str, ...] = ()
@@ -1477,6 +1481,7 @@ class WebServer:
             on_client_count_change=self._broadcast_ws_client_state_update,
             on_rx_start_status_change=self._on_rx_start_status_change,
             adaptive_egress=self._config.audio_adaptive_egress,
+            listening_pipeline_factory=self._config.listening_pipeline_factory,
         )
         self._hardware_scope_available = _supports_scope(radio)
         # Gated WebRTC transport session manager (A2.3 / MOR-307). Lazily

@@ -261,8 +261,6 @@ def submission_refusal_reason(
     reason = getattr(transition, "reason", None)
     if isinstance(reason, ManagedTxRefusalReason):
         return reason
-    if submission_refused_for_release_debt(submission):
-        return ManagedTxRefusalReason.RELEASE_IN_PROGRESS
     intent = getattr(getattr(transition, "state", None), "intent", None)
     owner_token = getattr(intent, "owner_token", None)
     if (
@@ -272,25 +270,6 @@ def submission_refusal_reason(
     ):
         return ManagedTxRefusalReason.TX_HELD_BY_OTHER
     return ManagedTxRefusalReason.OTHER
-
-
-def submission_refused_for_release_debt(submission: object) -> bool:
-    """Whether a refused receipt proves a release is still owed (MOR-3810).
-
-    Only the receipt's immutable transition state is evidence (the MOR-3684
-    discipline): a rejected key-down returns the held state, and
-    ``release_required`` together with an RX intent means a release is
-    being sought, not a latched transmit (which also owes a release) or a
-    missing authority.
-    """
-    state = getattr(getattr(submission, "transition", None), "state", None)
-    return (
-        getattr(submission, "outcome", None) is ManagedTxOutcome.REJECTED
-        and state is not None
-        and bool(getattr(state, "release_required", False))
-        and getattr(getattr(state, "intent", None), "kind", None)
-        is ManagedTxIntentKind.RX
-    )
 
 
 def _token(
@@ -304,6 +283,17 @@ def _token(
         state.effect_epoch if effect_epoch is None else effect_epoch,
         attempt_id,
     )
+
+
+def _refuse_for_force_release_debt(state: ManagedTxState) -> bool:
+    """Whether a key must wait for a non-ordinary release debt (MOR-5576).
+
+    Only the debt an ordinary release leaves behind (``PTT_RELEASE``)
+    admits a rapid re-key. A ``FORCE_RELEASE`` debt — the startup unkey,
+    a failed key, a link loss — refuses exactly as before. The release
+    plan already tells the two apart, so no new flag is needed.
+    """
+    return state.release_required and state.release_plan is not ReleasePlan.PTT_RELEASE
 
 
 def _on(
@@ -389,17 +379,25 @@ def reduce_managed_tx(
     if isinstance(event, PttDown):
         if state.intent == ManagedTxIntent.ptt(event.owner_token):
             return ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
-        if state.intent.kind is not ManagedTxIntentKind.RX or state.release_required:
+        if state.intent.kind is not ManagedTxIntentKind.RX:
             return ManagedTxTransition(
                 state,
                 ManagedTxOutcome.REJECTED,
                 reason=(
-                    ManagedTxRefusalReason.RELEASE_IN_PROGRESS
-                    if state.intent.kind is ManagedTxIntentKind.RX
-                    else ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                    ManagedTxRefusalReason.TX_HELD_BY_OTHER
                     if state.intent.kind is ManagedTxIntentKind.PTT
                     else ManagedTxRefusalReason.OTHER
                 ),
+            )
+        # MOR-5576: only the debt of an ordinary release admits a rapid
+        # re-key. A FORCE_RELEASE debt (startup unkey, failed key, link
+        # loss) still refuses exactly as before; the release plan already
+        # tells the two apart, so no new flag is needed.
+        if _refuse_for_force_release_debt(state):
+            return ManagedTxTransition(
+                state,
+                ManagedTxOutcome.REJECTED,
+                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
             )
         return _on(
             state,
@@ -411,15 +409,17 @@ def reduce_managed_tx(
     if isinstance(event, TransmitOn):
         if state.intent.kind is ManagedTxIntentKind.TRANSMIT:
             return ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
-        if state.intent.kind is not ManagedTxIntentKind.RX or state.release_required:
+        if state.intent.kind is not ManagedTxIntentKind.RX:
             return ManagedTxTransition(
                 state,
                 ManagedTxOutcome.REJECTED,
-                reason=(
-                    ManagedTxRefusalReason.RELEASE_IN_PROGRESS
-                    if state.intent.kind is ManagedTxIntentKind.RX
-                    else ManagedTxRefusalReason.TX_HELD_BY_OTHER
-                ),
+                reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
+            )
+        if _refuse_for_force_release_debt(state):
+            return ManagedTxTransition(
+                state,
+                ManagedTxOutcome.REJECTED,
+                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
             )
         return _on(
             state,
