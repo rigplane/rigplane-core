@@ -5358,11 +5358,13 @@ class CivRuntime:
             # exception that ``result()`` re-raises here.
             nak_pending.result()
             logger.debug(
-                "CI-V command 0x%02X refused (NAK)",
+                "CI-V command 0x%02X refused (NAK); request=%s",
                 request_key.command,
+                civ_frame.hex(" "),
             )
             raise CommandRejectedError(
-                f"CI-V command 0x{request_key.command:02X} refused (NAK)"
+                f"CI-V command 0x{request_key.command:02X} refused (NAK); "
+                f"request={civ_frame.hex(' ')}"
             )
         except Exception:
             check_current(pre_wire=not sent)
