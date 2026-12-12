@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import traceback
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -22,6 +23,7 @@ from rigplane.web.protocol import (
     encode_scope_subscription,
 )
 from rigplane.web.server import WebConfig, WebServer
+from rigplane_testkit.icom import _CIV_HEADER_SIZE, _CMD_NAK, _OPENCLOSE_OPEN
 from rigplane_testkit.icom.scope_control import (
     ScopeControlSimulator,
     ScopeWindowSimulator,
@@ -416,14 +418,148 @@ async def test_invalid_deferred_setting_cannot_poison_later_work(sdk, defer, set
     assert sim.views[0][1] == 2
 
 
-async def test_panel_output_readbacks_allow_sdk_reenable(sdk):
-    radio, sim = sdk
-    await radio.enable_scope(policy="verify")
-    sim._scope_10 = sim._scope_11 = 0
-    assert await radio.get_scope_session_state() == (False, False)
-    assert not radio.scope_session().enabled
-    await radio.enable_scope(policy="verify")
-    assert sim._scope_10 == sim._scope_11 == 1
+def _open_requests(tracker) -> list[str]:
+    """Requests Core has sent and still waits on, oldest first.
+
+    A bare NAK is given to the oldest of them, whatever it is.
+    """
+    entries = sorted(
+        (
+            entry
+            for entry in (*tracker._ack_waiters, *tracker._response_waiters)
+            if entry.sent_monotonic is not None
+        ),
+        key=lambda entry: entry.sent_order,
+    )
+    described = []
+    for entry in entries:
+        key = getattr(entry, "response_key", None) or getattr(entry, "key", None)
+        kind = "NAK waiter" if getattr(entry, "nak_only", False) else "read"
+        if key is None:
+            described.append(kind)
+            continue
+        sub = "none" if key.sub is None else f"{key.sub:02x}"
+        described.append(f"{kind} {key.command:02x}/{sub}")
+    return described
+
+
+def _trace_scope_refusal(sim, radio, monkeypatch):
+    """MOR-5622: record, on both sides of the wire, what precedes a refused
+    scope read. Returns ``(report, saw)``: the rendered record, and whether
+    the record holds a line containing the given text.
+
+    The fake refuses every ``0x27`` from a client that is not the identity
+    whose OpenClose(open) started its CI-V stream, and Core's tracker gives
+    a bare NAK to its oldest sent request of any kind. The record therefore
+    keeps what ended or re-opened the fake's stream and through which of its
+    handlers (an OpenClose also names the client), the last exchanges the
+    fake saw, and which requests Core still held when each NAK arrived.
+    Install before ``connect()``.
+    """
+    session: list[str] = []
+    wire: list[str] = []
+    tracker = radio._civ_request_tracker
+
+    def client(addr, sender_id) -> str:
+        return f"{addr[1]}/{sender_id & 0xFFFF:#x}"
+
+    def tap(name):
+        original = getattr(sim, name)
+
+        def tapped(*args):
+            caller = traceback.extract_stack(limit=2)[0]
+            session.append(f"{name}{args} at {caller.name}:{caller.lineno}")
+            return original(*args)
+
+        monkeypatch.setattr(sim, name, tapped)
+
+    for name in ("_scope_end_session", "_audio_end_session"):
+        tap(name)
+
+    handle_civ = sim._handle_civ
+
+    def civ_packet(data, addr, ptype, sender_id, seq, proto):
+        if len(data) == 0x16:  # the OpenClose size, as the fake's handler tests it
+            state = "open" if data[0x15] == _OPENCLOSE_OPEN else "close"
+            session.append(f"OpenClose({state}) from {client(addr, sender_id)}")
+        return handle_civ(data, addr, ptype, sender_id, seq, proto)
+
+    handle_data, dispatch = sim._handle_civ_data, sim._dispatch_civ
+
+    def civ_data(data, addr, sender_id, proto):
+        end = _CIV_HEADER_SIZE + int.from_bytes(data[0x11:0x13], "little")
+        civ = data[_CIV_HEADER_SIZE:end]
+        wire.append(f"rx {civ[4:-1].hex()} from {client(addr, sender_id)}")
+        return handle_data(data, addr, sender_id, proto)
+
+    def civ_dispatch(cmd, payload, from_addr):
+        reply = dispatch(cmd, payload, from_addr)
+        wire.append(f"   tx {reply.hex() if reply is not None else 'silence'}")
+        return reply
+
+    resolve = tracker.resolve
+
+    def civ_resolve(event, *args, **kwargs):
+        if event.frame is not None and event.frame.command == _CMD_NAK:
+            wire.append(f"core NAK; still open: {_open_requests(tracker)}")
+        return resolve(event, *args, **kwargs)
+
+    monkeypatch.setattr(sim, "_handle_civ", civ_packet)
+    monkeypatch.setattr(sim, "_handle_civ_data", civ_data)
+    monkeypatch.setattr(sim, "_dispatch_civ", civ_dispatch)
+    monkeypatch.setattr(tracker, "resolve", civ_resolve)
+
+    def report() -> str:
+        transport = radio._civ_transport
+        return "\n".join(
+            (
+                f"fake: stream open={sim._scope_owner_open}, "
+                f"owner={sim._civ_owner_addr}/{sim._civ_owner_id:#x}, "
+                f"refusal hook={sim.refused_civ_commands}",
+                f"core: this client={transport.my_id:#x}, "
+                f"still open={_open_requests(tracker)}, "
+                f"rx order={transport.rx_order_stats if transport else None}, "
+                f"tracker={tracker.snapshot_stats()}",
+                f"session events: {session}",
+                f"last exchanges: {wire[-30:]}",
+            )
+        )
+
+    def saw(text: str) -> bool:
+        return any(text in line for line in wire)
+
+    return report, saw
+
+
+async def test_panel_output_readbacks_allow_sdk_reenable(monkeypatch):
+    # Not the ``sdk`` fixture: the record has to be installed before
+    # ``connect()``, which is where a refusal of the first scope read is armed.
+    sim = ScopeControlSimulator(scope_stream=True, dual_receiver=True)
+    await sim.start()
+    radio = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-7610",
+    )
+    report, saw = _trace_scope_refusal(sim, radio, monkeypatch)
+    try:
+        await radio.connect()
+        try:
+            await radio.enable_scope(policy="verify")
+        except (CommandError, TimeoutError) as exc:
+            pytest.fail(f"{exc}\n{report()}")
+        sim._scope_10 = sim._scope_11 = 0
+        assert await radio.get_scope_session_state() == (False, False)
+        assert not radio.scope_session().enabled
+        await radio.enable_scope(policy="verify")
+        assert sim._scope_10 == sim._scope_11 == 1
+        # A dead record would name nothing next time.
+        assert saw("rx 2710"), report()
+    finally:
+        await radio.disconnect()
+        await sim.stop()
 
 
 async def test_successive_fixed_sessions_capture_fresh_panel_slot(sdk):
