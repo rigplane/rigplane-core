@@ -66,6 +66,9 @@ async def _no_provider_hook(_event: _ProviderEvent) -> None:
 @runtime_checkable
 class ManagedTxCompositionPort(Protocol):
     @property
+    def release_required(self) -> bool: ...
+
+    @property
     def authority(self) -> ManagedTxAuthority: ...
 
     @property
@@ -186,6 +189,10 @@ class ManagedTxComposition:
     @property
     def authority(self) -> ManagedTxAuthority:
         return self._authority
+
+    @property
+    def release_required(self) -> bool:
+        return self._authority.snapshot_nowait().state.release_required
 
     @property
     def local_tx_work_runner(self) -> LocalTxWorkRunner:
