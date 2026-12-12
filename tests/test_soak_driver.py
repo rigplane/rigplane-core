@@ -319,10 +319,7 @@ def test_cli_exits_non_zero_for_a_run_too_short_to_evaluate_anything(
     assert set(statuses.values()) == {"NOT_EVALUATED"}, report["criteria"]
     assert report["error"] is None
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
-    # The real stack also prints its unprefixed startup-step JSON lines (MOR-5617)
-    # on stdout before the verdict line; the verdict is the line that starts "soak".
-    lines = capsys.readouterr().out.splitlines()
-    assert any(line.startswith("soak INCOMPLETE ") for line in lines), lines
+    assert capsys.readouterr().out.startswith("soak INCOMPLETE ")
     assert status == 1
 
 

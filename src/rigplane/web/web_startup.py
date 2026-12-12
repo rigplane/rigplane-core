@@ -44,7 +44,7 @@ from ..runtime._state_queries import (
     scope_fixed_edge_slot,
 )
 from ..runtime.selected_read_fallback import SelectedReadFallback, query_wire_text
-from ..runtime.startup_steps import startup_step
+from ..runtime.startup_steps import startup_event_output, startup_step
 from ..startup_abort import StartupAbortReason, startup_abort_reason_token
 from ..startup_checks import assert_radio_startup_ready
 from .discovery import DiscoveryResponder, RadioInfo  # noqa: TID251
@@ -796,7 +796,8 @@ async def _await_initial_state_acquisition(
 
 async def start_web_server(server: WebServer) -> None:
     managed_tx = _validate_managed_tx(server)
-    await _start_web_server(server, managed_tx)
+    with startup_event_output(server._config.emit_startup_event):
+        await _start_web_server(server, managed_tx)
 
 
 async def _start_web_server(

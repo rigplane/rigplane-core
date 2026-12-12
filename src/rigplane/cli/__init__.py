@@ -152,7 +152,10 @@ from rigplane.runtime.managed_tx_composition import (  # noqa: E402
     ManagedTxCompositionPort,
     install_managed_tx_composition,
 )
-from rigplane.runtime.startup_steps import startup_step  # noqa: E402
+from rigplane.runtime.startup_steps import (  # noqa: E402
+    startup_event_output,
+    startup_step,
+)
 
 _AUDIO_FRAME_MS = 20
 _PCM_SAMPLE_WIDTH_BYTES = 2
@@ -2809,6 +2812,20 @@ async def _run(
     *,
     listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
 ) -> int:
+    with startup_event_output(
+        args.command in ("web", "station")
+        and bool(getattr(args, "managed_runtime", False))
+    ):
+        return await _run_with_startup_output(
+            args, listening_pipeline_factory=listening_pipeline_factory
+        )
+
+
+async def _run_with_startup_output(
+    args: argparse.Namespace,
+    *,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+) -> int:
     wants_stats = bool(getattr(args, "stats", False))
     if args.command == "audio" and args.audio_command == "caps" and not wants_stats:
         return await _cmd_audio_caps(args)
@@ -5025,7 +5042,10 @@ async def _cmd_web(
         from rigplane.audio.bridge import LoopbackNotFoundError
 
         try:
-            with startup_step("audio-bridge"):
+            with (
+                startup_event_output(config.emit_startup_event),
+                startup_step("audio-bridge"),
+            ):
                 await server.start_audio_bridge(
                     device_name=device_name,
                     tx_device_name=tx_device_name,

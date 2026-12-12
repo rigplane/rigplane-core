@@ -2,10 +2,11 @@
 
 A station runtime that never emits ``rigplane.runtime.started`` leaves the
 supervisor guessing which pre-ready step blocked. This module is the one
-shared helper that marks those steps: :func:`startup_step` prints one
-structured event when a named step begins and one when it ends, with the
-elapsed milliseconds on the end event. The step that blocked is the last
-``begin`` with no matching ``end`` in the process output.
+shared helper that marks those steps: with startup-event output enabled,
+:func:`startup_step` prints one structured event when a named step begins
+and one when it ends, with the elapsed milliseconds on the end event.
+The step that blocked is the last ``begin`` with no matching ``end`` in
+the process output.
 
 Stable event contract (Pro consumes these records from the process output;
 do not rename the event or its fields without a coordinated change):
@@ -27,10 +28,12 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Literal
 
 STARTUP_STEP_EVENT_TYPE = "rigplane.startup.step"
+_startup_event_output: ContextVar[bool] = ContextVar("startup_event_output", default=False)
 
 StartupStepName = Literal[
     "transport-open",
@@ -50,6 +53,7 @@ __all__ = [
     "StartupStepName",
     "StartupStepOutcome",
     "StartupStepPhase",
+    "startup_event_output",
     "startup_step",
 ]
 
@@ -58,9 +62,9 @@ __all__ = [
 class StartupStepEvent:
     """One structured pre-ready startup-step record.
 
-    Built by :func:`startup_step` and printed as a single JSON line on
-    the process stdout event channel (see the module docstring for the
-    stability contract; the same convention as
+    Built by :func:`startup_step` and, when output is enabled, printed as
+    a single JSON line on the process stdout event channel (see the module
+    docstring for the stability contract; the same convention as
     ``WebServer.emit_startup_event``). Test fakes observe the contract
     through this type, never through re-guessed output text.
     """
@@ -72,7 +76,19 @@ class StartupStepEvent:
     type: str = STARTUP_STEP_EVENT_TYPE
 
 
+@contextmanager
+def startup_event_output(emit_startup_event: bool) -> Iterator[None]:
+    """Scope step output to the resident's existing startup-event setting."""
+    token = _startup_event_output.set(emit_startup_event)
+    try:
+        yield
+    finally:
+        _startup_event_output.reset(token)
+
+
 def _emit(event: StartupStepEvent) -> None:
+    if not _startup_event_output.get():
+        return
     # The process-output event convention (the same one
     # ``WebServer.emit_startup_event`` uses): one flushed, unprefixed
     # JSON line on stdout. A ``logging`` record would gain the CLI
@@ -93,10 +109,10 @@ def startup_step(
 ) -> Iterator[None]:
     """Emit one timed startup-step record around the wrapped block.
 
-    Prints the ``begin`` event on entry and the ``end`` event (with
-    ``elapsed_ms`` and ``outcome``) on exit, then re-raises any
-    exception unchanged. ``clock`` injects time (defaults to
-    :func:`time.monotonic`); tests pass the repo virtual clock or a
+    When startup-event output is enabled, prints the ``begin`` event on
+    entry and the ``end`` event (with ``elapsed_ms`` and ``outcome``) on
+    exit, then re-raises any exception unchanged. ``clock`` injects time
+    (defaults to :func:`time.monotonic`); tests pass the repo virtual clock or a
     :class:`~rigplane.testing.timing.ManualClock`, never a
     process-wide patch.
     """

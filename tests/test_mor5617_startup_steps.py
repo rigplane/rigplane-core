@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -18,18 +20,126 @@ import pytest
 from fake_rigctld import FakeRigctldServer
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.backends.rigctld_client import RigctldClientRadio
-from rigplane.cli import _build_parser, _cmd_web
+from rigplane.cli import _build_parser, _cmd_web, _run
 from rigplane.core.radio_state import RadioState
 from rigplane.runtime.startup_steps import (
     STARTUP_STEP_EVENT_TYPE,
     StartupStepEvent,
+    startup_event_output,
     startup_step,
 )
 from rigplane.testing.timing import ManualClock, await_until
 from test_audio_bridge import _bridge_backend
-from test_icom7610_serial_radio import _FakeSerialCivLink
+from test_icom7610_serial_radio import _FakeSerialCivLink, _freq_response_frame
 from test_web_audio_tx_session import _SessionLanRadio
 from test_yaesu_cat_identity_gate import _IF_FRAME, make_radio
+
+
+@pytest.fixture
+def _startup_output() -> Iterator[None]:
+    with startup_event_output(True):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_cli_rigctld_freq_json_stdout_is_one_object(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async with FakeRigctldServer() as server:
+        args = _build_parser().parse_args(
+            [
+                "--backend",
+                "rigctld",
+                "--host",
+                server.host,
+                "--port",
+                str(server.port),
+                "freq",
+                "--json",
+            ]
+        )
+        # A one-shot must also override an enclosing resident output scope.
+        with startup_event_output(True):
+            assert await _run(args) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "frequency_hz": 14_074_000,
+        "frequency_mhz": 14.074,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cli_icom_serial_freq_json_stdout_is_one_object(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from rigplane.cli import _instance_guard
+
+    device = str(tmp_path / "fake-serial")
+    link = _FakeSerialCivLink()
+    link.queue_response_on_send(2, _freq_response_frame(14_074_000))
+    radio = Icom7610SerialRadio(device=device, civ_link=link)
+    monkeypatch.setattr("rigplane.cli.create_radio", lambda config: radio)
+    monkeypatch.setattr(_instance_guard, "_default_lock_dir", lambda: tmp_path)
+    args = _build_parser().parse_args(
+        [
+            "--backend",
+            "serial",
+            "--model",
+            "IC-7610",
+            "--serial-port",
+            device,
+            "freq",
+            "--json",
+        ]
+    )
+    lock = _instance_guard.acquire_resident_lock(f"serial:{device}")
+    assert lock is not None
+    try:
+        assert await _run(args) == 0
+    finally:
+        lock.close()
+    assert link.connect_calls == 1
+    assert link.disconnect_calls == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "frequency_hz": 14_074_000,
+        "frequency_mhz": 14.074,
+    }
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("boom"), asyncio.CancelledError()])
+def test_disabled_startup_output_preserves_timing_and_exceptions(
+    capsys: pytest.CaptureFixture[str],
+    error: BaseException | None,
+) -> None:
+    ticks = iter([0.0, 0.25])
+
+    def run_step() -> None:
+        with startup_step("transport-open", clock=lambda: next(ticks)):
+            if error is not None:
+                raise error
+
+    if error is None:
+        run_step()
+    else:
+        with pytest.raises(type(error)) as raised:
+            run_step()
+        assert raised.value is error
+    assert next(ticks, None) is None
+    assert capsys.readouterr().out == ""
+
+
+def test_startup_output_scope_restores_after_failure(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(RuntimeError, match="boom"):
+        with startup_event_output(True):
+            with startup_step("web-bind", clock=ManualClock()):
+                raise RuntimeError("boom")
+    assert len(_steps_in(capsys.readouterr().out)) == 2
+    with startup_step("transport-open", clock=ManualClock()):
+        pass
+    assert capsys.readouterr().out == ""
 
 
 def _steps_in(text: str) -> list[StartupStepEvent]:
@@ -53,6 +163,7 @@ def _steps_in(text: str) -> list[StartupStepEvent]:
 
 def test_startup_step_emits_begin_end_with_elapsed_from_injected_clock(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     clock = ManualClock()
     with startup_step("web-bind", clock=clock):
@@ -65,6 +176,7 @@ def test_startup_step_emits_begin_end_with_elapsed_from_injected_clock(
 
 def test_failing_step_emits_error_outcome_and_reraises(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     with pytest.raises(RuntimeError, match="boom"):
         with startup_step("identity-probe", clock=ManualClock()):
@@ -77,6 +189,7 @@ def test_failing_step_emits_error_outcome_and_reraises(
 
 def test_unfinished_step_is_identifiable_by_begin_without_end(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     entered = startup_step("transport-open", clock=ManualClock())
     entered.__enter__()
@@ -86,6 +199,7 @@ def test_unfinished_step_is_identifiable_by_begin_without_end(
 
 def test_step_lines_stay_parseable_under_production_cli_log_format(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     """Step records bypass logging, so the CLI stderr prefix cannot touch them.
 
@@ -118,6 +232,7 @@ def test_step_lines_stay_parseable_under_production_cli_log_format(
 @pytest.mark.asyncio
 async def test_cancelled_step_emits_error_end_and_propagates_cancel(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     """Cancelling an awaited operation records an error end, not silence.
 
@@ -148,6 +263,7 @@ def _pairs(text: str) -> list[tuple[str, str, str | None]]:
 @pytest.mark.asyncio
 async def test_rigctld_client_connect_emits_transport_open(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     """The rigctld client ``connect`` wrapper emits its step (MOR-5617 P1).
 
@@ -169,6 +285,7 @@ async def test_rigctld_client_connect_emits_transport_open(
 @pytest.mark.asyncio
 async def test_icom_serial_connect_emits_transport_open_and_identity_probe(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     """The Icom serial ``connect`` wrappers emit their steps (MOR-5617 P1).
 
@@ -191,6 +308,7 @@ async def test_icom_serial_connect_emits_transport_open_and_identity_probe(
 @pytest.mark.asyncio
 async def test_yaesu_cat_connect_emits_transport_open_and_identity_probe(
     capsys: pytest.CaptureFixture[str],
+    _startup_output: None,
 ) -> None:
     """The Yaesu CAT ``connect`` wrappers emit their steps (MOR-5617 P1).
 
@@ -245,6 +363,59 @@ def _station_args() -> Any:
 
 def _accumulate(lines: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     lines.extend(capsys.readouterr().out.splitlines())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", [["station"], ["web", "--managed"]])
+async def test_cli_managed_start_emits_connect_and_web_steps(
+    command: list[str],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("platformdirs.user_config_path", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(
+        "rigplane._platformdirs_migration.migrate_legacy_platformdirs", lambda: None
+    )
+    monkeypatch.setattr(
+        "rigplane.web.web_startup._await_initial_state_acquisition", AsyncMock()
+    )
+    lines: list[str] = []
+    async with FakeRigctldServer() as backend:
+        args = _build_parser().parse_args(
+            [
+                "--backend",
+                "rigctld",
+                "--host",
+                backend.host,
+                "--port",
+                str(backend.port),
+                *command,
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ]
+        )
+        args.web_rigctld = False
+        task = asyncio.create_task(_run(args))
+
+        def reported() -> bool:
+            _accumulate(lines, capsys)
+            return "rigplane.runtime.started" in "\n".join(lines)
+
+        try:
+            assert await await_until(
+                reported, timeout=30.0, description="managed CLI to report started"
+            )
+        finally:
+            task.cancel()
+            assert await asyncio.wait_for(task, 10) == 0
+    _accumulate(lines, capsys)
+    pairs = _pairs("\n".join(lines))
+    for step in ("transport-open", "initial-state", "web-bind"):
+        assert (step, "begin", None) in pairs
+        assert (step, "end", "ok") in pairs
 
 
 @pytest.mark.asyncio
@@ -334,6 +505,7 @@ async def test_cli_web_bridge_startup_emits_audio_bridge(
     args = _build_parser().parse_args(
         [
             "web",
+            "--managed",
             "--listen",
             "127.0.0.1",
             "--port",
