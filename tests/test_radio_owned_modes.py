@@ -1,8 +1,11 @@
 """Profile-driven operating contexts and SET-only CAT refusal attribution."""
 
+import asyncio
+from collections.abc import Coroutine
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, create_autospec
 
 import pytest
@@ -28,12 +31,46 @@ from rigplane.runtime._poller_types import (
 from rigplane.profiles.rig_loader import load_rig
 from rigplane.web.runtime_helpers import _camel_case_state, _project_snapshot_state_dict
 from rigplane.web.server import _command_error_code
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane_testkit.yaesu.cat_fake import FakeCatRadio
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+async def _run_refused_write(
+    fake: FakeCatRadio,
+    coro: Coroutine[Any, Any, None],
+) -> None:
+    """Await a refused CAT write with loop timers frozen (MOR-5646).
+
+    ``YaesuCatTransport._drain_responses`` waits only 30 ms on ``loop.time``
+    for a post-write ``?;``. On a loaded test host a scheduling stall can
+    expire that timer before the fake's ``?;`` is consumed from the loopback
+    socket. Freezing ``loop.time`` keeps the drain window open until the real
+    TCP reply arrives, while ``await_until`` bounds the real-time wait so a
+    missing refusal still fails promptly with the fake's command log.
+    """
+    async with VirtualClock.on_running_loop():
+        task = asyncio.create_task(coro)
+        try:
+            try:
+                await await_until(
+                    task.done,
+                    description="refused write to finish",
+                )
+            except AssertionError as exc:
+                raise AssertionError(
+                    f"{exc} (commands={fake.commands!r}, "
+                    f"rejected_sets={sorted(fake._rejected_sets)!r})"
+                ) from None
+            await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", ["ftx1", "ft991a"])
 @pytest.mark.asyncio
 async def test_refusal_evidence_does_not_attach_a_canonical_store(model: str) -> None:
@@ -63,7 +100,7 @@ async def test_refusal_evidence_does_not_attach_a_canonical_store(model: str) ->
             assert not hasattr(radio, "state_store")
             fake.reject_set("set_mode")
             with pytest.raises(CommandRejectedError):
-                await radio.set_mode("FM")
+                await _run_refused_write(fake, radio.set_mode("FM"))
             if model == "ftx1":
                 assert radio._mode_write_evidence.project()[0].evidence
             else:
@@ -265,6 +302,7 @@ def test_future_context_values_are_tolerated() -> None:
     assert state.certainty is None
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["ftx1", "ft991a"])
 async def test_simulator_refused_mode_write_has_scoped_explanation(model: str) -> None:
@@ -292,14 +330,17 @@ async def test_simulator_refused_mode_write_has_scoped_explanation(model: str) -
 
             before = len(fake.commands)
             with pytest.raises(CommandRejectedError) as caught:
-                await execute_command_queue_entry(
-                    CommandQueueEntry(
-                        command=command,
-                        command_id=command.id,
-                        source=command.source,
-                        session_id="client-1",
+                await _run_refused_write(
+                    fake,
+                    execute_command_queue_entry(
+                        CommandQueueEntry(
+                            command=command,
+                            command_id=command.id,
+                            source=command.source,
+                            session_id="client-1",
+                        ),
+                        execute,
                     ),
-                    execute,
                 )
             message = str(caught.value)
             assert _command_error_code(caught.value) == "radio_nak"
@@ -345,7 +386,7 @@ async def test_simulator_refused_mode_write_has_scoped_explanation(model: str) -
                 assert radio._mode_write_evidence.project()[0].evidence == ()
                 fake.reject_set("set_mode")
                 with pytest.raises(CommandRejectedError):
-                    await radio.set_mode("USB")
+                    await _run_refused_write(fake, radio.set_mode("USB"))
                 # A new provider generation cannot retain the old refusal.
                 radio._mode_write_evidence.reset()
                 (state,) = radio._mode_write_evidence.project()
