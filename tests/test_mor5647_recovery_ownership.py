@@ -570,7 +570,9 @@ async def test_handoff_joiner_observes_supersession_even_if_predecessor_returns(
         second = runtime._spawn_recovery_task(preempt=first)
         await virtual_clock.elapse(0)
         assert first.done() and second.done() and joiner.done()
-        assert not first.cancelled(), "the predecessor should have consumed supersession"
+        assert not first.cancelled(), (
+            "the predecessor should have consumed supersession"
+        )
         assert first.exception() is None
         with pytest.raises(RigplaneConnectionError, match="superseded"):
             await joiner
@@ -681,17 +683,23 @@ async def test_preemption_waits_for_the_shielded_owner_to_finish_cleanup(
         await virtual_clock.elapse(0)
         assert entered.is_set()
         superseded = (
-            lifecycle._recover_task if owner_kind == "recovery" else lifecycle._connect_task
+            lifecycle._recover_task
+            if owner_kind == "recovery"
+            else lifecycle._connect_task
         )
         assert superseded is not None
         second = runtime._spawn_recovery_task(preempt=first)
         await virtual_clock.elapse(0)
         assert releasing.is_set()
         assert dependency == [True], "preempted owner lost its teardown dependency"
-        assert superseded.cancelling() == 1, "preemption forwarded a second owner cancellation"
+        assert superseded.cancelling() == 1, (
+            "preemption forwarded a second owner cancellation"
+        )
         assert not first.done()
         assert not second.done()
-        assert cleanup.await_count == 1, "replacement cleanup overlapped its predecessor"
+        assert cleanup.await_count == 1, (
+            "replacement cleanup overlapped its predecessor"
+        )
         finish.set()
         await virtual_clock.elapse(0)
         assert first.done() and second.done()

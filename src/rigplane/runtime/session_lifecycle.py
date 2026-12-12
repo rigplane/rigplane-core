@@ -932,7 +932,10 @@ class CoreRadioSessionLifecycle:
         finally:
             self._connecting_started = None
             self._cooldown_deadline = None
-            if self._state not in (LifecycleState.CONNECTED, LifecycleState.DISCONNECTED):
+            if self._state not in (
+                LifecycleState.CONNECTED,
+                LifecycleState.DISCONNECTED,
+            ):
                 self._emit(LifecycleState.DISCONNECTED)
 
     async def _connect_loop(self) -> None:
@@ -1343,7 +1346,11 @@ class CoreRadioSessionLifecycle:
 
     async def soft_reconnect(self) -> None:
         handoff = self._recovery_handoff
-        if handoff is not None and handoff is not asyncio.current_task() and not handoff.done():
+        if (
+            handoff is not None
+            and handoff is not asyncio.current_task()
+            and not handoff.done()
+        ):
             await self._await_recovery(handoff)
             return
         connecting = self._connect_task
@@ -1389,7 +1396,10 @@ class CoreRadioSessionLifecycle:
             self._recovery_attempt = None
             self._connecting_started = None
             self._cooldown_deadline = None
-            if self._state not in (LifecycleState.CONNECTED, LifecycleState.DISCONNECTED):
+            if self._state not in (
+                LifecycleState.CONNECTED,
+                LifecycleState.DISCONNECTED,
+            ):
                 self._emit(LifecycleState.DISCONNECTED)
 
     async def _recover_loop(self) -> None:
