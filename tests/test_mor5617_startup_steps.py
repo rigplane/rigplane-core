@@ -325,6 +325,12 @@ async def test_cli_web_bridge_startup_emits_audio_bridge(
 
     monkeypatch.setattr(bridge_module, "AudioBridge", _RecordingAudioBridge)
     radio = _SessionLanRadio()
+    # The real startup gate (assert_radio_startup_ready) runs before the
+    # listener binds: the fake must look connected, as a ready bench radio
+    # would. The explicit bridge path under test does not consult these.
+    radio.connected = True
+    radio.radio_ready = True
+    radio.control_connected = True
     args = _build_parser().parse_args(
         [
             "web",
