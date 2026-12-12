@@ -1140,11 +1140,12 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                     all(self.ignored_by_block(path, block) for block in blocks)
                 )
 
-    def test_docs_only_does_not_trigger_citation_job(self) -> None:
+    def test_docs_prs_trigger_citation_job(self) -> None:
+        # MOR-5654: docs-only PRs must run the informational citation/link gate.
         citation = DOC_CITATION_YML.read_text(encoding="utf-8")
 
-        self.assertNotIn('      - "**/*.md"', citation)
-        self.assertNotIn('      - "docs/**"', citation)
+        self.assertEqual(citation.count('      - "**/*.md"'), 1)
+        self.assertEqual(citation.count('      - "docs/**"'), 1)
         self.assertEqual(
             citation.count('      - ".github/scripts/check-doc-citations.sh"'), 1
         )
