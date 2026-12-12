@@ -1396,22 +1396,14 @@ async def test_preempted_recovery_tail_does_not_cancel_coalesced_waiter(
             waiter = asyncio.create_task(
                 radio._civ_runtime._wait_for_civ_transport_recovery(timeout=5.0)
             )
-            # The waiter kicked its fast soft_reconnect and coalesced onto
-            # the first recovery's tail (MOR-2083: the kick runs as its own
-            # task, so the registered waiter is the fast-reconnect task,
-            # not the polling waiter itself).
-            tail = radio._session_lifecycle._recover_task
-            assert tail is not None
-            await await_until(
-                lambda: (
-                    radio._session_lifecycle._recovery_waiters.get(
-                        radio._civ_runtime._fast_reconnect_task
-                    )
-                    is tail
-                ),
-                timeout=10.0,
-                description="the waiter joining the recovery tail",
-            )
+            # MOR-5647: while the first recovery owns the session the poll
+            # waiter only waits. It kicks no second soft_reconnect of its own,
+            # so it never joins (and can never be cancelled with) the tail.
+            assert radio._session_lifecycle._recover_task is not None
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert radio._civ_runtime._fast_reconnect_task is None
+            assert not waiter.done()
             radio._civ_runtime.request_recovery_now("busy=0 (second)")
             second = radio._civ_runtime._reconnect_task
             assert second is not None and second is not first
@@ -1455,8 +1447,12 @@ async def test_watchdog_handoff_does_not_replace_a_live_reconnect_task(
             close()
         return real_create_task(asyncio.sleep(0))
 
+    started = clock.now
+
     async def tick(delay: float) -> None:
         clock.advance(delay)
+        if clock.now - started > 30.0:
+            raise asyncio.CancelledError()
 
     try:
         with (
@@ -1468,7 +1464,10 @@ async def test_watchdog_handoff_does_not_replace_a_live_reconnect_task(
             patch("asyncio.create_task", side_effect=capture),
             patch.object(radio, "_send_open_close", new=AsyncMock()),
         ):
+            # MOR-5647: the watchdog defers for as long as the owner runs, so
+            # the loop only ends here, when ``tick`` cancels it after 30 s.
             await radio._civ_runtime._civ_data_watchdog_loop()
+        assert clock.now - started > 30.0
         assert created == []
         assert radio._civ_runtime._reconnect_task is live
     finally:
