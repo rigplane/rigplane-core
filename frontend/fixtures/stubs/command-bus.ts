@@ -105,7 +105,7 @@ export function makeModeHandlers() {
 export function makeAudioRoutingHandlers() {
   return {
     ...recorders('audioRouting', [
-      'onFocusChange', 'onSplitStereoChange', 'onChannelGainChange',
+      'onFocusChange', 'onSplitStereoChange', 'onNoiseSuppressionChange', 'onChannelGainChange',
     ] as const),
     restoreFromStorage: (): {
       focus: 'main' | 'sub' | 'both'; split_stereo: boolean;

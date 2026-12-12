@@ -134,7 +134,7 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     const ws = FakeWebSocket.instances[0];
     expect(ws.url).toContain('/api/v1/audio');
     ws.open();
-    expect(ws.send).toHaveBeenCalledWith(JSON.stringify({ type: 'audio_config', focus: 'sub', split_stereo: true }));
+    expect(ws.send).toHaveBeenCalledWith(JSON.stringify({ type: 'audio_config', focus: 'sub', split_stereo: true, rx_noise_suppression: false }));
 
     click('focus-main');
     click('split-off');
@@ -144,7 +144,7 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     expect(audioManager.getAudioConfig()).toMatchObject({ focus: 'main', split_stereo: false });
     expect(localStorage.getItem('icom.audio.focus')).toBe('main');
     expect(localStorage.getItem('icom.audio.split_stereo')).toBe('0');
-    expect(ws.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'audio_config', focus: 'main', split_stereo: false }));
+    expect(ws.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'audio_config', focus: 'main', split_stereo: false, rx_noise_suppression: false }));
 
     const calls = setConfig.mock.calls.length;
     const storageRead = vi.spyOn(localStorage, 'getItem');

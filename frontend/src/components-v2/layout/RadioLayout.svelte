@@ -623,6 +623,7 @@
 {#snippet rxAudioFiniteLayout(rxAudioInstruments: RxAudioInstrumentHandles)}
   <div class="rx-audio-finite-grid">
     <div class="rx-audio-finite-seat" data-field="monitorMode">{@render rxAudioInstruments.monitorMode()}</div>
+    {#if rxAudioInstruments.noiseSuppression}<div class="rx-audio-finite-seat" data-field="noiseSuppression">{@render rxAudioInstruments.noiseSuppression()}</div>{/if}
     {#if rxAudioInstruments.afLevelRow}<div class="rx-audio-finite-seat" data-field="afLevel">{@render rxAudioInstruments.afLevelRow()}</div>{/if}
     {#if rxAudioInstruments.monitorStatus}<div class="rx-audio-finite-seat" data-field="monitorStatus"><div class="sr-only">{@render rxAudioInstruments.monitorStatus()}</div></div>{/if}
     <div class="rx-audio-finite-seat" data-field="routingFocus">{@render rxAudioInstruments.routingFocus()}</div>

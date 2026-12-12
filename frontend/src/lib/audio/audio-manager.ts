@@ -20,6 +20,9 @@ import { canReconnectChannel, currentBundle } from '../transport/transport-bundl
 import { getCapabilities, subscribeCapabilities } from '$lib/stores/capabilities.svelte';
 import { apiFetch } from '$lib/api/api-fetch';
 import type { InfoResponse } from '$lib/types/protocol';
+import {
+  getRxNoiseSuppressionRequested, setRxNoiseSuppressionRequested,
+} from '../stores/rx-noise-suppression.svelte';
 
 export type AudioFocus = RxAudioFocus;
 
@@ -46,6 +49,17 @@ export interface AudioRoutingConfig {
   split_stereo: boolean;
   main_gain_db: number;
   sub_gain_db: number;
+}
+
+/** The ``rx_noise_suppression`` acknowledgement the station nests in the RX
+ *  ``audio_format`` message (``RxNoiseSuppressionStatus`` in
+ *  ``src/rigplane/web/handlers/audio.py``). ``supported``: a listening
+ *  pipeline provider is configured; ``applied``: THIS client's stream is
+ *  currently denoised; ``error``: the closed set the handler emits. */
+export interface RxNoiseSuppressionAck {
+  readonly supported: boolean;
+  readonly applied: boolean;
+  readonly error: 'unavailable' | 'provider_error' | null;
 }
 
 const BACKOFF_MIN = 500;
@@ -239,6 +253,17 @@ async function readRxStartFailureDetailReason(category: string): Promise<string 
   }
 }
 
+/** The station's ``rx_noise_suppression`` object, or null for anything that
+ *  is not exactly its shape: an old server (no field) is "not confirmed",
+ *  never "enabled". */
+function parseRxNoiseSuppressionAck(value: unknown): RxNoiseSuppressionAck | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { supported, applied, error } = value as Record<string, unknown>;
+  if (typeof supported !== 'boolean' || typeof applied !== 'boolean') return null;
+  if (error !== null && error !== 'unavailable' && error !== 'provider_error') return null;
+  return { supported, applied, error };
+}
+
 class AudioManager {
   private ws: MessageTransport | null = null;
   private readonly rxDiagnosticEnabled = import.meta.env.VITE_RX_AUDIO_DIAGNOSTIC === '1';
@@ -247,6 +272,9 @@ class AudioManager {
   private rxDiagnosticTimer: ReturnType<typeof setInterval> | null = null;
   private txMic: TxMic;
   private _rxEnabled = false;
+  // MOR-5469: the station's last confirmation for THIS socket; null until an
+  // audio_format with the field arrives (old server, RX off, link down).
+  private _rxNoiseSuppression: RxNoiseSuppressionAck | null = null;
   private _txEnabled = false;
   // Manager cancellation identity; internal TxMic teardown is still a genuine result.
   private txStartGeneration = 0;
@@ -386,6 +414,7 @@ class AudioManager {
         direction: 'rx',
         preferred_rx_codec: preferredRxCodec(),
         client_id: this.clientId,
+        rx_noise_suppression: getRxNoiseSuppressionRequested(),
       }));
     }
     this.notify();
@@ -406,6 +435,7 @@ class AudioManager {
     }
     if (!this._rxEnabled) return;
     this._rxEnabled = false;
+    this._rxNoiseSuppression = null;
     setRxEnabled(false);
     if (this.ws?.state === 'open') {
       this.ws.send(JSON.stringify({ type: 'audio_stop', direction: 'rx' }));
@@ -481,6 +511,9 @@ class AudioManager {
       type: 'audio_config',
       focus: this.rxPlayer.focus,
       split_stereo: this.rxPlayer.splitStereo,
+      // Every audio_config carries the preference: the station reads an
+      // absent field as "off" and would drop the listening stage.
+      rx_noise_suppression: getRxNoiseSuppressionRequested(),
     }));
     this._audioConfigPending = false;
   }
@@ -497,6 +530,28 @@ class AudioManager {
 
   getAppliedAudioConfig(): Readonly<Partial<AudioRoutingConfig>> | null {
     return this.appliedAudioConfig;
+  }
+
+  /** MOR-5469: what the station last CONFIRMED about listening-only speech
+   *  noise suppression on this socket, or null when it has not (RX off, link
+   *  down, a server that predates the field). The UI shows this, never the
+   *  stored request. */
+  get rxNoiseSuppression(): RxNoiseSuppressionAck | null { return this._rxNoiseSuppression; }
+
+  /** Store the per-origin preference and, while RX is live, tell the station.
+   *  The confirmation comes back as ``audio_format``; the next
+   *  ``audio_start`` (a reconnect) replays the stored preference. */
+  setRxNoiseSuppression(on: boolean): void {
+    setRxNoiseSuppressionRequested(on);
+    if (this._rxEnabled && this.ws?.state === 'open') {
+      this.ws.send(JSON.stringify({ type: 'audio_config', rx_noise_suppression: on }));
+    }
+    this.notify();
+  }
+
+  private _setRxNoiseSuppression(ack: RxNoiseSuppressionAck | null): void {
+    this._rxNoiseSuppression = ack;
+    this.notify();
   }
 
   setRxVolume(v: number): void {
@@ -704,6 +759,7 @@ class AudioManager {
           direction: 'rx',
           preferred_rx_codec: preferredRxCodec(),
           client_id: this.clientId,
+          rx_noise_suppression: getRxNoiseSuppressionRequested(),
         }));
       }
       if (this._txEnabled) {
@@ -748,6 +804,7 @@ class AudioManager {
       this._latchSocketFault(ws);
       this._clearStatsTimer();
       this.ws = null;
+      this._rxNoiseSuppression = null;
       setAudioConnected(false);
       if (!opened && !this._attachFailureNotified && (this._rxEnabled || this._txEnabled)
         && (protocols.length === 0 || this.controller?.current(epoch) === true)) {
@@ -812,6 +869,7 @@ class AudioManager {
     let msg: {
       type?: unknown; codec?: unknown; opus_decode?: unknown;
       sample_rate?: unknown; message?: unknown; reason?: unknown;
+      rx_noise_suppression?: unknown;
     };
     try {
       msg = JSON.parse(raw) as typeof msg;
@@ -872,6 +930,10 @@ class AudioManager {
           }
         }
       }
+      return;
+    }
+    if (msg?.type === 'audio_format') {
+      this._setRxNoiseSuppression(parseRxNoiseSuppressionAck(msg.rx_noise_suppression));
       return;
     }
     if (msg?.type !== 'audio_tx_format') return;
@@ -1126,6 +1188,7 @@ class AudioManager {
     }
     const ws = this.ws;
     this.ws = null;
+    this._rxNoiseSuppression = null;
     if (ws) {
       this.closeUnsub?.();
       this.closeUnsub = null;

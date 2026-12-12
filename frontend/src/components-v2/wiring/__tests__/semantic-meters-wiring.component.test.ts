@@ -340,6 +340,7 @@ describe('the meters surface mounts only when the view model carries the group',
     // kills is an UNGATED txAux/meters mount.
     'rx-audio-surface', 'rx-audio-monitor',
     'rx-audio-monitor-local', 'rx-audio-monitor-live', 'rx-audio-monitor-mute',
+    'rx-audio-noise-suppression', 'rx-audio-noise-suppression-toggle',
     'rx-audio-af', 'rx-audio-af-value',
     'rx-audio-focus', 'rx-audio-focus-main', 'rx-audio-focus-sub', 'rx-audio-focus-both',
     'rx-audio-focus-value',

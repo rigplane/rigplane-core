@@ -72,6 +72,7 @@ type Handlers = {
   onAfLevel?: (level: number) => void;
   onRoutingFocus?: (focus: AudioFocus) => void;
   onRoutingSplit?: (split: boolean) => void;
+  onNoiseSuppression?: (on: boolean) => void;
   onSetModInputLan?: () => void;
   onModInputChange?: (source: number) => void;
 };
@@ -755,5 +756,72 @@ describe('MOD-input readiness is stated, and a mismatch is never a dead end', ()
   it('has a label for every readiness the contract can state', () => {
     expect(Object.keys(READINESS_LABEL).sort())
       .toEqual(['mismatch', 'not-applicable', 'ready', 'unknown']);
+  });
+});
+
+/* ── (g) listening-only speech noise suppression (MOR-5469) ─────── */
+
+describe('the listening-only RNNoise switch shows CONFIRMED state only (MOR-5469)', () => {
+  const noise = (reading: boolean | undefined, availability: Availability = ON) =>
+    withRx({ noiseSuppression: reading === undefined ? unread(availability) : known(reading, availability) });
+  const toggle = (r: ReturnType<typeof render>) =>
+    r.el('noise-suppression-toggle') as HTMLButtonElement;
+
+  // Kills: a missing handle placement / a label that hides the scope.
+  it('sits beside the monitor row and names the listening-only scope', () => {
+    const r = render(noise(false));
+    const ids = [...target.querySelectorAll('[data-testid^="rx-audio-"]')]
+      .map((node) => node.getAttribute('data-testid'));
+    expect(ids.indexOf('rx-audio-noise-suppression')).toBeGreaterThan(ids.indexOf('rx-audio-monitor'));
+    expect(ids.indexOf('rx-audio-noise-suppression')).toBeLessThan(ids.indexOf('rx-audio-af'));
+    expect(toggle(r).textContent).toBe(t('core.rxNoiseSuppression.label'));
+    expect(toggle(r).textContent).toMatch(/RNNoise/);
+    expect(toggle(r).textContent).toMatch(/listening only/i);
+    r.dispose();
+  });
+
+  // Kills: a lit state that follows the request instead of the station.
+  it.each([[true], [false]])('lights exactly the confirmed reading (%s)', (applied) => {
+    const r = render(noise(applied));
+    expect(toggle(r).getAttribute('aria-pressed')).toBe(String(applied));
+    expect(toggle(r).disabled).toBe(false);
+    r.dispose();
+  });
+
+  // Kills: a press that asks for the same state it already shows.
+  it.each([[true, false], [false, true]])('a press at confirmed %s requests %s', (applied, next) => {
+    const calls: boolean[] = [];
+    const r = render(noise(applied), { onNoiseSuppression: (on) => calls.push(on) });
+    toggle(r).click();
+    expect(calls).toEqual([next]);
+    r.dispose();
+  });
+
+  // Kills: an unconfirmed (no ack / no provider / error / old server) switch
+  // that looks enabled or accepts a press.
+  it.each([
+    ['no acknowledgement yet', noise(undefined, { structural: true, operational: false })],
+    ['provider missing or error', noise(undefined, { structural: true, operational: false, message: 'Not available on this station' })],
+  ])('is unavailable, unlit and inert: %s', (_name, view) => {
+    const calls: boolean[] = [];
+    const r = render(view, { onNoiseSuppression: (on) => calls.push(on) });
+    expect(toggle(r).disabled).toBe(true);
+    expect(toggle(r).getAttribute('aria-pressed')).toBe('false');
+    toggle(r).click();
+    expect(calls).toEqual([]);
+    r.dispose();
+  });
+
+  it('explains an unavailable switch in its title', () => {
+    const r = render(noise(undefined, { structural: true, operational: false, message: 'Not available on this station' }));
+    expect(toggle(r).title).toBe('Not available on this station');
+    r.dispose();
+  });
+
+  // Kills: a switch on a radio with no browser audio at all.
+  it('renders nothing when the radio streams no live audio', () => {
+    const r = render(noise(false, OFF));
+    expect(r.el('noise-suppression')).toBeNull();
+    r.dispose();
   });
 });

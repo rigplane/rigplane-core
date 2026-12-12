@@ -7,10 +7,11 @@
       "type": "audio_start",
       "direction": "rx"
     },
-    "variableKeys": ["preferred_rx_codec", "client_id"],
+    "variableKeys": ["preferred_rx_codec", "client_id", "rx_noise_suppression"],
     "exampleVariables": {
       "preferred_rx_codec": "pcm16",
-      "client_id": "fixture-client"
+      "client_id": "fixture-client",
+      "rx_noise_suppression": false
     }
   },
   "rx_frame_pcm16_mono_20ms": {

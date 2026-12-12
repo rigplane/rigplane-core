@@ -479,7 +479,8 @@ describe('the dsp surface mounts only when the view model carries the group', ()
     // MOR-1347: this pin is the zone-less direct mount (render() passes no
     // plan). That path now keeps rx-tx last, after rx-audio.
     'rx-audio-surface', 'rx-audio-monitor', 'rx-audio-monitor-local',
-    'rx-audio-monitor-live', 'rx-audio-monitor-mute', 'rx-audio-af', 'rx-audio-af-value',
+    'rx-audio-monitor-live', 'rx-audio-monitor-mute',
+    'rx-audio-noise-suppression', 'rx-audio-noise-suppression-toggle', 'rx-audio-af', 'rx-audio-af-value',
     'rx-audio-focus', 'rx-audio-focus-main', 'rx-audio-focus-sub', 'rx-audio-focus-both',
     'rx-audio-focus-value',     'rx-audio-split', 'rx-audio-split-on', 'rx-audio-split-off',
     'rx-audio-split-value',

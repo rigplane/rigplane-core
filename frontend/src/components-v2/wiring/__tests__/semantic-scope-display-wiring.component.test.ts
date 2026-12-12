@@ -269,6 +269,7 @@ describe('the scope-display surface mounts only when the view model carries the 
     // rx-tx last, after rx-audio.
     'rx-audio-surface', 'rx-audio-monitor',
     'rx-audio-monitor-local', 'rx-audio-monitor-live', 'rx-audio-monitor-mute',
+    'rx-audio-noise-suppression', 'rx-audio-noise-suppression-toggle',
     'rx-audio-af', 'rx-audio-af-value',
     'rx-audio-focus', 'rx-audio-focus-main', 'rx-audio-focus-sub', 'rx-audio-focus-both',
     'rx-audio-focus-value',

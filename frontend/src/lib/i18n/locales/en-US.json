@@ -149,6 +149,8 @@
   "core.scope.hatch.widerThanCoverage": "View wider than the delivered scope coverage",
   "core.overlay.scopeTransmitting": "Transmitting — the radio sends no panorama during transmit",
   "core.overlay.audioLinkLost": "Audio link lost — reconnecting…",
+  "core.rxNoiseSuppression.label": "Speech noise suppression (RNNoise), listening only",
+  "core.rxNoiseSuppression.hint": "Changes only what you hear in this app or browser. The radio's speaker, other listeners and digital-mode audio are not affected.",
   "core.overlay.rxSilence": "No audio from the radio: the server receives only digital silence. On macOS, give Microphone permission to the program that starts the server, or check the radio's USB audio output. On Windows, turn off \"Audio enhancements\" for this input in Windows Sound settings.",
   "core.diagnostics.sendReport.title": "Send Diagnostic Report",
   "core.diagnostics.sendReport.confirm": "Send Report",

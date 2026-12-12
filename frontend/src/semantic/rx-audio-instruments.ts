@@ -87,6 +87,10 @@ export interface RxAudioInstrumentHandles {
   readonly routingFocus: Snippet;
   readonly routingSplit: Snippet;
   readonly routingSplitToggle?: Snippet;
+  /** MOR-5469: listening-only speech noise suppression (RNNoise) for this
+   *  client, placed beside the monitor mode (LIVE). Optional like
+   *  `routingSplitToggle`: a layout that does not place it renders nothing. */
+  readonly noiseSuppression?: Snippet;
   /** `hardware` drives the same variant ternary AF LEVEL's `afLevelControl`
    *  uses; omitted, it is the hardware instrument face. */
   readonly mainGain?: Snippet<[hardware?: boolean]>;

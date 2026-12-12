@@ -1969,6 +1969,9 @@ export interface RxAudioSnapshot {
   /** MOR-2792: server RX capture is bit-exact digital silence. */
   rxSilent?: boolean;
   routing?: { focus?: AudioFocus; splitStereo?: boolean } | null;
+  /** MOR-5469: the station's confirmation (`audio_format.rx_noise_suppression`),
+   *  null/absent until it arrives — an old server never sends it. */
+  noiseSuppression?: { supported: boolean; applied: boolean; error: string | null } | null;
 }
 
 /**
@@ -1985,6 +1988,20 @@ function projectModInputSource(state: ServerState | null): ModInputSource {
   return seen(state, key) && typeof source === 'number' && Number.isSafeInteger(source)
     ? { status: 'known', source }
     : { status: 'unknown' };
+}
+
+/** MOR-5469: the listening-only speech suppression fact. Structural = the
+ *  radio streams audio at all; operational = the station confirmed a provider
+ *  (`supported`) with no error; reading = what it confirmed as `applied`. */
+function noiseSuppressionField(
+  hasLiveAudio: boolean, ack: RxAudioSnapshot['noiseSuppression'],
+): TxAuxField<boolean> {
+  const usable = ack?.supported === true && ack.error === null;
+  const message = ack === null || ack === undefined
+    ? undefined
+    : !ack.supported ? 'Not available on this station'
+      : ack.error !== null ? 'Speech noise suppression failed on the station' : undefined;
+  return txAuxField(hasLiveAudio, usable, usable ? ack.applied : undefined, message);
 }
 
 /**
@@ -2054,6 +2071,10 @@ function deriveRxAudio(
     ...(perReceiverAf ? { receiverAfLevels: { main: receiverAf('main'), sub: receiverAf('sub') } } : {}),
     routingFocus: txAuxField(hasAudioRouting, routing?.focus !== undefined, routing?.focus),
     routingSplit: txAuxField(hasAudioRouting, routing?.splitStereo !== undefined, routing?.splitStereo),
+    // MOR-5469: confirmed state only. The reading is the station's `applied`
+    // and exists only after its acknowledgement; a missing provider, an error
+    // or an old server (no acknowledgement) is never `known(true)`.
+    noiseSuppression: noiseSuppressionField(hasLiveAudio, audio.noiseSuppression),
     modInputSource: txAuxField(hasModInput, source !== undefined, source,
       activeDataMode === null || activeDataMode === undefined ? undefined : fieldMessage(state, modInputStateKey(activeDataMode))),
     modInputChoices,

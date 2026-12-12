@@ -967,6 +967,7 @@ describe('the txAux surface mounts only when the view model carries the group', 
     // kills is an UNGATED txAux/meters mount.
     'rx-audio-surface', 'rx-audio-monitor',
     'rx-audio-monitor-local', 'rx-audio-monitor-live', 'rx-audio-monitor-mute',
+    'rx-audio-noise-suppression', 'rx-audio-noise-suppression-toggle',
     'rx-audio-af', 'rx-audio-af-value',
     'rx-audio-focus', 'rx-audio-focus-main', 'rx-audio-focus-sub', 'rx-audio-focus-both',
     'rx-audio-focus-value',
@@ -1031,7 +1032,7 @@ describe('the txAux surface mounts only when the view model carries the group', 
     // MOR-2438: the idle READY session span is absent; the hidden status row
     // retains only its RF mark/label contract and occupies no layout space.
     // MOR-4829: AF's unavailable explanation adds one sr-only span after its slider.
-    + 'section div button button button label span div div div div div div span output div button button button output div button button output section p span span p div button button ul';
+    + 'section div button button button div button label span div div div div div div span output div button button button output div button button output section p span span p div button button ul';
 
   it.each(['single', 'dual'] as const)('renders no txAux surface at all without the group (%s)', (strips) => {
     h.state = liveState(false);

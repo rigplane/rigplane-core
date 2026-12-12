@@ -524,6 +524,11 @@ export function makeAudioRoutingHandlers() {
       audioManager.setAudioConfig({ split_stereo: on });
       _lsSet(LS_SPLIT, on ? '1' : '0');
     },
+    // MOR-5469: the per-origin listening-only preference lives in its own
+    // store (not the routing keys above); the manager persists and sends it.
+    onNoiseSuppressionChange: (on: boolean) => {
+      audioManager.setRxNoiseSuppression(on);
+    },
     onChannelGainChange: (channel: 'main' | 'sub', db: number) => {
       const safe = Number.isFinite(db) ? db : 0;
       if (channel === 'main') {

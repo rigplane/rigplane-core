@@ -458,7 +458,7 @@ describe('[new contract] AudioManager failure persistence and recovery (MOR-3753
     audioManager.setAudioConfig({ focus: 'main', split_stereo: true });
     const socket = FakeWebSocket.instances[0];
     socket.open();
-    expect(socket.sent).toContain(JSON.stringify({ type: 'audio_config', focus: 'main', split_stereo: true }));
+    expect(socket.sent).toContain(JSON.stringify({ type: 'audio_config', focus: 'main', split_stereo: true, rx_noise_suppression: false }));
 
     socket.onclose?.({ code: 1006, reason: 'rearm' });
     expect(audio.getAudioState().rxError).toBe(false);

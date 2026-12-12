@@ -176,6 +176,8 @@
   "core.scope.hatch.widerThanCoverage": "表示範囲がスコープのカバー範囲を超えています",
   "core.overlay.scopeTransmitting": "送信中 — 送信中は無線機からパノラマが送られません",
   "core.overlay.audioLinkLost": "音声リンクが切断されました — 再接続中…",
+  "core.rxNoiseSuppression.label": "音声ノイズ抑制 (RNNoise)、聴取専用",
+  "core.rxNoiseSuppression.hint": "このアプリまたはブラウザで聞こえる音のみが変わります。ラジオのスピーカー、他のリスナー、デジタルモードの音声には影響しません。",
   "core.overlay.rxSilence": "ラジオからの音声がありません: サーバーはデジタル無音のみを受信しています。macOS では、サーバーを起動するプログラムにマイクの使用を許可するか、ラジオの USB オーディオ出力を確認してください。Windows では、Windows のサウンド設定でこの入力の「オーディオ拡張」をオフにしてください。",
   "core.diagnostics.sendReport.title": "診断レポートを送信",
   "core.diagnostics.sendReport.confirm": "レポートを送信",

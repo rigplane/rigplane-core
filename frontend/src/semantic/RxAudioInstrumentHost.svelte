@@ -62,6 +62,8 @@
     onMonitorModeChange?: (mode: MonitorMode) => void;
     onFocusChange?: (focus: AudioFocus) => void;
     onSplitStereoChange?: (split: boolean) => void;
+    /** MOR-5469: the listening-only speech noise suppression request. */
+    onNoiseSuppressionChange?: (on: boolean) => void;
     routingGains?: Readonly<{ main: number; sub: number }> | null;
     onChannelGainChange?: (channel: 'main' | 'sub', value: number) => void;
     onModInputChange?: (source: number) => void;
@@ -91,7 +93,8 @@
   let {
     presentation, subscribeControlAuthority, onAfLevelChange, afLevelFeedback,
     onReceiverAfLevelChange, receiverAfLevelFeedback,
-    onMonitorModeChange, onFocusChange, onSplitStereoChange, routingGains = null,
+    onMonitorModeChange, onFocusChange, onSplitStereoChange, onNoiseSuppressionChange,
+    routingGains = null,
     onChannelGainChange, onModInputChange, onSetModInputLan,
     finiteAppearance, rendererContext, children,
   }: Props = $props();
@@ -213,6 +216,19 @@
   const splitToggleSeat = createToggleRendererSeat(() => ({
     context: rendererContext ?? null, title: disabledFieldReasonText(rx?.routingSplit), field: rx?.routingSplit, label: 'Stereo split',
     invoke: (next) => onSplitStereoChange?.(next),
+  }));
+  /** MOR-5469: usable only while the station has CONFIRMED a provider; the
+   *  press asks for the opposite of the confirmed state. */
+  const noiseReading = $derived(
+    rx?.noiseSuppression.reading.status === 'known' ? rx.noiseSuppression.reading.value : undefined,
+  );
+  const noiseTitle = (): string => rx?.noiseSuppression.availability.operational
+    ? t('core.rxNoiseSuppression.hint')
+    : (disabledFieldReasonText(rx?.noiseSuppression) ?? t('core.rxNoiseSuppression.hint'));
+  const noiseSuppressionSeat = createToggleRendererSeat(() => ({
+    context: rendererContext ?? null, title: noiseTitle(), field: rx?.noiseSuppression,
+    label: t('core.rxNoiseSuppression.label'),
+    invoke: (next) => onNoiseSuppressionChange?.(next),
   }));
   const modInputSeat = createChoiceRendererSeat<RxAudioFiniteChoiceValue>(() => ({
     context: rendererContext ?? null, label: 'MOD input', title: disabledFieldReasonText(rx?.modInputSource),
@@ -500,6 +516,25 @@
   {/if}
 {/snippet}
 
+{#snippet noiseSuppression()}
+  {#if rx?.noiseSuppression.availability.structural}
+    <div class="rx-audio-row" data-testid="rx-audio-noise-suppression"
+      data-observed={usable(rx.noiseSuppression)}>
+      {#if finiteAppearance}
+        {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
+          seat={noiseSuppressionSeat} renderer={finiteAppearance.toggle}
+        />{/key}{/key}
+      {:else}
+        <button type="button" class="rx-audio-choice" data-testid="rx-audio-noise-suppression-toggle"
+          title={noiseTitle()} aria-pressed={noiseReading === true}
+          disabled={!usable(rx.noiseSuppression)}
+          onclick={() => noiseReading !== undefined && onNoiseSuppressionChange?.(!noiseReading)}
+        >{t('core.rxNoiseSuppression.label')}</button>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet receiverAfRow(receiver: AfReceiverKey, field: RxAudioField<number>)}
   <label class="rx-audio-level" data-testid={`rx-audio-af-${receiver}`}
     data-observed={usable(field)}>
@@ -714,7 +749,7 @@
 
 {@render children({
   afLevel, receiverAfLevel, afLevelRow, monitorMode, monitorStatus, routingFocus, routingSplit,
-  routingSplitToggle, mainGain, subGain, modInputSource, setModInputLan,
+  routingSplitToggle, noiseSuppression, mainGain, subGain, modInputSource, setModInputLan,
 })}
 
 <style>

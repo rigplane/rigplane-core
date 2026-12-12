@@ -953,7 +953,7 @@ describe('each finite control has exactly one owner in the composed tree', () =>
     const seats = [...target.querySelectorAll<HTMLElement>('.rx-audio-finite-seat')]
       .map((seat) => seat.dataset.field);
     expect(seats).toEqual([
-      'monitorMode', 'afLevel', 'monitorStatus', 'routingFocus', 'routingSplit',
+      'monitorMode', 'noiseSuppression', 'afLevel', 'monitorStatus', 'routingFocus', 'routingSplit',
       'mainGain', 'subGain', 'modInputSource', 'setModInputLan',
     ]);
   });

@@ -445,3 +445,45 @@ describe('rxAudio carries AF per receiver on a radio served af_level_sub (MOR-25
     expect(Object.keys(rxAudio!)).not.toContain('receiverAfLevels');
   });
 });
+
+describe('noiseSuppression fact (MOR-5469): confirmed state only', () => {
+  const ack = (over: Partial<NonNullable<RxAudioSnapshot['noiseSuppression']>> = {}) =>
+    ({ supported: true, applied: true, error: null, ...over });
+  const field = (noiseSuppression: RxAudioSnapshot['noiseSuppression'] | undefined) =>
+    model(audioState(), caps(), { ...SNAP, noiseSuppression }).rxAudio!.noiseSuppression;
+
+  // Kills: reading the stored request, or defaulting to enabled, before the
+  // station confirmed anything (RX off, link down, old server).
+  it.each([[undefined], [null]])('is unconfirmed and inert without an acknowledgement (%s)', (value) => {
+    expect(field(value)).toEqual({
+      reading: { status: 'unknown' }, availability: { structural: true, operational: false },
+    });
+  });
+
+  it.each([[true], [false]])('reports exactly what the station applied (%s)', (applied) => {
+    expect(field(ack({ applied }))).toEqual({
+      reading: { status: 'known', value: applied }, availability: { structural: true, operational: true },
+    });
+  });
+
+  // Kills: a missing provider shown as a usable or lit switch.
+  it('treats a missing provider as unavailable with a reason, never known', () => {
+    const f = field(ack({ supported: false, applied: false, error: 'unavailable' }));
+    expect(f.reading).toEqual({ status: 'unknown' });
+    expect(f.availability.operational).toBe(false);
+    expect(f.availability.message).toMatch(/not available/i);
+  });
+
+  // Kills: an applied=true left lit next to a provider error.
+  it('treats a provider error as unavailable even if applied is still true', () => {
+    const f = field(ack({ applied: true, error: 'provider_error' }));
+    expect(f.reading).toEqual({ status: 'unknown' });
+    expect(f.availability.operational).toBe(false);
+  });
+
+  it('does not exist on a radio without live audio', () => {
+    const view = model(audioState(), caps({ capabilities: ['tx', 'af_level'], audio: false }),
+      { ...SNAP, noiseSuppression: ack() });
+    expect(view.rxAudio?.noiseSuppression.availability.structural ?? false).toBe(false);
+  });
+});

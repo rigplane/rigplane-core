@@ -168,6 +168,8 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
     "ControlInstrumentRendererHost seat={monitorSeat}": notTx("Selects receive/local listening routing, not the TX microphone input."),
     "ControlInstrumentRendererHost seat={splitSeat}": notTx("Selects receive/local stereo routing."),
     "ControlInstrumentRendererHost seat={splitToggleSeat}": notTx("Selects receive/local stereo routing."),
+    "ControlInstrumentRendererHost seat={noiseSuppressionSeat}": notTx("Receive-only listening noise suppression; does not touch the TX microphone."),
+    "button data-testid=\"rx-audio-noise-suppression-toggle\"": notTx("Receive-only listening noise suppression; does not touch the TX microphone."),
     "ValueControl binding={channelGainBindings[channel]}": notTx("Receive audio channel gain."),
     "ValueControl binding={receiver === undefined ? afLevelBinding : receiverAfBindings[receiver]}": notTx("Receive AF volume."),
     "button data-testid=\"rx-audio-split-toggle\"": notTx("Receive/local listening routing; does not select the TX microphone input."),

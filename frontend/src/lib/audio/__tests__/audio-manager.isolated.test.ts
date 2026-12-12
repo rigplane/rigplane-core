@@ -687,7 +687,7 @@ describe('AudioManager websocket subscriptions', () => {
     audioManager.setAudioConfig({ focus: 'main', split_stereo: true });
     const ws = FakeWebSocket.instances[0];
     ws.open();
-    expect(ws.sent).toContain(JSON.stringify({ type: 'audio_config', focus: 'main', split_stereo: true }));
+    expect(ws.sent).toContain(JSON.stringify({ type: 'audio_config', focus: 'main', split_stereo: true, rx_noise_suppression: false }));
     ws.sent = [];
 
     audioManager.startRx();

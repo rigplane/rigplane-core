@@ -264,6 +264,13 @@ class FrontendRuntime {
     return getAudioState();
   }
 
+  /** MOR-5469: the station's confirmation of listening-only noise
+   *  suppression for this client (null until it confirms). */
+  get rxNoiseSuppression() {
+    this._audioRoutingSubscribe();
+    return audioManager.rxNoiseSuppression;
+  }
+
   get audioRouting() {
     this._audioRoutingSubscribe();
     return audioManager.getAppliedAudioConfig();

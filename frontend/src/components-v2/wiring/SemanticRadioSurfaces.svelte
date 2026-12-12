@@ -859,6 +859,7 @@
     volume: runtime.audio.volume,
     connected: runtime.connectionAudio,
     rxSilent: runtime.rxSilent,
+    noiseSuppression: runtime.rxNoiseSuppression,
     routing: runtime.audioRouting == null ? null : {
       focus: runtime.audioRouting.focus,
       splitStereo: runtime.audioRouting.split_stereo,
@@ -2075,6 +2076,7 @@
     onMonitorModeChange={(mode) => rxAudioIntents.onMonitorModeChange(mode)}
     onFocusChange={(focus) => routingIntents.onFocusChange(focus)}
     onSplitStereoChange={(split) => routingIntents.onSplitStereoChange(split)}
+    onNoiseSuppressionChange={(on) => routingIntents.onNoiseSuppressionChange(on)}
     routingGains={rxAudioRoutingGains}
     onChannelGainChange={(channel, value) => routingIntents.onChannelGainChange(channel, value)}
     onModInputChange={semanticHandlers.mode.onModInputChange}

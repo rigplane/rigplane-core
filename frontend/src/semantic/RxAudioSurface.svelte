@@ -99,6 +99,7 @@
       {@render finiteLayout(handles)}
     {:else}
       {@render handles.monitorMode()}
+      {@render handles.noiseSuppression?.()}
       {#if rx.receiverAfLevels && handles.receiverAfLevel}
         {@render receiverAfRow('main', rx.receiverAfLevels.main)}
         {@render receiverAfRow('sub', rx.receiverAfLevels.sub)}

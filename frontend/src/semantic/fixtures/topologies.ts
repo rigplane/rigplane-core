@@ -241,6 +241,7 @@ export function withRxAudio(
     afLevel: known(0.42),
     routingFocus: known('both'),
     routingSplit: known(false),
+    noiseSuppression: known(false),
     modInputSource: known(readiness.status === 'ready' || readiness.status === 'mismatch' ? readiness.source : 5),
     modInputChoices: [
       { value: 0, label: 'MIC' }, { value: 1, label: 'ACC' },

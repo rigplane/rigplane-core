@@ -395,6 +395,11 @@ export interface RxAudioViewModel {
   readonly receiverAfLevels?: Readonly<Record<'main' | 'sub', RxAudioField<number>>>;
   routingFocus: RxAudioField<AudioFocus>;
   routingSplit: RxAudioField<boolean>;
+  /** MOR-5469: listening-only speech noise suppression (RNNoise) for THIS
+   *  client. The reading is the station's CONFIRMED `applied`, known only
+   *  after its acknowledgement; unavailable (no provider, error, old server)
+   *  is never `known(true)`. It never describes the radio's own speaker. */
+  noiseSuppression: RxAudioField<boolean>;
   /** The active DATA group's MOD-input source enum (`$lib/radio/mod-input`). */
   modInputSource: RxAudioField<number>;
   readonly modInputChoices?: readonly { readonly value: number; readonly label: string }[];
@@ -2001,7 +2006,7 @@ function validateRxAudio(value: unknown, path: string): RxAudioViewModel {
   const v = record(value, path);
   exactKeys(v, [
     'monitorMode', 'liveAudio', 'afLevel', 'receiverAfLevels', 'routingFocus', 'routingSplit',
-    'modInputSource', 'modInputChoices', 'modInputReadiness', 'rxSilent',
+    'noiseSuppression', 'modInputSource', 'modInputChoices', 'modInputReadiness', 'rxSilent',
   ], path);
   const afLevels = v.receiverAfLevels === undefined
     ? undefined : record(v.receiverAfLevels, `${path}.receiverAfLevels`);
@@ -2020,6 +2025,7 @@ function validateRxAudio(value: unknown, path: string): RxAudioViewModel {
       v.routingFocus, `${path}.routingFocus`, (val, p) => oneOf(val, AUDIO_FOCUSES, p),
     ),
     routingSplit: validateTxAuxField(v.routingSplit, `${path}.routingSplit`, bool),
+    noiseSuppression: validateTxAuxField(v.noiseSuppression, `${path}.noiseSuppression`, bool),
     modInputSource: validateTxAuxField(v.modInputSource, `${path}.modInputSource`, num),
     ...(v.modInputChoices === undefined ? {} : {
       modInputChoices: validateModInputChoices(v.modInputChoices, `${path}.modInputChoices`),

@@ -29,6 +29,7 @@
     onMonitorMode?: (mode: MonitorMode) => void;
     onRoutingFocus?: (focus: AudioFocus) => void;
     onRoutingSplit?: (split: boolean) => void;
+    onNoiseSuppression?: (on: boolean) => void;
     onSetModInputLan?: () => void;
     onModInputChange?: (source: number) => void;
     finiteAppearance?: FiniteControlAppearance<RxAudioFiniteChoiceValue>;
@@ -38,7 +39,7 @@
   let {
     publication, rxAudio, view, subscribeControlAuthority, layout = 'grouped', gainHardware,
     onAfLevelChange, onReceiverAfLevelChange,
-    onMonitorMode, onRoutingFocus, onRoutingSplit, onSetModInputLan, onModInputChange,
+    onMonitorMode, onRoutingFocus, onRoutingSplit, onNoiseSuppression, onSetModInputLan, onModInputChange,
     finiteAppearance, rendererContext = null,
   }: Props = $props();
   let presentation = $derived({ ...publication, rxAudio: rxAudio ?? view?.rxAudio });
@@ -54,7 +55,7 @@
 <RxAudioInstrumentHost
   {presentation} {subscribeControlAuthority} {onAfLevelChange} {onReceiverAfLevelChange}
   onMonitorModeChange={onMonitorMode} onFocusChange={onRoutingFocus}
-  onSplitStereoChange={onRoutingSplit} {onModInputChange} {onSetModInputLan}
+  onSplitStereoChange={onRoutingSplit} onNoiseSuppressionChange={onNoiseSuppression} {onModInputChange} {onSetModInputLan}
   {...selection}
 >
   {#snippet children(handles: RxAudioInstrumentHandles)}
