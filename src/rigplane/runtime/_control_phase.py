@@ -589,6 +589,10 @@ class ControlPhaseRuntime:
         # stale session still held, a radio still starting) is not a failed
         # connect: the link stays up, the watchdog keeps nudging it and the
         # post-connect tail runs on its first answer.
+        wait_ingress = getattr(h._civ_transport, "wait_for_ingress_ready", None)
+        if wait_ingress is not None:
+            await wait_ingress(timeout=getattr(h, "_timeout", 5.0))
+
         probe_identity = getattr(h, "probe_connection_identity", None)
         answered = True if probe_identity is None else await probe_identity()
         if answered:

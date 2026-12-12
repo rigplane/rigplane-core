@@ -289,3 +289,76 @@ async def test_contiguous_burst_loss_stays_visible_and_civ_answers(
         with contextlib.suppress(Exception):
             await radio.disconnect()
         await sim.stop()
+
+
+@pytest.mark.parametrize(
+    "factory, model",
+    [(ic705_lan_fake, "IC-705"), (ic7610_lan_fake, "IC-7610")],
+    ids=["ic705", "ic7610"],
+)
+@_REALTIME
+async def test_radio_ready_waits_for_ingress_reanchor_with_delayed_open_marker(
+    factory, model: str
+) -> None:
+    """MOR-5644: radio_ready stays False until CI-V ingress has re-anchored.
+
+    With a delayed jumped-ahead open marker (~25 ms) and a realistic stream
+    rate (~6.5 ms/pkt, ~1.66 s to cross REORDER_WINDOW=256), the first
+    get_freq right after radio_ready becomes True must succeed without its
+    reply being dropped during the behind-run.
+    """
+    sim = factory(
+        single_owner=True,
+        keepalive_hold_s=30.0,
+        civ_tx_seq_jump=_JUMP,
+        open_marker_delay_s=0.025,
+        unsolicited_civ=True,
+        unsolicited_interval_s=0.0065,
+    )
+    await sim.start()
+    first = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model=model,
+        timeout=0.5,
+    )
+    second = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model=model,
+        timeout=0.5,
+    )
+    try:
+        with fast_connect():
+            await asyncio.wait_for(first.connect(), 10.0)
+            await _wait_connected(first)
+            await first.disconnect()
+            assert first.conn_state is RadioConnectionState.DISCONNECTED
+
+            await asyncio.wait_for(second.connect(), 10.0)
+            await _wait_connected(second)
+            transport = second._civ_transport  # noqa: SLF001
+            assert transport is not None
+            assert not transport.ingress_reanchoring
+            assert transport.rx_order_stats.reanchored >= 1
+            sim.stall_for(10.0)
+            sim.set_frequency(_MARKER_HZ)
+            response = await asyncio.wait_for(second.send_civ(0x03), 5.0)
+            freq = await asyncio.wait_for(second.get_freq(), 5.0)
+        assert response is not None
+        assert response.to_addr == CONTROLLER_ADDR
+        assert parse_frequency_response(response) == _MARKER_HZ
+        assert freq > 0
+        stats = transport.rx_order_stats
+        assert stats.reanchored >= 1
+        assert stats.duplicate <= REORDER_WINDOW
+    finally:
+        with contextlib.suppress(Exception):
+            await second.disconnect()
+        with contextlib.suppress(Exception):
+            await first.disconnect()
+        await sim.stop()
