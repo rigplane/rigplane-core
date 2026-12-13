@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.4] - 2026-12-12
+
+### Added
+
+- Programs that speak Kenwood TS-2000 CAT over TCP can read the radio through Core (receive-only): start `rigplane web` or `rigplane station` with `--ts2000` (port `--ts2000-port`, default 4533; bind host shared with rigctld and TCI via `--ingress-host`). (MOR-3958)
+- `rigplane validate --no-microphone-permission`: RX-audio checks report `skip` instead of `fail` when the host gave the process digital zeros instead of audio. (MOR-5507)
+
+### Fixed
+
+- After a quick reconnect the connect no longer reports PTT unreadable or that the radio has not answered its identity read. (MOR-5644)
+- A transmit key press is no longer refused because Core's own bookkeeping is unsure. If the transmit arm did not finish after a connect, PTT now keys normally (only a positive "the radio is transmitting" readback refuses), and every failed arm is logged with the failing step and the radio. The release (OFF command) is always written, whatever Core believes. A release that gets no readback afterwards ends as idle and leaves the notice `tx_state_unknown`. (MOR-5567)
+- Releasing PTT and pressing it again at once is no longer refused with "the previous transmission is still being released". A pending ordinary release never blocks a new key; the release is still sent first, and a late answer to the old release no longer affects the new transmission. (MOR-5576)
+- After a silent LAN session drop the radio could reconnect and be marked `disconnected` again a fraction of a second later, with every command refused as "Not connected to radio". A command arriving during the watchdog's recovery no longer starts a second recovery inside it. (MOR-5569)
+- Startup: Core now writes a begin and an end record (`rigplane.startup.step`: transport-open, identity-probe, initial-state, web-bind, audio-bridge) for each step before `runtime.started`, so a start that stalls names the step that blocked. On the managed path the audio-device hint enumeration (synchronous, no timeout) no longer runs before the runtime is ready. (MOR-5617)
+- On Windows, when automatic pairing of the radio's serial port with its USB audio codec fails with `usb_topology_unavailable`, `audioReceive.failure.detail.pairingCheck` (new optional field) names the failed check. Which device is picked does not change. (MOR-5389)
+
 ## [3.6.3] - 2026-12-11
 
 ### Added
@@ -31,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web UI says what to do for every reason an RX audio stream fails to start, not only when another program holds the radio's audio device. An open that ran out of its time bound, a refused audio format and a radio that is not answering each get their own advice. A failure Core has no category for names its internal reason (the new `detail.reason`) and follows it: a saved device choice that no longer resolves asks to choose the device again, a missing device asks to choose it on the station computer, and anything else asks for a support report. An unknown category or reason gets that same advice instead of the generic line. (MOR-5389)
 - The TX chrome follows the radio's readback, not the key command. A bare `TX` lights only once the readback says the radio transmits; while the accepted key is still waiting for that answer the button and badge read as keying (`MIC…`/`KEYING…`, blank badge with the `keying` session line), never `TX`. A radio whose profile declares no TX-state observation (X6100, TX-500: the new loader-derived `tx_readback` capability tag, carried as `managedTransmit.txReadback`) renders the held key as `TX (not confirmed by the radio)`. A key the readback never answers — neither clearly receive nor clearly transmit about a second after the key — records the notice-only `tx_state_unknown` (`TX state unknown, radio not answering`), the same class as the accepted-but-silent notice: it never unkeys, refuses or blocks anything, survives the release for the support report, and the next accepted key clears it. A still-owed release keeps the previous hollow TX. A radio that reports TX but puts out no power still shows TX. (MOR-5433)
 - A first-connect LAN session reject (`0xFFFFFFFF`) now waits out the radio's cooldown for every profile- or default-selected codec, mono or stereo: a mono-codec profile (IC-705, IC-7300, IC-7300MK2, IC-9700, IC-905) no longer exits at once after a restart while the radio still holds the previous session — the shared start-up busy hold releases the token, logs in again after 30 s, and connects once the radio frees the session. A codec forced by the operator keeps the immediate error. During the hold the readiness/status text says the radio may still be closing the previous session and names the retry in seconds. (MOR-5490)
+- The transmit lamp and the UNKEY button stay on screen through a reconnect after an uncertain PTT release. Before, the web UI lost both for 1-2.4 s while the radio could still be transmitting; a stale managed-TX document is now shown as "unknown", not as nothing. (MOR-5457)
+- Dragging the panorama tunes all the way to where you dragged, even when the scope picture pauses for a moment on a slow network; before, the drag stopped partway. (MOR-5192)
+- Yaesu TCI: writing CW-U/CW-L resolves to the radio's CW mode and reads back as CW. A refusal is logged. DATA mode, TX admission and split are unchanged. (MOR-5517)
 
 ## [3.5.1] — 2026-12-01
 
