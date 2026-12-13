@@ -863,7 +863,10 @@ class _RxPlayoutBuffer:
         if self._paced_source and self._source_rate_deficit > _CLOCK_EPSILON:
             return False  # The source deficit provides silence slots for decay.
         duration = datagram.duration
-        reduction = self.delay - _RX_MIN_DELAY
+        # Paced lag tracks the source clock. Only unpaced waits can be undone
+        # by consuming buffered media during calm playout.
+        repayable_lag = 0.0 if self._paced_source else self._lag
+        reduction = self.delay - _RX_MIN_DELAY + repayable_lag
         budget = self._decay_budget(now)
         successor = self._buffer.get(next_seq)
         if (
@@ -873,6 +876,8 @@ class _RxPlayoutBuffer:
         ):
             return False
         if reduction < duration:
+            self._media_at -= repayable_lag
+            self._lag -= repayable_lag
             self.delay = _RX_MIN_DELAY
             return False
         if self._frame_bytes:
@@ -882,7 +887,10 @@ class _RxPlayoutBuffer:
                 self._silence_byte
             ) != len(data):
                 return False
-        self.delay -= duration
+        repaid = min(duration, repayable_lag)
+        self._media_at -= repaid
+        self._lag -= repaid
+        self.delay -= duration - repaid
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
         return True
 

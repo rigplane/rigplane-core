@@ -218,3 +218,45 @@ def test_playout_arms() -> None:
     assert retransmit["target_ms_max"] <= 229
     assert retransmit["concealed_seconds"] <= 0.074
     assert retransmit["delivered_real_seconds"] >= 0.99 * retransmit["arrived_seconds"]
+
+
+def test_full_rate_grace_hold_lag_is_repaid() -> None:
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
+    rate = 50
+    interval = 12
+    dips = range(interval, 9 * interval, interval)
+    # Compare first fragments on clean ingress before the dips and after decay.
+    after = dips[-1] + 35
+    before_seq, after_seq = 2 * rate, 2 * rate * after
+    lateness: dict[int, float] = {}
+    targets: dict[int, float] = {}
+    first_dip_peak = peak_target = 0.0
+
+    for sent, size, seq, ident in pairs(after + 1, rate):
+        # Pause ingress for 140 ms, then release the contiguous pairs in order.
+        dip = int(sent) // interval * interval
+        arrival = max(sent, dip + 0.140) if dip in dips else sent
+        while (deadline := buffer.deadline) is not None and deadline < arrival:
+            now = clock.advance(max(0.0, deadline - clock()))
+            packet = buffer.pop(now)
+            target = buffer.target(now)
+            peak_target = max(peak_target, target)
+            if now < dips[1]:
+                first_dip_peak = peak_target
+            if (
+                packet is not None
+                and not packet.concealed
+                and packet.send_seq in (before_seq, after_seq)
+            ):
+                assert packet.received_at is not None
+                lateness[packet.send_seq] = deadline - packet.received_at
+                targets[packet.send_seq] = target
+        clock.advance(arrival - clock())
+        packet = AudioPacket(ident, seq, b"\x01" * size, received_at=arrival)
+        buffer.push(packet, arrival)
+
+    assert buffer.underrun_count > 0
+    assert peak_target <= first_dip_peak
+    assert targets[after_seq] == targets[before_seq] == 0.120
+    assert abs(lateness[after_seq] - lateness[before_seq]) <= 0.010
