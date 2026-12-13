@@ -22,8 +22,11 @@ here is consulted from an unkey path, and nothing here should ever be.
 
 from __future__ import annotations
 
+import logging
+from dataclasses import dataclass
+from enum import StrEnum
 from inspect import getattr_static
-from typing import cast
+from typing import Protocol, cast
 
 from rigplane.core.radio_protocol import (
     ManagedTxApi,
@@ -31,9 +34,27 @@ from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
 )
 from rigplane.core.state_pipeline_contracts import CommandSource
-from rigplane.core.tx_safety import TxOwner, TxSource
+from rigplane.core.tx_safety import TxOutcome, TxOwner, TxSource, TxTransition
 
-__all__ = ["bind_managed_tx", "refuse_key_without_owner", "resolve_supervisor"]
+__all__ = [
+    "PttRouteOutcome",
+    "PttRouteResult",
+    "SessionPttRoute",
+    "bind_managed_tx",
+    "refuse_key_without_owner",
+    "resolve_supervisor",
+]
+
+logger = logging.getLogger(__name__)
+
+
+class _LegacyPttRadio(Protocol):
+    """The raw, unsupervised PTT write every radio backend already has."""
+
+    async def set_ptt(self, on: bool) -> None: ...
+
+
+_ROUTE_ACCEPTED = frozenset({TxOutcome.ACCEPTED, TxOutcome.IDEMPOTENT})
 
 
 def resolve_supervisor(radio: object) -> ManagedTxSupervisor | None:
@@ -138,3 +159,107 @@ def refuse_key_without_owner(
     if _stable_owner(source, session_id) is not None:
         return False
     return resolve_supervisor(radio) is not None
+
+
+class PttRouteOutcome(StrEnum):
+    """How one routed PTT request ended."""
+
+    APPLIED = "applied"
+    NO_OWNER = "no_owner"
+    DECLINED = "declined"
+
+
+@dataclass(frozen=True, slots=True)
+class PttRouteResult:
+    """The typed answer of one :class:`SessionPttRoute` command.
+
+    ``transition`` is the supervisor's answer when one was consulted;
+    ``wrote_raw`` marks that this call itself wrote PTT on the raw legacy
+    path, which is what a seat's own key-down bookkeeping keys off.
+    """
+
+    outcome: PttRouteOutcome
+    transition: TxTransition | None = None
+    wrote_raw: bool = False
+
+
+class SessionPttRoute:
+    """One ingress session's PTT route, remembering HOW its key was made.
+
+    The raw-or-supervised decision is made ONCE, at key time (MOR-5666).
+    Before this record it was re-decided at release time: a rigctld ``T 1``
+    that landed while no supervisor was published keyed raw, and a ``T 0``
+    sent after the arm published one was routed to the supervisor, which
+    answered STALE for a lease the session never held and wrote nothing —
+    the rig stayed keyed until its own TOT. An ingress that keyed raw
+    releases raw: the unkey takes the same path the key took.
+
+    MOR-1175 is intact: the raw OFF is written only for a key THIS session
+    made itself. A session with no raw key outstanding gets exactly the
+    supervised behaviour it always had, and a seat that never keyed writes
+    nothing for a key it does not own.
+    """
+
+    def __init__(
+        self, radio: object, source: CommandSource, session_id: str | None
+    ) -> None:
+        self._radio, self._source, self._session_id = radio, source, session_id
+        self._raw_key_outstanding = False
+
+    @property
+    def raw_key_outstanding(self) -> bool:
+        """This session's live key was written raw, below any supervisor."""
+        return self._raw_key_outstanding
+
+    async def key(self) -> PttRouteResult:
+        """Key exactly as today, and remember when the write was raw."""
+        managed = bind_managed_tx(self._radio, self._source, self._session_id)
+        if managed is None:
+            if refuse_key_without_owner(self._radio, self._source, self._session_id):
+                return PttRouteResult(PttRouteOutcome.NO_OWNER)
+            await cast(_LegacyPttRadio, self._radio).set_ptt(True)
+            # Recorded only BELOW the successful write: a key that raised
+            # never reached the rig and owes no release.
+            self._raw_key_outstanding = True
+            return PttRouteResult(PttRouteOutcome.APPLIED, wrote_raw=True)
+        transition = await managed.set_ptt(True)
+        if transition.outcome in _ROUTE_ACCEPTED:
+            # The lease this key took carries its own release, so a raw OFF
+            # is no longer this session's to write.
+            self._raw_key_outstanding = False
+            return PttRouteResult(PttRouteOutcome.APPLIED, transition)
+        return PttRouteResult(PttRouteOutcome.DECLINED, transition)
+
+    async def unkey(self) -> PttRouteResult:
+        """Release the way the key was made; never refuse an unkey."""
+        managed = bind_managed_tx(self._radio, self._source, self._session_id)
+        if self._raw_key_outstanding:
+            # The OFF goes the way the ON went. The supervised release is
+            # still OFFERED afterwards — if the session somehow holds a lease
+            # it is handed back — and its STALE answer for a lease this
+            # session never held is then harmless. The write comes first: if
+            # it raises, the key is still outstanding and the record stays.
+            await cast(_LegacyPttRadio, self._radio).set_ptt(False)
+            self._raw_key_outstanding = False
+            transition: TxTransition | None = None
+            if managed is not None:
+                try:
+                    transition = await managed.set_ptt(False)
+                except Exception:
+                    # The OFF is already on the wire; a failing bookkeeping
+                    # offer must not turn this unkey into an error report.
+                    logger.warning(
+                        "managed TX release offer failed after a raw unkey "
+                        "(source=%s, session_id=%r)",
+                        self._source,
+                        self._session_id,
+                        exc_info=True,
+                    )
+            return PttRouteResult(PttRouteOutcome.APPLIED, transition, wrote_raw=True)
+        if managed is None:
+            await cast(_LegacyPttRadio, self._radio).set_ptt(False)
+            return PttRouteResult(PttRouteOutcome.APPLIED, wrote_raw=True)
+        transition = await managed.set_ptt(False)
+        if transition.outcome in _ROUTE_ACCEPTED:
+            return PttRouteResult(PttRouteOutcome.APPLIED, transition)
+        return PttRouteResult(PttRouteOutcome.DECLINED, transition)

@@ -306,6 +306,8 @@ class ManagedRadioRuntime:
                     return self._not_ready()
                 task, transition = self._begin_retirement(), self._advance_provider()
             error = await self._await_retirement(task)
+            if (current := asyncio.current_task()) is not None and current.cancelling():
+                raise asyncio.CancelledError
             async with self._lifecycle_lock:
                 if self._shutdown_pending:
                     return self._not_ready()
@@ -365,19 +367,31 @@ class ManagedRadioRuntime:
             except BaseException as exc:
                 error = exc
             async with self._lifecycle_lock:
-                if self._shutdown_pending:
+                current = asyncio.current_task()
+                cancelled = current is not None and current.cancelling() > 0
+                if self._shutdown_pending and not cancelled:
                     return self._not_ready()
                 if not self._host_is_current(generation):
+                    if cancelled:
+                        raise asyncio.CancelledError
                     return self._not_ready()
-                if error is None and self._observation_version != version:
+                if (
+                    not cancelled
+                    and error is None
+                    and self._observation_version != version
+                ):
                     return TxTransition(TxOutcome.APPLIED, self.tx_snapshot)
-                if not retire_on_failure:
+                if not retire_on_failure and not (cancelled and self._shutdown_pending):
+                    if cancelled:
+                        raise asyncio.CancelledError
                     if error is not None:
                         raise error
                     raise RuntimeError("provider returned no authoritative PTT")
                 retirement_task = self._begin_retirement()
                 self._advance_provider()
             retirement_error = await self._await_retirement(retirement_task)
+            if (current := asyncio.current_task()) is not None and current.cancelling():
+                raise asyncio.CancelledError
             async with self._lifecycle_lock:
                 if self._shutdown_pending:
                     return self._not_ready()
