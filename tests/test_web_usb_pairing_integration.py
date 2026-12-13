@@ -732,11 +732,12 @@ async def test_w1_exclusive_preferred_in_use_refusal_reaches_ws_client(
                 await radio.disconnect()
 
 
+@pytest.mark.usefixtures("no_windows_com")
 @pytest.mark.parametrize(
     "lookup_result,holder", [(r"C:\Apps\wsjtx.exe", "wsjtx.exe"), (None, None)]
 )
 async def test_w1_shared_in_use_refusal_reaches_ws_client(
-    monkeypatch, no_windows_com, lookup_result, holder
+    monkeypatch, lookup_result, holder
 ):
     """A Windows shared-mode refusal reaches the browser and retained status."""
     session = _w1_session()
