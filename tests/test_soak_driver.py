@@ -1389,7 +1389,7 @@ async def test_periodic_heartbeat_survives_delayed_reply(
 
 @pytest.mark.parametrize(
     "renew_timeout_s",
-    [soak_driver._TX_RENEW_TIMEOUT_S, 0.0001],
+    [soak_driver._TX_RENEW_TIMEOUT_S, 0],
     ids=["default-timeout", "reply-later-than-timeout"],
 )
 async def test_renew_gives_a_session_its_full_lease_whatever_its_age(
