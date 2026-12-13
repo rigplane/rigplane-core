@@ -187,7 +187,9 @@ def test_playout_arms() -> None:
         "G jitter control",
     ):
         result = results[name]
-        assert result["delivered_real_seconds"] >= 0.99 * result["arrived_seconds"], name
+        assert result["delivered_real_seconds"] >= 0.99 * result["arrived_seconds"], (
+            name
+        )
         shortfall = duration - result["arrived_seconds"]
         assert abs(result["concealed_seconds"] - shortfall) <= 0.02 * duration, name
         assert result["target_ms_final"] <= 150, name
