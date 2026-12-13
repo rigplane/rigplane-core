@@ -557,6 +557,41 @@ async def test_serial_radio_connect_failure_sets_disconnected_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_serial_connect_arms_before_state_reads(tmp_path, monkeypatch) -> None:
+    """I7 regression guard: serial arming precedes state reads on main and branch."""
+    events: list[tuple[str, object | None]] = []
+    link = _FakeSerialCivLink(lifecycle_events=events)
+    radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    install_managed_tx_composition(radio, composition)
+    transport_ready = composition.transport_ready
+
+    async def arm(transport: object) -> None:
+        events.append(("arm", transport))
+        await transport_ready(transport)
+
+    async def scope_ready() -> None:
+        await link.send(build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, _CMD_FREQ_GET))
+
+    monkeypatch.setattr(composition, "transport_ready", arm)
+    monkeypatch.setattr(radio, "_scope_session_ready", scope_ready)
+    try:
+        await radio.connect()
+        arm_index = next(i for i, event in enumerate(events) if event[0] == "arm")
+        reads = [
+            i
+            for i, (kind, frame) in enumerate(events)
+            if kind == "send"
+            and isinstance(frame, bytes)
+            and frame[4:-1] != b"\x19\x00"
+        ]
+        assert reads and all(arm_index < index for index in reads)
+    finally:
+        await radio.disconnect()
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
 async def test_serial_connect_arms_mounted_composition_with_actual_transport(
     tmp_path,
 ) -> None:

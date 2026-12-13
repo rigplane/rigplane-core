@@ -817,7 +817,6 @@ class YaesuCatRadio:
             return False
         generation = self._identity_generation
         writer = self._transport._writer
-        await self._seed_state_from_if()
         composition = getattr(self, "_managed_tx_composition", None)
         if (
             composition is not None
@@ -827,6 +826,7 @@ class YaesuCatRadio:
             and self.connected
         ):
             await composition.transport_ready(writer)
+        await self._seed_state_from_if()
         return True
 
     async def _seed_state_from_if(self) -> None:

@@ -2327,6 +2327,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if self._connection_identity != previous_identity:
             self._civ_runtime._notify_change("connection_facts_changed", {})
 
+    def _managed_tx_release_owed(self) -> bool:
+        composition = self._managed_tx_composition
+        return composition is not None and composition.release_required
+
     async def _complete_connect(self) -> None:
         """Everything a connected link owes, for a fresh and a full reconnect.
 
@@ -2334,13 +2338,20 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         connect, owner connect, the resident reconnect loop), so a full
         reconnect behaves exactly like a fresh connect.
         """
-        if self._connect_tail_pending:
-            return  # the radio is not answering yet; its first answer runs this
+        owns_tail = not self._connect_tail_pending
         epoch = self._civ_epoch
+        composition_installed = self._managed_tx_composition is not None
+        if composition_installed and (owns_tail or self._managed_tx_release_owed()):
+            await self._arm_managed_tx()
+            if self._civ_epoch != epoch:
+                return
+        if not owns_tail:
+            return
         await self._fetch_initial_state()
         if self._civ_epoch != epoch:
             return
-        await self._arm_managed_tx()
+        if not composition_installed:
+            await self._arm_managed_tx()
         await self._scope_session_ready()
         # The web layer discards its VFO identity when the connection drops
         # and only the reconnect callback re-selects it (the soft path runs
