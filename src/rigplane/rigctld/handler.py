@@ -60,7 +60,6 @@ from ..core.tx_interlock_contract import (
 from ..core.tx_observation import ObservedPtt, project_observed_ptt
 from ..core.tx_safety import (
     BACKEND_MAX_KEY_DOWN_SECONDS,
-    TxOutcome,
     TxReleaseReason,
 )
 from ..exceptions import ConnectionError, TimeoutError as RigplaneTimeoutError
@@ -72,7 +71,11 @@ from ..runtime import tx_interlock
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
 from ..runtime.callable_support import split_tx_routes_unselected_selector
 from ..runtime.managed_tx_authority import ManagedTxAuthority
-from ..runtime.managed_tx_ingress import bind_managed_tx, refuse_key_without_owner
+from ..runtime.managed_tx_ingress import (
+    PttRouteOutcome,
+    SessionPttRoute,
+    bind_managed_tx,
+)
 from ..runtime.managed_tx_submission import (
     ManagedKeyRefused,
     ManagedKeySetupError,
@@ -294,11 +297,6 @@ def _passband_to_filter(passband_hz: int) -> int | None:
         return 2
     return 3
 
-
-# The supervisor took the request: a lease is ours (key), or a durable OFF is
-# owed and will be retried until the rig confirms it (unkey). Anything else and
-# nothing reached the wire.
-_TX_ACCEPTED = frozenset({TxOutcome.ACCEPTED, TxOutcome.IDEMPOTENT})
 
 # MOR-1904: the key-down bound for a key THIS seat issued on an unmanaged rig.
 # Serial/USB Icom, Yaesu CAT and rigctld-client arm no supervisor (MOR-1219,
@@ -933,6 +931,10 @@ class RigctldHandler:
         self._key_down_backstop_task: asyncio.Task[None] | None = None
         self._key_down_backstop_token: int = 0
         self._key_down_backstop_session: str | None = None
+        # MOR-5666: how each session's outstanding key was made, so the unkey
+        # follows the key's path instead of re-deciding raw-or-supervised at
+        # release time. Entries are kept only while a raw key is outstanding.
+        self._ptt_routes: dict[str | None, SessionPttRoute] = {}
         self._routing = create_routing(radio, getattr(config, "max_power_w", 100.0))
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
@@ -2347,7 +2349,16 @@ class RigctldHandler:
             )
 
     async def _route_ptt(self, on: bool, *, session_id: str | None) -> None:
-        """Key or unkey the rig, through the supervisor when the rig has one.
+        """Key or unkey the rig, the way this session's key was made.
+
+        The raw-or-supervised decision belongs to
+        :class:`~rigplane.runtime.managed_tx_ingress.SessionPttRoute`, which
+        makes it once, at key time, and remembers it (MOR-5666): a key that
+        went raw because no supervisor was published yet is released raw even
+        when the arm has published one in between, instead of being re-decided
+        at release time and declined STALE with nothing written. Both the
+        client ``T 0`` path and the key-down bound's expiry path come through
+        here, and both end in exactly one OFF write for a raw key.
 
         A rigctld connection id is a lease-bearing owner identity (MOR-1014):
         the TCP server mints it once per accepted socket and
@@ -2388,36 +2399,50 @@ class RigctldHandler:
         is bounded by that owner's own teardown and by the max key-down
         watchdog, which is exactly where MOR-1175 put it.
         """
-        managed = bind_managed_tx(self._radio, "rigctld", session_id)
-        if managed is None:
-            if on and refuse_key_without_owner(self._radio, "rigctld", session_id):
-                logger.warning(
-                    "rigctld: refusing PTT ON — this radio is managed and the "
-                    "request carries no releasable owner (session_id=%r)",
-                    session_id,
-                )
-                raise _RigctldCommandFailure(HamlibError.EACCESS)
-            await self._radio.set_ptt(on)
-            # MOR-1904, below the write and never in a ``finally``: an unkey
-            # that RAISED left the rig keyed and must not drop the bound.
-            if on:
-                self._arm_key_down_backstop(session_id)
-            else:
-                self._void_key_down_backstop()
-            return
-        transition = await managed.set_ptt(on)
-        if transition.outcome in _TX_ACCEPTED:
-            return
-        if on:
+        route = self._ptt_route(session_id)
+        result = await route.key() if on else await route.unkey()
+        if not route.raw_key_outstanding and self._ptt_routes.get(session_id) is route:
+            # The record exists only to remember a raw key; with none
+            # outstanding it carries nothing and goes with the command.
+            self._ptt_routes.pop(session_id, None)
+        if result.outcome is PttRouteOutcome.NO_OWNER:
             logger.warning(
-                "rigctld: managed TX rejected PTT ON: %s", transition.outcome
+                "rigctld: refusing PTT ON — this radio is managed and the "
+                "request carries no releasable owner (session_id=%r)",
+                session_id,
             )
-            raise _RigctldCommandFailure(HamlibError.ERJCTED)
-        logger.warning(
-            "rigctld: managed TX declined the unkey (%s) — the lease is not "
-            "this session's and rigctld does not force; reporting RPRT 0",
-            transition.outcome,
-        )
+            raise _RigctldCommandFailure(HamlibError.EACCESS)
+        if result.outcome is PttRouteOutcome.DECLINED:
+            transition = result.transition
+            assert transition is not None
+            if on:
+                logger.warning(
+                    "rigctld: managed TX rejected PTT ON: %s", transition.outcome
+                )
+                raise _RigctldCommandFailure(HamlibError.ERJCTED)
+            logger.warning(
+                "rigctld: managed TX declined the unkey (%s) — the lease is not "
+                "this session's and rigctld does not force; reporting RPRT 0",
+                transition.outcome,
+            )
+            return
+        # MOR-1904, below the successful write and never in a ``finally``: an
+        # unkey that RAISED left the rig keyed and must not drop the bound.
+        # The bound mirrors the route's record — armed for a raw key, dropped
+        # when a raw write takes the rig down; a supervised command never
+        # touches it.
+        if on and result.wrote_raw:
+            self._arm_key_down_backstop(session_id)
+        elif not on and result.wrote_raw:
+            self._void_key_down_backstop()
+
+    def _ptt_route(self, session_id: str | None) -> SessionPttRoute:
+        """This session's PTT route record, created on first use."""
+        route = self._ptt_routes.get(session_id)
+        if route is None:
+            route = SessionPttRoute(self._radio, "rigctld", session_id)
+            self._ptt_routes[session_id] = route
+        return route
 
     async def _cmd_set_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         if not cmd.args:

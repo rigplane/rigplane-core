@@ -197,6 +197,8 @@ class _Release:
     error: str | None = None
     # The latest WRITE_OFF on the current provider settled successfully.
     off_on_wire: bool = False
+    # Boundary captured when the latest WRITE_OFF settled successfully.
+    wire_boundary: _Boundary | None = None
 
 
 _SYSTEM_RELEASE_REASONS = frozenset(
@@ -334,6 +336,7 @@ class TxSafetySupervisor:
                 boundary=self._boundary(now),
                 retry_due=now,
                 off_on_wire=False,
+                wire_boundary=None,
             )
         return self._result(TxOutcome.APPLIED, self._service_release(force=ready))
 
@@ -490,7 +493,9 @@ class TxSafetySupervisor:
             if not succeeded:
                 self._schedule_retry(error or "write_off_failed")
                 return self._result(TxOutcome.APPLIED)
-            self._release = replace(self._release, off_on_wire=True)
+            self._release = replace(
+                self._release, off_on_wire=True, wire_boundary=self._boundary(now)
+            )
             return self._result(
                 TxOutcome.APPLIED,
                 (self._start(ProviderAttemptKind.READ_PTT, self._read_timeout, now),),
@@ -499,7 +504,19 @@ class TxSafetySupervisor:
             if self._observation is not None and self._observation.value is RadioTx.OFF:
                 self._clear_managed()
                 return self._result(TxOutcome.APPLIED)
-            if self._observation is not None and self._observation.value is RadioTx.ON:
+            if (
+                self._observation is not None
+                and self._observation.value is RadioTx.ON
+                and (
+                    succeeded
+                    or (
+                        self._release.wire_boundary is not None
+                        and self._release.wire_boundary.accepts(self._observation)
+                    )
+                )
+            ):
+                # A crossing ON holds a successful read unconfirmed. On a failed
+                # read, only an ON observed after the OFF write holds the release.
                 self._schedule_retry(
                     error
                     or ("read_ptt_unconfirmed" if succeeded else "read_ptt_failed")
@@ -508,8 +525,9 @@ class TxSafetySupervisor:
         if not succeeded:
             # The confirmation read itself failed: the OFF is on the wire but
             # the readback is unknown, and unknown never holds a release owed
-            # once the OFF is written (MOR-5567 rules 1-2). The stale
-            # observation goes with the lease.
+            # once the OFF is written (MOR-5567 rules 1-2). A stale ON before
+            # that write cannot hold a failed read (MOR-5662); a post-write ON
+            # holds it above. The stale observation goes with the lease.
             self._observation = None
             self._clear_managed()
             return self._result(TxOutcome.APPLIED)
@@ -621,6 +639,7 @@ class TxSafetySupervisor:
             retry_due=None,
             error=None,
             off_on_wire=False,
+            wire_boundary=None,
         )
         return (attempt,)
 
