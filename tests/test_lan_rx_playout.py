@@ -8,12 +8,13 @@ import pytest
 
 from rigplane.audio import AudioPacket, AudioState, AudioStream, build_audio_packet
 from rigplane.audio.bus import AudioBus
+from rigplane.audio.lan_stream import _RX_MIN_DELAY, _RxPlayoutBuffer
 from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
 from rigplane.core.transport import IcomTransport, _UdpProtocol
 from rigplane.core.types import AudioCodec
 from rigplane.runtime import _civ_rx
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock, virtual_clock
+from rigplane.testing.timing import ManualClock, VirtualClock, virtual_clock
 
 
 class LanAudioFake:
@@ -87,6 +88,19 @@ class LanAudioFake:
 
 def media_index(packet: AudioPacket) -> int:
     return int.from_bytes(packet.data[:4], "little") - 1
+
+
+def test_underrun_does_not_feed_playout_delay_back_into_target() -> None:
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
+    buffer.push(AudioPacket(0x0080, 0, b"\x01\x00" * 960, received_at=clock()), clock())
+    clock.advance(_RX_MIN_DELAY)
+    assert buffer.pop(clock()) is not None
+    clock.advance(0.020)
+    concealed = buffer.pop(clock())
+    assert concealed is not None and concealed.concealed
+    assert buffer.underrun_count == 1
+    assert buffer.target(clock()) == _RX_MIN_DELAY
 
 
 @pytest.mark.parametrize(("payload_size", "limit"), [(1364, 192), (2048, 128)])

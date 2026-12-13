@@ -666,7 +666,6 @@ class _RxPlayoutBuffer:
                     waiting = self._waiting = (waiting[0], self._lag)
                 if not self._buffer and self._silence_elapsed == 0:
                     self.underrun_count += 1
-                    self._observe(now, self.delay)
                 self._silence_elapsed += duration
                 if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
                     # A late wakeup skips the overdue units instead of
@@ -709,7 +708,6 @@ class _RxPlayoutBuffer:
                 self._missed.pop(next(iter(self._missed)))
         if not self._buffer and self._silence_elapsed == 0:
             self.underrun_count += 1
-            self._observe(now, self.delay)
         self._silence_elapsed += duration
         if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
             return None
