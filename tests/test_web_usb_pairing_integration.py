@@ -7,6 +7,7 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
+from test_audio_device_in_use_mor4030 import no_windows_com as no_windows_com
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from test_usb_pairing_windows import (
     W3_ENDPOINT_RENAMES,
@@ -719,6 +720,96 @@ async def test_w1_exclusive_preferred_in_use_refusal_reaches_ws_client(
             for candidate in on_demand["candidates"]
         ]
         assert "candidates" not in failure
+        assert radio.audio_session.rx_demand == 0
+    finally:
+        try:
+            if writer is not None:
+                await _close_ws(writer)
+        finally:
+            try:
+                await server.stop()
+            finally:
+                await radio.disconnect()
+
+
+@pytest.mark.parametrize(
+    "lookup_result,holder", [(r"C:\Apps\wsjtx.exe", "wsjtx.exe"), (None, None)]
+)
+async def test_w1_shared_in_use_refusal_reaches_ws_client(
+    monkeypatch, no_windows_com, lookup_result, holder
+):
+    """A Windows shared-mode refusal reaches the browser and retained status."""
+    session = _w1_session()
+    _inject_windows(monkeypatch, session)
+    monkeypatch.setattr("rigplane.audio.backend.sys.platform", "win32")
+    sd, opened = _fake_portaudio(
+        session,
+        exclusive_error=None,
+        shared_error=_FakePortAudioError(REAL_INVALID_DEVICE, -9996),
+    )
+    real_backend = usb_driver.PortAudioBackend
+    lookups = []
+
+    def make_backend(**kwargs):
+        made = real_backend(dependency_loader=lambda: (sd, object()), **kwargs)
+        made._capture_policy.holder_lookup = lambda name: (
+            lookups.append(name) or lookup_result
+        )
+        return made
+
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", make_backend)
+    radio = Ic7300SerialRadio(
+        device="COM3",
+        profile=get_radio_profile("IC-7300"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        civ_link=_FakeSerialCivLink(model_id=0x94),
+        _enumerate_serial_ports_fn=lambda: [],
+        capture_mode="shared",
+    )
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = None
+    try:
+        await radio.connect()
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+        await _ws_send_text(
+            writer,
+            json.dumps(
+                {
+                    "type": "audio_start",
+                    "direction": "rx",
+                    "preferred_rx_codec": "pcm16",
+                }
+            ),
+        )
+        async with asyncio.timeout(5):
+            while True:
+                opcode, payload = await _ws_recv_frame(reader)
+                assert opcode == WS_OP_TEXT
+                message = json.loads(payload)
+                assert message["type"] != "audio_format", "the refused RX started"
+                if message["type"] == "error":
+                    break
+        holder_field = {"holder": holder} if holder else {}
+        assert message == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: device_in_use",
+            "reason": "device_in_use",
+            **holder_field,
+        }
+        assert opened == [None]  # One plain open, without WASAPI extra settings.
+        assert lookups == ["Microphone (USB Audio CODEC )"]
+        status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
+        assert status == 200
+        failure = json.loads(body)["audioReceive"]["failure"]
+        assert failure["stage"] == "rx_start"
+        assert failure["code"] == "core_rx_start_failed"
+        assert failure["reason"] == "device_in_use"
+        assert failure.get("holder") == holder
+        assert ("holder" in failure) == (holder is not None)
+        assert failure["detail"]["reason"] == "device_in_use"
         assert radio.audio_session.rx_demand == 0
     finally:
         try:
