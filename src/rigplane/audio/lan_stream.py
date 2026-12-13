@@ -396,7 +396,8 @@ def _opus_timing(data: bytes) -> tuple[float, bytes]:
 class _RxDatagram:
     packet: AudioPacket
     duration: float
-    opus_plc: bytes = b""
+    opus_plc: bytes
+    reordered: bool
 
 
 class _RxPlayoutBuffer:
@@ -478,7 +479,17 @@ class _RxPlayoutBuffer:
             return None
         return self._media_at + self.delay
 
-    def _observe(self, now: float, excursion: float) -> None:
+    def _observe(
+        self, now: float, excursion: float, *, reordered_duration: float | None = None
+    ) -> None:
+        if (
+            self._paced_source
+            and reordered_duration is not None
+            and excursion <= _RX_MIN_DELAY
+        ):
+            # The floor covers this reorder. Allow one fragment for phase
+            # error in the paced source clock.
+            excursion -= max(0.0, _RX_HEADROOM - reordered_duration)
         ms = round(min(excursion, _RX_MAX_DELAY - _RX_HEADROOM) * 1000)
         if ms + round(_RX_HEADROOM * 1000) <= round(_RX_MIN_DELAY * 1000):
             return
@@ -500,7 +511,7 @@ class _RxPlayoutBuffer:
         return max(0.0, now - calm_since) * _RX_DECAY_RATE
 
     def _source_time(self) -> float:
-        if not self._paced_source or not self._cadence_samples:
+        if not self._paced_source or len(self._cadence_samples) < _RX_CADENCE_SAMPLES:
             return self._media_at
         media_at = self._media_at - self._lag
         anchor, phase = self._cadence_samples[-1]
@@ -582,15 +593,15 @@ class _RxPlayoutBuffer:
 
     def push(self, packet: AudioPacket, now: float) -> None:
         size = len(packet.data)
+        plc = b""
         if self._frame_bytes:
             if size % self._frame_bytes:
                 return
-            datagram = _RxDatagram(packet, size / self._bytes_per_second)
+            duration = size / self._bytes_per_second
         else:
             duration, plc = _opus_timing(packet.data)
             if not duration:
                 return
-            datagram = _RxDatagram(packet, duration, plc)
 
         if self._next_seq is None:
             self._next_seq = packet.send_seq
@@ -603,11 +614,13 @@ class _RxPlayoutBuffer:
             self._newest = seq
             if self.deadline is None:
                 self._resuming = True
+                self._cadence_samples.clear()
+                self._cadence_low = None
         # Allow the first block's fragments to reorder before we commit to
         # a starting sequence. After that the cursor never moves backward.
         rewind = 0.0
         if -_RX_MAX_DATAGRAMS <= delta < 0 and not self._committed:
-            rewind = datagram.duration + sum(
+            rewind = duration + sum(
                 self._guess_duration(missing)
                 for missing in range(seq + 1, self._next_seq)
             )
@@ -625,8 +638,16 @@ class _RxPlayoutBuffer:
                 # cursor (``pop``) until ingress reaches it.
                 self._behind = True
             missed_at = self._missed.pop(seq, None)
-            if missed_at is not None and now - missed_at <= 2 * _RX_MAX_DELAY:
-                self._observe(now, now - missed_at)
+            if (
+                missed_at is not None
+                and now - missed_at <= 2 * _RX_MAX_DELAY
+                and not (self._paced_source and self._resuming)
+            ):
+                self._observe(
+                    now,
+                    now - missed_at,
+                    reordered_duration=None if advanced else duration,
+                )
             return
         if delta >= _RX_MAX_DATAGRAMS and advanced and self.deadline is None:
             # MOR-5193: playout parked after a loss longer than the receive
@@ -644,8 +665,6 @@ class _RxPlayoutBuffer:
             self._waiting = None
             self._behind = False
             self._missed.clear()
-            self._cadence_samples.clear()
-            self._cadence_low = None
             # Like startup, let the re-anchored block's fragments reorder.
             self._committed = False
             delta = 0
@@ -661,7 +680,7 @@ class _RxPlayoutBuffer:
             return
         if startup_rewind:
             self._next_seq = seq
-        self._buffer[seq] = datagram
+        self._buffer[seq] = _RxDatagram(packet, duration, plc, reordered=not advanced)
         self._payload_bytes += size
 
     def pop(self, now: float) -> AudioPacket | None:
@@ -676,14 +695,20 @@ class _RxPlayoutBuffer:
         )
         timely = False
         target = self.delay
-        if datagram is None:
-            source_at = self._source_time()
-        else:
+        source_at = self._source_time()
+        if datagram is not None:
             arrival = datagram.packet.received_at
             assert arrival is not None
-            self._track_cadence(now, arrival)
-            source_at = self._source_time()
-            self._observe(now, arrival - source_at)
+            # A parked paced stream may drain a batch with one arrival time.
+            # Its old deadlines can expire media, but cannot measure cadence.
+            if not (self._paced_source and self._resuming):
+                self._track_cadence(now, arrival)
+                source_at = self._source_time()
+                self._observe(
+                    now,
+                    arrival - source_at,
+                    reordered_duration=duration if datagram.reordered else None,
+                )
             self._behind = False
             timely = arrival <= deadline + _CLOCK_EPSILON
             target = min(self.target(now), _RX_MAX_DELAY - _RX_DEADLINE_SLACK)
@@ -800,7 +825,8 @@ class _RxPlayoutBuffer:
             if self._frame_bytes:
                 self._learn_fragments(seq, datagram.packet.ident, duration)
             self._silence_elapsed = 0.0
-            self._resuming = False
+            if not expired:
+                self._resuming = False
             if self._shrink(now, datagram, seq + 1) or expired:
                 return None
             return datagram.packet

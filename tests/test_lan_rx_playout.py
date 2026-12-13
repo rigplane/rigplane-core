@@ -106,6 +106,14 @@ def test_underrun_does_not_feed_playout_delay_back_into_target() -> None:
     late = AudioPacket(0x0080, 1, b"\x02\x00" * 960, received_at=clock())
     buffer.push(late, clock())
     clock.advance(0.015)
+    # The held packet is timely at this deadline. Its arrival raises the
+    # target to 105 ms of excursion plus 40 ms of headroom, so pop re-primes.
+    assert buffer.pop(clock()) is None
+    assert buffer.delay == pytest.approx(0.145)
+    deadline = buffer.deadline
+    assert deadline == pytest.approx(0.185)
+    assert deadline is not None
+    clock.advance(deadline - clock())
     assert buffer.pop(clock()) == late
 
 
