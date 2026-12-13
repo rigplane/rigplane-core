@@ -99,8 +99,14 @@ def test_underrun_does_not_feed_playout_delay_back_into_target() -> None:
     clock.advance(0.020)
     concealed = buffer.pop(clock())
     assert concealed is not None and concealed.concealed
+    assert concealed.send_seq == 1
     assert buffer.underrun_count == 1
     assert buffer.target(clock()) == _RX_MIN_DELAY
+    clock.advance(0.005)
+    late = AudioPacket(0x0080, 1, b"\x02\x00" * 960, received_at=clock())
+    buffer.push(late, clock())
+    clock.advance(0.015)
+    assert buffer.pop(clock()) == late
 
 
 @pytest.mark.parametrize(("payload_size", "limit"), [(1364, 192), (2048, 128)])
@@ -360,12 +366,12 @@ async def test_slow_stream_keeps_delivering_near_the_delay_floor(
         delivered = [
             media_index(packet) for _, packet in fake.output if not packet.concealed
         ]
-        # Every datagram but the lost one reaches the callback, in order.
-        assert delivered == [index for index in range(2 * blocks) if index != 200]
+        # The resend is inside the source-relative playout delay.
+        assert delivered == list(range(2 * blocks))
         stats = fake.stream.get_audio_stats()
         assert stats["playout_delay_ms"] <= 150
-        assert stats["underrun_count"] > 1
-        assert stats["stale_packets_dropped"] == 1  # the late resend of #200
+        assert stats["playout_target_ms"] <= 150
+        assert stats["stale_packets_dropped"] == 0
     finally:
         await fake.stream.stop_rx()
 
@@ -374,17 +380,7 @@ async def test_slow_stream_keeps_delivering_near_the_delay_floor(
 async def test_loss_burst_on_slow_stream_does_not_wedge_rx(
     clock: VirtualClock,
 ) -> None:
-    """MOR-5193 review: three lost pairs once the delay sits at its cap.
-
-    Same unflagged mono pairs as the slow-stream regression. The grace can
-    expire with nothing buffered, and the catch-up used to
-    step the cursor through numbers the radio had not sent, one per 5.8 ms
-    silence unit. By the time the first surviving pair arrived, about 66 ms
-    after that deadline, the cursor was several numbers ahead of it: every
-    later datagram was stale, the concealment budget parked the cursor, and
-    RX stayed silent while packets kept arriving. Now the cursor holds once
-    the radio is seen behind it.
-    """
+    """MOR-5193: three missing pairs leave the surviving stream playable."""
     fake = LanAudioFake(clock)
     fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT)
     bus = AudioBus(IcomRadio("192.0.2.1", model="IC-7610"), monotonic=clock)
@@ -404,17 +400,9 @@ async def test_loss_burst_on_slow_stream_does_not_wedge_rx(
         delivered = [
             media_index(packet) for _, packet in fake.output if not packet.concealed
         ]
-        # Everything before the loss, then the whole tail from the first
-        # datagram the radio delivers at the held cursor. The catch-up before
-        # the hold starts costs at most six numbers of the surviving stream:
-        # the cursor is never more than twelve past the first lost one when
-        # the radio is seen behind it.
-        assert delivered[:first] == list(range(first))
-        tail = delivered[first:]
-        assert tail, "no real frame reached the callback after the loss burst"
-        resumed = tail[0]
-        assert first + 6 <= resumed <= first + 12
-        assert tail == list(range(resumed, 2 * blocks))
+        assert delivered == [
+            index for index in range(2 * blocks) if not first <= index <= last
+        ]
         # Real frames reach AudioBus again: its heartbeat carries the arrival
         # of the newest one, not of the last frame before the loss.
         newest_arrival = (blocks - 1) * 0.022
@@ -478,7 +466,7 @@ async def test_parked_playout_reanchors_after_loss_beyond_receive_window(
 async def test_playout_recovers_after_concealment_budget_is_exhausted(
     clock: VirtualClock, held_pairs: int
 ) -> None:
-    """Resume after losing 30 pairs, with paced ingress or a delayed burst."""
+    """Resume after losing 40 pairs, with paced ingress or a delayed burst."""
     fake = LanAudioFake(clock)
     fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT)
     bus = AudioBus(IcomRadio("192.0.2.1", model="IC-7610"), monotonic=clock)
@@ -487,7 +475,8 @@ async def test_playout_recovers_after_concealment_budget_is_exhausted(
 
     block_count = 430
     loss_start = 310
-    first_survivor = loss_start + 30  # 660 ms of UDP loss at the capture cadence
+    # Leave time for both the playout lead and the concealment budget to drain.
+    first_survivor = loss_start + 40  # 880 ms at the capture cadence
     burst_end = first_survivor + held_pairs
     try:
         for block in range(block_count):

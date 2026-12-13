@@ -18,7 +18,9 @@ from rigplane.testing.timing import ManualClock
 Arrival = tuple[float, int, int, int]
 
 
-def replay(arrivals: list[Arrival], duration: float) -> dict[str, float]:
+def replay(
+    arrivals: list[Arrival], duration: float, *, pop_latency: float = 0
+) -> dict[str, float]:
     """Drive ingress and the one-shot deadline timer on a single fake clock.
 
     Drain the final buffer for 600 ms, but count concealment only inside the
@@ -38,9 +40,13 @@ def replay(arrivals: list[Arrival], duration: float) -> dict[str, float]:
     index = 0
     end = duration + 0.600
     while True:
-        at = arrivals[index][0] if index < len(arrivals) else float('inf')
+        at = arrivals[index][0] if index < len(arrivals) else float("inf")
         deadline = buffer.deadline
-        due = max(clock(), deadline) if deadline is not None else float('inf')
+        due = (
+            max(clock(), deadline + pop_latency)
+            if deadline is not None
+            else float("inf")
+        )
         when = min(at, due)
         if when > end:
             break
@@ -48,7 +54,7 @@ def replay(arrivals: list[Arrival], duration: float) -> dict[str, float]:
         if at <= due:
             _, size, seq, ident = arrivals[index]
             arrived.setdefault(seq, size)
-            packet = AudioPacket(ident, seq, b'\x01' * size, received_at=clock())
+            packet = AudioPacket(ident, seq, b"\x01" * size, received_at=clock())
             buffer.push(packet, clock())
             index += 1
         else:
@@ -69,23 +75,26 @@ def replay(arrivals: list[Arrival], duration: float) -> dict[str, float]:
     arrived_seconds = sum(arrived.values()) / 96_000
     real_seconds = real / 96_000
     result = {
-        'arrived_seconds': arrived_seconds,
-        'delivered_real_seconds': real_seconds,
-        'concealed_seconds': concealed / 96_000,
-        'discarded_though_arrived_seconds': arrived_seconds - real_seconds,
-        'silence_pct_of_wall': 100 * concealed / 96_000 / duration,
-        'underrun_count': float(buffer.underrun_count),
-        'gap_count': float(buffer.gap_count),
-        'max_real_gap_ms': max_real_gap * 1000,
+        "arrived_seconds": arrived_seconds,
+        "delivered_real_seconds": real_seconds,
+        "concealed_seconds": concealed / 96_000,
+        "discarded_though_arrived_seconds": arrived_seconds - real_seconds,
+        "silence_pct_of_wall": 100 * concealed / 96_000 / duration,
+        "underrun_count": float(buffer.underrun_count),
+        "gap_count": float(buffer.gap_count),
+        "stale_count": float(buffer.stale_count),
+        "max_real_gap_ms": max_real_gap * 1000,
     }
-    for name, series in (('target_ms', targets), ('delay_ms', delays)):
-        result[f'{name}_max'] = max(series)
-        result[f'{name}_median'] = statistics.median(series)
-        result[f'{name}_final'] = series[-1]
+    for name, series in (("target_ms", targets), ("delay_ms", delays)):
+        result[f"{name}_max"] = max(series)
+        result[f"{name}_median"] = statistics.median(series)
+        result[f"{name}_final"] = series[-1]
     return result
 
 
-def pairs(duration: float, rate: float, *, jitter: float = 0, skip: bool = False) -> list[Arrival]:
+def pairs(
+    duration: float, rate: float, *, jitter: float = 0, skip: bool = False
+) -> list[Arrival]:
     rng = random.Random(5673)
     rows: list[Arrival] = []
     for frame in range(int(duration * rate)):
@@ -93,7 +102,7 @@ def pairs(duration: float, rate: float, *, jitter: float = 0, skip: bool = False
         for fragment, size in enumerate((1364, 556)):
             seq = frame * 2 + fragment
             if not skip or seq % 40 != 17:
-                rows.append((at, size, seq & 0xffff, 0x80))
+                rows.append((at, size, seq & 0xFFFF, 0x80))
     return rows
 
 
@@ -103,11 +112,11 @@ def network(duration: float, mode: str) -> list[Arrival]:
     rows: list[Arrival] = []
     for frame in range(int(duration * 50)):
         sent = frame / 50
-        if mode == 'wifi':
-            at = sent + rng.uniform(0, .040)
+        if mode == "wifi":
+            at = sent + rng.uniform(0, 0.040)
             if frame % 500 == 100:
-                at += .150
-        elif mode == 'stall' and 2 <= sent < 2.3:
+                at += 0.150
+        elif mode == "stall" and 2 <= sent < 2.3:
             at = 2.3
         else:
             at = sent
@@ -116,64 +125,93 @@ def network(duration: float, mode: str) -> list[Arrival]:
         for part, size in enumerate((682, 682, 556)):
             seq = frame * 3 + part
             arrival = at
-            if mode == 'retransmit' and seq % 1000 < 58:
-                arrival += .1 + .2 * rng.random()
-            rows.append((arrival, size, seq & 0xffff, 0x81 if part == 0 else 0x80))
+            if mode == "retransmit" and seq % 1000 < 58:
+                arrival += 0.1 + 0.2 * rng.random()
+            rows.append((arrival, size, seq & 0xFFFF, 0x81 if part == 0 else 0x80))
     return rows
 
 
-def slow_wifi(duration: float) -> list[Arrival]:
-    """Slow pairs with Wi-Fi jitter and one spike, followed by a calm period."""
+def slow_wifi(duration: float, *, spikes: bool) -> list[Arrival]:
+    """Slow pairs with random jitter and optionally three Wi-Fi spikes."""
     rng = random.Random(5193)
     rows = pairs(duration, 41)
     impaired = []
     for index in range(0, len(rows), 2):
         frame = index // 2
-        delay = rng.uniform(0, .040) + (.150 if frame == 410 else 0)
-        impaired.extend((at + delay, size, seq, ident) for at, size, seq, ident in rows[index:index + 2])
+        delay = rng.uniform(0, 0.040)
+        if spikes and frame in (100, 510, 920):
+            delay += 0.150
+        impaired.extend(
+            (at + delay, size, seq, ident)
+            for at, size, seq, ident in rows[index : index + 2]
+        )
     return impaired
 
 
 def test_playout_arms() -> None:
     duration = 60.0
-    fixture = Path(__file__).parent / 'data' / 'g7250_rx_arrivals_60s.json'
+    fixture = Path(__file__).parent / "data" / "g7250_rx_arrivals_60s.json"
     trace = [tuple(row) for row in json.loads(fixture.read_text())]
     arms = {
-        'R trace': trace,
-        'A pairs': pairs(duration, 50),
-        'A jitter': pairs(duration, 50, jitter=.0045),
-        'B 41': pairs(duration, 41),
-        'B 87%': pairs(duration, 43.5),
-        'C skipped': pairs(duration, 41, skip=True),
-        'G slow wifi': slow_wifi(duration),
-        'D retransmit': network(duration, 'retransmit'),
-        'E clean': network(duration, 'clean'),
-        'E wifi': network(duration, 'wifi'),
-        'E stall': network(duration, 'stall'),
+        "R trace": trace,
+        "A pairs": pairs(duration, 50),
+        "A jitter": pairs(duration, 50, jitter=0.0045),
+        "B 41": pairs(duration, 41),
+        "B 87%": pairs(duration, 43.5),
+        "C skipped": pairs(duration, 41, skip=True),
+        "G slow wifi": slow_wifi(duration, spikes=True),
+        "G jitter control": slow_wifi(duration, spikes=False),
+        "D retransmit": network(duration, "retransmit"),
+        "E clean": network(duration, "clean"),
+        "E wifi": network(duration, "wifi"),
+        "E stall": network(duration, "stall"),
     }
     results = {name: replay(rows, duration) for name, rows in arms.items()}
-    print('\nLAN playout arms: seconds, silence percent, target/delay milliseconds')
+    late = pairs(duration, 50)
+    # Seq 5500 is due at 55.120 s. Ingress beats the 4 ms delayed timer,
+    # although it misses the nominal deadline by 3 ms. End the replay
+    # before the later calm-time delay reduction can discard real media.
+    _, size, seq, ident = late[5500]
+    late[5500] = (55.123, size, seq, ident)
+    results["L late at pop"] = replay(late, duration, pop_latency=0.004)
+    print("\nLAN playout arms: seconds, silence percent, target/delay milliseconds")
     for name, values in results.items():
-        print(name, ' '.join(f'{key}={value:.3f}' for key, value in values.items()))
+        print(name, " ".join(f"{key}={value:.3f}" for key, value in values.items()))
 
-    for name in ('R trace', 'B 41', 'B 87%', 'C skipped', 'G slow wifi'):
+    for name in (
+        "R trace",
+        "B 41",
+        "B 87%",
+        "C skipped",
+        "G slow wifi",
+        "G jitter control",
+    ):
         result = results[name]
-        assert result['delivered_real_seconds'] >= .99 * result['arrived_seconds'], name
-        assert result['concealed_seconds'] <= duration - result['arrived_seconds'] + .02 * duration, name
-        assert result['target_ms_final'] <= 150, name
-        assert result['delay_ms_final'] <= 150, name
-    assert results['G slow wifi']['target_ms_max'] > 130
-    for name in ('A pairs', 'A jitter'):
-        assert results[name]['target_ms_max'] <= 130, name
-        assert results[name]['delivered_real_seconds'] >= 59.4, name
-        assert results[name]['concealed_seconds'] <= .06, name
-    assert results['E clean']['delay_ms_max'] <= 120
-    assert results['E clean']['concealed_seconds'] <= .06
-    assert results['E wifi']['target_ms_max'] <= 216
-    assert results['E wifi']['concealed_seconds'] <= .08
-    assert 45 <= results['E wifi']['max_real_gap_ms'] <= 55
-    assert 300 <= results['E stall']['target_ms_max'] <= 350
-    assert results['E stall']['concealed_seconds'] <= .24
-    assert results['D retransmit']['target_ms_max'] <= 229
-    assert results['D retransmit']['concealed_seconds'] <= .074
-    assert results['D retransmit']['delivered_real_seconds'] >= .99 * results['D retransmit']['arrived_seconds']
+        assert result["delivered_real_seconds"] >= 0.99 * result["arrived_seconds"], name
+        shortfall = duration - result["arrived_seconds"]
+        assert abs(result["concealed_seconds"] - shortfall) <= 0.02 * duration, name
+        assert result["target_ms_final"] <= 150, name
+        assert result["delay_ms_final"] <= 150, name
+    wifi = results["G slow wifi"]
+    assert wifi["target_ms_max"] >= 170
+    jitter_median = results["G jitter control"]["target_ms_median"]
+    assert wifi["target_ms_median"] >= jitter_median + 30
+    for name in ("A pairs", "A jitter", "E clean"):
+        assert results[name]["target_ms_max"] == 120, name
+        assert results[name]["delay_ms_max"] == 120, name
+        assert results[name]["delivered_real_seconds"] == duration, name
+        assert results[name]["concealed_seconds"] == 0, name
+    late_result = results["L late at pop"]
+    assert late_result["delivered_real_seconds"] == duration
+    assert late_result["concealed_seconds"] == 0
+    assert late_result["stale_count"] == 0
+    assert late_result["target_ms_max"] == 163
+    assert results["E wifi"]["target_ms_max"] <= 216
+    assert results["E wifi"]["concealed_seconds"] <= 0.08
+    assert 45 <= results["E wifi"]["max_real_gap_ms"] <= 55
+    assert 300 <= results["E stall"]["target_ms_max"] <= 350
+    assert results["E stall"]["concealed_seconds"] <= 0.24
+    retransmit = results["D retransmit"]
+    assert retransmit["target_ms_max"] <= 229
+    assert retransmit["concealed_seconds"] <= 0.074
+    assert retransmit["delivered_real_seconds"] >= 0.99 * retransmit["arrived_seconds"]
