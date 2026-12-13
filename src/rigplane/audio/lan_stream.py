@@ -543,7 +543,9 @@ class _RxPlayoutBuffer:
         self._source_rate_deficit = max(0.0, last_phase - first_phase) / (
             last_at - first_at
         )
-        if self._paced_source:
+        if self._paced_source or self.delay >= _RX_MAX_DELAY - _RX_DEADLINE_SLACK:
+            # Keep the capped jitter delay through cadence acquisition. A
+            # common phase offset in these windows can come from a real stall.
             return
         phases = [phase for _, phase in samples]
         if any(
