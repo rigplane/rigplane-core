@@ -638,7 +638,9 @@ async def test_serial_connect_arms_before_state_reads(tmp_path, monkeypatch) -> 
         reads = [
             i
             for i, (kind, frame) in enumerate(events)
-            if kind == "send" and isinstance(frame, bytes) and frame[4:-1] != b"\x19\x00"
+            if kind == "send"
+            and isinstance(frame, bytes)
+            and frame[4:-1] != b"\x19\x00"
         ]
         assert reads and all(arm_index < index for index in reads)
     finally:

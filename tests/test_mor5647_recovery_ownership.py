@@ -142,7 +142,9 @@ async def test_full_connect_sends_owed_off_before_a_stuck_initial_fetch(
         radio._conn_state = RadioConnectionState.DISCONNECTED
 
 
-@pytest.mark.parametrize("owed,startup_on", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize(
+    "owed,startup_on", [(False, False), (False, True), (True, False)]
+)
 @virtual_clock
 async def test_silent_connect_defers_one_tail_and_startup_read(
     clock, tmp_path, monkeypatch, owed, startup_on
@@ -198,9 +200,13 @@ async def test_silent_connect_defers_one_tail_and_startup_read(
             radio._conn_state = RadioConnectionState.DISCONNECTED
 
 
-@pytest.mark.parametrize("stage", ["arm_lock", "transition_lock", "join", "prepare", "publication"])
+@pytest.mark.parametrize(
+    "stage", ["arm_lock", "transition_lock", "join", "prepare", "publication"]
+)
 @virtual_clock
-async def test_cancel_during_composition_arm_never_fetches(clock, tmp_path, monkeypatch, stage):
+async def test_cancel_during_composition_arm_never_fetches(
+    clock, tmp_path, monkeypatch, stage
+):
     _scope_clocks(clock, monkeypatch)
     radio = CoreRadio("test.invalid", model="IC-7610")
     radio._civ_transport = MockTransport()
@@ -300,4 +306,3 @@ async def test_legacy_connect_still_fetches_before_arm(clock, monkeypatch):
     monkeypatch.setattr(radio, "_scope_session_ready", AsyncMock())
     await radio._complete_connect()
     assert order == ["fetch", "arm"]
-
