@@ -330,7 +330,7 @@ async def test_rx_burst_preserves_tx_audio_and_ptt_dispatch(
 
 
 @virtual_clock
-async def test_slow_stream_keeps_delivering_at_the_delay_cap(
+async def test_slow_stream_keeps_delivering_near_the_delay_floor(
     clock: VirtualClock,
 ) -> None:
     """MOR-5193: a radio sending slower than its nominal sample rate.
@@ -339,9 +339,7 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
     8119 RX datagrams in 88.9 s, mono PCM16 pairs of 1364 + 556 bytes (20 ms
     of media) every 21.1-22.7 ms, ident 0x0080 on every packet (no
     first-fragment flag), 12 losses answered by retransmits 2-100 ms later.
-    The arrival excursion grows with every block, the playout delay climbs to
-    its cap in ~9 s, and from then on each block is a few milliseconds late.
-    The conceal step used to move the cursor past such a block (one number
+    The conceal step used to move the cursor past a late block (one number
     per 5.8 ms silence unit, twice the radio's cadence), so every later
     datagram was stale and RX went silent until the watchdog reopened the
     port.
@@ -362,11 +360,10 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
         delivered = [
             media_index(packet) for _, packet in fake.output if not packet.concealed
         ]
-        # Every datagram but the lost one reaches the callback, in order,
-        # including the last two seconds that run at the delay cap.
+        # Every datagram but the lost one reaches the callback, in order.
         assert delivered == [index for index in range(2 * blocks) if index != 200]
         stats = fake.stream.get_audio_stats()
-        assert stats["playout_delay_ms"] == pytest.approx(595)
+        assert stats["playout_delay_ms"] <= 150
         assert stats["underrun_count"] > 1
         assert stats["stale_packets_dropped"] == 1  # the late resend of #200
     finally:
@@ -374,15 +371,13 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
 
 
 @virtual_clock
-async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
+async def test_loss_burst_on_slow_stream_does_not_wedge_rx(
     clock: VirtualClock,
 ) -> None:
     """MOR-5193 review: three lost pairs once the delay sits at its cap.
 
-    Same unflagged mono pairs as the slow-stream regression. The delay reaches
-    its 595 ms cap at block 279; from block 298 on, every block arrives a few
-    milliseconds past its deadline, so the first lost number gets the late
-    grace. The grace expires with nothing buffered, and the catch-up used to
+    Same unflagged mono pairs as the slow-stream regression. The grace can
+    expire with nothing buffered, and the catch-up used to
     step the cursor through numbers the radio had not sent, one per 5.8 ms
     silence unit. By the time the first surviving pair arrived, about 66 ms
     after that deadline, the cursor was several numbers ahead of it: every
@@ -397,7 +392,7 @@ async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
     await fake.stream.start_rx(fake.record)
 
     blocks = 364  # as the slow-stream regression: 8 s
-    burst = 310  # twelve blocks after they began arriving past their deadline
+    burst = 310
     first, last = 2 * burst, 2 * burst + 5  # three lost pairs
     try:
         for block in range(blocks):
@@ -425,7 +420,7 @@ async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
         newest_arrival = (blocks - 1) * 0.022
         assert bus.last_rx_frame_monotonic == pytest.approx(newest_arrival)
         stats = fake.stream.get_audio_stats()
-        assert stats["playout_delay_ms"] == pytest.approx(595)
+        assert stats["playout_delay_ms"] <= 150
         # Ingress really stops: only concealment follows the last real frame
         # and stays within the budget, the heartbeat does not move, and the
         # RX liveness timeout passes.
@@ -500,7 +495,7 @@ async def test_playout_recovers_after_concealment_budget_is_exhausted(
             if block == first_survivor:
                 assert fake.stream._playout_timer is None
                 stats = fake.stream.get_audio_stats()
-                assert stats["playout_delay_ms"] == pytest.approx(595)
+                assert stats["playout_delay_ms"] <= 150
                 assert bus.last_rx_frame_monotonic == pytest.approx(
                     (loss_start - 1) * 0.022
                 )

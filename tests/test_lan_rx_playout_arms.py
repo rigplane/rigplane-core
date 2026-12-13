@@ -122,6 +122,18 @@ def network(duration: float, mode: str) -> list[Arrival]:
     return rows
 
 
+def slow_wifi(duration: float) -> list[Arrival]:
+    """Slow pairs with Wi-Fi jitter and one spike, followed by a calm period."""
+    rng = random.Random(5193)
+    rows = pairs(duration, 41)
+    impaired = []
+    for index in range(0, len(rows), 2):
+        frame = index // 2
+        delay = rng.uniform(0, .040) + (.150 if frame == 410 else 0)
+        impaired.extend((at + delay, size, seq, ident) for at, size, seq, ident in rows[index:index + 2])
+    return impaired
+
+
 def test_playout_arms() -> None:
     duration = 60.0
     fixture = Path(__file__).parent / 'data' / 'g7250_rx_arrivals_60s.json'
@@ -133,6 +145,7 @@ def test_playout_arms() -> None:
         'B 41': pairs(duration, 41),
         'B 87%': pairs(duration, 43.5),
         'C skipped': pairs(duration, 41, skip=True),
+        'G slow wifi': slow_wifi(duration),
         'D retransmit': network(duration, 'retransmit'),
         'E clean': network(duration, 'clean'),
         'E wifi': network(duration, 'wifi'),
@@ -143,15 +156,24 @@ def test_playout_arms() -> None:
     for name, values in results.items():
         print(name, ' '.join(f'{key}={value:.3f}' for key, value in values.items()))
 
-    for name in ('R trace', 'B 41', 'B 87%', 'C skipped', 'D retransmit'):
+    for name in ('R trace', 'B 41', 'B 87%', 'C skipped', 'G slow wifi'):
         result = results[name]
-        assert result['delivered_real_seconds'] >= .98 * result['arrived_seconds'], name
+        assert result['delivered_real_seconds'] >= .99 * result['arrived_seconds'], name
         assert result['concealed_seconds'] <= duration - result['arrived_seconds'] + .02 * duration, name
         assert result['target_ms_final'] <= 150, name
         assert result['delay_ms_final'] <= 150, name
+    assert results['G slow wifi']['target_ms_max'] > 130
     for name in ('A pairs', 'A jitter'):
         assert results[name]['target_ms_max'] <= 130, name
+        assert results[name]['delivered_real_seconds'] >= 59.4, name
+        assert results[name]['concealed_seconds'] <= .06, name
     assert results['E clean']['delay_ms_max'] <= 120
-    assert 169 <= results['E wifi']['delay_ms_max'] <= 179
+    assert results['E clean']['concealed_seconds'] <= .06
+    assert results['E wifi']['target_ms_max'] <= 216
+    assert results['E wifi']['concealed_seconds'] <= .08
     assert 45 <= results['E wifi']['max_real_gap_ms'] <= 55
-    assert results['E stall']['delay_ms_max'] >= 300
+    assert 300 <= results['E stall']['target_ms_max'] <= 350
+    assert results['E stall']['concealed_seconds'] <= .24
+    assert results['D retransmit']['target_ms_max'] <= 229
+    assert results['D retransmit']['concealed_seconds'] <= .074
+    assert results['D retransmit']['delivered_real_seconds'] >= .99 * results['D retransmit']['arrived_seconds']
