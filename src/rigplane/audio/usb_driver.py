@@ -1941,9 +1941,10 @@ class UsbAudioDriver:
                     cause, int((now - started) * 1000), source, age_ms
                 )
                 logger.warning(
-                    "usb-audio: USB topology read overrun after %.3fs cause=%s source=%s age_ms=%s",
-                    now - started,
-                    cause,
+                    "usb-audio: optional USB topology did not settle after %.3fs; "
+                    "cause=%s source=%s age_ms=%s",
+                    overrun.duration_ms / 1000,
+                    overrun.cause,
                     source or "none",
                     age_ms,
                 )
