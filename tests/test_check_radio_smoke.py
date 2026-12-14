@@ -195,8 +195,12 @@ def test_stdlib_only() -> None:
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             imported.add(node.module.split(".")[0])
-    assert imported <= set(sys.stdlib_module_names), (
-        f"non-stdlib imports in {_SCRIPT.name}: {sorted(imported - set(sys.stdlib_module_names))}"
+    # A sibling script in scripts/release (the shared promotion proof) is not a third-party
+    # dependency: publish.yml runs this file from the checked-out directory, so it resolves.
+    siblings = {path.stem for path in _SCRIPT.parent.glob("*.py")} - {_SCRIPT.stem}
+    third_party = imported - set(sys.stdlib_module_names) - siblings
+    assert not third_party, (
+        f"non-stdlib imports in {_SCRIPT.name}: {sorted(third_party)}"
     )
 
 
@@ -545,6 +549,7 @@ def _build_rc_repo(
     *,
     final_extra: Callable[[Path], None] | None = None,
     pyproject_fn: Callable[[str], str] | None = None,
+    candidate_changelog: str | None = None,
 ) -> tuple[Path, str, str]:
     """Real git repo: rc commit tagged ``v3.1.0rc1``, then the final commit.
 
@@ -563,7 +568,7 @@ def _build_rc_repo(
     (repo / "pyproject.toml").write_text(render_pyproject(RC_VERSION), encoding="utf-8")
     (repo / "uv.lock").write_text(_rc_uv_lock(RC_VERSION), encoding="utf-8")
     (repo / "docs" / "CHANGELOG.md").write_text(
-        _rc_changelog(RC_VERSION), encoding="utf-8"
+        _rc_changelog(candidate_changelog or RC_VERSION), encoding="utf-8"
     )
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "chore(release): bump to 3.1.0rc1")
@@ -761,8 +766,7 @@ def test_rc_receipts_fail_when_the_candidate_is_not_an_ancestor(
 # the candidate-to-final tree holds only identical-mode modifications
 # of exactly ``pyproject.toml``, ``uv.lock`` and ``docs/CHANGELOG.md``;
 # the TOML documents match past the version and the final changelog
-# carries the final heading and no rc heading. CHANGELOG body
-# integrity is not checked.
+# permits only version substitutions in changelog heading and compare links.
 
 
 def test_rc_receipts_fail_when_only_a_branch_names_the_candidate_tag(
@@ -897,10 +901,10 @@ def test_rc_receipts_fail_when_the_lock_is_unchanged_but_still_names_the_rc(
     assert any("uv.lock" in line for line in _stderr_lines(stderr)), stderr
 
 
-def test_rc_receipts_fail_when_the_final_changelog_has_no_final_heading(
+def test_rc_receipts_fail_when_heading_changes_to_unrelated_version(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The final changelog must carry a ``## [X.Y.Z]`` heading line."""
+    """A heading change to an unrelated version is not a promotion."""
 
     def extra(repo: Path) -> None:
         path = repo / "docs" / "CHANGELOG.md"
@@ -918,11 +922,20 @@ def test_rc_receipts_fail_when_the_final_changelog_has_no_final_heading(
     assert any("CHANGELOG" in line for line in _stderr_lines(stderr)), stderr
 
 
-def test_rc_receipts_fail_when_the_final_changelog_still_names_the_rc(
+def test_rc_receipts_pass_when_changelog_was_already_final(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The final changelog must not still carry the ``## [X.Y.ZrcN]`` line."""
+    repo, candidate, final = _build_rc_repo(tmp_path, candidate_changelog=VERSION)
+    rx, tx = _rc_pair(candidate)
+    rc, _, stderr = _write_and_check(
+        tmp_path, capsys, rx=rx, tx=tx, tag=TAG, sha=final, repo=repo
+    )
+    assert rc == 0, stderr
 
+
+def test_rc_receipts_pass_when_changelog_is_unchanged_rc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     def extra(repo: Path) -> None:
         (repo / "docs" / "CHANGELOG.md").write_text(
             _rc_changelog(RC_VERSION), encoding="utf-8"
@@ -933,8 +946,7 @@ def test_rc_receipts_fail_when_the_final_changelog_still_names_the_rc(
     rc, _, stderr = _write_and_check(
         tmp_path, capsys, rx=rx, tx=tx, tag=TAG, sha=final, repo=repo
     )
-    assert rc != 0, "a final changelog still naming the rc must fail"
-    assert any("CHANGELOG" in line for line in _stderr_lines(stderr)), stderr
+    assert rc == 0, stderr
 
 
 def _multiline_string_pyproject(version: str) -> str:
