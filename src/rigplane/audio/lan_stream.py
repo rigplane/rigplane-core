@@ -354,11 +354,11 @@ _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
 _RX_MAX_PAYLOAD_BYTES = 256 * 1024
-# Compare the earliest arrivals in successive media windows. A sustained
-# rise across three windows is enough to distinguish clock drift from a spike.
+# Compare window minima over approximately two seconds of media. Require a
+# distributed rise, including the second half, to exclude a single stall.
 _RX_CADENCE_WINDOW = 0.125
-_RX_CADENCE_MIN_RISE = 0.011
-_RX_CADENCE_SAMPLES = 4
+_RX_CADENCE_MIN_SLOPE = 0.005
+_RX_CADENCE_SAMPLES = 16
 _CLOCK_EPSILON = 1e-7
 
 _PCM_FRAME_BYTES = {
@@ -543,14 +543,14 @@ class _RxPlayoutBuffer:
         self._source_rate_deficit = max(0.0, last_phase - first_phase) / (
             last_at - first_at
         )
-        if self._paced_source or self.delay >= _RX_MAX_DELAY - _RX_DEADLINE_SLACK:
-            # Keep the capped jitter delay through cadence acquisition. A
-            # common phase offset in these windows can come from a real stall.
+        if self._paced_source:
             return
         phases = [phase for _, phase in samples]
-        if any(
-            after - before < _RX_CADENCE_MIN_RISE
-            for before, after in zip(phases, phases[1:])
+        rise = last_phase - first_phase
+        if (
+            rise < _RX_CADENCE_MIN_SLOPE * (last_at - first_at)
+            or last_phase - phases[len(phases) // 2] < rise * 0.2
+            or any(after - before > rise * 0.5 for before, after in zip(phases, phases[1:]))
         ):
             return
         self._paced_source = True
@@ -616,8 +616,6 @@ class _RxPlayoutBuffer:
             self._newest = seq
             if self.deadline is None:
                 self._resuming = True
-                self._cadence_samples.clear()
-                self._cadence_low = None
         # Allow the first block's fragments to reorder before we commit to
         # a starting sequence. After that the cursor never moves backward.
         rewind = 0.0
@@ -664,6 +662,8 @@ class _RxPlayoutBuffer:
             self._media_at = now
             self._silence_elapsed = 0.0
             self._lag = 0.0
+            self._cadence_samples.clear()
+            self._cadence_low = None
             self._waiting = None
             self._behind = False
             self._missed.clear()
