@@ -165,8 +165,11 @@ class NativeFrame:
     mode: NativeViewMode | None = None
     db_per_pixel: float | None = None
     db_floor: float = 0.0
+    device_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.device_id is not None:
+            _identity(self.device_id)
         _receiver(self.receiver)
         if not isinstance(self.coverage, Coverage) or (
             self.pixels is not None and not isinstance(self.pixels, bytes)
@@ -269,8 +272,11 @@ class ScopeWireFrame:
     epoch: int
     seq: int
     sent_at_ms: int | None
+    device_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.device_id is not None:
+            _identity(self.device_id)
         if self.source not in ("radio", "audio_fft", "iq_fft"):
             raise ValueError("invalid source")
         _identity(self.source_id)

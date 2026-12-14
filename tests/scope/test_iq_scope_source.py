@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -337,9 +338,38 @@ async def test_new_iq_geometry_discards_old_fft_average(center, rate):
     await reference.start()
     reference_provider.pump(1)
     reference.producer.process_pending()
-    assert frames[-1] == expected[-1]
+    assert replace(frames[-1], device_id=None) == replace(expected[-1], device_id=None)
     await source.stop()
     await reference.stop()
+
+
+async def test_replaced_producer_cannot_relabel_its_delayed_frame():
+    from rigplane.scope import ScopeFrame
+
+    first = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source = IqFftSource(first, start_worker=False, device_id="device-a")
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    delayed = source.producer._callback
+    first.pump(1)
+    source.producer.process_pending()
+    assert frames[-1].device_id == "device-a"
+    await source.stop()
+    second = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source.replace_provider(
+        IqFftSource(second, start_worker=False, device_id="device-b")
+    )
+    await source.start()
+    try:
+        frames.clear()
+        delayed(ScopeFrame(0, 0, 9_976_000, 10_024_000, bytes(689), False))
+        assert frames == []
+        second.pump(1)
+        source.producer.process_pending()
+        assert frames[-1].device_id == "device-b"
+    finally:
+        await source.stop()
 
 
 @pytest.mark.parametrize("narrow_first", [False, True])

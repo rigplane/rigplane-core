@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import math
 import time
 from collections.abc import Callable
 from typing import Literal
+from uuid import uuid4
 
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import (
@@ -18,10 +20,21 @@ from rigplane.scope.models import (
     View,
     ViewRequest,
 )
-from rigplane.sdr.iq_scope import IqFftScope
 from rigplane.sdr.controller import SdrScopeController
-from rigplane.sdr.protocol import IqScopeSink, IqSource
-from rigplane.sdr.types import IqBlock
+from rigplane.sdr.iq_scope import IqFftScope
+from rigplane.sdr.protocol import (
+    IqResolvedSource,
+    IqRetuneSource,
+    IqScopeSink,
+    IqSource,
+)
+from rigplane.sdr.types import (
+    IqBlock,
+    IqFailureReason,
+    IqRetune,
+    IqSourceError,
+    IqSourceSpec,
+)
 
 FRAME_STALE_S = 2.0
 
@@ -53,17 +66,21 @@ class IqFftSource:
 
     def __init__(
         self,
-        provider: IqSource,
+        provider: IqSource | None,
         *,
         fft_size: int = 4096,
         native_width: int = 689,
         fps: int = 20,
         start_worker: bool = True,
         invert_spectrum: bool = False,
+        provider_factory: Callable[[], IqSource] | None = None,
         controller_factory: Callable[[IqScopeSink], SdrScopeController] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
+        device_id: str | None = None,
     ) -> None:
         self._provider = provider
+        self._device_id = device_id or uuid4().hex
+        self._provider_factory = provider_factory
         self._fft_size = fft_size
         self._width = native_width
         self._fps = fps
@@ -75,10 +92,30 @@ class IqFftSource:
         self._timer: asyncio.TimerHandle | None = None
         self._callbacks: list[Callable[[NativeFrame], None]] = []
         self._active = False
+        self._close_pending = False
         self._started_at: float | None = None
+        self.last_live_frame_at: float | None = None
         self._overflow_count = 0
-        self._last_error: str | None = None
-        self.producer = self._make_producer()
+        self._failure_reason: IqFailureReason | None = None
+        self._producer = self._make_producer() if provider is not None else None
+
+    @property
+    def device_id(self) -> str:
+        return self._device_id
+
+    @property
+    def resolved_spec(self) -> IqSourceSpec | None:
+        return (
+            self._provider.resolved_spec
+            if isinstance(self._provider, IqResolvedSource)
+            else None
+        )
+
+    @property
+    def producer(self) -> IqFftScope:
+        if self._producer is None:
+            self._producer = self._make_producer()
+        return self._producer
 
     def _make_producer(self) -> IqFftScope:
         return IqFftScope(
@@ -102,8 +139,28 @@ class IqFftSource:
         return self._overflow_count
 
     @property
-    def last_error(self) -> str | None:
-        return self._last_error
+    def failure_reason(self) -> IqFailureReason | None:
+        if self._active:
+            return (
+                getattr(self._provider, "failure_reason", None) or self._failure_reason
+            )
+        return self._failure_reason
+
+    @property
+    def failure_detail(self) -> str | None:
+        if self._active and getattr(self._provider, "failure_reason", None):
+            return getattr(self._provider, "failure_detail", None)
+        return None
+
+    @property
+    def external_retune(self) -> IqRetune | None:
+        return (
+            self._controller.external_retune if self._controller is not None else None
+        )
+
+    @property
+    def sample_rate_hz(self) -> int:
+        return self._provider.sample_rate_hz if self._provider is not None else 0
 
     @property
     def tx_frozen(self) -> bool:
@@ -122,12 +179,13 @@ class IqFftSource:
         if receiver is not None:
             raise ValueError("IQ FFT has no receiver selector")
         if isinstance(view, FollowView):
-            center = self._provider.center_freq_hz
+            center = self._provider.center_freq_hz if self._provider is not None else 0
             if self._controller is not None:
                 target = self._controller.target_frequency_hz
                 if target is not None:
                     center = target
-            return View(center - view.span_hz / 2, center + view.span_hz / 2)
+            start = max(0.0, center - view.span_hz / 2)
+            return View(start, start + view.span_hz)
         return view
 
     def resolve_follow(
@@ -148,7 +206,11 @@ class IqFftSource:
         self, view: ViewRequest, receiver: int | None = None
     ) -> Coverage | None:
         resolved = self.resolve_view(view, receiver)
+        if self._provider is None:
+            return None
         center = self._provider.center_freq_hz
+        if center <= 0:
+            return None
         half = self._provider.sample_rate_hz / 2
         start = max(resolved.start_hz, center - half)
         end = min(resolved.end_hz, center + half)
@@ -172,52 +234,121 @@ class IqFftSource:
     async def start(self) -> None:
         if self._active:
             return
+        if self._close_pending:
+            await self.stop()
         self._active = True
-        self._last_error = None
+        self.last_live_frame_at = None
         self._overflow_count = 0
         try:
-            self.producer = self._make_producer()
+            provider = self._provider
+            if provider is None:
+                assert self._provider_factory is not None
+                provider = self._provider = self._provider_factory()
+            self._producer = self._make_producer()
             if self._loop is None:
                 self._loop = asyncio.get_running_loop()
             self._started_at = self._loop.time()
             if self._controller_factory is not None:
                 self._controller = self._controller_factory(_CaptureSink(self.producer))
-            self.producer.on_frame(self._emit)
-            self._provider.on_block(self._feed)
-            self._provider.open()
+            producer = self.producer
+            device_id = self.device_id
+            producer.on_frame(
+                lambda frame: (
+                    self._emit(frame, device_id=device_id)
+                    if self._producer is producer
+                    else None
+                )
+            )
+            provider.on_block(
+                lambda block: (
+                    self._feed(block, producer=producer)
+                    if self._producer is producer
+                    else None
+                )
+            )
+            controller = self._controller
+            loop = self._loop
+            if controller is not None and isinstance(provider, IqRetuneSource):
+                provider.on_retune(
+                    lambda event: loop.call_soon_threadsafe(
+                        self._external_retuned, controller, event
+                    )
+                )
+            provider.open()
             self._schedule_controller()
         except BaseException as exc:
             try:
                 await self.stop()
             finally:
                 if isinstance(exc, Exception):
-                    self._last_error = str(exc)
+                    self._failure_reason = (
+                        exc.reason
+                        if isinstance(exc, IqSourceError)
+                        else "binding_missing"
+                        if isinstance(exc, ImportError)
+                        else "device_busy"
+                        if isinstance(exc, OSError)
+                        and exc.errno in (errno.EADDRINUSE, errno.EBUSY)
+                        else "unknown"
+                    )
             raise
 
     async def stop(self, *, release: bool = True) -> None:
-        if not self._active:
+        if not self._active and not self._close_pending:
             return
-        self._last_error = None
         self._started_at = None
         self._active = False
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
         self._controller = None
+        provider = self._provider
+        producer = self._producer
         try:
-            self._provider.on_block(None)
+            try:
+                if isinstance(provider, IqRetuneSource):
+                    provider.on_retune(None)
+            finally:
+                if provider is not None:
+                    provider.on_block(None)
         finally:
             try:
-                self._provider.close()
+                if provider is not None:
+                    self._close_pending = True
+                    provider.close()
+                    self._close_pending = False
             finally:
-                try:
-                    self.producer.on_frame(None)
-                finally:
-                    self.producer.close()
+                if producer is not None:
+                    try:
+                        producer.on_frame(None)
+                    finally:
+                        producer.close()
 
-    def on_radio_state(self, freq_hz: int | None, tx_active: bool) -> None:
+    def replace_provider(self, replacement: IqFftSource) -> None:
+        """Apply a replacement during a hub-owned restart."""
+        if self._active or self._close_pending:
+            raise RuntimeError("stop IQ acquisition before replacing its provider")
+        self._provider = replacement._provider
+        self._device_id = replacement.device_id
+        self._provider_factory = replacement._provider_factory
+        self._controller_factory = replacement._controller_factory
+        self._invert_spectrum = replacement._invert_spectrum
+        self._failure_reason = None
+
+    def _external_retuned(
+        self, controller: SdrScopeController, event: IqRetune
+    ) -> None:
+        if self._controller is controller:
+            controller.on_external_retune(event)
+            self._schedule_controller()
+
+    def on_radio_state(
+        self, freq_hz: int | None, tx_active: bool, rx_until_s: float | None = None
+    ) -> None:
         if self._active and self._controller is not None:
-            self._controller.on_radio_state(freq_hz, tx_active)
+            was_frozen = self.tx_frozen
+            self._controller.on_radio_state(freq_hz, tx_active, rx_until_s)
+            self._resume_capture_clock(was_frozen)
             self._schedule_controller()
 
     def _schedule_controller(self) -> None:
@@ -239,8 +370,15 @@ class IqFftSource:
     def _tick_controller(self) -> None:
         self._timer = None
         if self._active and self._controller is not None:
+            was_frozen = self.tx_frozen
             self._controller.tick()
+            self._resume_capture_clock(was_frozen)
             self._schedule_controller()
+
+    def _resume_capture_clock(self, was_frozen: bool) -> None:
+        if was_frozen and not self.tx_frozen and self._loop is not None:
+            self._started_at = self._loop.time()
+            self.last_live_frame_at = None
 
     def on_frame(self, callback: Callable[[NativeFrame], None]) -> Callable[[], None]:
         self._callbacks.append(callback)
@@ -251,21 +389,24 @@ class IqFftSource:
 
         return unsubscribe
 
-    def _feed(self, block: IqBlock) -> None:
+    def _feed(self, block: IqBlock, *, producer: IqFftScope | None = None) -> None:
         if not self._active:
             return
         if block.overflow:
             self._overflow_count += 1
         if block.center_freq_hz != 0:
-            self.producer.feed(block)
+            (producer or self.producer).feed(block)
 
-    def _emit(self, frame: ScopeFrame) -> None:
+    def _emit(self, frame: ScopeFrame, *, device_id: str | None = None) -> None:
         if not self._active:
             return
         # A TX freeze before the first live capture has no measured frame
         # geometry yet. Wait for a real frame instead of inventing coverage.
         if frame.start_freq_hz >= frame.end_freq_hz:
             return
+        if not self.tx_frozen and self._loop is not None:
+            self.last_live_frame_at = self._loop.time()
+            self._failure_reason = None
         native = NativeFrame(
             None,
             Coverage(frame.start_freq_hz, frame.end_freq_hz),
@@ -274,6 +415,7 @@ class IqFftSource:
             mode="free",
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
+            device_id=device_id or self.device_id,
         )
         for callback in tuple(self._callbacks):
             callback(native)
