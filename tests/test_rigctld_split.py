@@ -883,7 +883,9 @@ async def test_selected_relative_mode_obeys_transport_with_vfo_b_selected(
     monkeypatch, model, backend_id, available
 ):
     async with _peer(model, selected="B") as (radio, peer, _server, _reader, _writer):
-        monkeypatch.setattr(type(radio), "backend_id", property(lambda self: backend_id))
+        monkeypatch.setattr(
+            type(radio), "backend_id", property(lambda self: backend_id)
+        )
         before = dict(peer.slots)
         if not available:
             with pytest.raises(CommandError, match="unavailable"):
