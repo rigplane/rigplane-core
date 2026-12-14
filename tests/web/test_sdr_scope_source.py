@@ -96,6 +96,7 @@ _DISABLED_SDR = {
     "lastError": None,
     "sourceKind": None,
     "reasonCode": None,
+    "failureDetail": None,
     "message": None,
     "externalCenterHz": None,
     "externalMode": None,
