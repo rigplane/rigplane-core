@@ -849,6 +849,60 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
     expect(rule).toMatch(/min-width:\s*4ch/);
   });
 
+  /**
+   * MOR-5710: the disabled-reason note must read as one clear line. On
+   * origin/main the `<p>` auto-placed into `.rf-front-end-row`'s 34px label
+   * column and wrapped one syllable per line ("Not / avail / able / …").
+   * jsdom cannot lay out, so — same precedent as the heading-output test
+   * above — this pins the STRUCTURAL contract at a 200 px panel width: the
+   * note is a block-level row spanning the full panel, governed by a rule
+   * that declares the span and word-boundary wrapping with no column
+   * constraint.
+   */
+  it('renders the reason note as a block row spanning the full panel width (MOR-5710)', () => {
+    target.style.width = '200px';
+    const view: RadioViewModel = {
+      ...finiteBase(),
+      disabledReasons: [
+        { field: 'rfFrontEnd.attenuator', code: 'receiver-lacks-control' },
+      ] as DisabledReason[],
+    };
+    const r = renderFinite(view);
+    const note = r.el('attenuator-mutex-reason');
+    expect(note).not.toBeNull();
+    expect(note!.tagName).toBe('P');
+    // The spanning rule's hook — on origin/main the note carried no class.
+    expect(note!.classList.contains('rf-front-end-reason')).toBe(true);
+    // Its row is the panel-wide grid: no flex/grid column constraint may
+    // claim the note's box — the rule puts it on its own full-width row.
+    const row = note!.closest('.rf-front-end-row')!;
+    expect(row).not.toBeNull();
+    const source = readFileSync('src/semantic/RfFrontEndInstrumentHost.svelte', 'utf8');
+    const rule = /\.rf-front-end-reason\s*\{([^}]*)\}/.exec(source)?.[1] ?? '';
+    expect(rule, 'the rule block exists').not.toBe('');
+    expect(rule).toMatch(/grid-column:\s*1\s*\/\s*-1/);
+    expect(rule).toMatch(/display:\s*block/);
+    expect(rule).toMatch(/overflow-wrap:\s*break-word/);
+    expect(rule).not.toMatch(/\bmax-width\s*:/);
+  });
+
+  /**
+   * MOR-5710 (reasons): a field greyed by an `available_when` PROFILE
+   * condition (FTX-1 ATT above 60 MHz) shows the profile-supplied message
+   * in the same visible note a coded reason uses — no coded
+   * `DisabledReason` involved.
+   */
+  it('shows the profile-supplied availability message under a greyed control (MOR-5710)', () => {
+    const view = rfAvailability(finiteBase(), 'attenuator', {
+      structural: true, operational: false, message: 'Not available above 60 MHz',
+    });
+    const r = renderFinite(view);
+    const note = r.el('attenuator-mutex-reason');
+    expect(note?.textContent).toBe('Not available above 60 MHz');
+    // The same described-by channel a coded reason uses names the note.
+    expect(r.el('attenuator')!.getAttribute('aria-describedby')).toContain(note!.id);
+  });
+
   it.each(['preamp', 'attenuator'] as const)(
     'renders %s through the SAME sr-only output element unread and known',
     (field) => {
