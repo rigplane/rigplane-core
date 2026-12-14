@@ -146,13 +146,24 @@ def test_promotion_pins_moving_final_ref(tmp_path: Path, monkeypatch, capsys) ->
     monkeypatch.setattr(
         sys,
         "argv",
-        ["promotion_proof.py", "check", "--repo", str(repo), "--candidate",
-         candidate, "--final", "proof-final"],
+        [
+            "promotion_proof.py",
+            "check",
+            "--repo",
+            str(repo),
+            "--candidate",
+            candidate,
+            "--final",
+            "proof-final",
+        ],
     )
     assert proof.main() == 0
     assert git(repo, "rev-parse", "proof-final") == later
-    assert all(call[1].split(":", 1)[0] in (candidate, final)
-               for call in calls if call[0] == "show")
+    assert all(
+        call[1].split(":", 1)[0] in (candidate, final)
+        for call in calls
+        if call[0] == "show"
+    )
     assert capsys.readouterr().out.strip() == (
         f"promotion proof: OK candidate={candidate} final={final}"
     )
@@ -182,10 +193,21 @@ def test_candidate_pins_moving_ref(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         sys,
         "argv",
-        ["promotion_proof.py", "check", "--repo", str(repo), "--candidate",
-         "proof-candidate", "--candidate-only"],
+        [
+            "promotion_proof.py",
+            "check",
+            "--repo",
+            str(repo),
+            "--candidate",
+            "proof-candidate",
+            "--candidate-only",
+        ],
     )
     assert proof.main() == 0
     assert moved and git(repo, "rev-parse", "proof-candidate") == later
-    assert all(call[1].startswith(f"{candidate}:") for call in calls if call[0] == "show")
-    assert capsys.readouterr().out.strip() == f"promotion proof: OK candidate={candidate}"
+    assert all(
+        call[1].startswith(f"{candidate}:") for call in calls if call[0] == "show"
+    )
+    assert (
+        capsys.readouterr().out.strip() == f"promotion proof: OK candidate={candidate}"
+    )
