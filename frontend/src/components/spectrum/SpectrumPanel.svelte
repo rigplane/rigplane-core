@@ -44,8 +44,10 @@
   import { scopeSlotKey } from '../../lib/runtime/adapters/scope-adapter';
   import {
     createScopeView, confirmedFollowLegView, panView, viewCenterHz, zoomView, scopeSubscription, scopeSubscriptionSurface,
+    scopeSourceMaxFps, scopeSpanLimits, type ScopeSpanLimits,
     type View, type ScopeGranted,
   } from '../../lib/runtime/scope-view';
+  import type { ScopeSourceCap } from '../../lib/types/capabilities';
   import { ScopeRenderScheduler } from '../../lib/canvas/scope-render-scheduler';
   import { CanvasSurface } from '../../lib/canvas/canvas-surface.svelte';
   import { bindPanoramaSnapshotSource, type PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
@@ -1054,7 +1056,8 @@
     return scopeSubscription({
       sourceId: stream.sourceId,
       receiver: audioFft || sdrSource ? null : scopeReceiver,
-      view, width: facts?.backingW ?? 0, visible: facts?.visible ?? false, maxFps: 20,
+      // MOR-5509 S1 (design 3.10): the rate asked for is the source's own, not a literal.
+      view, width: facts?.backingW ?? 0, visible: facts?.visible ?? false, maxFps: scopeSourceMaxFps(runtime.caps, stream.sourceId),
       requestSeq: followRequestTracked ? requestSeq : undefined,
     });
   });
@@ -1062,8 +1065,16 @@
     const mode = spectrumAuthority?.scopeControls?.mode.reading;
     if (mode?.status === 'known') runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware').setMode(mode.value);
   });
+  // MOR-5509 S1 (design 3.10): the selected source's own published facts. A server that
+  // publishes no `scopeSourceCaps` (an older Core) offers only the radio's global preset
+  // list, which is the radio scope's and no other source's.
+  let sourceCap = $derived.by((): ScopeSourceCap | null => selectedScopeId === null
+    ? null : runtime.caps?.scopeSourceCaps?.[selectedScopeId] ?? null);
+  /** The selected source's span presets — the list SPAN steps and the zoom ends read. */
+  let sourceSpanChoices = $derived(sourceCap !== null ? sourceCap.spanChoicesHz
+    : selectedScopeId === 'radio' ? runtime.caps?.span_choices_hz : undefined);
   $effect(() => {
-    if (audioFft || sdrSource || !runtime.caps?.span_choices_hz?.length) return;
+    if (audioFft || !sourceSpanChoices?.length) return;
     const control = {
       get spanHz(): number | null { return radioFrameWidthHz(); },
       step(delta: -1 | 1): void {
@@ -1074,7 +1085,7 @@
         if (isSpanDisabledScope(scopeMode)) return;
         // MOR-4532: CENTER and SCROLL-C step from followGestureBaseHz.
         const current = followGestureBaseHz(control.spanHz);
-        const choices = runtime.caps?.span_choices_hz ?? [];
+        const choices = sourceSpanChoices ?? [];
         if (current === null) return;
         const next = delta > 0 ? choices.find(span => span > current)
           : [...choices].reverse().find(span => span < current);
@@ -1158,15 +1169,21 @@
   // view may already be the clipped crop (never the native coverage) on
   // either grant contract, so the narrowest published choice is the honest
   // source. Shared by the CENTER and FIX zoom branches; 0 while unknown.
-  function zoomFloorHz(): number {
+  function zoomFloorHz(choices: readonly number[] | undefined): number {
     const geometry = frameGeometry;
-    const choices = runtime.caps?.span_choices_hz;
     const narrowestHz = choices?.length ? Math.min(...choices)
       : (geometry !== null ? geometry.view.endHz - geometry.view.startHz : 0);
     const binHz = geometry !== null && geometry.width > 0 && narrowestHz > 0
       ? narrowestHz / geometry.width : 0;
     return binHz > 0 ? ZOOM_FLOOR_BINS * binHz : 0;
   }
+
+  // MOR-5509 S1 (design 3.10): zoom floor and ceiling are the selected
+  // source's own facts (`scopeSourceCaps`: `minSpanHz` / `maxSpanHz`, or its
+  // presets). An IQ source therefore zooms out past the radio's widest
+  // preset, and zooms in only as far as it can render.
+  let spanLimits = $derived.by((): ScopeSpanLimits => scopeSpanLimits(sourceCap,
+    { choicesHz: sourceSpanChoices, binFloorHz: zoomFloorHz(sourceSpanChoices) }));
 
   function nudgeScopeZoom(factor: number): void {
     if (effectiveView.endHz <= effectiveView.startHz) return;
@@ -1186,8 +1203,8 @@
       // no-op: without it repeated ZOOM+ collapses the crop until float
       // rounding equalises both edges and ZOOM− sticks.
       let crop = clipped;
-      const floorHz = zoomFloorHz();
-      if (floorHz > 0 && clipped.endHz - clipped.startHz < floorHz) {
+      const floorHz = spanLimits.floorHz;
+      if (floorHz !== null && clipped.endHz - clipped.startHz < floorHz) {
         const centerHz = viewCenterHz(clipped);
         crop = panView({ startHz: centerHz - floorHz / 2, endHz: centerHz + floorHz / 2 }, 0, geometry.view);
       }
@@ -1213,16 +1230,13 @@
     // reconstruction, so the floor/cap no-op is exact (1-ulp idempotence).
     const current = followGestureBaseHz(radioFrameWidthHz()) ?? effectiveView.endHz - effectiveView.startHz;
     let next = current * factor;
+    // MOR-5509 S1: the floor and the widest preset (or the source's own
+    // `maxSpanHz`) are the exact no-ops at both ends (1-ulp idempotence).
+    const { floorHz, ceilingHz } = spanLimits;
     if (factor < 1) {
-      // The floor is a few bins of the NARROWEST span choice (see
-      // zoomFloorHz above).
-      const floorHz = zoomFloorHz();
-      if (floorHz > 0) next = Math.max(next, floorHz);
-    } else {
-      const choices = runtime.caps?.span_choices_hz;
-      if (choices?.length) next = Math.min(next, Math.max(...choices));
-    }
-    if (next === current) return; // the bin floor / widest preset is a no-op
+      if (floorHz !== null) next = Math.max(next, floorHz);
+    } else if (ceilingHz !== null) next = Math.min(next, ceilingHz);
+    if (next === current) return; // the floor / ceiling is a no-op
     requestedView = null;
     explicitView = null;
     requestFollowSpan(next);
@@ -1240,6 +1254,15 @@
   // pixel-identical to before the toggle existed.
   let waterfallRefLevel = $derived(autoFloor ? brtLevel + autoFloorRef : refLevel);
 
+  // MOR-5509 S1 (design 3.10): a frame's levels TLV states its own scale —
+  // `levelMax` is the byte value at the top of it — so the SDR's 0..160
+  // bytes are no longer drawn against 0..80. The newest frame's value
+  // (`frameLevelMax`) feeds both renderer option sets; the dB pair stays on
+  // the frame for a later grid. Without a TLV the legacy guess per source
+  // kind stays: 160 for audio FFT, 80 for the rest.
+  let frameLevelMax = $state.raw<number | null>(null);
+  let sampleAmplitudeMax = $derived(frameLevelMax ?? (audioFft ? 160 : 80));
+
   let spectrumOptions = $derived<SpectrumOptions>({
     ...defaultSpectrumOptions,
     ...spectrumColorRolesToOptions(resolvedColorRoles),
@@ -1256,7 +1279,7 @@
       : null,
     sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
-    sampleAmplitudeMax: audioFft ? 160 : 80,
+    sampleAmplitudeMax,
     showRfOverlays: !audioFft,
     showTuneIndicator: !audioFft && tuneVisible,
     centerHz: panoramaViewportHz,
@@ -1279,7 +1302,7 @@
     coverage: audioFft ? undefined : displayGeometry?.coverage,
     sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
-    sampleAmplitudeMax: audioFft ? 160 : 80,
+    sampleAmplitudeMax,
     centerHz: panoramaViewportHz,
     panoramaShiftHz: viewportShiftHz,
     refLevel: waterfallRefLevel,
@@ -1741,6 +1764,7 @@
   function retirePanorama(options?: { repaint?: boolean }): void {
     if (paintedSlot === null) return;
     paintedSlot = null;
+    frameLevelMax = null;
     clearSample();
     waterfallClear?.(options);
     sampleIdentity += 1;
@@ -1829,6 +1853,8 @@
         if (pixels === null) { clearSample(); return; }
         paintedSlot = slotKey;
         samplePlaneLive = true;
+        // MOR-5509 S1: the frame's own level scale reaches both renderer option sets above.
+        if (frame.levels !== undefined && frameLevelMax !== frame.levels.levelMax) frameLevelMax = frame.levels.levelMax;
         spectrumPush?.(pixels, token);
         // MOR-3158: a TX-frozen SDR source adds no waterfall row — the
         // panorama holds its last pre-transmit image under the TX marker;

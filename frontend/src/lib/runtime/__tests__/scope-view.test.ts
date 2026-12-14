@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createScopeView, confirmedFollowLegView, panView, zoomView, viewCenterHz, viewSpanHz, scopeSubscription } from '../scope-view';
+import {
+  createScopeView, confirmedFollowLegView, panView, zoomView, viewCenterHz, viewSpanHz, scopeSubscription,
+  negotiateScopeFeatures, scopeSubscribeMessage, scopeSourceMaxFps, scopeSpanLimits, LEGACY_SCOPE_MAX_FPS,
+} from '../scope-view';
 
 describe('scope view', () => {
   it('prioritizes gesture, burst, pending and confirmed and emits only effective moves', () => {
@@ -77,5 +80,33 @@ describe('scope view', () => {
     expect(scopeSubscription({ ...input, visible: false }).maxFps).toBe(0);
     expect(scopeSubscription({ ...input, width: 0 }).maxFps).toBe(0);
     expect(scopeSubscription({ ...input, sourceId: 'iq', receiver: null, width: 700, maxFps: 10 })).toEqual({ sourceId: 'iq', receiver: null, view, width: 700, maxFps: 10 });
+  });
+  it('asks on subscribe only for the features the server advertised and this client uses (MOR-5509 S1)', () => {
+    for (const advertised of [undefined, null, [], ['device-id', 'pace'], ['ext-future']]) expect(negotiateScopeFeatures(advertised)).toEqual([]);
+    expect(negotiateScopeFeatures(['ext'])).toEqual(['ext']);
+    expect(negotiateScopeFeatures(['device-id', 'pace', 'ext'])).toEqual(['ext']);
+    const subscription = scopeSubscription({ sourceId: 'iq_fft', receiver: null, view, width: 700, visible: true, maxFps: 20 });
+    expect(scopeSubscribeMessage(subscription, [])).toEqual({ type: 'subscribe', ...subscription });
+    expect(scopeSubscribeMessage(subscription, ['ext'])).toEqual({ type: 'subscribe', ...subscription, features: ['ext'] });
+    expect(scopeSubscribeMessage({ ...subscription, requestSeq: 4 }, ['ext']))
+      .toEqual({ type: 'subscribe', ...subscription, requestSeq: 4, features: ['ext'] });
+  });
+  it('requests the source own frame rate and the legacy rate where none is published (MOR-5509 S1)', () => {
+    const caps = { scopeSourceCaps: { radio: { spanChoicesHz: [], minSpanHz: null, maxSpanHz: null, maxFps: 30 } } };
+    expect(scopeSourceMaxFps(caps, 'radio')).toBe(30);
+    expect(scopeSourceMaxFps(caps, 'iq_fft')).toBe(LEGACY_SCOPE_MAX_FPS);
+    expect(scopeSourceMaxFps(null, 'radio')).toBe(20);
+  });
+  it('takes the zoom floor and ceiling from the source caps, else from its presets (MOR-5509 S1)', () => {
+    const radio = { spanChoicesHz: [5000, 10000, 100000], minSpanHz: null, maxSpanHz: null, maxFps: 30 };
+    expect(scopeSpanLimits(radio, { choicesHz: radio.spanChoicesHz, binFloorHz: 40 })).toEqual({ floorHz: 40, ceilingHz: 100000 });
+    const iq = { spanChoicesHz: [], minSpanHz: 1000, maxSpanHz: 2000000, maxFps: 20 };
+    expect(scopeSpanLimits(iq, { choicesHz: [], binFloorHz: 0 })).toEqual({ floorHz: 1000, ceilingHz: 2000000 });
+    // A stated limit wins over the presets; an unstated one falls back to them.
+    expect(scopeSpanLimits({ ...iq, spanChoicesHz: [3000], minSpanHz: null, maxSpanHz: null }, { choicesHz: [3000], binFloorHz: 25 }))
+      .toEqual({ floorHz: 25, ceilingHz: 3000 });
+    // No caps and no presets: nothing is stated, the source zooms freely.
+    expect(scopeSpanLimits(null, { choicesHz: undefined, binFloorHz: 0 })).toEqual({ floorHz: null, ceilingHz: null });
+    expect(scopeSpanLimits(iq, { choicesHz: undefined, binFloorHz: 0 })).toEqual({ floorHz: 1000, ceilingHz: null });
   });
 });

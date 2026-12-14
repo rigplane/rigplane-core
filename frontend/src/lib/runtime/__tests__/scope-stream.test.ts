@@ -119,6 +119,32 @@ describe('ScopeStream', () => {
     unsubscribe(); input.emit(); expect(sink).toHaveBeenCalledTimes(1);
     stream.dispose();
   });
+  it.each([
+    ['an unknown flag bit', (bytes: Uint8Array) => { bytes[2] |= 0x10; }],
+    ['an unknown source kind', (bytes: Uint8Array) => { bytes[1] = 3; }],
+  ] as const)('drops a frame with %s and keeps the live trace (MOR-5509 S1)', (_name, mutate) => {
+    const input = source(); const malformed = vi.fn();
+    const stream = new ScopeStream(input.port, context, 'borrowed', malformed);
+    const sink = vi.fn(); stream.subscribe(sink);
+    const geometry = vi.fn(); stream.geometry.subscribe(geometry);
+    input.emit();
+    const live = stream.latest(scopeSlotKey('scope-1', 0));
+    expect(live).not.toBeNull();
+    const calls = geometry.mock.calls.length;
+    const newer = Uint8Array.from(fixtures.radio); mutate(newer);
+    input.emit(Array.from(newer));
+    expect(malformed).not.toHaveBeenCalled();
+    expect(sink).toHaveBeenCalledTimes(1);
+    expect(stream.receipt).toBe(1);
+    expect(geometry).toHaveBeenCalledTimes(calls);
+    expect(get(stream.geometry)).not.toBeNull();
+    expect(stream.latest(scopeSlotKey('scope-1', 0))).toBe(live);
+    // The trace continues with the next frame this client can read.
+    input.emit(withSeq(4, 7));
+    expect(stream.latest(scopeSlotKey('scope-1', 0))?.seq).toBe(4);
+    expect(sink).toHaveBeenCalledTimes(2);
+    stream.dispose();
+  });
   it.each(['owned', 'borrowed'] as const)('detaches and closes only %s source lifecycle', (ownership) => {
     const input = source(); const stream = new ScopeStream(input.port, context, ownership);
     const retained = input.retained(); const sink = vi.fn(); stream.subscribe(sink);

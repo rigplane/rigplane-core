@@ -13,9 +13,11 @@
 
 import { emitLocalNotification, getChannel } from '$lib/transport/ws-client';
 import { markScopeFrame } from '$lib/stores/connection.svelte';
+import { getCapabilities } from '$lib/stores/capabilities.svelte';
 import { ingressScopeFrame, SCOPE_FRAME_SILENCE_MS } from '$lib/runtime/adapters/scope-adapter';
 import { ScopeStream } from './scope-stream';
 import type { ScopeMessageSource } from './scope-stream';
+import { negotiateScopeFeatures, scopeSubscribeMessage } from './scope-view';
 import { untrack } from 'svelte';
 import type {
   ConnectionState,
@@ -139,6 +141,8 @@ export class ScopeController {
     channelFactory: (name: string) => WsChannel = (name) => getChannel(name),
     timing: ScopeFrameTiming = DEFAULT_TIMING,
     private readonly _notify: typeof emitLocalNotification | null = null,
+    /** MOR-5509 S1: the scope features the server advertised (`scopeFeatures` in its capabilities). */
+    private readonly _advertisedScopeFeatures: () => readonly string[] = () => getCapabilities()?.scopeFeatures ?? [],
   ) {
     this._getChannel = channelFactory;
     this._timing = timing;
@@ -326,9 +330,14 @@ export class ScopeController {
   private _sendSubscription(source: ScopeSource, subscription: ScopeSubscription, refresh = false): void {
     if (!this._sourceDemanded(source) || this._channel?.state !== 'connected') return;
     const key = `${subscription.sourceId}:${subscription.receiver}`;
-    const identity = JSON.stringify([this._channel.sessionEpoch, subscription]);
+    // MOR-5509 S1 (design 3.7): a feature is asked for only when the server advertised it,
+    // so an older server that rejects unknown keys never receives `features`. Capabilities
+    // are applied before a scope surface can exist (the panel mounts on them), so the
+    // advertisement is read at every send.
+    const features = negotiateScopeFeatures(this._advertisedScopeFeatures());
+    const identity = JSON.stringify([this._channel.sessionEpoch, subscription, features]);
     if (!refresh && this._sentSubscriptions.get(key) === identity) return;
-    if (this._channel.sendRaw({ type: 'subscribe', ...subscription })) this._sentSubscriptions.set(key, identity);
+    if (this._channel.sendRaw(scopeSubscribeMessage(subscription, features))) this._sentSubscriptions.set(key, identity);
   }
 
   private _sendUnsubscribe(subscription: ScopeSubscription): void {

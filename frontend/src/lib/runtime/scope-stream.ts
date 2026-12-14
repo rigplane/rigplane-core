@@ -17,6 +17,13 @@ export type ScopePanoramaState =
 const SCOPE_PANORAMA_STALL_MS = 3_000;
 
 /**
+ * MOR-5509 S1 (design 3.7): a frame from a newer sender that this client
+ * cannot read — a flag bit or a source kind it does not know — is dropped
+ * and the live trace stays. Every other malformed frame still clears it.
+ */
+const NEWER_SENDER_PARSE_REASONS: ReadonlySet<ScopeParseError> = new Set(['flags', 'source']);
+
+/**
  * One shared stream per source: pixels reach renderers through `subscribe`
  * (non-reactive), while `geometry` publishes qualified display facts and
  * the grant/error stores publish subscription negotiation state.
@@ -276,7 +283,10 @@ export class ScopeStream {
   /** The controller's one binary ingress routes already-qualified frames here. */
   ingress(ingressed: ScopeIngressResult, receivedAt?: number): void {
     if (this.disposed || this.detach === null) return;
-    if (!ingressed.ok) { this.reset(); this.malformed?.(ingressed.reason); return; }
+    if (!ingressed.ok) {
+      if (NEWER_SENDER_PARSE_REASONS.has(ingressed.reason)) return;
+      this.reset(); this.malformed?.(ingressed.reason); return;
+    }
     const subscription = this.matchingSubscription(ingressed.geometry);
     if ((this.subscriptionKey !== null && subscription === null) || subscription?.maxFps === 0) return;
     this.accept({ ...ingressed, geometry: { ...ingressed.geometry, mode: this.context.mode ?? 0 } }, receivedAt);

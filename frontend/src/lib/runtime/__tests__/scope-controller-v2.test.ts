@@ -6,6 +6,10 @@ import { WsChannel } from '$lib/transport/ws-client';
 import { instances, MockWebSocket } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { scopeSubscriptionSurface } from '../scope-view';
 import type { CanvasSurfaceFacts } from '../../canvas/canvas-surface.svelte';
+import type { TraceReceipt } from '../scope-render-trace';
+import { validateCapabilities } from '$lib/types/capabilities';
+import { clearCapabilities, getCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
+import ic7300 from '../adapters/__tests__/fixtures/ic7300-capabilities.json';
 
 function channel() {
   const binary = new Set<(buffer: ArrayBuffer) => void>();
@@ -226,6 +230,86 @@ it.each(['iq_fft', 'audio_fft'] as const)('does not apply native radio scope mod
   port.receive(scopeWire({ source, sourceId: source, receiver: null }));
   expect(get(stream.geometry)?.mode).toBe(0);
   await driver.stop(handle);
+});
+
+describe('MOR-5509 S1: feature negotiation and unknown flags (design 3.7)', () => {
+  /** A controller over a fake channel whose server advertised `advertised` (the capabilities reader). */
+  function controller(advertised: readonly string[] | undefined) {
+    const { port, change } = channel();
+    let current = advertised;
+    const owner = new ScopeController(() => port as unknown as WsChannel, undefined, undefined, () => current ?? []);
+    return { port, change, owner, advertise: (features: readonly string[]) => { current = features; },
+      subscribes: () => port.sendRaw.mock.calls.map(call => call[0]).filter(message => message.type === 'subscribe') };
+  }
+  it('asks for a feature only when the server advertised it, and sends no features key otherwise', async () => {
+    const cases: readonly (readonly [readonly string[] | undefined, readonly string[] | undefined])[] = [
+      [undefined, undefined], [[], undefined], [['device-id', 'pace'], undefined],
+      [['ext'], ['ext']], [['device-id', 'ext', 'pace'], ['ext']],
+    ];
+    for (const [advertised, features] of cases) {
+      const { port, change, owner } = controller(advertised);
+      owner.stream('hardware').setSubscription(request('radio', 0));
+      const handle = await owner.hardwareScopeDriver.start(); change('connected');
+      expect(port.sendRaw.mock.calls.map(call => call[0])).toEqual([
+        { type: 'subscribe', ...request('radio', 0), ...(features === undefined ? {} : { features }) },
+      ]);
+      await owner.hardwareScopeDriver.stop(handle);
+    }
+  });
+  it('carries the feature once the server advertises it and the subscription is sent again', async () => {
+    const { change, owner, advertise, subscribes } = controller(undefined);
+    owner.stream('hardware').setSubscription(request('radio', 0));
+    const handle = await owner.hardwareScopeDriver.start(); change('connected');
+    expect(subscribes()).toEqual([{ type: 'subscribe', ...request('radio', 0) }]);
+    change('disconnected'); advertise(['ext']); change('connected');
+    expect(subscribes().at(-1)).toEqual({ type: 'subscribe', ...request('radio', 0), features: ['ext'] });
+    await owner.hardwareScopeDriver.stop(handle);
+  });
+  it('drops a frame with an unknown flag without clearing the live trace or reporting a rejection', async () => {
+    const { port, change, owner } = controller(undefined);
+    const hardware = owner.stream('hardware');
+    hardware.setSubscription(request('radio', 0));
+    const handle = await owner.hardwareScopeDriver.start(); change('connected');
+    port.receive(scopeWire({ sourceId: 'radio' }));
+    const live = hardware.latest('radio:0');
+    expect(live).not.toBeNull();
+    const receipts: TraceReceipt[] = [];
+    owner.subscribeTraceReceipt(receipt => receipts.push(receipt));
+    const newer = new Uint8Array(scopeWire({ sourceId: 'radio', seq: 5 })); newer[2] |= 0x10;
+    port.receive(newer.buffer);
+    expect(hardware.latest('radio:0')).toBe(live);
+    expect(get(hardware.geometry)).not.toBeNull();
+    expect(receipts).toEqual([]);
+    expect(owner.snapshotHealth('hardware').frameSeen).toBe(true);
+    port.receive(scopeWire({ sourceId: 'radio', seq: 6 }));
+    expect(hardware.latest('radio:0')?.seq).toBe(6);
+    await owner.hardwareScopeDriver.stop(handle);
+  });
+  it('asks a surface that states no rate for the source own maxFps, and keeps the rate a surface states (MOR-5509 S1)', async () => {
+    const previous = getCapabilities();
+    const facts: CanvasSurfaceFacts = { cssW: 390, cssH: 50, backingW: 390, backingH: 50, pixelScale: 1, visible: true };
+    const { port, change } = channel(); const owner = new ScopeController(() => port as unknown as WsChannel);
+    const hardware = owner.stream('hardware');
+    const surface = (maxFps?: number) => scopeSubscriptionSurface(document.createElement('div'),
+      { stream: hardware, receiver: 0, view: request('radio', 0).view, facts, maxFps });
+    const expected = (maxFps: number) => [{ sourceId: 'radio', receiver: 0, view: request('radio', 0).view, width: 390, maxFps, requestSeq: 0 }];
+    try {
+      // Faked through the real capabilities parser, as the server's document arrives.
+      expect(setCapabilities(validateCapabilities({ ...structuredClone(ic7300),
+        scopeSourceCaps: { radio: { resolution: 'fixed', spanChoicesHz: [], minSpanHz: null, maxSpanHz: null, maxFps: 30 } } }))).toBe(true);
+      const handle = await owner.hardwareScopeDriver.start(); change('connected');
+      const capped = surface(10);
+      expect(hardware.subscriptions).toEqual(expected(10));
+      capped.destroy();
+      const own = surface();
+      expect(hardware.subscriptions).toEqual(expected(30));
+      own.destroy();
+      await owner.hardwareScopeDriver.stop(handle);
+    } finally {
+      // The fast pool shares module state between files: leave the store as found.
+      if (previous === null) clearCapabilities(); else setCapabilities(previous);
+    }
+  });
 });
 
 describe('MOR-4534: a presentation swap subscribes before it unsubscribes', () => {

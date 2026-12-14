@@ -1,21 +1,54 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { ScopeFrame } from '../scope-frame';
+import type { ScopeFrame, ScopeLevels } from '../scope-frame';
 
-/** Test mutations start from the repository's real producer v2 fixture header. */
-export function scopeWire(overrides: Partial<Omit<ScopeFrame, 'pixels'>> & { pixels?: Uint8Array | null } = {}): ArrayBuffer {
+/**
+ * MOR-5509 S1: one record of the v2 extension area (design 3.7) — the levels
+ * TLV (type 0x01), or any other type with its raw value bytes.
+ */
+export type ScopeWireTlv = { readonly type: 0x01; readonly levels: ScopeLevels }
+  | { readonly type: number; readonly value: Uint8Array };
+
+/** `u8 type, u8 len, value[len]`; levels = u8 level_max, f32 LE db_floor, f32 LE db_per_step. */
+function scopeWireTlvBytes(tlv: ScopeWireTlv): number[] {
+  if (!('levels' in tlv)) return [tlv.type, tlv.value.length, ...tlv.value];
+  const value = new Uint8Array(9);
+  const view = new DataView(value.buffer);
+  view.setUint8(0, tlv.levels.levelMax);
+  view.setFloat32(1, tlv.levels.dbFloor, true);
+  view.setFloat32(5, tlv.levels.dbPerStep, true);
+  return [0x01, 9, ...value];
+}
+
+/**
+ * Test mutations start from the repository's real producer v2 fixture header.
+ * The body follows design 3.7: source id, device-id block (flag 0x04),
+ * extension area (flag 0x08), then the bins.
+ */
+export function scopeWire(overrides: Partial<Omit<ScopeFrame, 'pixels' | 'deviceId' | 'levels'>> & {
+  pixels?: Uint8Array | null;
+  /** The device-id block: `u8 len` + ASCII id. */
+  deviceId?: string;
+  /** The extension area: `u16 LE` total length + the records in wire order. */
+  extension?: readonly ScopeWireTlv[];
+} = {}): ArrayBuffer {
   const path = resolve(process.cwd(), '../tests/fixtures/scope-wire/radio.bin');
   const original = readFileSync(path);
   const wire = new DataView(original.buffer, original.byteOffset, original.byteLength);
   const identity = overrides.sourceId ?? 'scope';
   const pixels = overrides.pixels === undefined ? new Uint8Array([0, 64, 128, 255]) : overrides.pixels;
   const width = overrides.width ?? (pixels?.length || 4);
-  const buffer = new ArrayBuffer(56 + identity.length + (pixels?.length ?? 0));
+  const deviceId = overrides.deviceId;
+  const extension = overrides.extension === undefined ? null
+    : overrides.extension.flatMap(scopeWireTlvBytes);
+  const buffer = new ArrayBuffer(56 + identity.length + (deviceId === undefined ? 0 : 1 + deviceId.length)
+    + (extension === null ? 0 : 2 + extension.length) + (pixels?.length ?? 0));
   const bytes = new Uint8Array(buffer);
   bytes.set(original.subarray(0, 56));
   const header = new DataView(buffer);
   header.setUint8(1, ['radio', 'audio_fft', 'iq_fft'].indexOf(overrides.source ?? 'radio'));
-  header.setUint8(2, (overrides.outOfRange ? 1 : 0) | (pixels ? 2 : 0));
+  header.setUint8(2, (overrides.outOfRange ? 1 : 0) | (pixels ? 2 : 0)
+    | (deviceId === undefined ? 0 : 4) | (extension === null ? 0 : 8));
   header.setUint8(3, identity.length);
   const receiver = overrides.receiver === undefined ? 0 : overrides.receiver;
   header.setUint16(4, receiver === null ? 65535 : receiver, true);
@@ -29,7 +62,18 @@ export function scopeWire(overrides: Partial<Omit<ScopeFrame, 'pixels'>> & { pix
   header.setFloat64(40, overrides.coverageStartHz ?? start, true);
   header.setFloat64(48, overrides.coverageEndHz ?? end, true);
   bytes.set(Array.from(identity, character => character.charCodeAt(0)), 56);
-  if (pixels) bytes.set(pixels, 56 + identity.length);
+  let offset = 56 + identity.length;
+  if (deviceId !== undefined) {
+    bytes[offset] = deviceId.length;
+    bytes.set(Array.from(deviceId, character => character.charCodeAt(0)), offset + 1);
+    offset += 1 + deviceId.length;
+  }
+  if (extension !== null) {
+    header.setUint16(offset, extension.length, true);
+    bytes.set(extension, offset + 2);
+    offset += 2 + extension.length;
+  }
+  if (pixels) bytes.set(pixels, offset);
   return buffer;
 }
 export const scopeFixtures = {
@@ -47,6 +91,8 @@ type ScopeWireGolden = {
   source: ScopeFrame['source']; source_id: string; receiver: number | null;
   view_start_hz: number; view_end_hz: number; coverage_start_hz: number; coverage_end_hz: number;
   width: number; pixels: number[] | null; out_of_range: boolean; epoch: number; seq: number; sent_at_ms: number | null;
+  /** MOR-5509 S1 (PR #5262 device-id block): present when the fixture carries one. */
+  device_id?: string | null;
 };
 export function loadScopeWireGolden(name: string): { buffer: ArrayBuffer; expected: ScopeWireGolden } {
   const bytes = readFileSync(resolve(goldenRoot, name));
