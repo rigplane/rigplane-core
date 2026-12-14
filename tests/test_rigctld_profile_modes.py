@@ -28,7 +28,7 @@ from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial.endpoints import TcpEndpoint
 from rigplane_testkit.sim.adapters.yaesu_cat import YaesuCatSerialFake
 from rigplane_testkit.sim.serve import build_lan_personality
-from test_rigctld_wsjtx_split_mk2 import _client, _exchange
+from test_rigctld_wsjtx_split_mk2 import _client, _exchange, _peer
 from testkit.test_g7250_session_wire import _G7250BenchFake
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,6 +133,21 @@ async def test_x6200_handler_through_civ_peer() -> None:
     finally:
         await radio._civ_runtime.stop_pump()
         radio._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="Uses a loopback rigctld socket")
+async def test_x6200_mode_only_write_preserves_verified_filter() -> None:
+    async with _peer("X6200") as (_, transport, _, reader, writer):
+        assert await _exchange(writer, reader, b"M USB 2400\n") == b"RPRT 0\n"
+        assert transport.slots["A"][2] == 2
+        request_count = len(transport.requests)
+        assert await _exchange(writer, reader, b"M CW 0\n") == b"RPRT 0\n"
+        assert all(
+            command != 0x04 for command, _, _ in transport.requests[request_count:]
+        )
+        assert transport.slots["A"][2] == 2
+        assert await _exchange(writer, reader, b"m\n", lines=2) == b"CW\n2400\n"
 
 
 def _profile_cases():
