@@ -5645,6 +5645,12 @@ def main(
 ) -> None:
     import logging
 
+    if sys.argv[1:] == ["--internal-soapy-discovery"]:
+        from rigplane.sdr.soapy_source import _discovery_main
+
+        _discovery_main()
+        return
+
     parser = _build_parser()
     args = parser.parse_args()
     _finalize_ptt_args(parser, args)

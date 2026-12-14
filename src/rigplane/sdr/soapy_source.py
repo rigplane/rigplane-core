@@ -53,6 +53,14 @@ _STREAM_TIMEOUT_S = 2.0
 # frequency_range_hz() result before the first successful connect:
 # permissive, so pre-connect callers never see an out-of-range answer.
 _PERMISSIVE_RANGE_HZ = (0, 6_000_000_000)
+_DISCOVERY_COMMAND = "--internal-soapy-discovery"
+
+
+def _soapy_kwargs_to_string(soapy: Any, values: Mapping[str, str]) -> str:
+    kwargs = soapy.Kwargs()
+    for key, value in values.items():
+        kwargs[key] = value
+    return str(soapy.KwargsToString(kwargs))
 
 
 def _sdrplay_api_unavailable(message: str) -> bool:
@@ -79,7 +87,7 @@ def _soapy_device_paths(
         label = params.get("label") or params.get("driver") or "SoapySDR"
         if "," in label and len(params) > 2:
             params.pop("label", None)
-        args = soapy.KwargsToString(params)
+        args = _soapy_kwargs_to_string(soapy, params)
         if dict(soapy.KwargsFromString(args)) == params:
             serial = observed.get("serial")
             is_remote = "remote" in (driver, params["driver"])
@@ -224,10 +232,6 @@ def _discovery_main() -> None:
 
 
 async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
-    if getattr(sys, "frozen", False):
-        return IqProviderDiscovery(
-            "unknown", "not_probed", reason="packaged_probe_unavailable"
-        )
     args = params.get("device_args", "")
     rate = params.get("sample_rate_hz")
     if not isinstance(args, str):
@@ -235,12 +239,19 @@ async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
     if rate is not None and (type(rate) is not int or rate <= 0):
         raise ValueError("sample_rate_hz: expected positive integer")
     # Keep probing independent of the live process's Soapy plugin loader.
+    command = (
+        (sys.executable, _DISCOVERY_COMMAND)
+        if getattr(sys, "frozen", False)
+        else (
+            sys.executable,
+            "-c",
+            "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+        )
+    )
     with tempfile.TemporaryDirectory(prefix="rigplane-iq-probe-") as root:
         with Path(root, "native.log").open("wb") as log:
             process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-c",
-                "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+                *command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=log,
                 stderr=log,
@@ -667,7 +678,7 @@ class SoapyIqSource:
         self._pinned_args = selected
         if selected.get("serial"):
             self._resolved_spec = SoapySourceSpec(
-                replace(self._config, device_args=sdr.KwargsToString(selected))
+                replace(self._config, device_args=_soapy_kwargs_to_string(sdr, selected))
             )
         return session
 

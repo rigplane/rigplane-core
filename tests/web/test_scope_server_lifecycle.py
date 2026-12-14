@@ -255,10 +255,15 @@ def loadModule(path):
 def getLoaderResult(path):
     return {"remote": ""}
 
+class Kwargs(dict):
+    pass
+
 def KwargsFromString(args):
-    return dict(pair.split("=", 1) for pair in args.split(",") if pair)
+    return Kwargs(pair.split("=", 1) for pair in args.split(",") if pair)
 
 def KwargsToString(args):
+    if not isinstance(args, Kwargs):
+        raise TypeError("in method 'KwargsToString', argument 1 of type 'SoapySDR::Kwargs const &'")
     return ",".join(f"{key}={value}" for key, value in args.items())
 
 class Device:
@@ -272,7 +277,7 @@ class Device:
                         b"-- connect failed: Connection refused\n")
         if scenario != "found":
             return []
-        return [dict(driver="remote", remote="tcp://127.0.0.1:55132",
+        return [Kwargs(driver="remote", remote="tcp://127.0.0.1:55132",
                      serial=serial, mode=mode, label=f"RSPduo ({serial})",
                      **{"remote:driver": "sdrplay"})
                 for serial in ("A", "B") if args.get("serial", serial) == serial

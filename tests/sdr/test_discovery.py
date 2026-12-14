@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -283,17 +284,54 @@ async def test_discovery_validates_candidates_before_ranking(registry):
     assert registry.parse_iq_source_spec(picked.kind, picked.path) == _AudioSpec("usb")
 
 
-async def test_frozen_discovery_reports_packaging_reason(monkeypatch):
-    async def spawn(*_args, **_kwargs):
-        pytest.fail("The unpackaged probe must not start inside a frozen app")
+@pytest.mark.parametrize("frozen", [False, True])
+@pytest.mark.parametrize("crash", [False, True])
+async def test_soapy_discovery_subprocess_command(monkeypatch, frozen, crash):
+    commands = []
 
-    monkeypatch.setattr(soapy_source.sys, "frozen", True, raising=False)
+    async def communicate(data):
+        _, _, root = json.loads(data)
+        if not crash:
+            from pathlib import Path
+
+            Path(root, "result.json").write_text(
+                json.dumps(
+                    {
+                        "availability": "available",
+                        "state": "empty",
+                        "paths": [],
+                        "reason": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+    async def spawn(*args, **_kwargs):
+        commands.append(args)
+        return SimpleNamespace(communicate=communicate, returncode=1 if crash else 0)
+
+    monkeypatch.setattr(soapy_source.sys, "frozen", frozen, raising=False)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    result = await runtime.discover_iq_sources()
-    assert result.providers["soapy"] == IqProviderDiscovery(
-        "unknown", "not_probed", reason="packaged_probe_unavailable"
+    result = await soapy_source.discover_soapy({})
+    assert commands[0][0] == soapy_source.sys.executable
+    assert commands[0][1] == ("--internal-soapy-discovery" if frozen else "-c")
+    assert result == (
+        IqProviderDiscovery("unknown", "error")
+        if crash
+        else IqProviderDiscovery("available", "empty")
     )
-    assert not result.sources
+
+
+def test_internal_soapy_discovery_cli_dispatch(monkeypatch):
+    from rigplane import cli
+
+    calls = []
+    monkeypatch.setattr(
+        soapy_source.sys, "argv", ["rigplane", "--internal-soapy-discovery"]
+    )
+    monkeypatch.setattr(soapy_source, "_discovery_main", lambda: calls.append(True))
+    cli.main()
+    assert calls == [True]
 
 
 @pytest.mark.parametrize(
@@ -336,6 +374,16 @@ def test_soapy_uses_native_module_search(
 
 
 def _fake_soapy(monkeypatch, registrations, enumerate_):
+    class Kwargs(dict):
+        pass
+
+    def kwargs_to_string(args):
+        if not isinstance(args, Kwargs):
+            raise TypeError(
+                "in method 'KwargsToString', argument 1 of type 'SoapySDR::Kwargs const &'"
+            )
+        return ",".join(f"{key}={value}" for key, value in args.items())
+
     def loader_result(path):
         assert path == "/effective/module"
         return registrations
@@ -347,13 +395,14 @@ def _fake_soapy(monkeypatch, registrations, enumerate_):
             listModules=lambda: ["/effective/module"],
             loadModule=lambda _path: "",
             getLoaderResult=loader_result,
-            Device=SimpleNamespace(enumerate=enumerate_),
-            KwargsFromString=lambda args: dict(
+            Device=SimpleNamespace(
+                enumerate=lambda args: [Kwargs(row) for row in enumerate_(args)]
+            ),
+            Kwargs=Kwargs,
+            KwargsFromString=lambda args: Kwargs(
                 pair.strip().split("=", 1) for pair in args.split(",") if pair
             ),
-            KwargsToString=lambda args: ",".join(
-                f"{key}={value}" for key, value in args.items()
-            ),
+            KwargsToString=kwargs_to_string,
         ),
     )
 
@@ -478,10 +527,15 @@ def loadModule(path):
 def getLoaderResult(path):
     return {} if scenario == "missing_api" else {"sdrplay": ""}
 
+class Kwargs(dict):
+    pass
+
 def KwargsFromString(args):
-    return dict(pair.split("=", 1) for pair in args.split(",") if pair)
+    return Kwargs(pair.split("=", 1) for pair in args.split(",") if pair)
 
 def KwargsToString(args):
+    if not isinstance(args, Kwargs):
+        raise TypeError("in method 'KwargsToString', argument 1 of type 'SoapySDR::Kwargs const &'")
     return ",".join(f"{key}={value}" for key, value in args.items())
 
 class Device:
@@ -492,8 +546,8 @@ class Device:
                         b"sdrplay_api_Open() failed: sdrplay_api_ServiceNotResponding\\n")
         if scenario != "devices":
             return []
-        return [dict(driver="sdrplay", serial=serial, mode=mode,
-                     label=f"SDRplay {serial} RSPduo ({mode})")
+        return [Kwargs(driver="sdrplay", serial=serial, mode=mode,
+                       label=f"SDRplay {serial} RSPduo ({mode})")
                 for serial in ("A", "B") for mode in ("DT", "MA", "ST")]
 """,
         encoding="utf-8",
@@ -543,10 +597,11 @@ async def test_soapy_probe_reports_api_evidence(
     )
 
 
+@pytest.mark.parametrize("frozen", [False, True])
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
 async def test_soapy_discovery_reaps_child_on_timeout(
-    registry, monkeypatch, virtual_clock
+    registry, monkeypatch, virtual_clock, frozen
 ):
     calls = []
 
@@ -563,6 +618,7 @@ async def test_soapy_discovery_reaps_child_on_timeout(
         )
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(soapy_source.sys, "frozen", frozen, raising=False)
     registry.register_source_kind(
         "soapy", lambda spec: FakeIqSource(), discover=soapy_source.discover_soapy
     )

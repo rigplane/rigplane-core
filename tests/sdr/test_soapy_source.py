@@ -19,11 +19,23 @@ import pytest
 
 from rigplane.sdr import IqBlock, IqSource
 from rigplane.sdr.iq_scope import IqFftScope
-from rigplane.sdr.soapy_source import SoapyIqSource
+from rigplane.sdr.soapy_source import SoapyIqSource, _inspect_soapy
 from rigplane.sdr.types import SdrConfig
 from rigplane.testing.timing import wait_until
 
 _FIXED_CLOCK_S = 4242.0
+
+
+class _FakeKwargs(dict[str, str]):
+    pass
+
+
+def _kwargs_to_string(args: Any) -> str:
+    if not isinstance(args, _FakeKwargs):
+        raise TypeError(
+            "in method 'KwargsToString', argument 1 of type 'SoapySDR::Kwargs const &'"
+        )
+    return ",".join(f"{key}={value}" for key, value in args.items())
 
 
 class _FakeRange:
@@ -165,9 +177,9 @@ class _FakeSoapyHarness:
         with self.lock:
             return self._device_attempts
 
-    def kwargs_from_string(self, markup: str) -> dict[str, str]:
+    def kwargs_from_string(self, markup: str) -> _FakeKwargs:
         self.record("KwargsFromString", markup)
-        result: dict[str, str] = {}
+        result = _FakeKwargs()
         for part in markup.split(","):
             key, sep, value = part.strip().partition("=")
             if key:
@@ -177,10 +189,14 @@ class _FakeSoapyHarness:
     def device(self, args: dict[str, str]) -> _FakeDevice:
         return _FakeDevice(self, args)
 
-    def enumerate(self, args: dict[str, str]) -> list[dict[str, str]]:
+    def enumerate(self, args: dict[str, str]) -> list[_FakeKwargs]:
         if self.enumerated is None:
-            return [args]
-        return [row for row in self.enumerated if args.items() <= row.items()]
+            return [_FakeKwargs(args)]
+        return [
+            _FakeKwargs(row)
+            for row in self.enumerated
+            if args.items() <= row.items()
+        ]
 
     def fake_sleep(self, seconds: float) -> None:
         with self.lock:
@@ -194,10 +210,12 @@ class _FakeSoapyHarness:
         module.SOAPY_SDR_TIMEOUT = -1
         module.SOAPY_SDR_STREAM_ERROR = -2
         module.SOAPY_SDR_OVERFLOW = -4
+        module.Kwargs = _FakeKwargs
         module.KwargsFromString = self.kwargs_from_string
-        module.KwargsToString = lambda args: ",".join(
-            f"{k}={v}" for k, v in args.items()
-        )
+        module.KwargsToString = _kwargs_to_string
+        module.listModules = lambda: ["/fake/remote"]
+        module.loadModule = lambda _path: ""
+        module.getLoaderResult = lambda _path: {"remote": ""}
         module.Device = type(
             "Device",
             (),
@@ -270,6 +288,24 @@ def test_facts_are_independent_without_opening_device(
 
     assert source.facts.tuning == "independent"
     assert source.is_open is False
+
+
+def test_strict_binding_discovery_and_open(soapy: _FakeSoapyHarness) -> None:
+    soapy.enumerated = [
+        {"driver": "remote", "remote": "127.0.0.1", "serial": "42"}
+    ]
+    with pytest.raises(TypeError, match="KwargsToString"):
+        _kwargs_to_string({"driver": "remote"})
+    result = _inspect_soapy("driver=remote,remote=127.0.0.1")
+    assert result.state == "found"
+    assert len(result.paths) == 1
+    source = _make_source(soapy)
+    session = source._open_session()
+    try:
+        assert soapy.devices[-1].args["serial"] == "42"
+        assert "serial=42" in source.resolved_spec.config.device_args
+    finally:
+        session.close()
 
 
 def test_bare_remote_selector_pins_the_acquired_device_on_reconnect(soapy):
