@@ -141,7 +141,9 @@ class IqFftSource:
     @property
     def failure_reason(self) -> IqFailureReason | None:
         if self._active:
-            return getattr(self._provider, "failure_reason", None) or self._failure_reason
+            return (
+                getattr(self._provider, "failure_reason", None) or self._failure_reason
+            )
         return self._failure_reason
 
     @property
