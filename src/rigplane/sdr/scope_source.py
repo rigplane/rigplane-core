@@ -23,7 +23,6 @@ from rigplane.scope.models import (
 from rigplane.sdr.controller import SdrScopeController
 from rigplane.sdr.iq_scope import IqFftScope
 from rigplane.sdr.protocol import (
-    IqFailureSource,
     IqResolvedSource,
     IqRetuneSource,
     IqScopeSink,
@@ -141,9 +140,15 @@ class IqFftSource:
 
     @property
     def failure_reason(self) -> IqFailureReason | None:
-        if self._active and isinstance(self._provider, IqFailureSource):
-            return self._provider.failure_reason or self._failure_reason
+        if self._active:
+            return getattr(self._provider, "failure_reason", None) or self._failure_reason
         return self._failure_reason
+
+    @property
+    def failure_detail(self) -> str | None:
+        if self._active and getattr(self._provider, "failure_reason", None):
+            return getattr(self._provider, "failure_detail", None)
+        return None
 
     @property
     def external_retune(self) -> IqRetune | None:

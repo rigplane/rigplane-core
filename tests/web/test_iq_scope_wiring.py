@@ -14,6 +14,7 @@ from rigplane.sdr import runtime as sdr_runtime
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.runtime import register_source_kind
 from rigplane.sdr.types import (
+    IQ_FAILURE_MESSAGES,
     IqDisplayConfig,
     IqRetune,
     IqSourceFacts,
@@ -314,6 +315,31 @@ async def test_iq_status_retains_open_error_until_successful_retry(
         await subscription.close()
     assert server._sdr_status_payload()["lastError"] is None
     assert server._sdr_status_payload()["state"] == "disabled"
+
+
+async def test_iq_status_exposes_provider_detail_and_preserves_typed_message():
+    provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48_000)
+    provider.failure_reason = "unknown"
+    provider.failure_detail = "RuntimeError: sdrplay_api_Open failed: service offline"
+    server = make_server(provider)
+    subscription = await server.scope_hub.subscribe(
+        Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
+    )
+    try:
+        status = server._sdr_status_payload()
+        assert status["reasonCode"] == "unknown"
+        assert status["failureDetail"] == provider.failure_detail
+        assert status["message"] == provider.failure_detail
+        assert status["lastError"] == provider.failure_detail
+        provider.failure_reason = "device_busy"
+        status = server._sdr_status_payload()
+        assert status["message"] == IQ_FAILURE_MESSAGES["device_busy"]
+        assert status["failureDetail"] == provider.failure_detail
+        provider.failure_reason = None
+        provider.failure_detail = None
+        assert server._sdr_status_payload()["failureDetail"] is None
+    finally:
+        await subscription.close()
 
 
 async def test_tagged_iq_fft_grant_is_settled_before_any_frame():

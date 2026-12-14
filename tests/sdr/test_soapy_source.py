@@ -557,8 +557,45 @@ def test_reconnect_backoff_after_device_error(
         for record in caplog.records
         if record.levelno == logging.INFO and "recovered" in record.message
     ]
-    assert len(warnings) == 1
+    assert len(warnings) == 2
     assert len(recovered) == 1
+
+
+def test_open_error_detail_repeats_and_clears_on_live_read(
+    soapy: _FakeSoapyHarness, caplog: pytest.LogCaptureFixture, monkeypatch
+) -> None:
+    source = _make_source(soapy)
+    device = soapy.device
+    failures = iter([True, True, False])
+    observations = []
+
+    def open_device(args):
+        if next(failures):
+            raise RuntimeError("sdrplay_api_Open failed: service\nnot running\x00")
+        return device(args)
+
+    def sleep(_seconds):
+        observations.append((source.failure_reason, source.failure_detail))
+
+    def on_block(_block):
+        observations.append((source.failure_reason, source.failure_detail))
+        source._stop.set()
+
+    monkeypatch.setattr(soapy, "device", open_device)
+    source._sleep = sleep
+    source.on_block(on_block)
+    with caplog.at_level(logging.DEBUG, logger="rigplane.sdr.soapy_source"):
+        source._reader_loop()
+
+    detail = "RuntimeError: sdrplay_api_Open failed: service not running "
+    assert observations[0] == ("unknown", detail)
+    assert observations[1] == ("unknown", detail)
+    assert observations[-1] == (None, None)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert detail in warnings[0].message and "driver=remote" in warnings[0].message
+    assert warnings[0].exc_info
+    assert any("still failing" in r.message for r in caplog.records)
 
 
 def test_live_retune_and_gain_apply_to_device(soapy: _FakeSoapyHarness) -> None:

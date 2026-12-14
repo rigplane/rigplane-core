@@ -1222,6 +1222,7 @@ class _SdrStatusPayload(TypedDict):
     lastError: str | None
     sourceKind: str | None
     reasonCode: IqFailureReason | None
+    failureDetail: NotRequired[str | None]
     message: str | None
     externalCenterHz: int | None
     externalMode: str | None
@@ -2114,6 +2115,7 @@ class WebServer:
         spec = self._config.iq_source
         source = self._iq_scope_source
         reason = source.failure_reason if source else None
+        detail = source.failure_detail if source else None
         state: Literal["disabled", "starting", "streaming", "reconnecting", "error"] = (
             "error" if reason else "disabled"
         )
@@ -2135,6 +2137,8 @@ class WebServer:
         if reason in ("unknown", "no_device") and diagnostic and diagnostic[0] is spec:
             reason = diagnostic[1]
         message = IQ_FAILURE_MESSAGES[reason] if reason else None
+        if reason == "unknown" and detail:
+            message = detail
         if reason != self._iq_reported_failure:
             if reason is not None:
                 logger.warning(
@@ -2187,6 +2191,7 @@ class WebServer:
             "lastError": message,
             "sourceKind": spec.kind if spec else None,
             "reasonCode": reason,
+            "failureDetail": detail,
             "message": message,
             "externalCenterHz": retune.center_freq_hz if retune else None,
             "externalMode": retune.mode if retune else None,

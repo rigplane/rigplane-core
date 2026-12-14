@@ -428,6 +428,7 @@ class SoapyIqSource:
         self._thread: threading.Thread | None = None
         self._callback_warned = False
         self._failure_reason: IqFailureReason | None = None
+        self._failure_detail: str | None = None
         self._pinned_args: dict[str, str] | None = None
         self._resolved_spec: SoapySourceSpec | None = None
 
@@ -438,6 +439,10 @@ class SoapyIqSource:
     @property
     def failure_reason(self) -> IqFailureReason | None:
         return self._failure_reason
+
+    @property
+    def failure_detail(self) -> str | None:
+        return self._failure_detail
 
     # -- IqSource lifecycle ---------------------------------------------------
 
@@ -547,23 +552,43 @@ class SoapyIqSource:
                 saw_live_read = self._stream_loop(session)
             except Exception as exc:  # noqa: BLE001 - any device error reconnects
                 if not self._stop.is_set():
-                    self._failure_reason = (
+                    previous = (self._failure_reason, self._failure_detail)
+                    reason = (
                         exc.reason
                         if isinstance(exc, IqSourceError)
                         else "device_busy"
                         if isinstance(exc, OSError) and exc.errno == errno.EBUSY
                         else "unknown"
                     )
-                    if warned:
+                    detail = "".join(
+                        c if c.isprintable() else " "
+                        for c in f"{type(exc).__name__}: {exc}"
+                    )[:300]
+                    self._failure_detail = detail
+                    self._failure_reason = reason
+                    driver = next(
+                        (
+                            part.partition("=")[2].strip()
+                            for part in self._config.device_args.split(",")
+                            if part.partition("=")[0].strip() == "driver"
+                        ),
+                        "unknown",
+                    )
+                    if previous == (reason, detail):
                         logger.debug(
-                            "SoapySDR still failing (%s); retrying",
-                            self._failure_reason,
+                            "SoapySDR driver=%s still failing (%s): %s; retrying",
+                            driver,
+                            reason,
+                            detail,
                         )
                     else:
                         warned = True
                         logger.warning(
-                            "SoapySDR device error (%s); reconnecting with backoff",
-                            self._failure_reason,
+                            "SoapySDR driver=%s device error (%s): %s; reconnecting with backoff",
+                            driver,
+                            reason,
+                            detail,
+                            exc_info=previous[0] is None,
                         )
             finally:
                 if session is not None:
@@ -700,6 +725,7 @@ class SoapyIqSource:
             )
             pending_overflow = False
             self._failure_reason = None
+            self._failure_detail = None
             self._deliver(block)
         return saw_live_read
 

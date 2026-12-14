@@ -121,6 +121,9 @@ class IqFailureSource(Protocol):
     @property
     def failure_reason(self) -> IqFailureReason | None: ...
 
+    @property
+    def failure_detail(self) -> str | None: ...
+
 
 @runtime_checkable
 class IqScopeSink(Protocol):
