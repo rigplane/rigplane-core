@@ -574,7 +574,8 @@ class ScopeHub:
                         frame.epoch,
                         wire_seq,
                         None,
-                        frame.device_id,
+                        # emit when the client decoder lands (S0/frontend PR)
+                        None,
                     )
                 )
             client._offer((client.granted, encoded[key]))

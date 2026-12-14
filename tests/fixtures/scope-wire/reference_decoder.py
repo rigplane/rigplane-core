@@ -2,13 +2,13 @@
 
 import math
 import struct
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, TypedDict
 
 
 class ReferenceFrame(TypedDict):
     source: Literal["radio", "audio_fft", "iq_fft"]
     source_id: str
-    device_id: NotRequired[str]
+    device_id: str | None
     receiver: int | None
     view_start_hz: float
     view_end_hz: float
@@ -78,6 +78,7 @@ def decode(data: bytes) -> ReferenceFrame:
     result = ReferenceFrame(
         source=_KINDS[kind],
         source_id=identity.decode("ascii"),
+        device_id=device_id,
         receiver=None if receiver == 65535 else receiver,
         view_start_hz=start,
         view_end_hz=end,
@@ -90,6 +91,4 @@ def decode(data: bytes) -> ReferenceFrame:
         seq=seq,
         sent_at_ms=None if stamp == -1 else stamp,
     )
-    if device_id is not None:
-        result["device_id"] = device_id
     return result

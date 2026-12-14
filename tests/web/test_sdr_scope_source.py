@@ -228,3 +228,32 @@ async def test_iq_source_requires_explicit_subscription_and_stops_provider():
     assert provider._is_open is True
     await subscription.close()
     assert provider._is_open is False
+
+
+async def test_sdr_wire_frame_remains_compatible_with_existing_v2_decoder():
+    from rigplane.scope.hub import ScopeHub
+    from rigplane.scope.models import Subscription, View
+    from rigplane.sdr.scope_source import IqFftSource
+    from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_frame_v2
+
+    provider = FakeIqSource(center_freq_hz=_VFO1, sample_rate_hz=_RATE, block_size=4096)
+    source = IqFftSource(provider, start_worker=False, device_id="sdr-test")
+    native = []
+    source.on_frame(native.append)
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("iq_fft", source)
+    sub = await hub.subscribe(
+        Subscription("iq_fft", None, View(_VFO1 - 50_000, _VFO1 + 50_000), 689, 20)
+    )
+    try:
+        provider.pump(1)
+        source.producer.process_pending()
+        wire = await asyncio.wait_for(sub.receive(), timeout=2)
+        assert native and native[-1].device_id == "sdr-test"
+        assert wire[2] & ~0x03 == 0
+        decoded = decode_scope_frame_v2(wire)
+        assert decoded.source == "iq_fft"
+        assert decoded.device_id is None
+        assert decoded.pixels is not None
+    finally:
+        await sub.close()

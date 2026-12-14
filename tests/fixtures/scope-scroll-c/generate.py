@@ -13,11 +13,11 @@ writes the same documents from a live run.
 """
 
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 from rigplane.scope.models import ScopeWireFrame
 from rigplane.web.protocol import encode_scope_frame_v2
+from rigplane_testkit.scope_golden import scope_golden_document
 
 
 def frames() -> dict[str, ScopeWireFrame]:
@@ -42,10 +42,7 @@ def frames() -> dict[str, ScopeWireFrame]:
 def generate(destination: Path) -> None:
     for name, frame in frames().items():
         destination.joinpath(name + ".bin").write_bytes(encode_scope_frame_v2(frame))
-        fields = asdict(frame)
-        if frame.device_id is None:
-            fields.pop("device_id")
-        fields["pixels"] = list(frame.pixels) if frame.pixels is not None else None
+        fields = scope_golden_document(frame)
         # One line per sidecar: pixels stay a JSON array (same contract as
         # the scope-wire goldens), without one-number-per-line printing.
         destination.joinpath(name + ".json").write_text(
