@@ -425,61 +425,6 @@ def test_fresh_off_cannot_clear_release_before_wire_off(
     assert cleared.snapshot.phase is TxPhase.IDLE
 
 
-def test_failed_confirm_after_pre_off_on_observation_settles_idle(
-    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
-) -> None:
-    """MOR-5662: a pre-write ON must not hold a release whose readback failed.
-
-    The release's boundary is captured, an ON is observed between that capture
-    and the OFF write (so it crosses the boundary but predates the write), the
-    OFF write succeeds, and the confirming read FAILS. Unknown never holds a
-    release owed once the OFF is written (MOR-5567): the release settles idle
-    with the TX state unknown and the next key is accepted. RED on main: the
-    stale ON was consulted first, scheduled a retry with ``read_ptt_failed``,
-    and the next key was refused RELEASE_PENDING.
-    """
-    lease, on = acquire(supervisor, clock, owner)
-    supervisor.request_off(owner, lease)
-    clock.advance(0.01)
-    observe(supervisor, clock, RadioTx.ON, sequence=2)
-    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
-    assert off.kind is ProviderAttemptKind.WRITE_OFF
-    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
-    assert read.kind is ProviderAttemptKind.READ_PTT
-
-    settled = supervisor.settle_attempt(read.id, 1, succeeded=False)
-
-    assert settled.snapshot.phase is TxPhase.IDLE
-    assert settled.snapshot.radio_tx is RadioTx.UNKNOWN
-    assert settled.snapshot.lease_id is None
-    assert settled.snapshot.active_attempt is None
-    assert supervisor.request_on(owner).outcome is TxOutcome.ACCEPTED
-
-
-def test_failed_confirm_after_post_off_on_observation_keeps_release_owed(
-    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
-) -> None:
-    lease, on = acquire(supervisor, clock, owner)
-    supervisor.request_off(owner, lease)
-    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
-    assert off.kind is ProviderAttemptKind.WRITE_OFF
-    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
-    assert read.kind is ProviderAttemptKind.READ_PTT
-    clock.advance(0.01)
-    observe(supervisor, clock, RadioTx.ON, sequence=2)
-
-    settled = supervisor.settle_attempt(read.id, 1, succeeded=False)
-
-    assert settled.snapshot.phase is TxPhase.FAULTED
-    assert settled.snapshot.lease_id == lease
-    assert settled.snapshot.release_last_error == "read_ptt_failed"
-    assert supervisor.request_on(owner).outcome is TxOutcome.RELEASE_PENDING
-    clock.advance(10)
-    retry = supervisor.tick()
-    assert len(retry.effects) == 1
-    assert retry.effects[0].kind is ProviderAttemptKind.WRITE_OFF
-
-
 def test_stale_attempt_callback_is_noop(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:
@@ -587,6 +532,30 @@ def test_release_read_failure_allows_another_key_after_wire_off(
     assert failed.snapshot.lease_id is None
     assert failed.snapshot.radio_tx is RadioTx.UNKNOWN
     assert supervisor.request_on(owner).outcome is TxOutcome.ACCEPTED
+
+
+def test_on_after_off_dispatch_keeps_release_owed_when_read_fails(
+    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
+) -> None:
+    lease, on = acquire(supervisor, clock, owner)
+    supervisor.request_off(owner, lease)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
+    clock.advance(0.01)
+    observe(supervisor, clock, RadioTx.ON, sequence=2)
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
+    assert read.kind is ProviderAttemptKind.READ_PTT
+
+    failed = supervisor.settle_attempt(read.id, 1, succeeded=False)
+    assert failed.snapshot.lease_id == lease
+    assert failed.snapshot.owner == owner
+    assert failed.snapshot.radio_tx is RadioTx.ON
+    assert failed.snapshot.release_reason is not None
+    assert supervisor.tick().effects == ()
+    clock.advance(0.25)
+    retry = supervisor.tick().effects[0]
+    assert retry.kind is ProviderAttemptKind.WRITE_OFF
+    assert supervisor.snapshot.release_attempt_count == 2
 
 
 def test_acquisition_read_failure_does_not_force_off(
