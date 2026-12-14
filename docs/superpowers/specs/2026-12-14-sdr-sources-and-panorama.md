@@ -159,6 +159,27 @@ device identity, failure reasons) is on branch
   identification decision (`descriptors.py` `requires_identification` /
   `user_marked`).
 
+## Quality requirements (owner, 2026-12-14)
+
+Three owner-set quality rules for the SDR path. They are requirements,
+not options; the slices below implement them and the test plan proves
+them.
+
+1. **Resolution follows the view.** Narrowing the view narrows the bin
+   width with it: decimate around the view centre and lengthen the FFT,
+   so a ±50 kHz view shows as many bins as the full span. Maximum
+   panorama quality at every span — implemented in the Item 4 FFT/bin
+   plan.
+2. **The > 2 MS/s limit is measured, not assumed.** On the bench host
+   itself, with a local client (no tunnel), at 2, 6 and 10 MS/s, find
+   where the chain breaks: SDR read, FFT, wire v2 frame size, WS send,
+   browser. The radio-scope ceiling (689 px / 20 fps) never applies to
+   an SDR source. Every run's numbers go into the PR receipts —
+   implemented in the Item 4 CPU guard and the bench test plan.
+3. **Centre offset is stated.** Panorama centre = tuned frequency −
+   span/4, and the tuned-frequency marker is shown at the VFO. Formula
+   and marker behaviour are stated in Item 3.
+
 ## Design
 
 Wire-format rule for everything below: **receivers tolerate unknown
@@ -323,6 +344,15 @@ panorama must never write the SDR centre itself.
   coverage" hint instead of tuning from stretched edge data (the hub
   already marks uncovered columns, `docs/api/scope.md:127-128`).
 
+**Centre offset and marker (owner rule 3).** The display geometry is
+stated, not implied: panorama centre = tuned frequency − span/4 (the
+controller's +1/4 VFO placement that dodges the LO spike). The
+tuned-frequency marker is drawn at the VFO — off-centre by span/4 — and
+stays pinned to the tuned frequency while the window recentres around
+it; if the VFO moves outside the granted window, the marker clamps to
+the nearest edge with the existing out-of-range signalling, it never
+disappears silently.
+
 **TX freeze respected.** Gestures route through the existing managed-TX
 gate (`SpectrumPanel.svelte:212-223`); during TX the panorama shows the TX
 overlay and accepts no tune — identical to the radio scope. The SDR
@@ -358,11 +388,21 @@ from sample rate: `fft_size = next_pow2(clamp(sample_rate_hz / 64, 4096,
 `fft_size` (complex FFT bins span the full complex rate), capped at
 65535; the hub's unchanged `min(request.width, native)` grant keeps a
 phone at its backing width and lets a desktop pull full resolution. The
-zoom-FFT path (narrow spans) is untouched; the crop path stops throwing
-bins away at the 689 resample. CPU guard: the zoom chains measured
+radio-scope ceiling never applies to an SDR source (owner rule 2). Bin
+width follows the view (owner rule 1): as the granted span narrows, the
+chain decimates around the view centre and lengthens the FFT, so a
+±50 kHz view is rendered with as many bins as the full span — the
+existing zoom-FFT path generalises into this rule instead of staying a
+special gate at `rate/8`; the crop path stops throwing bins away at the
+689 resample. CPU guard: the zoom chains measured
 1.5-1.8 ms/tick at 2.4 Msps (see `_ZOOM_GATE_FRAC` notes in
 `iq_scope.py`); the sizing constant must be validated on the Pi-class
-bench before merge.
+bench before merge. The usable limit above 2 MS/s is found by
+measurement, not assumed (owner rule 2): on the bench host itself, with
+a local client (no tunnel), at 2, 6 and 10 MS/s, each stage is
+instrumented — SDR read, FFT, wire v2 frame size, WS send, browser —
+until the breaking stage is found; every run's numbers go into the PR
+receipts.
 
 **Frame rate.** Source worker `fps` and `SourceCapabilities.max_fps`
 become a sizing input (default 30); the client's `maxFps` request and the
@@ -461,7 +501,12 @@ PR-5a/5b may run in parallel with PR-1..3.
   existing 1024 px/10 fps), still ≥ 80 % usable delivery
   (`docs/api/scope.md:161-168`); run against the simulator on the mini
   (Python 3.11/3.13 + Vitest per the MOR-5509 validation rule). CPU
-  sample of the new FFT sizes on the slowest supported host.
+  sample of the new FFT sizes on the slowest supported host. Measured
+  limit above 2 MS/s (owner rule 2): run at 2, 6 and 10 MS/s on the
+  bench host itself with a local client (no tunnel), instrumenting SDR
+  read, FFT, wire v2 frame size, WS send and browser render until the
+  breaking stage is found; the numbers of every run are pasted into the
+  PR receipts.
 - **Hardware validation.** SoftRock-class device, one USB-audio-IQ radio,
   and one Hermes Lite 2 are marked requiring human/hardware validation in
   their PRs (AGENTS.md rule); CI never implies it.
