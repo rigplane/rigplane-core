@@ -542,6 +542,63 @@ async def test_serial_radio_connect_disconnect_and_core_command_execution() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("site", ["disconnect", "connect", "soft_reconnect"])
+async def test_serial_pump_join_cancellation(
+    monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    link = _FakeSerialCivLink()
+    radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
+    session = radio._serial_session
+    if site != "connect":
+        await session.connect()
+        radio._ctrl_transport = session.control_transport
+        radio._civ_transport = session.civ_transport
+    radio._conn_state = RadioConnectionState.RECONNECTING
+    radio._civ_stream_ready = True
+    radio._civ_recovering = True
+    joining = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def pump() -> None:
+        try:
+            await blocked.wait()
+        except asyncio.CancelledError:
+            joining.set()
+            await blocked.wait()
+
+    radio._civ_rx_task = asyncio.create_task(pump())
+    await asyncio.sleep(0)
+    monkeypatch.setattr(radio, "_stop_civ_worker", AsyncMock())
+    monkeypatch.setattr(radio, "_stop_civ_data_watchdog", AsyncMock())
+    monkeypatch.setattr(radio, "_stop_serial_audio_driver", AsyncMock())
+    disconnect = AsyncMock(wraps=session.disconnect)
+    monkeypatch.setattr(session, "disconnect", disconnect)
+    task = asyncio.create_task(getattr(radio, site)())
+    try:
+        await await_until(joining.is_set, description="serial pump join")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert radio._civ_rx_task is None
+        if site == "disconnect":
+            disconnect.assert_awaited_once()
+            assert not session.connected
+            assert radio._civ_transport is None
+            assert radio._ctrl_transport is session.control_transport
+            assert radio._conn_state == RadioConnectionState.DISCONNECTED
+            assert not radio._civ_stream_ready
+            assert not radio._civ_recovering
+        else:
+            disconnect.assert_not_awaited()
+            assert session.connected
+    finally:
+        blocked.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await session.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_serial_radio_connect_failure_sets_disconnected_state() -> None:
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
@@ -554,6 +611,41 @@ async def test_serial_radio_connect_failure_sets_disconnected_state() -> None:
     assert radio.connected is False
     assert radio.control_connected is False
     assert radio.radio_ready is False
+
+
+@pytest.mark.asyncio
+async def test_serial_connect_arms_before_state_reads(tmp_path, monkeypatch) -> None:
+    """I7 regression guard: serial arming precedes state reads on main and branch."""
+    events: list[tuple[str, object | None]] = []
+    link = _FakeSerialCivLink(lifecycle_events=events)
+    radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "managed-tx.json")
+    install_managed_tx_composition(radio, composition)
+    transport_ready = composition.transport_ready
+
+    async def arm(transport: object) -> None:
+        events.append(("arm", transport))
+        await transport_ready(transport)
+
+    async def scope_ready() -> None:
+        await link.send(build_civ_frame(IC_7610_ADDR, CONTROLLER_ADDR, _CMD_FREQ_GET))
+
+    monkeypatch.setattr(composition, "transport_ready", arm)
+    monkeypatch.setattr(radio, "_scope_session_ready", scope_ready)
+    try:
+        await radio.connect()
+        arm_index = next(i for i, event in enumerate(events) if event[0] == "arm")
+        reads = [
+            i
+            for i, (kind, frame) in enumerate(events)
+            if kind == "send"
+            and isinstance(frame, bytes)
+            and frame[4:-1] != b"\x19\x00"
+        ]
+        assert reads and all(arm_index < index for index in reads)
+    finally:
+        await radio.disconnect()
+        await composition.shutdown(asyncio.Event())
 
 
 @pytest.mark.asyncio

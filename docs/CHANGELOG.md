@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.5] - 2026-12-13
+
+### Fixed
+
+- Pressing PTT right after a connect is no longer refused because the transmit arm had not finished: managed TX is now armed before the first state fetch on the production start-up path. (MOR-5647)
+- A superseded connect attempt can no longer mark the link alive after a newer one took over, and stopping the pump no longer swallows an outer cancellation. (MOR-5667)
+- Stopping CW when nothing is playing now succeeds on Icom and Yaesu radios instead of reporting an error. (MOR-5656)
+- Receive audio from a radio whose network stream runs slower than real time (seen on the Xiegu G7250 over LAN) is no longer read as jitter: on a recorded G7250 stream stale-frame drops fell from 1029 to 2 and underruns from 5170 to 0; IC-705 at full rate is unchanged. (MOR-5673)
+- On Windows, a program that holds the radio's audio device exclusively (for example WSJT-X) is now reported as "device in use", with the program's name when Windows provides it, instead of a generic receive-audio failure. (MOR-5678)
+
 ## [3.6.4] - 2026-12-12
 
 ### Added

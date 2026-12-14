@@ -229,6 +229,7 @@ from rigplane.runtime.meter_cal import interpolate_swr
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.command_map import CommandMap
 from rigplane.profiles import (
+    CwTextUnsupportedError,
     RadioProfile,
     admit_cw_text,
     admit_memory_write,
@@ -2068,6 +2069,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     self._audio_transport = None
 
             # Stop CI-V
+            pump_cancelled = False
             if self._civ_transport:
                 try:
                     await self._send_open_close(open_stream=False)
@@ -2077,7 +2079,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     )
                 await self._civ_runtime.stop_data_watchdog()
                 await self._civ_runtime.stop_worker()
-                await self._civ_runtime.stop_pump()
+                pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                    self._civ_runtime.stop_pump()
+                )
                 await self._civ_transport.disconnect()
                 self._civ_resume_seq = self._civ_transport.send_seq
                 self._civ_transport = None
@@ -2094,6 +2098,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
+            if pump_cancelled:
+                raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:
         """Unconditionally tear down CI-V transport regardless of state.
@@ -2104,7 +2110,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         logger.info("force_cleanup_civ: tearing down CI-V unconditionally")
         await self._civ_runtime.stop_data_watchdog()
         await self._civ_runtime.stop_worker()
-        await self._civ_runtime.stop_pump()
+        pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+            self._civ_runtime.stop_pump()
+        )
         if self._civ_transport is not None:
             try:
                 await self._civ_transport.disconnect()
@@ -2125,6 +2133,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         )
         self._civ_stream_ready = False
         self._civ_recovering = ctrl_alive
+        if pump_cancelled:
+            raise asyncio.CancelledError
 
     async def soft_reconnect(self) -> None:
         """Reconnect CI-V transport using the existing control session.
@@ -2327,6 +2337,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if self._connection_identity != previous_identity:
             self._civ_runtime._notify_change("connection_facts_changed", {})
 
+    def _managed_tx_release_owed(self) -> bool:
+        composition = self._managed_tx_composition
+        return composition is not None and composition.release_required
+
     async def _complete_connect(self) -> None:
         """Everything a connected link owes, for a fresh and a full reconnect.
 
@@ -2334,13 +2348,20 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         connect, owner connect, the resident reconnect loop), so a full
         reconnect behaves exactly like a fresh connect.
         """
-        if self._connect_tail_pending:
-            return  # the radio is not answering yet; its first answer runs this
+        owns_tail = not self._connect_tail_pending
         epoch = self._civ_epoch
+        composition_installed = self._managed_tx_composition is not None
+        if composition_installed and (owns_tail or self._managed_tx_release_owed()):
+            await self._arm_managed_tx()
+            if self._civ_epoch != epoch:
+                return
+        if not owns_tail:
+            return
         await self._fetch_initial_state()
         if self._civ_epoch != epoch:
             return
-        await self._arm_managed_tx()
+        if not composition_installed:
+            await self._arm_managed_tx()
         await self._scope_session_ready()
         # The web layer discards its VFO identity when the connection drops
         # and only the reconnect callback re-selects it (the soft path runs
@@ -6319,10 +6340,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def stop_cw_text(self) -> None:
         """Stop CW sending."""
         self._check_connected()
+        if not self.profile.supports_command("stop_cw"):
+            raise CwTextUnsupportedError(
+                f"{self.profile.model} does not support stopping CW text"
+            )
         civ = self._commands.stop_cw(to_addr=self._radio_addr)
         resp = await self._send_civ_raw(civ, priority=Priority.IMMEDIATE)
         if resp is not None and parse_ack_nak(resp) is False:
-            raise CommandError("Radio rejected CW stop")
+            logger.debug("CW stop received NG: nothing to stop")
 
     async def power_control(self, on: bool) -> None:
         """Power the radio on or off.
