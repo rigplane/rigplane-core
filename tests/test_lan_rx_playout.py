@@ -3,10 +3,17 @@
 import asyncio
 import struct
 from collections import defaultdict
+from unittest import mock
 
 import pytest
 
-from rigplane.audio import AudioPacket, AudioState, AudioStream, build_audio_packet
+from rigplane.audio import (
+    AudioPacket,
+    AudioState,
+    AudioStream,
+    build_audio_packet,
+    lan_stream,
+)
 from rigplane.audio.bus import AudioBus
 from rigplane.audio.lan_stream import _RX_MIN_DELAY, _RxPlayoutBuffer
 from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
@@ -378,7 +385,16 @@ async def _playout_cap_preroll(fake: LanAudioFake, *, stereo: bool = False) -> N
     fake.output.clear()
 
 
+# MOR-5687: a slow source is recognised as paced and leaves the cap. The MOR-5193 scenarios below need the
+# delay to sit at the cap while blocks arrive late, which can still happen for a slow source the detector does
+# not recognise (very noisy arrivals), so they run with recognition switched off. Assertions are unchanged.
+_slow_source_unrecognised = mock.patch.multiple(
+    lan_stream, _RX_CADENCE_MIN_RISE=float("inf"), _RX_CADENCE_MIN_SLOPE=float("inf")
+)
+
+
 @virtual_clock(start=_CAP_PREROLL_START)
+@_slow_source_unrecognised
 async def test_slow_stream_keeps_delivering_at_the_delay_cap(
     clock: VirtualClock,
 ) -> None:
@@ -423,6 +439,43 @@ async def test_slow_stream_keeps_delivering_at_the_delay_cap(
         await fake.stream.stop_rx()
 
 
+@virtual_clock(start=_CAP_PREROLL_START)
+async def test_slow_stream_at_a_prior_cap_is_recognised_and_leaves_the_cap(
+    clock: VirtualClock,
+) -> None:
+    """MOR-5687: the G7250-shaped slow stream of the MOR-5193 regression after a cap pre-roll.
+
+    The same scenario as ``test_slow_stream_keeps_delivering_at_the_delay_cap`` with
+    recognition left on: the source is recognised as paced, the delay leaves the cap
+    for the floor, delivery stays in order and underruns stay bounded.
+    """
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT)
+    await fake.stream.start_rx(fake.record)
+    blocks = 364  # 8 s at the capture's mean cadence of 22 ms per pair
+    try:
+        await _playout_cap_preroll(fake)
+        for block in range(blocks):
+            await clock.elapse(max(0.0, block * 0.022 - clock.now))
+            if block == 103:  # the radio resends #200 three pairs later
+                fake.send_unflagged(200, 1364)
+            for index, size in ((2 * block, 1364), (2 * block + 1, 556)):
+                if index != 200:  # lost on the way
+                    fake.send_unflagged(index, size)
+        await clock.elapse(blocks * 0.022 + 0.7 - clock.now)
+        delivered = [
+            media_index(packet) for _, packet in fake.output if not packet.concealed
+        ]
+        assert delivered == [index for index in range(2 * blocks) if index != 200]
+        stats = fake.stream.get_audio_stats()
+        assert stats["playout_delay_ms"] == pytest.approx(120)
+        assert stats["playout_target_ms"] == pytest.approx(120)
+        assert 1 < stats["underrun_count"] <= 60
+        assert stats["stale_packets_dropped"] == 1  # the late resend of #200
+    finally:
+        await fake.stream.stop_rx()
+
+
 @virtual_clock
 async def test_slow_stream_without_prior_excursion_stays_near_the_delay_floor(
     clock: VirtualClock,
@@ -455,6 +508,7 @@ async def test_slow_stream_without_prior_excursion_stays_near_the_delay_floor(
 
 
 @virtual_clock(start=_CAP_PREROLL_START)
+@_slow_source_unrecognised
 async def test_loss_burst_at_the_delay_cap_does_not_wedge_rx(
     clock: VirtualClock,
 ) -> None:
@@ -596,6 +650,7 @@ async def test_parked_playout_reanchors_after_loss_beyond_receive_window(
 
 @pytest.mark.parametrize("held_pairs", [0, 52])
 @virtual_clock(start=_CAP_PREROLL_START)
+@_slow_source_unrecognised
 async def test_playout_recovers_after_concealment_budget_is_exhausted(
     clock: VirtualClock, held_pairs: int
 ) -> None:
