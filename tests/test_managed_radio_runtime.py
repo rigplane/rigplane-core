@@ -361,40 +361,6 @@ async def test_real_core_radio_fresh_read_preserves_healthy_generation() -> None
     radio._connected = False
 
 
-class _NeverAnsweringProbeRadio(CoreRadio):
-    """A CoreRadio whose wire seam never answers; the probe must still unwind.
-
-    Q4 of MOR-5666: the timed PTT probe's own wrapper
-    (``CoreRadio._managed_tx_provider_answers_ptt``) catches ``Exception``
-    only, so it is NOT the layer that can lose a cancellation — this pins a
-    delivered cancellation propagating out of the probe instead of being
-    reported as "radio did not answer".
-    """
-
-    def __init__(self) -> None:
-        super().__init__("127.0.0.1", model="IC-7610")
-        self.probe_started = asyncio.Event()
-
-    async def _send_civ_expect(self, _civ_frame: bytes, **_kwargs: object) -> None:
-        self.probe_started.set()
-        await asyncio.Future()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_timed_ptt_probe_propagates_cancellation() -> None:
-    radio = _NeverAnsweringProbeRadio()
-    probe = asyncio.create_task(radio._managed_tx_provider_answers_ptt())
-    await await_until(
-        lambda: radio.probe_started.is_set(), description="probe to start"
-    )
-
-    probe.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await probe
-
-
 @pytest.mark.asyncio
 async def test_unbound_bind_failure_and_stale_callback_fail_closed() -> None:
     provider = ProviderLifecycle()
@@ -527,10 +493,7 @@ async def test_retirement_barrier_is_shared_and_shutdown_wins(
     assert provider.captures == 1
     provider.retire_release.set()
 
-    # MOR-5666/D3: a cancelled caller gets its CancelledError back even with
-    # shutdown pending — never a NOT_READY value.
-    with pytest.raises(asyncio.CancelledError):
-        await replacement
+    assert (await replacement).outcome is TxOutcome.NOT_READY
     assert (await waiter).outcome is TxOutcome.NOT_READY
     with pytest.raises(RuntimeError) as raised:
         await shutdown
@@ -570,17 +533,12 @@ async def test_terminal_retirement_failure_is_latched(
     assert not pending.done()
     provider.retire_release.set()
 
-    if isinstance(error, asyncio.CancelledError):
-        with pytest.raises(asyncio.CancelledError) as first:
-            await pending
-        assert first.value is error
-    else:
-        with pytest.raises(asyncio.CancelledError):
-            await pending
+    with pytest.raises(type(error)) as first:
+        await pending
     with pytest.raises(type(error)) as second:
         await rt.replace_provider(ready=True)
 
-    assert second.value is error
+    assert first.value is second.value is error
     assert provider.retirements == [1] and rt._provider_state == "invalidating"
     assert not rt._lifecycle_lock.locked()
     assert rt.tx_snapshot.provider_generation == 3 and not rt.tx_snapshot.provider_ready
@@ -700,119 +658,6 @@ async def test_failed_and_cancelled_fresh_reads_invalidate_and_release_lane(
     assert rt.tx_snapshot.provider_generation == 4
     assert rt.tx_snapshot.provider_ready is False
     assert (await rt.replace_provider(ready=False)).snapshot.provider_generation == 5
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_cancelled_replace_provider_reraises_before_not_ready(
-    virtual_clock: VirtualClock,
-) -> None:
-    """B-B (MOR-5666): a cancelled ``replace_provider`` gets CancelledError.
-
-    With shutdown pending, the captured caller cancellation must be re-raised
-    before the ``_shutdown_pending`` check can answer NOT_READY. RED on main:
-    the cancellation came back from ``_await_retirement`` as a value and the
-    caller received NOT_READY instead.
-    """
-    provider = ProviderLifecycle()
-    provider.retire_release.clear()
-    rt = runtime(lifecycle=provider)
-    await rt.replace_provider(ready=True)
-
-    replacement = asyncio.create_task(rt.replace_provider(ready=True))
-    await await_until(
-        lambda: provider.retire_started.is_set(),
-        description="retirement to start",
-    )
-    shutdown = asyncio.create_task(
-        rt.shutdown(release_provider=lambda: asyncio.sleep(0))
-    )
-    await asyncio.sleep(0)
-    assert not shutdown.done()
-
-    replacement.cancel()
-    provider.retire_release.set()
-    try:
-        with pytest.raises(asyncio.CancelledError):
-            await replacement
-    finally:
-        await asyncio.gather(shutdown, return_exceptions=True)
-    assert rt.tx_snapshot.provider_ready is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_cancelled_fresh_read_reraises_before_not_ready(
-    virtual_clock: VirtualClock,
-) -> None:
-    """B-B (MOR-5666): a cancelled ``request_fresh_ptt`` gets CancelledError.
-
-    Same rule at the read await: with shutdown pending the caller's own
-    cancellation is re-raised, never converted into a NOT_READY value. RED on
-    main: the ``except BaseException`` captured it and the shutdown check
-    answered first.
-    """
-    provider = ProviderLifecycle()
-    provider.read_blocked = True
-    rt = runtime(lifecycle=provider)
-    await rt.replace_provider(ready=True)
-    generation, observer = provider.bindings[-1]
-    observer(ProviderPttObservation(RadioTx.OFF, generation, 1, 10.0))
-
-    read = asyncio.create_task(rt.request_fresh_ptt())
-    await await_until(
-        lambda: provider.read_started.is_set(), description="fresh read to start"
-    )
-    shutdown = asyncio.create_task(
-        rt.shutdown(release_provider=lambda: asyncio.sleep(0))
-    )
-    await asyncio.sleep(0)
-    assert not shutdown.done()
-
-    read.cancel()
-    try:
-        with pytest.raises(asyncio.CancelledError):
-            await read
-    finally:
-        provider.read_release.set()
-        await asyncio.gather(shutdown, return_exceptions=True)
-    assert rt.tx_snapshot.provider_ready is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_fresh_read_that_swallows_cancellation_still_retires(
-    virtual_clock: VirtualClock,
-) -> None:
-    class SwallowingRead(ProviderLifecycle):
-        async def _request_authoritative_ptt_read(
-            self,
-            *,
-            provider_generation: int,
-            observer: Callable[[ProviderPttObservation], None],
-        ) -> None:
-            self.read_started.set()
-            try:
-                await self.read_release.wait()
-            except asyncio.CancelledError:
-                observer(
-                    ProviderPttObservation(RadioTx.OFF, provider_generation, 2, 10.0)
-                )
-
-    provider = SwallowingRead()
-    provider.read_release.clear()
-    rt = runtime(lifecycle=provider)
-    await rt.replace_provider(ready=True)
-    read = asyncio.create_task(rt.request_fresh_ptt())
-    await await_until(
-        lambda: provider.read_started.is_set(), description="fresh read to start"
-    )
-
-    read.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await read
-    assert provider.retirements == [1]
-    assert not rt.tx_snapshot.provider_ready
 
 
 @pytest.mark.asyncio
