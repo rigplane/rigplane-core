@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 if TYPE_CHECKING:
     from rigplane.profiles.probe_checks import ProbeCheck
 
-from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.core.capabilities import (
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
     CAP_FILTER_WIDTH_READBACK,
@@ -42,13 +41,14 @@ from rigplane.core.state_acquisition_policy import (
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import (
+    ScopeFixedEdgeRange,
     MEMORY_WRITE_CLEAR_FORMS,
     MemoryWriteField,
     MemoryWriteLayout,
-    ScopeFixedEdgeRange,
     ToneSquelchType,
 )
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
+from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.profiles.control_domain import (
     _on_control_lattice,
     _public_decimal,
