@@ -96,9 +96,7 @@ class TestPacesLikeSerial:
 class TestTransportCapabilityGapsLoader:
     def test_g7250_declares_serial_scope_gap(self):
         profile = get_radio_profile(G7250)
-        assert profile.transport_capability_gaps == TransportCapabilityGaps(
-            serial=frozenset({"scope"})
-        )
+        assert profile.transport_capability_gaps.serial == frozenset({"scope"})
 
     def test_g7250_scope_survives_lan_drops_serial(self):
         profile = get_radio_profile(G7250)

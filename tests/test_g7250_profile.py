@@ -416,6 +416,7 @@ def test_agc_has_no_mid_or_auto_and_preamp_has_two_stages() -> None:
     """
     config = _config()
     assert config.agc_modes == (0, 1, 3)
+    assert config.agc_readback_modes == (0, 1, 2, 3)
     assert config.agc_labels == {"0": "OFF", "1": "FAST", "3": "SLOW"}
     assert config.pre_values == (0, 1, 2)
 

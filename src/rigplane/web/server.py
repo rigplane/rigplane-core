@@ -5207,6 +5207,11 @@ class WebServer:
             },
         }
         if profile is not None:
+            unapplied_writes = profile.transport_capability_gaps.unapplied_writes_for_transport(
+                control_transport_of(self._radio)
+            )
+            if unapplied_writes:
+                payload["unappliedWrites"] = dict(unapplied_writes)
             freq_ranges = [
                 {
                     "start": r.start,

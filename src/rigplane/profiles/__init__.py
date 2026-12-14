@@ -478,6 +478,8 @@ class TransportCapabilityGaps:
     lan: frozenset[str] = frozenset()
     serial: frozenset[str] = frozenset()
     remote: frozenset[str] = frozenset()
+    # Command names are write operations; the matching reads remain available.
+    not_applied: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def for_transport(self, transport: RadioTransport) -> frozenset[str]:
         """The gap set applying to *transport* (empty for UNKNOWN)."""
@@ -488,6 +490,12 @@ class TransportCapabilityGaps:
         if transport is RadioTransport.REMOTE:
             return self.remote
         return frozenset()
+
+    def unapplied_writes_for_transport(
+        self, transport: RadioTransport
+    ) -> Mapping[str, str]:
+        """Write commands known not to apply, with reasons for this link."""
+        return self.not_applied.get(transport.value, {})
 
 
 @dataclass(frozen=True)
