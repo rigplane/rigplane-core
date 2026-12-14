@@ -20,14 +20,14 @@ command dispatch and scope data delivery.
 from __future__ import annotations
 
 import asyncio
+import binascii
 import copy
 import ctypes
 import ctypes.util
 import functools
 import gzip as _gzip
-import ipaddress
-import binascii
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -55,6 +55,11 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TextIO, ca
 from .. import __version__
 from .._bounded_queue import BoundedQueue
 from ..audio.route import resolve_audio_route
+from ..audio.scope_source import AudioFftSource
+from ..audio.session import AudioSession, AudioSessionEvent
+from ..audio.usb_driver import bounded_portaudio_pool
+from ..audio_analyzer import AudioAnalyzer
+from ..capabilities import CAP_AUDIO
 from ..commands._frame import build_civ_frame
 from ..core.acquisition_scheduler import (
     AcquisitionScheduler,
@@ -63,17 +68,16 @@ from ..core.acquisition_scheduler import (
     StateFreshnessService,
     civ_transport_budget_hz,
 )
-from ..core.state_diagnostics import StateDiagnosticsRecorder
+from ..core.command_dispatch import (
+    CommandUnsupportedError,
+    command_descriptor,
+    prepare_command_intent,
+)
 from ..core.command_service import (
     COMMAND_OUTCOME_INVALIDATED,
     CommandExecutionResult,
     CommandService,
     command_intent_from_request,
-)
-from ..core.command_dispatch import (
-    CommandUnsupportedError,
-    command_descriptor,
-    prepare_command_intent,
 )
 from ..core.exceptions import (
     CommandError,
@@ -81,7 +85,15 @@ from ..core.exceptions import (
     ReceiverNotSelectedError,
 )
 from ..core.exceptions import ConnectionError as RadioConnectionError
-from ..profiles import MemoryWriteUnverifiedError, RadioProfile
+from ..core.host_guard import (  # noqa: TID251
+    MISDIRECTED_BODY,
+    ORIGIN_FORBIDDEN_BODY,
+    host_header_allowed,
+    same_origin_allowed,
+    validate_trusted_origins,
+)
+from ..core.radio_transport import control_transport_of
+from ..core.state_diagnostics import StateDiagnosticsRecorder
 from ..core.state_pipeline_contracts import (
     CommandIntent,
     CommandLifecycleEvent,
@@ -90,8 +102,6 @@ from ..core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
-from ..core.radio_transport import control_transport_of
-from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
@@ -99,6 +109,21 @@ from ..core.tx_observation import (
     TxMeterLog,
     project_observed_ptt,
 )
+from ..diagnostics.redaction import redact_credentials, redact_tokens
+from ..env_config import (
+    get_audio_rx_jitter_ceiling_ms,
+    get_audio_rx_jitter_floor_ms,
+)
+from ..exceptions import TimeoutError as RigplaneTimeoutError
+from ..profiles import MemoryWriteUnverifiedError, RadioProfile
+from ..radio_protocol import (
+    CivTransactionCapable,
+    ProviderOwnedStateCapable,
+    RadioIdentity,
+    StateStoreCapable,
+    radio_audio_ready,
+)
+from ..radio_state import RadioState
 from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime._state_queries import acquisition_profile_for_transport
 from ..runtime.controller_authority import (
@@ -113,6 +138,8 @@ from ..runtime.managed_tx_state import (
     ManagedTxRefusalReason,
     submission_refusal_reason,
 )
+from ..runtime.radio_scope_source import RadioScopeSource
+from ..runtime.scope_session import ScopeSession, ScopeSessionProvider
 from ..runtime.tx_gate import tx_gate_open
 from ..runtime.tx_interlock import (
     RfState,
@@ -123,6 +150,8 @@ from ..runtime.tx_interlock import (
     resolve_rf_state,
     send_civ_frame,
 )
+from ..scope.hub import ScopeHub
+from ..scope.models import ScopeTarget, SourceKind
 from ..sdr import (
     IqScopeSink,
     IqSource,
@@ -133,28 +162,14 @@ from ..sdr import (
 )
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
-from ..scope.hub import ScopeHub
-from ..scope.models import ScopeTarget, SourceKind
-from ..runtime.radio_scope_source import RadioScopeSource
-from .scope_sources import WebScopePcmTap  # noqa: TID251
-from ..runtime.scope_session import ScopeSession, ScopeSessionProvider
-from ..audio.scope_source import AudioFftSource
-from ..radio_state import RadioState
-from ..capabilities import CAP_AUDIO
-from ..exceptions import TimeoutError as RigplaneTimeoutError
-from ..audio.session import AudioSession, AudioSessionEvent
-from ..audio.usb_driver import bounded_portaudio_pool
-from ..audio_analyzer import AudioAnalyzer
-from ..env_config import (
-    get_audio_rx_jitter_ceiling_ms,
-    get_audio_rx_jitter_floor_ms,
-)
+from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
 from ._delta_encoder import (  # noqa: TID251
     DeltaEncoder,
     StateUpdateFrame,
     copy_state_tree,
     top_level_delta,
 )
+from .api_channel import ApiChannelHandler  # noqa: TID251
 from .api_contract import (  # noqa: TID251
     SCOPE_SUMMARY_PATH,
     WEB_API_CONTRACT_VERSION,
@@ -164,12 +179,6 @@ from .api_contract import (  # noqa: TID251
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
 )
-from .handlers.scope_summary import (  # noqa: TID251
-    ScopeSummaryQuery,
-    collect_scope_summary,
-    scope_summary_or_disconnect,
-)
-from .api_channel import ApiChannelHandler  # noqa: TID251
 from .channel_attach import (  # noqa: TID251
     ATTACH_ACK_KINDS,
     RIGCTL_VERSIONS,
@@ -193,34 +202,24 @@ from .handlers.audio import (  # noqa: TID251
 )
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
-from ..core.host_guard import (  # noqa: TID251
-    MISDIRECTED_BODY,
-    ORIGIN_FORBIDDEN_BODY,
-    host_header_allowed,
-    same_origin_allowed,
-    validate_trusted_origins,
+from .handlers.scope_summary import (  # noqa: TID251
+    ScopeSummaryQuery,
+    collect_scope_summary,
+    scope_summary_or_disconnect,
 )
 from .managed_tx_view import build_managed_tx_view  # noqa: TID251
-from .transport.webrtc import webrtc_available  # noqa: TID251
-from .transport.webrtc_contract import (  # noqa: TID251
-    WebRtcClose,
-    WebRtcCloseResult,
-    WebRtcIceCandidate,
-    WebRtcOffer,
-    WebRtcRequestError,
-    WebRtcTransportStatus,
-)
+from .monitor_mute import MonitorMuteState  # noqa: TID251
+from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
 from .radio_poller import (  # noqa: TID251
     CommandQueue,
     CommandQueueEntry,
     RadioPoller,
 )
-from .monitor_mute import MonitorMuteState  # noqa: TID251
 from .runtime_helpers import (  # noqa: TID251
     VFO_CAPABILITY_TAGS,
+    _conn_state_value,
     build_public_state_payload_from_snapshot,
     classify_radio_health,
-    _conn_state_value,
     connection_liveness_payload,
     connection_reply_stamp,
     primary_receiver_snapshot_ids,
@@ -232,16 +231,17 @@ from .runtime_helpers import (  # noqa: TID251
     snapshot_field_status_inputs,
     store_has_radio_observation,
 )
-from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
-from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
-from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
-from ..radio_protocol import (
-    CivTransactionCapable,
-    ProviderOwnedStateCapable,
-    RadioIdentity,
-    StateStoreCapable,
-    radio_audio_ready,
+from .scope_sources import WebScopePcmTap  # noqa: TID251
+from .transport.webrtc import webrtc_available  # noqa: TID251
+from .transport.webrtc_contract import (  # noqa: TID251
+    WebRtcClose,
+    WebRtcCloseResult,
+    WebRtcIceCandidate,
+    WebRtcOffer,
+    WebRtcRequestError,
+    WebRtcTransportStatus,
 )
+from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 
 if TYPE_CHECKING:
     from rigplane.audio.bridge import AudioBridge
@@ -5207,8 +5207,10 @@ class WebServer:
             },
         }
         if profile is not None:
-            unapplied_writes = profile.transport_capability_gaps.unapplied_writes_for_transport(
-                control_transport_of(self._radio)
+            unapplied_writes = (
+                profile.transport_capability_gaps.unapplied_writes_for_transport(
+                    control_transport_of(self._radio)
+                )
             )
             if unapplied_writes:
                 payload["unappliedWrites"] = dict(unapplied_writes)
@@ -7672,10 +7674,10 @@ class WebServer:
     def _webrtc_session_manager(self) -> "WebRtcSessionManager":
         """Return the lazily-built WebRTC session manager for this server."""
         if self._webrtc_sessions is None:
-            from .transport.webrtc_session import WebRtcSessionManager  # noqa: TID251
             from .transport.ice_gathering import (  # noqa: TID251
                 IceGatheringPolicy,
             )
+            from .transport.webrtc_session import WebRtcSessionManager  # noqa: TID251
 
             raw_model = (
                 getattr(self._radio, "model", None) if self._radio is not None else None
@@ -7943,7 +7945,6 @@ class WebServer:
         reader: asyncio.StreamReader | None,
     ) -> None:
         """POST /api/v1/diagnose/send — upload a previewed bundle."""
-        from .handlers.diagnostics import _ClientError  # noqa: TID251
         from rigplane.diagnostics import (
             BundleTooLarge,
             DiagnosticUploadError,
@@ -7953,6 +7954,8 @@ class WebServer:
             RateLimited,
             UploadFailed,
         )
+
+        from .handlers.diagnostics import _ClientError  # noqa: TID251
 
         csrf = (headers or {}).get("x-diagnostic-csrf", "")
 

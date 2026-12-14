@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 if TYPE_CHECKING:
     from rigplane.profiles.probe_checks import ProbeCheck
 
+from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.core.capabilities import (
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
     CAP_FILTER_WIDTH_READBACK,
@@ -41,14 +42,13 @@ from rigplane.core.state_acquisition_policy import (
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import (
-    ScopeFixedEdgeRange,
     MEMORY_WRITE_CLEAR_FORMS,
     MemoryWriteField,
     MemoryWriteLayout,
+    ScopeFixedEdgeRange,
     ToneSquelchType,
 )
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
-from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.profiles.control_domain import (
     _on_control_lattice,
     _public_decimal,
@@ -74,13 +74,15 @@ from rigplane.commands.command_spec import (
     CommandSpec,
 )
 from rigplane.profiles import (
-    selector_one_is_sub,
+    SELECTED_VFO_READ_FALLBACK_PAIRS,
+    VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     BandInfo,
-    CwTextSpec,
     ControlDomainSpec,
     ControlLookupPoint,
-    EncodedControlChoice,
     ControlSpec,
+    CwTextSpec,
+    EncodedControlChoice,
+    FilterWidthEncodingByTransport,
     FilterWidthRule,
     FilterWidthSegment,
     FreqRangeInfo,
@@ -90,20 +92,18 @@ from rigplane.profiles import (
     MemoryProfile,
     MeterCalibrationPoint,
     ModeEntry,
-    FilterWidthEncodingByTransport,
     PowerOnByCommand,
     PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
-    SELECTED_VFO_READ_FALLBACK_PAIRS,
     SelectedVfoReadFallback,
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
-    VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     VfoReadback,
     VfoReadbackByTransport,
+    selector_one_is_sub,
 )
 
 logger = logging.getLogger(__name__)
@@ -3426,7 +3426,9 @@ _TRANSPORT_GAP_KEYS = frozenset({"lan", "serial", "remote"})
 
 
 def _parse_transport_capability_gaps(
-    filename: str, capabilities_table: dict[str, Any], features: list[str],
+    filename: str,
+    capabilities_table: dict[str, Any],
+    features: list[str],
     commands: dict[str, CommandSpec],
 ) -> TransportCapabilityGaps:
     """Parse ``[capabilities.transport_gaps]`` (MOR-4437).
@@ -3451,19 +3453,27 @@ def _parse_transport_capability_gaps(
     for transport_key, caps in raw.items():
         if transport_key == "not_applied":
             if not isinstance(caps, dict):
-                raise RigLoadError(f"{filename}: transport_gaps.not_applied must be a table")
+                raise RigLoadError(
+                    f"{filename}: transport_gaps.not_applied must be a table"
+                )
             for transport, entries in caps.items():
-                if transport not in _TRANSPORT_GAP_KEYS or not isinstance(entries, dict):
+                if transport not in _TRANSPORT_GAP_KEYS or not isinstance(
+                    entries, dict
+                ):
                     raise RigLoadError(
                         f"{filename}: transport_gaps.not_applied transport {transport!r} "
                         "must be lan, serial or remote and contain a table"
                     )
                 unapplied[transport] = {}
                 for command, reason in entries.items():
-                    if (not command.startswith("set_") or command not in commands
-                            or isinstance(commands[command], AbsentCommandSpec)):
+                    if (
+                        not command.startswith("set_")
+                        or command not in commands
+                        or isinstance(commands[command], AbsentCommandSpec)
+                    ):
                         raise RigLoadError(
-                            f"{filename}: transport_gaps.not_applied unknown write command {command!r}"
+                            f"{filename}: transport_gaps.not_applied unknown write "
+                            f"command {command!r}"
                         )
                     if not isinstance(reason, str) or not reason.strip():
                         raise RigLoadError(
