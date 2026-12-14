@@ -698,6 +698,7 @@ class _RigctldCommandExecutor:
                         selected=True,
                         data=data,
                         filter_width=filter_width,
+                        before_set=validate_controller,
                     )
                 except CommandRejectedError:
                     raise

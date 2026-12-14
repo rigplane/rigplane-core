@@ -99,7 +99,11 @@ def _relative_vfo_routing_available(
     """
     if cmd_map is None or not all(cmd_map.has(key) for key in required):
         return False
-    if selected_mode and profile.set_mode_via_selected:
+    if (
+        selected_mode
+        and profile.set_mode_via_selected
+        and _vfo_readback_for_transport(profile, transport) != "absolute"
+    ):
         return True
     if split_tx_routes_unselected_selector(profile):
         return True

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from unittest import mock
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 
@@ -857,7 +857,7 @@ async def test_get_mode_uses_pending_mode_without_packet_label(
     assert written.ok
     if model == "X6200":
         mock_radio.write_relative_vfo_mode.assert_awaited_once_with(
-            Mode.USB.value, selected=True, data=False, filter_width=None
+            Mode.USB.value, selected=True, data=False, filter_width=None, before_set=ANY
         )
     else:
         mock_radio.set_mode.assert_awaited_once_with("USB", filter_width=None)
@@ -884,7 +884,7 @@ async def test_packet_mode_uses_profile_data_route(
     assert result.ok
     if model == "X6200":
         mock_radio.write_relative_vfo_mode.assert_awaited_once_with(
-            Mode.USB.value, selected=True, data=True, filter_width=2
+            Mode.USB.value, selected=True, data=True, filter_width=2, before_set=ANY
         )
         mock_radio.set_data_mode.assert_not_awaited()
         assert (await handler.execute(get_cmd("get_mode"))).values == ["PKTUSB", "2400"]

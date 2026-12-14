@@ -826,8 +826,11 @@ async def test_split_reverse_mode_round_trip_keeps_selected_mode(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("command", [b"X USB\n", b"X USB 0\n"])
+@pytest.mark.parametrize(
+    ("model", "command"),
+    [(model, command) for model in MODELS for command in (b"X USB\n", b"X USB 0\n")]
+    + [("X6200", b"M PKTUSB 0\n")],
+)
 async def test_split_mode_authority_change_during_preservation_never_sets(
     model, command, virtual_clock: VirtualClock
 ):
@@ -865,6 +868,39 @@ async def test_split_mode_authority_change_during_preservation_never_sets(
             if not reply.done():
                 reply.cancel()
             await asyncio.gather(reply, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "backend_id", "available"),
+    [
+        ("G7250", "rigplane", False),
+        ("G7250", "icom_serial", True),
+        ("X6200", "icom_serial", True),
+    ],
+)
+async def test_selected_relative_mode_obeys_transport_with_vfo_b_selected(
+    monkeypatch, model, backend_id, available
+):
+    async with _peer(model, selected="B") as (radio, peer, _server, _reader, _writer):
+        monkeypatch.setattr(type(radio), "backend_id", property(lambda self: backend_id))
+        before = dict(peer.slots)
+        if not available:
+            with pytest.raises(CommandError, match="unavailable"):
+                await radio.read_relative_vfo(selected=True)
+            with pytest.raises(CommandError, match="unavailable"):
+                await radio.write_relative_vfo_mode(Mode.USB, selected=True)
+            assert not peer.requests
+            assert peer.slots == before
+        else:
+            observed = await radio.read_relative_vfo(selected=True)
+            assert observed.freq_hz == before["B"][0]
+            await radio.write_relative_vfo_mode(
+                Mode.USB, selected=True, data=True, filter_width=2
+            )
+            assert peer.slots["B"] == (before["B"][0], Mode.USB, 2, 1)
+            assert peer.slots["A"] == before["A"]
+        assert peer.selected == "B"
 
 
 @pytest.mark.asyncio
