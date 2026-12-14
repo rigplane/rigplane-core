@@ -576,6 +576,7 @@ class SdrStatusPublic(_Strict):
     lastError: str | None = None
     sourceKind: str | None = None
     reasonCode: IqFailureReason | None = None
+    failureDetail: str | None = None
     message: str | None = None
     externalCenterHz: int | None = None
     externalMode: str | None = None

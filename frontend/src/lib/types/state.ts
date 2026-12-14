@@ -419,6 +419,7 @@ export interface SdrStatusPublic {
         | "unknown"
       )
     | null;
+  failureDetail?: string | null;
   message?: string | null;
   externalCenterHz?: number | null;
   externalMode?: string | null;

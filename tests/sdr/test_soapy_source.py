@@ -193,9 +193,7 @@ class _FakeSoapyHarness:
         if self.enumerated is None:
             return [_FakeKwargs(args)]
         return [
-            _FakeKwargs(row)
-            for row in self.enumerated
-            if args.items() <= row.items()
+            _FakeKwargs(row) for row in self.enumerated if args.items() <= row.items()
         ]
 
     def fake_sleep(self, seconds: float) -> None:
@@ -291,9 +289,7 @@ def test_facts_are_independent_without_opening_device(
 
 
 def test_strict_binding_discovery_and_open(soapy: _FakeSoapyHarness) -> None:
-    soapy.enumerated = [
-        {"driver": "remote", "remote": "127.0.0.1", "serial": "42"}
-    ]
+    soapy.enumerated = [{"driver": "remote", "remote": "127.0.0.1", "serial": "42"}]
     with pytest.raises(TypeError, match="KwargsToString"):
         _kwargs_to_string({"driver": "remote"})
     result = _inspect_soapy("driver=remote,remote=127.0.0.1")

@@ -678,7 +678,9 @@ class SoapyIqSource:
         self._pinned_args = selected
         if selected.get("serial"):
             self._resolved_spec = SoapySourceSpec(
-                replace(self._config, device_args=_soapy_kwargs_to_string(sdr, selected))
+                replace(
+                    self._config, device_args=_soapy_kwargs_to_string(sdr, selected)
+                )
             )
         return session
 
