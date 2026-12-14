@@ -27,6 +27,21 @@ RefusalReason = Literal[
     "endpoint_names",
 ]
 
+_ALL_HOSTAPI_REFUSAL_REASONS: frozenset[RefusalReason] = frozenset(
+    {
+        "no_codec",
+        "unavailable",
+        "serial_not_found",
+        "topology_incomplete",
+        "containment_unproven",
+    }
+)
+
+
+def _list_all_hostapis(snapshot: UsbSnapshot, reason: RefusalReason) -> bool:
+    return snapshot.os != "windows" and reason in _ALL_HOSTAPI_REFUSAL_REASONS
+
+
 # Safe to publish alongside RefusalReason. The private evidence can include
 # device instance IDs and raw reader errors.
 PairingCheckFailure = Literal[
@@ -263,8 +278,10 @@ def _candidates(
     nodes: dict[str, UsbNode],
     prefer: str | None = None,
     include_unmatched: bool = False,
+    all_hostapis: bool = False,
 ) -> tuple[AudioCandidate, ...]:
     fallback: tuple[AudioCandidate, ...] = ()
+    all_candidates: list[AudioCandidate] = []
     for api in _hostapis(snapshot, prefer):
         candidates = []
         matched = False
@@ -296,6 +313,9 @@ def _candidates(
                     )
                 )
         if candidates:
+            if all_hostapis:
+                all_candidates.extend(candidates)
+                continue
             result = tuple(
                 sorted(
                     candidates,
@@ -306,6 +326,8 @@ def _candidates(
                 return result
             if not fallback:
                 fallback = result
+    if all_hostapis:
+        return tuple(sorted(all_candidates, key=lambda item: not item.near_radio))
     return fallback
 
 
@@ -320,7 +342,11 @@ def _parent_hub(nodes: dict[str, UsbNode], serial: UsbNode) -> UsbNode | None:
 
 
 def candidates_for_serial_port(
-    snapshot: UsbSnapshot, serial_port: str, *, prefer_hostapi: str | None = None
+    snapshot: UsbSnapshot,
+    serial_port: str,
+    *,
+    prefer_hostapi: str | None = None,
+    identity: UsbAudioIdentity | None = None,
 ) -> tuple[AudioCandidate, ...]:
     """On-demand candidate devices for the radio on *serial_port* (MOR-3883).
 
@@ -340,6 +366,9 @@ def candidates_for_serial_port(
         serial = nodes.get(ports[0].node.casefold())
         if serial is not None:
             hub = _parent_hub(nodes, serial)
+    result = pair(snapshot, serial_port, identity, prefer_hostapi=prefer_hostapi)
+    if isinstance(result, PairRefused) and _list_all_hostapis(snapshot, result.reason):
+        return result.candidates
     return _candidates(
         snapshot,
         hub,
@@ -397,6 +426,7 @@ def pair(
             wire = "usb_topology_names"
         else:
             wire = "usb_topology_unavailable"
+        all_endpoints = _list_all_hostapis(snapshot, reason)
         return PairRefused(
             reason,
             wire,
@@ -405,7 +435,8 @@ def pair(
                 hub,
                 nodes,
                 prefer_hostapi,
-                include_unmatched=snapshot.os == "windows",
+                include_unmatched=all_endpoints or snapshot.os == "windows",
+                all_hostapis=all_endpoints,
             ),
             (*evidence, "refused:" + reason),
             check,
