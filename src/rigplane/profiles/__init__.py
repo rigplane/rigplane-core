@@ -456,6 +456,20 @@ class IqLanSpec:
     tune_max_hz: int
 
 
+    def wire_params(self) -> dict[str, int]:
+        """Serialize the profile facts at the typed IQ parser boundary."""
+        return {
+            "radio_port": self.radio_port,
+            "receive_port": self.receive_port,
+            "sample_rate_hz": self.sample_rate_hz,
+            "samples_per_datagram": self.samples_per_datagram,
+            "center_offset_hz": self.center_offset_hz,
+            "usable_bandwidth_hz": self.usable_bandwidth_hz,
+            "tune_min_hz": self.tune_min_hz,
+            "tune_max_hz": self.tune_max_hz,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class TransportCapabilityGaps:
     """Per-transport capability gaps (MOR-4437).

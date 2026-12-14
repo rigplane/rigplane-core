@@ -17,7 +17,10 @@ IqProviderAvailability = Literal[
 ]
 IqDiscoveryState = Literal["not_probed", "empty", "found", "busy", "timeout", "error"]
 IqDiscoveryReason = Literal[
-    "packaged_probe_unavailable", "vendor_api_missing", "vendor_api_unavailable"
+    "packaged_probe_unavailable",
+    "vendor_api_missing",
+    "vendor_api_unavailable",
+    "remote_connection_refused",
 ]
 
 
@@ -96,6 +99,43 @@ class IqDevicePath:
 
 
 @dataclass(frozen=True, slots=True)
+class SoapyDiscoveryRule:
+    """Identity shared by a driver's aliases, and preference for its paths."""
+
+    match: Mapping[str, str]
+    hardware_name: str
+    identity: str
+    label: str
+    preference: int
+    preference_key: str
+    preference_values: Mapping[str, int]
+    required: tuple[str, ...] = ("serial",)
+
+
+SOAPY_DISCOVERY_RULES = (
+    SoapyDiscoveryRule(
+        {"driver": "sdrplay"},
+        "RSPduo",
+        "sdrplay:rspduo",
+        "SDRplay RSPduo",
+        1,
+        "mode",
+        {"ST": 2},
+    ),
+    SoapyDiscoveryRule(
+        {"driver": "remote", "remote:driver": "sdrplay"},
+        "RSPduo",
+        "sdrplay:rspduo",
+        "Remote SDRplay RSPduo",
+        0,
+        "mode",
+        {"ST": 2},
+        required=("serial", "remote"),
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
 class IqKnownPath:
     """Rank and optional rate for an exact (kind, hardware name) match."""
 
@@ -169,9 +209,12 @@ def choose_device_paths(
         rank = (not path.busy, rule.preference if rule else 0, path.preference)
         if key in chosen and chosen[key][0] >= rank:
             continue
-        rate = path.sample_rate_hz
-        if rate is None and rule:
-            rate = rule.sample_rate_hz
+        configured_rate = path.params.get("sample_rate_hz")
+        rate = (
+            configured_rate
+            if type(configured_rate) is int
+            else path.sample_rate_hz or (rule.sample_rate_hz if rule else None)
+        )
         reason = "Discovered by the provider"
         if path.user_marked:
             reason = "Marked as I/Q by the user"
