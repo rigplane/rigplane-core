@@ -18,6 +18,8 @@ from typing import Any, Callable, Mapping
 class ProofResult:
     ok: bool
     violations: list[str]
+    candidate_sha: str | None = None
+    final_sha: str | None = None
 
 
 # A rule receives both complete blobs and versions; it returns file-specific violations.
@@ -36,6 +38,16 @@ def _git(repo: str, *args: str) -> tuple[int, bytes, str]:
         result.stdout,
         result.stderr.decode("utf-8", errors="replace"),
     )
+
+
+def _resolve_commit(repo: str, rev: str, side: str) -> tuple[str | None, str | None]:
+    code, out, _ = _git(
+        repo, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}"
+    )
+    sha = out.decode("ascii", errors="replace").strip()
+    if code or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        return None, f"rc: cannot resolve {side} revision in {repo}"
+    return sha, None
 
 
 def _toml_at(
@@ -193,6 +205,9 @@ CORE_RULES: Mapping[str, FileRule] = {
 def check_candidate(repo: str | Path, candidate: str) -> ProofResult:
     """Check Core candidate versions and that its release heading is present."""
     repo = str(repo)
+    candidate, error = _resolve_commit(repo, candidate, "candidate")
+    if error or candidate is None:
+        return ProofResult(False, [error or "rc: cannot resolve candidate revision"])
     py, error = _toml_at(repo, candidate, "pyproject.toml", "candidate")
     if error or py is None:
         return ProofResult(False, [error or "rc: cannot read pyproject.toml"])
@@ -221,7 +236,7 @@ def check_candidate(repo: str | Path, candidate: str) -> ProofResult:
         for line in blob.decode("utf-8", errors="replace").splitlines()
     ):
         violations.append("rc: docs/CHANGELOG.md lacks candidate or final heading")
-    return ProofResult(not violations, violations)
+    return ProofResult(not violations, violations, candidate)
 
 
 def prove_promotion(
@@ -239,6 +254,10 @@ def prove_promotion(
     For Core, versions are inferred from pyproject.toml unless explicitly supplied.
     """
     repo = str(repo)
+    candidate, candidate_error = _resolve_commit(repo, candidate, "candidate")
+    final, final_error = _resolve_commit(repo, final, "final")
+    if candidate_error or final_error or candidate is None or final is None:
+        return ProofResult(False, [e for e in (candidate_error, final_error) if e])
     core = rules is None
     rules = CORE_RULES if core else rules
     violations = _prove_tree(repo, candidate, final, {p.encode() for p in rules})
@@ -266,7 +285,7 @@ def prove_promotion(
             )
     if not isinstance(candidate_version, str) or not isinstance(final_version, str):
         violations.append("rc: candidate and final versions are required")
-        return ProofResult(False, violations)
+        return ProofResult(False, violations, candidate, final)
     for path, rule in rules.items():
         blobs: list[str] = []
         for rev, side in ((candidate, "candidate"), (final, "final")):
@@ -283,7 +302,7 @@ def prove_promotion(
                 f"rc: {path}: {v}"
                 for v in rule(blobs[0], blobs[1], candidate_version, final_version)
             )
-    return ProofResult(not violations, violations)
+    return ProofResult(not violations, violations, candidate, final)
 
 
 def main() -> int:
@@ -302,7 +321,10 @@ def main() -> int:
     else:
         result = prove_promotion(args.repo, args.candidate, args.final)
     if result.ok:
-        print("promotion proof: OK")
+        commits = f"candidate={result.candidate_sha}"
+        if result.final_sha is not None:
+            commits += f" final={result.final_sha}"
+        print(f"promotion proof: OK {commits}")
     else:
         for violation in result.violations:
             print(violation, file=sys.stderr)

@@ -122,3 +122,70 @@ def test_candidate_rejects_mismatched_lock(tmp_path: Path) -> None:
     git(repo, "commit", "-qm", "bad candidate")
     result = proof.check_candidate(repo, git(repo, "rev-parse", "HEAD"))
     assert not result.ok and any("uv.lock" in item for item in result.violations)
+
+
+def test_promotion_pins_moving_final_ref(tmp_path: Path, monkeypatch, capsys) -> None:
+    repo, candidate = make_repo(tmp_path)
+    final = final_commit(repo)
+    (repo / "code.py").write_text("VALUE = 2\n")
+    git(repo, "add", "code.py")
+    git(repo, "commit", "-qm", "later code change")
+    later = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/heads/proof-final", final)
+    original_git = proof._git
+    calls = []
+
+    def move_after_tree(repo_arg: str, *args: str):
+        calls.append(args)
+        result = original_git(repo_arg, *args)
+        if args[0] == "diff-tree":
+            git(repo, "update-ref", "refs/heads/proof-final", later)
+        return result
+
+    monkeypatch.setattr(proof, "_git", move_after_tree)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["promotion_proof.py", "check", "--repo", str(repo), "--candidate",
+         candidate, "--final", "proof-final"],
+    )
+    assert proof.main() == 0
+    assert git(repo, "rev-parse", "proof-final") == later
+    assert all(call[1].split(":", 1)[0] in (candidate, final)
+               for call in calls if call[0] == "show")
+    assert capsys.readouterr().out.strip() == (
+        f"promotion proof: OK candidate={candidate} final={final}"
+    )
+
+
+def test_candidate_pins_moving_ref(tmp_path: Path, monkeypatch, capsys) -> None:
+    repo, candidate = make_repo(tmp_path)
+    (repo / "uv.lock").write_text('[[package]]\nname = "rigplane"\nversion = "1"\n')
+    git(repo, "add", "uv.lock")
+    git(repo, "commit", "-qm", "later bad candidate")
+    later = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/heads/proof-candidate", candidate)
+    original_git = proof._git
+    moved = False
+    calls = []
+
+    def move_after_first_read(repo_arg: str, *args: str):
+        nonlocal moved
+        calls.append(args)
+        result = original_git(repo_arg, *args)
+        if args[0] == "show" and not moved:
+            git(repo, "update-ref", "refs/heads/proof-candidate", later)
+            moved = True
+        return result
+
+    monkeypatch.setattr(proof, "_git", move_after_first_read)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["promotion_proof.py", "check", "--repo", str(repo), "--candidate",
+         "proof-candidate", "--candidate-only"],
+    )
+    assert proof.main() == 0
+    assert moved and git(repo, "rev-parse", "proof-candidate") == later
+    assert all(call[1].startswith(f"{candidate}:") for call in calls if call[0] == "show")
+    assert capsys.readouterr().out.strip() == f"promotion proof: OK candidate={candidate}"
