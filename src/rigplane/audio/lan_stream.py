@@ -9,6 +9,8 @@ import struct
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import combinations
+from statistics import median
 from typing import Callable
 
 from rigplane.core.transport import IcomTransport
@@ -354,10 +356,10 @@ _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
 _RX_MAX_PAYLOAD_BYTES = 256 * 1024
-# Compare window minima over approximately two seconds of media. Require a
-# distributed rise, including the second half, to exclude a single stall.
+# Compare window minima over approximately two seconds of media.
 _RX_CADENCE_WINDOW = 0.125
-_RX_CADENCE_MIN_SLOPE = 0.005
+# Detect a deficit as small as 0.4% (4 ms of phase growth per second of media).
+_RX_CADENCE_MIN_SLOPE = 0.004
 _RX_CADENCE_SAMPLES = 16
 _CLOCK_EPSILON = 1e-7
 
@@ -545,13 +547,12 @@ class _RxPlayoutBuffer:
         )
         if self._paced_source:
             return
-        phases = [phase for _, phase in samples]
-        rise = last_phase - first_phase
-        if (
-            rise < _RX_CADENCE_MIN_SLOPE * (last_at - first_at)
-            or last_phase - phases[len(phases) // 2] < rise * 0.2
-            or any(after - before > rise * 0.5 for before, after in zip(phases, phases[1:]))
-        ):
+        # Theil–Sen slope limits the influence of isolated outlier windows.
+        slope = median(
+            (phase_j - phase_i) / (at_j - at_i)
+            for (at_i, phase_i), (at_j, phase_j) in combinations(samples, 2)
+        )
+        if slope < _RX_CADENCE_MIN_SLOPE:
             return
         self._paced_source = True
         # The peaks measured on the nominal clock included the drift. Move
