@@ -60,7 +60,10 @@ def test_builtin_descriptor_parameters_and_defaults():
             "sample_rate_hz", "integer", required=True, minimum=1
         ),
         "samples_per_datagram": IqParameter(
-            "samples_per_datagram", "integer", required=True, minimum=1,
+            "samples_per_datagram",
+            "integer",
+            required=True,
+            minimum=1,
             maximum=65507 // 4,
         ),
         "center_offset_hz": IqParameter("center_offset_hz", "integer", required=True),
@@ -114,9 +117,7 @@ def test_descriptor_parser_rejects_invalid_parameters(params, message):
     ],
 )
 def test_profile_iq_lan_drives_descriptor_eligibility(name, expected_kinds):
-    profile = load_rig(
-        Path(__file__).parents[2] / "rigs" / f"{name}.toml"
-    ).to_profile()
+    profile = load_rig(Path(__file__).parents[2] / "rigs" / f"{name}.toml").to_profile()
     iq_lan = profile.iq_lan
     protocol = iq_lan.protocol if iq_lan else None
     assert {d.kind for d in list_iq_source_descriptors(protocol)} == expected_kinds
@@ -168,7 +169,9 @@ def test_discovery_rate_prefers_integer_configuration(configured, path_rate, exp
 def test_new_value_types_and_failure_reasons():
     display = IqDisplayConfig()
     assert asdict(display) == {
-        "span_hz": None, "freq_offset_hz": 0, "invert_spectrum": False
+        "span_hz": None,
+        "freq_offset_hz": 0,
+        "invert_spectrum": False,
     }
     assert IqDisplayConfig(**asdict(display)) == display
     retune = IqRetune(7_100_000, "USB")

@@ -455,7 +455,6 @@ class IqLanSpec:
     tune_min_hz: int
     tune_max_hz: int
 
-
     def wire_params(self) -> dict[str, int]:
         """Serialize the profile facts at the typed IQ parser boundary."""
         return {
