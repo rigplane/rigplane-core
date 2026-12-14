@@ -137,8 +137,11 @@ async def test_x6200_handler_through_civ_peer() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.realtime(reason="Uses a loopback rigctld socket")
-async def test_x6200_mode_only_write_preserves_verified_filter() -> None:
-    async with _peer("X6200") as (_, transport, _, reader, writer):
+@pytest.mark.parametrize("model", ["X6200", "IC-7300"])
+async def test_mode_only_write_preserves_verified_filter(model: str) -> None:
+    # X6200 writes the selected mode through the combined command; IC-7300 stays on
+    # the old per-field path. Both must keep the explicitly set filter.
+    async with _peer(model) as (_, transport, _, reader, writer):
         assert await _exchange(writer, reader, b"M USB 2400\n") == b"RPRT 0\n"
         assert transport.slots["A"][2] == 2
         request_count = len(transport.requests)
