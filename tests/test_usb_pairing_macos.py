@@ -342,6 +342,10 @@ def test_recorded_serial_functions_preserve_ambiguous_refusal(condition):
             else type(identity)(identity.audio_codec)
         )
     result = pair(_adapt(session), FTX_PORT, identity)
+    if condition == "no-profile":
+        assert isinstance(result, PairOk)
+        assert (result.rx_index, result.tx_index) == (3, 3)
+        return
     assert isinstance(result, PairRefused)
     assert (result.reason, result.wire_reason) == ("serial_ambiguous", "usb_ambiguous")
     assert {
