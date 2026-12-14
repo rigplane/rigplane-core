@@ -144,7 +144,6 @@ def _summaries_align(failure):
 
 @pytest.mark.parametrize("refusal", ["timeout", "unmatched-names"])
 async def test_generated_picker_candidates_reach_audio_start_api(monkeypatch, refusal):
-    monkeypatch.setattr(usb_driver, "_last_good_tree", None)
     session = _w3_padded_session()
     if refusal == "unmatched-names":
         for row in session["raw"]["windows"]["devnodes"]:
