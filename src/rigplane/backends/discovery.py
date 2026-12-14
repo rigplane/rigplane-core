@@ -9,7 +9,7 @@ import struct
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from rigplane.core.serial_open import open_serial_port, serial_open_diagnostic
 from rigplane.core.usb_identity import UsbAudioIdentity
@@ -27,12 +27,16 @@ from .hamlib_probe import (
     rank_hamlib_probe,
 )
 
+if TYPE_CHECKING:
+    from rigplane.audio._usb_snapshot import UsbSnapshot
+
 __all__ = [
     "LAN_DISCOVERY_PORT",
     "build_hamlib_discovery_payload",
     "build_setup_discovery_payload",
     "CivProbeResult",
     "CivProbeDiagnostic",
+    "SerialProbeAttempt",
     "DiscoveryCandidate",
     "DiscoveryEvidence",
     "HamlibProbeTarget",
@@ -52,6 +56,7 @@ __all__ = [
     "probe_hamlib_rigctld_targets",
     "probe_lan_radio",
     "probe_serial_civ",
+    "probe_serial_civ_candidates",
     "probe_serial_kenwood_cat",
     "probe_serial_yaesu_cat",
     "probe_xiegu_model_id",
@@ -284,6 +289,121 @@ class CivProbeDiagnostic:
     stage: Literal["open", "write", "read", "parse", "close"] | None = None
     code: _ProbeCode | None = None
     open_failure_codes: tuple[_ProbeCode, ...] = ()
+
+
+@dataclass(frozen=True)
+class SerialProbeAttempt:
+    port: str
+    bauds_tried: tuple[int, ...]
+    result: CivProbeResult | None
+    diagnostic: CivProbeDiagnostic
+    outcome: Literal["match", "no_response", "identity_mismatch"]
+
+
+def serial_ports_on_radio_hub(
+    snapshot: "UsbSnapshot", saved_port: str, enumerated: list[SerialPortCandidate]
+) -> list[str]:
+    """Select enumerated ports in the saved port's USB boundary, if known."""
+    from rigplane.audio._usb_pairing import _parent_hub
+
+    ports = [candidate.device for candidate in enumerated]
+    nodes = {node.id.casefold(): node for node in snapshot.usb}
+    refs = [
+        ref
+        for ref in snapshot.serial_ports
+        if ref.port.casefold() == saved_port.casefold()
+    ]
+    if len(nodes) != len(snapshot.usb) or len(refs) != 1 or not refs[0].node:
+        return ports
+    serial = nodes.get(refs[0].node.casefold())
+    hub = _parent_hub(nodes, serial) if serial and serial.kind == "device" else None
+    if hub is None:
+        return ports
+    if any(
+        not ref.node or ref.node.casefold() not in nodes
+        for ref in snapshot.serial_ports
+        if ref.port.casefold() in {port.casefold() for port in ports}
+    ):
+        return ports
+    children = {
+        node.id.casefold(): node
+        for node in snapshot.usb
+        if node.parent and node.parent.casefold() == hub.id.casefold()
+    }
+    nested = {key for key, node in children.items() if node.kind == "hub"}
+    boundary = set(children) | {
+        node.id.casefold()
+        for node in snapshot.usb
+        if node.parent and node.parent.casefold() in nested
+    }
+    contained = {
+        ref.port.casefold()
+        for ref in snapshot.serial_ports
+        if ref.node and ref.node.casefold() in boundary
+    }
+    return [port for port in ports if port.casefold() in contained]
+
+
+async def probe_serial_civ_candidates(
+    ports: list[str],
+    baud_rates: tuple[int, ...],
+    address: int,
+    expected_ids: tuple[str, ...],
+    timeout: float = 1.0,
+    *,
+    _open_serial: _OpenSerial | None = None,
+) -> list[SerialProbeAttempt]:
+    """Probe each port and retain the identity and diagnostic for each attempt."""
+
+    async def probe(port: str) -> SerialProbeAttempt:
+        tried: list[int] = []
+        diagnostic = CivProbeDiagnostic()
+        result = None
+        for baud in baud_rates:
+            tried.append(baud)
+            current = CivProbeDiagnostic()
+            result = await probe_serial_civ(
+                port, [baud], timeout, _open_serial=_open_serial, diagnostics=current
+            )
+            priority = {
+                "not_attempted": 0,
+                "open_failed": 1,
+                "opened_no_response": 2,
+                "incomplete_reply": 3,
+                "malformed_reply": 3,
+                "response": 4,
+                "probe_error": 5,
+            }
+            codes = tuple(
+                dict.fromkeys(
+                    diagnostic.open_failure_codes + current.open_failure_codes
+                )
+            )
+            if priority[current.status] >= priority[diagnostic.status]:
+                diagnostic = current
+            diagnostic.open_failure_codes = codes
+            if result is not None:
+                break
+        outcome: Literal["match", "no_response", "identity_mismatch"] = "no_response"
+        if result is not None:
+            outcome = (
+                "match"
+                if result.address == address
+                and expected_ids
+                and result.model_id.hex().upper() in expected_ids
+                else "identity_mismatch"
+            )
+        return SerialProbeAttempt(port, tuple(tried), result, diagnostic, outcome)
+
+    tasks = [asyncio.create_task(probe(port)) for port in ports]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 # Documented serial baud rates per protocol: the fallbacks a port is swept at
