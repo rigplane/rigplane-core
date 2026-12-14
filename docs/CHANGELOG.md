@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stopping CW when nothing is playing now succeeds on Icom and Yaesu radios instead of reporting an error. (MOR-5656)
 - Receive audio from a radio whose network stream runs slower than real time (seen on the Xiegu G7250 over LAN) is no longer read as jitter: on a recorded G7250 stream stale-frame drops fell from 1029 to 2 and underruns from 5170 to 0. The detection covers sources from about 40 % up to 98 % of real time and no longer stops once the delay has reached its cap, so it also holds on the newest G7250 firmware V2.0.1 (about 93.5 % of real time; measured on the radio: delay flat at 120 ms, no underruns); an IC-705 at full rate is unchanged. (MOR-5673, MOR-5687)
 - On Windows, a program that holds the radio's audio device exclusively (for example WSJT-X) is now reported as "device in use", with the program's name when Windows provides it, instead of a generic receive-audio failure. (MOR-5678)
+- Setting a data mode (PKTUSB/PKTLSB) over rigctld on a radio whose selected-mode command carries the data flag, such as the Xiegu X6200, is no longer refused: the mode and data flag are written together in one command. (MOR-5682)
 
 ## [3.6.4] - 2026-12-12
 
