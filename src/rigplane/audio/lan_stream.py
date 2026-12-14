@@ -582,7 +582,9 @@ class _RxPlayoutBuffer:
             ):
                 return
             # A ramp rises in most windows, while latency steps leave flat minima.
-            increments = (after - before for (_, before), (_, after) in pairwise(minima))
+            increments = (
+                after - before for (_, before), (_, after) in pairwise(minima)
+            )
             if median(increments) < 0.5 * slope * _RX_CADENCE_WINDOW:
                 return
         self._paced_source = True
