@@ -9,7 +9,7 @@ import struct
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
-from itertools import combinations
+from itertools import combinations, pairwise
 from statistics import median
 from typing import Callable
 
@@ -554,23 +554,25 @@ class _RxPlayoutBuffer:
         if count < _RX_CADENCE_SAMPLES:
             return
         fast_path = count < 2 * _RX_CADENCE_SAMPLES
+        minima = list(samples)
         first_index = -_RX_CADENCE_SAMPLES if fast_path else 0
-        first_at, first_phase = samples[first_index]
-        last_at, last_phase = samples[-1]
+        first_at, first_phase = minima[first_index]
+        last_at, last_phase = minima[-1]
         span = last_at - first_at
-        self._source_rate_deficit = max(0.0, last_phase - first_phase) / span
+        slope = (
+            (last_phase - first_phase) / span if fast_path else _cadence_slope(minima)
+        )
+        self._source_rate_deficit = max(0.0, slope)
         if self._paced_source:
             return
         if fast_path:
-            phases = [phase for _, phase in list(samples)[-_RX_CADENCE_SAMPLES:]]
+            phases = [phase for _, phase in minima[-_RX_CADENCE_SAMPLES:]]
             if any(
                 after - before < _RX_CADENCE_MIN_RISE
                 for before, after in zip(phases, phases[1:])
             ):
                 return
         else:
-            minima = list(samples)
-            slope = _cadence_slope(minima)
             if slope < _RX_CADENCE_MIN_SLOPE or slope * span < _RX_CADENCE_MIN_DRIFT:
                 return
             midpoint = count // 2
@@ -579,7 +581,10 @@ class _RxPlayoutBuffer:
                 or _cadence_slope(minima[midpoint:]) < slope / 2
             ):
                 return
-            self._source_rate_deficit = slope
+            # A ramp rises in most windows, while latency steps leave flat minima.
+            increments = (after - before for (_, before), (_, after) in pairwise(minima))
+            if median(increments) < 0.5 * slope * _RX_CADENCE_WINDOW:
+                return
         self._paced_source = True
         # The peaks measured on the nominal clock included the drift. Move
         # that part of the startup delay into the source offset, keeping the
@@ -643,6 +648,8 @@ class _RxPlayoutBuffer:
             self._newest = seq
             if self.deadline is None:
                 self._resuming = True
+                self._cadence_samples.clear()
+                self._cadence_low = None
         # Allow the first block's fragments to reorder before we commit to
         # a starting sequence. After that the cursor never moves backward.
         rewind = 0.0
