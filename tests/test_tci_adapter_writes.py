@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+from dataclasses import replace
+from unittest.mock import patch
+
 import pytest
 
+from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.profiles import get_radio_profile
 from rigplane.tci.handler import CommandOutcome
+from rigplane.tci.protocol import parse_line
+from rigplane.tci_adapter.notifier import TciNotifier
 from rigplane.testing.timing import await_until
 
 from tci_adapter_stub import (
@@ -140,6 +148,104 @@ async def test_modulation_set_usb_clears_data() -> None:
     assert outcome.to_sender == ("modulation:0,USB;",)
     assert radio.mode_a == "USB"
     assert radio.data_a == 0
+
+
+@pytest.mark.parametrize(
+    ("rig", "metadata", "native"),
+    [
+        ("ftx1", "entries", "CW-U"),
+        ("ftx1", "family", "CW-U"),
+        ("ftx1", "alias_over_family", "CW-U"),
+        ("ic7300", "both", "CW"),
+    ],
+)
+async def test_cw_uses_the_known_mode_write_path(
+    rig: str, metadata: str, native: str
+) -> None:
+    profile = get_radio_profile(rig)
+    if metadata == "entries":
+        profile = replace(profile, mode_families={})
+    elif metadata == "family":
+        profile = replace(profile, mode_entries={})
+    elif metadata == "alias_over_family":
+        profile = replace(profile, mode_families={"cw": ("CW-L", "CW-U")})
+    store = _loaded_store()
+    radio = StubIcomRadio(profile=profile, observe_store=store)
+    handler = make_handler(radio=radio, store=store)
+
+    with patch.object(radio, "set_mode", wraps=radio.set_mode) as setter:
+        assert (await handler.on_command("modulation", ("0", "FM"))).to_others == (
+            "modulation:0,FM;",
+        )
+        _, known_kwargs = setter.await_args
+        [known_relative] = radio.b_mode_writes
+        radio.b_mode_writes.clear()
+        setter.reset_mock()
+
+        if native == "CW-U":
+            radio.mode_a = "CW-L"
+            observe(store, FieldPath.active("main", "freq_mode", "mode"), "CW-L")
+        assert (await handler.on_command("modulation", ("0", "CW"))).to_others == (
+            "modulation:0,CW;",
+        )
+        setter.assert_awaited_once_with(native, **known_kwargs)
+        [relative] = radio.b_mode_writes
+        assert relative["selected"] == known_relative["selected"] is False
+        assert radio.mode_a == native
+
+    reader = make_handler(radio=radio, store=store)
+    assert (await reader.on_command("modulation", ("0",))).to_sender == (
+        "modulation:0,CW;",
+    )
+
+
+@pytest.mark.parametrize("rig", ["ftx1", "ft991a", "ic7300"])
+@pytest.mark.parametrize("requested", ["CW-U", "CW-L"])
+async def test_native_cw_modulation_write(rig: str, requested: str) -> None:
+    store = _loaded_store()
+    radio = StubIcomRadio(profile=get_radio_profile(rig), observe_store=store)
+    handler = make_handler(radio=radio, store=store)
+    (command,) = parse_line(f"modulation:0,{requested};")
+    native = "CW" if rig == "ic7300" else requested
+
+    with patch.object(radio, "set_mode", wraps=radio.set_mode) as setter:
+        outcome = await handler.on_command(command.name, command.args)
+    setter.assert_awaited_once_with(native, filter_width=None)
+    assert outcome.to_sender == outcome.to_others == ("modulation:0,CW;",)
+
+    reader = make_handler(radio=radio, store=store)
+    assert (await reader.on_command("modulation", ("0",))).to_sender == (
+        "modulation:0,CW;",
+    )
+
+
+async def test_cw_l_poll_and_initial_readback() -> None:
+    store = _loaded_store()
+    radio = StubIcomRadio(profile=get_radio_profile("ftx1"))
+    notifier = TciNotifier(radio=radio, store=store, managed_present=False)
+    assert "modulation:0,USB;" in await notifier.init_burst()
+    observe(store, FieldPath.active("main", "freq_mode", "mode"), "CW-L")
+    assert "modulation:0,CW;" in await notifier.refresh()
+    reader = make_handler(radio=radio, store=store)
+    assert "modulation:0,CW;" in await reader.on_connect()
+    assert (await reader.on_command("modulation", ("0",))).to_sender == (
+        "modulation:0,CW;",
+    )
+
+
+async def test_cw_write_refusal_logs_radio_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    radio = StubIcomRadio(profile=get_radio_profile("ftx1"))
+    handler = make_handler(radio=radio, store=_loaded_store())
+    with caplog.at_level(logging.DEBUG, logger="rigplane.tci_adapter.handler"):
+        with patch.object(
+            radio, "set_mode", side_effect=CommandRejectedError("CAT ?;")
+        ):
+            outcome = await handler.on_command("modulation", ("0", "CW"))
+    assert outcome == CommandOutcome(to_sender=("modulation:0,USB;",))
+    assert radio.b_mode_writes == []
+    assert "CAT ?;" in caplog.text
 
 
 async def test_modulation_set_digu_applies_policy_numeric() -> None:

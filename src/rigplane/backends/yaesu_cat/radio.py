@@ -48,6 +48,7 @@ from ...runtime._connection_state import RadioConnectionState
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
 from ...runtime.managed_tx_fence import TxAbortFence
+from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 from ...runtime.managed_tx_state import (
     AbortOperation,
@@ -468,7 +469,8 @@ class YaesuCatRadio:
             if generation != self._identity_generation:
                 return
             try:
-                await self._transport.connect()
+                with startup_step("transport-open"):
+                    await self._transport.connect()
             except (CatTransportError, OSError) as exc:
                 cause = exc if isinstance(exc, OSError) else exc.__cause__
                 if not isinstance(cause, OSError):
@@ -493,9 +495,12 @@ class YaesuCatRadio:
         )
         self._identity_gate_running = True
         try:
-            answered = await self._read_identity_answer()
-            if answered is None:
-                answered = await self._sweep_identity_bauds(connect_bauds, generation)
+            with startup_step("identity-probe"):
+                answered = await self._read_identity_answer()
+                if answered is None:
+                    answered = await self._sweep_identity_bauds(
+                        connect_bauds, generation
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -812,7 +817,6 @@ class YaesuCatRadio:
             return False
         generation = self._identity_generation
         writer = self._transport._writer
-        await self._seed_state_from_if()
         composition = getattr(self, "_managed_tx_composition", None)
         if (
             composition is not None
@@ -822,6 +826,7 @@ class YaesuCatRadio:
             and self.connected
         ):
             await composition.transport_ready(writer)
+        await self._seed_state_from_if()
         return True
 
     async def _seed_state_from_if(self) -> None:
@@ -2253,6 +2258,12 @@ class YaesuCatRadio:
                 ActuationOperation.TRANSMIT_ON,
             ):
                 raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
+            return ActuationResult.REJECTED
+        except CommandRejectedError:
+            # MOR-5656: "?;" to KY P1 0 means nothing is playing, so the
+            # stop has nothing to stop. Other refusals stay rejected.
+            if operation is AbortOperation.STOP_CW:
+                return ActuationResult.ACCEPTED
             return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
@@ -4528,7 +4539,11 @@ class YaesuCatRadio:
         # Ends every send admitted before this stop, then writes the stop
         # unfenced (stopping never keys).
         self._end_earlier_cw_text_sends()
-        await self._write("send_cw", type=self._cw_text_memory_type_code(), mem="0")
+        try:
+            await self._write("send_cw", type=self._cw_text_memory_type_code(), mem="0")
+        except CommandRejectedError:
+            # MOR-5656: "?;" means nothing is playing -- nothing to stop.
+            logger.debug("CW stop refused by the radio: nothing to stop")
 
     def _end_earlier_cw_text_sends(self) -> None:
         """End every send_cw_text admitted before now (MOR-3678)."""

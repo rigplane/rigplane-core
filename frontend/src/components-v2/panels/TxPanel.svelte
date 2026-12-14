@@ -192,7 +192,7 @@
   const stopWatchingTx = tx.subscribe((next) => { txState = next; });
   const ptt = createManagedTxGesture(
     {
-      latched: () => tx.snapshot().intent === 'latched',
+      latched: () => { const s = tx.snapshot(); return s.fresh && s.intent === 'latched'; },
       transmitAvailable: () => tx.snapshot().fresh,
       latchAllowed: () => runtime.pttStyle !== 'momentary',
     },
@@ -221,7 +221,7 @@
   let owned = $derived(txState.intent === 'momentary');
   let starting = $derived(txState.phase === 'key-confirm-pending');
   let keyed = $derived(txState.phase === 'key-confirm-pending' || txState.phase === 'active');
-  let latched = $derived(txState.intent === 'latched');
+  let latched = $derived(txState.fresh && txState.intent === 'latched');
   let busy = $derived(txState.phase === 'releasing');
   // MOR-5433 round 2: the button follows the readback, not the command —
   // `TX` only once the readback says on, the keying wording while our key

@@ -18,7 +18,9 @@ import contextlib
 import pytest
 
 from rigplane.commands import CONTROLLER_ADDR, parse_frequency_response
+from rigplane.core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from rigplane.core.transport import REORDER_WINDOW
+from rigplane.core.tx_safety import RadioTx
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.testing.timing import await_until
@@ -57,15 +59,35 @@ def _sim(factory, **kw) -> MockIcomRadio:
     )
 
 
-async def _wait_connected(radio: IcomRadio) -> None:
-    """Wait for CONNECTED and radio readiness after the numbering jump."""
+async def _wait_connected(radio: IcomRadio, *, reanchored: bool = False) -> None:
+    """Wait for CONNECTED and radio readiness, and optionally ingress re-anchor.
+
+    Under ``fast_connect()``, the 0.3 s post-open sleep before ``_flush_queue``
+    is skipped, leaving only a 10 ms flush window. If the jumped-ahead open
+    marker arrives after that flush, ``_civ_rx_loop`` marks ``radio_ready``
+    before the transport has re-anchored onto the live stream (while behind
+    packets are still being dropped as duplicates). Tests with a numbering jump
+    wait for ``rx_order_stats.reanchored >= 1`` explicitly.
+    """
     await await_until(
         lambda: (
-            radio.conn_state is RadioConnectionState.CONNECTED and radio.radio_ready
+            radio.conn_state is RadioConnectionState.CONNECTED
+            and radio.radio_ready
+            and (
+                not reanchored
+                or (
+                    radio._civ_transport is not None  # noqa: SLF001
+                    and radio._civ_transport.rx_order_stats.reanchored >= 1  # noqa: SLF001
+                )
+            )
         ),
         timeout=_READY_DEADLINE_S,
         interval=0.05,
-        description="radio CONNECTED after the numbering jump",
+        description=(
+            "radio CONNECTED and CI-V ingress re-anchored"
+            if reanchored
+            else "radio CONNECTED and ready"
+        ),
     )
 
 
@@ -91,14 +113,9 @@ async def test_stale_high_first_packet_reanchors_and_civ_answers(
     try:
         with fast_connect():
             await asyncio.wait_for(radio.connect(), 10.0)
-            await _wait_connected(radio)
+            await _wait_connected(radio, reanchored=True)
             transport = radio._civ_transport  # noqa: SLF001
             assert transport is not None
-            await await_until(
-                lambda: transport.rx_order_stats.reanchored >= 1,
-                timeout=_READY_DEADLINE_S,
-                description="CI-V ingress re-anchors onto the live stream",
-            )
             # Freeze drift before setting this simulator's marker. Read the
             # directed CI-V response itself so the cache cannot answer.
             sim.stall_for(10.0)
@@ -152,14 +169,14 @@ async def test_reconnect_within_15s_after_clean_disconnect_answers_promptly(
     try:
         with fast_connect():
             await asyncio.wait_for(first.connect(), 10.0)
-            await _wait_connected(first)
+            await _wait_connected(first, reanchored=True)
             await first.disconnect()
             assert first.conn_state is RadioConnectionState.DISCONNECTED
 
             # The new client connects at once (well within 15 s); the radio's
             # open marker again carries a jumped-ahead number.
             await asyncio.wait_for(second.connect(), 10.0)
-            await _wait_connected(second)
+            await _wait_connected(second, reanchored=True)
             freq = await asyncio.wait_for(second.get_freq(), 5.0)
         assert freq > 0
         stats = second._civ_transport.rx_order_stats  # noqa: SLF001
@@ -205,7 +222,7 @@ async def test_forward_wrapping_open_marker_reanchors_without_phantom_loss(
     try:
         with fast_connect():
             await asyncio.wait_for(radio.connect(), 10.0)
-            await _wait_connected(radio)
+            await _wait_connected(radio, reanchored=True)
             freq = await asyncio.wait_for(radio.get_freq(), 5.0)
         assert radio.conn_state is RadioConnectionState.CONNECTED
         assert radio.radio_ready
@@ -286,6 +303,180 @@ async def test_contiguous_burst_loss_stays_visible_and_civ_answers(
     finally:
         # MOR-4447: every teardown step runs even when an earlier one
         # raises — a failing disconnect must not strand the simulator.
+        with contextlib.suppress(Exception):
+            await radio.disconnect()
+        await sim.stop()
+
+
+@pytest.mark.parametrize(
+    "factory, model",
+    [(ic705_lan_fake, "IC-705"), (ic7610_lan_fake, "IC-7610")],
+    ids=["ic705", "ic7610"],
+)
+@_REALTIME
+async def test_radio_ready_waits_for_ingress_reanchor_with_delayed_open_marker(
+    factory, model: str
+) -> None:
+    """MOR-5644: radio_ready stays False until CI-V ingress has re-anchored.
+
+    With a delayed jumped-ahead open marker (~25 ms) and a realistic stream
+    rate (~6.5 ms/pkt, ~1.66 s to cross REORDER_WINDOW=256), the first
+    get_freq right after radio_ready becomes True must succeed without its
+    reply being dropped during the behind-run.
+    """
+    sim = factory(
+        single_owner=True,
+        keepalive_hold_s=30.0,
+        civ_tx_seq_jump=_JUMP,
+        open_marker_delay_s=0.025,
+        unsolicited_civ=True,
+        unsolicited_interval_s=0.0065,
+    )
+    await sim.start()
+    first = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model=model,
+        timeout=0.5,
+    )
+    second = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model=model,
+        timeout=5.0,
+    )
+    identity_probes: list[tuple[bool, RadioIdentity | None]] = []
+    orig_probe = second.probe_connection_identity
+
+    async def _record_identity_probe() -> bool:
+        answered = await orig_probe()
+        identity_probes.append((answered, second.connection_identity))
+        return answered
+
+    ptt_probes: list[bool] = []
+    orig_ptt_probe = second._managed_tx_provider_answers_ptt  # noqa: SLF001
+
+    async def _record_ptt_probe() -> bool:
+        answered = await orig_ptt_probe()
+        ptt_probes.append(answered)
+        return answered
+
+    second.probe_connection_identity = _record_identity_probe  # type: ignore[method-assign]
+    second._managed_tx_provider_answers_ptt = _record_ptt_probe  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        with fast_connect():
+            await asyncio.wait_for(first.connect(), 10.0)
+            await _wait_connected(first)
+            await first.disconnect()
+            assert first.conn_state is RadioConnectionState.DISCONNECTED
+
+        await asyncio.wait_for(second.connect(), 10.0)
+        transport = second._civ_transport  # noqa: SLF001
+        assert transport is not None
+        assert second.conn_state is RadioConnectionState.CONNECTED
+        assert second.radio_ready is True
+        # The first identity probe and the managed-TX PTT read must both
+        # answer during the production startup connect() sequence, not be
+        # dropped mid-reanchor and masked by a later background retry.
+        assert len(identity_probes) == 1
+        first_probe_answered, first_probe_identity = identity_probes[0]
+        assert first_probe_answered is True
+        assert first_probe_identity is not None
+        assert first_probe_identity.status not in (
+            RadioIdentityStatus.CHECKING,
+            RadioIdentityStatus.NO_RESPONSE,
+        )
+        assert first_probe_identity.answered_id is not None
+        assert second.connection_identity == first_probe_identity
+        assert second.managed_tx is not None
+        assert ptt_probes == [True]
+        assert second.tx_snapshot is not None
+        assert second.tx_snapshot.provider_ready is True
+        assert second.tx_snapshot.radio_tx is RadioTx.OFF
+        assert not transport.ingress_reanchoring
+        assert transport.rx_order_stats.reanchored >= 1
+        sim.stall_for(10.0)
+        sim.set_frequency(_MARKER_HZ)
+        response = await asyncio.wait_for(second.send_civ(0x03), 5.0)
+        freq = await asyncio.wait_for(second.get_freq(), 5.0)
+        assert response is not None
+        assert response.to_addr == CONTROLLER_ADDR
+        assert parse_frequency_response(response) == _MARKER_HZ
+        assert freq > 0
+        stats = transport.rx_order_stats
+        assert stats.reanchored >= 1
+        assert stats.duplicate <= REORDER_WINDOW
+    finally:
+        with contextlib.suppress(Exception):
+            await second.disconnect()
+        with contextlib.suppress(Exception):
+            await first.disconnect()
+        await sim.stop()
+
+
+@_REALTIME
+async def test_ordinary_near_duplicates_do_not_drop_radio_ready_on_connect() -> None:
+    """MOR-5644: two ordinary near-duplicate packets must not suppress radio_ready.
+
+    After a valid identity reply during connect(), replaying two recent packets
+    within REORDER_WINDOW on the CI-V stream must leave ingress_reanchoring
+    False, radio_ready True, and the connection up.
+    """
+    sim = ic705_lan_fake(
+        single_owner=True,
+        keepalive_hold_s=30.0,
+        unsolicited_civ=False,
+    )
+    await sim.start()
+    radio = IcomRadio(
+        "127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-705",
+        timeout=0.5,
+    )
+    orig_probe = radio.probe_connection_identity
+    replayed_seqs: list[int] = []
+
+    async def _probe_then_replay_near_duplicates() -> bool:
+        answered = await orig_probe()
+        assert answered is True
+        transport = radio._civ_transport  # noqa: SLF001
+        assert transport is not None
+        nxt = transport._rx_next  # noqa: SLF001
+        assert nxt is not None
+        # Replay two distinct old sequence numbers well inside REORDER_WINDOW.
+        for offset in (2, 1):
+            old_seq = (nxt - offset) & 0xFFFF
+            replayed_seqs.append(old_seq)
+            pkt = bytearray(21)
+            pkt[0:4] = (21).to_bytes(4, "little")
+            pkt[4:6] = (0x00).to_bytes(2, "little")
+            pkt[6:8] = old_seq.to_bytes(2, "little")
+            pkt[8:12] = transport.remote_id.to_bytes(4, "little")
+            pkt[12:16] = transport.my_id.to_bytes(4, "little")
+            transport._handle_packet(bytes(pkt))  # noqa: SLF001
+        # Immediately after two ordinary near duplicates, readiness must not drop.
+        assert not transport.ingress_reanchoring
+        assert radio.radio_ready is True
+        return answered
+
+    radio.probe_connection_identity = _probe_then_replay_near_duplicates  # type: ignore[method-assign]
+    try:
+        with fast_connect():
+            await asyncio.wait_for(radio.connect(), 10.0)
+        transport = radio._civ_transport  # noqa: SLF001
+        assert transport is not None
+        assert len(replayed_seqs) == 2
+        assert radio.conn_state is RadioConnectionState.CONNECTED
+        assert radio.radio_ready is True
+        assert not transport.ingress_reanchoring
+    finally:
         with contextlib.suppress(Exception):
             await radio.disconnect()
         await sim.stop()

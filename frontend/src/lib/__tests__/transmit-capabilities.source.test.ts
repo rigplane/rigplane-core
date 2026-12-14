@@ -60,6 +60,9 @@ const text = (node: Node, source: string) => source.slice(node.start, node.end).
 // Duplicate sites are counted: adding an identical button still needs review.
 const notTx = (reason: string, count = 1) => ({ count, reason });
 const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> = {
+  "../../AppGlobalHost.svelte": {
+    "button data-testid=\"global-tx-unkey\"": notTx("Emergency receive/release must remain reachable."),
+  },
   "../../components-v2/controls/ManagedTotControl.svelte": {
     "input data-testid=\"managed-tot-draft\"": notTx("Edits a local draft; only Save applies the transmit timeout."),
   },

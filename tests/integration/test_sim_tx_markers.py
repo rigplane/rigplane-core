@@ -33,7 +33,7 @@ pytestmark = pytest.mark.mock_integration
 from rigplane.audio.lan_stream import AudioStream  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
 from rigplane.runtime import radio_reconnect  # noqa: E402
-from rigplane.runtime.tx_interlock import RfState  # noqa: E402
+from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
 from rigplane.testing.timing import VirtualClock  # noqa: E402
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
@@ -439,6 +439,29 @@ async def test_marker_check_catches_a_wrong_tone(
     assert any("frequency" in problem for problem in problems)
 
 
+async def _describe_forwarding_miss(
+    arena: _Arena, sent_first: float, arrived_first: float
+) -> str:
+    """Name the stream state behind a silent forwarding hook (MOR-5577).
+
+    The delay hook sits below every fail-closed drop (TX gate, idle
+    handler, released lease), so "never saw a frame" alone cannot tell a
+    dropped stream from a hook that missed a real forward: a sink holding
+    frames points at the test patch, an empty sink with a keyed intent at
+    the product drops.
+    """
+    intent_kind = (await arena.authority.snapshot()).state.intent.kind
+    rf_state = resolve_rf_state(arena.web.command_state_store.snapshot())
+    sink_frames = arena.sim.audio_tx_frames
+    sink_bytes = sum(frame.payload_len for frame in sink_frames)
+    return (
+        "the delay hook never saw a forwarded frame: "
+        f"sink holds {len(sink_frames)} frames ({sink_bytes} bytes), "
+        f"sent_first={sent_first:.6f} arrived_first={arrived_first:.6f}, "
+        f"intent={intent_kind} rf={rf_state} sim_ptt={arena.sim.ptt_on}"
+    )
+
+
 async def test_forwarding_latency_check_rejects_a_delayed_first_frame(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -500,7 +523,9 @@ async def test_forwarding_latency_check_rejects_a_delayed_first_frame(
             resolution_s = float(loop._clock_resolution)  # type: ignore[attr-defined]
         finally:
             clock.uninstall(loop)
-        assert delayed, "the delay hook never saw a forwarded frame"
+        assert delayed, await _describe_forwarding_miss(
+            arena, sent_first, arrived_first
+        )
         # Float timestamps: the 20 ms pacing steps accumulate rounding, so an
         # arrival exactly delay_s out can read a hair below it (observed:
         # delay_s - 2e-14 against a 0.3 s delay). The tolerance is the loop

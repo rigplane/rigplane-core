@@ -263,6 +263,12 @@ export const txSessionState = (tx: TxAuthoritySnapshot): TxSessionState =>
  *   readback stops saying TX, and PTT returns once RX is verified.
  * - `none`: no intent outstanding — chrome follows `rfState()` as before.
  *
+ * MOR-5457: a stale projection (the control socket is down while the
+ * server reconnects the radio) retains the last claim through this same
+ * rule — the projection keeps the debt and intent, unverified — so the
+ * lamp and UNKEY stay up through the reconnect and clear only when a
+ * fresh state verifies RX.
+ *
  * One shared mechanism for every radio and every surface; no per-model
  * branches anywhere.
  */

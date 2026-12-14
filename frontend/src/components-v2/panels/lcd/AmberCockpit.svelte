@@ -106,6 +106,10 @@
   let managedTxClaimed = $derived(
     txLampClaim === 'on-air' || txLampClaim === 'unconfirmed' || txLampClaim === 'owed' || txLampClaim === 'owed-on-air',
   );
+  // MOR-5457: only a confirmed readback earns the red `TX` chip; an owed
+  // or unconfirmed claim reads explicitly uncertain, never as confirmed.
+  let txChipUncertain = $derived(txLampClaim === 'unconfirmed' || txLampClaim === 'owed');
+  let txChipConfirmed = $derived(txLampClaim === 'on-air' || txLampClaim === 'owed-on-air');
 
   // MOR-1409 A14: `panel-props`' honesty-hardened projections default an
   // unobserved reading to `Number.NaN` instead of a plausible-looking
@@ -206,8 +210,8 @@
     // the echo is stale or gone, when the managed snapshot is the only TX
     // truth left.
     ...(tx.hasTx ? [{
-      id: 'tx' as const, label: 'TX', active: managedTxClaimed,
-      variant: managedTxClaimed ? ('tx' as const) : undefined,
+      id: 'tx' as const, label: txChipUncertain ? 'TX…' : 'TX', active: managedTxClaimed,
+      variant: txChipConfirmed ? ('tx' as const) : undefined,
     }] : []),
     ...(hasCap('vox') && tx.voxAvailable
       ? [{ id: 'vox' as const, label: 'VOX', active: tx.voxActive }] : []),

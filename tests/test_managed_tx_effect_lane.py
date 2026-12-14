@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 
@@ -182,6 +183,32 @@ async def test_started_timeout_is_uncertain_and_poisons_generation_once() -> Non
     assert poisoned == [7]
     assert not lane._claims
     release.set()
+
+
+@pytest.mark.asyncio
+async def test_release_that_expires_in_a_stalled_transport_is_logged(
+    caplog: pytest.LogCaptureFixture,
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-5576: a release that may never have been sent is not silent."""
+    actuator = FakeActuator()
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = blocking_action(
+        asyncio.Event(), asyncio.Event()
+    )
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    with caplog.at_level(logging.INFO, "rigplane.runtime.managed_tx_effect_lane"):
+        pending = asyncio.create_task(
+            lane.settle(
+                effect(ActuationOperation.FORCE_RECEIVE),
+                deadline_monotonic=virtual_clock() + 3.0,
+            )
+        )
+        await virtual_clock.elapse(3.0)
+        settled = await pending
+    assert settled is not None and settled.error == "attempt deadline expired"
+    [record] = [r for r in caplog.records if "may not have reached" in r.message]
+    assert record.levelno == logging.INFO
+    assert "attempt-1: transport FakeActuator stalled for 3.0 s" in record.message
 
 
 @pytest.mark.asyncio
@@ -601,3 +628,63 @@ async def test_new_epoch_does_not_cancel_or_stale_running_unkey() -> None:
     await settle(lane, effect(epoch=5, attempt="new-on"))
     assert not guard() and not actuator.guards[-2]()
     assert await settle(lane, late) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "release_result",
+    [ActuationResult.ACCEPTED, ActuationResult.REJECTED, ActuationResult.UNCERTAIN],
+    ids=["accepted", "rejected", "uncertain"],
+)
+async def test_older_release_is_never_dropped_for_a_newer_key(
+    virtual_clock: VirtualClock,
+    release_result: ActuationResult,
+) -> None:
+    """MOR-5576: a newer key never drops the older pending release.
+
+    The old OFF keeps its wire turn even after the re-key is claimed:
+    nothing the newer key does makes it stale, cancelled or rejected
+    before dispatch, and the key itself is never held for the release.
+    Wire order (OFF before ON) is the transport queue's job; the lane
+    guarantees both are dispatched. Deadlines come from the virtual
+    clock, not the shared ``settle`` helper: the helper reads the real
+    clock, which the realtime guard refuses in a test outside the
+    shrink-only baseline.
+    """
+    actuator = FakeActuator()
+    started, allow_release = asyncio.Event(), asyncio.Event()
+
+    async def release_action() -> ActuationResult:
+        started.set()
+        await allow_release.wait()
+        return release_result
+
+    actuator.actions[ActuationOperation.FORCE_RECEIVE] = release_action
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock)
+    deadline = virtual_clock() + 1
+    old = effect(ActuationOperation.FORCE_RECEIVE, epoch=3, attempt="old-off")
+    new = effect(epoch=4, attempt="new-on")
+    old_settlement = asyncio.create_task(lane.settle(old, deadline_monotonic=deadline))
+    await virtual_clock.elapse(0)
+    assert started.is_set()
+    new_settlement = asyncio.create_task(lane.settle(new, deadline_monotonic=deadline))
+    await virtual_clock.elapse(0)
+    # The key is already out while the release is still unconfirmed:
+    # only the wire handoff was awaited, never the settlement.
+    assert [call[1] for call in actuator.calls] == [
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+    ]
+    assert not old_settlement.done()
+    new_settled = await new_settlement
+    assert new_settled is not None and new_settled.result is ActuationResult.ACCEPTED
+    allow_release.set()
+    old_settled = await old_settlement
+    assert old_settled is not None and old_settled.result is release_result
+    assert [call[1] for call in actuator.calls] == [
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+    ]
+    # A duplicate of the old release after the new key completed never
+    # reaches the wire again.
+    assert await lane.settle(old, deadline_monotonic=deadline) is None

@@ -2068,7 +2068,9 @@ class UsbAudioDriver:
             )
             return AudioCandidateList(
                 "usb_topology",
-                candidates_for_serial_port(snapshot, serial_port, **prefer),
+                candidates_for_serial_port(
+                    snapshot, serial_port, identity=self._usb_identity, **prefer
+                ),
             )
         # Windows topology empty or late: the English-substring fallback's
         # offer (every candidate far), with the source recorded.

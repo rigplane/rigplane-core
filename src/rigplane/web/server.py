@@ -212,7 +212,10 @@ from .handlers import (  # noqa: TID251
     DiagnosticsHandler,
     ScopeHandler,
 )
-from .handlers.audio import browser_tx_audio_facts  # noqa: TID251
+from .handlers.audio import (  # noqa: TID251
+    ListeningPipelineFactory,
+    browser_tx_audio_facts,
+)
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
 from ..core.host_guard import (  # noqa: TID251
@@ -1153,6 +1156,7 @@ class WebConfig:
     # PCM16↔Opus switching on detected slow/lossy links. Off (default) =
     # static MOR-584 per-connection codecs, never switched mid-stream.
     audio_adaptive_egress: bool = False
+    listening_pipeline_factory: ListeningPipelineFactory | None = None
     # Extra Host-header names admitted by the Host allowlist (MOR-2880).
     # Repeatable via the CLI's --allowed-host flag.
     allowed_hosts: tuple[str, ...] = ()
@@ -1525,6 +1529,7 @@ class WebServer:
             on_client_count_change=self._broadcast_ws_client_state_update,
             on_rx_start_status_change=self._on_rx_start_status_change,
             adaptive_egress=self._config.audio_adaptive_egress,
+            listening_pipeline_factory=self._config.listening_pipeline_factory,
         )
         self._hardware_scope_available = _supports_scope(radio)
         # Gated WebRTC transport session manager (A2.3 / MOR-307). Lazily
@@ -4718,13 +4723,19 @@ class WebServer:
         backend = getattr(radio, "backend_id", None) if radio is not None else None
         radio_payload = self._radio_runtime_payload()
         health = self._build_radio_health()
-        busy, _retry = self._startup_busy_hold()
+        busy, retry = self._startup_busy_hold()
         if busy:
             readiness = "radio_session_busy"
-            message = (
-                "The radio's LAN session is held by another client; retrying "
-                "— stop the other client to connect sooner."
-            )
+            if retry is not None:
+                message = (
+                    "The radio may still be closing the previous session; "
+                    f"reconnecting in {retry:.0f} s."
+                )
+            else:
+                message = (
+                    "The radio may still be closing the previous session; "
+                    "reconnecting automatically."
+                )
         elif self._operator_disconnect_active():
             readiness = "operator_disconnected"
             message = "Disconnected by the operator."

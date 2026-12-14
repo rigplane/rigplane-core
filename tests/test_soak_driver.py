@@ -1387,14 +1387,25 @@ async def test_periodic_heartbeat_survives_delayed_reply(
         await controller.settle()
 
 
-async def test_renew_gives_a_session_its_full_lease_whatever_its_age() -> None:
+@pytest.mark.parametrize(
+    "renew_timeout_s",
+    [soak_driver._TX_RENEW_TIMEOUT_S, 0],
+    ids=["default-timeout", "reply-later-than-timeout"],
+)
+async def test_renew_gives_a_session_its_full_lease_whatever_its_age(
+    monkeypatch: pytest.MonkeyPatch,
+    renew_timeout_s: float,
+) -> None:
     """The leak check after a TX cycle must not depend on the leases' phase.
 
     The cycle renews every live lease just before it closes its clients, so a
     session that is not ended by its channel's loss stays a full ``TTL_MS``.
     Driven on a virtual clock seeded from the controller's own clock: a lease
     aged to within 1.5 s of its end is back at the full ``TTL_MS`` after
-    ``renew``, deterministically.
+    ``renew``, deterministically. ``renew`` is best effort and returns
+    silently if the reply misses ``_TX_RENEW_TIMEOUT_S``. The test therefore
+    waits for the server to apply the beat instead of assuming the reply came
+    inside ``_TX_RENEW_TIMEOUT_S``.
     """
     from rigplane.runtime.controller_authority import ControllerAuthority
 
@@ -1409,8 +1420,15 @@ async def test_renew_gives_a_session_its_full_lease_whatever_its_age() -> None:
             (session,) = controller._sessions.values()
             clock.advance((ControllerAuthority.TTL_MS - 1500) / 1000)
             assert session.deadline - clock() == pytest.approx(1.5)
+            if renew_timeout_s != soak_driver._TX_RENEW_TIMEOUT_S:
+                monkeypatch.setattr(soak_driver, "_TX_RENEW_TIMEOUT_S", renew_timeout_s)
             await client.renew()
             ttl = ControllerAuthority.TTL_MS / 1000
+            await await_until(
+                lambda: session.deadline - clock() == pytest.approx(ttl),
+                timeout=30.0,
+                description="the server applying the renewed lease deadline",
+            )
             assert session.deadline - clock() == pytest.approx(ttl)
             # A leaked session then outlives the check window by at least one
             # reaper tick, so the reaper cannot end it inside the window: the

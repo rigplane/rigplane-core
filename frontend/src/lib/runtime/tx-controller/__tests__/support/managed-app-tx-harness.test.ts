@@ -43,8 +43,11 @@ describe('ManagedAppTxHarness', () => {
     expect(harness.emitServerSnapshot({ intent: 'rx', lastError: 'rejected' })).toMatchObject({
       phase: 'failed', fault: 'rejected', fresh: true,
     });
+    // MOR-5457: stale retains the last server truth unverified — the
+    // fault above stays projected, with `fresh: false` and the
+    // observation no longer verified, instead of collapsing to idle.
     expect(harness.emitStale()).toMatchObject({
-      phase: 'idle', intent: null, radioTx: 'unknown', fresh: false,
+      phase: 'failed', intent: null, radioTx: 'unknown', fresh: false, fault: 'rejected',
     });
   });
 

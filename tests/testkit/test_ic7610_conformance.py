@@ -56,6 +56,7 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.radio import IcomRadio
 from rigplane.rig_loader import load_rig
 from rigplane.scope import ScopeAssembler
+from rigplane.testing.timing import await_until
 
 from rigplane_testkit.icom import (
     _CMD_ACK,
@@ -73,6 +74,7 @@ from testkit.ic7610_fakes import ic7610_lan_fake, ic7610_usb_fake
 from testkit.test_simulator_drop_session import _login_and_claim
 from testkit.test_simulator_faults import (
     _UdpClient,
+    _ayt,
     _conninfo,
     _header,
     _login,
@@ -666,7 +668,13 @@ async def test_handshake_structure_matches_ledger(tmp_path) -> None:
     mock = MockIcomRadio()
     await mock.start()
     out = tmp_path / "handshake.jsonl"
-    recorder = IcomSessionRecorder(_HOST, mock.control_port, out)
+    recorder = IcomSessionRecorder(
+        _HOST,
+        mock.control_port,
+        out,
+        upstream_host=_HOST,
+        strict_upstream_source=True,
+    )
     await recorder.start()
     radio = IcomRadio(
         host=_HOST,
@@ -697,6 +705,92 @@ async def test_handshake_structure_matches_ledger(tmp_path) -> None:
     # do not place the first CI-V data. The t-cut below also drops this
     # session's own rows at/after civ_start (the disconnect exchange);
     # pings/idle are dropped by _control_steps.
+    sim_rows = _handshake_control_rows(records, civ_start)
+    recorded_rows = [
+        row for row in _load_control_windows() if row["window"] == "handshake"
+    ]
+    observed = _compare_handshake(recorded_rows, sim_rows)
+    _assert_ledger_exact(observed, _is_handshake_key)
+
+
+async def test_handshake_ignores_foreign_upstream_are_you_there(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stray Are-You-There from a non-radio peer on the control upstream
+    socket must not be recorded as r2c traffic or shift handshake slots
+    (MOR-5635)."""
+    mock = MockIcomRadio()
+    await mock.start()
+    out = tmp_path / "handshake_foreign.jsonl"
+    recorder = IcomSessionRecorder(
+        _HOST,
+        mock.control_port,
+        out,
+        upstream_host=_HOST,
+        strict_upstream_source=True,
+    )
+    await recorder.start()
+    loop = asyncio.get_running_loop()
+    stranger, _ = await loop.create_datagram_endpoint(
+        asyncio.DatagramProtocol, local_addr=(_HOST, 0)
+    )
+    radio = IcomRadio(
+        host=_HOST,
+        port=recorder.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-7610",
+    )
+
+    dropped_before_inject: int | None = None
+    orig_record = recorder._record
+
+    def _record_and_inject(direction: str, port: str, data: bytes) -> None:
+        nonlocal dropped_before_inject
+        orig_record(direction, port, data)
+        if (
+            dropped_before_inject is None
+            and direction == "r2c"
+            and port == "control"
+            and len(data) == 0x90
+        ):
+            dropped_before_inject = recorder._channels["control"].foreign_dropped
+            stranger.sendto(
+                _ayt(), (_HOST, recorder._channels["control"].upstream_port)
+            )
+
+    monkeypatch.setattr(recorder, "_record", _record_and_inject)
+    connected = False
+    try:
+        with fast_connect():
+            await radio.connect()
+        connected = True
+        assert dropped_before_inject == 0, "expected GUID injection before any drop"
+        await await_until(
+            lambda: recorder._channels["control"].foreign_dropped >= 1,
+            timeout=2.0,
+            description="recorder ignored foreign upstream Are-You-There",
+        )
+    finally:
+        if connected:
+            await radio.disconnect()
+        stranger.close()
+        await recorder.stop()
+        await mock.stop()
+
+    assert recorder._channels["control"].foreign_dropped == 1
+    records = Recording.load(out).records
+    assert not any(
+        record.direction == "r2c"
+        and len(record.data) == 0x10
+        and struct.unpack_from("<H", record.data, 0x04)[0] == 0x03
+        for record in records
+    )
+    civ_start = min(
+        record.t
+        for record in records
+        if record.port == "civ" and extract_civ_frame(record.data) is not None
+    )
     sim_rows = _handshake_control_rows(records, civ_start)
     recorded_rows = [
         row for row in _load_control_windows() if row["window"] == "handshake"

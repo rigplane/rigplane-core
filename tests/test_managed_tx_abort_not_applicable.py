@@ -41,11 +41,14 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
 from rigplane.backends.ic705.serial import Ic705SerialRadio, XieguSerialRadio
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.backends.yaesu_cat.transport import CatCommandRejected, CatTransportError
 from rigplane.commands import parse_civ_frame
 from rigplane.core.state_store import StateStore
 from rigplane.profiles import get_radio_profile
@@ -55,6 +58,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
     ActuationResult,
@@ -62,13 +66,16 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxIntentKind,
     ManagedTxOutcome,
 )
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import attach_managed_tx_composition
+from rigplane_testkit.yaesu import FakeCatRadio
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from test_managed_tx_production_fake_wire import (
     _drain_managed_positive_queue,
     _http_tx_command,
 )
+from test_yaesu_audio import FakeAudioDriver
 
 _TMP_CONFIG = "mor4352-tot.json"
 
@@ -401,6 +408,111 @@ def test_xiegu_actuator_declares_stop_cw_not_applicable(model: str) -> None:
 def test_ic705_actuator_declares_stop_cw_applicable() -> None:
     radio = Ic705SerialRadio(device="/dev/null")
     assert radio.abort_applicable(AbortOperation.STOP_CW) is True
+
+
+def test_ic7300_actuator_declares_stop_cw_applicable() -> None:
+    radio = IcomRadio("", model="IC-7300")
+    assert radio.profile.supports_command("stop_cw")
+    assert radio.abort_applicable(AbortOperation.STOP_CW) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "fails"),
+    [
+        (None, False),
+        # MOR-5656: "?;" to KY00; = nothing is playing, nothing to stop.
+        (CatCommandRejected("?;", command="KY00;"), False),
+        (CatTransportError("port closed"), True),
+    ],
+)
+async def test_ftx1_abort_stop_cw_refusal_means_nothing_to_stop(
+    reply: Exception | None,
+    fails: bool,
+    virtual_clock: VirtualClock,
+) -> None:
+    radio = YaesuCatRadio("/dev/null", profile="ftx1")
+    radio._transport._connected = True
+    radio._transport.write = AsyncMock(side_effect=reply)
+    assert not radio.supports_command("stop_cw")
+    assert radio.supports_command("send_cw")
+    assert radio.abort_applicable(AbortOperation.STOP_CW) is True
+
+    failed = await ManagedTxEffectLane(radio, clock=virtual_clock).settle_abort(
+        EffectToken(1, 1, "cw-stop"),
+        AbortOperation.STOP_CW,
+        deadline_monotonic=virtual_clock() + 1.0,
+    )
+
+    assert (failed is not None) is fails
+    if failed is not None:
+        assert failed.operation is AbortOperation.STOP_CW
+    assert radio._transport.write.await_args.args == ("KY00;",)
+
+
+@pytest.mark.asyncio
+async def test_ftx1_tuner_stop_refusal_stays_rejected() -> None:
+    radio = YaesuCatRadio("/dev/null", profile="ftx1")
+    radio._transport._connected = True
+    radio._transport.write = AsyncMock(side_effect=CatCommandRejected("?;"))
+
+    result = await radio.actuate(
+        EffectToken(1, 1, "tune-stop"),
+        AbortOperation.STOP_TUNE,
+        is_current=lambda: True,
+    )
+
+    assert result is ActuationResult.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_http_ftx1_full_force_release_with_idle_keyer_reports_no_abort_error(
+    tmp_path: Path,
+) -> None:
+    """MOR-5656: the FTX-1 answers "?;" to KY00; when no keyer memory plays.
+
+    Real ``YaesuCatRadio`` over the TCP ``FakeCatRadio`` refusing ``KY``,
+    production composition and HTTP handlers. RED on ea36aca14c: the
+    status document carried ``abortErrors: [stop_cw rejected]`` (bench
+    smoke: 111 of 446 managed documents).
+    """
+    fake = FakeCatRadio()
+    fake.reject("KY")
+    await fake.start()
+    radio = YaesuCatRadio(
+        device=fake.device_url,
+        profile="ftx1",
+        audio_driver=FakeAudioDriver(),  # type: ignore[arg-type]
+    )
+    composition = ManagedTxComposition(radio, config_path=tmp_path / _TMP_CONFIG)
+    install_managed_tx_composition(radio, composition)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))  # type: ignore[arg-type]
+    server.command_queue.bind_connection_generation(lambda: radio)
+    drain: asyncio.Task[None] | None = None
+    try:
+        await radio.connect()
+        assert await await_until(lambda: radio.connected, timeout=5.0)
+        drain = asyncio.create_task(_drain_managed_positive_queue(server))
+        await composition.transport_ready(radio)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        await _http_tx_command(server, "transmit_on")
+        await _await_settled_kind(composition, ManagedTxIntentKind.TRANSMIT)
+        await _http_tx_command(server, "force_off")
+        await _await_settled_kind(composition, ManagedTxIntentKind.RX)
+        assert await await_until(lambda: "KY00;" in fake.commands, timeout=5.0)
+        document = await _managed_tx_http_document(server)
+    finally:
+        if drain is not None:
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
+        await composition.shutdown(asyncio.Event())
+        await radio.disconnect()
+        await fake.stop()
+
+    managed = document["managedTransmit"]
+    assert managed["intent"] == {"kind": "rx"}
+    assert managed["abortErrors"] == []
 
 
 @pytest.mark.parametrize("model", ["G7250", "X6200"])

@@ -252,7 +252,14 @@ async def test_thousands_of_mixed_lines_use_real_parser_scheduler_and_carrier(
         assert path.connection.is_alive()
         assert not path.run.done()
         assert path.peak_pending <= _MAX_PENDING_CLIENT_RESPONSES
-        await virtual_clock.elapse(1)
+        # Past the limiter's one-second window, not exactly onto its edge: a
+        # slot stamped ``x`` leaves once ``now - 1.0`` reaches ``x``, and a 1.0
+        # step lands on that very comparison. When the step crosses a power of
+        # two, ``now - 1.0`` rounds below ``x`` half the time, the whole
+        # previous second still counts and all 24 valid commands of the round
+        # are refused (MOR-5527). The fixture clock starts at the host's own
+        # monotonic reading, so which rounds cross depends on the host.
+        await virtual_clock.elapse(2.0)
     assert len(path.answers) == 48 * 8 * 6
     assert sum(error == -6 for _, error in path.answers) == 48
 

@@ -57,6 +57,8 @@ from .notifier import (
     announced_modulations,
     authority_keyed,
     drive_percent,
+    modulation_line,
+    profile_cw_mode_target,
     project_state,
     supports_data_mode,
     tx_frequency,
@@ -492,7 +494,7 @@ class TciAdapterHandler:
 
     async def _read_modulation(self) -> CommandOutcome:
         state = await self._state()
-        return self._reply(f"modulation:0,{state.modulation};")
+        return self._reply(modulation_line(self._store, state.modulation))
 
     async def _read_split(self) -> CommandOutcome:
         state = await self._state()
@@ -792,13 +794,19 @@ class TciAdapterHandler:
             raise _TciWriteError(f"split write refused: {exc}") from exc
 
     async def _write_modulation(self, args: tuple[str, ...]) -> CommandOutcome:
-        name = args[1].strip().upper()
+        requested = args[1].strip().upper()
+        name = "CW" if requested in ("CW-U", "CW-L") else requested
         # Outside the announced list: ignored per 6.1 (never half-applied).
         if name not in announced_modulations(self._radio):
             return await self._sender_current(self._read_modulation())
         mode, data_on = TCI_TO_CORE_MODE[name]
+        native = (
+            profile_cw_mode_target(self._radio, requested)
+            if name == "CW"
+            else mode.name
+        )
         try:
-            intent = self._intent("set_mode", {"mode": mode.name, "receiver": 0})
+            intent = self._intent("set_mode", {"mode": native, "receiver": 0})
             await self._execute_write(intent)
             ticket = self._capture_ticket()
             if data_on:

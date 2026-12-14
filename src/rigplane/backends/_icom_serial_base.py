@@ -32,6 +32,7 @@ from ..exceptions import (
     TimeoutError as RigplaneTimeoutError,
 )
 from ..radio import CoreRadio
+from ..runtime.startup_steps import startup_step
 from ..types import AudioCodec, ScopeCompletionPolicy, get_audio_capabilities
 
 if TYPE_CHECKING:
@@ -588,7 +589,8 @@ class _IcomSerialRadioBase(CoreRadio):
         # teardown branch).
         owner_stop_epoch = self._owner_stop_epoch
         try:
-            await self._serial_session.connect()
+            with startup_step("transport-open"):
+                await self._serial_session.connect()
         except Exception as exc:
             diagnostic, os_error = serial_open_details(exc)
             message = (
@@ -637,7 +639,8 @@ class _IcomSerialRadioBase(CoreRadio):
         # the radio-not-answering state.
         self._serial_identity_gate_running = True
         try:
-            identity_answered = await self._gate_serial_identity(sweep_bauds=True)
+            with startup_step("identity-probe"):
+                identity_answered = await self._gate_serial_identity(sweep_bauds=True)
         except Exception as exc:
             # MOR-3071 round 5: what the gate does not translate itself
             # (a write OSError on an opened-but-wrong port, CI-V runtime
@@ -718,7 +721,9 @@ class _IcomSerialRadioBase(CoreRadio):
             await self._stop_serial_audio_driver()
             if self._conn_state != RadioConnectionState.CONNECTED:
                 await self._stop_civ_worker()
-                await self._stop_civ_rx_pump()
+                pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                    self._stop_civ_rx_pump()
+                )
                 await self._serial_session.disconnect()
                 self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
                 self._civ_transport = None
@@ -726,11 +731,17 @@ class _IcomSerialRadioBase(CoreRadio):
                 self._civ_stream_ready = False
                 self._civ_recovering = False
                 self._serial_link_health.end_session()
+                if pump_cancelled:
+                    raise asyncio.CancelledError
                 return
-            await super().disconnect()
+            pump_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                super().disconnect()
+            )
             await self._serial_session.disconnect()
             self._ctrl_transport = self._serial_session.control_transport  # type: ignore[assignment]
             self._serial_link_health.end_session()
+            if pump_cancelled:
+                raise asyncio.CancelledError
 
     async def soft_reconnect(self) -> None:
         if (

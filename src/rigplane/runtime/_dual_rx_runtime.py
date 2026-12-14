@@ -76,13 +76,15 @@ def _relative_vfo_routing_available(
     cmd_map: CommandMap | None,
     required: tuple[str, ...],
     transport: RadioTransport | None = None,
+    *,
+    selected_mode: bool = False,
 ) -> bool:
     """Whether relative-role 0x25/0x26 I/O is routable for this profile.
 
-    Two profile-declared schemes route the selected/unselected
-    selector commands, and neither mutates the operator's RX
-    selection (MOR-3754):
+    Profile-declared schemes route the selector commands without mutating
+    the operator's RX selection (MOR-3754):
 
+    * a selected-mode tuple declared for the selected receiver only;
     * a single-RX ``ab`` profile with ``selected_unselected``
       readback — selector 01 names the unselected A/B slot;
     * a dual-RX profile with an explicit ``split_tx_target``
@@ -97,6 +99,12 @@ def _relative_vfo_routing_available(
     """
     if cmd_map is None or not all(cmd_map.has(key) for key in required):
         return False
+    if (
+        selected_mode
+        and profile.set_mode_via_selected
+        and _vfo_readback_for_transport(profile, transport) != "absolute"
+    ):
+        return True
     if split_tx_routes_unselected_selector(profile):
         return True
     return (
@@ -763,6 +771,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             cmd_map,
             (f"get_{role}_freq", f"get_{role}_mode"),
             transport=control_transport_of(self),
+            selected_mode=selected,
         ):
             raise CommandError("direct VFO read is unavailable")
 
@@ -895,6 +904,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             cmd_map,
             (f"set_{role}_mode", f"get_{role}_mode", f"get_{role}_freq"),
             transport=control_transport_of(self),
+            selected_mode=selected,
         ):
             raise CommandError("direct VFO mode is unavailable")
         try:
@@ -1101,6 +1111,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 "direct VFO mode readback contradicts the requested "
                 f"{Mode(mode_code).name} data={int(data)} filter={filter_width}"
             )
+        if selected:
+            self._filter_width = observed.filter_num
         return observed
 
     # ------------------------------------------------------------------

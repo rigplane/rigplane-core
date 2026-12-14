@@ -453,7 +453,10 @@
   onDestroy(stopWatchingTx);
 
   let owned = $derived(txState.intent === 'momentary');
-  let latched = $derived(txState.intent === 'latched');
+  // MOR-5457: a retained (stale) claim carries no intent; a stale snapshot
+  // from any other source must not read as latched either — it would hide
+  // the landscape PTT and route a new press to force-off.
+  let latched = $derived(txState.fresh && txState.intent === 'latched');
   // The server projection is the only displayed RF truth; stale never means RX.
   let managedTxRf: 'on' | 'off' | 'unknown' = $derived(
     txState.radioTx === 'on' || txState.txRisk === 'confirmed-on'
@@ -493,7 +496,7 @@
   // swaps the PTT button, and a hold must outlive the button it started on.
   const pttGesture = createManagedTxGesture(
     {
-      latched: () => txCtl.snapshot().intent === 'latched',
+      latched: () => { const s = txCtl.snapshot(); return s.fresh && s.intent === 'latched'; },
       transmitAvailable: () => txCtl.snapshot().fresh,
       latchAllowed: () => runtime.pttStyle !== 'momentary',
     },
@@ -647,8 +650,10 @@
         <ChevronRight size={20} />
       </button>
       <span class="m-ls-filter">{activeVfo.filter}</span>
-      {#if txCapable}
-        <!-- Unkey is never gated (NEVER_GUARDED.unkey). -->
+      {#if txCapable || pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
+        <!-- Unkey is never gated (NEVER_GUARDED.unkey). MOR-5457: the
+             retained claim offers it even while a real socket close has
+             cleared the live capability view. -->
         <button
           type="button"
           class="m-ls-unkey"
@@ -656,7 +661,7 @@
           title="Unkey transmitter"
           onclick={() => txCtl.forceOff()}
         >UNKEY</button>
-        {#if !latched}
+        {#if txCapable && !latched}
           <button
             class="m-ls-ptt"
             {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
@@ -1102,28 +1107,28 @@
          Both buttons attach the layout's one `pttHold`; the FAB adds
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
-    {#if txCapable}
-      {#if pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
-        <!-- MOR-5456 (round 4): the same ONE claim that keeps the
-             possible-TX lamp lit — while a release is owed/unconfirmed
-             the portrait control offers UNKEY through the existing
-             forceOff path, never PTT. Tapping releases; it never keys,
-             and nothing new blocks transmit. -->
-        <button
-          type="button"
-          class="m-portrait-unkey"
-          aria-label="Unkey transmitter"
-          title="Unkey transmitter"
-          data-testid="ptt-fab-unkey"
-          onclick={() => txCtl.forceOff()}
-        >UNKEY</button>
-      {:else}
-        <PttFab
-          mode={pttMode}
-          hold={pttHold}
-          claim={pttFabClaim}
-        />
-      {/if}
+    {#if pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
+      <!-- MOR-5456 (round 4): the same ONE claim that keeps the
+           possible-TX lamp lit — while a release is owed/unconfirmed
+           the portrait control offers UNKEY through the existing
+           forceOff path, never PTT. Tapping releases; it never keys,
+           and nothing new blocks transmit. MOR-5457: this branch reads
+           the shared claim alone, so a real socket close (which clears
+           the live capability view) cannot remove the release action. -->
+      <button
+        type="button"
+        class="m-portrait-unkey"
+        aria-label="Unkey transmitter"
+        title="Unkey transmitter"
+        data-testid="ptt-fab-unkey"
+        onclick={() => txCtl.forceOff()}
+      >UNKEY</button>
+    {:else if txCapable}
+      <PttFab
+        mode={pttMode}
+        hold={pttHold}
+        claim={pttFabClaim}
+      />
     {/if}
   </nav>
 

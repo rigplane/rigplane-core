@@ -44,6 +44,15 @@
   let txIndication = $derived(
     claim === 'on-air' || claim === 'owed-on-air' ? 'on' : claim === 'unconfirmed' || claim === 'owed' ? 'uncertain' : null,
   );
+  // MOR-5457: while the claim is retained through a control-socket gap
+  // (`fresh: false`), this App-owned host is the warning and release
+  // surface of last resort — it reads the shared claim alone, never the
+  // live capability view (a real socket close clears capabilities, the
+  // mobile UNKEY and the desktop RX/TX surface, and desktop-v2 suppresses
+  // this lamp in favour of its own). The release stays reachable here
+  // until the claim clears or verifies.
+  let retainedClaim = $derived(!txState.fresh && (claim === 'owed' || claim === 'owed-on-air' || claim === 'unconfirmed'));
+  let showLamp = $derived(txIndication !== null && (showTxIndication || retainedClaim));
 
   // MOR-1240: while powered off, the overlay's top edge follows the
   // layout's real status bar through CSS alone: StatusBar publishes its
@@ -133,7 +142,7 @@
     </div>
   {/if}
 
-  {#if showTxIndication && txIndication}
+  {#if showLamp}
     <div
       class="global-tx" data-testid="global-tx-indication" data-tx={txIndication} aria-live="assertive"
       aria-label={txIndication === 'uncertain' ? t('core.rxTx.rf.unconfirmed') : undefined}
@@ -141,6 +150,14 @@
       <span class="global-tx-lamp" class:hollow={txIndication === 'uncertain'} aria-hidden="true"></span>
       <span>TX</span>
     </div>
+    {#if retainedClaim && (claim === 'owed' || claim === 'owed-on-air')}
+      <!-- Unkey is never gated: the retained claim's release action. -->
+      <button
+        type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
+        aria-label="Unkey transmitter" title="Unkey transmitter"
+        onclick={() => tx.forceOff()}
+      >UNKEY</button>
+    {/if}
   {/if}
 
   {#if txState.fault || txState.notice}
@@ -265,6 +282,24 @@
   /* The slot is reserved at the widest text this lamp row can show (`TX`),
      so a transition between the two states never moves the centred badge. */
   .global-tx > span:last-child { min-inline-size: 2ch; }
+
+  .global-tx-unkey {
+    position: fixed;
+    top: calc(var(--rp-chrome-top, 0px) + 30px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10001;
+    padding: 6px 18px;
+    border: 1.5px solid var(--v2-accent-red, #ef4444);
+    border-radius: 6px;
+    font-family: var(--font-mono, 'Roboto Mono', monospace);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: #fff;
+    background: rgba(185, 28, 28, 0.9);
+    cursor: pointer;
+  }
 
   .global-tx-fault {
     top: calc(var(--rp-chrome-top, 0px) + 28px); /* MOR-3845 */
