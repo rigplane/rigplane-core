@@ -1969,7 +1969,10 @@ class UsbAudioDriver:
                     and config is self._config
                 ):
                     self._last_good_tree = (
-                        system, serial_port, self._monotonic(), records
+                        system,
+                        serial_port,
+                        self._monotonic(),
+                        records,
                     )
         try:
             selected = await bounded_portaudio_pool.run_bounded(

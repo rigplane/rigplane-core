@@ -706,8 +706,10 @@ async def test_tree_cache_is_scoped_to_driver_port_and_in_budget_reads(
     elif change == "rebind":
         driver.set_serial_port("COM4")
         driver.set_serial_port("COM3")
-    mode = "late" if change == "late_after_good" else (
-        "pending" if change == "pending" else "timeout"
+    mode = (
+        "late"
+        if change == "late_after_good"
+        else ("pending" if change == "pending" else "timeout")
     )
     with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
         await driver._select_devices_bounded(direction="rx")
