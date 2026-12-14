@@ -983,6 +983,14 @@ class AudioBroadcaster:
             }
             if detail.pairing_check is not None:
                 payload["detail"]["pairingCheck"] = detail.pairing_check
+            if detail.tree_overrun is not None:
+                tree = detail.tree_overrun
+                payload["detail"]["treeReadCause"] = tree.cause
+                payload["detail"]["treeReadDurationMs"] = tree.duration_ms
+                if tree.tree_source is not None:
+                    payload["detail"]["treeSource"] = tree.tree_source
+                if tree.tree_age_ms is not None:
+                    payload["detail"]["treeAgeMs"] = tree.tree_age_ms
         return {"schemaVersion": 1, "failure": payload}
 
     async def _radio_audio_candidates(self) -> AudioCandidateList | None:

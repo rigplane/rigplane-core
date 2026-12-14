@@ -446,6 +446,12 @@ class AudioStartFailureDetailPublic(_Strict):
     reason: str
     candidates: list[AudioCandidateSummaryPublic] | None
     pairingCheck: str = Field(default=None)
+    treeReadCause: Literal[
+        "native_pending", "powershell_fallback", "pool_saturated"
+    ] = Field(default=None)
+    treeReadDurationMs: int = Field(default=None)
+    treeSource: Literal["last_good"] = Field(default=None)
+    treeAgeMs: int = Field(default=None)
 
 
 class AudioReceiveFailurePublic(_Strict):

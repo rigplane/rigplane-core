@@ -144,6 +144,7 @@ def _summaries_align(failure):
 
 @pytest.mark.parametrize("refusal", ["timeout", "unmatched-names"])
 async def test_generated_picker_candidates_reach_audio_start_api(monkeypatch, refusal):
+    monkeypatch.setattr(usb_driver, "_last_good_tree", None)
     session = _w3_padded_session()
     if refusal == "unmatched-names":
         for row in session["raw"]["windows"]["devnodes"]:
@@ -208,6 +209,9 @@ async def test_generated_picker_candidates_reach_audio_start_api(monkeypatch, re
             if refusal == "timeout"
             else "no_unique_same_host_api_pair"
         )
+        if refusal == "timeout":
+            assert failure["detail"]["treeReadCause"] == "native_pending"
+            assert failure["detail"]["treeReadDurationMs"] >= 0
         candidates = failure["candidates"]
         expected = {(1, "capture"), (2, "capture"), (5, "render"), (6, "render")}
         assert {(c["portAudioIndex"], c["direction"]) for c in candidates} == expected
