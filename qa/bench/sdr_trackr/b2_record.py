@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# Stream RX IQ to the NAS: python b2_record.py --seconds 30 --rate 2000000 --freq 10000000 --gain-mode auto --name wwv --metadata wwv.json
+import argparse
+import ctypes as c
+import datetime
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import receipt
+
+def main():
+    p = argparse.ArgumentParser(description='Stream CF32 RX samples over SSH')
+    p.add_argument('--seconds', type=float, required=True); p.add_argument('--rate', type=float, required=True)
+    p.add_argument('--freq', type=float, required=True); p.add_argument('--gain-mode', choices=['auto', 'manual'], required=True)
+    p.add_argument('--gain', type=float); p.add_argument('--name', required=True); p.add_argument('--metadata', required=True)
+    p.add_argument('--soapy-lib'); p.add_argument('--dry-run', action='store_true'); receipt.argument(p); a = p.parse_args()
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', a.name): p.error('--name must contain only letters, digits, underscore or hyphen')
+    if a.rate <= 0 or a.freq <= 0 or a.seconds <= 0: p.error('rate, freq and seconds must be positive')
+    if (a.gain_mode == 'manual') != (a.gain is not None): p.error('manual mode requires --gain; auto forbids it')
+    remote = '/volume3/agent-backups/sdr-iq/' + a.name + '.cf32'
+    plan = {'file': remote, 'rate': a.rate, 'centre': a.freq, 'gain_mode': a.gain_mode, 'gain_db': a.gain, 'seconds': a.seconds}
+    result = {'status': 'dry-run', **plan}
+    if a.dry_run:
+        print(json.dumps(result, indent=2)); receipt.append(a.receipt, result); return
+    proc = None; device = stream = None; active = False
+    count = overflow = size = 0; digest = hashlib.sha256()
+    result = {'status': 'error', **plan}
+    try:
+        root = Path.home() / 'rigplane-sdr-test/RigPlane Pro TEST ONLY.app/Contents/Resources'
+        libs = glob.glob(str(root / '**/libSoapySDR.0.9.dylib'), recursive=True)
+        path = a.soapy_lib or (libs[0] if len(libs) == 1 else None)
+        if not path: raise RuntimeError('Supply --soapy-lib; bundled library was not uniquely located')
+        modules = glob.glob(str(root / '**/lib*SDRplay*.so'), recursive=True) + glob.glob(str(root / '**/lib*sdrplay*.so'), recursive=True)
+        if modules: os.environ.setdefault('SOAPY_SDR_PLUGIN_PATH', os.path.dirname(modules[0]))
+        lib = c.CDLL(path, mode=c.RTLD_GLOBAL)
+        def fn(name, ret, args):
+            f = getattr(lib, 'SoapySDRDevice_' + name); f.restype = ret; f.argtypes = args; return f
+        v, i, z, d = c.c_void_p, c.c_int, c.c_size_t, c.c_double
+        device = fn('makeStrArgs', v, [c.c_char_p])(b'driver=sdrplay')
+        if not device: raise RuntimeError('Unable to open SDRplay')
+        def check(code, action):
+            if code != 0: raise RuntimeError(f'{action}: Soapy error {code}')
+        check(fn('setSampleRate', i, [v,i,z,d])(device,1,0,a.rate), 'set rate')
+        check(fn('setFrequency', i, [v,i,z,d,v])(device,1,0,a.freq,None), 'set frequency')
+        check(fn('setGainMode', i, [v,i,z,c.c_bool])(device,1,0,a.gain_mode == 'auto'), 'set gain mode')
+        if a.gain is not None: check(fn('setGain', i, [v,i,z,d])(device,1,0,a.gain), 'set gain')
+        ch = (z * 1)(0)
+        stream = fn('setupStream', v, [v,i,c.c_char_p,c.POINTER(z),z,v])(device,1,b'CF32',ch,1,None)
+        if not stream: raise RuntimeError('setupStream failed')
+        proc = subprocess.Popen(['ssh', 'root@100.115.185.21', 'cat > ' + remote], stdin=subprocess.PIPE)
+        check(fn('activateStream', i, [v,v,i,c.c_longlong,z])(device,stream,0,0,0), 'activate stream'); active = True
+        result['start_time'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        target = int(a.seconds * a.rate); block = max(1, int(a.rate * .02)); buf = (c.c_float * (block * 2))()
+        buffers = (v * 1)(c.cast(buf, v)); flags = i(); when = c.c_longlong()
+        read = fn('readStream', i, [v,v,c.POINTER(v),z,c.POINTER(i),c.POINTER(c.c_longlong),c.c_long])
+        while count < target:
+            n = read(device,stream,buffers,min(block,target-count),c.byref(flags),c.byref(when),1000000)
+            if n == -4:
+                overflow += 1; print(f'RX overflow: {overflow}', flush=True); continue
+            if n <= 0: raise RuntimeError(f'readStream failed: {n}')
+            chunk = c.string_at(buf, n * 8)
+            proc.stdin.write(chunk); digest.update(chunk); count += n; size += len(chunk)
+        proc.stdin.close(); rc = proc.wait(); proc = None
+        if rc: raise RuntimeError(f'ssh exited with status {rc}')
+        result['status'] = 'ok'
+    except BaseException as e:
+        result['error'] = str(e); raise
+    finally:
+        if proc:
+            if proc.stdin:
+                try: proc.stdin.close()
+                except (BrokenPipeError, OSError): pass
+            proc.wait()
+        if device and stream:
+            if active: fn('deactivateStream', i, [v,v,i,c.c_longlong])(device,stream,0,0)
+            fn('closeStream', i, [v,v])(device,stream)
+        if device: fn('unmake', i, [v])(device)
+        result.update(sample_count=count, overflow_count=overflow, bytes=size, sha256=digest.hexdigest())
+        Path(a.metadata).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+        receipt.append(a.receipt, result)
+    print(json.dumps(result, indent=2))
+if __name__ == '__main__': main()
