@@ -1111,6 +1111,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 "direct VFO mode readback contradicts the requested "
                 f"{Mode(mode_code).name} data={int(data)} filter={filter_width}"
             )
+        if selected:
+            self._filter_width = observed.filter_num
         return observed
 
     # ------------------------------------------------------------------
