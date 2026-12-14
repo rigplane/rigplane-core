@@ -587,7 +587,7 @@ async def test_tree_overrun_reuses_only_recent_good_tree(
 ):
     from rigplane.audio import usb_driver
 
-    backend, _ = _inject_windows(monkeypatch, _w3_session())
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
     fail = False
 
     async def bounded(fn, *, what, **_kwargs):
@@ -601,6 +601,7 @@ async def test_tree_overrun_reuses_only_recent_good_tree(
         backend=backend, serial_port="COM3", monotonic=virtual_clock
     )
     first = await driver._select_devices_bounded(direction="rx")
+    assert tuple(device.index for device in first) == (1, 5)
     virtual_clock.advance(age)
     fail = True
     if uses_cache:
@@ -621,7 +622,7 @@ async def test_tree_overrun_reuses_only_recent_good_tree(
 async def test_cached_tree_does_not_select_missing_endpoint(monkeypatch, virtual_clock):
     from rigplane.audio import usb_driver
 
-    backend, _ = _inject_windows(monkeypatch, _w3_session())
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
     fail = False
 
     async def bounded(fn, *, what, **_kwargs):
@@ -638,12 +639,18 @@ async def test_cached_tree_does_not_select_missing_endpoint(monkeypatch, virtual
     backend._devices = [
         device for device in backend._devices if int(device.id) != rx.index
     ]
+    # Use a fresh driver so a previous successful selection cannot mask a
+    # selection made during the retry; the topology cache is process-wide.
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
     fail = True
     with pytest.raises(usb_driver.AudioDeviceSelectionError) as raised:
         await driver._select_devices_bounded(direction="rx")
     tree = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
     assert tree == usb_driver.UsbTreeOverrun("native_pending", 125, "last_good", 125)
     assert driver.selected_rx_device is None
+    assert driver.selected_tx_device is None
 
 
 async def test_saturated_pool_reports_overrun_when_pairing_cannot_run(
