@@ -25,6 +25,7 @@ from rigplane.web.protocol import (
     encode_scope_granted,
     decode_scope_granted,
 )
+from rigplane_testkit.scope_golden import scope_golden_document
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "scope-wire"
 
@@ -59,6 +60,20 @@ def test_roundtrip_and_source_identity():
         ).source_id
         == "radio:sub"
     )
+
+
+def test_golden_document_preserves_present_optional_wire_fields():
+    plain = scope_golden_document(frame())
+    assert "device_id" not in plain and "levels" not in plain
+    enriched = frame(
+        source="iq_fft", device_id="acquisition-b", levels=ScopeLevels(255, -120, 0.5)
+    )
+    spec = importlib.util.spec_from_file_location(
+        "scope_reference_decoder", FIXTURES / "reference_decoder.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert scope_golden_document(enriched) == module.decode(encode_scope_frame_v2(enriched))
 
 
 @pytest.mark.parametrize("pixels", [b"\x00\x7f\x80\xff", None])
@@ -207,7 +222,7 @@ def test_golden_fixtures_and_standalone_decoder():
             decoded["epoch"],
             decoded["seq"],
             decoded["sent_at_ms"],
-            decoded["device_id"],
+            decoded.get("device_id"),
             ScopeLevels(**decoded["levels"]) if "levels" in decoded else None,
         )
         assert reference == expected

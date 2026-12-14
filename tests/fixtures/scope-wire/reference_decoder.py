@@ -15,7 +15,7 @@ class ReferenceFrame(TypedDict):
     levels: NotRequired[ReferenceLevels]
     source: Literal["radio", "audio_fft", "iq_fft"]
     source_id: str
-    device_id: str | None
+    device_id: NotRequired[str]
     receiver: int | None
     view_start_hz: float
     view_end_hz: float
@@ -111,7 +111,6 @@ def decode(data: bytes) -> ReferenceFrame:
     result = ReferenceFrame(
         source=_KINDS[kind],
         source_id=identity.decode("ascii"),
-        device_id=device_id,
         receiver=None if receiver == 65535 else receiver,
         view_start_hz=start,
         view_end_hz=end,
@@ -124,6 +123,8 @@ def decode(data: bytes) -> ReferenceFrame:
         seq=seq,
         sent_at_ms=None if stamp == -1 else stamp,
     )
+    if device_id is not None:
+        result["device_id"] = device_id
     if levels is not None:
         result["levels"] = levels
     return result

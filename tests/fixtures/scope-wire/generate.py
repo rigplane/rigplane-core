@@ -70,8 +70,6 @@ def generate(destination: Path) -> None:
     for name, frame in fixtures().items():
         destination.joinpath(name + ".bin").write_bytes(encode_scope_frame_v2(frame))
         fields = scope_golden_document(frame)
-        if fields["levels"] is None:
-            del fields["levels"]
         # One line per sidecar: pixels stay a JSON array (same contract),
         # just without the one-number-per-line pretty printing.
         destination.joinpath(name + ".json").write_text(
