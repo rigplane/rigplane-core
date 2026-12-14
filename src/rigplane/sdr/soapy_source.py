@@ -385,6 +385,19 @@ class SoapyIqSource:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._callback_warned = False
+        self._stream_activated_at: float | None = None
+        self._first_sample_delay_s: float | None = None
+        self._startup_high_water_s = 0.0
+
+    @property
+    def stream_activated_at(self) -> float | None:
+        with self._lock:
+            return self._stream_activated_at
+
+    @property
+    def startup_high_water_s(self) -> float:
+        with self._lock:
+            return self._startup_high_water_s
 
     # -- IqSource lifecycle ---------------------------------------------------
 
@@ -503,6 +516,8 @@ class SoapyIqSource:
             finally:
                 if session is not None:
                     session.close()
+                with self._lock:
+                    self._stream_activated_at = None
             if saw_live_read:
                 if warned:
                     logger.info("SoapySDR stream recovered")
@@ -534,6 +549,9 @@ class SoapyIqSource:
         )
         session.apply_config(*self._config_snapshot())
         session.open_stream(sdr.SOAPY_SDR_CF32)
+        with self._lock:
+            self._stream_activated_at = self._clock()
+            self._first_sample_delay_s = None
 
         ranges = device.getFrequencyRange(sdr.SOAPY_SDR_RX, 0)
         with self._lock:
@@ -575,6 +593,18 @@ class SoapyIqSource:
             if ret < 0:
                 raise RuntimeError(f"readStream returned {ret}")
             saw_live_read = True
+
+            with self._lock:
+                if (
+                    self._first_sample_delay_s is None
+                    and self._stream_activated_at is not None
+                ):
+                    self._first_sample_delay_s = (
+                        self._clock() - self._stream_activated_at
+                    )
+                    self._startup_high_water_s = max(
+                        self._startup_high_water_s, self._first_sample_delay_s
+                    )
 
             block = IqBlock(
                 samples=self._buffer[:ret].copy(),

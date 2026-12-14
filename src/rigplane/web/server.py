@@ -2062,18 +2062,20 @@ class WebServer:
         )
         state = "error" if last_error is not None else "disabled"
         if source is not None and source.active and source.started_at is not None:
+            activated_at = source.stream_activated_at
             last_frame = (
                 self._scope_hub.health("iq_fft").last_frame_at
                 if self._scope_hub is not None
                 else None
             )
-            current_frame = last_frame is not None and last_frame >= source.started_at
-            last = (
-                max(source.started_at, last_frame)
-                if last_frame is not None
-                else source.started_at
+            current_frame = (
+                activated_at is not None
+                and last_frame is not None
+                and last_frame >= activated_at
             )
-            if asyncio.get_running_loop().time() - last > FRAME_STALE_S:
+            last = last_frame if current_frame else activated_at
+            grace = FRAME_STALE_S if current_frame else source.start_grace_s
+            if last is not None and asyncio.get_running_loop().time() - last > grace:
                 state = "reconnecting"
             else:
                 state = "streaming" if current_frame else "starting"
@@ -2086,6 +2088,7 @@ class WebServer:
             if self._iq_scope_source
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
+            "overflowPerMin": source.overflow_per_min if source is not None else 0,
             "lastError": last_error,
         }
 

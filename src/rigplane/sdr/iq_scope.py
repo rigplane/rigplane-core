@@ -450,6 +450,7 @@ class IqFftScope:
         # Reentrant: frame callbacks run on the worker thread under the
         # lock and may call the display setters back.
         self._lock = threading.RLock()
+        self._queue_lock = threading.Lock()
         self._closed = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -471,14 +472,15 @@ class IqFftScope:
         and counted in :attr:`dropped_blocks` when it overflows.
         Feeding a closed sink is ignored.
         """
-        with self._lock:
+        with self._queue_lock:
             if self._closed:
                 return
             if len(self._queue) >= _QUEUE_LIMIT:
                 self._queue.popleft()
                 self._dropped_blocks += 1
             self._queue.append(block)
-        self._ensure_worker()
+        if self._thread is None:
+            self._ensure_worker()
 
     @property
     def dropped_blocks(self) -> int:
@@ -526,10 +528,11 @@ class IqFftScope:
     def close(self) -> None:
         """Stop the worker thread and drop queued state; idempotent."""
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._queue.clear()
+            with self._queue_lock:
+                if self._closed:
+                    return
+                self._closed = True
+                self._queue.clear()
             self._zoom = None
             self._zoom_buf = []
             self._zoom_len = 0
@@ -558,7 +561,7 @@ class IqFftScope:
         """Start the fps worker thread once, lazily."""
         if not self._start_worker:
             return
-        with self._lock:
+        with self._queue_lock:
             if self._closed or self._thread is not None:
                 return
             self._stop_event.clear()
@@ -566,7 +569,7 @@ class IqFftScope:
                 target=self._worker_loop, name=_WORKER_NAME, daemon=True
             )
             self._thread = thread
-        thread.start()
+            thread.start()
 
     def _worker_loop(self) -> None:
         interval = 1.0 / self._fps
@@ -589,16 +592,12 @@ class IqFftScope:
         the lock.
         """
         callback = self._callback
-        if callback is None:
+        with self._queue_lock:
+            blocks = list(self._queue)
             self._queue.clear()
+        if callback is None:
             return
-
-        blocks: list[IqBlock] = []
-        overflow = False
-        while self._queue:
-            block = self._queue.popleft()
-            blocks.append(block)
-            overflow = overflow or block.overflow
+        overflow = any(block.overflow for block in blocks)
 
         if self._tx_active:
             # Blocks are discarded; the zoom stream resumes from a

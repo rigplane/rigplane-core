@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import errno
 import math
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Literal
 from uuid import uuid4
@@ -93,9 +95,12 @@ class IqFftSource:
         self._callbacks: list[Callable[[NativeFrame], None]] = []
         self._active = False
         self._close_pending = False
+        self._close_task: asyncio.Task[None] | None = None
         self._started_at: float | None = None
         self.last_live_frame_at: float | None = None
         self._overflow_count = 0
+        self._overflow_times: deque[float] = deque()
+        self._stats_lock = threading.Lock()
         self._failure_reason: IqFailureReason | None = None
         self._last_error: str | None = None
         self._producer = self._make_producer() if provider is not None else None
@@ -136,8 +141,25 @@ class IqFftSource:
         return self._started_at
 
     @property
+    def stream_activated_at(self) -> float | None:
+        return getattr(self._provider, "stream_activated_at", self._started_at)
+
+    @property
+    def start_grace_s(self) -> float:
+        return FRAME_STALE_S + getattr(self._provider, "startup_high_water_s", 0.0)
+
+    @property
     def overflow_count(self) -> int:
-        return self._overflow_count
+        with self._stats_lock:
+            return self._overflow_count
+
+    @property
+    def overflow_per_min(self) -> int:
+        now = time.monotonic()
+        with self._stats_lock:
+            while self._overflow_times and self._overflow_times[0] <= now - 60:
+                self._overflow_times.popleft()
+            return len(self._overflow_times)
 
     # Compatibility until the web status (PR4) reads failure_reason/failure_detail; removed in PR4.
     @property
@@ -245,7 +267,9 @@ class IqFftSource:
         self._active = True
         self._last_error = None
         self.last_live_frame_at = None
-        self._overflow_count = 0
+        with self._stats_lock:
+            self._overflow_count = 0
+            self._overflow_times.clear()
         try:
             provider = self._provider
             if provider is None:
@@ -302,6 +326,9 @@ class IqFftSource:
             raise
 
     async def stop(self, *, release: bool = True) -> None:
+        if self._close_task is not None:
+            await asyncio.shield(self._close_task)
+            return
         if not self._active and not self._close_pending:
             return
         if self._active:
@@ -314,25 +341,37 @@ class IqFftSource:
         self._controller = None
         provider = self._provider
         producer = self._producer
-        try:
+
+        def close() -> None:
             try:
-                if isinstance(provider, IqRetuneSource):
-                    provider.on_retune(None)
+                try:
+                    if isinstance(provider, IqRetuneSource):
+                        provider.on_retune(None)
+                finally:
+                    if provider is not None:
+                        provider.on_block(None)
             finally:
-                if provider is not None:
-                    provider.on_block(None)
-        finally:
+                try:
+                    if provider is not None:
+                        provider.close()
+                finally:
+                    if producer is not None:
+                        try:
+                            producer.on_frame(None)
+                        finally:
+                            producer.close()
+
+        self._close_pending = True
+
+        async def finish_close() -> None:
             try:
-                if provider is not None:
-                    self._close_pending = True
-                    provider.close()
-                    self._close_pending = False
+                await asyncio.to_thread(close)
             finally:
-                if producer is not None:
-                    try:
-                        producer.on_frame(None)
-                    finally:
-                        producer.close()
+                self._close_pending = False
+                self._close_task = None
+
+        self._close_task = asyncio.create_task(finish_close())
+        await asyncio.shield(self._close_task)
 
     def replace_provider(self, replacement: IqFftSource) -> None:
         """Apply a replacement during a hub-owned restart."""
@@ -403,7 +442,12 @@ class IqFftSource:
         if not self._active:
             return
         if block.overflow:
-            self._overflow_count += 1
+            now = time.monotonic()
+            with self._stats_lock:
+                self._overflow_count += 1
+                self._overflow_times.append(now)
+                while self._overflow_times and self._overflow_times[0] <= now - 60:
+                    self._overflow_times.popleft()
         if block.center_freq_hz != 0:
             (producer or self.producer).feed(block)
 

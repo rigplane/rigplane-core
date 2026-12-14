@@ -136,6 +136,15 @@ describe('ScopeSourceBadge (MOR-3158)', () => {
     expect(badge.getAttribute('aria-label')).toBe(badge.title);
   });
 
+  it('shows the device drop rate without calling it a transport disconnect', () => {
+    const status = { ...sdr(), overflowPerMin: 7 };
+    const target = mountBadge({ source: 'sdr', sdr: status });
+    const badge = target.querySelector<HTMLElement>('[data-testid="scope-source-badge"]')!;
+    expect(badge.textContent).toContain('SDR overloaded — 7 drops/min, lower the sample rate');
+    expect(badge.title).toContain('7 drops/min');
+    expect(badge.textContent).not.toContain('disconnected');
+  });
+
   it('omits the error separator when lastError is null', () => {
     const target = mountBadge({
       source: 'sdr', sdr: sdr({ state: 'error', lastError: null }),
