@@ -9,6 +9,8 @@ import struct
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import combinations, pairwise
+from statistics import median
 from typing import Callable
 
 from rigplane.core.transport import IcomTransport
@@ -354,11 +356,15 @@ _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
 _RX_MAX_PAYLOAD_BYTES = 256 * 1024
-# Compare the earliest arrivals in successive media windows. A sustained
-# rise across three windows is enough to distinguish clock drift from a spike.
+# Track minima in 125 ms nominal media windows and retain up to 32.
 _RX_CADENCE_WINDOW = 0.125
-_RX_CADENCE_MIN_RISE = 0.011
+_RX_CADENCE_MAX_SAMPLES = 32
+# The legacy fast path requires three consecutive rises of at least 11 ms.
 _RX_CADENCE_SAMPLES = 4
+_RX_CADENCE_MIN_RISE = 0.011
+# The slow path requires both 4 ms/s of phase growth and 40 ms across the span.
+_RX_CADENCE_MIN_SLOPE = 0.004
+_RX_CADENCE_MIN_DRIFT = 0.040
 _CLOCK_EPSILON = 1e-7
 
 _PCM_FRAME_BYTES = {
@@ -369,6 +375,14 @@ _PCM_FRAME_BYTES = {
     AudioCodec.PCM_1CH_16BIT: 2,
     AudioCodec.PCM_2CH_16BIT: 4,
 }
+
+
+def _cadence_slope(samples: list[tuple[float, float]]) -> float:
+    """Estimate phase growth using the Theil–Sen slope of the window minima."""
+    return median(
+        (phase_j - phase_i) / (at_j - at_i)
+        for (at_i, phase_i), (at_j, phase_j) in combinations(samples, 2)
+    )
 
 
 def _opus_timing(data: bytes) -> tuple[float, bytes]:
@@ -445,7 +459,7 @@ class _RxPlayoutBuffer:
         self._behind = False
         self._resuming = False
         self._cadence_samples: deque[tuple[float, float]] = deque(
-            maxlen=_RX_CADENCE_SAMPLES
+            maxlen=_RX_CADENCE_MAX_SAMPLES
         )
         self._cadence_low: tuple[float, float] | None = None
         self._cadence_until = 0.0
@@ -536,23 +550,43 @@ class _RxPlayoutBuffer:
         self._cadence_until = media_at + _RX_CADENCE_WINDOW
         samples = self._cadence_samples
         samples.append(low)
-        if len(samples) < _RX_CADENCE_SAMPLES:
+        count = len(samples)
+        if count < _RX_CADENCE_SAMPLES:
             return
-        first_at, first_phase = samples[0]
-        last_at, last_phase = samples[-1]
-        self._source_rate_deficit = max(0.0, last_phase - first_phase) / (
-            last_at - first_at
+        fast_path = count < 2 * _RX_CADENCE_SAMPLES
+        minima = list(samples)
+        first_index = -_RX_CADENCE_SAMPLES if fast_path else 0
+        first_at, first_phase = minima[first_index]
+        last_at, last_phase = minima[-1]
+        span = last_at - first_at
+        slope = (
+            (last_phase - first_phase) / span if fast_path else _cadence_slope(minima)
         )
-        if self._paced_source or self.delay >= _RX_MAX_DELAY - _RX_DEADLINE_SLACK:
-            # Keep the capped jitter delay through cadence acquisition. A
-            # common phase offset in these windows can come from a real stall.
+        self._source_rate_deficit = max(0.0, slope)
+        if self._paced_source:
             return
-        phases = [phase for _, phase in samples]
-        if any(
-            after - before < _RX_CADENCE_MIN_RISE
-            for before, after in zip(phases, phases[1:])
-        ):
-            return
+        if fast_path:
+            phases = [phase for _, phase in minima[-_RX_CADENCE_SAMPLES:]]
+            if any(
+                after - before < _RX_CADENCE_MIN_RISE
+                for before, after in zip(phases, phases[1:])
+            ):
+                return
+        else:
+            if slope < _RX_CADENCE_MIN_SLOPE or slope * span < _RX_CADENCE_MIN_DRIFT:
+                return
+            midpoint = count // 2
+            if (
+                _cadence_slope(minima[:midpoint]) < slope / 2
+                or _cadence_slope(minima[midpoint:]) < slope / 2
+            ):
+                return
+            # A ramp rises in most windows, while latency steps leave flat minima.
+            increments = (
+                after - before for (_, before), (_, after) in pairwise(minima)
+            )
+            if median(increments) < 0.5 * slope * _RX_CADENCE_WINDOW:
+                return
         self._paced_source = True
         # The peaks measured on the nominal clock included the drift. Move
         # that part of the startup delay into the source offset, keeping the
@@ -664,6 +698,8 @@ class _RxPlayoutBuffer:
             self._media_at = now
             self._silence_elapsed = 0.0
             self._lag = 0.0
+            self._cadence_samples.clear()
+            self._cadence_low = None
             self._waiting = None
             self._behind = False
             self._missed.clear()
