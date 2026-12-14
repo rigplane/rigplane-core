@@ -2,10 +2,17 @@
 
 import math
 import struct
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
+
+
+class ReferenceLevels(TypedDict):
+    level_max: int
+    db_floor: float
+    db_per_step: float
 
 
 class ReferenceFrame(TypedDict):
+    levels: NotRequired[ReferenceLevels]
     source: Literal["radio", "audio_fft", "iq_fft"]
     source_id: str
     device_id: str | None
@@ -48,7 +55,7 @@ def decode(data: bytes) -> ReferenceFrame:
         low,
         high,
     ) = _HEADER.unpack_from(data)
-    if msg != 2 or kind >= len(_KINDS) or flags & ~7:
+    if msg != 2 or kind >= len(_KINDS) or flags & ~15:
         raise ValueError("invalid message type, source or flags")
     offset = _HEADER.size + length
     identity = data[_HEADER.size : offset]
@@ -63,6 +70,32 @@ def decode(data: bytes) -> ReferenceFrame:
         if not device or any(c < 33 or c > 126 for c in device):
             raise ValueError("invalid device identity")
         device_id = device.decode("ascii")
+    levels = None
+    if flags & 8:
+        if offset + 2 > len(data):
+            raise ValueError("missing extension length")
+        size = struct.unpack_from("<H", data, offset)[0]
+        offset += 2
+        end_ext = offset + size
+        if end_ext > len(data):
+            raise ValueError("truncated extension")
+        while offset < end_ext:
+            if offset + 2 > end_ext:
+                raise ValueError("truncated TLV header")
+            tag, length = data[offset : offset + 2]
+            offset += 2
+            if offset + length > end_ext:
+                raise ValueError("truncated TLV")
+            if tag == 1:
+                if length != 9 or levels is not None:
+                    raise ValueError("invalid levels TLV")
+                maximum, floor, step = struct.unpack_from("<Bff", data, offset)
+                if not math.isfinite(floor) or not math.isfinite(step) or step <= 0:
+                    raise ValueError("invalid levels")
+                levels = ReferenceLevels(
+                    level_max=maximum, db_floor=floor, db_per_step=step
+                )
+            offset += length
     if len(data) != offset + (width if flags & 2 else 0):
         raise ValueError("invalid message length")
     if not identity or any(c < 33 or c > 126 for c in identity):
@@ -91,4 +124,6 @@ def decode(data: bytes) -> ReferenceFrame:
         seq=seq,
         sent_at_ms=None if stamp == -1 else stamp,
     )
+    if levels is not None:
+        result["levels"] = levels
     return result

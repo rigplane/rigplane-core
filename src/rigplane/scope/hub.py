@@ -14,6 +14,7 @@ from .models import (
     GrantedSubscription,
     GrantedView,
     NativeFrame,
+    ScopeLevels,
     RequestState,
     ScopeSample,
     ScopeSourcePlugin,
@@ -496,7 +497,7 @@ class ScopeHub:
             frame.coverage,
             first_pixels_seq,
         )
-        encoded: dict[tuple[int, View, Coverage | None], bytes] = {}
+        encoded: dict[tuple[int, View, Coverage | None, bool], bytes] = {}
         native_width = (
             frame.native_width
             if frame.native_width is not None
@@ -552,7 +553,12 @@ class ScopeHub:
             # (ScopeWireFrame requires coverage inside view) while the
             # grant above keeps the truthful native coverage.
             wire_coverage = _intersection(view, frame.coverage)
-            key = grant.width, view, wire_coverage
+            has_levels = (
+                "ext" in client._request.features
+                and frame.level_max is not None
+                and frame.db_per_pixel is not None
+            )
+            key = grant.width, view, wire_coverage, has_levels
             if key not in encoded:
                 pixels = (
                     max_hold(frame.pixels, frame.coverage, view, grant.width)
@@ -576,6 +582,11 @@ class ScopeHub:
                         None,
                         # emit when the client decoder lands (S0/frontend PR)
                         None,
+                        ScopeLevels(frame.level_max, frame.db_floor, frame.db_per_pixel)
+                        if has_levels
+                        and frame.level_max is not None
+                        and frame.db_per_pixel is not None
+                        else None,
                     )
                 )
             client._offer((client.granted, encoded[key]))
