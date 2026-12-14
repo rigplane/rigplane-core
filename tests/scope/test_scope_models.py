@@ -4,7 +4,6 @@ import pytest
 
 from rigplane.scope.models import (
     Coverage,
-    DeviceScopeWireFrame,
     FollowView,
     GrantedView,
     NativeFrame,
@@ -36,9 +35,6 @@ def test_frozen_views_and_native_contract():
         "epoch",
         "seq",
         "sent_at_ms",
-    ]
-    assert [f.name for f in fields(DeviceScopeWireFrame)] == [
-        *[f.name for f in fields(ScopeWireFrame)],
         "device_id",
     ]
 

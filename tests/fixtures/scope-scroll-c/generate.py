@@ -43,6 +43,8 @@ def generate(destination: Path) -> None:
     for name, frame in frames().items():
         destination.joinpath(name + ".bin").write_bytes(encode_scope_frame_v2(frame))
         fields = asdict(frame)
+        if frame.device_id is None:
+            fields.pop("device_id")
         fields["pixels"] = list(frame.pixels) if frame.pixels is not None else None
         # One line per sidecar: pixels stay a JSON array (same contract as
         # the scope-wire goldens), without one-number-per-line printing.

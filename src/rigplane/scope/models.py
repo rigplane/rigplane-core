@@ -272,8 +272,11 @@ class ScopeWireFrame:
     epoch: int
     seq: int
     sent_at_ms: int | None
+    device_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.device_id is not None:
+            _identity(self.device_id)
         if self.source not in ("radio", "audio_fft", "iq_fft"):
             raise ValueError("invalid source")
         _identity(self.source_id)
@@ -301,15 +304,6 @@ class ScopeWireFrame:
         _integer(self.seq, "seq", 2**32 - 1)
         if self.sent_at_ms is not None:
             _integer(self.sent_at_ms, "sent_at_ms", 2**53 - 1)
-
-
-@dataclass(frozen=True)
-class DeviceScopeWireFrame(ScopeWireFrame):
-    device_id: str
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        _identity(self.device_id)
 
 
 class ScopeSourcePlugin(Protocol):
