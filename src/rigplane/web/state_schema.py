@@ -570,6 +570,7 @@ class SdrStatusPublic(_Strict):
     spanHz: int
     txFrozen: bool
     overflowCount: int
+    overflowPerMin: int
     lastError: str | None = None
 
 

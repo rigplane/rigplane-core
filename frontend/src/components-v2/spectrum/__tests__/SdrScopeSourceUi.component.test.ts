@@ -34,6 +34,7 @@ function sdr(overrides: Partial<SdrStatusPublic> = {}): SdrStatusPublic {
     spanHz: 2_000_000,
     txFrozen: false,
     overflowCount: 0,
+    overflowPerMin: 0,
     lastError: null,
     ...overrides,
   };
@@ -88,6 +89,16 @@ afterEach(() => {
 });
 
 describe('ScopeSourceBadge (MOR-3158)', () => {
+  it.each([
+    ['starting', 'SDR starting'],
+    ['reconnecting', 'SDR reconnecting device'],
+    ['error', 'receiver failed'],
+  ] as const)('shows %s without claiming the transport disconnected', (state, text) => {
+    const target = mountBadge({ source: 'sdr', sdr: sdr({ state, lastError: 'receiver failed' }) });
+    expect(target.textContent).toContain(text);
+    expect(target.textContent).not.toContain('disconnected');
+  });
+
   it('renders nothing without a scope source', () => {
     const target = mountBadge({ source: null });
     expect(target.querySelector('[data-testid="scope-source-badge"]')).toBeNull();

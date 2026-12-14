@@ -281,7 +281,13 @@ async def measure(base_url: str, args: argparse.Namespace) -> dict[str, Any]:
                             for width, fps in profiles
                         )
                     )
+                    pipeline = None
+                    if args.source_id == "iq_fft":
+                        async with session.get(base_url + "/api/v1/runtime") as response:
+                            response.raise_for_status()
+                            pipeline = (await response.json()).get("scopePipeline")
                     return {
+                        "scope_pipeline": pipeline,
                         "duration_s": args.duration,
                         "clients": results,
                         "control_state_updates": updates,

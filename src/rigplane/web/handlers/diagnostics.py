@@ -23,13 +23,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import secrets
 import tempfile
 import time
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,8 @@ from rigplane.diagnostics import (
     build_bundle,
     upload_bundle,
 )
+from rigplane.scope.stats import ScopePipelineStats
+
 from rigplane.diagnostics.upload import _resolve_endpoint  # noqa: TID251
 
 __all__ = ["DiagnosticsHandler"]
@@ -179,6 +182,8 @@ class DiagnosticsHandler:
         radio: Any | None,
         config_dir: Path,
         log_dir: Path,
+        *,
+        scope_pipeline: ScopePipelineStats | None = None,
     ) -> dict[str, Any]:
         """Build a bundle and create a preview session.
 
@@ -240,6 +245,26 @@ class DiagnosticsHandler:
             _discard_staging_dir(bundle_path, staging_dir)
             raise RuntimeError(f"bundle generation failed: {exc}") from exc
 
+        if scope_pipeline is not None:
+            add_scope = asyncio.create_task(
+                asyncio.to_thread(_add_scope_pipeline, bundle_path, scope_pipeline)
+            )
+            try:
+                await asyncio.shield(add_scope)
+            except asyncio.CancelledError:
+                while not add_scope.done():
+                    try:
+                        await asyncio.shield(add_scope)
+                    except asyncio.CancelledError:
+                        continue
+                if not add_scope.cancelled():
+                    with contextlib.suppress(Exception):
+                        add_scope.result()
+                _discard_staging_dir(bundle_path, staging_dir)
+                raise
+            except Exception:
+                _discard_staging_dir(bundle_path, staging_dir)
+                raise
         manifest, files, total_size = _read_zip_meta(bundle_path)
         endpoint_url = _resolve_endpoint(None)
         metadata = _metadata_from_manifest(manifest)
@@ -397,6 +422,29 @@ def _ct_eq(a: str | None, b: str | None) -> bool:
     if len(ab) != len(bb):
         return False
     return secrets.compare_digest(ab, bb)
+
+
+def _add_scope_pipeline(bundle_path: Path, stats: ScopePipelineStats) -> None:
+    """Add a numeric-only snapshot to the existing report and its manifest."""
+    payload = (json.dumps(asdict(stats), indent=2, sort_keys=True) + "\n").encode()
+    temporary = bundle_path.with_suffix(".scope.tmp")
+    try:
+        with zipfile.ZipFile(bundle_path) as source, zipfile.ZipFile(
+            temporary, "w", compression=zipfile.ZIP_DEFLATED
+        ) as target:
+            manifest = json.loads(source.read("manifest.json"))
+            manifest.setdefault("contributors", []).append({
+                "name": "scope_pipeline", "files": ["stats.json"],
+                "size_bytes": len(payload),
+            })
+            for item in source.infolist():
+                if item.filename != "manifest.json":
+                    target.writestr(item, source.read(item.filename))
+            target.writestr("scope_pipeline/stats.json", payload)
+            target.writestr("manifest.json", json.dumps(manifest, indent=2))
+        temporary.replace(bundle_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _read_zip_meta(

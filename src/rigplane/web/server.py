@@ -2092,6 +2092,12 @@ class WebServer:
             "lastError": last_error,
         }
 
+    def _scope_pipeline_payload(self) -> dict[str, Any] | None:
+        from dataclasses import asdict
+
+        source = self._iq_scope_source
+        return asdict(source.pipeline_stats()) if source is not None else None
+
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
 
@@ -4916,6 +4922,7 @@ class WebServer:
                 "connection": self._runtime_connection_payload(),
                 "civIngress": self._runtime_civ_ingress_payload(),
                 "stateAcquisition": self._state_acquisition_diagnostics_payload(),
+                "scopePipeline": self._scope_pipeline_payload(),
                 # Additive TX safety evidence (MOR-1015): owner, phase, lease,
                 # watchdog, durable OFF obligation and uncertain shutdown, read
                 # from the supervisor rather than re-derived from the poller's
@@ -7919,7 +7926,9 @@ class WebServer:
         config_dir, log_dir = self._resolve_diagnostic_dirs()
         try:
             result = await self._diagnostics.handle_preview(
-                body_dict, self._radio, config_dir, log_dir
+                body_dict, self._radio, config_dir, log_dir,
+                scope_pipeline=self._iq_scope_source.pipeline_stats()
+                if self._iq_scope_source is not None else None,
             )
         except _ClientError as exc:
             await _send_diag_error(writer, exc.status, exc.code, exc.message)

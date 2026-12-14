@@ -101,3 +101,68 @@ async def test_stop_yields_loop_while_provider_close_is_pending() -> None:
     finally:
         release.set()
         await task
+
+
+async def test_watchdog_uses_activation_and_measured_startup_grace(virtual_clock) -> None:
+    from rigplane.web.server import WebConfig, WebServer
+
+    class ActivatedFake(FakeIqSource):
+        stream_activated_at: float | None = None
+        startup_high_water_s = 0.0
+
+    provider = ActivatedFake()
+    source = IqFftSource(provider, start_worker=False)
+    server = WebServer(None, WebConfig())
+    server._iq_scope_source = source
+    await source.start()
+    try:
+        await virtual_clock.elapse(30)
+        assert server._sdr_status_payload()["state"] == "starting"
+        provider.stream_activated_at = virtual_clock()
+        await virtual_clock.elapse(19)
+        assert server._sdr_status_payload()["state"] == "starting"
+        await virtual_clock.elapse(2)
+        assert server._sdr_status_payload()["state"] == "reconnecting"
+        provider.startup_high_water_s = 25.0
+        provider.stream_activated_at = virtual_clock()
+        await virtual_clock.elapse(26)
+        assert server._sdr_status_payload()["state"] == "starting"
+        await virtual_clock.elapse(2)
+        assert server._sdr_status_payload()["state"] == "reconnecting"
+    finally:
+        await source.stop()
+
+
+def test_reader_stats_are_produced_by_source() -> None:
+    provider = FakeIqSource(center_freq_hz=14_000_000)
+    provider.open()
+    try:
+        provider.set_overflow(True)
+        provider.pump(1)
+        snapshot = provider.source_stats()
+        assert snapshot.overflow_events == 1
+        assert snapshot.time_to_first_sample_s is not None
+    finally:
+        provider.close()
+
+
+def test_support_report_records_typed_pipeline(tmp_path) -> None:
+    import json
+    import zipfile
+    from dataclasses import asdict
+
+    from rigplane.scope.stats import ScopePipelineStats, SourceStats
+    from rigplane.web.handlers.diagnostics import _add_scope_pipeline
+
+    path = tmp_path / "report.zip"
+    with zipfile.ZipFile(path, "w") as bundle:
+        bundle.writestr("manifest.json", '{"contributors": []}')
+        bundle.writestr("existing/data.txt", "retained")
+    stats = ScopePipelineStats(source=SourceStats(overflow_events=3))
+    _add_scope_pipeline(path, stats)
+    with zipfile.ZipFile(path) as bundle:
+        assert json.loads(bundle.read("scope_pipeline/stats.json")) == asdict(stats)
+        assert bundle.read("existing/data.txt") == b"retained"
+        record = json.loads(bundle.read("manifest.json"))["contributors"][0]
+        assert record["files"] == ["stats.json"]
+        assert record["size_bytes"] == len(bundle.read("scope_pipeline/stats.json"))

@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
+from rigplane.scope.stats import SourceStats, SourceStatsRecorder
+
 from .types import IqBlock, IqRetune, IqSourceFacts, IqSourceSpec
 
 __all__ = ["FakeIqSource", "PacedFakeIqSource"]
@@ -86,6 +88,7 @@ class FakeIqSource:
         self._callback: Callable[[IqBlock], None] | None = None
         self._retune_callback: Callable[[IqRetune], None] | None = None
         self._is_open = False
+        self._reader_stats = SourceStatsRecorder()
         self._overflow = False
         self._sample_index = 0
         self._stop_event = threading.Event()
@@ -97,11 +100,15 @@ class FakeIqSource:
     def resolved_spec(self) -> IqSourceSpec | None:
         return self._resolved_spec
 
+    def source_stats(self) -> SourceStats:
+        return self._reader_stats.snapshot()
+
     def open(self) -> None:
         """Open the source; starts the background thread when configured."""
         if self._is_open:
             return
         self._is_open = True
+        self._reader_stats.activate(time.monotonic())
         if self._background_interval_s is not None:
             self._stop_event.clear()
             self._thread = threading.Thread(
@@ -220,6 +227,9 @@ class FakeIqSource:
             timestamp_s=time.monotonic(),
             overflow=self._overflow,
         )
+        self._reader_stats.read(block.timestamp_s, len(block.samples))
+        if block.overflow:
+            self._reader_stats.overflow()
         if callback is not None:
             callback(block)
 

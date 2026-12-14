@@ -93,6 +93,7 @@ _DISABLED_SDR = {
     "spanHz": 0,
     "txFrozen": False,
     "overflowCount": 0,
+    "overflowPerMin": 0,
     "lastError": None,
 }
 

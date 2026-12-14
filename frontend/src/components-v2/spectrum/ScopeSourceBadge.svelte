@@ -58,7 +58,7 @@
     if (source !== 'sdr' || sdr === null) return `Scope source: ${label}`;
     const parts = [`${label} ${sdr.state}`];
     if (sdr.lastError !== null && sdr.lastError !== '') parts.push(sdr.lastError);
-    const drops = (sdr as SdrStatusPublic & { overflowPerMin?: number }).overflowPerMin ?? 0;
+    const drops = sdr.overflowPerMin ?? 0;
     if (drops > 0) parts.push(`SDR overloaded — ${drops} drops/min, lower the sample rate`);
     return `Scope source: ${parts.join(' — ')}`;
   }
@@ -74,7 +74,7 @@
   let tone = $derived(source === 'sdr' && sdr !== null ? sdrStateTone(sdr.state) : 'neutral');
   let text = $derived(source !== null ? scopeSourceBadgeText(source, sdr) : '');
   let drops = $derived(
-    (sdr as (SdrStatusPublic & { overflowPerMin?: number }) | null)?.overflowPerMin ?? 0,
+    sdr?.overflowPerMin ?? 0,
   );
 </script>
 
@@ -88,7 +88,15 @@
     role="status"
     aria-label={text}
     title={text}
-  >{scopeSourceLabel(source)}{#if source === 'sdr' && drops > 0} — SDR overloaded — {drops} drops/min, lower the sample rate{/if}</span>
+  >{scopeSourceLabel(source)}{#if source === 'sdr' && sdr?.state === 'starting'}
+      — SDR starting
+    {:else if source === 'sdr' && sdr?.state === 'reconnecting'}
+      — SDR reconnecting device
+    {:else if source === 'sdr' && sdr?.state === 'error'}
+      — {sdr.lastError ?? 'SDR unavailable'}
+    {/if}{#if source === 'sdr' && drops > 0}
+      — SDR overloaded — {drops} drops/min, lower the sample rate
+    {/if}</span>
 {/if}
 
 <style>

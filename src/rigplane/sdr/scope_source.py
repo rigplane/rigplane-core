@@ -13,6 +13,7 @@ from typing import Literal
 from uuid import uuid4
 
 from rigplane.scope import ScopeFrame
+from rigplane.scope.stats import ScopePipelineStats, SourceStats
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -39,6 +40,7 @@ from rigplane.sdr.types import (
 )
 
 FRAME_STALE_S = 2.0
+FIRST_START_GRACE_S = 20.0
 
 
 class _CaptureSink:
@@ -92,6 +94,8 @@ class IqFftSource:
         self._controller: SdrScopeController | None = None
         self._loop = loop
         self._timer: asyncio.TimerHandle | None = None
+        self._lag_timer: asyncio.TimerHandle | None = None
+        self._event_loop_lag_max_s = 0.0
         self._callbacks: list[Callable[[NativeFrame], None]] = []
         self._active = False
         self._close_pending = False
@@ -146,7 +150,17 @@ class IqFftSource:
 
     @property
     def start_grace_s(self) -> float:
-        return FRAME_STALE_S + getattr(self._provider, "startup_high_water_s", 0.0)
+        measured = getattr(self._provider, "startup_high_water_s", 0.0)
+        return max(FRAME_STALE_S + measured, FIRST_START_GRACE_S if not measured else 0.0)
+
+    def pipeline_stats(self) -> ScopePipelineStats:
+        reader = getattr(self._provider, "source_stats", None)
+        source = reader() if callable(reader) else None
+        return ScopePipelineStats(
+            source=source if isinstance(source, SourceStats) else None,
+            engine=self._producer.stats() if self._producer is not None else None,
+            event_loop_lag_max_s=self._event_loop_lag_max_s,
+        )
 
     @property
     def overflow_count(self) -> int:
@@ -306,6 +320,8 @@ class IqFftSource:
                     )
                 )
             provider.open()
+            self._event_loop_lag_max_s = 0.0
+            self._schedule_lag_probe()
             self._schedule_controller()
         except BaseException as exc:
             try:
@@ -338,6 +354,9 @@ class IqFftSource:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        if self._lag_timer is not None:
+            self._lag_timer.cancel()
+            self._lag_timer = None
         self._controller = None
         provider = self._provider
         producer = self._producer
@@ -399,6 +418,19 @@ class IqFftSource:
             self._controller.on_radio_state(freq_hz, tx_active, rx_until_s)
             self._resume_capture_clock(was_frozen)
             self._schedule_controller()
+
+    def _schedule_lag_probe(self) -> None:
+        if self._active and self._loop is not None:
+            deadline = self._loop.time() + 1.0
+            self._lag_timer = self._loop.call_at(deadline, self._measure_lag, deadline)
+
+    def _measure_lag(self, deadline: float) -> None:
+        self._lag_timer = None
+        if self._active and self._loop is not None:
+            self._event_loop_lag_max_s = max(
+                self._event_loop_lag_max_s, self._loop.time() - deadline
+            )
+            self._schedule_lag_probe()
 
     def _schedule_controller(self) -> None:
         if self._timer is not None:

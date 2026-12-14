@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from rigplane.core._optional_deps import _require_numpy, _require_soapysdr
+from rigplane.scope.stats import SourceStats, SourceStatsRecorder
 
 from .descriptors import (
     IqDevicePath,
@@ -388,6 +389,7 @@ class SoapyIqSource:
         self._stream_activated_at: float | None = None
         self._first_sample_delay_s: float | None = None
         self._startup_high_water_s = 0.0
+        self._reader_stats = SourceStatsRecorder()
 
     @property
     def stream_activated_at(self) -> float | None:
@@ -398,6 +400,9 @@ class SoapyIqSource:
     def startup_high_water_s(self) -> float:
         with self._lock:
             return self._startup_high_water_s
+
+    def source_stats(self) -> SourceStats:
+        return self._reader_stats.snapshot()
 
     # -- IqSource lifecycle ---------------------------------------------------
 
@@ -552,6 +557,7 @@ class SoapyIqSource:
         with self._lock:
             self._stream_activated_at = self._clock()
             self._first_sample_delay_s = None
+            self._reader_stats.activate(self._stream_activated_at)
 
         ranges = device.getFrequencyRange(sdr.SOAPY_SDR_RX, 0)
         with self._lock:
@@ -581,7 +587,8 @@ class SoapyIqSource:
             generation, center, rate, gain = self._config_snapshot()
             session.apply_config(generation, center, rate, gain)
 
-            result = session.read(self._buffer, self._block_size, self._read_timeout_us)
+            read_size = min(self._block_size, max(1, int(rate * 0.02)))
+            result = session.read(self._buffer, read_size, self._read_timeout_us)
             ret = result.ret
             if ret == sdr.SOAPY_SDR_TIMEOUT or ret == 0:
                 saw_live_read = True
@@ -589,6 +596,7 @@ class SoapyIqSource:
             if ret == sdr.SOAPY_SDR_OVERFLOW:
                 saw_live_read = True
                 pending_overflow = True
+                self._reader_stats.overflow()
                 continue
             if ret < 0:
                 raise RuntimeError(f"readStream returned {ret}")
@@ -606,6 +614,7 @@ class SoapyIqSource:
                         self._startup_high_water_s, self._first_sample_delay_s
                     )
 
+            self._reader_stats.read(self._clock(), ret)
             block = IqBlock(
                 samples=self._buffer[:ret].copy(),
                 center_freq_hz=center or 0,

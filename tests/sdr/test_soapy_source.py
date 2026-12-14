@@ -576,3 +576,17 @@ def test_callback_exception_does_not_kill_reader(
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
     assert len(errors) == 1
     assert "on_block" in errors[0].message
+
+
+@pytest.mark.parametrize(("rate", "expected"), [(250_000, 5_000), (2_000_000, 40_000)])
+def test_read_size_tracks_sample_rate(soapy: _FakeSoapyHarness, rate: int, expected: int) -> None:
+    source = _make_source(soapy, block_size=65_536, sample_rate_hz=rate)
+    collector = _Collector()
+    source.on_block(collector)
+    source.open()
+    try:
+        collector.wait_for(1)
+        with soapy.lock:
+            assert soapy.reads[0][0] == expected
+    finally:
+        source.close()
