@@ -57,7 +57,9 @@ _DISCOVERY_COMMAND = "--internal-soapy-discovery"
 
 
 def _soapy_kwargs_to_string(soapy: Any, values: Mapping[str, str]) -> str:
-    kwargs = soapy.Kwargs()
+    # The binding's own type: an empty result of KwargsFromString (the SWIG module
+    # exposes no public Kwargs class name we can rely on across versions).
+    kwargs = soapy.KwargsFromString("")
     for key, value in values.items():
         kwargs[key] = value
     return str(soapy.KwargsToString(kwargs))

@@ -208,7 +208,6 @@ class _FakeSoapyHarness:
         module.SOAPY_SDR_TIMEOUT = -1
         module.SOAPY_SDR_STREAM_ERROR = -2
         module.SOAPY_SDR_OVERFLOW = -4
-        module.Kwargs = _FakeKwargs
         module.KwargsFromString = self.kwargs_from_string
         module.KwargsToString = _kwargs_to_string
         module.listModules = lambda: ["/fake/remote"]
@@ -379,6 +378,7 @@ def test_open_configure_call_sequence_and_blocks(
         "KwargsFromString",
         "KwargsFromString",
         "KwargsFromString",
+        "KwargsFromString",
         "Device",
         "writeSetting",
         "setSampleRate",
@@ -457,6 +457,7 @@ def test_no_tune_before_center_requested(soapy: _FakeSoapyHarness) -> None:
         source.close()
 
     assert soapy.names()[: soapy.names().index("setupStream")] == [
+        "KwargsFromString",
         "KwargsFromString",
         "KwargsFromString",
         "KwargsFromString",
