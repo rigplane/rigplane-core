@@ -18,7 +18,9 @@ spec.loader.exec_module(proof)
 
 
 def git(repo: Path, *args: str) -> str:
-    result = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+    result = subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+    )
     return result.stdout.strip()
 
 
@@ -64,10 +66,15 @@ def test_candidate_and_final_proof(tmp_path: Path, heading: str) -> None:
     assert result.ok, result.violations
 
 
-@pytest.mark.parametrize("change,filename", [
-    ("code", "code.py"), ("add", "added.txt"), ("remove", "remove.txt"),
-    ("body", "docs/CHANGELOG.md"),
-])
+@pytest.mark.parametrize(
+    "change,filename",
+    [
+        ("code", "code.py"),
+        ("add", "added.txt"),
+        ("remove", "remove.txt"),
+        ("body", "docs/CHANGELOG.md"),
+    ],
+)
 def test_rejects_other_changes(tmp_path: Path, change: str, filename: str) -> None:
     repo, candidate = make_repo(tmp_path)
     if change == "code":
@@ -91,13 +98,19 @@ def test_custom_rules_restrict_tree(tmp_path: Path) -> None:
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "custom final")
     final = git(repo, "rev-parse", "HEAD")
+
     def rule(old: str, new: str, candidate: str, final: str) -> list[str]:
         if (old, new) == ("VALUE = 1\n", "VALUE = 2\n"):
             return []
         return ["invalid value"]
+
     result = proof.prove_promotion(
-        repo, candidate, final, rules={"code.py": rule},
-        candidate_version="1rc1", final_version="1",
+        repo,
+        candidate,
+        final,
+        rules={"code.py": rule},
+        candidate_version="1rc1",
+        final_version="1",
     )
     assert result.ok, result.violations
 

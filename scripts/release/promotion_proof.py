@@ -26,10 +26,16 @@ FileRule = Callable[[str, str, str, str], list[str]]
 
 def _git(repo: str, *args: str) -> tuple[int, bytes, str]:
     try:
-        result = subprocess.run(["git", "-C", repo, *args], capture_output=True, check=False)
+        result = subprocess.run(
+            ["git", "-C", repo, *args], capture_output=True, check=False
+        )
     except OSError as exc:
         return 127, b"", str(exc)
-    return result.returncode, result.stdout, result.stderr.decode("utf-8", errors="replace")
+    return (
+        result.returncode,
+        result.stdout,
+        result.stderr.decode("utf-8", errors="replace"),
+    )
 
 
 def _toml_at(
@@ -142,7 +148,9 @@ def _prove_toml_versions(
 def _version_lines(old: str, new: str, candidate: str, final: str) -> list[str]:
     """Permit only substitution of the claimed version on a version assignment line."""
     pattern = re.compile(r"^\s*version\s*=\s*[\"']" + re.escape(candidate) + r"[\"']")
-    return _compare_lines(old, new, lambda line: bool(pattern.match(line)), candidate, final)
+    return _compare_lines(
+        old, new, lambda line: bool(pattern.match(line)), candidate, final
+    )
 
 
 def _changelog_lines(old: str, new: str, candidate: str, final: str) -> list[str]:
@@ -166,8 +174,7 @@ def _compare_lines(
             continue
         left, right = before[i:j], after[k:end]
         valid = len(left) == len(right) and all(
-            permitted(a) and candidate in a
-            and a.replace(candidate, final) == b
+            permitted(a) and candidate in a and a.replace(candidate, final) == b
             for a, b in zip(left, right)
         )
         if not valid:
@@ -203,21 +210,28 @@ def check_candidate(repo: str | Path, candidate: str) -> ProofResult:
     else:
         entry = _lock_entry(lock, name) if isinstance(name, str) else None
         if entry is None or entry.get("version") != version:
-            violations.append("rc: uv.lock project version does not match pyproject.toml")
+            violations.append(
+                "rc: uv.lock project version does not match pyproject.toml"
+            )
     code, blob, _ = _git(repo, "show", f"{candidate}:docs/CHANGELOG.md")
-    final = version[:version.rindex("rc")]
+    final = version[: version.rindex("rc")]
     headings = (f"## [{version}]", f"## [{final}]")
-    if code or not any(line.startswith(headings) for line in blob.decode(
-        "utf-8", errors="replace"
-    ).splitlines()):
+    if code or not any(
+        line.startswith(headings)
+        for line in blob.decode("utf-8", errors="replace").splitlines()
+    ):
         violations.append("rc: docs/CHANGELOG.md lacks candidate or final heading")
     return ProofResult(not violations, violations)
 
 
 def prove_promotion(
-    repo: str | Path, candidate: str, final: str, *,
+    repo: str | Path,
+    candidate: str,
+    final: str,
+    *,
     rules: Mapping[str, FileRule] | None = None,
-    candidate_version: str | None = None, final_version: str | None = None,
+    candidate_version: str | None = None,
+    final_version: str | None = None,
 ) -> ProofResult:
     """Compare commit trees; custom rules replace Core rules and own version validation.
 
@@ -241,11 +255,15 @@ def prove_promotion(
             if side == "final" and final_version is None:
                 final_version = version if isinstance(version, str) else None
         if candidate_version is not None and final_version is not None:
-            if not re.fullmatch(re.escape(final_version) + r"rc[1-9][0-9]*", candidate_version):
+            if not re.fullmatch(
+                re.escape(final_version) + r"rc[1-9][0-9]*", candidate_version
+            ):
                 violations.append("rc: pyproject.toml candidate is not an rc of final")
-            violations.extend(_prove_toml_versions(
-                repo, (candidate_version, candidate), (final_version, final)
-            ))
+            violations.extend(
+                _prove_toml_versions(
+                    repo, (candidate_version, candidate), (final_version, final)
+                )
+            )
     if not isinstance(candidate_version, str) or not isinstance(final_version, str):
         violations.append("rc: candidate and final versions are required")
         return ProofResult(False, violations)
@@ -261,9 +279,10 @@ def prove_promotion(
                 violations.append(f"rc: cannot read {path} ({side}) in {repo}")
                 break
         if len(blobs) == 2:
-            violations.extend(f"rc: {path}: {v}" for v in rule(
-                blobs[0], blobs[1], candidate_version, final_version
-            ))
+            violations.extend(
+                f"rc: {path}: {v}"
+                for v in rule(blobs[0], blobs[1], candidate_version, final_version)
+            )
     return ProofResult(not violations, violations)
 
 

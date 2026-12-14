@@ -279,8 +279,11 @@ def _prove_version_only(
     if code != 0:
         return [f"rc: {tag} is no ancestor of the final {final_sha}"]
     result = promotion_proof.prove_promotion(
-        repo, candidate_sha, final_sha,
-        candidate_version=candidate_version, final_version=final_version,
+        repo,
+        candidate_sha,
+        final_sha,
+        candidate_version=candidate_version,
+        final_version=final_version,
     )
     return result.violations
 

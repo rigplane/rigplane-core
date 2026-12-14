@@ -195,8 +195,12 @@ def test_stdlib_only() -> None:
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             imported.add(node.module.split(".")[0])
-    assert imported <= set(sys.stdlib_module_names), (
-        f"non-stdlib imports in {_SCRIPT.name}: {sorted(imported - set(sys.stdlib_module_names))}"
+    # A sibling script in scripts/release (the shared promotion proof) is not a third-party
+    # dependency: publish.yml runs this file from the checked-out directory, so it resolves.
+    siblings = {path.stem for path in _SCRIPT.parent.glob("*.py")} - {_SCRIPT.stem}
+    third_party = imported - set(sys.stdlib_module_names) - siblings
+    assert not third_party, (
+        f"non-stdlib imports in {_SCRIPT.name}: {sorted(third_party)}"
     )
 
 
