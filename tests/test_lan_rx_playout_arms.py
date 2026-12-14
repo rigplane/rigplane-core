@@ -19,7 +19,11 @@ Arrival = tuple[float, int, int, int]
 
 
 def replay(
-    arrivals: list[Arrival], duration: float, *, pop_latency: float = 0
+    arrivals: list[Arrival],
+    duration: float,
+    *,
+    pop_latency: float = 0,
+    include_paced: bool = False,
 ) -> dict[str, float]:
     """Drive ingress and the one-shot deadline timer on a single fake clock.
 
@@ -85,6 +89,8 @@ def replay(
         "stale_count": float(buffer.stale_count),
         "max_real_gap_ms": max_real_gap * 1000,
     }
+    if include_paced:
+        result["paced"] = float(buffer._paced_source)
     for name, series in (("target_ms", targets), ("delay_ms", delays)):
         result[f"{name}_max"] = max(series)
         result[f"{name}_median"] = statistics.median(series)
@@ -260,3 +266,62 @@ def test_full_rate_grace_hold_lag_is_repaid() -> None:
     assert peak_target <= first_dip_peak
     assert targets[after_seq] == targets[before_seq] == 0.120
     assert abs(lateness[after_seq] - lateness[before_seq]) <= 0.010
+
+
+def test_slow_source_rate_sweep() -> None:
+    for pct in (40, 60, 80, 88, 91.5, 92, 93.5, 95, 98):
+        result = replay(pairs(120.0, 50 * pct / 100), 120.0)
+        assert result["delay_ms_final"] <= 150, pct
+        underrun_limit = 120 if pct == 40 else 5
+        assert result["underrun_count"] <= underrun_limit, pct
+        assert result["silence_pct_of_wall"] <= 100 - pct + 3, pct
+        assert result["discarded_though_arrived_seconds"] <= 1.0, pct
+
+
+def test_full_rate_source_is_unchanged() -> None:
+    result = replay(pairs(120.0, 50.0), 120.0)
+    expected = {
+        "arrived_seconds": 120.0,
+        "delivered_real_seconds": 120.0,
+        "concealed_seconds": 0.0,
+        "discarded_though_arrived_seconds": 0.0,
+        "silence_pct_of_wall": 0.0,
+        "underrun_count": 1.0,
+        "gap_count": 83.0,
+        "stale_count": 0.0,
+        "max_real_gap_ms": 14.2083,
+        "target_ms_max": 120.0,
+        "target_ms_median": 120.0,
+        "target_ms_final": 120.0,
+        "delay_ms_max": 120.0,
+        "delay_ms_median": 120.0,
+        "delay_ms_final": 120.0,
+    }
+    assert {key: round(value, 4) for key, value in result.items()} == expected
+
+
+def test_latency_steps_on_a_full_rate_source_are_not_paced() -> None:
+    duration = 40.0
+    rows = pairs(duration, 50.0)
+    patterns = (
+        [(10.0, 0.2), (11.5, 0.2)],
+        [(10.0, 0.15), (11.0, 0.15)],
+        [(10.0, 0.1), (12.0, 0.1)],
+        [(10.0, 0.1), (12.0, 0.1), (14.0, 0.1)],
+    )
+    for steps in patterns:
+        arrivals = [
+            (at + sum(delay for start, delay in steps if start <= at), size, seq, ident)
+            for at, size, seq, ident in rows
+        ]
+        assert replay(arrivals, duration, include_paced=True)["paced"] == 0.0, steps
+
+
+def test_two_short_gaps_on_a_full_rate_source_are_not_paced() -> None:
+    duration = 40.0
+    arrivals = [
+        row
+        for row in pairs(duration, 50.0)
+        if not (10.0 <= row[0] < 10.15 or 12.0 <= row[0] < 12.15)
+    ]
+    assert replay(arrivals, duration, include_paced=True)["paced"] == 0.0
