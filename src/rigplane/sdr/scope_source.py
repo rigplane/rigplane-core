@@ -97,6 +97,7 @@ class IqFftSource:
         self.last_live_frame_at: float | None = None
         self._overflow_count = 0
         self._failure_reason: IqFailureReason | None = None
+        self._last_error: str | None = None
         self._producer = self._make_producer() if provider is not None else None
 
     @property
@@ -137,6 +138,11 @@ class IqFftSource:
     @property
     def overflow_count(self) -> int:
         return self._overflow_count
+
+    # Compatibility until the web status (PR4) reads failure_reason/failure_detail; removed in PR4.
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
 
     @property
     def failure_reason(self) -> IqFailureReason | None:
@@ -237,6 +243,7 @@ class IqFftSource:
         if self._close_pending:
             await self.stop()
         self._active = True
+        self._last_error = None
         self.last_live_frame_at = None
         self._overflow_count = 0
         try:
@@ -281,6 +288,7 @@ class IqFftSource:
                 await self.stop()
             finally:
                 if isinstance(exc, Exception):
+                    self._last_error = str(exc)
                     self._failure_reason = (
                         exc.reason
                         if isinstance(exc, IqSourceError)
@@ -296,6 +304,8 @@ class IqFftSource:
     async def stop(self, *, release: bool = True) -> None:
         if not self._active and not self._close_pending:
             return
+        if self._active:
+            self._last_error = None
         self._started_at = None
         self._active = False
         if self._timer is not None:
