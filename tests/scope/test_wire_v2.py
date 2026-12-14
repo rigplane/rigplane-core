@@ -1,12 +1,13 @@
 import importlib.util
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
 from rigplane.scope.models import (
     Coverage,
+    DeviceScopeWireFrame,
     FollowView,
     GrantedSubscription,
     ScopeTarget,
@@ -44,7 +45,11 @@ def frame(**changes):
         2,
         123,
     )
-    return replace(base, **changes)
+    device_id = changes.pop("device_id", None)
+    base = replace(base, **changes)
+    if device_id is not None:
+        return DeviceScopeWireFrame(**vars(base), device_id=device_id)
+    return base
 
 
 def test_roundtrip_and_source_identity():
@@ -191,6 +196,9 @@ def test_golden_fixtures_and_standalone_decoder():
         wire = path.with_suffix(".bin").read_bytes()
         actual = decode_scope_frame_v2(wire)
         assert actual == expected
+        document = asdict(actual)
+        document["pixels"] = list(actual.pixels) if actual.pixels is not None else None
+        assert document == json.loads(path.read_text())
         decoded = module.decode(wire)
         reference = ScopeWireFrame(
             decoded["source"],

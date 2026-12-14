@@ -10,6 +10,7 @@ from typing import Generic, TypeVar, overload
 
 from .models import (
     Coverage,
+    DeviceScopeWireFrame,
     FollowView,
     GrantedSubscription,
     GrantedView,
@@ -559,22 +560,24 @@ class ScopeHub:
                     if frame.pixels is not None and not frame.out_of_range
                     else None
                 )
-                encoded[key] = self._encoder(
-                    ScopeWireFrame(
-                        source.plugin.kind,
-                        source_id,
-                        frame.receiver,
-                        view.start_hz,
-                        view.end_hz,
-                        wire_coverage.start_hz if wire_coverage else view.start_hz,
-                        wire_coverage.end_hz if wire_coverage else view.start_hz,
-                        grant.width,
-                        pixels,
-                        frame.out_of_range,
-                        frame.epoch,
-                        wire_seq,
-                        None,
-                        frame.device_id,
-                    )
+                wire_frame = ScopeWireFrame(
+                    source.plugin.kind,
+                    source_id,
+                    frame.receiver,
+                    view.start_hz,
+                    view.end_hz,
+                    wire_coverage.start_hz if wire_coverage else view.start_hz,
+                    wire_coverage.end_hz if wire_coverage else view.start_hz,
+                    grant.width,
+                    pixels,
+                    frame.out_of_range,
+                    frame.epoch,
+                    wire_seq,
+                    None,
                 )
+                if frame.device_id is not None:
+                    wire_frame = DeviceScopeWireFrame(
+                        **vars(wire_frame), device_id=frame.device_id
+                    )
+                encoded[key] = self._encoder(wire_frame)
             client._offer((client.granted, encoded[key]))

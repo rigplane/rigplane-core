@@ -9,6 +9,7 @@ from typing import Any, TypedDict
 
 from rigplane.scope.models import (
     Coverage,
+    DeviceScopeWireFrame,
     FollowView,
     GrantedSubscription,
     ScopeTarget,
@@ -147,7 +148,11 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
     Identity travels with each message, requiring no external source registry.
     """
     source_id: bytes = frame.source_id.encode("ascii")
-    device_id = frame.device_id.encode("ascii") if frame.device_id else b""
+    device_id = (
+        frame.device_id.encode("ascii")
+        if isinstance(frame, DeviceScopeWireFrame)
+        else b""
+    )
     device_identity = bytes([len(device_id)]) + device_id if device_id else b""
     pixels: bytes = frame.pixels if frame.pixels is not None else b""
     return (
@@ -214,7 +219,7 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         source_id = data[SCOPE_V2_HEADER_SIZE:source_end].decode("ascii")
     except UnicodeDecodeError as exc:
         raise ValueError("invalid source ID") from exc
-    return ScopeWireFrame(
+    frame = ScopeWireFrame(
         _SOURCE_KINDS[source],
         source_id,
         None if receiver == 65535 else receiver,
@@ -228,8 +233,10 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         epoch,
         seq,
         None if stamp == -1 else stamp,
-        device_id,
     )
+    if device_id is not None:
+        return DeviceScopeWireFrame(**vars(frame), device_id=device_id)
+    return frame
 
 
 def _scope_view_json(view: View | FollowView) -> dict[str, Any]:

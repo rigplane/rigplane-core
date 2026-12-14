@@ -139,8 +139,6 @@ async def generate(destination: Path) -> None:
             wire = await sub.receive()
             assert frame.width == source.capabilities().native_width
             fields = asdict(frame)
-            if frame.device_id is None:
-                fields.pop("device_id")
             fields["pixels"] = list(frame.pixels) if frame.pixels is not None else None
             sidecar: RenderSidecar = {
                 "frame": fields,
