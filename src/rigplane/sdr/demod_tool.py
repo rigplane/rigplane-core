@@ -18,11 +18,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="raw little-endian complex float32 IQ")
     parser.add_argument("output", type=Path, help="mono 16-bit WAV")
-    parser.add_argument("--sample-rate", type=int, required=True, help="IQ samples per second")
-    parser.add_argument("--center", type=int, required=True, help="capture centre in Hz")
-    parser.add_argument("--offset", type=float, required=True, help="tuning offset in Hz")
-    parser.add_argument("--mode", choices=("USB", "LSB", "CW", "AM", "NFM"), required=True)
-    parser.add_argument("--bandwidth", type=float, required=True, help="bandwidth in Hz")
+    parser.add_argument(
+        "--sample-rate", type=int, required=True, help="IQ samples per second"
+    )
+    parser.add_argument(
+        "--center", type=int, required=True, help="capture centre in Hz"
+    )
+    parser.add_argument(
+        "--offset", type=float, required=True, help="tuning offset in Hz"
+    )
+    parser.add_argument(
+        "--mode", choices=("USB", "LSB", "CW", "AM", "NFM"), required=True
+    )
+    parser.add_argument(
+        "--bandwidth", type=float, required=True, help="bandwidth in Hz"
+    )
+    parser.add_argument("--cw-tone", type=float, default=700.0, help="CW tone in Hz")
     parser.add_argument("--max-seconds", type=float)
     args = parser.parse_args()
     if args.max_seconds is not None and (
@@ -31,8 +42,17 @@ def main() -> None:
         parser.error("--max-seconds must be positive and finite")
     if args.input.resolve() == args.output.resolve():
         parser.error("input and output must be different files")
-    demod = Demodulator(args.sample_rate, args.center, args.offset, args.mode, args.bandwidth)
-    limit = None if args.max_seconds is None else int(args.sample_rate * args.max_seconds)
+    demod = Demodulator(
+        args.sample_rate,
+        args.center,
+        args.offset,
+        args.mode,
+        args.bandwidth,
+        cw_tone_hz=args.cw_tone,
+    )
+    limit = (
+        None if args.max_seconds is None else int(args.sample_rate * args.max_seconds)
+    )
     with args.input.open("rb") as source, wave.open(str(args.output), "wb") as output:
         output.setparams((1, 2, AUDIO_RATE, 0, "NONE", "not compressed"))
         while limit is None or demod.input_samples < limit:
@@ -46,15 +66,21 @@ def main() -> None:
                 break
             samples = np.frombuffer(data, dtype="<c8").astype(np.complex64, copy=False)
             block = IqBlock(
-                samples, args.center, args.sample_rate, demod.input_samples / args.sample_rate
+                samples,
+                args.center,
+                args.sample_rate,
+                demod.input_samples / args.sample_rate,
             )
             for frame in demod.process(block):
                 output.writeframesraw((frame * 32767).astype("<i2").tobytes())
+        for frame in demod.flush():
+            output.writeframesraw((frame * 32767).astype("<i2").tobytes())
     seconds = demod.input_samples / args.sample_rate
     print(
         json.dumps(
             {
                 "signal_seconds": seconds,
+                "cpu_seconds": demod.cpu_seconds,
                 "cpu_seconds_per_signal_second": {
                     name: value / seconds if seconds else 0.0
                     for name, value in demod.cpu_seconds.items()

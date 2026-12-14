@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 
 from rigplane.sdr.demod import AUDIO_RATE, Demodulator
+from rigplane.sdr.demod_core import DemodCore
+from rigplane.sdr.iq_scope import _kaiser_lowpass
 from rigplane.sdr.types import IqBlock
 from rigplane.testing.timing import VirtualClock
 
@@ -31,7 +33,9 @@ def run_signal(receiver: Receiver, signal: np.ndarray, rate: int = RATE) -> np.n
     for start in range(0, len(signal), rate // 50):
         samples = np.asarray(signal[start : start + rate // 50], dtype=np.complex64)
         samples.flags.writeable = False
-        frames.extend(receiver.process(IqBlock(samples, 10_000_000, rate, start / rate)))
+        frames.extend(
+            receiver.process(IqBlock(samples, 10_000_000, rate, start / rate))
+        )
     return np.concatenate(frames) if frames else np.empty(0)
 
 
@@ -57,7 +61,9 @@ def measure_quality(factory: Factory) -> dict[str, float]:
     carrier = np.exp(2j * np.pi * 1000 * t)
     two_tone = 0.2 * carrier + 0.2 * np.exp(-2j * np.pi * 1700 * t)
     ssb = run_signal(factory("USB", 3000, False), two_tone)[AUDIO_RATE:]
-    rejection = 20 * np.log10(tone_amplitude(ssb, 1000) / max(tone_amplitude(ssb, 1700), 1e-15))
+    rejection = 20 * np.log10(
+        tone_amplitude(ssb, 1000) / max(tone_amplitude(ssb, 1700), 1e-15)
+    )
     noise = (rng.standard_normal(len(t)) + 1j * rng.standard_normal(len(t))) * 0.00003
     weak = run_signal(factory("USB", 3000, True), 0.001 * carrier + noise)[AUDIO_RATE:]
     am_signal = (1 + 0.3 * np.cos(2 * np.pi * 1000 * t)).astype(np.complex64) * 0.5
@@ -70,7 +76,8 @@ def measure_quality(factory: Factory) -> dict[str, float]:
     final = float(np.mean(rms[-20:]))
     after = rms[50:]
     settled = next(
-        (i for i in range(len(after)) if np.all(np.abs(after[i:] / final - 1) < 0.1)), len(after)
+        (i for i in range(len(after)) if np.all(np.abs(after[i:] / final - 1) < 0.1)),
+        len(after),
     )
     return {
         "sideband_rejection_db": float(rejection),
@@ -78,7 +85,9 @@ def measure_quality(factory: Factory) -> dict[str, float]:
         "am_distortion_percent": float(100 * 10 ** (-sinad(am, 1000) / 20)),
         "nfm_sinad_db": sinad(fm, 1000),
         "agc_settle_ms": float(settled * 20),
-        "agc_overshoot_db": float(20 * np.log10(max(float(np.max(after)), 1e-12) / final)),
+        "agc_overshoot_db": float(
+            20 * np.log10(max(float(np.max(after)), 1e-12) / final)
+        ),
     }
 
 
@@ -113,9 +122,12 @@ def _burst_latency(factory: Factory, burst_sample: int) -> float:
     for n in range(20):
         t = np.arange(RATE // 50) / RATE + n / 50
         active = (
-            n * (RATE // 50) + np.arange(RATE // 50) >= burst_block * (RATE // 50) + burst_sample
+            n * (RATE // 50) + np.arange(RATE // 50)
+            >= burst_block * (RATE // 50) + burst_sample
         )
-        samples = np.asarray(0.3 * active * np.exp(2j * np.pi * 1000 * t), dtype=np.complex64)
+        samples = np.asarray(
+            0.3 * active * np.exp(2j * np.pi * 1000 * t), dtype=np.complex64
+        )
         block = IqBlock(samples, 10_000_000, RATE, clock())
         clock.advance(0.02)
         for frame in receiver.process(block):
@@ -150,7 +162,9 @@ def test_arbitrary_blocks_and_lsb() -> None:
     frames = []
     for start in range(0, len(signal), 777):
         frames.extend(
-            split.process(IqBlock(signal[start : start + 777], 10_000_000, rate, start / rate))
+            split.process(
+                IqBlock(signal[start : start + 777], 10_000_000, rate, start / rate)
+            )
         )
     output = np.concatenate(frames)
     np.testing.assert_allclose(output, reference, atol=1e-5)
@@ -180,22 +194,66 @@ def test_cli_wav_and_json(tmp_path: Path) -> None:
             "--bandwidth",
             "8000",
             "--max-seconds",
-            "0.1",
+            "0.105",
         ],
         capture_output=True,
         text=True,
         check=True,
     )
     metrics = json.loads(result.stdout)
-    assert metrics["signal_seconds"] == 0.1
+    assert metrics["signal_seconds"] == 0.105
+    assert set(metrics["cpu_seconds"]) == {"core", "modes"}
     assert set(metrics["cpu_seconds_per_signal_second"]) == {
-        "frontend",
-        "resample",
-        "channel",
-        "demod",
-        "agc",
+        "core",
+        "modes",
     }
     assert wav.read_bytes()[:4] == b"RIFF"
     with wave.open(str(wav)) as audio:
         assert audio.getframerate() == AUDIO_RATE
-        assert audio.getnframes() == 4800
+        assert audio.getnframes() == 5760
+
+
+@pytest.mark.parametrize("rate", [48_000, 100_000, 2_000_000])
+def test_core_blocks_match_full_rate_mix_and_fir(rate: int) -> None:
+    rng = np.random.default_rng(5509)
+    signal = np.asarray(
+        (rng.normal(size=rate // 20) + 1j * rng.normal(size=rate // 20)) * 0.1,
+        dtype=np.complex64,
+    )
+    offset = 7100.0
+    width = 3000.0
+    whole = DemodCore(rate, offset, width)
+    expected = whole.process(signal)
+    split = DemodCore(rate, offset, width)
+    actual = np.concatenate(
+        [split.process(signal[i : i + 777]) for i in range(0, len(signal), 777)]
+    )
+    np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
+
+    stop = min(whole.output_rate_hz / 2 * 0.98, AUDIO_RATE / 2 * 0.98)
+    taps = _kaiser_lowpass(np, rate, min(width * 1.05, stop * 0.8), stop)
+    mixed = signal * np.exp(-2j * np.pi * offset * np.arange(len(signal)) / rate)
+    reference = np.convolve(mixed, taps, mode="full")[: len(signal) : whole.factor]
+    np.testing.assert_allclose(expected, reference, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("tone", [700.0, 1100.0])
+def test_cw_upper_sideband_tone_shift(tone: float) -> None:
+    t = np.arange(RATE) / RATE
+    receiver = Demodulator(RATE, 10_000_000, 0, "CW", 1200, agc=False, cw_tone_hz=tone)
+    signal = 0.2 * np.exp(2j * np.pi * 400 * t) + 0.2 * np.exp(-2j * np.pi * 400 * t)
+    audio = run_signal(receiver, signal)[AUDIO_RATE // 2 :]
+    assert tone_amplitude(audio, tone + 400) > 0.08
+    assert tone_amplitude(audio, abs(tone - 400)) < 0.01
+
+
+def test_flush_partial_frame_and_end_of_stream() -> None:
+    receiver = Demodulator(RATE, 10_000_000, 0, "AM", 8000, agc=False)
+    samples = np.ones(1000, dtype=np.complex64)
+    assert not receiver.process(IqBlock(samples, 10_000_000, RATE, 0.0))
+    frames = receiver.flush()
+    assert len(frames) == 1 and frames[0].shape == (960,)
+    assert np.any(frames[0][:500]) and np.all(frames[0][500:] == 0)
+    assert receiver.flush() == []
+    with pytest.raises(ValueError, match="flushed"):
+        receiver.process(IqBlock(samples, 10_000_000, RATE, 0.0))
