@@ -415,6 +415,7 @@ def pair(
     nodes = {node.id.casefold(): node for node in snapshot.usb}
     hub: UsbNode | None = None
     evidence: list[str] = []
+    serial_refusal: PairRefused | None = None
 
     def refuse(
         reason: RefusalReason, check: PairingCheckFailure | None = None
@@ -502,24 +503,28 @@ def pair(
     }
     if serial_devices != {serial.id.casefold()}:  # rule: S3
         if not identity or not identity.serial_functions:
-            return refuse("serial_ambiguous")
-        declared_counts = Counter(
-            (function.vid, function.pid) for function in identity.serial_functions
-        )
-        observed_counts: Counter[tuple[str, str]] = Counter()
-        for device_id in serial_devices:
-            device = devices.get(device_id)
-            if (
-                device is None
-                or device.parent is None
-                or device.parent.casefold() != hub.id.casefold()
-                or (
-                    observed_counts[(device.vid, device.pid)]
-                    >= declared_counts[(device.vid, device.pid)]
-                )
-            ):
+            if identity and identity.audio_codec:
                 return refuse("serial_ambiguous")
-            observed_counts[(device.vid, device.pid)] += 1
+            # MOR-5708: defer this refusal while testing the audio pair.
+            serial_refusal = refuse("serial_ambiguous")
+        else:
+            declared_counts = Counter(
+                (function.vid, function.pid) for function in identity.serial_functions
+            )
+            observed_counts: Counter[tuple[str, str]] = Counter()
+            for device_id in serial_devices:
+                device = devices.get(device_id)
+                if (
+                    device is None
+                    or device.parent is None
+                    or device.parent.casefold() != hub.id.casefold()
+                    or (
+                        observed_counts[(device.vid, device.pid)]
+                        >= declared_counts[(device.vid, device.pid)]
+                    )
+                ):
+                    return refuse("serial_ambiguous")
+                observed_counts[(device.vid, device.pid)] += 1
     codecs = [
         node
         for key, node in devices.items()
@@ -531,9 +536,11 @@ def pair(
         == {"capture", "render"}
     ]
     if not codecs:
-        return refuse("no_codec", "no_usb_owner_for_both_flows_in_hub")
+        return serial_refusal or refuse(
+            "no_codec", "no_usb_owner_for_both_flows_in_hub"
+        )
     if len(codecs) != 1:
-        return refuse("codec_ambiguous")
+        return serial_refusal or refuse("codec_ambiguous")
     codec = codecs[0]
     evidence.append("codec:" + codec.id)
     if (
@@ -601,5 +608,7 @@ def pair(
                 (*evidence, "hostapi:" + api.name),
             )
     if contested:
-        return refuse("contested", "portaudio_record_has_multiple_owners")
-    return refuse("endpoint_names", "no_unique_same_host_api_pair")
+        return serial_refusal or refuse(
+            "contested", "portaudio_record_has_multiple_owners"
+        )
+    return serial_refusal or refuse("endpoint_names", "no_unique_same_host_api_pair")

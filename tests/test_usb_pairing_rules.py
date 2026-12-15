@@ -78,6 +78,64 @@ def _assert_paired(snapshot, port="COM3", indices=(1, 5), identity=None):
     return result
 
 
+def test_mor5708_two_serial_functions_one_codec_pairs_for_each_port():
+    snapshot = _snapshot()
+    snapshot = replace(
+        snapshot,
+        os="macos",
+        usb=snapshot.usb + (_node("S2", "H", vid="10C4", pid="EA61"),),
+        serial_ports=snapshot.serial_ports + (SerialPortRef("COM4", "S2"),),
+    )
+    for port in ("COM3", "COM4"):
+        _assert_paired(snapshot, port)
+    declared = UsbAudioIdentity(
+        frozenset(), (UsbFunctionId("10C4", "EA60"), UsbFunctionId("10C4", "EA61"))
+    )
+    _assert_paired(snapshot, identity=declared)
+    _assert_refused(
+        snapshot,
+        "serial_ambiguous",
+        identity=UsbAudioIdentity(frozenset({UsbFunctionId("08BB", "2901")})),
+    )
+
+
+@pytest.mark.parametrize("codec_count", [0, 2])
+def test_mor5708_serial_refusal_preserved_without_unique_codec(codec_count):
+    snapshot = _snapshot()
+    snapshot = replace(
+        snapshot,
+        os="macos",
+        usb=snapshot.usb + (_node("S2", "H"),),
+        serial_ports=snapshot.serial_ports + (SerialPortRef("COM4", "S2"),),
+    )
+    if codec_count == 0:
+        snapshot = replace(snapshot, endpoints=())
+    else:
+        snapshot = replace(
+            snapshot,
+            usb=snapshot.usb + (_node("C2", "H"),),
+            endpoints=snapshot.endpoints
+            + (
+                AudioEndpoint("capture2", "C2", "capture", "other input"),
+                AudioEndpoint("render2", "C2", "render", "other output"),
+            ),
+        )
+    for port in ("COM3", "COM4"):
+        _assert_refused(snapshot, "serial_ambiguous", port)
+
+
+def test_mor5708_serial_refusal_preserved_for_contested_codec():
+    snapshot = _snapshot()
+    snapshot = replace(
+        snapshot,
+        usb=snapshot.usb + (_node("S2", "H"), _node("foreign", "root-hub")),
+        serial_ports=snapshot.serial_ports + (SerialPortRef("COM4", "S2"),),
+        endpoints=snapshot.endpoints
+        + (replace(snapshot.endpoints[0], os_id="foreign", owner="foreign"),),
+    )
+    _assert_refused(snapshot, "serial_ambiguous")
+
+
 @pytest.mark.parametrize(
     "os_name,api,names",
     [
@@ -282,17 +340,16 @@ def test_s3_undeclared_serial_vid_pid_under_hub_is_ambiguous():
     )
 
 
-def test_s2_two_serial_devices_are_ambiguous_but_two_ports_on_one_device_are_not():
+def test_s2_multiple_serial_ports_and_devices_with_one_codec_pair():
     snapshot = _snapshot()
     ports = snapshot.serial_ports + (SerialPortRef("COM4", "S"),)
     _assert_paired(replace(snapshot, serial_ports=ports))
-    _assert_refused(
+    _assert_paired(
         replace(
             snapshot,
             usb=snapshot.usb + (_node("S2", "H"),),
             serial_ports=ports + (SerialPortRef("COM5", "S2"),),
         ),
-        "serial_ambiguous",
     )
 
 
@@ -509,7 +566,11 @@ def test_ambiguous_refusal_includes_unmatched_input_and_output():
         serial_ports=snapshot.serial_ports + (SerialPortRef("COM4", "C"),),
         portaudio=replace(snapshot.portaudio, devices=devices),
     )
-    refusal = _assert_refused(snapshot, "serial_ambiguous")
+    refusal = _assert_refused(
+        snapshot,
+        "serial_ambiguous",
+        identity=UsbAudioIdentity(frozenset({UsbFunctionId("08BB", "2901")})),
+    )
     assert {(c.stable_id, c.direction, c.near_radio) for c in refusal.candidates} >= {
         ("MME|name:Extra input", "capture", False),
         ("MME|name:Extra output", "render", False),
