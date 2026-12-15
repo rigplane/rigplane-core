@@ -11,6 +11,8 @@ import pytest
 
 from rigplane.audio.bus import STAGE_RX_POST_DSP
 from rigplane.audio.scope_source import AudioFftSource
+from rigplane.backends.ic7300.serial import Ic7300SerialRadio
+from rigplane.core.types import AudioCodec
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.radio_scope_source import RadioScopeSource
 from rigplane.runtime.scope_session import ScopeSession
@@ -33,6 +35,60 @@ from tests.web.test_scope_hub_channel import Socket, Writer
 from tests.web.test_sdr_scope_source import _run_cmd_web
 from test_web_server import _addr
 from test_web_server_coverage import _scope_radio
+
+
+@pytest.mark.parametrize("with_iq", [False, True], ids=["radio-only", "radio-and-iq"])
+async def test_capabilities_publish_registered_scope_source_caps_over_http(with_iq):
+    config = WebConfig(
+        host="127.0.0.1",
+        port=0,
+        radio_model="IC-7300",
+        sdr_config=SdrConfig("fake", sample_rate_hz=48_000) if with_iq else None,
+        sdr_source_factory=lambda _: FakeIqSource(
+            center_freq_hz=14_100_000, sample_rate_hz=48_000
+        ),
+    )
+    server = WebServer(
+        Ic7300SerialRadio(device="/dev/null", audio_codec=AudioCodec.OPUS_1CH), config
+    )
+    expected_sources = {"radio", "iq_fft"} if with_iq else {"radio"}
+    assert set(server.scope_hub.source_ids()) == expected_sources
+    server._server = await asyncio.start_server(server._accept_client, config.host, 0)
+    try:
+        host, port = _addr(server)
+        async with aiohttp.ClientSession() as client:
+            async with client.get(
+                f"http://{host}:{port}/api/v1/capabilities"
+            ) as response:
+                assert response.status == 200
+                payload = await response.json()
+        assert isinstance(payload["scopeFeatures"], list)
+        assert payload["scopeFeatures"] == ["ext"]
+        assert isinstance(payload["scopeSourceCaps"], dict)
+        assert set(payload["scopeSourceCaps"]) == expected_sources
+        for source_id, caps in payload["scopeSourceCaps"].items():
+            registered = server.scope_hub.capabilities(source_id)
+            assert set(caps) == {
+                "resolution",
+                "spanChoicesHz",
+                "minSpanHz",
+                "maxSpanHz",
+                "maxFps",
+            }
+            assert isinstance(caps["resolution"], str)
+            assert caps["resolution"] in ("fixed", "view")
+            assert isinstance(caps["spanChoicesHz"], list)
+            assert all(type(span) in (int, float) for span in caps["spanChoicesHz"])
+            assert caps["spanChoicesHz"] == list(registered.span_choices_hz)
+            for key in ("minSpanHz", "maxSpanHz"):
+                assert caps[key] is None or type(caps[key]) in (int, float)
+            assert type(caps["maxFps"]) in (int, float)
+            assert caps["maxFps"] == registered.max_fps
+        assert payload["span_choices_hz"] == list(
+            server.scope_hub.capabilities("radio").span_choices_hz
+        )
+    finally:
+        await server.stop()
 
 
 async def test_streamed_scope_mode_change_requests_the_passband_geometry_readback():

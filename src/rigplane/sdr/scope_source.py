@@ -11,6 +11,7 @@ from typing import Literal
 from uuid import uuid4
 
 from rigplane.scope import ScopeFrame
+from rigplane.scope.levels import DEFAULT_PIXEL_MAX
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -437,6 +438,7 @@ class IqFftSource:
             mode="free",
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
+            level_max=DEFAULT_PIXEL_MAX,
             device_id=device_id or self.device_id,
         )
         for callback in tuple(self._callbacks):

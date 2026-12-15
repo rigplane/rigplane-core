@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import struct
 from collections.abc import Mapping
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, TypedDict
 
 from rigplane.scope.models import (
     Coverage,
@@ -20,6 +20,7 @@ from rigplane.scope.models import (
 )
 
 __all__ = [
+    "ScopeSourceCaps",
     "ScopeSourceCapabilities",
     "MSG_TYPE_AUDIO_RX",
     "MSG_TYPE_AUDIO_TX",
@@ -42,6 +43,14 @@ __all__ = [
 ]
 
 
+class ScopeSourceCaps(TypedDict):
+    resolution: Literal["fixed", "view"]
+    spanChoicesHz: list[float]
+    minSpanHz: float | None
+    maxSpanHz: float | None
+    maxFps: float
+
+
 class ScopeSourceCapabilities(TypedDict):
     scopeSources: list[SourceKind]
     scopeDefaultSourceId: SourceKind | None
@@ -49,7 +58,8 @@ class ScopeSourceCapabilities(TypedDict):
     # half-width (Icom CI-V) preset appears as twice its number. The client
     # reads span_choices_hz[i] as the native width with no further ×2.
     span_choices_hz: list[int]
-    scopeFeatures: NotRequired[list[str]]
+    scopeFeatures: list[str]
+    scopeSourceCaps: dict[str, ScopeSourceCaps]
 
 
 # Message type constants
