@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol, TypeAlias
+from typing import ClassVar, Literal, Protocol, TypeAlias
 
 SourceKind: TypeAlias = Literal["radio", "audio_fft", "iq_fft"]
 ViewMode: TypeAlias = Literal["center", "fixed", "free"]
@@ -165,8 +165,14 @@ class NativeFrame:
     mode: NativeViewMode | None = None
     db_per_pixel: float | None = None
     db_floor: float = 0.0
+    device_id: str | None = None
+    level_max: int | None = None
 
     def __post_init__(self) -> None:
+        if self.level_max is not None:
+            _integer(self.level_max, "level_max", 255)
+        if self.device_id is not None:
+            _identity(self.device_id)
         _receiver(self.receiver)
         if not isinstance(self.coverage, Coverage) or (
             self.pixels is not None and not isinstance(self.pixels, bytes)
@@ -213,8 +219,13 @@ class Subscription:
     # MOR-4532: the client's own number for this request, scoped to its
     # connection. The server only echoes and orders it, never interprets it.
     request_seq: int | None = None
+    features: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.features, tuple) or any(
+            not isinstance(feature, str) for feature in self.features
+        ):
+            raise ValueError("features must be a tuple of strings")
         _identity(self.source_id)
         _receiver(self.receiver)
         if not isinstance(self.view, (View, FollowView)):
@@ -255,6 +266,25 @@ class GrantedSubscription:
 
 
 @dataclass(frozen=True)
+class ScopeLevels:
+    LEVEL_MAX_MIN: ClassVar[int] = 0
+    LEVEL_MAX_MAX: ClassVar[int] = 255
+    DB_PER_STEP_MIN_EXCLUSIVE: ClassVar[float] = 0.0
+    FINITE_FIELDS: ClassVar[tuple[str, ...]] = ("db_floor", "db_per_step")
+
+    level_max: int
+    db_floor: float
+    db_per_step: float
+
+    def __post_init__(self) -> None:
+        _integer(self.level_max, "level_max", self.LEVEL_MAX_MAX, self.LEVEL_MAX_MIN)
+        for field in self.FINITE_FIELDS:
+            _number(getattr(self, field), field, -math.inf)
+        if self.db_per_step <= self.DB_PER_STEP_MIN_EXCLUSIVE:
+            raise ValueError("db_per_step must be positive")
+
+
+@dataclass(frozen=True)
 class ScopeWireFrame:
     source: SourceKind
     source_id: str
@@ -269,8 +299,14 @@ class ScopeWireFrame:
     epoch: int
     seq: int
     sent_at_ms: int | None
+    device_id: str | None = None
+    levels: ScopeLevels | None = None
 
     def __post_init__(self) -> None:
+        if self.levels is not None and not isinstance(self.levels, ScopeLevels):
+            raise ValueError("levels must be ScopeLevels")
+        if self.device_id is not None:
+            _identity(self.device_id)
         if self.source not in ("radio", "audio_fft", "iq_fft"):
             raise ValueError("invalid source")
         _identity(self.source_id)

@@ -32,13 +32,23 @@ from rigplane.scope.models import (
     ScopeWireFrame,
     Subscription,
 )
+from rigplane.scope.stats import ScopePipelineStats
 from rigplane.web.protocol import (  # noqa: TID251
     decode_scope_frame_v2,
     decode_scope_granted,
     encode_scope_subscription,
 )
+from rigplane.web.runtime_contract import decode_runtime_scope_pipeline  # noqa: TID251
 
 MIN_PIXEL_DELIVERY_RATIO = 0.80
+
+
+async def fetch_scope_pipeline(
+    session: aiohttp.ClientSession, base_url: str
+) -> ScopePipelineStats | None:
+    async with session.get(base_url + "/api/v1/runtime") as response:
+        response.raise_for_status()
+        return decode_runtime_scope_pipeline(await response.json())
 
 
 def sequence_step(previous: int, current: int) -> int:
@@ -281,7 +291,13 @@ async def measure(base_url: str, args: argparse.Namespace) -> dict[str, Any]:
                             for width, fps in profiles
                         )
                     )
+                    pipeline = None
+                    if args.source_id == "iq_fft":
+                        pipeline = await fetch_scope_pipeline(session, base_url)
                     return {
+                        "scope_pipeline": asdict(pipeline)
+                        if pipeline is not None
+                        else None,
                         "duration_s": args.duration,
                         "clients": results,
                         "control_state_updates": updates,

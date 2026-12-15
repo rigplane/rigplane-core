@@ -119,6 +119,16 @@ _REQUIRED_BY_MODEL: dict[str, set[str]] = {
     # MOR-4279: ``identity`` / ``session`` are additive server-injected fact
     # records with the same optional treatment.
     "ConnectionPublic": {"rigConnected", "radioReady", "controlConnected"},
+    # Older servers omit the additive ``overflowPerMin`` counter.
+    "SdrStatusPublic": {
+        "state",
+        "device",
+        "sampleRateHz",
+        "spanHz",
+        "txFrozen",
+        "overflowCount",
+        "lastError",
+    },
     # MOR-4014: ``scopeHidden`` is additive and absent until the scope-health
     # monitor has judged (older Cores omit it); the rest are always present.
     "RadioHealthPublic": {

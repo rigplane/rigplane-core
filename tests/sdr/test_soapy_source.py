@@ -249,6 +249,17 @@ def test_facts_are_independent_without_opening_device(
     assert source.is_open is False
 
 
+def test_soapy_implements_optional_measurement_contracts(soapy: _FakeSoapyHarness):
+    from rigplane.sdr.protocol import IqSourceStats, IqStartupTiming
+
+    source = _make_source(soapy)
+    assert isinstance(source, IqStartupTiming)
+    assert isinstance(source, IqSourceStats)
+    assert source.stream_activated_at is None
+    assert source.startup_high_water_s == 0
+    assert source.source_stats().time_to_first_sample_s is None
+
+
 def test_imports_without_soapysdr_and_construction_raises() -> None:
     with _soapy_module(None):
         assert importlib.import_module("rigplane")
@@ -576,3 +587,19 @@ def test_callback_exception_does_not_kill_reader(
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
     assert len(errors) == 1
     assert "on_block" in errors[0].message
+
+
+@pytest.mark.parametrize(("rate", "expected"), [(250_000, 5_000), (2_000_000, 40_000)])
+def test_read_size_tracks_sample_rate(
+    soapy: _FakeSoapyHarness, rate: int, expected: int
+) -> None:
+    source = _make_source(soapy, block_size=65_536, sample_rate_hz=rate)
+    collector = _Collector()
+    source.on_block(collector)
+    source.open()
+    try:
+        collector.wait_for(1)
+        with soapy.lock:
+            assert soapy.reads[0][0] == expected
+    finally:
+        source.close()

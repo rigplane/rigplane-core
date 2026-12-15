@@ -1,4 +1,4 @@
-import type { ScopeGranted } from '../runtime/scope-view';
+import type { ScopeEnableResult, ScopeGranted } from '../runtime/scope-view';
 import type { AudioReceivePublic } from './state';
 
 // WebSocket protocol types
@@ -23,6 +23,7 @@ export interface DxSpot {
 
 // Incoming JSON message union (scope_data is binary — handled via onBinary, not here)
 export type WsIncoming =
+  | ScopeEnableResult
   | ScopeGranted
   | { type: 'dx_spot'; spot: DxSpot }
   | { type: 'dx_spots'; spots: DxSpot[] }
@@ -48,7 +49,7 @@ export type WsIncoming =
 
 // Incoming: server → client (base interface for typed sub-interfaces)
 export interface WsMessage {
-  type: 'granted' | 'dx_spot' | 'dx_spots' | 'notification' | 'ack' | 'error' | 'response' | 'hello' | 'state' | 'state_update' | 'companion_state' | 'event';
+  type: 'enable_result' | 'granted' | 'dx_spot' | 'dx_spots' | 'notification' | 'ack' | 'error' | 'response' | 'hello' | 'state' | 'state_update' | 'companion_state' | 'event';
   [key: string]: unknown;
 }
 

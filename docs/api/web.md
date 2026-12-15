@@ -507,6 +507,14 @@ re-login waits, else the hold's cooldown between attempts (pinned by
 
 Machine-readable runtime status for managed local supervisors and diagnostics.
 
+The additive `scopePipeline` field carries source and engine measurements plus
+`event_loop_lag_max_s`, or `null` when no IQ source exists. Its wire contract is
+`src/rigplane/web/api_contract.py: RuntimeMeasurementsPayload`; the server and
+bench share `src/rigplane/web/runtime_contract.py: encode_runtime_measurements`
+and `decode_runtime_scope_pipeline`. Older servers may omit the field.
+`tests/web/test_s0_pipeline_endpoints.py` exercises the HTTP/WS status and
+support ZIP paths.
+
 ```json
 {
   "pid": 12345,
@@ -1492,6 +1500,17 @@ Canonical full state payload for web consumers (camelCase keys).
     "lastError": null
   },
   "wsClients": { "scope": 1, "control": 1, "audio": 0 },
+  "sdr": {
+    "state": "disabled",
+    "device": "",
+    "sampleRateHz": 0,
+    "spanHz": 0,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": null,
+    "lastError": null
+  },
   "connection": {
     "rigConnected": true,
     "radioReady": true,
@@ -1499,6 +1518,21 @@ Canonical full state payload for web consumers (camelCase keys).
   }
 }
 ```
+
+The server-injected `sdr.reasonCode` is null without a retained failure, otherwise
+one of `binding_missing`, `native_loader_failed`, `module_missing`,
+`vendor_api_missing`, `vendor_api_unavailable`, `remote_connection_refused`,
+`no_device`, `device_busy`, `stream_stalled`, or `unknown`
+(`src/rigplane/sdr/types.py: IqFailureReason`,
+`src/rigplane/web/server.py: WebServer._sdr_status_payload`). Receivers tolerate
+an absent field from older servers and unfamiliar strings from newer servers.
+The UI maps this code to locale strings; `sdr.lastError` is diagnostic support
+text, not a banner message.
+
+When the scope-health monitor has a verdict, `radioHealth.scopeHidden` reports
+whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`
+is `scope_off`, `output_off`, `silent`, or `null` when there is no cause.
+These additive fields may be absent from state payloads.
 
 `radioHealth.likelyCause` distinguishes these public states:
 
@@ -1527,6 +1561,7 @@ Notable fields:
 | `vfoScheme` | `"ab"` \| `"main_sub"` \| `"ab_shared"` \| `"single"` | VFO label scheme |
 | `powerOnByCommand` | `"from_standby"` \| `"unsupported"` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1 (which has only the separate `powerOnCommand` field saying the profile binds a power-on command, not that it brings a powered-off radio back). Whether a power-on command turns the radio back on over the active connection's transport (profile `[power].power_on_by_command`; `unsupported` for a rigctld or unknown backend). `from_standby`: it does, but only from standby: the radio must still be powered and its control link (USB serial port, LAN server) still up after power-off; on radios with a "Power OFF Setting (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB as well as LAN, also needs that menu set to Standby. `unsupported`: the radio cannot be turned back on by command reliably, or it is not proven (IC-7300 over USB: two bench power cycles passed, but after a later power-off Windows lost USB enumeration of the radio until the cable was replugged). The `from_standby` values (IC-7610, IC-905, IC-9700) are from Icom documentation, not bench-proven. More values may be added: a client must treat a value it does not know as `unsupported` and must not fail on it |
 | `powerOnByCommandByTransport` | `{"serial": string, "lan": string}` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1. The same value for each transport (`unsupported` for a transport the radio does not have), so a client can tell what another connection would allow. Same values and the same rule for unknown values as `powerOnByCommand` |
+| `unappliedWrites` | `{command_name: reason}` | Optional map of write command names to human-readable reasons, for the active control transport. Entries identify writes known not to apply; reads remain independent. Absence of an entry does not prove a write works. Clients must tolerate unknown fields and command names. |
 | `freqRanges[].bands[].bsrCode` | `int` (optional) | Band Stack Register code for `set_band` |
 | `maxPowerW` | `int` (optional) | The profile's flat rated maximum TX power in watts (`[power].max_watts`): the base the per-band `txBands[].maxPowerW` rows are compared with. Absent when the profile declares none. Also in `/api/v1/info` `capabilities` |
 | `txBands[].maxPowerW` | `int` (optional) | Rated maximum TX power of that band in watts (profile band row `max_power_w`), never above `maxPowerW`. The RF power slider follows the band the active receiver is on, by `powerUnit`: `raw_255` keeps the full range and labels the level in watts (level x band maximum); `watts` scales the range to the band maximum over the flat `maxPowerW`. Full range and a percent label when no band declares a maximum, `powerUnit` is absent or the frequency is unknown. It is display data only: a power value that is sent is never clamped or rescaled by it |

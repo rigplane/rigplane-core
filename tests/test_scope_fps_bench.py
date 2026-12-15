@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import aiohttp
 
@@ -13,6 +15,11 @@ from rigplane.scope.models import (
     View,
 )
 from rigplane.web.protocol import encode_scope_frame_v2, encode_scope_granted
+from rigplane.sdr.fake import FakeIqSource
+from rigplane.sdr import fake, iq_scope
+from rigplane.sdr.scope_source import IqFftSource
+from rigplane.web.server import WebServer
+from test_web_api_contract import _Writer, _json_response
 from dataclasses import replace
 
 
@@ -40,6 +47,59 @@ def test_sequence_gaps_are_expected_and_uint32_wrap_is_forward() -> None:
     for previous, current in [(5, 5), (5, 4), (0, 0x80000000)]:
         with pytest.raises(ValueError, match="sequence"):
             sequence_step(previous, current)
+
+
+@pytest.mark.parametrize("older_server", [False, True])
+async def test_bench_consumes_real_runtime_document_with_producer_parser(
+    older_server, virtual_clock, monkeypatch
+):
+    monkeypatch.setattr(fake, "time", SimpleNamespace(monotonic=virtual_clock))
+    monkeypatch.setattr(iq_scope, "time", SimpleNamespace(monotonic=virtual_clock))
+    provider = FakeIqSource(center_freq_hz=14_100_000)
+    source = IqFftSource(provider, start_worker=False)
+    server = WebServer(None)
+    server._iq_scope_source = source
+    await source.start()
+    try:
+        provider.set_overflow(True)
+        provider.pump(1)
+        source.producer.process_pending()
+        writer = _Writer()
+        await server._handle_http(writer, "GET", "/api/v1/runtime", headers={})
+        status, document = _json_response(writer)
+        assert status == 200
+        assert "scopePipeline" in document
+        if older_server:
+            document.pop("scopePipeline")
+
+        class Response:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            def raise_for_status(self):
+                pass
+
+            async def json(self):
+                return document
+
+        class Session:
+            def get(self, url):
+                assert url == "http://bench/api/v1/runtime"
+                return Response()
+
+        pipeline = await bench.fetch_scope_pipeline(Session(), "http://bench")
+        if older_server:
+            assert pipeline is None
+        else:
+            assert pipeline == source.pipeline_stats()
+            assert pipeline.source.overflow_events == 1
+            assert pipeline.engine.frames_rendered == 1
+            assert pipeline.engine.tick_max_s is not None
+    finally:
+        await source.stop()
 
 
 def test_delivery_summary_uses_received_frames_not_native_sequence_span() -> None:

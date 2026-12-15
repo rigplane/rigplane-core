@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, TypedDict
@@ -26,6 +25,7 @@ from rigplane.testing.timing import ManualClock
 from rigplane.web.protocol import encode_scope_frame_v2
 from rigplane.web.scope_sources import WebScopePcmTap
 from rigplane.web.server import WebConfig, WebServer
+from rigplane_testkit.scope_golden import scope_golden_document
 
 
 class AudioPassbandJson(TypedDict):
@@ -138,8 +138,7 @@ async def generate(destination: Path) -> None:
             frame = frames[0]
             wire = await sub.receive()
             assert frame.width == source.capabilities().native_width
-            fields = asdict(frame)
-            fields["pixels"] = list(frame.pixels) if frame.pixels is not None else None
+            fields = scope_golden_document(frame)
             sidecar: RenderSidecar = {
                 "frame": fields,
                 "audioPassband": {

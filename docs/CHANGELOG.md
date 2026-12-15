@@ -5503,7 +5503,7 @@ These deprecation closures were announced in v0.19 and dropped on schedule.
 ### Added
 
 - Transport layer, authentication, CI-V commands, meters, PTT, keep-alive.
-- Clean-room Icom LAN UDP protocol implementation.
+- Icom LAN UDP protocol implementation, informed by studying wfview and its reverse-engineering work.
 
 [Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.3.0...HEAD
 [3.3.0]: https://github.com/rigplane/rigplane-core/compare/v3.2.3...v3.3.0

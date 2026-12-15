@@ -3,15 +3,20 @@ import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
 /** MOR-4241 wire documents are replayed by Python's
  * test_scope_health_watchdog_mor3690.py::test_scope_ctr_control_and_scope_wire_replay
  * through the real control and scope WebSocket handlers (only hardware faked).
+ * SDR status documents: tests/web/test_s0_pipeline_endpoints.py::
+ * test_sdr_status_fixture_is_what_the_real_handlers_send compares the real
+ * control WebSocket and /api/v1/state handlers with sdr-status-documents.json.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import scopeOutOfRangeFixture from '../../../../../tests/fixtures/ic705/scope_out_of_range.json';
+import sdrStatusDocuments from '../../../../../tests/fixtures/sdr-status-documents.json';
 import { createRawSnippet, flushSync, mount, unmount, type Snippet } from 'svelte';
 import * as svelteClient from 'svelte/internal/client';
 import { SvelteMap } from 'svelte/reactivity';
 import { createClassComponent } from 'svelte/legacy';
 import { validateCapabilities, type Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
+import { getLocale, setLocale } from '$lib/i18n';
 import goldenFile from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import type { ScopeStream } from '$lib/runtime/scope-stream';
@@ -224,6 +229,11 @@ function flushPaint(): void {
   rafCallbacks.clear();
   for (const callback of pending) callback(performance.now());
 }
+function draw(): void {
+  flushSync();
+  flushPaint();
+  flushSync();
+}
 
 beforeEach(() => {
   observeSurfaceEffects();
@@ -264,6 +274,86 @@ afterEach(async () => {
 });
 
 describe('one managed scope owner through the real region and panel', () => {
+  it.each([
+    ['starting', 'scope-sdr-starting-overlay', 'SDR starting…'],
+    ['no_device', 'scope-sdr-reason-overlay', 'Connect the IQ device'],
+    ['reconnecting', 'scope-sdr-reconnecting-overlay', 'SDR reconnecting device…'],
+    ['recovery', null, null],
+    ['binding_missing', 'scope-sdr-reason-overlay', 'Install NumPy'],
+    ['future_failure', 'scope-sdr-reason-overlay', 'SDR unavailable'],
+  ] as const)('projects the %s SDR wire document through the real control client and host', async (name, testId, text) => {
+    const previousLocale = getLocale();
+    setLocale('en-US');
+    const entry = (goldenFile as unknown as Record<string, {
+      connectedLan: { data: Record<string, unknown>; transportSeq: number };
+      connectedLanCapabilities: Capabilities;
+    }>)['G7250'];
+    const status = name === 'future_failure'
+      ? { ...sdrStatusDocuments.no_device, reasonCode: 'future_failure', lastError: 'SUPPORT-ONLY DETAIL' }
+      : structuredClone(sdrStatusDocuments[name]);
+    clearCapabilities();
+    resetRadioState();
+    expect(setCapabilities(validateCapabilities({
+      ...structuredClone(entry.connectedLanCapabilities), scopeSource: 'sdr',
+      scopeSources: ['iq_fft'], scopeDefaultSourceId: 'iq_fft',
+    }))).toBe(true);
+    const caps = getCapabilities()!;
+    h.scope.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    setRadioReady(true); setRadioHealth(null);
+    controlTransport.connect('ws://station.test/api/v1/ws');
+    const socket = instances[0]; socket.simulateOpen();
+    try {
+      socket.simulateMessage(JSON.stringify({ type: 'state_update', data: entry.connectedLan }));
+      flushSync(); publishAuthority();
+      await mountHost();
+      expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe('Scope disconnected — reconnecting…');
+      const envelope = structuredClone(entry.connectedLan);
+      envelope.data.sdr = status;
+      // The client drops a document that does not advance its delivery sequence
+      // (max of publicStateSeq and transportSeq), so advance every counter.
+      const counters = envelope as unknown as Record<string, number>;
+      for (const key of ['transportSeq', 'publicStateSeq', 'stateRevision']) {
+        if (typeof counters[key] === 'number') counters[key] += 1;
+      }
+      socket.simulateMessage(JSON.stringify({ type: 'state_update', data: envelope }));
+      flushSync(); publishAuthority();
+      expect(radio.current?.sdr).toEqual(status);
+      wire.connected(); flushSync();
+      if (testId !== null) {
+        expect(target.querySelector(`[data-testid="${testId}"]`)?.textContent).toContain(text);
+      } else {
+        expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+      }
+      for (const id of ['scope-sdr-starting-overlay', 'scope-sdr-reconnecting-overlay', 'scope-sdr-reason-overlay']) {
+        if (id !== testId) expect(target.querySelector(`[data-testid="${id}"]`)).toBeNull();
+      }
+      if (name === 'future_failure' || name === 'binding_missing') {
+        // The banner shows the localized reason, never the support text. (The toolbar
+        // scope-source badge still prints `lastError` in the error state: MOR-5707.)
+        expect(target.querySelector(`[data-testid="${testId}"]`)?.textContent).not.toContain(status.lastError);
+      }
+      expect(target.querySelector('[data-testid="scope-hidden-overlay"]')).toBeNull();
+      wire.disconnect(); flushSync();
+      expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe('Scope disconnected — reconnecting…');
+      wire.connected(); flushSync();
+      wire.frame(0, [0, 128, 255], scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
+        pixels: new Uint8Array([0, 128, 255]), viewStartHz: 14_000_000, viewEndHz: 14_100_000 }));
+      draw();
+      expect(h.scope.hardwareScopeFrameLive).toBe(true);
+      expect(h.scope.stream('hardware').selectedSlot).toBe('iq_fft:*');
+      expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+      for (const id of ['scope-sdr-starting-overlay', 'scope-sdr-reconnecting-overlay', 'scope-sdr-reason-overlay']) {
+        expect(target.querySelector(`[data-testid="${id}"]`)).toBeNull();
+      }
+    } finally {
+      controlTransport.disconnect(); resetCommandLifecycle();
+      setRadioReady(false); setRadioHealth(null);
+      setLocale(previousLocale);
+    }
+  });
+
   it('admits known receiver geometry while an unobserved active slot keeps passband authority closed', async () => {
     fixture('ab');
     deliver(state => { state.fieldStatus!['main.activeSlot'].observed = false; });
@@ -345,12 +435,6 @@ describe('one managed scope owner through the real region and panel', () => {
       capabilities: [...getCapabilities()!.capabilities, 'dual_rx'] });
     deliver((s) => { s.sub = structuredClone(radio.current!.main); });
     publishAuthority();
-    const callbacks = new Map<number, FrameRequestCallback>();
-    let nextRaf = 0;
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-      const id = ++nextRaf; callbacks.set(id, callback); return id;
-    });
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => callbacks.delete(id));
     vi.stubGlobal('ResizeObserver', class {
       constructor(private callback: ResizeObserverCallback) {}
       observe(target: Element) {
@@ -364,12 +448,6 @@ describe('one managed scope owner through the real region and panel', () => {
     const context = document.createElement('canvas').getContext('2d')!;
     const line = vi.fn<(x: number, y: number) => void>();
     context.lineTo = line;
-    function draw() {
-      flushSync();
-      const pending = [...callbacks.values()]; callbacks.clear();
-      for (const callback of pending) callback(performance.now());
-      flushSync();
-    }
     await mountHost(); wire.connected(); wire.frame(0); draw();
     const canvas = target.querySelector('.spectrum-area canvas');
     expect(canvas).not.toBeNull();

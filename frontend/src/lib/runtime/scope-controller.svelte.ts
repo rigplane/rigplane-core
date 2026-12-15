@@ -13,9 +13,11 @@
 
 import { emitLocalNotification, getChannel } from '$lib/transport/ws-client';
 import { markScopeFrame } from '$lib/stores/connection.svelte';
+import { getCapabilities } from '$lib/stores/capabilities.svelte';
 import { ingressScopeFrame, SCOPE_FRAME_SILENCE_MS } from '$lib/runtime/adapters/scope-adapter';
 import { ScopeStream } from './scope-stream';
 import type { ScopeMessageSource } from './scope-stream';
+import { negotiateScopeFeatures, scopeSubscribeMessage } from './scope-view';
 import { untrack } from 'svelte';
 import type {
   ConnectionState,
@@ -23,7 +25,8 @@ import type {
   WsChannel,
 } from '$lib/transport/ws-client';
 import type { PresentationResourceDriver, PresentationResourceHost } from './resource-host';
-import type { ScopeSubscription } from './scope-view';
+import { encodeScopeEnable, parseScopeEnableResult } from './scope-view';
+import type { ScopeEnableResult, ScopeSubscription } from './scope-view';
 import type { TraceReceipt } from './scope-render-trace';
 
 export type ScopeSource = 'hardware' | 'audio_fft';
@@ -77,6 +80,7 @@ function freshConnection(subscription: ScopeSubscription): ScopeSubscription {
 
 export class ScopeController {
   spanControl = $state.raw<ScopeSpanControl | null>(null);
+  panoramaEnableResult = $state.raw<ScopeEnableResult | null>(null);
   /** MOR-4532: the scope socket's connection (0 while disconnected); requestSeq counts per connection. */
   connectionEpoch = $state(0);
   private _requestSeq = 0;
@@ -139,6 +143,8 @@ export class ScopeController {
     channelFactory: (name: string) => WsChannel = (name) => getChannel(name),
     timing: ScopeFrameTiming = DEFAULT_TIMING,
     private readonly _notify: typeof emitLocalNotification | null = null,
+    /** MOR-5509 S1: the scope features the server advertised (`scopeFeatures` in its capabilities). */
+    private readonly _advertisedScopeFeatures: () => readonly string[] = () => getCapabilities()?.scopeFeatures ?? [],
   ) {
     this._getChannel = channelFactory;
     this._timing = timing;
@@ -326,9 +332,14 @@ export class ScopeController {
   private _sendSubscription(source: ScopeSource, subscription: ScopeSubscription, refresh = false): void {
     if (!this._sourceDemanded(source) || this._channel?.state !== 'connected') return;
     const key = `${subscription.sourceId}:${subscription.receiver}`;
-    const identity = JSON.stringify([this._channel.sessionEpoch, subscription]);
+    // MOR-5509 S1 (design 3.7): a feature is asked for only when the server advertised it,
+    // so an older server that rejects unknown keys never receives `features`. Capabilities
+    // are applied before a scope surface can exist (the panel mounts on them), so the
+    // advertisement is read at every send.
+    const features = negotiateScopeFeatures(this._advertisedScopeFeatures());
+    const identity = JSON.stringify([this._channel.sessionEpoch, subscription, features]);
     if (!refresh && this._sentSubscriptions.get(key) === identity) return;
-    if (this._channel.sendRaw({ type: 'subscribe', ...subscription })) this._sentSubscriptions.set(key, identity);
+    if (this._channel.sendRaw(scopeSubscribeMessage(subscription, features))) this._sentSubscriptions.set(key, identity);
   }
 
   private _sendUnsubscribe(subscription: ScopeSubscription): void {
@@ -336,6 +347,20 @@ export class ScopeController {
     if (this._channel?.state !== 'connected' || !this._sentSubscriptions.has(key)) return;
     this._channel.sendRaw({ type: 'unsubscribe', sourceId: subscription.sourceId, receiver: subscription.receiver });
     this._sentSubscriptions.delete(key);
+  }
+
+  /**
+   * MOR-5640: the operator's explicit "turn the panorama on". The server
+   * reads 0x27 0x10 (panel scope) and 0x27 0x11 (waveform output) and
+   * re-sends the enable only for what reads OFF — a radio in its menu
+   * (both read ON) gets no write, the automatic menu guard stays the only
+   * thing binding automatic writes. Returns false when the scope channel
+   * is not connected (nothing was asked).
+   */
+  requestPanoramaEnable(): boolean {
+    if (this._channel?.state !== 'connected') return false;
+    this.panoramaEnableResult = null;
+    return this._channel.sendRaw(encodeScopeEnable({ type: 'enable' }));
   }
 
   private _installBinding(binding: ChannelBinding): void {
@@ -441,6 +466,15 @@ export class ScopeController {
       });
       unsubscribeMessage = channel.onMessage(message => {
         if (!current() || channel.state !== 'connected') return;
+        if (message.type === 'enable_result') {
+          this.panoramaEnableResult = parseScopeEnableResult(message);
+          if (this.panoramaEnableResult === null) this._notify?.(
+            'error',
+            'Invalid scope enable result',
+            'scopeEnableResultInvalid',
+          );
+          return;
+        }
         for (const active of new Set(this._bindings.values())) {
           if (!active.active) continue;
           const selected = this.stream(active.source);
