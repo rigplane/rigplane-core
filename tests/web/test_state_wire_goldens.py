@@ -152,9 +152,10 @@ def test_ftx1_att_http_replay_publishes_reason_and_recovery() -> None:
     for case in ("attAboveLimit", "attRecovered"):
         assert produced[case] == entry[case]
         assert StateUpdateEnvelope.model_validate(entry[case]).type == "full"
-        assert entry[case]["providerGeneration"] == entry["micGainCapabilities"][
-            "providerGeneration"
-        ]
+        assert (
+            entry[case]["providerGeneration"]
+            == entry["micGainCapabilities"]["providerGeneration"]
+        )
         assert entry[case]["data"]["active"] == "MAIN"
         assert entry[case]["data"]["connection"]["rigConnected"] is True
 
