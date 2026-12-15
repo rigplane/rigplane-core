@@ -349,7 +349,9 @@ async def _station(
         web._server = None
         poller_task = poller._task
         poller.stop()
-        tasks = tuple(task for task in (consumer, *web._client_tasks) if task is not None)
+        tasks = tuple(
+            task for task in (consumer, *web._client_tasks) if task is not None
+        )
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -946,7 +948,9 @@ async def test_delayed_tuning_burst_completes_through_the_local_api(
                 for count, hz in enumerate((*targets, ignored), start=1):
                     commands.append(
                         tasks.create_task(
-                            _request(web, "http", "set_freq", {"freq": hz, "receiver": 0})
+                            _request(
+                                web, "http", "set_freq", {"freq": hz, "receiver": 0}
+                            )
                         )
                     )
                     await await_until(
