@@ -1,10 +1,11 @@
-"""IQ zoom/levels replay for SpectrumPanel, recorded through HTTP and WS.
+"""IQ zoom and managed passband replays recorded through HTTP and WS handlers.
 
 Regenerate with RIGPLANE_UPDATE_IQ_SCOPE_REPLAY=1.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import replace
@@ -13,19 +14,32 @@ from pathlib import Path
 import aiohttp
 import pytest
 
-from rigplane.scope.models import FollowView, Subscription
+from rigplane.commands._frame import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.core.types import bcd_encode
+from rigplane.runtime import _civ_rx
+from rigplane.runtime.radio import IcomRadio
+from rigplane.scope.models import FollowView, Subscription, View
 from rigplane.sdr.fake import FakeIqSource
+from rigplane.sdr.types import SdrConfig
+from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.web import server as server_module
+from rigplane.web._delta_encoder import apply_delta
+from rigplane.web.handlers.control import ControlHandler
+from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import (
     decode_scope_frame_v2,
     encode_scope_subscription,
 )
+from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.scope_golden import scope_golden_document
 
 from .test_iq_scope_wiring import make_server
+from .test_s0_pipeline_endpoints import Channel, http
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "scope-iq-replay"
 DOCUMENT = FIXTURES / "zoom-levels.json"
 FRAME = FIXTURES / "zoom-levels.bin"
+PASSBAND = FIXTURES / "g7250-passband.json"
 TUNED_HZ = 14_100_000
 
 
@@ -139,3 +153,144 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
         return
     assert document == json.loads(DOCUMENT.read_text())
     assert wire == FRAME.read_bytes()
+
+
+async def _capture_g7250_passband() -> dict:
+    provider = FakeIqSource(sample_rate_hz=48_000, tones=((6000, -6),), block_size=8192)
+    radio = IcomRadio("127.0.0.1", model="G7250")
+    server = WebServer(
+        radio,
+        WebConfig(
+            radio_model="G7250",
+            scope_source="sdr",
+            sdr_config=SdrConfig(device_args="driver=fake", sample_rate_hz=48_000),
+            sdr_source_factory=lambda _config: provider,
+        ),
+    )
+    clock = VirtualClock(start=1000.0)
+
+    def receive(command: int, sub: int | None, data: bytes) -> None:
+        radio._update_state_cache_from_frame(
+            parse_civ_frame(
+                build_civ_frame(
+                    CONTROLLER_ADDR, radio._radio_addr, command, sub=sub, data=data
+                )
+            )
+        )
+
+    scope, control = Channel(), Channel()
+    request = encode_scope_subscription(
+        Subscription(
+            "iq_fft", None, View(1_775_000, 1_900_000), 300, 20, features=("ext",)
+        )
+    )
+
+    def states() -> list[dict]:
+        return [
+            document
+            for text in control.text
+            if (document := json.loads(text))["type"] == "state_update"
+        ]
+
+    with pytest.MonkeyPatch.context() as patch:
+        clock.scope_to(patch, _civ_rx)
+        clock.scope_to(patch, server_module)
+        liveness = server_module.connection_liveness_payload
+        patch.setattr(
+            server_module,
+            "connection_liveness_payload",
+            lambda attached: liveness(attached, now=clock()),
+        )
+        patch.setattr(server_module, "webrtc_available", lambda: False)
+        receive(0x07, None, bytes([0xD2, 0]))  # MAIN selected
+        receive(0x03, None, bcd_encode(1_825_000))
+        receive(0x04, None, bytes([1, 2]))  # USB, FIL2
+        receive(0x1A, 0x03, bytes([28]))  # G7250 LAN width index for 2400 Hz
+        server.scope_hub
+        source = server._iq_scope_source
+        assert source is not None
+        source._start_worker = False
+        caps = (await http(server, "/api/v1/capabilities")).response_json
+        assert caps["scopeDefaultSourceId"] == "iq_fft"
+        assert "filter_width_readback" in caps["capabilities"]
+
+        scope_task = asyncio.create_task(ScopeHandler(scope, server).run())
+        control_task = None
+        try:
+            scope.incoming.put_nowait(request)
+            await await_until(lambda: scope.text)
+            provider.pump(1)
+            source.producer.process_pending()
+            await await_until(lambda: scope.binary)
+            wire = scope.binary[0]
+            decoded = decode_scope_frame_v2(wire)
+            assert decoded.source_id == "iq_fft" and decoded.receiver is None
+            assert decoded.pixels and decoded.levels is not None
+            messages = [json.loads(text) for text in scope.text]
+            assert all(message["type"] == "granted" for message in messages)
+            assert messages[-1]["view"] == {"startHz": 1_775_000, "endHz": 1_900_000}
+            assert (decoded.view_start_hz, decoded.view_end_hz) == (
+                1_775_000,
+                1_900_000,
+            )
+
+            # Capture the control baseline with the IQ producer already streaming.
+            control_task = asyncio.create_task(
+                ControlHandler(
+                    control,
+                    None,
+                    "test",
+                    "G7250",
+                    server=server,
+                    leaf_state_deltas=True,
+                ).run()
+            )
+            connected = (await await_until(states))[0]
+            clock.advance(1.0)
+            receive(0x03, None, bcd_encode(1_826_000))
+            receive(0x1A, 0x03, bytes([28]))
+            server._broadcast_state_update(force=True)
+            confirmation = (await await_until(lambda: states()[1:]))[-1]
+        finally:
+            control.incoming.put_nowait(None)
+            scope.incoming.put_nowait(None)
+            try:
+                await asyncio.gather(
+                    scope_task, *([control_task] if control_task else [])
+                )
+            finally:
+                await server.stop()
+
+    assert not provider.is_open and not source.active
+    baseline = connected["data"]["data"]
+    confirmed = apply_delta(baseline, confirmation["data"])
+    for state, frequency in ((baseline, 1_825_000), (confirmed, 1_826_000)):
+        assert state["main"]["freqHz"] == frequency
+        assert state["main"]["filterWidth"] == 2400
+        assert state["fieldStatus"]["main.filterWidth"]["freshness"] == "fresh"
+    # Keep the wire documents reproducible across recording runs.
+    baseline["updatedAt"] = "2026-01-01T00:00:00+00:00"
+    for change in confirmation["data"]["set"]:
+        if change[0] == ["updatedAt"]:
+            change[1] = "2026-01-01T00:00:01+00:00"
+    return {
+        "capabilities": caps,
+        "connected": connected,
+        "confirmation": confirmation,
+        "subscribe": json.loads(request),
+        "messages": messages,
+        "wireHex": wire.hex(),
+    }
+
+
+@pytest.mark.timeout(10)
+async def test_g7250_passband_fixture_is_what_the_real_iq_handlers_send() -> None:
+    document = await _capture_g7250_passband()
+    if os.environ.get("RIGPLANE_UPDATE_IQ_SCOPE_REPLAY") == "1":
+        entries = [
+            f"  {json.dumps(key)}: {json.dumps(value, allow_nan=False)}"
+            for key, value in document.items()
+        ]
+        PASSBAND.write_text("{\n" + ",\n".join(entries) + "\n}\n")
+        return
+    assert document == json.loads(PASSBAND.read_text())
