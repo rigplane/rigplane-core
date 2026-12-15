@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
 import time
@@ -34,6 +35,8 @@ def _plan(center: float, span: float = 2000, width: int = 1000) -> RenderPlan:
 def test_render_zoom_resolves_20hz_and_keeps_its_band(
     monkeypatch, virtual_clock
 ) -> None:
+    # the engine reads only `time`; scope_to also patches an `asyncio` name
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
     virtual_clock.scope_to(monkeypatch, iq_scope)
     scope = _make_scope()
     lines: list[EngineLine] = []
@@ -150,6 +153,8 @@ def test_canonical_history_does_not_cross_overflow_or_retune() -> None:
 
 
 def test_render_resolution_floor_and_inverted_zoom(monkeypatch, virtual_clock) -> None:
+    # the engine reads only `time`; scope_to also patches an `asyncio` name
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
     virtual_clock.scope_to(monkeypatch, iq_scope)
     scope = _make_scope(invert_spectrum=True)
     source = _make_source(sample_rate_hz=2_000_000, tones=[(10_200, -20)])
@@ -200,6 +205,8 @@ def test_render_tx_ticks_report_frozen_and_do_no_fft(monkeypatch) -> None:
 
 def test_render_cpu_backpressure_and_recovery(monkeypatch, virtual_clock) -> None:
     scope = _make_scope()
+    # the engine reads only `time`; scope_to also patches an `asyncio` name
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
     virtual_clock.scope_to(monkeypatch, iq_scope)
     source = _make_source(sample_rate_hz=48_000)
     lines: list[EngineLine] = []

@@ -640,6 +640,8 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
 
 @pytest.mark.asyncio
 async def test_cpu_backpressure_reaches_public_sdr_status(virtual_clock, monkeypatch):
+    # the engine reads only `time`; scope_to also patches an `asyncio` name
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
     virtual_clock.scope_to(monkeypatch, iq_scope)
     provider = FakeIqSource(sample_rate_hz=48_000)
     server = make_server(provider)
