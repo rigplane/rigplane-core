@@ -78,7 +78,8 @@ export interface ScopePassbandDisplayState {
  * the stream's monotonic receipt); pixels never enter this projection.
  */
 export interface ScopeFrameFacts {
-  readonly source: ScopeGeometry['source'];
+  /** `hardware` is the original frame-facts name for native radio frames. */
+  readonly source: ScopeGeometry['source'] | 'hardware';
   readonly receiver: number;
   readonly providerGeneration: number;
   readonly transportEpoch: number;
@@ -159,6 +160,7 @@ interface Inspection {
 function inspect(input: ScopePassbandDisplayInput): Inspection {
   const { state, caps, selection, session, frame: facts } = input;
   const geometry = facts?.geometry ?? null;
+  const source = facts?.source === 'hardware' ? 'radio' : facts?.source;
   const result: Inspection = { candidate: null, domain: null, observations: {}, geometryPaths: [],
     receipt: integer(facts?.receipt) ? facts.receipt : 0,
     reason: 'identity-unresolved', unsupported: false, placeholder: false, silent: false,
@@ -166,7 +168,7 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   if (!state || !caps || !selection || state.stateContractVersion !== 1 || caps.stateContractVersion !== 1
     || !integer(state.providerGeneration) || state.providerGeneration !== caps.providerGeneration
     || (selection.receiver !== 'MAIN' && selection.receiver !== 'SUB')) return result;
-  const { topology } = derivePresentationCapabilities(caps);
+  const { topology, scope } = derivePresentationCapabilities(caps);
   if (!topology || !topology.operationalReceivers.includes(selection.receiver)
     || state.active !== selection.receiver || !Array.isArray(caps.capabilities)
     || !caps.capabilities.every((tag) => typeof tag === 'string')) return result;
@@ -191,7 +193,7 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   // Passband shift is a KNOWN zero for a radio with neither `if_shift` nor
   // `pbt` (it cannot displace the band), exactly the known-zero the audio
   // scope already assumes (panel-props.ts toAudioSpectrumProps: ifShift 0).
-  if (!has('filter_width_readback') || !caps.filters?.length
+  if ((source === 'radio' && !scope.hardwareScopeAvailable) || !has('filter_width_readback') || !caps.filters?.length
     || (!native && pbtMechanism && !validScale)) {
     result.unsupported = true; return result;
   }
@@ -323,15 +325,15 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   if (!session || session.state !== 'connected' || !integer(session.epoch) || session.epoch === 0) return result;
   result.reason = 'frame-unavailable';
   const receiver = selection.receiver === 'MAIN' ? 0 : 1;
-  if (!facts || !geometry || geometry.source !== facts.source
+  if (!facts || !geometry || geometry.source !== source
     || facts.receiver !== receiver
     || facts.providerGeneration !== state.providerGeneration
     || facts.transport !== 'connected' || !facts.demanded
     || !integer(facts.transportEpoch) || facts.transportEpoch === 0
-    || (geometry.receiver !== null && geometry.receiver !== receiver)
+    || ((source === 'radio' || geometry.receiver !== null) && geometry.receiver !== receiver)
     || (!geometry.hasPixels && (geometry.outOfRange || !facts.lastFrameHasPixels))
     || !integer(geometry.mode) || geometry.mode > 255
-    || !integer(geometry.width) || geometry.width === 0
+    || (source !== 'radio' && (!integer(geometry.width) || geometry.width === 0))
     || !Number.isFinite(geometry.view.startHz) || !Number.isFinite(geometry.view.endHz)
     || geometry.view.endHz <= geometry.view.startHz
     || !nonnegative(facts.receipt) || facts.receipt === 0) return result;
@@ -349,8 +351,9 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   const effectiveStale = stale && !heldReadbackConfirmed;
   const strict = effectiveStale ? null : toSpectrumAuthority(state, caps);
   const flatBands = flattenBands(caps.freqRanges ?? []);
+  const frameSourceIdentity = source === 'radio' ? ['hardware'] : [geometry.source, geometry.sourceId, geometry.receiver];
   const context = [state.providerGeneration, capabilityIdentity(caps), session.epoch, facts.transportEpoch,
-    selection.receiver, selection.slot, mode, filter, data, geometry.source, geometry.sourceId, geometry.receiver, geometry.mode];
+    selection.receiver, selection.slot, mode, filter, data, ...frameSourceIdentity, geometry.mode];
   result.candidate = {
     tuple, stale: effectiveStale, frequencyCurrent, frequencyAligned,
     receiverIndependent: geometry.receiver === null,

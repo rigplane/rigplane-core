@@ -630,8 +630,9 @@
   // MOR-2464: in CENTER the anchor stays at 50%, the panorama glides under it.
   let explicitView = $state<View | null>(null);
   let requestedView = $state.raw<View | null>(null);
-  let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null
-    || (!audioFft && displayGeometry?.receiver === null));
+  let useProducerView = $derived(managed && !audioFft && displayGeometry?.receiver === null
+    && displayGeometry.source !== 'radio');
+  let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null || useProducerView);
   let displayFrequencyHz = $derived(managed ? displayTuple?.frequencyHz : spectrumAuthority?.frequencyHz);
   // MOR-4256/MOR-4270: the preview survives only while the captured gesture
   // context still matches — a receiver/provider switch, a retune from
@@ -901,6 +902,7 @@
     const center = scopeControlsMode !== null ? !isRadioOwnedWindowScopeFn(scopeControlsMode) : null;
     const sessionEpoch = runtime.controlSession.epoch;
     const fixed = isRadioOwnedWindow;
+    const producerView = useProducerView;
     const changingMode = authority !== null && hasPendingScopeModeChange(authority.providerGeneration, sessionEpoch);
     const follow = followSpanHz;
     const settled = followSettled;
@@ -963,7 +965,7 @@
           // so centring on it retargets the glide backwards every time the
           // pending leg clears. Marker/overlay keep using the tuple.
           scopeView.set('confirmed', confirmedFollowLegView({
-            fixed: fixed || geometry.receiver === null,
+            fixed: fixed || producerView,
             authorityFrequencyHz: authority?.frequencyHz, displayFrequencyHz: frequency,
             spanHz: span, geometryView: geometry.view, crop,
           }));
