@@ -1,0 +1,57 @@
+{
+  "starting": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "no_device": {
+    "state": "error",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": "no_device",
+    "lastError": "Connect the IQ device and check that the provider can discover it."
+  },
+  "reconnecting": {
+    "state": "reconnecting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "recovery": {
+    "state": "streaming",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "binding_missing": {
+    "state": "error",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": "binding_missing",
+    "lastError": "IQ binding unavailable"
+  }
+}

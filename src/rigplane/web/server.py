@@ -2127,6 +2127,15 @@ class WebServer:
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
 
+    async def _sdr_status_monitor(self) -> None:
+        last_key: tuple[object, ...] | None = None
+        while True:
+            await asyncio.sleep(1.0)
+            key = self._sdr_status_key()
+            if key != last_key:
+                self._broadcast_state_update()
+                last_key = key
+
     def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool, float | None]:
         snapshot = self.command_state_store.snapshot()
         frequency = self._active_primary_freq_mode_value(snapshot, "freq_hz")
@@ -3985,6 +3994,8 @@ class WebServer:
         self._attach_audio_session_listener()
         self._attach_reconnect_status_listener()
         await start_web_server(self)
+        if self._config.sdr_config is not None:
+            self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
         if deferred_bridge is not None:
             # MOR-3078: the CLI armed a deferred auto-start while the
