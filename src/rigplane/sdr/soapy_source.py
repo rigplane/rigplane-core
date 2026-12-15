@@ -31,6 +31,7 @@ from .descriptors import (
     IqParameterValue,
     IqProviderDiscovery,
 )
+from .protocol import IqSourceStats, IqStartupTiming
 from .types import IqBlock, IqSourceFacts, SdrConfig
 
 __all__ = ["SoapyIqSource"]
@@ -308,7 +309,7 @@ class _SoapySession:
             logger.debug("closeStream failed", exc_info=True)
 
 
-class SoapyIqSource:
+class SoapyIqSource(IqStartupTiming, IqSourceStats):
     """SoapySDR device as an :class:`~rigplane.sdr.protocol.IqSource`.
 
     All device I/O — the initial open included — happens on a daemon

@@ -2064,17 +2064,13 @@ class WebServer:
         state = "error" if last_error is not None else "disabled"
         if source is not None and source.active and source.started_at is not None:
             activated_at = source.stream_activated_at
-            last_frame = (
-                self._scope_hub.health("iq_fft").last_frame_at
-                if self._scope_hub is not None
-                else None
-            )
+            last_frame = source.last_live_frame_at
             current_frame = (
                 activated_at is not None
                 and last_frame is not None
                 and last_frame >= activated_at
             )
-            last = last_frame if current_frame else activated_at
+            last = last_frame if last_frame is not None else source.started_at
             grace = FRAME_STALE_S if current_frame else source.start_grace_s
             if last is not None and asyncio.get_running_loop().time() - last > grace:
                 state = "reconnecting"
@@ -2092,12 +2088,6 @@ class WebServer:
             "overflowPerMin": source.overflow_per_min if source is not None else 0,
             "lastError": last_error,
         }
-
-    def _scope_pipeline_payload(self) -> dict[str, Any] | None:
-        from dataclasses import asdict
-
-        source = self._iq_scope_source
-        return asdict(source.pipeline_stats()) if source is not None else None
 
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
@@ -4901,6 +4891,8 @@ class WebServer:
     async def _serve_runtime(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
+        from .runtime_contract import encode_runtime_measurements  # noqa: TID251
+
         radio = self._radio
         body = json.dumps(
             {
@@ -4927,7 +4919,11 @@ class WebServer:
                 "connection": self._runtime_connection_payload(),
                 "civIngress": self._runtime_civ_ingress_payload(),
                 "stateAcquisition": self._state_acquisition_diagnostics_payload(),
-                "scopePipeline": self._scope_pipeline_payload(),
+                **encode_runtime_measurements(
+                    self._iq_scope_source.pipeline_stats()
+                    if self._iq_scope_source is not None
+                    else None
+                ),
                 # Additive TX safety evidence (MOR-1015): owner, phase, lease,
                 # watchdog, durable OFF obligation and uncertain shutdown, read
                 # from the supervisor rather than re-derived from the poller's

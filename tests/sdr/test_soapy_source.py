@@ -249,6 +249,17 @@ def test_facts_are_independent_without_opening_device(
     assert source.is_open is False
 
 
+def test_soapy_implements_optional_measurement_contracts(soapy: _FakeSoapyHarness):
+    from rigplane.sdr.protocol import IqSourceStats, IqStartupTiming
+
+    source = _make_source(soapy)
+    assert isinstance(source, IqStartupTiming)
+    assert isinstance(source, IqSourceStats)
+    assert source.stream_activated_at is None
+    assert source.startup_high_water_s == 0
+    assert source.source_stats().time_to_first_sample_s is None
+
+
 def test_imports_without_soapysdr_and_construction_raises() -> None:
     with _soapy_module(None):
         assert importlib.import_module("rigplane")

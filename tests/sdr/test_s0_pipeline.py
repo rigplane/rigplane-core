@@ -2,22 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from unittest.mock import Mock
 
 import pytest
 
 from rigplane.sdr.fake import FakeIqSource, PacedFakeIqSource
 from rigplane.sdr.iq_scope import IqFftScope
+from rigplane.sdr.protocol import IqSource, IqSourceStats, IqStartupTiming
 from rigplane.sdr.scope_source import IqFftSource
+from rigplane.testing.timing import VirtualClock, await_until, wait_until
 
 
 def test_feed_does_not_wait_for_dsp() -> None:
-    now = [0.0]
+    clock = VirtualClock()
     source = PacedFakeIqSource(
         center_freq_hz=10_000_000,
         sample_rate_hz=10_000_000,
         block_size=10_000,
         buffer_blocks=4,
-        clock=lambda: now[0],
+        clock=clock,
         background=False,
     )
     scope = IqFftScope(start_worker=False)
@@ -25,56 +28,61 @@ def test_feed_does_not_wait_for_dsp() -> None:
 
     def blocked_frame(_frame: object) -> None:
         entered.set()
-        assert release.wait(5)
+        wait_until(release.is_set)
 
     scope.on_frame(blocked_frame)
     source.on_block(scope.feed)
     source.open()
-    now[0] = 0.0011
+    clock.advance(0.0011)
     source.pump_due()
     tick = threading.Thread(target=scope.process_pending)
     tick.start()
     try:
-        assert entered.wait(5)
+        wait_until(entered.is_set)
 
         def read_during_tick() -> None:
-            for i in range(2, 12):
-                now[0] = i * 0.001 + 0.0001
+            for _ in range(10):
+                clock.advance(0.001)
                 assert source.pump_due() == 1
             fed.set()
 
         reader = threading.Thread(target=read_during_tick)
         reader.start()
         try:
-            assert fed.wait(5), "feed waited for the blocked DSP tick"
+            wait_until(
+                fed.is_set, description="feed finishes while the DSP tick is blocked"
+            )
             assert not any(block.overflow for block in scope._queue)
         finally:
             release.set()
-            reader.join(5)
+            wait_until(lambda: not reader.is_alive())
+            reader.join()
     finally:
         release.set()
-        tick.join(5)
+        wait_until(lambda: not tick.is_alive())
+        tick.join()
         source.close()
         scope.close()
 
 
 def test_paced_ring_reports_loss_only_when_reader_is_late() -> None:
-    now = [0.0]
+    clock = VirtualClock()
     source = PacedFakeIqSource(
         sample_rate_hz=10_000_000,
         block_size=10_000,
         buffer_blocks=4,
-        clock=lambda: now[0],
+        clock=clock,
         background=False,
     )
     blocks = []
     source.on_block(blocks.append)
     source.open()
-    for i in range(1, 11):
-        now[0] = i * 0.001 + 0.0000001
+    clock.advance(0.0000001)
+    for _ in range(10):
+        clock.advance(0.001)
         assert source.pump_due() == 1
     assert not any(block.overflow for block in blocks)
-    now[0] += 0.010
+    clock.advance(0.010)
     assert source.pump_due() == 4
     assert blocks[-4].overflow
     assert not any(block.overflow for block in blocks[-3:])
@@ -82,7 +90,7 @@ def test_paced_ring_reports_loss_only_when_reader_is_late() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stop_yields_loop_while_provider_close_is_pending() -> None:
+async def test_stop_yields_loop_while_provider_close_is_pending(virtual_clock) -> None:
     entered = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -90,14 +98,14 @@ async def test_stop_yields_loop_while_provider_close_is_pending() -> None:
     class BlockingClose(FakeIqSource):
         def close(self) -> None:
             loop.call_soon_threadsafe(entered.set)
-            assert release.wait(5)
+            wait_until(release.is_set)
             super().close()
 
     source = IqFftSource(BlockingClose(), start_worker=False)
     await source.start()
     task = asyncio.create_task(source.stop())
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await await_until(entered.is_set)
         assert not task.done()
     finally:
         release.set()
@@ -119,13 +127,17 @@ async def test_watchdog_uses_activation_and_measured_startup_grace(
     server._iq_scope_source = source
     await source.start()
     try:
-        await virtual_clock.elapse(30)
-        assert server._sdr_status_payload()["state"] == "starting"
-        provider.stream_activated_at = virtual_clock()
         await virtual_clock.elapse(19)
         assert server._sdr_status_payload()["state"] == "starting"
         await virtual_clock.elapse(2)
         assert server._sdr_status_payload()["state"] == "reconnecting"
+        provider.stream_activated_at = virtual_clock()
+        await virtual_clock.elapse(1)
+        assert server._sdr_status_payload()["state"] == "reconnecting"
+    finally:
+        await source.stop()
+    await source.start()
+    try:
         provider.startup_high_water_s = 25.0
         provider.stream_activated_at = virtual_clock()
         await virtual_clock.elapse(26)
@@ -149,23 +161,109 @@ def test_reader_stats_are_produced_by_source() -> None:
         provider.close()
 
 
+@pytest.mark.asyncio
+async def test_optional_instrumentation_preserves_uninstrumented_provider(
+    virtual_clock,
+) -> None:
+    provider = Mock(spec_set=IqSource, wraps=FakeIqSource())
+    assert isinstance(provider, IqSource)
+    assert not isinstance(provider, IqStartupTiming)
+    assert not isinstance(provider, IqSourceStats)
+    source = IqFftSource(provider, start_worker=False)
+    await source.start()
+    try:
+        assert source.stream_activated_at == source.started_at
+        assert source.start_grace_s == 20
+        assert source.pipeline_stats().source is None
+    finally:
+        await source.stop()
+
+
+@pytest.mark.asyncio
+async def test_optional_instrumentation_reads_declared_provider_contract(
+    virtual_clock, monkeypatch
+) -> None:
+    from rigplane.sdr import fake
+
+    class Instrumented(FakeIqSource):
+        stream_activated_at: float | None = None
+        startup_high_water_s = 25.0
+
+    virtual_clock.scope_to(monkeypatch, fake)
+    provider = Instrumented(center_freq_hz=14_100_000)
+    assert isinstance(provider, IqStartupTiming)
+    assert isinstance(provider, IqSourceStats)
+    source = IqFftSource(provider, start_worker=False)
+    await source.start()
+    try:
+        assert source.stream_activated_at is None
+        provider.stream_activated_at = virtual_clock()
+        await virtual_clock.elapse(0.25)
+        provider.set_overflow(True)
+        provider.pump(1)
+        assert source.stream_activated_at == provider.stream_activated_at
+        assert source.start_grace_s == 27
+        stats = source.pipeline_stats().source
+        assert stats == provider.source_stats()
+        assert stats is not None and stats.overflow_events == 1
+        assert stats.time_to_first_sample_s == pytest.approx(0.25)
+    finally:
+        await source.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_stop_cleans_up_when_synchronous_revocation_raises(
+    error, virtual_clock
+) -> None:
+    class FailingGuard(FakeIqSource):
+        def set_start_allowed_until(self, deadline_s: float | None) -> None:
+            raise error("revocation failed")
+
+    provider = FailingGuard()
+    source = IqFftSource(provider, start_worker=False)
+    await source.start()
+    producer = source.producer
+    with pytest.raises(error, match="revocation failed"):
+        await source.stop()
+    assert not provider.is_open
+    assert provider._callback is None
+    assert producer._closed
+    assert source._close_task is None
+
+
 def test_support_report_records_typed_pipeline(tmp_path) -> None:
     import json
     import zipfile
     from dataclasses import asdict
 
+    from rigplane.diagnostics import BundleContext, build_bundle
     from rigplane.scope.stats import ScopePipelineStats, SourceStats
-    from rigplane.web.handlers.diagnostics import _add_scope_pipeline
 
     path = tmp_path / "report.zip"
-    with zipfile.ZipFile(path, "w") as bundle:
-        bundle.writestr("manifest.json", '{"contributors": []}')
-        bundle.writestr("existing/data.txt", "retained")
     stats = ScopePipelineStats(source=SourceStats(overflow_events=3))
-    _add_scope_pipeline(path, stats)
+    ctx = BundleContext(
+        radio=None,
+        config_dir=tmp_path / "config",
+        log_dir=tmp_path / "logs",
+        user_description=None,
+        issue_ref=None,
+        contact_email=None,
+        contact_callsign=None,
+        submission_id="s0-test",
+        generated_at_unix=0,
+        scope_pipeline=stats,
+    )
+    build_bundle(ctx, path)
     with zipfile.ZipFile(path) as bundle:
         assert json.loads(bundle.read("scope_pipeline/stats.json")) == asdict(stats)
-        assert bundle.read("existing/data.txt") == b"retained"
-        record = json.loads(bundle.read("manifest.json"))["contributors"][0]
+        assert "state/state.json" in bundle.namelist()
+        manifest = json.loads(bundle.read("manifest.json"))
+        record = next(
+            item
+            for item in manifest["contributors"]
+            if item["name"] == "scope_pipeline"
+        )
+        assert "link" not in json.loads(bundle.read("scope_pipeline/stats.json"))
         assert record["files"] == ["stats.json"]
         assert record["size_bytes"] == len(bundle.read("scope_pipeline/stats.json"))

@@ -13,7 +13,7 @@ from typing import Literal
 from uuid import uuid4
 
 from rigplane.scope import ScopeFrame
-from rigplane.scope.stats import ScopePipelineStats, SourceStats
+from rigplane.scope.stats import ScopePipelineStats
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -31,7 +31,9 @@ from rigplane.sdr.protocol import (
     IqRetuneSource,
     IqScopeSink,
     IqSource,
+    IqSourceStats,
     IqStartGuard,
+    IqStartupTiming,
 )
 from rigplane.sdr.types import (
     IqBlock,
@@ -148,20 +150,28 @@ class IqFftSource:
 
     @property
     def stream_activated_at(self) -> float | None:
-        return getattr(self._provider, "stream_activated_at", self._started_at)
+        return (
+            self._provider.stream_activated_at
+            if isinstance(self._provider, IqStartupTiming)
+            else self._started_at
+        )
 
     @property
     def start_grace_s(self) -> float:
-        measured = getattr(self._provider, "startup_high_water_s", 0.0)
+        measured = (
+            self._provider.startup_high_water_s
+            if isinstance(self._provider, IqStartupTiming)
+            else 0.0
+        )
         return max(
             FRAME_STALE_S + measured, FIRST_START_GRACE_S if not measured else 0.0
         )
 
     def pipeline_stats(self) -> ScopePipelineStats:
-        reader = getattr(self._provider, "source_stats", None)
-        source = reader() if callable(reader) else None
         return ScopePipelineStats(
-            source=source if isinstance(source, SourceStats) else None,
+            source=self._provider.source_stats()
+            if isinstance(self._provider, IqSourceStats)
+            else None,
             engine=self._producer.stats() if self._producer is not None else None,
             event_loop_lag_max_s=self._event_loop_lag_max_s,
         )
@@ -368,12 +378,18 @@ class IqFftSource:
         self._controller = None
         provider = self._provider
         producer = self._producer
+        revocation_error: BaseException | None = None
+        try:
+            if isinstance(provider, IqStartGuard):
+                provider.set_start_allowed_until(None)
+        except BaseException as exc:
+            revocation_error = exc
 
         def close() -> None:
             try:
                 try:
-                    if isinstance(provider, IqStartGuard):
-                        provider.set_start_allowed_until(None)
+                    if revocation_error is not None:
+                        raise revocation_error
                 finally:
                     try:
                         if isinstance(provider, IqRetuneSource):

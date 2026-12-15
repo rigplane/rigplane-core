@@ -25,6 +25,7 @@ import ScopeSourceSelector from '../ScopeSourceSelector.svelte';
 import SdrTxFrozenIndicator from '../SdrTxFrozenIndicator.svelte';
 import type { ScopeSourceId } from '../ScopeSourceBadge.svelte';
 import type { SdrStatusPublic } from '$lib/types/state';
+import { setLocale } from '$lib/i18n';
 
 function sdr(overrides: Partial<SdrStatusPublic> = {}): SdrStatusPublic {
   return {
@@ -86,6 +87,7 @@ afterEach(() => {
   mounted.forEach((component) => unmount(component));
   mounted = [];
   document.body.innerHTML = '';
+  setLocale('en-US');
 });
 
 describe('ScopeSourceBadge (MOR-3158)', () => {
@@ -155,6 +157,32 @@ describe('ScopeSourceBadge (MOR-3158)', () => {
     expect(badge.title).toContain('7 drops/min');
     expect(badge.textContent).not.toContain('disconnected');
   });
+
+  it.each([
+    ['ru-RU', 'SDR запускается', 'SDR подключается повторно', 'SDR недоступен',
+      'SDR перегружен — 7 потерь/мин, уменьшите частоту дискретизации', 'Источник панорамы:'],
+    ['ja-JP', 'SDR 起動中', 'SDR デバイスに再接続中', 'SDR を利用できません',
+      'SDR 過負荷 — 7 ドロップ/分、サンプルレートを下げてください', 'スコープソース:'],
+  ] as const)('localizes lifecycle and overload text in %s',
+    (locale, starting, reconnecting, unavailable, overloaded, tooltip) => {
+      const { state, props } = badgeProps();
+      state.set('sdr', sdr({ state: 'starting', overflowPerMin: 7 }));
+      const target = mountBadge(props);
+      const badge = target.querySelector<HTMLElement>('[data-testid="scope-source-badge"]')!;
+      setLocale(locale);
+      flushSync();
+      expect(badge.textContent).toContain(starting);
+      expect(badge.textContent).toContain(overloaded);
+      expect(badge.title).toContain(tooltip);
+      expect(badge.title).toContain(overloaded);
+      expect(badge.getAttribute('aria-label')).toBe(badge.title);
+      state.set('sdr', sdr({ state: 'reconnecting' }));
+      flushSync();
+      expect(badge.textContent).toContain(reconnecting);
+      state.set('sdr', sdr({ state: 'error' }));
+      flushSync();
+      expect(badge.textContent).toContain(unavailable);
+    });
 
   it('omits the error separator when lastError is null', () => {
     const target = mountBadge({

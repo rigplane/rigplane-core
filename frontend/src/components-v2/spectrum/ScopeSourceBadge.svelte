@@ -13,6 +13,7 @@
   and the tooltip text carry the same facts machine- and human-readably.
 -->
 <script module lang="ts">
+  import { t } from '$lib/i18n';
   import type { SdrStatusPublic } from '$lib/types/state';
 
   /** Which source feeds the central spectrum: the label union this badge
@@ -55,12 +56,12 @@
     sdr: SdrStatusPublic | null,
   ): string {
     const label = scopeSourceLabel(source);
-    if (source !== 'sdr' || sdr === null) return `Scope source: ${label}`;
-    const parts = [`${label} ${sdr.state}`];
+    if (source !== 'sdr' || sdr === null) return t('core.scope.sourceBadge.source', { source: label });
+    const parts = [`${label} ${t(`core.scope.sourceBadge.state.${sdr.state}`)}`];
     if (sdr.lastError !== null && sdr.lastError !== '') parts.push(sdr.lastError);
     const drops = sdr.overflowPerMin ?? 0;
-    if (drops > 0) parts.push(`SDR overloaded — ${drops} drops/min, lower the sample rate`);
-    return `Scope source: ${parts.join(' — ')}`;
+    if (drops > 0) parts.push(t('core.scope.sourceBadge.overloaded', { drops }));
+    return t('core.scope.sourceBadge.source', { source: parts.join(' — ') });
   }
 </script>
 
@@ -89,13 +90,13 @@
     aria-label={text}
     title={text}
   >{scopeSourceLabel(source)}{#if source === 'sdr' && sdr?.state === 'starting'}
-      — SDR starting
+      — {t('core.scope.sourceBadge.starting')}
     {:else if source === 'sdr' && sdr?.state === 'reconnecting'}
-      — SDR reconnecting device
+      — {t('core.scope.sourceBadge.reconnecting')}
     {:else if source === 'sdr' && sdr?.state === 'error'}
-      — {sdr.lastError ?? 'SDR unavailable'}
+      — {sdr.lastError ?? t('core.scope.sourceBadge.unavailable')}
     {/if}{#if source === 'sdr' && drops > 0}
-      — SDR overloaded — {drops} drops/min, lower the sample rate
+      — {t('core.scope.sourceBadge.overloaded', { drops })}
     {/if}</span>
 {/if}
 

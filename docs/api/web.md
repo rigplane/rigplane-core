@@ -507,6 +507,14 @@ re-login waits, else the hold's cooldown between attempts (pinned by
 
 Machine-readable runtime status for managed local supervisors and diagnostics.
 
+The additive `scopePipeline` field carries source and engine measurements plus
+`event_loop_lag_max_s`, or `null` when no IQ source exists. Its wire contract is
+`src/rigplane/web/api_contract.py: RuntimeMeasurementsPayload`; the server and
+bench share `src/rigplane/web/runtime_contract.py: encode_runtime_measurements`
+and `decode_runtime_scope_pipeline`. Older servers may omit the field.
+`tests/web/test_s0_pipeline_endpoints.py` exercises the HTTP/WS status and
+support ZIP paths.
+
 ```json
 {
   "pid": 12345,

@@ -34,22 +34,9 @@ class EngineStats:
 
 
 @dataclass(frozen=True)
-class LinkStats:
-    # Delivery instrumentation belongs to the hub and transport owners.
-    frames_encoded: int | None = None
-    frames_offered: int | None = None
-    frames_sent: int | None = None
-    skipped_by_rate: int | None = None
-    skipped_by_link: int | None = None
-    bytes_per_second: float | None = None
-    backlog: int | None = None
-
-
-@dataclass(frozen=True)
 class ScopePipelineStats:
     source: SourceStats | None = None
     engine: EngineStats | None = None
-    link: LinkStats | None = None
     event_loop_lag_max_s: float | None = None
 
 
