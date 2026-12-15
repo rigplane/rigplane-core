@@ -65,9 +65,11 @@ def test_render_zoom_resolves_20hz_and_keeps_its_band(
         assert line.view == plan.view
         assert line.levels is not None
         pixels = line.levels.pixels
-        assert max(pixels[497:504]) > pixels[505] + 20
-        assert max(pixels[507:514]) > pixels[505] + 20
-        assert scope.stats().active_plans == (EnginePlan("zoom", 2048),)
+        left_peak = max(pixels[497:504])
+        right_peak = max(pixels[507:514])
+        valley = min(pixels[504:507])
+        assert (min(left_peak, right_peak) - valley) * line.levels.db_per_pixel >= 10
+        assert scope.stats().active_plans == (EnginePlan("zoom", 1024),)
 
         scope.set_plans((_plan(10_010_001),))
         source.pump(20)
@@ -164,7 +166,8 @@ def test_render_resolution_floor_and_inverted_zoom(monkeypatch, virtual_clock) -
     scope.set_plans((plan,))
     _drive(scope, source, [], 320)
     line = lines[-1]
-    assert scope.stats().active_plans == (EnginePlan("zoom", 2048),)
+    # D=500 gives 4000 samples/s, so 2048 would exceed the 0.5 s window.
+    assert scope.stats().active_plans == (EnginePlan("zoom", 1024),)
     assert line.levels is not None and len(line.levels.pixels) == plan.width
     pixels = np.frombuffer(line.levels.pixels, dtype=np.uint8)
     assert np.median(np.flatnonzero(pixels == pixels.max())) == pytest.approx(
