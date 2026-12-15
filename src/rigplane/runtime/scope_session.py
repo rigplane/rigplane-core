@@ -115,7 +115,6 @@ class ScopeSession:
         self.observed: ScopeState | None = None
         self._original: ScopeState | None = None
         self._reread_pending = False
-        self._adopt_flags = True
         # Reconnect verdicts use snapshots, while observed stays optimistic.
         self._proven: tuple[bool, bool] | None = None
         # One attempt is enabling; a retry follows a mismatching read.
@@ -345,7 +344,15 @@ class ScopeSession:
         ):
             self._desired[key] = value
 
-    def observe(self, name: ScopeSetting, value: ScopeValue, receiver: int = 0) -> None:
+    def observe(
+        self,
+        name: ScopeSetting,
+        value: ScopeValue,
+        receiver: int = 0,
+        *,
+        adopt: bool = True,
+    ) -> None:
+        """Record a setting, optionally adopting it as external intent."""
         if name == "dual":
             # Radio-global setting: the same single key configure() builds.
             receiver = 0
@@ -359,12 +366,13 @@ class ScopeSession:
             ]
             if matching:
                 for key in matching:
-                    self._adopt_external(key, value)
+                    if adopt:
+                        self._adopt_external(key, value)
                     self._applied[key] = value
                 return
         key = (receiver, name)
         cached = self._applied.get(key)
-        if self._adopt_flags or name not in ("scope_on", "output_on"):
+        if adopt:
             self._adopt_external(key, value)
         if (
             key in self._uncertain
@@ -603,15 +611,12 @@ class ScopeSession:
         )
 
     async def _read_flags(self, *, adopt: bool = True) -> ScopeState:
-        self._adopt_flags = adopt
-        try:
-            state = await self._read()
-            self._proven = (state.scope_on, state.output_on)
-            self.observe("scope_on", state.scope_on)
-            self.observe("output_on", state.output_on)
-            return state
-        finally:
-            self._adopt_flags = True
+        """Record returned flags using the requested adoption policy."""
+        state = await self._read()
+        self._proven = (state.scope_on, state.output_on)
+        self.observe("scope_on", state.scope_on, adopt=adopt)
+        self.observe("output_on", state.output_on, adopt=adopt)
+        return state
 
     async def user_enable(self) -> ScopeState:
         """The operator's explicit "turn the panorama on" (MOR-5640).
