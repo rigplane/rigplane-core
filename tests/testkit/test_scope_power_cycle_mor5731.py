@@ -8,6 +8,7 @@ import aiohttp
 import pytest
 
 from rigplane.runtime.radio import IcomRadio
+from rigplane.runtime.scope_session import ScopeState
 from rigplane.scope.models import FollowView, Subscription
 from rigplane.testing.timing import await_until
 from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_subscription
@@ -69,6 +70,7 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
     )
     server: WebServer | None = None
     reader: asyncio.Task[None] | None = None
+    allow_verification = asyncio.Event()
     try:
         await radio.connect()
         server = WebServer(
@@ -113,6 +115,14 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 )
                 await await_until(lambda: frames > 0, timeout=10)
                 session = radio.scope_session()
+                read_flags = session._read
+
+                async def gated_read_flags() -> ScopeState:
+                    if sim.ignored_output_writes == 1 and sim._scope_11 == 0:
+                        await allow_verification.wait()
+                    return await read_flags()
+
+                monkeypatch.setattr(session, "_read", gated_read_flags)
                 ready_states: list[tuple[bool, bool, bool]] = []
                 scope_session_ready = radio._scope_session_ready
 
@@ -133,8 +143,23 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 await await_until(lambda: radio.radio_ready, timeout=70)
                 recovery_timeout = 2 * server._scope_health_interval + 5
                 await await_until(
-                    lambda: sim.ignored_output_writes == 1, timeout=recovery_timeout
+                    lambda: (
+                        sim.ignored_output_writes == 1
+                        and session._unverified_writes == 1
+                        and not session._writing
+                    ),
+                    timeout=recovery_timeout,
                 )
+                assert sim._scope_11 == 0
+                assert session.enabled is True
+                fact = session.health(civ_flowing=True)
+                assert fact.hidden is None
+                assert fact.cause is None
+                assert (
+                    server.build_public_state()["radioHealth"].get("scopeHidden")
+                    is not True
+                )
+                allow_verification.set()
                 await await_until(lambda: sim._scope_11 == 1, timeout=recovery_timeout)
                 # Soft reconnect; full: test_acked_but_unapplied_enable_is_retried.
                 assert ready_states[-1][2] is True
@@ -171,6 +196,7 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 ]
                 assert retry_reads == [b"\x27\x10", b"\x27\x11"]
     finally:
+        allow_verification.set()
         if reader is not None:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)

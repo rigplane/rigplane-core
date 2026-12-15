@@ -49,15 +49,7 @@ class ScopeSessionHealth:
 
 @dataclass(frozen=True)
 class ScopeHiddenDiagnostics:
-    """The evidence published when scope-health flips to hidden (MOR-5640).
-
-    ``scope_on`` / ``output_on`` are the last 0x27 0x10 / 0x27 0x11
-    readbacks the radio reported (None when never read on this session);
-    ``seconds_since_frame`` is the monotonic age of the newest frame
-    (never negative — a frame stamped mid-write, beta.13, reads 0);
-    ``last_frames_all_zero`` tells whether the newest pixel-bearing frames
-    were blank (None when no such frame arrived).
-    """
+    """The evidence published when scope-health flips to hidden (MOR-5640)."""
 
     scope_on: bool | None
     output_on: bool | None
@@ -116,8 +108,6 @@ class ScopeSession:
         # MOR-5640: the newest pixel-bearing frame's blank verdict; None
         # until one arrives (an empty-pixel frame proves nothing either way).
         self._last_frames_all_zero: bool | None = None
-        # MOR-5640: the radio's last reported 0x27 0x10 / 0x27 0x11 values,
-        # from its answers (observe) and from session captures alike.
         self._scope_on_readback: bool | None = None
         self._output_on_readback: bool | None = None
         self._paused = False
@@ -125,6 +115,10 @@ class ScopeSession:
         self.observed: ScopeState | None = None
         self._original: ScopeState | None = None
         self._reread_pending = False
+        # Reconnect verdicts use snapshots, while observed stays optimistic.
+        self._proven: tuple[bool, bool] | None = None
+        # One attempt is enabling; a retry follows a mismatching read.
+        self._unverified_writes = 0
         self._desired: dict[tuple[int, ScopeSetting], ScopeValue] = {}
         self._previous: dict[tuple[int, ScopeSetting], ScopeValue | None] = {}
         self._views: dict[int, ScopeState] = {}
@@ -288,6 +282,8 @@ class ScopeSession:
         if not self.menu_guard_active():
             self.observed = None
             self._reread_pending = True
+            self._proven = None
+            self._unverified_writes = 0
             if self._applied:
                 # A silent second loss must not wipe the last acknowledged
                 # values while no observation repopulated _applied.
@@ -554,19 +550,15 @@ class ScopeSession:
             self._enabled_at = now
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         demanded = any(d.active for d in self._demands.values())
-        observed = self.observed
-        if demanded and observed is not None:
-            # MOR-5640: the radio's own readbacks say WHY the panorama is
-            # hidden. A panel scope reading OFF (0x27 0x10) and a waveform
-            # output reading OFF (0x27 0x11) are deliberate radio states,
-            # not silence — name them so the overlay can. These verdicts
-            # stay out of the menu guard: only the silent branch marks
-            # ``_hidden_at``.
-            if not observed.scope_on:
+        if self._unverified_writes == 1:
+            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
+        scope_on, output_on = self._health_flags()
+        if demanded:
+            if scope_on is False:
                 return ScopeSessionHealth(
                     True, self._last_frame_at, self._out_of_range, "scope_off"
                 )
-            if not observed.output_on:
+            if output_on is False:
                 return ScopeSessionHealth(
                     True, self._last_frame_at, self._out_of_range, "output_off"
                 )
@@ -588,28 +580,29 @@ class ScopeSession:
             "silent" if hidden else None,
         )
 
-    def hidden_diagnostics(self, *, now: float | None = None) -> ScopeHiddenDiagnostics:
-        """The MOR-5640 evidence bundle for a hidden flip.
+    def _health_flags(self) -> tuple[bool | None, bool | None]:
+        if self._reread_pending:
+            return self._proven if self._proven is not None else (None, None)
+        return self._scope_on_readback, self._output_on_readback
 
-        Read-only: the last 0x27 0x10 / 0x27 0x11 readbacks, the age of the
-        newest frame, and whether the newest pixel-bearing frames were
-        all-zero. The age is clamped at 0 — a frame landing mid-write may
-        carry a stamp newer than the caller's ``now`` (beta.13).
-        """
+    def hidden_diagnostics(self, *, now: float | None = None) -> ScopeHiddenDiagnostics:
+        """The MOR-5640 evidence bundle for a hidden flip."""
         if now is None:
             now = self._clock()
         elapsed = (
             None if self._last_frame_at is None else max(0.0, now - self._last_frame_at)
         )
+        scope_on, output_on = self._health_flags()
         return ScopeHiddenDiagnostics(
-            self._scope_on_readback,
-            self._output_on_readback,
+            scope_on,
+            output_on,
             elapsed,
             self._last_frames_all_zero,
         )
 
     async def _read_flags(self) -> ScopeState:
         state = await self._read()
+        self._proven = (state.scope_on, state.output_on)
         self.observe("scope_on", state.scope_on)
         self.observe("output_on", state.output_on)
         return state
@@ -768,6 +761,8 @@ class ScopeSession:
                 return
             if self._original is None:
                 self._restore_pending = False
+                self._reread_pending = False
+                self._unverified_writes = 0
                 self._desired.clear()
                 return
             failures: list[BaseException] = []
@@ -809,6 +804,7 @@ class ScopeSession:
             self.observed = self.observed or self._original
             self._original = None
             self._reread_pending = False
+            self._unverified_writes = 0
             self._previous.clear()
             self._fixed.clear()
             self._views.clear()
@@ -825,7 +821,7 @@ class ScopeSession:
         ):
             self._applied.clear()
             self._acked.clear()
-            state = await self._read()
+            state = await self._read_flags()
             self._original = state
             self.observed = self._original
             if self._original.output_on:
@@ -851,20 +847,16 @@ class ScopeSession:
                 self._reread_pending = state.scope_on != panel or state.output_on != (
                     not self._paused
                 )
+                if self._reread_pending:
+                    self._unverified_writes += 1
+                else:
+                    self._unverified_writes = 0
             for name, value in (("scope_on", panel), ("output_on", not self._paused)):
                 if (
                     self._applied.get((0, name)) != value
                     or (0, name) in self._uncertain
                 ):
                     await self._put(name, value)
-            if self._reread_pending and state is not None:
-                self.observed = replace(
-                    self.observed or self._original,
-                    scope_on=state.scope_on,
-                    output_on=state.output_on,
-                )
-                self._scope_on_readback = state.scope_on
-                self._output_on_readback = state.output_on
         for (receiver, name), value in sorted(
             self._desired.items(),
             key=lambda item: (
