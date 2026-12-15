@@ -224,6 +224,11 @@ function flushPaint(): void {
   rafCallbacks.clear();
   for (const callback of pending) callback(performance.now());
 }
+function draw(): void {
+  flushSync();
+  flushPaint();
+  flushSync();
+}
 
 beforeEach(() => {
   observeSurfaceEffects();
@@ -287,7 +292,11 @@ describe('one managed scope owner through the real region and panel', () => {
     wire.connected(); flushSync();
     wire.frame(0, [0, 128, 255], scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
       pixels: new Uint8Array([0, 128, 255]), viewStartHz: 14_000_000, viewEndHz: 14_100_000 }));
+    draw();
     expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+    for (const id of ['scope-sdr-starting-overlay', 'scope-sdr-reconnecting-overlay', 'scope-sdr-reason-overlay']) {
+      expect(target.querySelector(`[data-testid="${id}"]`)).toBeNull();
+    }
   });
 
   it('admits known receiver geometry while an unobserved active slot keeps passband authority closed', async () => {
@@ -371,12 +380,6 @@ describe('one managed scope owner through the real region and panel', () => {
       capabilities: [...getCapabilities()!.capabilities, 'dual_rx'] });
     deliver((s) => { s.sub = structuredClone(radio.current!.main); });
     publishAuthority();
-    const callbacks = new Map<number, FrameRequestCallback>();
-    let nextRaf = 0;
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-      const id = ++nextRaf; callbacks.set(id, callback); return id;
-    });
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => callbacks.delete(id));
     vi.stubGlobal('ResizeObserver', class {
       constructor(private callback: ResizeObserverCallback) {}
       observe(target: Element) {
@@ -390,12 +393,6 @@ describe('one managed scope owner through the real region and panel', () => {
     const context = document.createElement('canvas').getContext('2d')!;
     const line = vi.fn<(x: number, y: number) => void>();
     context.lineTo = line;
-    function draw() {
-      flushSync();
-      const pending = [...callbacks.values()]; callbacks.clear();
-      for (const callback of pending) callback(performance.now());
-      flushSync();
-    }
     await mountHost(); wire.connected(); wire.frame(0); draw();
     const canvas = target.querySelector('.spectrum-area canvas');
     expect(canvas).not.toBeNull();
