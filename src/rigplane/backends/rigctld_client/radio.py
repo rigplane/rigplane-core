@@ -46,6 +46,7 @@ from ...runtime.managed_tx_composition import release_managed_tx_before_retireme
 if TYPE_CHECKING:
     from ..._poller_types import CommandQueue, CommandQueueEntry
     from ...core.command_service import CommandService
+    from ...core.state_acquisition_policy import RadioAcquisitionProfile
     from .observations import RigctldClientObservationAdapter
 
 logger = logging.getLogger(__name__)
@@ -918,6 +919,14 @@ class RigctldClientRadio:
     #: field — evidence comes through the daemon, so daemon reachability is
     #: never shown as radio liveness.
     liveness_source = "daemon"
+
+    def provider_acquisition_profile(self) -> RadioAcquisitionProfile:
+        """Describe the reads this provider can actually perform."""
+        from .observations import build_external_rigctld_acquisition_profile
+
+        return build_external_rigctld_acquisition_profile(
+            vfo_supported=self._vfo_supported
+        )
 
     @property
     def last_valid_frame_monotonic(self) -> float | None:

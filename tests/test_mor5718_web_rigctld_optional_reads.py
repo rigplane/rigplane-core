@@ -45,6 +45,9 @@ async def test_web_survives_optional_rigctld_read_refusals(profile_file: str) ->
             ),
         )
         try:
+            # A recognized model must not replace the provider's read contract
+            # with CAT fields that an external rigctld client cannot request.
+            assert radio._acquisition_scheduler._profile.provider == "external_rigctld"
             await asyncio.wait_for(web.start(), timeout=20)
 
             async def state_when_ready(frequency: int) -> dict:
