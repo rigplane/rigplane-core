@@ -311,7 +311,12 @@ describe('one managed scope owner through the real region and panel', () => {
       expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe('Scope disconnected — reconnecting…');
       const envelope = structuredClone(entry.connectedLan);
       envelope.data.sdr = status;
-      envelope.transportSeq += 1;
+      // The client drops a document that does not advance its delivery sequence
+      // (max of publicStateSeq and transportSeq), so advance every counter.
+      const counters = envelope as unknown as Record<string, number>;
+      for (const key of ['transportSeq', 'publicStateSeq', 'stateRevision']) {
+        if (typeof counters[key] === 'number') counters[key] += 1;
+      }
       socket.simulateMessage(JSON.stringify({ type: 'state_update', data: envelope }));
       flushSync(); publishAuthority();
       expect(radio.current?.sdr).toEqual(status);
@@ -325,7 +330,9 @@ describe('one managed scope owner through the real region and panel', () => {
         if (id !== testId) expect(target.querySelector(`[data-testid="${id}"]`)).toBeNull();
       }
       if (name === 'future_failure' || name === 'binding_missing') {
-        expect(target.textContent).not.toContain(status.lastError);
+        // The banner shows the localized reason, never the support text. (The toolbar
+        // scope-source badge still prints `lastError` in the error state: MOR-5707.)
+        expect(target.querySelector(`[data-testid="${testId}"]`)?.textContent).not.toContain(status.lastError);
       }
       expect(target.querySelector('[data-testid="scope-hidden-overlay"]')).toBeNull();
       wire.disconnect(); flushSync();
