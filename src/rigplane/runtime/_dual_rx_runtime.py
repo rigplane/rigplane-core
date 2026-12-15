@@ -550,31 +550,39 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         """
         civ_epoch = self._civ_epoch
         epoch = self._vfo_selection_epoch
-        with self._absolute_frequency_readback.request(
-            (civ_epoch, epoch)
-        ) as superseded:
+        with self._absolute_frequency_readback.request((civ_epoch, epoch)) as (
+            pending,
+            superseded,
+        ):
             async with self._absolute_frequency_lock:
                 try:
                     written = await self._route_and_write_absolute_slot(
                         freq_hz,
                         civ_epoch=civ_epoch,
                         selection_epoch=epoch,
+                        resolved_slot=pending.resolved_slot,
                         superseded=superseded,
                     )
                 except BaseException:
+                    pending.resolved_slot = None
                     self._remember_absolute_slot(
                         None, civ_epoch=civ_epoch, selection_epoch=epoch
                     )
                     raise
-                if written is not None:
-                    slot, ack = written
-                    self._remember_absolute_slot(
-                        slot,
-                        civ_epoch=civ_epoch,
-                        selection_epoch=epoch,
-                        frame=ack,
-                        written_hz=None if superseded() else freq_hz,
-                    )
+                if written is None:
+                    return
+                slot, verified_ack = written
+                if verified_ack is None:
+                    pending.resolved_slot = slot
+                    return
+                pending.resolved_slot = None
+                self._remember_absolute_slot(
+                    slot,
+                    civ_epoch=civ_epoch,
+                    selection_epoch=epoch,
+                    frame=verified_ack,
+                    written_hz=None if superseded() else freq_hz,
+                )
 
     async def _route_and_write_absolute_slot(
         self,
@@ -582,10 +590,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         *,
         civ_epoch: int,
         selection_epoch: int,
+        resolved_slot: str | None,
         superseded: Callable[[], bool],
-    ) -> tuple[str, CivFrame] | None:
-        """Return the verified slot and its ACK when there is one to publish."""
-
+    ) -> tuple[str, CivFrame | None] | None:
         def selection_current() -> bool:
             return self._civ_epoch == civ_epoch and not self._vfo_selection_epoch_moved(
                 selection_epoch
@@ -597,7 +604,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     "the VFO selection changed during the frequency write"
                 )
 
-        slot = self._absolute_vfo_slot
+        slot = self._absolute_vfo_slot if resolved_slot is None else resolved_slot
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
@@ -654,7 +661,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             superseded=lambda: selection_current() and superseded(),
         )
         if observed is None:
-            return None
+            return slot, None
         if observed != freq_hz:
             raise mismatch(observed)
         return slot, ack

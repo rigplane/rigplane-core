@@ -5,27 +5,36 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Hashable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 _READBACK_ATTEMPTS = 5
 _READBACK_RETRY_S = 0.05
+
+
+@dataclass(slots=True)
+class _PendingReadbacks:
+    requests: dict[object, None] = field(default_factory=dict)
+    resolved_slot: str | None = None
 
 
 class FrequencyReadback:
     """Track overlapping verification requests for each independent target."""
 
     def __init__(self) -> None:
-        self._pending: dict[Hashable, dict[object, None]] = {}
+        self._pending: dict[Hashable, _PendingReadbacks] = {}
 
     @contextmanager
-    def request(self, target: Hashable) -> Iterator[Callable[[], bool]]:
-        pending = self._pending.setdefault(target, {})
+    def request(
+        self, target: Hashable
+    ) -> Iterator[tuple[_PendingReadbacks, Callable[[], bool]]]:
+        pending = self._pending.setdefault(target, _PendingReadbacks())
         request = object()
-        pending[request] = None
+        pending.requests[request] = None
         try:
-            yield lambda: next(reversed(pending)) is not request
+            yield pending, lambda: next(reversed(pending.requests)) is not request
         finally:
-            del pending[request]
-            if not pending:
+            del pending.requests[request]
+            if not pending.requests:
                 del self._pending[target]
 
     @staticmethod

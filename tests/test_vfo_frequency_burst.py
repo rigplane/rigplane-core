@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
 from rigplane.core.exceptions import CommandError
+from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import CivFrame, bcd_decode, bcd_encode
 from rigplane.profiles.rig_loader import load_rig
 from rigplane.runtime.radio import CoreRadio
@@ -31,6 +33,8 @@ class LaggingFrequency:
         self.reads: list[tuple[int, int]] = []
         self.pending: list[tuple[float, int, int]] = []
         self.ignored_hz: int | None = None
+        self.after_selected_read: Callable[[], Awaitable[None]] | None = None
+        self.slot_queries: list[int] = []
 
     def write(self, slot: int, hz: int) -> None:
         self.writes.append((slot, hz))
@@ -57,11 +61,14 @@ def _civ_radio(
         addr = sent.to_addr
         match sent.command:
             case 0x03:
+                observed = fake.read(fake.selected)
+                if fake.after_selected_read is not None:
+                    await fake.after_selected_read()
                 return CivFrame(
                     CONTROLLER_ADDR,
                     addr,
                     0x03,
-                    data=bcd_encode(fake.read(fake.selected)),
+                    data=bcd_encode(observed),
                 )
             case 0x05:
                 fake.write(fake.selected, bcd_decode(sent.data))
@@ -70,6 +77,7 @@ def _civ_radio(
             case 0x25:
                 slot = sent.data[0]
                 if len(sent.data) == 1:
+                    fake.slot_queries.append(slot)
                     return CivFrame(
                         CONTROLLER_ADDR,
                         addr,
@@ -141,6 +149,48 @@ async def test_burst_verifies_latest_after_radio_settles(
     assert fake.writes[-1] == (0, _TARGETS[2])
     assert fake.reads[-1] == (0, _TARGETS[2])
     assert fake.hz == [_TARGETS[2], _INITIAL_B]
+
+
+@pytest.mark.parametrize("selected", (0, 1))
+@virtual_clock
+async def test_burst_reuses_inferred_slot_while_earlier_write_settles(
+    clock: VirtualClock, selected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    fake.selected = selected
+    initial = fake.hz.copy()
+    radio = _civ_radio("g7250", fake, monkeypatch)
+    slot = "AB"[selected]
+    active_slot = FieldPath.active_slot("0")
+    slot_frequency = FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")
+
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(radio.set_freq(_TARGETS[0]))
+        await clock.elapse(0)
+        assert fake.writes == [(selected, _TARGETS[0])]
+        assert not first.done()
+
+        async def delay_sampled_reply() -> None:
+            fake.after_selected_read = None
+            assert fake.reads[-1] == (selected, initial[selected])
+            await clock.sleep(_RADIO_LAG_S)
+
+        fake.after_selected_read = delay_sampled_reply
+        latest = tasks.create_task(radio.set_freq(_TARGETS[1]))
+        await clock.elapse(0.1)
+        assert first.done() and not latest.done()
+        with pytest.raises(KeyError):
+            radio._state_store.field(active_slot)
+        with pytest.raises(KeyError):
+            radio._state_store.field(slot_frequency)
+        await clock.elapse(1)
+
+    assert fake.slot_queries == [0, 1]
+    assert fake.writes == [(selected, hz) for hz in _TARGETS[:2]]
+    assert fake.hz[selected] == _TARGETS[1]
+    assert fake.hz[1 - selected] == initial[1 - selected]
+    assert radio._state_store.field(active_slot).value == slot
+    assert radio._state_store.field(slot_frequency).value == _TARGETS[1]
 
 
 @virtual_clock
