@@ -21,6 +21,7 @@ from rigplane.scope.models import (
     SourceCapabilities,
     Subscription,
     View,
+    ViewRenderingSource,
 )
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.scope_source import IqFftSource
@@ -200,8 +201,13 @@ async def test_real_fft_source_levels_reach_only_ext_subscriptions(
 
 
 @pytest.mark.timeout(10)
-async def test_real_radio_source_keeps_relative_wire_bytes_with_ext(virtual_clock):
-    source = RadioScopeSource(resolve_radio_profile(model="ic7300"), Writer())
+@pytest.mark.parametrize("model", ["ic7610", "ic7300", "g7250"])
+async def test_real_radio_source_keeps_relative_wire_bytes_with_ext(
+    virtual_clock, model
+):
+    source = RadioScopeSource(resolve_radio_profile(model=model), Writer())
+    assert source.capabilities().resolution == "fixed"
+    assert not isinstance(source, ViewRenderingSource)
     native = []
     source.on_frame(native.append)
     hub = ScopeHub(encoder=encode_scope_frame_v2)

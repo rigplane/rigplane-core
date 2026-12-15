@@ -48,10 +48,10 @@ def scope_source_caps(
     result: dict[str, ScopeSourceCaps] = {}
     for source_id, caps in capabilities.items():
         result[source_id] = ScopeSourceCaps(
-            resolution="fixed",
+            resolution=caps.resolution,
             spanChoicesHz=list(caps.span_choices_hz),
-            minSpanHz=None,
-            maxSpanHz=None,
+            minSpanHz=caps.min_span_hz,
+            maxSpanHz=caps.max_span_hz,
             maxFps=caps.max_fps,
         )
     return result

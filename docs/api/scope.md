@@ -31,18 +31,31 @@ no rule. See
 An absolute view uses `{"startHz":14100000,"endHz":14200000}` instead of
 `follow` and `spanHz`. Audio and IQ sources use `receiver: null`. The reply is
 `type: "granted"` with `sourceId`, `receiver`, `view`, `coverage`, `width` and
-`fps`. `coverage` can be null. Widths above the source's native bin count are
-granted at native resolution instead of being upsampled; the granted message
-reports the actual width. For radio sources, `RadioScopeSource.feed_frame` in
+`fps`. `coverage` can be null. A source with `resolution: "view"` grants the
+requested width. A source with `resolution: "fixed"` caps it at the native
+bin count when known. For radio sources, `RadioScopeSource.feed_frame` in
 `src/rigplane/runtime/radio_scope_source.py` observes native width from the
 assembled pixel payload separately for each receiver; null and out-of-range
 frames retain that receiver's prior width. Audio FFT native width is the emitted
 passband crop's bin count, not the full FFT size; see
 `src/rigplane/audio/scope_source.py: AudioFftSource._emit`.
-If native width is unknown for the requested receiver, the initial grant
-provisionally echoes the requested width.
+If a fixed source's native width is unknown for the requested receiver, the
+initial grant provisionally echoes the requested width.
 When the observed width changes, the server sends an updated `granted` before
 the corresponding binary frame; existing subscriptions need no new request.
+
+### View rendering
+
+A plugin can implement `ViewRenderingSource` in
+`src/rigplane/scope/models.py`. The hub sends it the distinct pairs of requested
+view and granted width from subscriptions with positive FPS. A
+`RenderedFrame` supplies the absolute view, coverage and bins for its
+`RenderRequest`. The hub sends those bins directly to matching subscriptions
+using their existing frame-rate limits. Until a matching render arrives, the
+hub projects the source's canonical line. Once a render arrives, that
+subscription uses renders for its current request. A failed render-demand
+update or a source restart restores canonical fallback. Native consumers
+always receive the canonical line.
 
 ### Request sequence and request state
 
@@ -168,7 +181,9 @@ advertised in the server capabilities' `scopeFeatures` array. The server sends
 the extension only when `ext` was requested and the source supplies a complete
 scale; unknown features and JSON keys are ignored. Legacy peers omit both fields.
 `scopeSourceCaps`, when advertised, maps source IDs to `resolution`,
-`spanChoicesHz`, `minSpanHz`, `maxSpanHz` and `maxFps`.
+`spanChoicesHz`, `minSpanHz`, `maxSpanHz` and `maxFps`. An absent resolution
+means `fixed`. Span limits are expressed in Hz and are null when unspecified.
+The subscription FPS remains capped by `maxFps`.
 
 The headless simulator benchmark is
 `uv run python qa/bench/dogfood/scope_fps.py --radio simulator --transport sim --both`.
