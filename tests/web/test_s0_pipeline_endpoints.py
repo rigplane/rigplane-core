@@ -235,6 +235,8 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
             await assert_status(server, control, "reconnecting")
             allow_device.set()
             await await_until(lambda: provider.stream_activated_at is not None)
+            # The first-frame grace restarts from stream activation, not process start.
+            await assert_status(server, control, "starting")
             source = server._iq_scope_source
             reads.put(960)
             await await_until(lambda: source.producer.stats().ring_fill)

@@ -2091,7 +2091,15 @@ class WebServer:
                 and last_frame is not None
                 and last_frame >= activated_at
             )
-            last = last_frame if last_frame is not None else source.started_at
+            # First-frame grace counts from stream activation (device opened),
+            # not from process start: a slow device open must not eat it.
+            last = (
+                last_frame
+                if last_frame is not None
+                else activated_at
+                if activated_at is not None
+                else source.started_at
+            )
             grace = FRAME_STALE_S if current_frame else source.start_grace_s
             if last_frame is not None and not current_frame:
                 state = "reconnecting"
