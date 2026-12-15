@@ -1,5 +1,16 @@
 import type { ScopeGranted, ScopeRequestState, View } from './scope-view';
 
+/**
+ * The level scale a frame states for its bytes (extension TLV 0x01, design
+ * 3.7). `levelMax` is the byte value at the top of the scale; the dB pair is
+ * the measured scale behind it, kept for a later dB grid.
+ */
+export interface ScopeLevels {
+  readonly levelMax: number;
+  readonly dbFloor: number;
+  readonly dbPerStep: number;
+}
+
 export interface ScopeFrame {
   readonly source: 'radio' | 'audio_fft' | 'iq_fft';
   readonly sourceId: string;
@@ -14,6 +25,10 @@ export interface ScopeFrame {
   readonly epoch: number;
   readonly seq: number;
   readonly sentAtMs: number | null;
+  /** MOR-5509 S1: the device-id block (flag 0x04); absent when the frame carries none. */
+  readonly deviceId?: string;
+  /** MOR-5509 S1: the levels TLV (flag 0x08); absent when the frame states no scale. */
+  readonly levels?: ScopeLevels;
 }
 
 export interface CurrentScopeContext {
@@ -22,29 +37,108 @@ export interface CurrentScopeContext {
   readonly epoch: number;
   readonly mode?: number;
 }
-export type ScopeParseError = 'short header' | 'message type' | 'pixel length' | 'frequency range' | 'source' | 'flags' | 'source id' | 'sent time';
+export type ScopeParseError = 'short header' | 'message type' | 'pixel length' | 'frequency range' | 'source' | 'flags' | 'source id' | 'sent time'
+  | 'device id' | 'extension';
 export type ScopeParseResult = { readonly ok: true; readonly frame: ScopeFrame }
   | { readonly ok: false; readonly reason: ScopeParseError };
 
+/** Stringified into the page by the journey witness (operator-journey.spec.ts); must not reference module scope. */
 export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScopeContext): ScopeParseResult {
-  if (buffer.byteLength < 56) return { ok: false, reason: 'short header' };
+  /** Source kinds in header byte 1 order. */
+  const SCOPE_SOURCES = ['radio', 'audio_fft', 'iq_fft'] as const;
+  /** Header `<BBBBHHIIqdddd`: type, source, flags, source-id length, receiver, width, epoch, seq, sent-at, view, coverage. */
+  const SCOPE_HEADER_BYTES = 56;
+  /**
+   * MOR-5509 S1 (design 3.7) flag bits: 0x01 out of range, 0x02 pixels, 0x04
+   * device-id block, 0x08 extension area. A bit outside this mask, like a
+   * source kind outside `SCOPE_SOURCES`, is a newer sender's: the frame is
+   * refused (`flags` / `source`) and the stream drops it without clearing the
+   * live trace. Future per-frame facts are TLVs, never new bits.
+   */
+  const SCOPE_KNOWN_FLAGS = 0x0F;
+  /** Extension TLV type 0x01: u8 level_max, f32 LE db_floor, f32 LE db_per_step. */
+  const SCOPE_TLV_LEVELS = 0x01;
+  const SCOPE_LEVELS_BYTES = 9;
+
+  function validScopeLevels(levels: ScopeLevels): boolean {
+    return Number.isInteger(levels.levelMax) && levels.levelMax >= 0 && levels.levelMax <= 255
+      && Number.isFinite(levels.dbFloor) && Number.isFinite(levels.dbPerStep) && levels.dbPerStep > 0;
+  }
+
+  /** The identity alphabet both decoders accept: printable ASCII, non-empty. */
+  function scopeIdentity(bytes: Uint8Array): string | null {
+    return bytes.length === 0 || bytes.some(byte => byte < 33 || byte > 126)
+      ? null : String.fromCharCode(...bytes);
+  }
+
+  /**
+   * The extension area: u16 LE total length, then `u8 type, u8 len, value[len]`
+   * records. An unknown type is skipped by its length; a known type with the
+   * wrong length, or a record running past the area, is a malformed frame.
+   */
+  function parseScopeExtension(wire: DataView, start: number): { ok: true; levels?: ScopeLevels; end: number } | { ok: false } {
+    const malformed = { ok: false as const };
+    if (start + 2 > wire.byteLength) return malformed;
+    const end = start + 2 + wire.getUint16(start, true);
+    if (end > wire.byteLength) return malformed;
+    let levels: ScopeLevels | undefined;
+    let offset = start + 2;
+    while (offset < end) {
+      if (offset + 2 > end) return malformed;
+      const type = wire.getUint8(offset);
+      const length = wire.getUint8(offset + 1);
+      offset += 2;
+      if (offset + length > end) return malformed;
+      if (type === SCOPE_TLV_LEVELS) {
+        if (length !== SCOPE_LEVELS_BYTES || levels !== undefined) return malformed;
+        const levelMax = wire.getUint8(offset);
+        const dbFloor = wire.getFloat32(offset + 1, true);
+        const dbPerStep = wire.getFloat32(offset + 5, true);
+        if (!validScopeLevels({ levelMax, dbFloor, dbPerStep })) return malformed;
+        levels = Object.freeze({ levelMax, dbFloor, dbPerStep });
+      }
+      offset += length;
+    }
+    return { ok: true, levels, end };
+  }
+
+  if (buffer.byteLength < SCOPE_HEADER_BYTES) return { ok: false, reason: 'short header' };
   const wire = new DataView(buffer);
   if (wire.getUint8(0) !== 2) return { ok: false, reason: 'message type' };
-  const source = (['radio', 'audio_fft', 'iq_fft'] as const)[wire.getUint8(1)];
+  const source = SCOPE_SOURCES[wire.getUint8(1)];
   if (source === undefined) return { ok: false, reason: 'source' };
   const flags = wire.getUint8(2);
-  if ((flags & ~3) !== 0) return { ok: false, reason: 'flags' };
+  if ((flags & ~SCOPE_KNOWN_FLAGS) !== 0) return { ok: false, reason: 'flags' };
   const identityLength = wire.getUint8(3);
   const width = wire.getUint16(6, true);
-  const pixelOffset = 56 + identityLength;
   const hasPixels = (flags & 2) !== 0;
-  if (width === 0 || buffer.byteLength !== pixelOffset + (hasPixels ? width : 0)) {
+  // The payload follows the source id, then the device-id block, then the extension area.
+  const identityFits = identityLength > 0 && SCOPE_HEADER_BYTES + identityLength <= buffer.byteLength;
+  let offset = SCOPE_HEADER_BYTES + identityLength;
+  let deviceId: string | undefined;
+  if ((flags & 4) !== 0) {
+    // `u8 len` + printable ASCII: a missing length byte, an empty id, an unprintable
+    // byte or an id running past the frame is a malformed block.
+    if (offset >= buffer.byteLength) return { ok: false, reason: 'device id' };
+    const deviceLength = wire.getUint8(offset);
+    offset += 1;
+    if (offset + deviceLength > buffer.byteLength) return { ok: false, reason: 'device id' };
+    deviceId = scopeIdentity(new Uint8Array(buffer, offset, deviceLength)) ?? undefined;
+    if (deviceId === undefined) return { ok: false, reason: 'device id' };
+    offset += deviceLength;
+  }
+  let levels: ScopeLevels | undefined;
+  if ((flags & 8) !== 0) {
+    const extension = parseScopeExtension(wire, offset);
+    if (!extension.ok) return { ok: false, reason: 'extension' };
+    levels = extension.levels;
+    offset = extension.end;
+  }
+  if (width === 0 || !identityFits || buffer.byteLength !== offset + (hasPixels ? width : 0)) {
     return { ok: false, reason: 'pixel length' };
   }
-  const identity = new Uint8Array(buffer, 56, identityLength);
-  if (identityLength === 0 || identity.some(byte => byte < 33 || byte > 126)) {
-    return { ok: false, reason: 'source id' };
-  }
+  const sourceId = scopeIdentity(new Uint8Array(buffer, SCOPE_HEADER_BYTES, identityLength));
+  if (sourceId === null) return { ok: false, reason: 'source id' };
   const sentTime = wire.getBigInt64(16, true);
   if (sentTime < -1n || sentTime > BigInt(Number.MAX_SAFE_INTEGER)) return { ok: false, reason: 'sent time' };
   const startHz = wire.getFloat64(24, true);
@@ -58,12 +152,14 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
   }
   const receiver = wire.getUint16(4, true);
   return { ok: true, frame: Object.freeze({
-    source, sourceId: String.fromCharCode(...identity), epoch: wire.getUint32(8, true),
+    source, sourceId, epoch: wire.getUint32(8, true),
     receiver: receiver === 65535 ? null : receiver, seq: wire.getUint32(12, true),
     sentAtMs: sentTime === -1n ? null : Number(sentTime),
     viewStartHz: startHz, viewEndHz: endHz, coverageStartHz, coverageEndHz,
-    width, pixels: hasPixels ? new Uint8Array(buffer, pixelOffset, width) : null,
+    width, pixels: hasPixels ? new Uint8Array(buffer, offset, width) : null,
     outOfRange: (flags & 1) !== 0,
+    ...(deviceId === undefined ? {} : { deviceId }),
+    ...(levels === undefined ? {} : { levels }),
   }) };
 }
 

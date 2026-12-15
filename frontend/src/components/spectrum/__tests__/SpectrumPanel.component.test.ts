@@ -14,15 +14,19 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * documents the real journey produced from the trimmed hardware wave —
  * tests/fixtures/scope-scroll-c/*.bin, replayed by
  * tests/test_scroll_c_span_preset_wire_mor4452.py::test_trimmed_scroll_c_wave_streams_the_span_preset_window.
+ * MOR-5509: IQ capabilities, zoom requests, grants and levels frame share
+ * tests/fixtures/scope-iq-replay/zoom-levels.{json,bin}, replayed by
+ * tests/web/test_iq_scope_replay_fixture.py::test_iq_zoom_levels_fixture_is_what_the_real_server_sends.
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { createRawSnippet, mount, unmount, flushSync } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
+import { get } from 'svelte/store';
 import * as svelteClient from 'svelte/internal/client';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { scopeWire, audioScopeGoldenNames, loadAudioScopeGolden, loadScopeReply, loadScrollCScopeGolden } from '../../../lib/runtime/__tests__/scope-wire-fixture';
+import { scopeWire, audioScopeGoldenNames, loadAudioScopeGolden, loadIqScopeReplay, loadScopeLevelsContract, loadScopeReply, loadScrollCScopeGolden } from '../../../lib/runtime/__tests__/scope-wire-fixture';
 import { EMPTY_SCOPE_PASSBAND_DISPLAY, projectScopePassbandDisplay,
   type ScopePassbandDisplay, type ScopePassbandDisplayInput, type ScopePassbandDiagnostics } from '$lib/runtime/adapters/scope-passband-display';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
@@ -37,7 +41,7 @@ import { projectPeerSplitDisplay } from '../../../semantic/radio-display-model';
 import AudioSpectrumPanel from '../../../components-v2/panels/audio-scope/AudioSpectrumPanel.svelte';
 import VfoSurface from '../../../semantic/VfoSurface.svelte';
 import {
-  type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
+  scopeSlotKey, type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
 import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semantic/radio-view-model';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import { ScopeRenderTrace, type TraceReceipt } from '$lib/runtime/scope-render-trace';
@@ -273,10 +277,12 @@ type FakeScopeChannel = {
   onStateChange(handler: (state: string) => void): () => void;
   onSessionTransition(handler: (transition: { state: string; epoch: number }) => void): () => void;
   fire(bytes: Uint8Array<ArrayBuffer>): void;
+  fireMessage(message: unknown): void;
   setState(next: string): void;
 };
 function makeFakeScopeChannel(): FakeScopeChannel {
   const binary = new Set<(buffer: ArrayBuffer) => void>();
+  const messages = new Set<(message: unknown) => void>();
   const states = new Set<(state: string) => void>();
   const sessions = new Set<(transition: { state: string; epoch: number }) => void>();
   let epoch = 0;
@@ -297,11 +303,13 @@ function makeFakeScopeChannel(): FakeScopeChannel {
       for (const update of states) update('disconnected');
       for (const update of sessions) update({ state: 'disconnected', epoch: channel.sessionEpoch });
     }),
-    sendRaw: vi.fn(() => true), onMessage: () => () => {},
+    sendRaw: vi.fn(() => true),
+    onMessage(handler) { messages.add(handler); return () => { messages.delete(handler); }; },
     onBinary(handler) { binary.add(handler); return () => { binary.delete(handler); }; },
     onStateChange(handler) { states.add(handler); return () => { states.delete(handler); }; },
     onSessionTransition(handler) { sessions.add(handler); return () => { sessions.delete(handler); }; },
     fire(bytes: Uint8Array<ArrayBuffer>) { for (const handler of binary) handler(bytes.buffer); },
+    fireMessage(message: unknown) { for (const handler of messages) handler(message); },
     setState(next: string) {
       (channel as { transport?: string }).transport = next;
       const transition = { state: next, epoch: channel.sessionEpoch };
@@ -1615,6 +1623,126 @@ describe('SpectrumPanel component', () => {
     zoomOut.click(); flushSync();
     expect(read()).toEqual(settled);
   });
+
+  // ── MOR-5509 S1 (design 3.10): per-source limits, frame rate and honest levels ──
+  const IQ_CAP = { resolution: 'fixed' as const, spanChoicesHz: [], minSpanHz: 1000, maxSpanHz: 2_000_000, maxFps: 20 };
+  const RADIO_CAP = { resolution: 'fixed' as const, spanChoicesHz: [...spanCapabilities.span_choices_hz],
+    minSpanHz: null, maxSpanHz: null, maxFps: 30 };
+  /** Presses a zoom key up to `presses` times and returns the requested follow widths until the key stops changing it. */
+  function zoomWidths(target: HTMLElement, button: 'scope-zoom-out' | 'scope-zoom-in', presses: number): number[] {
+    const control = target.querySelector<HTMLButtonElement>(`[data-testid="${button}"]`)!;
+    const read = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!).view.spanHz as number;
+    const widths: number[] = [];
+    for (let i = 0; i < presses; i++) {
+      control.click(); flushSync();
+      const width = read();
+      if (widths.at(-1) === width) break;
+      widths.push(width);
+    }
+    return widths;
+  }
+
+  it('zooms an IQ source between its own floor and ceiling, past the radio widest preset (MOR-5509 S1)', async () => {
+    runtimeHarness.state.currentCaps = validateCapabilities({ ...structuredClone(IC7300_CAPABILITIES), ...spanCapabilities,
+      scopeSource: 'sdr', scopeSources: ['radio', 'iq_fft'], scopeDefaultSourceId: 'iq_fft',
+      scopeSourceCaps: { radio: RADIO_CAP, iq_fft: IQ_CAP } });
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    expect(subscriptionOf(target)).toMatchObject({ sourceId: 'iq_fft', receiver: null, maxFps: IQ_CAP.maxFps });
+    expect(zoomWidths(target, 'scope-zoom-out', 8).at(-1)).toBe(IQ_CAP.maxSpanHz);
+    expect(Math.max(...spanCapabilities.span_choices_hz)).toBeLessThan(IQ_CAP.maxSpanHz);
+    expect(zoomWidths(target, 'scope-zoom-in', 16).at(-1)).toBe(IQ_CAP.minSpanHz);
+  });
+
+  it('lets an IQ source zoom past the radio presets on a server that publishes no scope caps (MOR-5509 S1)', async () => {
+    runtimeHarness.state.currentCaps = validateCapabilities({ ...structuredClone(IC7300_CAPABILITIES), ...spanCapabilities,
+      scopeSource: 'sdr', scopeSources: ['radio', 'iq_fft'], scopeDefaultSourceId: 'iq_fft' });
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    const widths = zoomWidths(target, 'scope-zoom-out', 6);
+    expect(Math.max(...widths)).toBeGreaterThan(Math.max(...spanCapabilities.span_choices_hz));
+    // No presets of its own: the floor is a few bins of the 475-bin frame, as for a radio without presets.
+    expect(zoomWidths(target, 'scope-zoom-in', 24).at(-1)).toBeCloseTo(4 * 100_000 / 475, 6);
+  });
+
+  it('keeps a radio scope at its own preset ends and at the display rate of 20, under its ceiling (MOR-5509 S1)', async () => {
+    runtimeHarness.state.currentCaps = validateCapabilities({ ...structuredClone(IC7300_CAPABILITIES), ...spanCapabilities, model: 'IC-705',
+      scopeSourceCaps: { radio: RADIO_CAP } });
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    // Revision 5: the radio's 30 is a ceiling. Track 1 leaves the radio panorama at 20,
+    // so an SDR stage does not scroll its waterfall 1.5 times faster.
+    expect(RADIO_CAP.maxFps).toBe(30);
+    expect(subscriptionOf(target)).toMatchObject({ sourceId: 'radio', maxFps: 20 });
+    expect(zoomWidths(target, 'scope-zoom-out', 8).at(-1)).toBe(Math.max(...spanCapabilities.span_choices_hz));
+    expect(zoomWidths(target, 'scope-zoom-in', 20).at(-1)).toBeCloseTo(4 * (Math.min(...spanCapabilities.span_choices_hz) / 475), 6);
+  });
+
+  it('asks for the legacy frame rate from a server that publishes no scope caps (MOR-5509 S1)', () => {
+    const target = mountPanel();
+    expect(subscriptionOf(target).maxFps).toBe(20);
+  });
+
+  it('replays the real IQ handler zoom subscription, grant and levels in both renderers (MOR-5509 S1)', async () => {
+    const { replay, buffer } = loadIqScopeReplay();
+    const caps = validateCapabilities({ ...structuredClone(IC7300_CAPABILITIES), ...replay.capabilities });
+    expect(setCapabilities(caps)).toBe(true);
+    runtimeHarness.state.currentCaps = caps;
+    authorityHarness.state.current = authority({ frequencyHz: replay.tunedHz });
+    const target = mountPanel();
+    await flushWaterfallPaint();
+    const channel = harnessChannels.scope;
+    const sent = () => (channel.sendRaw as Mock).mock.calls.map(([message]) => message as Record<string, unknown>)
+      .filter(message => message.type === 'subscribe');
+    expect(sent()).toEqual([replay.initialSubscribe]);
+    channel.fireMessage(replay.initialGrant);
+    flushSync();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click();
+    flushSync();
+    expect(sent()).toEqual([replay.initialSubscribe, replay.subscribe]);
+    for (const message of replay.messages) channel.fireMessage(message);
+    flushSync();
+    const grant = replay.messages.at(-1)!;
+    expect(get(scopeControllerHarness.stream('hardware').granted)).toEqual(grant);
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    channel.fire(new Uint8Array(buffer));
+    flushSync(); await flushWaterfallPaint();
+    expect(scopeControllerHarness.stream('hardware').latest(scopeSlotKey(replay.frame.source_id, replay.frame.receiver))?.levels).toEqual({
+      levelMax: replay.frame.levels!.level_max,
+      dbFloor: replay.frame.levels!.db_floor,
+      dbPerStep: replay.frame.levels!.db_per_step,
+    });
+    const options = {
+      centerHz: (grant.view.startHz + grant.view.endHz) / 2,
+      spanHz: grant.view.endHz - grant.view.startHz,
+      sampleAmplitudeMax: replay.frame.levels!.level_max,
+    };
+    expect(spectrumRendererHarness.lastOptions).toMatchObject(options);
+    expect(update.mock.calls.at(-1)![0]).toMatchObject(options);
+    expect(sent()).toEqual([replay.initialSubscribe, replay.subscribe]);
+    update.mockRestore();
+  });
+
+  it.each(
+    loadScopeLevelsContract().cases.filter(boundary => boundary.accepted && boundary.name.startsWith('level_max=')),
+  )('renders the accepted $name with a finite, positive scale', async ({ levels }) => {
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    expect(subscriptionOf(target).sourceId).toBe('radio');
+    expect(spectrumRendererHarness.lastOptions.sampleAmplitudeMax).toBe(80);
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    harnessChannels.scope.fire(new Uint8Array(scopeWire({ sourceId: 'radio', seq: 2,
+      extension: [{ type: 0x01, levels }] })));
+    flushSync(); await flushWaterfallPaint();
+    const expected = levels.levelMax === 0 ? 1 : levels.levelMax;
+    expect(spectrumRendererHarness.lastOptions.sampleAmplitudeMax).toBe(expected);
+    expect(update.mock.calls.at(-1)![0].sampleAmplitudeMax).toBe(expected);
+    // Frames without a TLV retain the last advertised scale.
+    emitFrame({ sequence: 3 }); await flushWaterfallPaint();
+    expect(spectrumRendererHarness.lastOptions.sampleAmplitudeMax).toBe(expected);
+    expect(update.mock.calls.at(-1)![0].sampleAmplitudeMax).toBe(expected);
+    update.mockRestore();
+  });
+
+  function subscriptionOf(target: HTMLElement): { sourceId: string; receiver: number | null; maxFps: number } {
+    return JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
+  }
 
   it('emits the complete shared passband diagnostic document', async () => {
     const target = mountPanel(); emitFrame(); await flushWaterfallPaint();

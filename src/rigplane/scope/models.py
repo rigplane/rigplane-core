@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol, TypeAlias
+from typing import ClassVar, Literal, Protocol, TypeAlias
 
 SourceKind: TypeAlias = Literal["radio", "audio_fft", "iq_fft"]
 ViewMode: TypeAlias = Literal["center", "fixed", "free"]
@@ -267,15 +267,20 @@ class GrantedSubscription:
 
 @dataclass(frozen=True)
 class ScopeLevels:
+    LEVEL_MAX_MIN: ClassVar[int] = 0
+    LEVEL_MAX_MAX: ClassVar[int] = 255
+    DB_PER_STEP_MIN_EXCLUSIVE: ClassVar[float] = 0.0
+    FINITE_FIELDS: ClassVar[tuple[str, ...]] = ("db_floor", "db_per_step")
+
     level_max: int
     db_floor: float
     db_per_step: float
 
     def __post_init__(self) -> None:
-        _integer(self.level_max, "level_max", 255)
-        _number(self.db_floor, "db_floor", -math.inf)
-        _number(self.db_per_step, "db_per_step")
-        if self.db_per_step == 0:
+        _integer(self.level_max, "level_max", self.LEVEL_MAX_MAX, self.LEVEL_MAX_MIN)
+        for field in self.FINITE_FIELDS:
+            _number(getattr(self, field), field, -math.inf)
+        if self.db_per_step <= self.DB_PER_STEP_MIN_EXCLUSIVE:
             raise ValueError("db_per_step must be positive")
 
 
