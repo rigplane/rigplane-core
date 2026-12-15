@@ -133,11 +133,11 @@ from ..sdr import (
     SoapySourceSpec,
 )
 from ..sdr.runtime import build_source
-from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
+from ..sdr.scope_source import FRAME_STALE_S, IqFftSource, iq_scope_capabilities
 from ..sdr.types import IqFailureReason, IqSourceError
 from ..scope.hub import ScopeHub
-from ..scope.models import ScopeTarget, SourceKind
-from ..runtime.radio_scope_source import RadioScopeSource
+from ..scope.models import ScopeTarget, SourceCapabilities, SourceKind
+from ..runtime.radio_scope_source import RadioScopeSource, radio_scope_capabilities
 from .scope_sources import WebScopePcmTap  # noqa: TID251
 from ..runtime.scope_session import (
     ScopeHiddenCause,
@@ -202,6 +202,7 @@ from .handlers.audio import (  # noqa: TID251
 )
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
+from .handlers.scope import SCOPE_FEATURES, scope_source_caps  # noqa: TID251
 from ..core.host_guard import (  # noqa: TID251
     MISDIRECTED_BODY,
     ORIGIN_FORBIDDEN_BODY,
@@ -5221,8 +5222,13 @@ class WebServer:
     def _scope_source_capabilities(
         self, profile: "RadioProfile | None"
     ) -> ScopeSourceCapabilities:
+        sources: dict[str, SourceCapabilities] = {}
         facts = ScopeSourceCapabilities(
-            scopeSources=[], scopeDefaultSourceId=None, span_choices_hz=[]
+            scopeSources=[],
+            scopeDefaultSourceId=None,
+            span_choices_hz=[],
+            scopeFeatures=list(SCOPE_FEATURES),
+            scopeSourceCaps={},
         )
         available = facts["scopeSources"]
         if (
@@ -5231,13 +5237,23 @@ class WebServer:
             and profile.scope_span_presets_hz
         ):
             available.append("radio")
+            sources["radio"] = radio_scope_capabilities(profile)
             # MOR-4385: real VIEW widths (twice a ±half-width Icom
             # preset), the same conversion the scope source publishes.
             facts["span_choices_hz"] = list(profile.scope_span_view_widths_hz)
         if self._audio_scope_source is not None:
             available.append("audio_fft")
+            sources["audio_fft"] = self._audio_scope_source.capabilities()
         if self._config.sdr_config is not None:
             available.append("iq_fft")
+            sources["iq_fft"] = (
+                self._iq_scope_source.capabilities()
+                if self._iq_scope_source is not None
+                else iq_scope_capabilities()
+            )
+        facts["scopeSourceCaps"] = scope_source_caps(
+            self._scope_hub if self._scope_hub is not None else sources
+        )
         facts["scopeDefaultSourceId"] = self._default_scope_source(available)
         return facts
 

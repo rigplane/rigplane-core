@@ -166,8 +166,11 @@ class NativeFrame:
     db_per_pixel: float | None = None
     db_floor: float = 0.0
     device_id: str | None = None
+    level_max: int | None = None
 
     def __post_init__(self) -> None:
+        if self.level_max is not None:
+            _integer(self.level_max, "level_max", 255)
         if self.device_id is not None:
             _identity(self.device_id)
         _receiver(self.receiver)
@@ -216,8 +219,13 @@ class Subscription:
     # MOR-4532: the client's own number for this request, scoped to its
     # connection. The server only echoes and orders it, never interprets it.
     request_seq: int | None = None
+    features: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.features, tuple) or any(
+            not isinstance(feature, str) for feature in self.features
+        ):
+            raise ValueError("features must be a tuple of strings")
         _identity(self.source_id)
         _receiver(self.receiver)
         if not isinstance(self.view, (View, FollowView)):
@@ -258,6 +266,20 @@ class GrantedSubscription:
 
 
 @dataclass(frozen=True)
+class ScopeLevels:
+    level_max: int
+    db_floor: float
+    db_per_step: float
+
+    def __post_init__(self) -> None:
+        _integer(self.level_max, "level_max", 255)
+        _number(self.db_floor, "db_floor", -math.inf)
+        _number(self.db_per_step, "db_per_step")
+        if self.db_per_step == 0:
+            raise ValueError("db_per_step must be positive")
+
+
+@dataclass(frozen=True)
 class ScopeWireFrame:
     source: SourceKind
     source_id: str
@@ -273,8 +295,11 @@ class ScopeWireFrame:
     seq: int
     sent_at_ms: int | None
     device_id: str | None = None
+    levels: ScopeLevels | None = None
 
     def __post_init__(self) -> None:
+        if self.levels is not None and not isinstance(self.levels, ScopeLevels):
+            raise ValueError("levels must be ScopeLevels")
         if self.device_id is not None:
             _identity(self.device_id)
         if self.source not in ("radio", "audio_fft", "iq_fft"):

@@ -32,16 +32,25 @@ describe('shared enable control documents (MOR-5640)', () => {
 
 const load = (name: string) => loadScopeWireGolden(name).buffer;
 const context = { source: 'radio' as const, sourceId: 'ignored-control-hint', epoch: 900, mode: 3 };
+const legacyNames = names.filter(name => name !== 'iq_fft_levels.bin');
 
 describe('shared Python v2 scope wire fixtures', () => {
   it('exposes the wire decoders from the pure frame contract', async () => {
     expect(await import('../scope-frame')).toMatchObject({ parseCurrentScopeFrame, parseScopeGranted });
   });
   it('discovers every binary fixture with its sidecar', () => {
-    expect(names).toHaveLength(8);
+    expect(names).toHaveLength(9);
+    expect(names).toContain('iq_fft_levels.bin');
+    expect(legacyNames).toHaveLength(8);
     for (const name of names) expect(() => loadScopeWireGolden(name)).not.toThrow();
   });
-  it.each(names)('decodes %s with wire identity and zero pixel copies', name => {
+  it('rejects iq_fft_levels with an unknown flag until S1-front flips this to extension decoding', () => {
+    const buffer = load('iq_fft_levels.bin');
+    expect(new DataView(buffer).getUint8(2)).toBe(0x0a);
+    expect(parseCurrentScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'flags' });
+    expect(ingressScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'flags' });
+  });
+  it.each(legacyNames)('decodes %s with wire identity and zero pixel copies', name => {
     const expected = loadScopeWireGolden(name).expected;
     const buffer = load(name);
     const result = ingressScopeFrame(buffer, context);

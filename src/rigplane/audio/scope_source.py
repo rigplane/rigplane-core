@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 
 from rigplane.audio.fft_scope import AudioFftScope
 from rigplane.scope import ScopeFrame
+from rigplane.scope.levels import DEFAULT_PIXEL_MAX
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -246,6 +247,7 @@ class AudioFftSource:
             mode="free",
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
+            level_max=DEFAULT_PIXEL_MAX,
         )
         for callback in tuple(self._callbacks):
             callback(native)
@@ -281,6 +283,7 @@ class AudioFftSource:
             mode="free",
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
+            level_max=DEFAULT_PIXEL_MAX,
         )
         for callback in tuple(self._callbacks):
             callback(native)
