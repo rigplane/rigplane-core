@@ -925,6 +925,29 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
       scopeWire({ sourceId: 'radio', viewStartHz: 1_775_000, viewEndHz: 1_875_000 }));
   }
 
+  it('draws the G7250 passband on the SDR frame axis with the dial off center', async () => {
+    deliverConnected({ scopeSource: 'sdr', scopeSources: ['iq_fft'], scopeDefaultSourceId: 'iq_fft' });
+    h.scope.configureSources(['iq_fft'], 'iq_fft');
+    try {
+      await mountHost();
+      wire.connected();
+      expect(overlay()).toBeNull();
+
+      wire.frame(0, [], scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
+        viewStartHz: 1_775_000, viewEndHz: 1_900_000 }));
+      draw();
+
+      const element = overlay();
+      expect(element).not.toBeNull();
+      expect(parseFloat(element!.style.left)).toBeCloseTo(40);
+      expect(parseFloat(element!.style.width)).toBeCloseTo(1.92);
+      const gates = target.querySelector('[data-passband-gates]')!.getAttribute('data-passband-gates')!;
+      expect(JSON.parse(gates)).toMatchObject({ overlay: true, tupleState: 'current', tupleReason: null });
+    } finally {
+      disconnectTransport();
+    }
+  });
+
   it('maps the relative selected slot to single and draws the read-only width with zero shift', async () => {
     await render();
     deliverConnected();

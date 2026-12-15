@@ -630,7 +630,8 @@
   // MOR-2464: in CENTER the anchor stays at 50%, the panorama glides under it.
   let explicitView = $state<View | null>(null);
   let requestedView = $state.raw<View | null>(null);
-  let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null);
+  let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null
+    || (!audioFft && displayGeometry?.receiver === null));
   let displayFrequencyHz = $derived(managed ? displayTuple?.frequencyHz : spectrumAuthority?.frequencyHz);
   // MOR-4256/MOR-4270: the preview survives only while the captured gesture
   // context still matches — a receiver/provider switch, a retune from
@@ -962,7 +963,8 @@
           // so centring on it retargets the glide backwards every time the
           // pending leg clears. Marker/overlay keep using the tuple.
           scopeView.set('confirmed', confirmedFollowLegView({
-            fixed, authorityFrequencyHz: authority?.frequencyHz, displayFrequencyHz: frequency,
+            fixed: fixed || geometry.receiver === null,
+            authorityFrequencyHz: authority?.frequencyHz, displayFrequencyHz: frequency,
             spanHz: span, geometryView: geometry.view, crop,
           }));
         }

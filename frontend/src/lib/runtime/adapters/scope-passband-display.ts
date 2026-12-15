@@ -78,7 +78,7 @@ export interface ScopePassbandDisplayState {
  * the stream's monotonic receipt); pixels never enter this projection.
  */
 export interface ScopeFrameFacts {
-  readonly source: 'hardware' | 'audio_fft';
+  readonly source: ScopeGeometry['source'];
   readonly receiver: number;
   readonly providerGeneration: number;
   readonly transportEpoch: number;
@@ -140,6 +140,7 @@ function computeCapabilityIdentity(caps: Capabilities): string {
 interface Candidate {
   identity: string; bandlessIdentity: string | null; context: string; tuple: ScopePassbandTuple;
   stale: boolean; strict: boolean; frequencyCurrent: boolean; frequencyAligned: boolean;
+  receiverIndependent: boolean;
 }
 interface Inspection {
   candidate: Candidate | null;
@@ -165,7 +166,7 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   if (!state || !caps || !selection || state.stateContractVersion !== 1 || caps.stateContractVersion !== 1
     || !integer(state.providerGeneration) || state.providerGeneration !== caps.providerGeneration
     || (selection.receiver !== 'MAIN' && selection.receiver !== 'SUB')) return result;
-  const { topology, scope } = derivePresentationCapabilities(caps);
+  const { topology } = derivePresentationCapabilities(caps);
   if (!topology || !topology.operationalReceivers.includes(selection.receiver)
     || state.active !== selection.receiver || !Array.isArray(caps.capabilities)
     || !caps.capabilities.every((tag) => typeof tag === 'string')) return result;
@@ -190,10 +191,7 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   // Passband shift is a KNOWN zero for a radio with neither `if_shift` nor
   // `pbt` (it cannot displace the band), exactly the known-zero the audio
   // scope already assumes (panel-props.ts toAudioSpectrumProps: ifShift 0).
-  // `unsupported` therefore narrows to: no hardware scope, OR width
-  // unobservable, OR shift unknown while a shift mechanism exists (PBT
-  // declared but its scale unusable — never a fabricated zero).
-  if (!scope.hardwareScopeAvailable || !has('filter_width_readback') || !caps.filters?.length
+  if (!has('filter_width_readback') || !caps.filters?.length
     || (!native && pbtMechanism && !validScale)) {
     result.unsupported = true; return result;
   }
@@ -325,14 +323,15 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   if (!session || session.state !== 'connected' || !integer(session.epoch) || session.epoch === 0) return result;
   result.reason = 'frame-unavailable';
   const receiver = selection.receiver === 'MAIN' ? 0 : 1;
-  if (!facts || !geometry || facts.source !== 'hardware'
+  if (!facts || !geometry || geometry.source !== facts.source
     || facts.receiver !== receiver
     || facts.providerGeneration !== state.providerGeneration
     || facts.transport !== 'connected' || !facts.demanded
     || !integer(facts.transportEpoch) || facts.transportEpoch === 0
-    || geometry.source !== 'radio' || geometry.receiver !== receiver
+    || (geometry.receiver !== null && geometry.receiver !== receiver)
     || (!geometry.hasPixels && (geometry.outOfRange || !facts.lastFrameHasPixels))
     || !integer(geometry.mode) || geometry.mode > 255
+    || !integer(geometry.width) || geometry.width === 0
     || !Number.isFinite(geometry.view.startHz) || !Number.isFinite(geometry.view.endHz)
     || geometry.view.endHz <= geometry.view.startHz
     || !nonnegative(facts.receipt) || facts.receipt === 0) return result;
@@ -351,9 +350,10 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   const strict = effectiveStale ? null : toSpectrumAuthority(state, caps);
   const flatBands = flattenBands(caps.freqRanges ?? []);
   const context = [state.providerGeneration, capabilityIdentity(caps), session.epoch, facts.transportEpoch,
-    selection.receiver, selection.slot, mode, filter, data, 'hardware', geometry.mode];
+    selection.receiver, selection.slot, mode, filter, data, geometry.source, geometry.sourceId, geometry.receiver, geometry.mode];
   result.candidate = {
-      tuple, stale: effectiveStale, frequencyCurrent, frequencyAligned,
+    tuple, stale: effectiveStale, frequencyCurrent, frequencyAligned,
+    receiverIndependent: geometry.receiver === null,
     context: JSON.stringify(context),
     identity: JSON.stringify([...context, frequency, geometry.view.startHz, geometry.view.endHz]),
     // FIX follow views clip against native edges, so tuning can change their
@@ -460,7 +460,8 @@ export function projectScopePassbandDisplay(
     && !wasTranslated && !regression && !receiptRegression && !changedGeometry
     && !candidate.stale && candidate.strict && !selectionRecovery;
   if (holdingGrant) return previous;
-  const reseating = !interrupted && !next.placeholder && !continuous && candidate !== null && previousTuple !== null
+  const reseating = !interrupted && !next.placeholder && candidate !== null && previousTuple !== null
+    && (!continuous || candidate.receiverIndependent)
     && sameDomain && previous.context !== null && candidate.context === previous.context
     && (candidate.tuple.startHz !== previousTuple.startHz || candidate.tuple.endHz !== previousTuple.endHz)
     && candidate.tuple.frequencyHz === previousTuple.frequencyHz
@@ -472,7 +473,7 @@ export function projectScopePassbandDisplay(
   const invalid = interrupted || next.placeholder || !candidate || regression || receiptRegression || (!candidate.stale && !candidate.strict)
     || ((candidate.stale || wasTranslated) && changedGeometry)
     || (wasTranslated && !candidate.frequencyCurrent && !holdingFrequency);
-  const canTranslate = !interrupted && !next.placeholder && hasTuple && continuous && candidate !== null
+  const canTranslate = !interrupted && !next.placeholder && !reseating && hasTuple && continuous && candidate !== null
     && candidate.frequencyCurrent && !regression && !receiptRegression && !changedGeometry
     && (candidate.stale || candidate.strict || !candidate.frequencyAligned);
   const translating = canTranslate && (changedIdentity || wasTranslated);
@@ -503,7 +504,8 @@ export function projectScopePassbandDisplay(
   const crossedFloors = !floors || (floors.domain === next.domain && next.receipt > floors.receipt
     && next.geometryPaths.every((path) => next.observations[path]
       && next.observations[path].marker > (floors.geometry[path] ?? -1)));
-  const axisAligned = candidate && (isRadioOwnedWindowScope(candidate.tuple.frameMode)
+  // An independent producer's window can stay put while the radio tunes.
+  const axisAligned = candidate && (candidate.receiverIndependent || isRadioOwnedWindowScope(candidate.tuple.frameMode)
     || candidate.tuple.frequencyHz === (candidate.tuple.startHz + candidate.tuple.endHz) / 2);
   const canRetain = hasTuple && !selectionRecovery && !retire && !invalid && !translating;
   const canCapture = !interrupted && !next.placeholder && candidate && !candidate.stale && candidate.strict && !regression
