@@ -46,9 +46,7 @@ async def test_web_survives_optional_rigctld_read_refusals(profile_file: str) ->
             async def state_when_ready(frequency: int) -> dict:
                 async with asyncio.timeout(15):
                     while True:
-                        status, state = await _request(
-                            web.port, "GET", "/api/v1/state"
-                        )
+                        status, state = await _request(web.port, "GET", "/api/v1/state")
                         assert status == 200, state
                         fields = state["fieldStatus"]
                         if (
