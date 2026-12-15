@@ -21,7 +21,6 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
-from ...core.radio_transport import RadioTransport
 from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
@@ -289,7 +288,6 @@ class YaesuCatRadio:
         # stays paired with the KY that plays it.
         self._cw_text_lock = asyncio.Lock()
         self._mode_lock = asyncio.Lock()
-        self._frequency_readback = FrequencyReadback()
         self._memory_select_lock = asyncio.Lock()
         # Bumped by stop_cw_text and the managed CW abort: a send admitted
         # under an older generation can no longer write KM or KY.
@@ -1750,28 +1748,13 @@ class YaesuCatRadio:
             freq: Frequency in Hz (e.g. ``14_074_000``).
             receiver: 0 = main (VFO-A), 1 = sub (VFO-B).
         """
-        slot = 0 if receiver == 0 else 1
-        cmd = "set_freq" if slot == 0 else "set_freq_sub"
-        target = self._state.main if slot == 0 else self._state.sub
-        if self.profile.vfo_readback_for_transport(RadioTransport.SERIAL) != "absolute":
-            async with self._mode_lock:
-                await self._write(cmd, freq=freq)
-                target.freq = freq
-            return
-
-        with self._frequency_readback.request(slot) as superseded:
-            async with self._mode_lock:
-                await self._write(cmd, freq=freq)
-                observed = await FrequencyReadback.settle(
-                    freq, lambda: self.read_freq(slot), superseded=superseded
-                )
-                if observed is None:
-                    return
-                if observed != freq:
-                    raise CommandError(
-                        f"VFO {'AB'[slot]} requested {freq} Hz but reads {observed} Hz"
-                    )
-                target.freq = observed
+        async with self._mode_lock:
+            cmd = "set_freq" if receiver == 0 else "set_freq_sub"
+            await self._write(cmd, freq=freq)
+            if receiver == 0:
+                self._state.main.freq = freq
+            else:
+                self._state.sub.freq = freq
 
     # -- Mode ---------------------------------------------------------------
 

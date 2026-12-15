@@ -16,7 +16,6 @@ from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 _RIGS = Path(__file__).resolve().parents[1] / "rigs"
-_ABSOLUTE_RIGS = ("g7250", "ft991a")
 _INITIAL_A = 14_000_000
 _INITIAL_B = 7_100_000
 _TARGETS = (14_010_000, 14_020_000, 14_030_000)
@@ -107,23 +106,20 @@ def _cat_radio(
     return radio
 
 
-async def _absolute_radio(
-    rig: str, fake: LaggingFrequency, monkeypatch: pytest.MonkeyPatch
-) -> CoreRadio | YaesuCatRadio:
-    if rig == "ft991a":
-        return _cat_radio(fake, monkeypatch)
-    radio = _civ_radio(rig, fake, monkeypatch)
+async def _g7250_with_vfo_a(
+    fake: LaggingFrequency, monkeypatch: pytest.MonkeyPatch
+) -> CoreRadio:
+    radio = _civ_radio("g7250", fake, monkeypatch)
     await radio.set_vfo_slot("A")
     return radio
 
 
-@pytest.mark.parametrize("rig", _ABSOLUTE_RIGS)
 @virtual_clock
 async def test_burst_verifies_latest_after_radio_settles(
-    clock: VirtualClock, rig: str, monkeypatch: pytest.MonkeyPatch
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = LaggingFrequency(clock)
-    radio = await _absolute_radio(rig, fake, monkeypatch)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
     first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
     await clock.elapse(0)
     assert fake.writes == [(0, _TARGETS[0])]
@@ -148,22 +144,27 @@ async def test_burst_verifies_latest_after_radio_settles(
 
 
 @virtual_clock
-async def test_cat_absolute_slots_verify_independently(
+async def test_cat_absolute_slot_burst_is_write_only(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = LaggingFrequency(clock)
     radio = _cat_radio(fake, monkeypatch)
-    fake.ignored_hz = _TARGETS[0]
 
-    tune_a = asyncio.create_task(radio.set_freq(_TARGETS[0], receiver=0))
+    tunes = asyncio.gather(
+        radio.set_freq(_TARGETS[0]),
+        radio.set_freq(_TARGETS[1], receiver=1),
+        radio.set_freq(_TARGETS[2]),
+    )
     await clock.elapse(0)
-    tune_b = asyncio.create_task(radio.set_freq(_TARGETS[1], receiver=1))
-    await clock.elapse(1)
 
-    slot_a, slot_b = await asyncio.gather(tune_a, tune_b, return_exceptions=True)
-    assert isinstance(slot_a, CommandError)
-    assert slot_b is None
-    assert fake.hz == [_INITIAL_A, _TARGETS[1]]
+    assert tunes.done()
+    await tunes
+    assert fake.writes == [(0, _TARGETS[0]), (1, _TARGETS[1]), (0, _TARGETS[2])]
+    assert fake.reads == []
+
+    await clock.elapse(_RADIO_LAG_S)
+    assert await radio.read_freq(0) == _TARGETS[2]
+    assert await radio.read_freq(1) == _TARGETS[1]
 
 
 @virtual_clock
@@ -171,7 +172,7 @@ async def test_cancelled_pending_tune_leaves_previous_verification_in_place(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = LaggingFrequency(clock)
-    radio = await _absolute_radio("g7250", fake, monkeypatch)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
 
     first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
     await clock.elapse(0)
@@ -187,13 +188,12 @@ async def test_cancelled_pending_tune_leaves_previous_verification_in_place(
     assert fake.reads[-1] == (0, _TARGETS[0])
 
 
-@pytest.mark.parametrize("rig", _ABSOLUTE_RIGS)
 @virtual_clock
 async def test_burst_reports_a_mismatch_on_the_last_write(
-    clock: VirtualClock, rig: str, monkeypatch: pytest.MonkeyPatch
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = LaggingFrequency(clock)
-    radio = await _absolute_radio(rig, fake, monkeypatch)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
     fake.ignored_hz = _TARGETS[2]
 
     first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
@@ -213,7 +213,7 @@ async def test_burst_reports_a_real_selected_slot_change(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = LaggingFrequency(clock)
-    radio = await _absolute_radio("g7250", fake, monkeypatch)
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
 
     first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
     await clock.elapse(0)
