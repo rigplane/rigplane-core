@@ -25,6 +25,7 @@ import ScopeSourceSelector from '../ScopeSourceSelector.svelte';
 import SdrTxFrozenIndicator from '../SdrTxFrozenIndicator.svelte';
 import type { ScopeSourceId } from '../ScopeSourceBadge.svelte';
 import type { SdrStatusPublic } from '$lib/types/state';
+import { setLocale } from '$lib/i18n';
 
 function sdr(overrides: Partial<SdrStatusPublic> = {}): SdrStatusPublic {
   return {
@@ -34,6 +35,7 @@ function sdr(overrides: Partial<SdrStatusPublic> = {}): SdrStatusPublic {
     spanHz: 2_000_000,
     txFrozen: false,
     overflowCount: 0,
+    overflowPerMin: 0,
     lastError: null,
     ...overrides,
   };
@@ -85,9 +87,20 @@ afterEach(() => {
   mounted.forEach((component) => unmount(component));
   mounted = [];
   document.body.innerHTML = '';
+  setLocale('en-US');
 });
 
 describe('ScopeSourceBadge (MOR-3158)', () => {
+  it.each([
+    ['starting', 'SDR starting'],
+    ['reconnecting', 'SDR reconnecting device'],
+    ['error', 'receiver failed'],
+  ] as const)('shows %s without claiming the transport disconnected', (state, text) => {
+    const target = mountBadge({ source: 'sdr', sdr: sdr({ state, lastError: 'receiver failed' }) });
+    expect(target.textContent).toContain(text);
+    expect(target.textContent).not.toContain('disconnected');
+  });
+
   it('renders nothing without a scope source', () => {
     const target = mountBadge({ source: null });
     expect(target.querySelector('[data-testid="scope-source-badge"]')).toBeNull();
@@ -135,6 +148,41 @@ describe('ScopeSourceBadge (MOR-3158)', () => {
     expect(badge.title).toBe('Scope source: SDR error — Device or resource busy');
     expect(badge.getAttribute('aria-label')).toBe(badge.title);
   });
+
+  it('shows the device drop rate without calling it a transport disconnect', () => {
+    const status = { ...sdr(), overflowPerMin: 7 };
+    const target = mountBadge({ source: 'sdr', sdr: status });
+    const badge = target.querySelector<HTMLElement>('[data-testid="scope-source-badge"]')!;
+    expect(badge.textContent).toContain('SDR overloaded — 7 drops/min, lower the sample rate');
+    expect(badge.title).toContain('7 drops/min');
+    expect(badge.textContent).not.toContain('disconnected');
+  });
+
+  it.each([
+    ['ru-RU', 'SDR запускается', 'SDR подключается повторно', 'SDR недоступен',
+      'SDR перегружен — 7 потерь/мин, уменьшите частоту дискретизации', 'Источник панорамы:'],
+    ['ja-JP', 'SDR 起動中', 'SDR デバイスに再接続中', 'SDR を利用できません',
+      'SDR 過負荷 — 7 ドロップ/分、サンプルレートを下げてください', 'スコープソース:'],
+  ] as const)('localizes lifecycle and overload text in %s',
+    (locale, starting, reconnecting, unavailable, overloaded, tooltip) => {
+      const { state, props } = badgeProps();
+      state.set('sdr', sdr({ state: 'starting', overflowPerMin: 7 }));
+      const target = mountBadge(props);
+      const badge = target.querySelector<HTMLElement>('[data-testid="scope-source-badge"]')!;
+      setLocale(locale);
+      flushSync();
+      expect(badge.textContent).toContain(starting);
+      expect(badge.textContent).toContain(overloaded);
+      expect(badge.title).toContain(tooltip);
+      expect(badge.title).toContain(overloaded);
+      expect(badge.getAttribute('aria-label')).toBe(badge.title);
+      state.set('sdr', sdr({ state: 'reconnecting' }));
+      flushSync();
+      expect(badge.textContent).toContain(reconnecting);
+      state.set('sdr', sdr({ state: 'error' }));
+      flushSync();
+      expect(badge.textContent).toContain(unavailable);
+    });
 
   it('omits the error separator when lastError is null', () => {
     const target = mountBadge({

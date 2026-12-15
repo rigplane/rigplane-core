@@ -95,6 +95,40 @@ class CivIngressPayload(TypedDict):
     reanchored: int
 
 
+class ScopeSourceStatsPayload(TypedDict):
+    samples_per_second: float | None
+    read_gap_max_s: float | None
+    overflow_events: int
+    time_to_first_sample_s: float | None
+
+
+class ScopeEnginePlanPayload(TypedDict):
+    path: str
+    fft_size: int
+
+
+class ScopeEngineStatsPayload(TypedDict):
+    ring_fill: int
+    ring_capacity: int
+    dropped_blocks: int
+    tick_p50_s: float | None
+    tick_p95_s: float | None
+    tick_max_s: float | None
+    late_ticks: int
+    frames_rendered: int
+    active_plans: list[ScopeEnginePlanPayload]
+
+
+class ScopePipelinePayload(TypedDict):
+    source: ScopeSourceStatsPayload | None
+    engine: ScopeEngineStatsPayload | None
+    event_loop_lag_max_s: float | None
+
+
+class RuntimeMeasurementsPayload(TypedDict):
+    scopePipeline: NotRequired[ScopePipelinePayload | None]
+
+
 class ConnectionIdentityRecord(TypedDict):
     """The wire ``connection.identity`` object of ``GET /api/v1/info`` and
     the public state payload (MOR-3071, pushed on the control WS by
@@ -476,7 +510,8 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "lastError",
             # MOR-4205: ``CivIngressPayload`` or null.
             "civIngress",
-        )
+        ),
+        "optional": ("scopePipeline",),
     },
     "/api/v1/station": {
         "required": (

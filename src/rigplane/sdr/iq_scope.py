@@ -33,11 +33,13 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from collections import deque
 from typing import Any, Callable
 
 from rigplane.scope import ScopeFrame
 from rigplane.scope.levels import AdaptiveLevelMapper, MappedScopeLevels
+from rigplane.scope.stats import EnginePlan, EngineStats
 
 from .types import IqBlock
 
@@ -431,6 +433,9 @@ class IqFftScope:
         self._callback: Callable[[ScopeFrame], None] | None = None
         self._queue: deque[IqBlock] = deque()
         self._dropped_blocks = 0
+        self._tick_durations: deque[float] = deque(maxlen=2048)
+        self._late_ticks = 0
+        self._frames_rendered = 0
         self._avg_db: Any = None
         self._input_geometry: tuple[int, int] | None = None
         # (start_freq_hz, end_freq_hz, pixels) of the last live frame,
@@ -450,6 +455,7 @@ class IqFftScope:
         # Reentrant: frame callbacks run on the worker thread under the
         # lock and may call the display setters back.
         self._lock = threading.RLock()
+        self._queue_lock = threading.Lock()
         self._closed = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -471,19 +477,43 @@ class IqFftScope:
         and counted in :attr:`dropped_blocks` when it overflows.
         Feeding a closed sink is ignored.
         """
-        with self._lock:
+        with self._queue_lock:
             if self._closed:
                 return
             if len(self._queue) >= _QUEUE_LIMIT:
                 self._queue.popleft()
                 self._dropped_blocks += 1
             self._queue.append(block)
-        self._ensure_worker()
+        if self._thread is None:
+            self._ensure_worker()
 
     @property
     def dropped_blocks(self) -> int:
         """Blocks dropped from the bounded feed queue so far."""
         return self._dropped_blocks
+
+    def stats(self) -> EngineStats:
+        with self._lock, self._queue_lock:
+            durations = sorted(self._tick_durations)
+            return EngineStats(
+                ring_fill=len(self._queue),
+                ring_capacity=_QUEUE_LIMIT,
+                dropped_blocks=self._dropped_blocks,
+                tick_p50_s=durations[(len(durations) - 1) // 2] if durations else None,
+                tick_p95_s=durations[int((len(durations) - 1) * 0.95)]
+                if durations
+                else None,
+                tick_max_s=durations[-1] if durations else None,
+                late_ticks=self._late_ticks,
+                frames_rendered=self._frames_rendered,
+                active_plans=(
+                    EnginePlan(
+                        "zoom" if self._zoom is not None else "direct", self._fft_size
+                    ),
+                )
+                if self._input_geometry is not None
+                else (),
+            )
 
     # -- IqScopeSink: controller thread ---------------------------------------
 
@@ -526,10 +556,11 @@ class IqFftScope:
     def close(self) -> None:
         """Stop the worker thread and drop queued state; idempotent."""
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._queue.clear()
+            with self._queue_lock:
+                if self._closed:
+                    return
+                self._closed = True
+                self._queue.clear()
             self._zoom = None
             self._zoom_buf = []
             self._zoom_len = 0
@@ -558,7 +589,7 @@ class IqFftScope:
         """Start the fps worker thread once, lazily."""
         if not self._start_worker:
             return
-        with self._lock:
+        with self._queue_lock:
             if self._closed or self._thread is not None:
                 return
             self._stop_event.clear()
@@ -566,7 +597,7 @@ class IqFftScope:
                 target=self._worker_loop, name=_WORKER_NAME, daemon=True
             )
             self._thread = thread
-        thread.start()
+            thread.start()
 
     def _worker_loop(self) -> None:
         interval = 1.0 / self._fps
@@ -580,6 +611,16 @@ class IqFftScope:
                     _log.exception("IqFftScope: frame processing error")
 
     def _drain_and_process(self) -> None:
+        started = time.monotonic()
+        try:
+            self._process_tick()
+        finally:
+            elapsed = time.monotonic() - started
+            self._tick_durations.append(elapsed)
+            if elapsed > 1 / self._fps:
+                self._late_ticks += 1
+
+    def _process_tick(self) -> None:
         """Process queued blocks and emit at most one frame (one worker tick).
 
         The zoom path dequeues every queued block per tick and filters
@@ -589,16 +630,12 @@ class IqFftScope:
         the lock.
         """
         callback = self._callback
-        if callback is None:
+        with self._queue_lock:
+            blocks = list(self._queue)
             self._queue.clear()
+        if callback is None:
             return
-
-        blocks: list[IqBlock] = []
-        overflow = False
-        while self._queue:
-            block = self._queue.popleft()
-            blocks.append(block)
-            overflow = overflow or block.overflow
+        overflow = any(block.overflow for block in blocks)
 
         if self._tx_active:
             # Blocks are discarded; the zoom stream resumes from a
@@ -898,6 +935,7 @@ class IqFftScope:
         )
 
     def _emit(self, callback: Callable[[ScopeFrame], None], frame: ScopeFrame) -> None:
+        self._frames_rendered += 1
         try:
             callback(frame)
         except Exception:

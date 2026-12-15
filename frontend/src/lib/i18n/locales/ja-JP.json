@@ -2,6 +2,16 @@
   "$schema": {
     "_comment": "Pilot locale (ja-JP). Mirrors every translatable key from en-US.json. Brand names (RigPlane, Tower, rigctld, Hamlib, CI-V) and radio abbreviations (VFO, CW, SSB, USB, LSB, AM, FM, DATA, TX, RX, RIT, XIT, DSP, MHz, kHz, Hz, dB, dBm, etc.) MUST stay verbatim in English even inside Japanese sentences. Per-locale reserved terms follow strategy glossary §2.D ja-JP: callsign=コールサイン, squelch=スケルチ, band plan=バンドプラン. Polite form (です/ます) throughout. Half-width digits, Latin letters and units; full-width Japanese punctuation. See ../CONTRIBUTING.md."
   },
+  "core.scope.sourceBadge.source": "スコープソース: {source}",
+  "core.scope.sourceBadge.starting": "SDR 起動中",
+  "core.scope.sourceBadge.reconnecting": "SDR デバイスに再接続中",
+  "core.scope.sourceBadge.unavailable": "SDR を利用できません",
+  "core.scope.sourceBadge.overloaded": "SDR 過負荷 — {drops} ドロップ/分、サンプルレートを下げてください",
+  "core.scope.sourceBadge.state.disabled": "無効",
+  "core.scope.sourceBadge.state.starting": "起動中",
+  "core.scope.sourceBadge.state.streaming": "受信中",
+  "core.scope.sourceBadge.state.reconnecting": "再接続中",
+  "core.scope.sourceBadge.state.error": "エラー",
   "common.action.save": "保存",
   "common.action.cancel": "キャンセル",
   "common.action.ok": "OK",

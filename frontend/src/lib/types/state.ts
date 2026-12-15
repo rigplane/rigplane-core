@@ -401,6 +401,7 @@ export interface SdrStatusPublic {
   spanHz: number;
   txFrozen: boolean;
   overflowCount: number;
+  overflowPerMin?: number;
   lastError: string | null;
 }
 /**

@@ -47,6 +47,8 @@ from rigplane.diagnostics import (
     build_bundle,
     upload_bundle,
 )
+from rigplane.scope.stats import ScopePipelineStats
+
 from rigplane.diagnostics.upload import _resolve_endpoint  # noqa: TID251
 
 __all__ = ["DiagnosticsHandler"]
@@ -179,6 +181,8 @@ class DiagnosticsHandler:
         radio: Any | None,
         config_dir: Path,
         log_dir: Path,
+        *,
+        scope_pipeline: ScopePipelineStats | None = None,
     ) -> dict[str, Any]:
         """Build a bundle and create a preview session.
 
@@ -210,6 +214,7 @@ class DiagnosticsHandler:
             ),
             submission_id=submission_id,
             generated_at_unix=now_unix,
+            scope_pipeline=scope_pipeline,
         )
 
         staging_dir = Path(tempfile.mkdtemp(prefix="rigplane-report-"))

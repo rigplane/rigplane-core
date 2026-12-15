@@ -2065,18 +2065,18 @@ class WebServer:
         )
         state = "error" if last_error is not None else "disabled"
         if source is not None and source.active and source.started_at is not None:
-            last_frame = (
-                self._scope_hub.health("iq_fft").last_frame_at
-                if self._scope_hub is not None
-                else None
+            activated_at = source.stream_activated_at
+            last_frame = source.last_live_frame_at
+            current_frame = (
+                activated_at is not None
+                and last_frame is not None
+                and last_frame >= activated_at
             )
-            current_frame = last_frame is not None and last_frame >= source.started_at
-            last = (
-                max(source.started_at, last_frame)
-                if last_frame is not None
-                else source.started_at
-            )
-            if asyncio.get_running_loop().time() - last > FRAME_STALE_S:
+            last = last_frame if last_frame is not None else source.started_at
+            grace = FRAME_STALE_S if current_frame else source.start_grace_s
+            if last_frame is not None and not current_frame:
+                state = "reconnecting"
+            elif last is not None and asyncio.get_running_loop().time() - last > grace:
                 state = "reconnecting"
             else:
                 state = "streaming" if current_frame else "starting"
@@ -2089,6 +2089,7 @@ class WebServer:
             if self._iq_scope_source
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
+            "overflowPerMin": source.overflow_per_min if source is not None else 0,
             "lastError": last_error,
         }
 
@@ -4894,6 +4895,8 @@ class WebServer:
     async def _serve_runtime(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
+        from .runtime_contract import encode_runtime_measurements  # noqa: TID251
+
         radio = self._radio
         body = json.dumps(
             {
@@ -4920,6 +4923,11 @@ class WebServer:
                 "connection": self._runtime_connection_payload(),
                 "civIngress": self._runtime_civ_ingress_payload(),
                 "stateAcquisition": self._state_acquisition_diagnostics_payload(),
+                **encode_runtime_measurements(
+                    self._iq_scope_source.pipeline_stats()
+                    if self._iq_scope_source is not None
+                    else None
+                ),
                 # Additive TX safety evidence (MOR-1015): owner, phase, lease,
                 # watchdog, durable OFF obligation and uncertain shutdown, read
                 # from the supervisor rather than re-derived from the poller's
@@ -7948,7 +7956,13 @@ class WebServer:
         config_dir, log_dir = self._resolve_diagnostic_dirs()
         try:
             result = await self._diagnostics.handle_preview(
-                body_dict, self._radio, config_dir, log_dir
+                body_dict,
+                self._radio,
+                config_dir,
+                log_dir,
+                scope_pipeline=self._iq_scope_source.pipeline_stats()
+                if self._iq_scope_source is not None
+                else None,
             )
         except _ClientError as exc:
             await _send_diag_error(writer, exc.status, exc.code, exc.message)

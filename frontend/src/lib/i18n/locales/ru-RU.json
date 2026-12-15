@@ -2,6 +2,16 @@
   "$schema": {
     "_comment": "Pilot locale (ru-RU). Mirrors every translatable key from en-US.json. Brand names (RigPlane, Tower, rigctld, Hamlib, CI-V) and radio abbreviations (VFO, CW, SSB, USB, LSB, AM, FM, DATA, TX, RX, RIT, XIT, DSP, MHz, kHz, Hz, dB, dBm, etc.) MUST stay verbatim in English inside Russian sentences. Per-locale reserved terms follow strategy glossary §2.D ru-RU: callsign=позывной, squelch=шумоподавитель (prose form), band plan=план диапазона, transceiver=радио (the operator's own rig; owner decision 2026-11-16), antenna=антенна, frequency=частота, log book=аппаратный журнал, rotator=поворотное устройство. Polite formal address (вы). See ../CONTRIBUTING.md."
   },
+  "core.scope.sourceBadge.source": "Источник панорамы: {source}",
+  "core.scope.sourceBadge.starting": "SDR запускается",
+  "core.scope.sourceBadge.reconnecting": "SDR подключается повторно",
+  "core.scope.sourceBadge.unavailable": "SDR недоступен",
+  "core.scope.sourceBadge.overloaded": "SDR перегружен — {drops} потерь/мин, уменьшите частоту дискретизации",
+  "core.scope.sourceBadge.state.disabled": "отключён",
+  "core.scope.sourceBadge.state.starting": "запускается",
+  "core.scope.sourceBadge.state.streaming": "принимает данные",
+  "core.scope.sourceBadge.state.reconnecting": "подключается повторно",
+  "core.scope.sourceBadge.state.error": "ошибка",
   "common.action.save": "Сохранить",
   "common.action.cancel": "Отмена",
   "common.action.ok": "ОК",
