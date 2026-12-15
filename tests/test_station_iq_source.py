@@ -2,26 +2,87 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 
-from rigplane.cli import _build_parser
+from rigplane.cli import _build_parser, _cmd_web
+from rigplane.core.radio_protocol import StatePoller
+from rigplane.core.radio_state import RadioState
+from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.profiles import resolve_radio_profile
 from rigplane.profiles.rig_loader import load_rig
-from rigplane.scope.models import Subscription, View
+from rigplane.scope.models import FollowView, Subscription, View
 from rigplane.sdr import runtime as sdr_runtime
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.runtime import list_iq_source_descriptors, parse_iq_source_spec
 from rigplane.sdr.types import IqFailureReason, IqSourceError, SoapySourceSpec
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.web.protocol import (
+    decode_scope_frame_v2,
+    decode_scope_granted,
+    encode_scope_subscription,
+)
 from rigplane.web.server import WebConfig, WebServer
-from rigplane.web.state_schema import SdrStatusPublic
-from tests.web.test_sdr_scope_source import _AudioRadio, _run_cmd_web
+from rigplane.web.state_schema import (
+    SdrStatusPublic,
+    ServerStatePublic,
+    StateUpdateEnvelope,
+)
+from tests.test_station_webrtc_flag import _STATION
+from tests.web.test_sdr_scope_source import _AudioRadio, _make_fake, _run_cmd_web
+
+
+class _StationRadio(_AudioRadio):
+    connected = control_connected = radio_ready = True
+
+    def __init__(self, model: str, frequency: int, mode: str) -> None:
+        super().__init__()
+        self.model = model
+        self.radio_state.main.freq = frequency
+        self.radio_state.main.mode = mode
+
+    def provider_acquisition_profile(self) -> RadioAcquisitionProfile:
+        # The fake delivers a snapshot through its backend poller callback.
+        return RadioAcquisitionProfile(provider="test_radio")
+
+    def create_state_poller(
+        self,
+        *,
+        callback: Callable[[RadioState], None],
+        command_queue: object | None = None,
+    ) -> StatePoller:
+        poller = AsyncMock(spec=StatePoller)
+        poller.start.side_effect = lambda: callback(self.radio_state)
+        return poller
+
+
+async def _receive_sdr_status(
+    ws: aiohttp.ClientWebSocketResponse, state: str
+) -> SdrStatusPublic:
+    async with asyncio.timeout(5):
+        while True:
+            message = await ws.receive_json()
+            if message["type"] != "state_update":
+                continue
+            update = StateUpdateEnvelope.model_validate(message["data"])
+            if update.data is not None:
+                status = update.data.sdr
+            elif update.changed is not None and "sdr" in update.changed:
+                status = SdrStatusPublic.model_validate(update.changed["sdr"])
+            else:
+                continue
+            if status is not None and status.state == state:
+                return status
 
 
 @pytest.fixture
@@ -142,6 +203,109 @@ async def test_cli_passes_typed_selection_without_legacy_environment(
     assert config.iq_source == expected
     assert config.sdr_config == expected.config
     assert config.scope_source == "auto"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(_STATION, id="station"),
+        pytest.param(["web", "--managed", "--port", "0", "--no-discovery"], id="web"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model", "frequency", "mode"),
+    [("IC-7610", 14_074_000, "CW"), ("G7250", 7_074_000, "LSB")],
+)
+@pytest.mark.parametrize("busy", [False, True], ids=["streaming", "device-busy"])
+async def test_cli_iq_selection_delivers_scope_and_status(
+    argv: list[str],
+    model: str,
+    frequency: int,
+    mode: str,
+    busy: bool,
+    selection: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = _build_parser().parse_args(
+        [*argv, "--rigctld-port", "0", "--iq-source", json.dumps(selection)]
+    )
+    args.web_bridge = None  # Keep web startup independent of host audio devices.
+    spec = parse_iq_source_spec(selection["kind"], selection["params"])
+    assert isinstance(spec, SoapySourceSpec)
+
+    class BusyIqSource(FakeIqSource):
+        def open(self) -> None:
+            raise OSError(errno.EBUSY, "fake IQ device is busy")
+
+    provider = BusyIqSource() if busy else _make_fake()
+
+    def factory(received: SoapySourceSpec) -> FakeIqSource:
+        assert received == spec
+        return provider
+
+    source_kind = sdr_runtime._SOURCE_KINDS[spec.kind]
+    monkeypatch.setitem(
+        sdr_runtime._SOURCE_KINDS, spec.kind, replace(source_kind, factory=factory)
+    )
+
+    task = asyncio.create_task(_cmd_web(_StationRadio(model, frequency, mode), args))
+
+    def started_url() -> str | None:
+        for line in capsys.readouterr().out.splitlines():
+            if line.startswith("{"):
+                event = json.loads(line)
+                if event["type"] == "rigplane.runtime.started":
+                    return event["baseUrl"]
+        return None
+
+    state = "error" if busy else "streaming"
+    try:
+        url = await await_until(
+            lambda: started_url() or task.done(),
+            timeout=10,
+            description="the CLI runtime startup event",
+        )
+        assert isinstance(url, str), f"_cmd_web exited before startup: {await task}"
+        assert url.startswith("http://127.0.0.1:")
+        async with (
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as client,
+            client.ws_connect(f"{url}/api/v1/scope") as scope,
+            client.ws_connect(f"{url}/api/v1/ws") as control,
+        ):
+            await _receive_sdr_status(control, "disabled")
+            span = spec.config.sample_rate_hz // 4
+            request = Subscription("iq_fft", None, FollowView("vfo", span), 128, 20)
+            await scope.send_str(encode_scope_subscription(request))
+            reply = await scope.receive_str(timeout=5)
+            if busy:
+                assert "fake IQ device is busy" in reply
+            else:
+                grant = decode_scope_granted(reply)
+                assert grant.source_id == request.source_id
+                assert grant.view == View(frequency - span // 2, frequency + span // 2)
+                await _receive_sdr_status(control, "starting")
+                provider.pump(4)
+                frame = decode_scope_frame_v2(await scope.receive_bytes(timeout=5))
+                assert frame.source_id == request.source_id
+                assert frame.coverage_start_hz < frequency < frame.coverage_end_hz
+                assert frame.pixels is not None and len(frame.pixels) == request.width
+                assert not frame.out_of_range
+
+            pushed = await _receive_sdr_status(control, state)
+            async with client.get(f"{url}/api/v1/state") as response:
+                assert response.status == 200
+                public = ServerStatePublic.model_validate_json(await response.read())
+            assert (public.main.freqHz, public.main.mode) == (frequency, mode)
+            assert public.sdr == pushed
+            assert pushed.device == spec.config.device_args
+            assert pushed.sampleRateHz == spec.config.sample_rate_hz
+            assert pushed.reasonCode == ("device_busy" if busy else None)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            assert await task == 0
+    assert not provider.is_open
 
 
 @pytest.mark.parametrize("model", ["IC-705", "IC-7300", "IC-7610"])
