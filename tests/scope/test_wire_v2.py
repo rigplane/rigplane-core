@@ -26,6 +26,11 @@ from rigplane.web.protocol import (
 )
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "scope-wire"
+NON_FRAME_DOCUMENTS = {
+    "enable-control.json",
+    "scope-off-state.json",
+    "output-off-state.json",
+}
 
 
 def frame(**changes):
@@ -180,7 +185,11 @@ def test_golden_fixtures_and_standalone_decoder():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     names = sorted(path.with_suffix(".json") for path in FIXTURES.glob("*.bin"))
-    assert {path.stem for path in FIXTURES.glob("*.json")} == {
+    assert {
+        path.stem
+        for path in FIXTURES.glob("*.json")
+        if path.name not in NON_FRAME_DOCUMENTS
+    } == {
         path.stem
         for pattern in ("*.bin", "*.frames")
         for path in FIXTURES.glob(pattern)
@@ -249,11 +258,13 @@ def test_fixture_generator_is_reproducible(tmp_path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.generate(tmp_path)
-    assert {path.name for path in tmp_path.iterdir()} == {
+    generated_names = {path.name for path in tmp_path.iterdir()}
+    assert generated_names - NON_FRAME_DOCUMENTS == {
         path.name
         for wire in FIXTURES.glob("*.bin")
         for path in (wire, wire.with_suffix(".json"))
     }
+    assert "enable-control.json" in generated_names
     for generated in tmp_path.iterdir():
         assert generated.read_bytes() == (FIXTURES / generated.name).read_bytes()
 

@@ -1529,6 +1529,11 @@ an absent field from older servers and unfamiliar strings from newer servers.
 The UI maps this code to locale strings; `sdr.lastError` is diagnostic support
 text, not a banner message.
 
+When the scope-health monitor has a verdict, `radioHealth.scopeHidden` reports
+whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`
+is `scope_off`, `output_off`, `silent`, or `null` when there is no cause.
+These additive fields may be absent from state payloads.
+
 `radioHealth.likelyCause` distinguishes these public states:
 
 | Value | Meaning |

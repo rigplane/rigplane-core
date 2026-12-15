@@ -42,6 +42,14 @@ export const scopeFixtures = {
 
 
 const goldenRoot = resolve(process.cwd(), '../tests/fixtures/scope-wire');
+export function loadScopeEnableGolden(): Record<string, Record<string, unknown>> {
+  return JSON.parse(readFileSync(resolve(goldenRoot, 'enable-control.json'), 'utf8'));
+}
+
+export function loadScopeHiddenCauseGolden(cause: 'scope_off' | 'output_off'): Record<'hidden' | 'recovered', Record<string, unknown>> {
+  return JSON.parse(readFileSync(resolve(goldenRoot, `${cause.replace('_', '-')}-state.json`), 'utf8'));
+}
+
 export const scopeWireGoldenNames = readdirSync(goldenRoot).filter(name => name.endsWith('.bin')).sort();
 type ScopeWireGolden = {
   source: ScopeFrame['source']; source_id: string; receiver: number | null;

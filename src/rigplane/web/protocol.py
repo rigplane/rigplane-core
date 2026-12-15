@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from rigplane.scope.models import (
@@ -38,6 +39,12 @@ __all__ = [
     "decode_scope_unsubscribe",
     "encode_scope_granted",
     "decode_scope_granted",
+    "ScopeEnableRequest",
+    "ScopeEnableResult",
+    "encode_scope_enable",
+    "decode_scope_enable",
+    "encode_scope_enable_result",
+    "decode_scope_enable_result",
 ]
 
 
@@ -250,6 +257,57 @@ def _parse_scope_view(value: Any) -> View | FollowView:
 
 _SUBSCRIPTION_FIELDS = {"type", "sourceId", "receiver", "view", "width", "maxFps"}
 _GRANTED_FIELDS = {"type", "sourceId", "receiver", "view", "coverage", "width", "fps"}
+
+
+@dataclass(frozen=True)
+class ScopeEnableRequest:
+    pass
+
+
+@dataclass(frozen=True)
+class ScopeEnableResult:
+    scope_on: bool
+    output_on: bool
+    enabled: bool
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not bool
+            for value in (self.scope_on, self.output_on, self.enabled)
+        ):
+            raise ValueError("scope enable result fields must be booleans")
+
+
+def encode_scope_enable(request: ScopeEnableRequest) -> str:
+    if not isinstance(request, ScopeEnableRequest):
+        raise ValueError("expected a scope enable request")
+    return encode_json({"type": "enable"})
+
+
+def decode_scope_enable(text: str) -> ScopeEnableRequest:
+    obj = decode_json(text)
+    if obj.get("type") != "enable":
+        raise ValueError("invalid scope enable request type")
+    return ScopeEnableRequest()
+
+
+def encode_scope_enable_result(result: ScopeEnableResult) -> str:
+    return encode_json(
+        {
+            "type": "enable_result",
+            "scopeOn": result.scope_on,
+            "outputOn": result.output_on,
+            "enabled": result.enabled,
+        }
+    )
+
+
+def decode_scope_enable_result(text: str) -> ScopeEnableResult:
+    obj = decode_json(text)
+    required = {"type", "scopeOn", "outputOn", "enabled"}
+    if not required.issubset(obj) or obj["type"] != "enable_result":
+        raise ValueError("invalid scope enable result fields")
+    return ScopeEnableResult(obj["scopeOn"], obj["outputOn"], obj["enabled"])
 
 
 def encode_scope_subscription(request: Subscription) -> str:

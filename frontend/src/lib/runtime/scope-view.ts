@@ -32,6 +32,40 @@ export interface ScopeGranted {
   readonly requestState?: ScopeRequestState;
 }
 
+export type ScopeEnableRequest = Readonly<{ type: 'enable' }>;
+export type ScopeEnableResult = Readonly<{
+  type: 'enable_result';
+  scopeOn: boolean;
+  outputOn: boolean;
+  enabled: boolean;
+}>;
+
+export function parseScopeEnable(message: unknown): ScopeEnableRequest | null {
+  if (message === null || typeof message !== 'object' || Array.isArray(message)) return null;
+  const value = message as Record<string, unknown>;
+  return value.type === 'enable' ? { type: 'enable' } : null;
+}
+
+export function encodeScopeEnable(request: ScopeEnableRequest): ScopeEnableRequest {
+  const document = parseScopeEnable(request);
+  if (document === null) throw new Error('Invalid scope enable request');
+  return document;
+}
+
+export function parseScopeEnableResult(message: unknown): ScopeEnableResult | null {
+  if (message === null || typeof message !== 'object' || Array.isArray(message)) return null;
+  const value = message as Record<string, unknown>;
+  if (value.type !== 'enable_result' || typeof value.scopeOn !== 'boolean'
+    || typeof value.outputOn !== 'boolean' || typeof value.enabled !== 'boolean') return null;
+  return { type: 'enable_result', scopeOn: value.scopeOn, outputOn: value.outputOn, enabled: value.enabled };
+}
+
+export function encodeScopeEnableResult(result: ScopeEnableResult): ScopeEnableResult {
+  const document = parseScopeEnableResult(result);
+  if (document === null) throw new Error('Invalid scope enable result');
+  return document;
+}
+
 export function viewCenterHz(view: View): number { return (view.startHz + view.endHz) / 2; }
 export function viewSpanHz(view: View): number { return view.endHz - view.startHz; }
 
