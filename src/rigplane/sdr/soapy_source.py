@@ -361,7 +361,7 @@ class _SoapySession:
         if self._has_dc_mode:
             self._device.setDCOffsetMode(self._rx, 0, True)
 
-    def refresh_readback(self, rate: int) -> None:
+    def refresh_facts(self, rate: int) -> None:
         bandwidth = self._read_optional("getBandwidth") or 0
         dc_mode = self._read_optional("getDCOffsetMode") if self._has_dc_mode else None
         rule = self._rule
@@ -375,6 +375,8 @@ class _SoapySession:
             if rule is not None and dc_mode is rule.dc_correction
             else None,
         )
+
+    def refresh_gains(self) -> None:
         gains = {}
         for name in self._read_optional("listGains") or ():
             value = self._read_optional("getGain", name)
@@ -717,15 +719,20 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         """Open and fully configure the device; runs on the reader thread."""
         sdr = self._sdr
         args = dict(sdr.KwargsFromString(self._config.device_args))
+        device = sdr.Device(args)
+        # SoapyRemote forwards getDriverKey() to the server's open device.
+        driver = ""
+        with suppress(AttributeError, NotImplementedError):
+            driver = device.getDriverKey()
+        identity = {"driver": driver.casefold()} if driver else args
         rule = next(
             (
                 rule
                 for rule in SOAPY_DEVICE_RULES
-                if any(match.items() <= args.items() for match in rule.matches)
+                if any(match.items() <= identity.items() for match in rule.matches)
             ),
             None,
         )
-        device = sdr.Device(args)
         session = _SoapySession(
             device,
             rx=sdr.SOAPY_SDR_RX,
@@ -739,7 +746,8 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         try:
             session.open_stream(sdr.SOAPY_SDR_CF32)
             activated_at = self._clock()
-            session.refresh_readback(rate)
+            session.refresh_facts(rate)
+            session.refresh_gains()
             ranges = device.getFrequencyRange(sdr.SOAPY_SDR_RX, 0)
             frequency_range = (
                 int(min(r.minimum() for r in ranges)),
@@ -773,12 +781,13 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         sdr = self._sdr
         saw_live_read = False
         pending_overflow = False
+        next_gain_read_at = self._clock() + IqLevelMeter.WINDOW_S
         while not self._stop.is_set():
             generation, center, rate, agc, gain = self._config_snapshot()
             if session.apply_config(generation, center, rate, agc, gain):
-                session.refresh_readback(rate)
+                session.refresh_facts(rate)
                 with self._lock:
-                    self._facts, self._gains = session.facts, session.gains
+                    self._facts = session.facts
                     self._levels = IqLevelMeter()
 
             read_size = min(self._block_size, max(1, int(rate * 0.02)))
@@ -796,26 +805,29 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
                 raise RuntimeError(f"readStream returned {ret}")
             saw_live_read = True
 
+            now = self._clock()
+            if now >= next_gain_read_at:
+                session.refresh_gains()
+                next_gain_read_at = now + IqLevelMeter.WINDOW_S
             with self._lock:
+                self._gains = session.gains
                 self._failure_reason = None
                 self._failure_detail = None
                 if (
                     self._first_sample_delay_s is None
                     and self._stream_activated_at is not None
                 ):
-                    self._first_sample_delay_s = (
-                        self._clock() - self._stream_activated_at
-                    )
+                    self._first_sample_delay_s = now - self._stream_activated_at
                     self._startup_high_water_s = max(
                         self._startup_high_water_s, self._first_sample_delay_s
                     )
 
-            self._reader_stats.read(self._clock(), ret)
+            self._reader_stats.read(now, ret)
             block = IqBlock(
                 samples=self._buffer[:ret].copy(),
                 center_freq_hz=center or 0,
                 sample_rate_hz=rate,
-                timestamp_s=self._clock(),
+                timestamp_s=now,
                 overflow=pending_overflow,
             )
             pending_overflow = False

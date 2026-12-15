@@ -175,6 +175,8 @@ class IqBlock:
 class IqLevelMeter:
     """Sample-weighted summaries of blocks received in the last second."""
 
+    WINDOW_S = 1.0
+
     def __init__(self) -> None:
         self._lock = Lock()
         self._blocks: deque[tuple[float, int, int, float]] = deque()
@@ -197,7 +199,7 @@ class IqLevelMeter:
             self._power += power
 
     def _expire(self, now: float) -> None:
-        while self._blocks and self._blocks[0][0] <= now - 1.0:
+        while self._blocks and self._blocks[0][0] <= now - self.WINDOW_S:
             _, count, clipped, power = self._blocks.popleft()
             self._count -= count
             self._clipped -= clipped

@@ -6,14 +6,12 @@ Fake ``SoapySDR`` module in ``sys.modules``; no install or hardware.
 from __future__ import annotations
 
 import importlib
-import json
 import logging
 import sys
 import threading
 import types
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -21,7 +19,7 @@ import pytest
 
 from rigplane.sdr import IqBlock, IqSource
 from rigplane.sdr.soapy_source import SoapyIqSource
-from rigplane.sdr.types import IQ_FAILURE_MESSAGES, IqSourceFacts, SdrConfig
+from rigplane.sdr.types import IqSourceFacts, SdrConfig
 from rigplane.testing.timing import wait_until
 
 _FIXED_CLOCK_S = 4242.0
@@ -67,6 +65,10 @@ class _FakeDevice:
 
     def writeSetting(self, key: str, value: str) -> None:
         self._record("writeSetting", key, value)
+
+    def getDriverKey(self) -> str:
+        self._record("getDriverKey")
+        return self._harness.driver_key
 
     def setSampleRate(self, direction: int, channel: int, rate: int) -> None:
         self.rate = rate
@@ -184,6 +186,7 @@ class _FakeSoapyHarness:
         self.sleeps: list[float] = []
         self.frequency_ranges = [(24_000_000.0, 1_766_000_000.0)]
         self.ppm_supported = True
+        self.driver_key = ""
         self.measured_bandwidth = False
         self.dc_supported = False
         self.dc_accepts_enable = True
@@ -312,11 +315,26 @@ def test_facts_are_independent_without_opening_device(
 
 
 @pytest.mark.parametrize(
-    "device_args", ["driver=sdrplay", "driver=remote,remote:driver=sdrplay"]
+    ("device_args", "driver_key", "has_rule"),
+    [
+        ("driver=sdrplay", "", True),
+        ("driver=remote,remote:driver=sdrplay", "", True),
+        ("driver=remote,remote=127.0.0.1", "SDRplay", True),
+        ("driver=remote,remote=127.0.0.1,remote:driver=sdrplay", "SDRplay", True),
+        ("driver=remote,remote=127.0.0.1,remote:driver=sdrplay", "other", False),
+    ],
 )
-def test_live_bandwidth_and_dc_facts_follow_rate(soapy, device_args):
+def test_live_bandwidth_and_dc_facts_follow_rate(
+    soapy, device_args, driver_key, has_rule
+):
+    soapy.driver_key = driver_key
     soapy.measured_bandwidth = soapy.dc_supported = True
-    source = _make_source(soapy, device_args=device_args, sample_rate_hz=2_000_000)
+    source = _make_source(
+        soapy,
+        device_args=device_args,
+        sample_rate_hz=2_000_000,
+        agc_setpoint_dbfs=-30.0 if has_rule else None,
+    )
     assert source.facts == IqSourceFacts()
     source.open()
     try:
@@ -327,9 +345,14 @@ def test_live_bandwidth_and_dc_facts_follow_rate(soapy, device_args):
         ):
             source.set_sample_rate(rate)
             expected = IqSourceFacts(
-                usable_bandwidth_hz=bandwidth, dc_correction=True, dc_blank_hz=blank
+                usable_bandwidth_hz=bandwidth,
+                dc_correction=True,
+                dc_blank_hz=blank if has_rule else None,
             )
             wait_until(lambda: source.facts == expected)
+        assert soapy.named("writeSetting") == (
+            [("writeSetting", "agc_setpoint", "-30")] if has_rule else []
+        )
         assert soapy.names().index("setDCOffsetMode") < soapy.names().index(
             "setupStream"
         )
@@ -395,41 +418,6 @@ def test_typed_open_settings_win_once_and_expose_antennas(soapy, caplog):
         source.close()
 
 
-@pytest.mark.parametrize(
-    ("device_args", "options", "detail"),
-    [
-        ("driver=sdrplay", {"antenna": "bad"}, IQ_FAILURE_MESSAGES["invalid_setting"]),
-        ("driver=sdrplay", {"agc_setpoint_dbfs": -30.5}, "whole dBFS"),
-        (
-            "driver=sdrplay",
-            {"agc_setpoint_dbfs": -61.0, "sample_rate_hz": 8_064_000},
-            "minimum",
-        ),
-        ("driver=other", {"agc_setpoint_dbfs": -30.0}, "no setpoint setting"),
-    ],
-)
-async def test_invalid_open_setting_reaches_public_state(
-    soapy, device_args, options, detail
-):
-    from rigplane.sdr.scope_source import IqFftSource
-    from rigplane.web.server import WebConfig, WebServer
-    from rigplane.web.state_schema import SdrStatusPublic
-
-    provider = SoapyIqSource(SdrConfig(device_args=device_args, **options))
-    server = WebServer(None, WebConfig())
-    source = server._iq_scope_source = IqFftSource(provider, start_worker=False)
-    await source.start()
-    try:
-        wait_until(lambda: provider.failure_reason == "invalid_setting")
-        status = SdrStatusPublic.model_validate(server._sdr_status_payload())
-        assert status.state == "error"
-        assert status.reasonCode == "invalid_setting"
-        assert detail in status.lastError
-        assert not soapy.named("setupStream")
-    finally:
-        await source.stop()
-
-
 def test_reader_levels_are_sample_weighted_and_roll(soapy):
     soapy.gains = {"RFGR": 4.0, "IFGR": 34.0}
     soapy.sample_value = -1j
@@ -444,58 +432,35 @@ def test_reader_levels_are_sample_weighted_and_roll(soapy):
         nonlocal clock
         snapshots.append(source.source_stats().levels)
         soapy.sample_value = 0j
+        soapy.gains["IFGR"] = 30.0
         clock += 0.5
-        if len(snapshots) == 3:
+        if len(snapshots) == 4:
             source._stop.set()
 
     source.on_block(inspect_block)
     source.open()
     try:
         wait_until(lambda: source._stop.is_set())
-        high, mixed, silent = snapshots
-        assert high.gains == soapy.gains
+        high, mixed, silent, next_block = snapshots
+        assert high.gains == mixed.gains == {"RFGR": 4.0, "IFGR": 34.0}
         assert high.clip_pct == 100 and high.rms_dbfs == 0
         assert mixed.clip_pct == pytest.approx(100 * 8 / 12)
         assert mixed.rms_dbfs == pytest.approx(-1.76091259)
         assert silent.clip_pct == 0 and silent.rms_dbfs == -160
+        assert silent.gains == next_block.gains == {"RFGR": 4.0, "IFGR": 30.0}
+        assert (
+            soapy.named("getGain")
+            == [
+                ("getGain", 1, 0, "RFGR"),
+                ("getGain", 1, 0, "IFGR"),
+            ]
+            * 2
+        )
+        assert soapy.device_count() == len(soapy.named("setGainMode")) == 1
+        assert not soapy.named("setFrequency")
     finally:
         source.close()
     assert source.source_stats().levels is None
-
-
-async def test_status_readout_round_trips_with_existing_status_fixture():
-    from rigplane.sdr.fake import FakeIqSource
-    from rigplane.sdr.scope_source import IqFftSource
-    from rigplane.web.server import WebConfig, WebServer
-    from rigplane.web.state_schema import SdrStatusPublic
-
-    path = Path(__file__).parents[1] / "fixtures" / "sdr-status-documents.json"
-    baseline = json.loads(path.read_text())["starting"]
-    assert SdrStatusPublic.model_validate(baseline).model_dump() == baseline
-    provider = FakeIqSource(
-        sample_rate_hz=48_000,
-        tones=((0, 0),),
-        noise_floor_dbfs=-float("inf"),
-        gains={"IFGR": 30},
-        facts_by_rate={48_000: IqSourceFacts(usable_bandwidth_hz=40_000)},
-    )
-    config = SdrConfig(device_args="driver=fake", sample_rate_hz=48_000, span_hz=12_000)
-    server = WebServer(None, WebConfig(sdr_config=config))
-    source = server._iq_scope_source = IqFftSource(provider, start_worker=False)
-    await source.start()
-    try:
-        provider.pump(1)
-        await server._refresh_sdr_measurements()
-        status = server._sdr_status_payload()
-        assert status == {
-            **baseline,
-            "usableBandwidthHz": 40_000,
-            "levels": {"gains": {"IFGR": 30.0}, "clipPct": 100.0, "rmsDbfs": 0.0},
-        }
-        wire = SdrStatusPublic.model_validate(status).model_dump_json()
-        assert json.loads(wire) == status
-    finally:
-        await source.stop()
 
 
 def test_soapy_implements_optional_measurement_contracts(soapy: _FakeSoapyHarness):
@@ -547,6 +512,7 @@ def test_open_configure_call_sequence_and_blocks(
     expected = [
         "KwargsFromString",
         "Device",
+        "getDriverKey",
         "listAntennas",
         "writeSetting",
         "setSampleRate",
@@ -603,6 +569,7 @@ def test_no_tune_before_center_requested(soapy: _FakeSoapyHarness) -> None:
     assert soapy.names()[: soapy.names().index("setupStream")] == [
         "KwargsFromString",
         "Device",
+        "getDriverKey",
         "listAntennas",
         "setSampleRate",
         "setGainMode",

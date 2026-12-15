@@ -3719,7 +3719,8 @@ describe('SDR scope source routing (MOR-3158)', () => {
       const reasons = Object.entries(catalog).filter(([key]) => key.startsWith('core.overlay.sdrReason.'));
       it.each(reasons)(`${locale} maps %s to its localized message`, (key, message) => {
         setLocale(locale);
-        selectSdrSource(sdrLeaf({ state: 'reconnecting', reasonCode: key.split('.').at(-1),
+        const reasonCode = key.split('.').at(-1);
+        selectSdrSource(sdrLeaf({ state: reasonCode === 'invalid_setting' ? 'error' : 'reconnecting', reasonCode,
           lastError: 'SUPPORT-ONLY DETAIL' }));
         const target = mountPanel();
         expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')?.textContent).toBe(message);
