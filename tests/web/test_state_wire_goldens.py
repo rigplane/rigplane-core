@@ -26,7 +26,11 @@ from typing import Any
 
 import pytest
 
-from rigplane.core.state_pipeline_contracts import FieldPath, Observation, SourceMetadata
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import discover_rigs, load_rig
 from rigplane.testing.timing import VirtualClock
@@ -184,13 +188,15 @@ async def test_profile_http_replay_publishes_reason_and_recovery(
     public_path = f"main.{field}"
     clock = VirtualClock(start=_GENERATOR._PINNED_MONOTONIC)
     clock.scope_to(monkeypatch, server_module)
-    clock.scope_to(monkeypatch, runtime_helpers)
+    monkeypatch.setattr(runtime_helpers, "time", SimpleNamespace(monotonic=clock))
     if model == "FTX-1":
         entry = _GOLDENS[model]
         for name in _GENERATOR._JITTER_ENV_VARS:
             monkeypatch.delenv(name, raising=False)
         with _GENERATOR._pinned_liveness():
-            produced = await _GENERATOR._build_mic_gain_goldens(WebConfig(radio_model=model))
+            produced = await _GENERATOR._build_mic_gain_goldens(
+                WebConfig(radio_model=model)
+            )
         for case in ("attAboveLimit", "attRecovered"):
             assert produced[case] == entry[case]
         refused, recovered = entry["attAboveLimit"], entry["attRecovered"]
@@ -206,7 +212,7 @@ receiver_count = 1
 has_lan = false
 has_wifi = false
 [capabilities]
-features = []
+features = ["scope"]
 [modes]
 list = ["USB"]
 [filters]
@@ -240,12 +246,16 @@ unavailable_reason = {{ code = "{code}", limit_hz = {limit_hz} }}
         freq = FieldPath.active("main", "freq_mode", "freq_hz")
         store = server.command_state_store
         store.apply_current(
-            Observation(path=freq, value=above_hz, source=source, timestamp_monotonic=clock.now)
+            Observation(
+                path=freq, value=above_hz, source=source, timestamp_monotonic=clock.now
+            )
         )
         refused = await _GENERATOR._capture_http_state_envelope(server)
         clock.advance(1.0)
         store.apply_current(
-            Observation(path=freq, value=below_hz, source=source, timestamp_monotonic=clock.now)
+            Observation(
+                path=freq, value=below_hz, source=source, timestamp_monotonic=clock.now
+            )
         )
         store.apply_current(
             Observation(
