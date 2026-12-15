@@ -308,7 +308,7 @@ def test_declared_serial_functions_share_one_radio_hub(condition, hri_has_com_na
         identity = replace(identity, serial_functions=())
     snapshot = adapt_windows(session)
     result = pair(snapshot, "COM3", identity)
-    if condition == "pair":
+    if condition in {"pair", "no-profile"}:
         assert isinstance(result, PairOk), result
         assert (result.rx_index, result.tx_index, result.hostapi) == (1, 5, "MME")
         assert result.codec_node == r"USB\VID_0D8C&PID_0016\C"

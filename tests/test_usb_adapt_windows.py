@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from rigplane.audio._usb_adapt_windows import adapt_windows
-from rigplane.audio._usb_pairing import PairOk, PairRefused, pair
+from rigplane.audio._usb_pairing import PairOk, pair
 from rigplane.audio._usb_snapshot import SerialPortRef
 
 
@@ -141,7 +141,7 @@ def test_audio_endpoint_com_token_creates_no_serial_reference(session):
 @pytest.mark.parametrize("name", ["", "Renamed serial device", "Printer (LPT1)"])
 @pytest.mark.parametrize("raw_inventory", [False, True])
 @pytest.mark.parametrize("placement", ["device", "interface", "nested", "unresolved"])
-def test_second_ports_class_without_com_refuses_with_candidates(
+def test_second_ports_class_without_com_still_pairs_the_single_codec(
     session, name, raw_inventory, placement
 ):
     rows = session["raw"]["windows"]["devnodes"]
@@ -177,15 +177,11 @@ def test_second_ports_class_without_com_refuses_with_candidates(
     assert [ref for ref in snapshot.serial_ports if ref.port == "COM4"] == (
         [SerialPortRef("COM4", None)] if raw_inventory else []
     )
+    # MOR-5708: serial ambiguity is a CAT question; with exactly one codec pair
+    # under the hub the audio pair is unambiguous and pairs.
     result = pair(snapshot, "COM3", None)
-    assert isinstance(result, PairRefused)
-    assert (result.reason, result.wire_reason) == ("serial_ambiguous", "usb_ambiguous")
-    assert {
-        (candidate.portaudio_index, candidate.direction)
-        for candidate in result.candidates
-        if candidate.near_radio
-    } == {(1, "capture"), (5, "render")}
-    assert all(candidate.hostapi == "MME" for candidate in result.candidates)
+    assert isinstance(result, PairOk), result
+    assert (result.rx_index, result.tx_index, result.hostapi) == (1, 5, "MME")
 
 
 def test_root_hub_hardware_id_and_serial_interface_owner(session):
