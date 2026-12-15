@@ -2863,6 +2863,124 @@ async def test_runtime_outage_keeps_one_owned_population_and_verdict() -> None:
     assert "_runtime_process_payload" not in vars(live.web)
 
 
+@pytest.mark.parametrize("leaked_fds", [0, 1])
+async def test_replay_joins_its_server_retirement_before_the_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    leaked_fds: int,
+) -> None:
+    driver = soak_driver.SoakDriver(
+        _smoke_config(duration_s=3600), "", "127.0.0.1:7002", SimpleNamespace()
+    )
+    clock = VirtualClock()
+    clock.scope_to(monkeypatch, soak_driver)
+    monkeypatch.setattr(soak_driver.asyncio, "sleep", asyncio.sleep)
+    driver._t0 = clock()
+    driver._connection_state = "connected"
+    client_closed = asyncio.Event()
+    retirement_started = asyncio.Event()
+    release_server = asyncio.Event()
+    release_unrelated = asyncio.Event()
+    socket_open = True
+    leaked = 0
+    readings: list[int] = []
+
+    def writer_for(local: int, peer: int) -> Mock:
+        writer = Mock(spec=asyncio.StreamWriter)
+        writer.get_extra_info.side_effect = lambda name: {
+            "sockname": ("127.0.0.1", local),
+            "peername": ("127.0.0.1", peer),
+        }.get(name)
+        return writer
+
+    client = writer_for(7001, 7002)
+    client.close.side_effect = client_closed.set
+
+    async def client_wait_closed() -> None:
+        assert client_closed.is_set()
+
+    client.wait_closed.side_effect = client_wait_closed
+
+    async def retire(writer: Any, unrelated: bool = False) -> None:
+        nonlocal socket_open
+        if unrelated:
+            await release_unrelated.wait()
+        else:
+            await client_closed.wait()
+            retirement_started.set()
+            await release_server.wait()
+            socket_open = False
+
+    server = asyncio.create_task(retire(writer_for(7002, 7001)))
+    unrelated = asyncio.create_task(retire(writer_for(7002, 7003), True))
+    adapter = soak_driver._RuntimeTaskAdapter(
+        SimpleNamespace(rigctld=SimpleNamespace(_client_tasks={server, unrelated})),
+        None,
+    )
+    driver._runtime_task_adapter = adapter
+
+    async def open_connection(*args: Any) -> tuple[None, Mock]:
+        return None, client
+
+    async def command(
+        writer: Any, reader: Any, cmd: str, extra_lines: int = 0
+    ) -> list[str]:
+        return {"f": ["14074000"], "m": ["USB", "0"], "t": ["0"]}.get(cmd, ["RPRT 0"])
+
+    async def sample(elapsed: float) -> soak_driver.ProcessSample:
+        fds = 20 + int(socket_open) + leaked
+        readings.append(fds)
+        return soak_driver.ProcessSample(elapsed, 1024, fds, 35, "connected")
+
+    monkeypatch.setattr(soak_driver.asyncio, "open_connection", open_connection)
+    monkeypatch.setattr(driver, "_rigctld_cmd", command)
+
+    # This fixture has no web stack; the real adapter still selects the
+    # replay's server task by the writer's endpoint pair.
+    async def no_web_work() -> None:
+        pass
+
+    monkeypatch.setattr(adapter, "wait_for_transient_work", no_web_work)
+    driver._sampler = SimpleNamespace(sample=sample)
+    replay = asyncio.create_task(
+        driver._run_periodic("rigctld", 3600, driver._rigctld_replay_once)
+    )
+    probe = None
+    try:
+        await await_until(
+            retirement_started.is_set, description="the server holding its socket open"
+        )
+        probe = asyncio.create_task(driver._stability_probe())
+        await await_until(
+            lambda: probe.done() or driver._transient_paused,
+            description="the probe pausing admission or finishing",
+        )
+        assert not readings, f"sampled before server retirement: {readings}"
+        assert driver._transient_paused
+        assert not probe.done()
+        release_server.set()
+        async with asyncio.timeout(5.0):
+            pre = await probe
+        assert pre.fds == 20
+        assert server.done()
+        assert not unrelated.done()
+        leaked = leaked_fds
+        post = await driver._stability_probe("post")
+        criterion = _stability_criteria_for(
+            pre.fds, post.fds, pre.asyncio_tasks, post.asyncio_tasks
+        )["fdsStability"]
+        details = f"pre.fds={pre.fds}, post.fds={post.fds}, criterion={criterion}"
+        assert criterion["status"] == ("FAIL" if leaked_fds else "PASS"), details
+        assert criterion["checks"][0]["delta"] == leaked_fds, details
+    finally:
+        release_server.set()
+        release_unrelated.set()
+        tasks = [replay, server, unrelated, *([probe] if probe else [])]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        adapter.close()
+
+
 @pytest.mark.parametrize("leaked_fds", [0, 2])
 async def test_stability_probe_drains_replay_without_hiding_socket_leaks(
     monkeypatch: pytest.MonkeyPatch, leaked_fds: int
@@ -2956,8 +3074,9 @@ async def test_stability_probe_drains_replay_without_hiding_socket_leaks(
             criterion = _stability_criteria_for(
                 pre.fds, post.fds, pre.asyncio_tasks, post.asyncio_tasks
             )["fdsStability"]
-            assert criterion["status"] == ("FAIL" if leaked_fds else "PASS")
-            assert criterion["checks"][0]["delta"] == leaked_fds
+            details = f"pre.fds={pre.fds}, post.fds={post.fds}, criterion={criterion}"
+            assert criterion["status"] == ("FAIL" if leaked_fds else "PASS"), details
+            assert criterion["checks"][0]["delta"] == leaked_fds, details
     finally:
         release.set()
         for task in tasks:
