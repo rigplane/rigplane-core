@@ -1,4 +1,3 @@
-import asyncio
 import runpy
 from dataclasses import replace
 from pathlib import Path
@@ -35,6 +34,7 @@ REFERENCE_DECODE = runpy.run_path(
 
 
 @pytest.mark.parametrize("kind", ["iq_fft", "upper", "lower", "both"])
+@pytest.mark.timeout(10)
 async def test_real_fft_source_levels_reach_only_ext_subscriptions(
     kind, virtual_clock, monkeypatch
 ):
@@ -72,8 +72,8 @@ async def test_real_fft_source_levels_reach_only_ext_subscriptions(
             samples = np.sin(2 * np.pi * 1500 * np.arange(4096) / 48000)
             assert tap.callback is not None
             tap.callback((samples * 16000).astype("<i2").tobytes())
-        old_wire = await asyncio.wait_for(legacy.receive(), timeout=1)
-        new_wire = await asyncio.wait_for(extended.receive(), timeout=1)
+        old_wire = await legacy.receive()
+        new_wire = await extended.receive()
         old_frame = REFERENCE_DECODE(old_wire)
         new_frame = REFERENCE_DECODE(new_wire)
         assert len(native) == 1
@@ -97,7 +97,8 @@ async def test_real_fft_source_levels_reach_only_ext_subscriptions(
         await legacy.close()
 
 
-async def test_real_radio_source_keeps_relative_wire_bytes_with_ext():
+@pytest.mark.timeout(10)
+async def test_real_radio_source_keeps_relative_wire_bytes_with_ext(virtual_clock):
     source = RadioScopeSource(resolve_radio_profile(model="ic7300"), Writer())
     native = []
     source.on_frame(native.append)
@@ -111,8 +112,8 @@ async def test_real_radio_source_keeps_relative_wire_bytes_with_ext():
         source.feed_frame(
             ScopeFrame(0, 0, 14_090_000, 14_110_000, bytes(range(160)), False)
         )
-        old_wire = await asyncio.wait_for(legacy.receive(), timeout=1)
-        new_wire = await asyncio.wait_for(extended.receive(), timeout=1)
+        old_wire = await legacy.receive()
+        new_wire = await extended.receive()
         assert len(native) == 1 and native[0].level_max is None
         assert old_wire == new_wire
         assert "levels" not in REFERENCE_DECODE(new_wire)
@@ -149,7 +150,8 @@ class Source:
 
 
 @pytest.mark.asyncio
-async def test_levels_are_negotiated_per_subscription():
+@pytest.mark.timeout(10)
+async def test_levels_are_negotiated_per_subscription(virtual_clock):
     hub = ScopeHub(encoder=encode_scope_frame_v2)
     source = Source()
     hub.register("audio_fft", source)
