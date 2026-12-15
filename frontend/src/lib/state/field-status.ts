@@ -1,5 +1,30 @@
-import type { FieldAvailability, FieldStatus, ServerState } from '$lib/types/state';
+import type { FieldAvailability, FieldStatus, ServerState, UnavailableReasonPublic } from '$lib/types/state';
 import { t } from '$lib/i18n';
+
+/** MOR-5710: render a profile-declared unavailable reason ("Not available
+ *  above 60 MHz") from DATA — same reason-code-on-the-wire pattern as
+ *  `messageFromReasonCode`'s toast contract, resolved under
+ *  `core.disabledReason.*`. A malformed code or an unknown catalog key must
+ *  never tunnel raw text into the UI: both fall through to the plain
+ *  `message` channel. */
+const REASON_CODE_PATTERN = /^[a-zA-Z][a-zA-Z0-9]*$/;
+
+/** Hz on the wire, the operator's unit in the text: 60000000 -> "60 MHz",
+ *  7300000 -> "7.3 MHz", 600 -> "600 Hz". */
+function reasonLimitText(limitHz: number | null | undefined): string {
+  if (typeof limitHz !== 'number' || !Number.isFinite(limitHz) || limitHz <= 0) return '';
+  if (limitHz >= 1_000_000 && limitHz % 1_000 === 0) return `${limitHz / 1_000_000} MHz`;
+  if (limitHz % 1_000 === 0) return `${limitHz / 1_000} kHz`;
+  return `${limitHz} Hz`;
+}
+
+function unavailableReasonText(reason: UnavailableReasonPublic): string | undefined {
+  if (!REASON_CODE_PATTERN.test(reason.code)) return undefined;
+  const key = `core.disabledReason.${reason.code}`;
+  const rendered = t(key, { limit: reasonLimitText(reason.limitHz) });
+  return rendered === `[missing:${key}]` || rendered === key ? undefined : rendered;
+}
+
 
 export function getFieldStatus(
   state: ServerState | null,
@@ -81,6 +106,10 @@ export function getFieldAvailabilityMessage(
 ): FieldStatus['message'] {
   const { availability, status } = resolveFieldAvailability(state, publicPath);
   if (availability === 'available') return undefined;
+  if (status?.unavailableReason) {
+    const reason = unavailableReasonText(status.unavailableReason);
+    if (reason !== undefined) return reason;
+  }
   if (status?.unavailableMode) {
     return t('core.disabledReason.unavailableMode', { mode: status.unavailableMode });
   }

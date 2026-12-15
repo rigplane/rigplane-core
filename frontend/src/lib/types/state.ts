@@ -475,6 +475,8 @@ export interface AudioCandidateSummaryPublic {
  * ``source`` and ``quality``. A declared read failure adds a
  * ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
  * that contradicts a profile availability condition.
+ * ``unavailableReason`` carries the profile's own wording for an
+ * ``available_when`` gap (MOR-5710).
  *
  * ``available`` and ``stale`` come from an observed entry's freshness
  * (``runtime_helpers._freshness_availability``). ``missing``,
@@ -494,12 +496,28 @@ export interface FieldStatusPublic {
   availability: "missing" | "available" | "stale" | "unavailable" | "undeclared";
   message?: string | null;
   unavailableMode?: string | null;
+  unavailableReason?: UnavailableReasonPublic | null;
   lastObservedMonotonic?: number | null;
   maxAge?: number | null;
   source?: {
     [k: string]: unknown;
   } | null;
   quality?: string[];
+}
+/**
+ * Profile-declared reason an ``available_when`` condition excludes the
+ * field (MOR-5710).
+ *
+ * ``code`` is a catalog token the frontend resolves under
+ * ``core.disabledReason.*``; ``limitHz`` is its optional numeric parameter
+ * (e.g. the 60000000 of an FTX-1 ATT ceiling, rendered "60 MHz"). Served
+ * only while the profile's clauses read false and the failing ones are the
+ * numeric-bound clauses the reason vocabulary describes
+ * (``acquisition_scheduler.resolve_available_when``).
+ */
+export interface UnavailableReasonPublic {
+  code: string;
+  limitHz: number | null;
 }
 /**
  * WS ``state_update`` delta/full envelope (``_delta_encoder.py``).

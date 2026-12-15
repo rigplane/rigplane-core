@@ -29,6 +29,7 @@ from rigplane.core.state_acquisition_policy import (
     FieldCapability,
     MeterCoalescingPolicy,
     RadioAcquisitionProfile,
+    UnavailableReason,
     acquisition_policy_for_class,
     fit_to_budget,
 )
@@ -2110,6 +2111,143 @@ def test_available_when_round_trips_through_to_dict() -> None:
     ]
     assert AcquisitionPolicy.from_dict(payload) == policy
     assert AcquisitionPolicy(cadence_seconds=1.0).available_when == ()
+
+
+def _unavailable_reason_toml(reason: str, *, with_clauses: bool = True) -> str:
+    clauses = (
+        "available_when = "
+        '[{ field = "receiver.main.active.freq_mode.freq_hz", max = 60000000 }]'
+        if with_clauses
+        else ""
+    )
+    return _minimal_state_acquisition_toml(
+        f"""
+        [state_acquisition]
+        provider = "icom_civ"
+        default_cadence_seconds = 2.0
+        default_freshness_ttl_seconds = 8.0
+
+        [state_acquisition.capabilities]
+        polling_only = ["global.meters.power"]
+
+        [state_acquisition.field_policies."global.meters.power"]
+        {clauses}
+        unavailable_reason = {reason}
+        """
+    )
+
+
+def test_loader_parses_unavailable_reason(tmp_path: Path) -> None:
+    """MOR-5710: the profile's own wording for an `available_when` gap."""
+
+    toml = _unavailable_reason_toml('{ code = "aboveFrequency", limit_hz = 60000000 }')
+
+    acquisition = load_rig(_write_toml(tmp_path, toml)).to_profile().state_acquisition
+    assert acquisition is not None
+    policy = acquisition.policy_for(FieldPath.global_("meters", "power"))
+    assert policy.unavailable_reason == UnavailableReason(
+        code="aboveFrequency", limit_hz=60000000
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ('"aboveFrequency"', "must be a table"),
+        ('{ code = "aboveFrequency", nope = 1 }', "unknown key"),
+        ("{ limit_hz = 60000000 }", "code"),
+        ('{ code = "no catalog key" }', "code"),
+        ('{ code = "1aboveFrequency" }', "code"),
+        ('{ code = "aboveFrequency", limit_hz = "60000000" }', "limit_hz"),
+        ('{ code = "aboveFrequency", limit_hz = 0 }', "limit_hz"),
+    ],
+)
+def test_loader_rejects_malformed_unavailable_reason(
+    tmp_path: Path, value: str, message: str
+) -> None:
+    with pytest.raises(RigLoadError) as excinfo:
+        load_rig(_write_toml(tmp_path, _unavailable_reason_toml(value)))
+
+    text = str(excinfo.value)
+    assert message in text
+    assert "field_policies.global.meters.power" in text
+
+
+def test_loader_rejects_unavailable_reason_without_available_when(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(RigLoadError) as excinfo:
+        load_rig(
+            _write_toml(
+                tmp_path,
+                _unavailable_reason_toml(
+                    '{ code = "aboveFrequency", limit_hz = 60000000 }',
+                    with_clauses=False,
+                ),
+            )
+        )
+
+    assert "requires available_when" in str(excinfo.value)
+
+
+def test_unavailable_reason_round_trips_through_to_dict() -> None:
+    policy = AcquisitionPolicy(
+        cadence_seconds=1.0,
+        freshness_ttl_seconds=2.0,
+        available_when=(
+            AvailabilityClause(
+                field=FieldPath.active("main", "freq_mode", "freq_hz"),
+                operator="max",
+                value=60000000.0,
+            ),
+        ),
+        unavailable_reason=UnavailableReason(code="aboveFrequency", limit_hz=60000000),
+    )
+
+    payload = json.loads(json.dumps(policy.to_dict()))
+    assert payload["unavailableReason"] == {
+        "code": "aboveFrequency",
+        "limitHz": 60000000,
+    }
+    assert AcquisitionPolicy.from_dict(payload) == policy
+    assert AcquisitionPolicy(cadence_seconds=1.0).unavailable_reason is None
+
+
+def test_acquisition_policy_preserves_positional_rx_only_argument() -> None:
+    policy = AcquisitionPolicy(
+        5.0, 15.0, "poll", AdaptiveDecayPolicy(), "pause_polling", None, False, (), True
+    )
+
+    assert policy.rx_only is True
+    assert policy.unavailable_reason is None
+    assert AcquisitionPolicy.from_dict(policy.to_dict()) == policy
+
+
+def test_ftx1_att_declares_its_unavailable_reason() -> None:
+    """MOR-5710: the FTX-1 profile's ATT policy carries the reason as DATA —
+    no FTX-1 branch anywhere in the mechanism."""
+
+    acquisition = get_radio_profile("FTX-1").state_acquisition
+    assert acquisition is not None
+    att = FieldPath.receiver("main", "operator_controls", "att")
+    assert acquisition.policy_for(att).unavailable_reason == UnavailableReason(
+        code="aboveFrequency", limit_hz=60000000
+    )
+
+
+def test_no_other_shipped_profile_declares_an_unavailable_reason() -> None:
+    """Every other radio profile is untouched by the new optional data."""
+
+    declared: set[tuple[str, str]] = set()
+    for model, rig in discover_rigs(RIGS_DIR).items():
+        acquisition = rig.to_profile().state_acquisition
+        if acquisition is None:
+            continue
+        for path, policy in acquisition.field_policies.items():
+            if policy.unavailable_reason is not None:
+                declared.add((model, str(path)))
+
+    assert declared == {("FTX-1", "receiver.main.operator_controls.att")}
 
 
 def test_ftx1_declares_when_manual_notch_and_attenuator_exist() -> None:

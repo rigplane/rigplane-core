@@ -91,6 +91,7 @@ from ..core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from ..core.radio_transport import control_transport_of
+from ..core.state_acquisition_policy import UnavailableReason
 from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
@@ -295,6 +296,7 @@ class _PublicStatePayloadFromSnapshotFn(Protocol):
         declared: Collection[FieldPath] | None = None,
         read_refusals: Mapping[FieldPath, str] | None = None,
         mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
+        unavailable_reasons: Mapping[FieldPath, UnavailableReason] | None = None,
         updated_at: str | None = None,
         scope_clients: int = 0,
         control_clients: int = 0,
@@ -2693,9 +2695,13 @@ class WebServer:
         availability: Mapping[FieldPath, bool | None] | None = None
         declared: Collection[FieldPath] | None = None
         mode_blocked_fields: dict[FieldPath, str | None] = {}
+        unavailable_reasons: dict[FieldPath, UnavailableReason] = {}
         if acquisition is not None:
             availability, declared = snapshot_field_status_inputs(
-                acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
+                acquisition,
+                snapshot,
+                mode_blocked_fields=mode_blocked_fields,
+                unavailable_reasons=unavailable_reasons,
             )
         payload = _build_public_state_payload_from_snapshot_impl(
             snapshot,
@@ -2705,6 +2711,7 @@ class WebServer:
             declared=declared,
             read_refusals=self._declared_read_refusals(),
             mode_blocked_fields=mode_blocked_fields,
+            unavailable_reasons=unavailable_reasons,
             updated_at=updated_at,
             scope_clients=len(self._scope_handlers),
             control_clients=len(self._control_event_queues),
