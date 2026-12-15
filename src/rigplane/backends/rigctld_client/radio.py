@@ -46,6 +46,7 @@ from ...runtime.managed_tx_composition import release_managed_tx_before_retireme
 if TYPE_CHECKING:
     from ..._poller_types import CommandQueue, CommandQueueEntry
     from ...core.command_service import CommandService
+    from ...core.state_acquisition_policy import RadioAcquisitionProfile
     from .observations import RigctldClientObservationAdapter
 
 logger = logging.getLogger(__name__)
@@ -577,16 +578,40 @@ async def _read_drained_slow_control_readbacks(
     from ..._poller_types import SetAttenuator, SetNB, SetNR, SetPreamp
 
     commands = tuple(entry.command for entry in entries)
-    observations: list[Observation] = []
+    reads = []
     if any(isinstance(command, SetPreamp) for command in commands):
-        observations.append(await adapter.read_preamp())
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_controls", "preamp"),
+                "l PREAMP",
+                adapter.read_preamp,
+            )
+        )
     if any(isinstance(command, SetAttenuator) for command in commands):
-        observations.append(await adapter.read_attenuator())
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_controls", "att"),
+                "l ATT",
+                adapter.read_attenuator,
+            )
+        )
     if any(isinstance(command, SetNB) for command in commands):
-        observations.append(await adapter.read_nb())
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_toggles", "nb"),
+                "u NB",
+                adapter.read_nb,
+            )
+        )
     if any(isinstance(command, SetNR) for command in commands):
-        observations.append(await adapter.read_nr())
-    return tuple(observations)
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_toggles", "nr"),
+                "u NR",
+                adapter.read_nr,
+            )
+        )
+    return await adapter._optional_controls(tuple(reads))  # noqa: SLF001
 
 
 def _readback_correlation_for_entry(
@@ -894,6 +919,14 @@ class RigctldClientRadio:
     #: field — evidence comes through the daemon, so daemon reachability is
     #: never shown as radio liveness.
     liveness_source = "daemon"
+
+    def provider_acquisition_profile(self) -> RadioAcquisitionProfile:
+        """Describe the reads this provider can actually perform."""
+        from .observations import build_external_rigctld_acquisition_profile
+
+        return build_external_rigctld_acquisition_profile(
+            vfo_supported=self._vfo_supported
+        )
 
     @property
     def last_valid_frame_monotonic(self) -> float | None:
