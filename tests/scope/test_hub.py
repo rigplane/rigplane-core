@@ -35,25 +35,34 @@ async def test_restart_retains_real_iq_clients_and_discards_old_generation(
     source = IqFftSource(
         first, native_width=64, start_worker=False, device_id="device-a"
     )
+    rendered = []
+    source.on_render(rendered.append)
     hub = ScopeHub(encoder=encode_scope_frame_v2)
     hub.register("iq", source)
     wire = await hub.subscribe(
         Subscription("iq", None, View(9_976_000, 10_024_000), 64, 20)
     )
     native = await hub.subscribe(ScopeTarget("iq", None))
-    pending = []
     try:
         first.pump(1)
         source.producer.process_pending()
+        await virtual_clock.elapse(0)
         before = await native.receive()
-        assert decode_scope_frame_v2(await wire.receive()).seq == before.marker == 1
+        assert before.marker == 1
+        assert decode_scope_frame_v2(await wire.receive()).seq == 2
+        assert wire._has_rendered
         assert before.frame.device_id == "device-a"
         assert hub.health("iq").first_pixels_seq == before.marker == 1
         await virtual_clock.elapse(0.01)
         first.pump(1)
         source.producer.process_pending()
-        stale_callback = source._callbacks[0]
-        second = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+        await virtual_clock.elapse(0)
+        assert wire._pending is not None and native._pending is not None
+        stale_native = source._callbacks[0]
+        stale_render = source._render_callbacks[-1]
+        second = FakeIqSource(
+            center_freq_hz=10_000_000, sample_rate_hz=48000, tones=[(6000, -6)]
+        )
         replacement = IqFftSource(
             second, native_width=64, start_worker=False, device_id="device-b"
         )
@@ -61,27 +70,30 @@ async def test_restart_retains_real_iq_clients_and_discards_old_generation(
         assert not first.is_open and second.is_open
         assert hub.health("iq").first_pixels_seq is None
         assert hub.health("iq").last_frame_at is None
-        pending = [
-            asyncio.create_task(wire.receive()),
-            asyncio.create_task(native.receive()),
-        ]
-        stale_callback(before.frame)
+        assert not wire._has_rendered
+        stale_native(before.frame)
+        stale_render(rendered[-1])
         await virtual_clock.elapse(0.1)
-        assert not any(task.done() for task in pending)
+        assert not wire._ready.is_set() and not native._ready.is_set()
         assert hub.health("iq").last_frame_at is None
         second.pump(1)
         source.producer.process_pending()
-        after = await pending[1]
-        decoded = decode_scope_frame_v2(await pending[0])
-        assert after.marker == decoded.seq == 3
+        await virtual_clock.elapse(0)
+        after = await native.receive()
+        decoded = decode_scope_frame_v2(await wire.receive())
+        # Every tick emits one canonical line followed by one rendered line.
+        # The two old ticks consumed 1–4. Stale callbacks consume no sequence.
+        assert after.marker == 5
+        assert decoded.seq == 6 and wire._has_rendered
+        assert decoded.pixels == rendered[-1].frame.pixels
+        assert rendered[-1].frame.device_id == "device-b"
         assert after.frame.device_id == "device-b"
-        assert hub.health("iq").first_pixels_seq == 3
+        assert hub.health("iq").first_pixels_seq == 5
         await native.close()
         assert second.is_open
     finally:
         await wire.close()
         await native.close()
-        await asyncio.gather(*pending, return_exceptions=True)
     assert not source.active and not second.is_open
 
 

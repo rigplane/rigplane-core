@@ -43,11 +43,14 @@ async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
     provider = FakeIqSource(
         center_freq_hz=14_100_000,
         sample_rate_hz=48_000,
+        block_size=2048,
         tones=[(1500, -6)],
     )
     source = IqFftSource(provider, start_worker=False)
     native = []
+    rendered = []
     source.on_frame(native.append)
+    source.on_render(rendered.append)
     server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
     server.scope_hub.register("iq_fft", source)
 
@@ -93,11 +96,14 @@ async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
                     assert message.type is aiohttp.WSMsgType.TEXT, message
                     assert message.json()["type"] == "granted", message.data
 
-                for seq in (1, 2):
+                # The 1024-bin render fills on the first block. The 4096-bin
+                # canonical FFT fills on the second and takes sequence 2.
+                for tick, seq in enumerate((1, 3), start=1):
                     await virtual_clock.elapse(0.1)
                     provider.pump(1)
                     source.producer.process_pending()
-                    assert len(native) == seq
+                    assert len(rendered) == tick
+                    assert len(native) == tick - 1
                     old_message = await receive(legacy)
                     new_message = await receive(extended)
                     assert old_message.type is aiohttp.WSMsgType.BINARY, old_message
@@ -109,17 +115,20 @@ async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
                     assert old_wire[2] == 0x02
                     assert new_wire[2] == 0x0A
                     assert "levels" not in old_frame
-                    assert native[-1].level_max == 160
+                    line = rendered[-1].frame
+                    assert line.level_max == 160
                     assert new_frame["levels"] == {
                         "level_max": 160,
-                        "db_floor": pytest.approx(native[-1].db_floor),
-                        "db_per_step": pytest.approx(native[-1].db_per_pixel),
+                        "db_floor": pytest.approx(line.db_floor),
+                        "db_per_step": pytest.approx(line.db_per_pixel),
                     }
                     assert new_frame["seq"] == seq
                     assert new_frame["source"] == new_frame["source_id"] == "iq_fft"
                     assert new_frame["width"] == 64
                     assert new_frame["pixels"] is not None
                     assert len(new_frame["pixels"]) == 64
+                    assert line.pixels is not None
+                    assert new_frame["pixels"] == list(line.pixels)
                     assert any(new_frame["pixels"])
                     assert old_frame == {
                         key: value

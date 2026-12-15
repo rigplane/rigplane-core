@@ -242,7 +242,7 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
             super().open()
 
     provider = Provider(
-        center_freq_hz=0, sample_rate_hz=48000, block_size=4096, tones=[(6000, -6)]
+        center_freq_hz=0, sample_rate_hz=48000, block_size=4096, tones=[(6000, -93)]
     )
     source = controlled_source(provider, virtual_clock, invert=invert)
     frames = []
@@ -257,6 +257,7 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
         provider.pump(1)
         source.producer.process_pending()
         assert frames[-1].coverage == Coverage(22_064_000, 22_112_000)
+        assert frames[-1].native_width == len(frames[-1].pixels) == 4096
         assert frames[-1].db_floor < 0
         assert frames[-1].db_per_pixel is not None and frames[-1].db_per_pixel > 0
         assert (
@@ -423,11 +424,12 @@ async def test_composition_start_failure_closes_owned_worker(failure):
 
 
 async def test_real_iq_provider_full_coverage_peak_and_restart():
+    # Keep the aligned tone below the mapper ceiling for an unambiguous peak.
     provider = FakeIqSource(
         center_freq_hz=10_000_000,
         sample_rate_hz=48000,
         block_size=4096,
-        tones=[(6000, -6)],
+        tones=[(6000, -93)],
         seed=21,
     )
     source = IqFftSource(provider, fft_size=4096, native_width=512, start_worker=False)
@@ -444,6 +446,7 @@ async def test_real_iq_provider_full_coverage_peak_and_restart():
         frame = frames[-1]
         assert frame.receiver is None
         assert frame.coverage == Coverage(9_976_000, 10_024_000)
+        assert frame.native_width == len(frame.pixels) == 4096
         assert abs(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)) - 2560) <= 1
         await source.stop()
         assert not provider.is_open
@@ -567,6 +570,7 @@ async def test_replaced_producer_cannot_relabel_its_delayed_frame():
 
 @pytest.mark.parametrize("narrow_first", [False, True])
 @pytest.mark.parametrize("close_narrow", [False, True])
+@pytest.mark.timeout(10)
 async def test_shared_iq_keeps_full_capture_for_both_views(
     narrow_first, close_narrow, virtual_clock
 ):
