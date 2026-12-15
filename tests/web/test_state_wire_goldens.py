@@ -26,12 +26,14 @@ from typing import Any
 
 import pytest
 
+from rigplane.core.state_pipeline_contracts import FieldPath, Observation, SourceMetadata
 from rigplane.profiles import get_radio_profile
-from rigplane.profiles.rig_loader import discover_rigs
+from rigplane.profiles.rig_loader import discover_rigs, load_rig
 from rigplane.testing.timing import VirtualClock
-from rigplane.web import runtime_helpers
+from rigplane.web import runtime_helpers, server as server_module
 from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.runtime_helpers import declared_field_paths
+from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import StateUpdateEnvelope
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -144,36 +146,139 @@ def test_ftx1_mic_gain_replay_publishes_refusal_and_recovery() -> None:
     assert "message" not in after["fieldStatus"]["micGain"]
 
 
-def test_ftx1_att_http_replay_publishes_reason_and_recovery() -> None:
-    entry = _GOLDENS["FTX-1"]
-    # This runs the fake CAT radio and real WebServer._serve_state handler;
-    # neither expected status nor reason is supplied to the producer.
-    produced = _GENERATOR._build_goldens()["FTX-1"]
-    for case in ("attAboveLimit", "attRecovered"):
-        assert produced[case] == entry[case]
-        assert StateUpdateEnvelope.model_validate(entry[case]).type == "full"
-        assert (
-            entry[case]["providerGeneration"]
-            == entry["micGainCapabilities"]["providerGeneration"]
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "field", "code", "limit_hz", "above_hz", "below_hz"),
+    [
+        pytest.param(
+            "FTX-1",
+            "att",
+            "aboveFrequency",
+            60_000_000,
+            432_000_000,
+            14_074_000,
+            id="ftx1-att",
+        ),
+        pytest.param(
+            "POLICY-SEAM-TEST",
+            "preamp",
+            "preampBandLimit",
+            30_000_000,
+            50_000_000,
+            7_100_000,
+            id="policy-seam-test-preamp",
+        ),
+    ],
+)
+async def test_profile_http_replay_publishes_reason_and_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    field: str,
+    code: str,
+    limit_hz: int,
+    above_hz: int,
+    below_hz: int,
+) -> None:
+    store_path = f"receiver.main.operator_controls.{field}"
+    public_path = f"main.{field}"
+    clock = VirtualClock(start=_GENERATOR._PINNED_MONOTONIC)
+    clock.scope_to(monkeypatch, server_module)
+    clock.scope_to(monkeypatch, runtime_helpers)
+    if model == "FTX-1":
+        entry = _GOLDENS[model]
+        for name in _GENERATOR._JITTER_ENV_VARS:
+            monkeypatch.delenv(name, raising=False)
+        with _GENERATOR._pinned_liveness():
+            produced = await _GENERATOR._build_mic_gain_goldens(WebConfig(radio_model=model))
+        for case in ("attAboveLimit", "attRecovered"):
+            assert produced[case] == entry[case]
+        refused, recovered = entry["attAboveLimit"], entry["attRecovered"]
+        generation = entry["micGainCapabilities"]["providerGeneration"]
+    else:
+        path = tmp_path / "policy-seam-test.toml"
+        path.write_text(
+            f"""\
+[radio]
+id = "policy_seam_test"
+model = "{model}"
+receiver_count = 1
+has_lan = false
+has_wifi = false
+[capabilities]
+features = []
+[modes]
+list = ["USB"]
+[filters]
+list = ["FIL1"]
+[vfo]
+scheme = "ab"
+[state_acquisition]
+provider = "icom_civ"
+default_cadence_seconds = 1.0
+default_freshness_ttl_seconds = 2.0
+[state_acquisition.capabilities]
+polling_only = ["{store_path}"]
+[state_acquisition.field_policies."{store_path}"]
+available_when = [{{ field = "receiver.main.active.freq_mode.freq_hz", max = {limit_hz} }}]
+unavailable_reason = {{ code = "{code}", limit_hz = {limit_hz} }}
+""",
+            encoding="utf-8",
         )
-        assert entry[case]["data"]["active"] == "MAIN"
-        assert entry[case]["data"]["connection"]["rigConnected"] is True
+        profile = load_rig(path).to_profile()
+        radio = SimpleNamespace(
+            model=profile.model,
+            profile=profile,
+            capabilities=set(profile.capabilities),
+            connected=True,
+            control_connected=True,
+            radio_ready=True,
+            managed_tx=None,
+        )
+        server = WebServer(radio)
+        source = SourceMetadata(source="poll_response", provider="icom_civ")
+        freq = FieldPath.active("main", "freq_mode", "freq_hz")
+        store = server.command_state_store
+        store.apply_current(
+            Observation(path=freq, value=above_hz, source=source, timestamp_monotonic=clock.now)
+        )
+        refused = await _GENERATOR._capture_http_state_envelope(server)
+        clock.advance(1.0)
+        store.apply_current(
+            Observation(path=freq, value=below_hz, source=source, timestamp_monotonic=clock.now)
+        )
+        store.apply_current(
+            Observation(
+                path=FieldPath.receiver("main", "operator_controls", field),
+                value=0,
+                source=source,
+                timestamp_monotonic=clock.now,
+            )
+        )
+        recovered = await _GENERATOR._capture_http_state_envelope(server)
+        generation = refused["providerGeneration"]
 
-    before, after = entry["attAboveLimit"]["data"], entry["attRecovered"]["data"]
-    assert before["main"]["freqHz"] == 432_000_000
-    assert before["main"]["att"] is None
-    assert before["fieldStatus"]["main.att"] == {
+    for envelope in (refused, recovered):
+        assert StateUpdateEnvelope.model_validate(envelope).type == "full"
+        assert envelope["providerGeneration"] == generation
+        assert envelope["data"]["active"] == "MAIN"
+        assert envelope["data"]["connection"]["rigConnected"] is True
+
+    before, after = refused["data"], recovered["data"]
+    assert before["main"]["freqHz"] == above_hz
+    assert before["main"][field] is None
+    assert before["fieldStatus"][public_path] == {
         "availability": "unavailable",
         "freshness": "unknown",
         "observed": False,
-        "storePath": "receiver.main.operator_controls.att",
-        "unavailableReason": {"code": "aboveFrequency", "limitHz": 60_000_000},
+        "storePath": store_path,
+        "unavailableReason": {"code": code, "limitHz": limit_hz},
     }
     assert after["stateRevision"] > before["stateRevision"]
-    assert after["main"]["freqHz"] == 14_074_000
-    assert after["main"]["att"] == 0
-    assert after["fieldStatus"]["main.att"]["availability"] == "available"
-    assert "unavailableReason" not in after["fieldStatus"]["main.att"]
+    assert after["main"]["freqHz"] == below_hz
+    assert after["main"][field] == 0
+    assert after["fieldStatus"][public_path]["availability"] == "available"
+    assert "unavailableReason" not in after["fieldStatus"][public_path]
 
 
 def test_generator_check_reports_no_drift() -> None:
