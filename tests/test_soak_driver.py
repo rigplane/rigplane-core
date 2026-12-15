@@ -471,7 +471,20 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
 
     # 20 s cannot fit the RSS slope (below), so the other three criteria
     # pass and the run still does not certify.
-    assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
+    # MOR-5212: one FAIL in a loaded full run named no criterion; print them so the next
+    # one is diagnosable.
+    assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE, json.dumps(
+        {
+            "error": report["error"],
+            "criteria": {
+                name: {
+                    key: value for key, value in criterion.items() if key != "samples"
+                }
+                for name, criterion in report["criteria"].items()
+            },
+        },
+        default=str,
+    )
     assert report["error"] is None
     assert report["criteria"]["recovery"]["status"] == "PASS"
     # The verdict follows from the report's own criteria and error.
