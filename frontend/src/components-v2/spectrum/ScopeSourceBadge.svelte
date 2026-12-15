@@ -4,8 +4,7 @@
   (audio FFT) or SDR (SoapySDR IQ panadapter). Pure props, zero runtime
   imports: the spectrum region passes `scopeSource` and, for the SDR
   source, the public `sdr` state leaf so the badge can colour itself by
-  the SDR lifecycle (streaming / reconnecting / error) and carry
-  `lastError` in its tooltip.
+  the SDR lifecycle (streaming / reconnecting / error).
 
   Zero focusable elements, by construction — a source readout has no
   action (the mounting canon of `semantic/ScopeDisplaySurface.svelte`,
@@ -49,8 +48,8 @@
     }
   }
 
-  /** The badge's tooltip/accessible-name text: the source, its SDR
-   *  lifecycle state, and `lastError` when the payload reports one. */
+  /** The badge's tooltip/accessible-name text includes raw error detail
+   *  only for legacy payloads without a reason code. */
   export function scopeSourceBadgeText(
     source: ScopeSourceId,
     sdr: SdrStatusPublic | null,
@@ -58,7 +57,7 @@
     const label = scopeSourceLabel(source);
     if (source !== 'sdr' || sdr === null) return t('core.scope.sourceBadge.source', { source: label });
     const parts = [`${label} ${t(`core.scope.sourceBadge.state.${sdr.state}`)}`];
-    if (sdr.lastError !== null && sdr.lastError !== '') parts.push(sdr.lastError);
+    if (sdr.reasonCode == null && sdr.lastError) parts.push(sdr.lastError);
     const drops = sdr.overflowPerMin ?? 0;
     if (drops > 0) parts.push(t('core.scope.sourceBadge.overloaded', { drops }));
     return t('core.scope.sourceBadge.source', { source: parts.join(' — ') });
@@ -93,7 +92,7 @@
       — {t('core.scope.sourceBadge.starting')}
     {:else if source === 'sdr' && sdr?.state === 'reconnecting'}
       — {t('core.scope.sourceBadge.reconnecting')}
-    {:else if source === 'sdr' && sdr?.state === 'error'}
+    {:else if source === 'sdr' && sdr?.state === 'error' && sdr.reasonCode == null}
       — {sdr.lastError ?? t('core.scope.sourceBadge.unavailable')}
     {/if}{#if source === 'sdr' && drops > 0}
       — {t('core.scope.sourceBadge.overloaded', { drops })}
