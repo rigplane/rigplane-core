@@ -936,10 +936,17 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         ):
             await driver.start_rx(lambda _frame: None)
         assert audio_start_failure_reason(raised.value) == "usb_topology_unavailable"
-        assert any(
-            r.levelno == logging.WARNING and "did not settle" in r.getMessage()
+        warnings = [
+            r
             for r in caplog.records
-        )
+            if r.levelno == logging.WARNING and "did not settle" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        overrun = raised.value.tree_overrun
+        assert overrun is not None
+        assert overrun.cause == "native_pending"
+        assert f"cause={overrun.cause}" in warnings[0].getMessage()
+        assert f"{overrun.duration_ms / 1000:.3f}s" in warnings[0].getMessage()
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
     finally:
