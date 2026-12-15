@@ -62,7 +62,9 @@ async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
             await asyncio.gather(pending, return_exceptions=True)
 
     try:
-        server._server = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
         url = f"http://127.0.0.1:{server.port}/api/v1/scope"
         request = {
             "type": "subscribe",
