@@ -39,10 +39,25 @@ class _FrequencyReplyLoss(FaultPlan):
         return [(0.0, packet)]
 
 
-@pytest.mark.parametrize("outcome", ["refused", "unanswered", "recovers"])
+@pytest.mark.parametrize(
+    ("outcome", "dropped_replies"),
+    [
+        pytest.param("refused", None, id="refused"),
+        pytest.param("unanswered", None, id="unanswered"),
+        pytest.param("unanswered", 1, id="one-reply-lost-recovers"),
+        pytest.param("unanswered", 2, id="two-replies-lost-recovers"),
+        pytest.param("unanswered", 3, id="three-replies-lost-fails-closed"),
+    ],
+)
 @pytest.mark.usefixtures("isolated_eibi_cache")
 async def test_main_frequency_startup_failure_and_second_start(
-    outcome, virtual_clock: VirtualClock, monkeypatch, capsys, tmp_path, record_property
+    outcome,
+    dropped_replies,
+    virtual_clock: VirtualClock,
+    monkeypatch,
+    capsys,
+    tmp_path,
+    record_property,
 ):
     clock = virtual_clock
     clock_source = SimpleNamespace(**(vars(time) | {"monotonic": clock}))
@@ -91,6 +106,8 @@ async def test_main_frequency_startup_failure_and_second_start(
             ),
         )
         if managed_tx_composition is not None:
+            web_startup.prepare_managed_tx_observation_generation(server)
+            await managed_tx_composition.bind_state_store(server.command_state_store)
             web_startup.attach_managed_tx_composition(server, managed_tx_composition)
         try:
             await server.start()
@@ -108,9 +125,7 @@ async def test_main_frequency_startup_failure_and_second_start(
 
     monkeypatch.setattr(cli, "_cmd_web", cmd_web)
     loss = _FrequencyReplyLoss(
-        civ_to_client=FaultRule(
-            drop_probability=1.0, max_packets=2 if outcome == "recovers" else None
-        )
+        civ_to_client=FaultRule(drop_probability=1.0, max_packets=dropped_replies)
     )
     fake = ic7610_lan_fake(
         username="startup",
@@ -156,6 +171,7 @@ async def test_main_frequency_startup_failure_and_second_start(
         )
         for start in range(2):
             first_read = len(read_times)
+            first_drop = loss.civ_to_client.dropped
             began = clock()
             task = asyncio.create_task(cli._run(args))
 
@@ -189,7 +205,14 @@ async def test_main_frequency_startup_failure_and_second_start(
                 for line in output.out.splitlines()
                 if line.startswith("{")
             ]
-            exits = [e for e in events if e.get("type") == "rigplane.startup.exit"]
+            exits = [
+                event
+                for line in output.out.splitlines()
+                if (event := startup_abort.StartupExitEvent.from_json(line)) is not None
+            ]
+            assert len(exits) == sum(
+                e.get("type") == "rigplane.startup.exit" for e in events
+            ), output.out
             reads = read_times[first_read:]
             assert reads, f"the production client must send 25 00: {output.err}"
             record_property(f"{outcome}_{start}_exit_class", "exited_with_code")
@@ -199,23 +222,40 @@ async def test_main_frequency_startup_failure_and_second_start(
                 f"{outcome}_{start}_read_budget_seconds", snapshots[-1][2] - reads[0]
             )
             record_property(f"{outcome}_{start}_reads", len(reads))
+            record_property(
+                f"{outcome}_{start}_dropped_replies",
+                loss.civ_to_client.dropped - first_drop,
+            )
+            initial_state_end = [
+                e
+                for e in events
+                if e.get("type") == "rigplane.startup.step"
+                and e.get("step") == "initial-state"
+                and e.get("phase") == "end"
+            ]
+            assert len(initial_state_end) == 1, output.err
+            gate_seconds = initial_state_end[0]["elapsed_ms"] / 1000
+            record_property(f"{outcome}_{start}_gate_seconds", gate_seconds)
+            if dropped_replies is not None:
+                assert loss.civ_to_client.dropped == dropped_replies, output.err
             if len(reads) >= 3:
                 record_property(
                     f"{outcome}_{start}_three_reads_seconds", reads[2] - reads[0]
                 )
-            if outcome == "recovers":
-                assert code == 0
+            recovers = dropped_replies is not None and (dropped_replies < 3 or start == 1)
+            if recovers:
+                assert code == 0, output.err
                 assert exits == []
+                assert initial_state_end[0]["outcome"] == "ok"
                 assert snapshots[-1][0] is None
                 assert FREQ in snapshots[-1][1]
-                assert len(reads) >= (3 if start == 0 else 1)
-                assert loss.civ_to_client.dropped == 2
+                assert len(reads) >= (dropped_replies + 1 if start == 0 else 1)
                 continue
-            assert code == 1
-            assert len(exits) == 1, "startup failure needs a complete structured reason"
-            record_property(f"{outcome}_{start}_exit_event", json.dumps(exits[0]))
-            event = startup_abort.StartupExitEvent.from_json(json.dumps(exits[0]))
-            assert event is not None
+            assert code == 1, output.err
+            assert len(exits) == 1, output
+            assert initial_state_end[0]["outcome"] == "error"
+            event = exits[0]
+            record_property(f"{outcome}_{start}_exit_event", event.to_json())
             assert event.exit_class == "exited_with_code"
             assert event.exit_code == code
             failure = event.critical_read
@@ -227,18 +267,8 @@ async def test_main_frequency_startup_failure_and_second_start(
             assert snapshots[-1][0] is not None
             assert failure == snapshots[-1][0].critical_read
             assert len(reads) >= 3
-            initial_state_end = next(
-                e
-                for e in events
-                if e.get("type") == "rigplane.startup.step"
-                and e.get("step") == "initial-state"
-                and e.get("phase") == "end"
-            )
-            assert failure.elapsed_seconds == pytest.approx(
-                initial_state_end["elapsed_ms"] / 1000, abs=0.1
-            )
+            assert failure.elapsed_seconds == pytest.approx(gate_seconds, abs=0.1)
             assert failure.elapsed_seconds <= snapshots[-1][2] - reads[0]
-            record_property(f"{outcome}_{start}_gate_seconds", failure.elapsed_seconds)
             assert str(FREQ) in output.err
             assert "command '25 00'" in output.err
             assert "after 3 failed reads" in output.err
