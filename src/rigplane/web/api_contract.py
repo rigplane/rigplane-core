@@ -14,6 +14,16 @@ WEB_API_CONTRACT_VERSION: Final[int] = 1
 AudioRetryRefusalReason = Literal["unsupported", "not_applicable"]
 
 
+class UnappliedWritesCapability(TypedDict, total=False):
+    """Optional transport-specific write failures in the capabilities body.
+
+    Keys are command names and values explain why their writes do not apply.
+    Omission does not establish that other writes work.
+    """
+
+    unappliedWrites: dict[str, str]
+
+
 class AudioRetryResult(TypedDict):
     """Result of the structured ``audio_retry`` command."""
 
@@ -510,7 +520,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
         # MOR-3694: the profile's declared `[scope]` REF range, snake_case
         # as in the profile. Present only when the active profile declares
         # it; clients fail closed (disable REF stepping) without it.
-        "optional": ("ref_min_db", "ref_max_db", "ref_step_db"),
+        "optional": ("ref_min_db", "ref_max_db", "ref_step_db", "unappliedWrites"),
     },
     "/api/v1/managed-transmit": {
         "required": (

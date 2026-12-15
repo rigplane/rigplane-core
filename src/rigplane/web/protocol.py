@@ -154,12 +154,16 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
     Identity travels with each message, requiring no external source registry.
     """
     source_id: bytes = frame.source_id.encode("ascii")
+    device_id = frame.device_id.encode("ascii") if frame.device_id else b""
+    device_identity = bytes([len(device_id)]) + device_id if device_id else b""
     pixels: bytes = frame.pixels if frame.pixels is not None else b""
     return (
         SCOPE_V2_HEADER.pack(
             MSG_TYPE_SCOPE_V2,
             _SOURCE_KINDS.index(frame.source),
-            int(frame.out_of_range) | (2 if frame.pixels is not None else 0),
+            int(frame.out_of_range)
+            | (2 if frame.pixels is not None else 0)
+            | (4 if device_id else 0),
             len(source_id),
             65535 if frame.receiver is None else frame.receiver,
             frame.width,
@@ -172,6 +176,7 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
             frame.coverage_end_hz,
         )
         + source_id
+        + device_identity
         + pixels
     )
 
@@ -195,13 +200,25 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         low,
         high,
     ) = SCOPE_V2_HEADER.unpack_from(data)
-    if msg != MSG_TYPE_SCOPE_V2 or source >= len(_SOURCE_KINDS) or flags & ~3:
+    if msg != MSG_TYPE_SCOPE_V2 or source >= len(_SOURCE_KINDS) or flags & ~7:
         raise ValueError("invalid v2 message type, source or flags")
-    offset = SCOPE_V2_HEADER_SIZE + length
+    source_end = SCOPE_V2_HEADER_SIZE + length
+    offset = source_end
+    device_id = None
+    if flags & 4:
+        if len(data) <= offset:
+            raise ValueError("missing device identity")
+        device_length = data[offset]
+        device_start = offset + 1
+        offset = device_start + device_length
+        try:
+            device_id = data[device_start:offset].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid device identity") from exc
     if len(data) != offset + (width if flags & 2 else 0):
         raise ValueError("invalid v2 message length")
     try:
-        source_id = data[SCOPE_V2_HEADER_SIZE:offset].decode("ascii")
+        source_id = data[SCOPE_V2_HEADER_SIZE:source_end].decode("ascii")
     except UnicodeDecodeError as exc:
         raise ValueError("invalid source ID") from exc
     return ScopeWireFrame(
@@ -218,6 +235,7 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         epoch,
         seq,
         None if stamp == -1 else stamp,
+        device_id,
     )
 
 

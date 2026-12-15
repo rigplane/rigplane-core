@@ -65,11 +65,31 @@ def test_roundtrip_and_source_identity():
     )
 
 
+@pytest.mark.parametrize("pixels", [b"\x00\x7f\x80\xff", None])
+def test_iq_device_identity_travels_with_pixels(pixels):
+    original = frame(source="iq_fft", device_id="acquisition-b", pixels=pixels)
+    encoded = encode_scope_frame_v2(original)
+    assert encoded[2] & 4
+    offset = 56 + len(original.source_id)
+    assert encoded[offset : offset + 14] == b"\x0dacquisition-b"
+    assert decode_scope_frame_v2(encoded) == original
+    spec = importlib.util.spec_from_file_location(
+        "scope_reference_decoder", FIXTURES / "reference_decoder.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    decoded = module.decode(encoded)
+    assert decoded["device_id"] == original.device_id
+    assert decoded["pixels"] == (list(pixels) if pixels is not None else None)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
         dict(source="unknown"),
         dict(source_id="é"),
+        dict(device_id=""),
+        dict(device_id="not an id"),
         dict(receiver=65535),
         dict(width=3),
         dict(pixels=bytearray(4)),

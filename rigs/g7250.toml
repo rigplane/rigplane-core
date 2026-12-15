@@ -174,6 +174,19 @@ features = [
 [capabilities.transport_gaps]
 serial = ["scope"]
 
+# LIVE 2026-12-07: writes were acknowledged and echoed within the session,
+# but a new session read the old value. AGC over LAN read raw 2 in every mode.
+[capabilities.transport_gaps.not_applied.lan]
+set_nr_level = "The radio acknowledges this write but does not apply it over LAN."
+set_nb_level = "The radio acknowledges this write but does not apply it over LAN."
+set_key_speed = "The radio acknowledges this write but does not apply it over LAN."
+set_cw_pitch = "The radio acknowledges this write but does not apply it over LAN."
+set_agc = "The radio does not apply AGC writes over LAN; readback is always raw 2."
+set_scope_mode = "The radio acknowledges this write but does not apply it over LAN."
+
+[capabilities.transport_gaps.not_applied.serial]
+set_cw_pitch = "The radio does not apply CW pitch writes over USB."
+
 [state_acquisition]
 # inherited from X6200, not probed on G7250 (provider shape); every polled
 # GET below answered LIVE on the bench. The X6200's tuner_status poll is
@@ -471,10 +484,8 @@ write_quantum_w = 1
 # Live-radio caveat: pitch write is not observable on V1.0.1 (LIVE G7250
 # V1.0.1 2026-11-14, USB, also in CW mode — the read-back was 0 for every
 # written raw), so the write/read formula above is unverified there.
-# Over LAN (LIVE G7250 LAN 2026-11-14, MOR-4436) 14 09 is readable and
-# writable and the sidetone follows it across 400-1200 Hz (writes 500/600/
-# 1000/1200 read back 500/601/1002/1200). A USB write does not change the
-# LAN value: CW pitch is LAN-only on V1.0.1.
+# LAN session echoes previously appeared to follow writes; the 2026-12-07
+# new-session check showed that the setting was not applied on either link.
 [controls.cw_pitch]
 raw_min = 0
 raw_max = 255
@@ -796,8 +807,7 @@ get_band_edge_freq = [0x02]
 # are 25 00 / 26 00 below. Never poll bare 07.
 set_vfo          = [0x07]  # 07 00/01/A0/B0 are real sets; inherited from X6200, not probed on G7250
 
-# Split. LIVE G7250 2026-11-09: 0x0F read answered 00 (split off); SET
-# inherited.
+# Split SET inherited from X6200, not probed on G7250.
 set_split        = [0x0F]
 
 # Attenuator / preamp (reads LIVE: 11 00, 16 02 00)

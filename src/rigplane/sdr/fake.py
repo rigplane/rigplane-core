@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-from .types import IqBlock, IqSourceFacts
+from .types import IqBlock, IqRetune, IqSourceFacts, IqSourceSpec
 
 __all__ = ["FakeIqSource"]
 
@@ -61,12 +61,14 @@ class FakeIqSource:
         seed: int = 0,
         background_interval_s: float | None = None,
         facts: IqSourceFacts | None = None,
+        resolved_spec: IqSourceSpec | None = None,
     ) -> None:
         np = _import_numpy()
         self._np = np
         self._rng = np.random.default_rng(seed)
 
         self._facts = facts if facts is not None else IqSourceFacts()
+        self._resolved_spec = resolved_spec
         self._center_freq = int(center_freq_hz)
         self._sample_rate = int(sample_rate_hz)
         self._block_size = int(block_size)
@@ -82,6 +84,7 @@ class FakeIqSource:
 
         self._gain_db: float | None = None
         self._callback: Callable[[IqBlock], None] | None = None
+        self._retune_callback: Callable[[IqRetune], None] | None = None
         self._is_open = False
         self._overflow = False
         self._sample_index = 0
@@ -89,6 +92,10 @@ class FakeIqSource:
         self._thread: threading.Thread | None = None
 
     # -- IqSource lifecycle ---------------------------------------------------
+
+    @property
+    def resolved_spec(self) -> IqSourceSpec | None:
+        return self._resolved_spec
 
     def open(self) -> None:
         """Open the source; starts the background thread when configured."""
@@ -156,6 +163,15 @@ class FakeIqSource:
     def on_block(self, callback: Callable[[IqBlock], None] | None) -> None:
         """Set (or clear with ``None``) the single block callback."""
         self._callback = callback
+
+    def on_retune(self, callback: Callable[[IqRetune], None] | None) -> None:
+        self._retune_callback = callback
+
+    def retune_externally(self, event: IqRetune) -> None:
+        self.set_center_freq(event.center_freq_hz)
+        callback = self._retune_callback
+        if callback is not None:
+            callback(event)
 
     def pump(self, n_blocks: int) -> None:
         """Generate and deliver ``n_blocks`` blocks synchronously.

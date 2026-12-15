@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
 import aiohttp
@@ -52,6 +52,7 @@ from rigplane.web.protocol import (
 )
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom import MockIcomRadio
+from rigplane_testkit.scope_golden import scope_golden_document
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "scope-scroll-c"
 _UPDATE = "RIGPLANE_UPDATE_SCROLL_C_SCOPE_WIRE"
@@ -250,9 +251,8 @@ async def test_trimmed_scroll_c_wave_streams_the_span_preset_window(
     bin_path = _FIXTURES / f"{name}.bin"
     json_path = _FIXTURES / f"{name}.json"
     wire = encode_scope_frame_v2(delivered)
-    document = asdict(delivered)
+    document = scope_golden_document(delivered)
     assert delivered.pixels is not None
-    document["pixels"] = list(delivered.pixels)
     if os.environ.get(_UPDATE) == "1":
         _FIXTURES.mkdir(exist_ok=True)
         bin_path.write_bytes(wire)
