@@ -429,14 +429,18 @@ def _add_scope_pipeline(bundle_path: Path, stats: ScopePipelineStats) -> None:
     payload = (json.dumps(asdict(stats), indent=2, sort_keys=True) + "\n").encode()
     temporary = bundle_path.with_suffix(".scope.tmp")
     try:
-        with zipfile.ZipFile(bundle_path) as source, zipfile.ZipFile(
-            temporary, "w", compression=zipfile.ZIP_DEFLATED
-        ) as target:
+        with (
+            zipfile.ZipFile(bundle_path) as source,
+            zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as target,
+        ):
             manifest = json.loads(source.read("manifest.json"))
-            manifest.setdefault("contributors", []).append({
-                "name": "scope_pipeline", "files": ["stats.json"],
-                "size_bytes": len(payload),
-            })
+            manifest.setdefault("contributors", []).append(
+                {
+                    "name": "scope_pipeline",
+                    "files": ["stats.json"],
+                    "size_bytes": len(payload),
+                }
+            )
             for item in source.infolist():
                 if item.filename != "manifest.json":
                     target.writestr(item, source.read(item.filename))

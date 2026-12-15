@@ -36,6 +36,7 @@ def test_feed_does_not_wait_for_dsp() -> None:
     tick.start()
     try:
         assert entered.wait(5)
+
         def read_during_tick() -> None:
             for i in range(2, 12):
                 now[0] = i * 0.001 + 0.0001
@@ -103,7 +104,9 @@ async def test_stop_yields_loop_while_provider_close_is_pending() -> None:
         await task
 
 
-async def test_watchdog_uses_activation_and_measured_startup_grace(virtual_clock) -> None:
+async def test_watchdog_uses_activation_and_measured_startup_grace(
+    virtual_clock,
+) -> None:
     from rigplane.web.server import WebConfig, WebServer
 
     class ActivatedFake(FakeIqSource):

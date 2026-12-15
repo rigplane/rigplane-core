@@ -153,7 +153,9 @@ class IqFftSource:
     @property
     def start_grace_s(self) -> float:
         measured = getattr(self._provider, "startup_high_water_s", 0.0)
-        return max(FRAME_STALE_S + measured, FIRST_START_GRACE_S if not measured else 0.0)
+        return max(
+            FRAME_STALE_S + measured, FIRST_START_GRACE_S if not measured else 0.0
+        )
 
     def pipeline_stats(self) -> ScopePipelineStats:
         reader = getattr(self._provider, "source_stats", None)

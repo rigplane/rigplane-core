@@ -496,15 +496,23 @@ class IqFftScope:
         with self._lock, self._queue_lock:
             durations = sorted(self._tick_durations)
             return EngineStats(
-                ring_fill=len(self._queue), ring_capacity=_QUEUE_LIMIT,
+                ring_fill=len(self._queue),
+                ring_capacity=_QUEUE_LIMIT,
                 dropped_blocks=self._dropped_blocks,
                 tick_p50_s=durations[(len(durations) - 1) // 2] if durations else None,
-                tick_p95_s=durations[int((len(durations) - 1) * 0.95)] if durations else None,
+                tick_p95_s=durations[int((len(durations) - 1) * 0.95)]
+                if durations
+                else None,
                 tick_max_s=durations[-1] if durations else None,
-                late_ticks=self._late_ticks, frames_rendered=self._frames_rendered,
-                active_plans=(EnginePlan(
-                    "zoom" if self._zoom is not None else "direct", self._fft_size
-                ),) if self._input_geometry is not None else (),
+                late_ticks=self._late_ticks,
+                frames_rendered=self._frames_rendered,
+                active_plans=(
+                    EnginePlan(
+                        "zoom" if self._zoom is not None else "direct", self._fft_size
+                    ),
+                )
+                if self._input_geometry is not None
+                else (),
             )
 
     # -- IqScopeSink: controller thread ---------------------------------------

@@ -579,7 +579,9 @@ def test_callback_exception_does_not_kill_reader(
 
 
 @pytest.mark.parametrize(("rate", "expected"), [(250_000, 5_000), (2_000_000, 40_000)])
-def test_read_size_tracks_sample_rate(soapy: _FakeSoapyHarness, rate: int, expected: int) -> None:
+def test_read_size_tracks_sample_rate(
+    soapy: _FakeSoapyHarness, rate: int, expected: int
+) -> None:
     source = _make_source(soapy, block_size=65_536, sample_rate_hz=rate)
     collector = _Collector()
     source.on_block(collector)

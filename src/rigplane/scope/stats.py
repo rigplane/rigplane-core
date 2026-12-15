@@ -1,4 +1,5 @@
 """Typed snapshots of the scope pipeline; unavailable metrics are null."""
+
 from __future__ import annotations
 
 import threading
@@ -92,14 +93,18 @@ class SourceStatsRecorder:
         with self._lock:
             duration = (
                 self._last - self._first
-                if self._last is not None and self._first is not None else 0
+                if self._last is not None and self._first is not None
+                else 0
             )
             return SourceStats(
                 samples_per_second=(
-                    (self._samples - self._first_samples) / duration if duration > 0 else None
+                    (self._samples - self._first_samples) / duration
+                    if duration > 0
+                    else None
                 ),
                 read_gap_max_s=self._gap if duration > 0 else None,
                 overflow_events=self._overflows,
                 time_to_first_sample_s=(self._first - self._activation)
-                if self._first is not None and self._activation is not None else None,
+                if self._first is not None and self._activation is not None
+                else None,
             )
