@@ -1,14 +1,10 @@
 /**
- * MOR-5728: a keyed media channel (scope) refused at the upgrade — the
- * station's HTTP 403 reaches page script only as an anonymous 1006 pre-open
- * close — re-claims the session ONCE through the control channel's own claim
- * path (`controllerClient.reacquire`, the same GET + POST /api/v1/controller
- * the control socket uses) and retries the connect ONCE with the FRESH key.
- * Only the failed retry (or a refused re-claim) is reported, once per
- * episode. A keyless first attempt (the page opens the spectrum before the
- * key exists) stays silent.
+ * MOR-5728 channel policy probes. Production runtime + resource retirement replay:
+ * audio-manager-reauth.isolated.test.ts; paired Python handler replay:
+ * tests/test_web_controller.py::test_reauth_controller_and_media_documents.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import hostWire from '../../../../../../tests/fixtures/host-api-v3-wire.json';
 import { MockWebSocket, instances } from './support/fake-ws-backend';
 
 class ControllerSocket extends MockWebSocket {
@@ -37,6 +33,7 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     issued = [KEY1, KEY2, KEY3];
     posts = 0;
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (_url === '/api/v1/managed-transmit') return new Response(JSON.stringify(hostWire.controllerInvalidRefusal), { status: 403 });
       if (init?.method === 'POST') {
         posts += 1;
         const key = issued[posts - 1] ?? issued[issued.length - 1];
@@ -184,7 +181,7 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
         ), { status: 201 });
       }
       return new Response(JSON.stringify(
-        { protocol_version: 1, mode: 'remote', state: 'idle' },
+        { ...hostWire.controllerStatusRemoteHeld, generation: posts },
       ), { status: 200 });
     }));
     ({ controllerClient } = await import('../controller-client'));
@@ -195,39 +192,25 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     vi.useRealTimers(); vi.unstubAllGlobals(); vi.resetModules();
   });
 
-  it('a refused re-claim reports the station\'s closed refusal code, without a retry', async () => {
+  it('does not re-claim a healthy remote grant on a transient media close, even if replacement would be busy', async () => {
     const control = new WsChannel();
     const scope = new WsChannel(false);
-    const refusal: (string | null)[] = [];
-    scope.onKeyedRefusal((reason) => refusal.push(reason));
-    const notices: string[] = [];
-    control.onMessage((m) => { if (m.type === 'notification') notices.push(String(m.code)); });
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
     await controllerClient.prepare();
-    control.connect('wss://station.test/api/v1/ws');
-    await vi.advanceTimersByTimeAsync(0);
-    const primary = instances.at(-1)! as ControllerSocket;
-    expect(primary.protocols).toEqual([token(KEY1)]);
-    primary.simulateOpen();
-    scope.connect('wss://station.test/api/v1/scope');
-    await vi.advanceTimersByTimeAsync(0);
-    const first = instances.at(-1)! as ControllerSocket;
-    first.simulateOpen();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(scope.state).toBe('connected');
-    // Mid-session drop, then the station refuses the stale key; the
-    // re-claim is refused too — the exclusive grant is held elsewhere.
-    first.simulateClose();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    const primary = instances.at(-1)!; primary.simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    const first = instances.at(-1)!; first.simulateOpen(); first.simulateClose();
     await vi.advanceTimersByTimeAsync(1250);
-    const retried = instances.at(-1)! as ControllerSocket;
-    expect(retried.protocols).toEqual([token(KEY1)]);
     refuseClaim = 'controller_busy';
-    retried.simulateClose();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(posts).toBe(2);                            // exactly ONE re-claim
-    expect(refusal).toEqual(['controller_busy']);     // the server's own code
-    // The retry never ran (no fresh key), and the remote-mode loss toast did
-    // NOT fire: nothing was reported lost — the refusal carries the truth.
-    expect(instances.at(-1)).toBe(retried);
-    expect(notices).toEqual([]);
+    instances.at(-1)!.simulateClose(); await vi.advanceTimersByTimeAsync(0);
+    expect(posts).toBe(1); expect(refusal).not.toHaveBeenCalled();
+    expect(primary.readyState).toBe(MockWebSocket.OPEN);
+    expect(controllerClient.protocols()).toEqual([token(KEY1)]);
+    const count = primary.sent.length;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(primary.sent.length).toBeGreaterThan(count);
+    control.disconnect(); scope.disconnect();
   });
+
 });

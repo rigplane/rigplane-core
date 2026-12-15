@@ -20,7 +20,7 @@ function hasControllerHeader(headers: HeadersInit | undefined): boolean {
   return Object.keys(headers).some((name) => name.toLowerCase() === CONTROLLER_HEADER);
 }
 
-export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+export function rawApiFetch(path: string, init?: RequestInit): Promise<Response> {
   const bundle = currentBundle();
   const send = (requestInit?: RequestInit) => bundle.kind === 'datachannel'
     ? bundle.apiFetch(path, requestInit) : fetch(path, requestInit);
@@ -39,4 +39,12 @@ export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
     }
   }
   return send(init);
+}
+
+export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  const route = path.split('?')[0];
+  if (!path.startsWith('/api/v1/') || route === '/api/v1/controller' || route === '/api/v1/controller/mode') {
+    return rawApiFetch(path, init);
+  }
+  return controllerClient.request(path, init);
 }

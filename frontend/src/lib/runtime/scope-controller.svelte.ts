@@ -364,7 +364,6 @@ export class ScopeController {
           // once per episode — after the one re-claim and the one retry both
           // failed. `reason` is the station's closed refusal code when the
           // re-claim carried one.
-          if (!current()) return;
           this._notify?.(
             'error',
             reason === null

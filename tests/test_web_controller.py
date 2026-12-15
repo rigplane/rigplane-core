@@ -30,6 +30,7 @@ from rigplane.runtime.controller_authority import ControllerError
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxOutcome
 from rigplane.web import eibi as eibi_module
 from rigplane.web import server as server_module
+from rigplane.web.channel_attach import ClientChannelParams
 from rigplane.web.eibi import EiBiProvider
 from rigplane.web.handlers.audio import AudioHandler
 from rigplane.web.handlers.control import ControlHandler
@@ -205,6 +206,89 @@ async def test_expired_session_media_upgrade_refusal_carries_code_and_is_logged(
     ]
     assert len(refusal) == 1
     assert key not in refusal[0].message
+
+
+@pytest.mark.parametrize("mode", ["local", "remote"])
+@pytest.mark.parametrize("path", ["/api/v1/audio", "/api/v1/scope"])
+async def test_reauth_controller_and_media_documents(station, monkeypatch, mode, path):
+    wire = json.loads(
+        (Path(__file__).parent / "fixtures/host-api-v3-wire.json").read_text()
+    )
+    server, _ = station
+    if mode == "remote":
+        await server._controller.set_mode("remote")
+    document = wire["controllerGrantRemote" if mode == "remote" else "controllerGrant"]
+    monkeypatch.setattr(
+        "rigplane.runtime.controller_authority.secrets.token_hex",
+        lambda _size: document["controller_key"],
+    )
+    granted = await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
+    assert granted.status == 201
+    assert granted.payload == document
+    key = granted.payload["controller_key"]
+    protocol = f"rigplane-controller-v1.{key}"
+    primary = server._resolve_client_ticket(
+        ClientChannelParams.from_ws(None, [protocol], "/api/v1/ws"), "control"
+    )
+    assert primary is not None and primary.primary
+    server._controller.register_control(primary)
+    ticket = server._resolve_client_ticket(
+        ClientChannelParams.from_ws(None, [protocol], path), path.rsplit("/", 1)[1]
+    )
+    assert ticket is not None and not ticket.primary
+    server._controller.validate(ticket)
+    if mode == "remote":
+        busy = await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
+        assert (busy.status, busy.payload) == (409, wire["controllerBusyRefusal"])
+        server._controller.revoke()
+    else:
+        assert primary.tx_owner is not None
+        server._controller._end_session(primary.tx_owner)
+    await server._controller.settle()
+    writer = Writer()
+    await server._handle_websocket(
+        asyncio.StreamReader(),
+        writer,
+        path,
+        {
+            "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "sec-websocket-protocol": protocol,
+        },
+    )
+    assert (writer.status, writer.payload) == (403, wire["controllerInvalidRefusal"])
+    if mode == "local":
+        stale = await request(server, "GET", "/api/v1/managed-transmit", key=key)
+        assert (stale.status, stale.payload) == (403, wire["controllerInvalidRefusal"])
+    else:
+        status = await request(server, "GET", "/api/v1/controller", key=key)
+        assert status.payload["state"] == "idle"
+        assert status.payload["generation"] != document["generation"]
+    monkeypatch.setattr(
+        "rigplane.runtime.controller_authority.secrets.token_hex",
+        lambda size: "b" * (size * 2),
+    )
+    fresh = await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
+    assert fresh.status == 201
+    assert fresh.payload["controller_key"] == "b" * 64
+    assert fresh.payload["ttl_ms"] == document["ttl_ms"] == 6000
+    assert fresh.payload["heartbeat_ms"] == document["heartbeat_ms"] == 2000
+    fresh_protocol = "rigplane-controller-v1." + fresh.payload["controller_key"]
+    fresh_primary = server._resolve_client_ticket(
+        ClientChannelParams.from_ws(None, [fresh_protocol], "/api/v1/ws"), "control"
+    )
+    assert fresh_primary is not None
+    server._controller.register_control(fresh_primary)
+    fresh_media = server._resolve_client_ticket(
+        ClientChannelParams.from_ws(None, [fresh_protocol], path),
+        path.rsplit("/", 1)[1],
+    )
+    assert fresh_media is not None
+    server._controller.validate(fresh_media)
+    if mode == "local":
+        retried = await request(
+            server, "GET", "/api/v1/managed-transmit", key=fresh.payload["controller_key"]
+        )
+        assert retried.status == 200
 
 
 @pytest.mark.parametrize("path", ["/api/v1/audio", "/api/v1/scope"])

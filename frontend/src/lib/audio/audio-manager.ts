@@ -13,6 +13,7 @@ import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec }
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
+import { ControllerClientError } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
 import type { MessageTransport } from '../transport/message-transport';
@@ -128,16 +129,6 @@ const SUPPORT_REPORT: RxFailureAdvice = {
   code: 'rxAudioStartFailedOther',
 };
 
-/**
- * MOR-5728: the closed refusal code carried by a failed session re-claim
- * (a `ControllerClientError`-shaped `code`). Only the closed snake_case wire
- * vocabulary may reach the operator message — anything else degrades to the
- * no-reason variant.
- */
-function refusalCodeOf(error: unknown): string | null {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : null;
-}
 // The server names the holding program by its executable FILE name only. Show
 // it only when it still looks like one (no path, no control characters, short).
 const HOLDER_PROGRAM_NAME = /^[^\\/\u0000-\u001f\u007f]{1,64}$/;
@@ -181,14 +172,8 @@ export interface AudioControllerBinding {
   /** The controller session's role — the attach's `role` (an auxiliary
    *  client attaches as auxiliary; an attach without one is refused). */
   role(): ControllerRole;
-  /** MOR-5728: re-claim the session ONCE after a keyed attach refusal — the
-   *  control channel's own claim path, never a parallel mechanism. Optional
-   *  only so older test doubles keep compiling; the production binding
-   *  (frontend-runtime) always supplies it. */
-  reacquire?(): Promise<void>;
-  /** Resolves once the fresh session's primary control channel is attached
-   *  (the server refuses an auxiliary attach whose session has no primary). */
-  waitForPrimary?(): Promise<void>;
+  recover?(owner: object, epoch: number, report: (error: ControllerClientError | null) => void): Promise<boolean>;
+  attached?(owner: object): void;
 }
 
 /** Stable per-page-context token so the server can coalesce this audio
@@ -291,14 +276,6 @@ class AudioManager {
   private _lastStatsScheduledFrames: number | null = null;
   private _rxSilentWhileFed = false;
   private _attachFailureNotified = false;
-  /**
-   * MOR-5728: the keyed attach-refusal episode. `idle` → a keyed socket died
-   * before opening: re-claim once and retry once (`armed`) → the retry also
-   * failed: reported once (`reported`); the ordinary backoff loop then keeps
-   * trying quietly. A successful open, a new RX/TX demand or a full teardown
-   * returns to `idle`.
-   */
-  private _refusalEpisode: 'idle' | 'armed' | 'reported' = 'idle';
   /** True once any socket of this manager reached 'open' — page-load failures stay quiet. */
   private _everOpened = false;
   private controller: AudioControllerBinding | null = null;
@@ -398,9 +375,6 @@ class AudioManager {
     if (this._rxEnabled) return;
     this._rxEnabled = true;
     this.rxStartGeneration += 1;
-    // MOR-5728: a fresh RX demand is the operator's "Reconnect." — the
-    // keyed-refusal episode starts over.
-    this._refusalEpisode = 'idle';
     setRxEnabled(true);
     // MOR-3753: a new attempt supersedes a latched refusal; a fresh refusal
     // below re-latches it.
@@ -433,6 +407,7 @@ class AudioManager {
     // cleanup passes { automatic: true } and preserves the latch; it never
     // sets one.
     if (!options?.automatic) {
+      this.controller?.attached?.(this);
       setRxError(false);
       this.rxStartGeneration += 1;
     }
@@ -542,8 +517,6 @@ class AudioManager {
     const epoch = this.controller?.epoch() ?? 0;
     if (this._txEnabled) return this.txAdmission?.promise ?? null;
     const startGeneration = ++this.txStartGeneration;
-    // MOR-5728: a fresh TX demand is the operator's "Reconnect.".
-    this._refusalEpisode = 'idle';
     // MOR-3753: a new attempt supersedes a latched TX failure — cleared at
     // entry, after the guards, so a stale failure never outlives its retry
     // while the fresh capture is still pending.
@@ -623,7 +596,10 @@ class AudioManager {
     // cleanup (ManagedTxController forceOff after _failTxAudio) passes
     // { automatic: true } so the latch survives the de-key instead of the UI
     // falsely returning to neutral/green.
-    if (!options?.automatic) setTxError(false);
+    if (!options?.automatic) {
+      this.controller?.attached?.(this);
+      setTxError(false);
+    }
     const admission = this.txAdmission;
     this.txAdmission = null;
     admission?.resolve('TX MIC: capture start cancelled');
@@ -682,47 +658,17 @@ class AudioManager {
 
   // ── WS lifecycle ──
 
-  /**
-   * MOR-5728: the one re-claim + one retry after a keyed attach refusal.
-   * The re-claim is the control channel's own claim (no parallel mechanism);
-   * the retry waits for the fresh session's primary control channel — the
-   * server refuses an auxiliary attach whose session has no primary yet —
-   * and then reconnects, picking the FRESH key up from the binding (never
-   * the refused one).
-   */
-  private async _reauthAndRetry(): Promise<void> {
-    const controller = this.controller;
-    if (!controller?.reacquire || !controller.waitForPrimary) {
-      if (this._refusalEpisode === 'armed') {
-        this._refusalEpisode = 'reported';
-        this._notifyKeyedRefusal(null);
-      }
-      return;
-    }
-    try {
-      await controller.reacquire();
-      await controller.waitForPrimary();
-    } catch (error) {
-      // The re-claim itself was refused: its closed code IS the refusal
-      // reason the server returned. The retry never ran. The ordinary
-      // reconnect loop stays alive after the one report.
-      if (this._refusalEpisode === 'armed') {
-        this._refusalEpisode = 'reported';
-        this._notifyKeyedRefusal(refusalCodeOf(error));
-      }
-      if ((this._rxEnabled || this._txEnabled) && canReconnectChannel() && this.reconnectTimer === null) {
-        const delay = this.backoff;
-        this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectTimer = null;
-          this.connect();
-        }, delay);
-      }
-      return;
-    }
-    if (this._refusalEpisode !== 'armed') return;  // torn down or superseded
-    if (!this._rxEnabled && !this._txEnabled) return;  // demand ended meanwhile
-    this.connect();
+  private async _reauthAndRetry(epoch: number): Promise<void> {
+    await this.controller?.recover?.(this, epoch, (error) => {
+      this._notifyKeyedRefusal(error instanceof ControllerClientError ? error.code : null);
+    });
+    if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
+    const delay = this.backoff;
+    this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
   }
 
   /** MOR-5728: the one-shot final refusal message, once per episode. */
@@ -749,8 +695,7 @@ class AudioManager {
     if (this.controller && !this.controller.remote() && !this.controller.ready()) {
       // MOR-3535: a local session is being re-acquired — defer the socket
       // while the re-acquire is in flight so it never races the fresh key
-      // sessionless; if the re-acquire itself fails, the client falls back
-      // to sessionless like an old Core.
+      // sessionless.
       if (canReconnectChannel() && this.reconnectTimer === null) {
         const delay = this.backoff;
         this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -786,7 +731,7 @@ class AudioManager {
       // MOR-5728: a genuine open ends the keyed-refusal episode (and arms the
       // page-load-quiet gate for the generic attach-failure notice).
       this._everOpened = true;
-      this._refusalEpisode = 'idle';
+      this.controller?.attached?.(this);
       this.backoff = BACKOFF_MIN;
       setAudioConnected(true);
       // The link is back under live demand: a fault latched while it was
@@ -860,15 +805,8 @@ class AudioManager {
       const keyedRefusal = !opened && protocols.length > 0 && this.controller !== null
         && this.controller.current(epoch) === true && canReconnectChannel();
       if (keyedRefusal && (this._rxEnabled || this._txEnabled)) {
-        if (this._refusalEpisode === 'idle') {
-          this._refusalEpisode = 'armed';
-          reauthOwnsReconnect = true;
-          void this._reauthAndRetry();
-        } else if (this._refusalEpisode === 'armed') {
-          this._refusalEpisode = 'reported';
-          this._notifyKeyedRefusal(null);
-        }
-        // 'reported': stay quiet; the ordinary backoff below keeps trying.
+        reauthOwnsReconnect = true;
+        void this._reauthAndRetry(epoch);
       } else if (!opened && !this._attachFailureNotified && (this._rxEnabled || this._txEnabled)
         && this._everOpened
         && (protocols.length === 0 || this.controller?.current(epoch) === true)) {
@@ -1259,7 +1197,6 @@ class AudioManager {
   private maybeDisconnect(): void {
     if (!this._rxEnabled && !this._txEnabled) {
       this._attachFailureNotified = false;
-      this._refusalEpisode = 'idle';
       this.close();
       this.notify();
     }

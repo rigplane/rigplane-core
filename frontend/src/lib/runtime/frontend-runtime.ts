@@ -397,10 +397,8 @@ class FrontendRuntime {
       current: (epoch) => controllerClient.active && controllerClient.current(epoch),
       protocols: () => controllerClient.protocols(),
       role: () => controllerClient.role,
-      // MOR-5728: the keyed-refusal recovery re-claims through the one claim
-      // path and waits for the fresh session's primary before the retry.
-      reacquire: () => controllerClient.reacquire(),
-      waitForPrimary: () => controllerClient.waitForPrimary(),
+      recover: (owner, epoch, report) => controllerClient.recover(owner, epoch, report),
+      attached: (owner) => controllerClient.attached(owner),
     });
     const previous = this._bootstrapTeardown;
     if (previous) {
@@ -413,6 +411,7 @@ class FrontendRuntime {
     signal?.throwIfAborted();
 
     let stopController = () => {};
+
     let stopScopePower: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
@@ -556,6 +555,7 @@ class FrontendRuntime {
     }
 
     // The user acknowledges RX failure even if automatic teardown retired the lease.
+    controllerClient.attached?.(audioManager);
     setRxError(false);
     const lease = this._rxAudioLease;
     this._rxAudioLease = null;

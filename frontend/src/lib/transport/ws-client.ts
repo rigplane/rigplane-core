@@ -192,14 +192,6 @@ export class WsChannel {
   private reconnectPendingVisibility = false;
   private controllerEpoch = 0;
   private opening = 0;
-  /**
-   * MOR-5728: the media-channel keyed-refusal episode. `idle` → a keyed
-   * socket died before opening: re-claim once and let the re-auth cascade
-   * retry once (`armed`) → the retry also failed: the refusal was reported
-   * (`reported`) and the normal backoff loop keeps trying quietly. A
-   * successful open or an intentional disconnect returns to `idle`.
-   */
-  private _refusalEpisode: 'idle' | 'armed' | 'reported' = 'idle';
   /** True once any socket of this channel reached 'open' — page-load failures stay quiet. */
   private _everOpened = false;
   /** True when the keyed-refusal policy claimed the latest pre-open close. */
@@ -207,6 +199,10 @@ export class WsChannel {
   private _keyedRefusalHandler: ((reason: string | null) => void) | null = null;
 
   constructor(private readonly control = true) {
+    if (control) controllerClient.onRefusal((error) => {
+      const code = error?.code ?? 'controller_invalid';
+      this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
+    });
     controllerClient.onLoss(() => {
       this.sendQueue = [];
       this.pendingPttRelease = null;
@@ -237,7 +233,7 @@ export class WsChannel {
       this.cancelNonPtt('controller_reauth');
       const resume = canReconnectChannel() && !this.intentionalClose && !!this.url;
       this._teardownChannel();
-      if (resume) this.connect(this.url);
+      if (resume && controllerClient.session) this.connect(this.url);
     });
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this._onVisibilityChange);
@@ -321,6 +317,7 @@ export class WsChannel {
     this.setState(this.attempt === 0 ? 'connecting' : 'reconnecting');
     void (controllerClient.remote ? Promise.resolve() : controllerClient.prepare())
       .then(() => {
+        if (controllerClient.remote && !controllerClient.session) throw new ControllerClientError('controller_lost');
         const epoch = controllerClient.epoch;
         const ready = this.control ? Promise.resolve() : controllerClient.waitForPrimary();
         return ready.then(() => {
@@ -371,7 +368,7 @@ export class WsChannel {
       // page-load-quiet gate: only a channel that once connected may raise the
       // generic attach-failure notice).
       this._everOpened = true;
-      this._refusalEpisode = 'idle';
+      controllerClient.attached(this);
       this._keyedRefusalOwned = false;
       this.setState('connected');
       if (
@@ -464,7 +461,7 @@ export class WsChannel {
       this.trackedNonPttCommands.clear();
       this.trackedLifecycleCommands.clear();
       this.ws = null;
-      if (this.control && !this.intentionalClose
+      if (this.control && opened && !this.intentionalClose
         && controllerClient.session && controllerClient.valid(epoch)) {
         controllerClient.lose();
         return;
@@ -478,22 +475,25 @@ export class WsChannel {
       // retry (or a failed re-claim) is reported, once per episode. Keyless
       // failures — the page opens the spectrum before the key exists — never
       // enter this policy.
-      const keyedRefusal = !this.control && !opened && !this.intentionalClose
+      const keyedRefusal = !opened && !this.intentionalClose
         && protocols.length > 0 && controllerClient.sessionMode
-        && controllerClient.current(epoch) && canReconnectChannel();
+        && (this.control ? controllerClient.valid(epoch) : controllerClient.current(epoch)) && canReconnectChannel();
       this._keyedRefusalOwned = keyedRefusal;
       this.setState('disconnected', !opened && !this.intentionalClose ? 'pre-open-close' : undefined);
       if (keyedRefusal) {
-        if (this._refusalEpisode === 'idle') {
-          this._refusalEpisode = 'armed';
-          void this._reauthMediaChannel();
-          return;  // the re-auth cascade reconnects this channel
-        }
-        if (this._refusalEpisode === 'armed') {
-          this._refusalEpisode = 'reported';
-          this._emitKeyedRefusal(null);
-        }
-        // 'reported': stay quiet; the normal backoff below keeps trying.
+        // Capture the notification sink before control teardown retires its subscriber.
+        const notify = this._keyedRefusalHandler;
+        const report = (error: ControllerClientError | null) => {
+          if (this.control) {
+            const code = error?.code ?? 'controller_invalid';
+            this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
+          } else notify?.(error?.code ?? null);
+        };
+        void controllerClient.recover(this, epoch, report, false, undefined, !this.control)
+          .then(() => {
+            if (!this.intentionalClose) this._scheduleMediaRetry();
+          });
+        return;
       }
       if (!this.intentionalClose && canReconnectChannel()) {
         if (isTabHidden()) {
@@ -518,8 +518,6 @@ export class WsChannel {
   }
 
   disconnect() {
-    // An intentional disconnect ends the keyed-refusal episode (MOR-5728).
-    this._refusalEpisode = 'idle';
     this._keyedRefusalOwned = false;
     this._teardownChannel();
   }
@@ -571,27 +569,12 @@ export class WsChannel {
     };
   }
 
-  /** Re-claim the session once after a keyed refusal; the cascade retries. */
-  private async _reauthMediaChannel(): Promise<void> {
-    try {
-      await controllerClient.reacquire();
-    } catch (error) {
-      // The re-claim itself was refused: its closed code IS the refusal
-      // reason the server returned. The episode's retry never ran.
-      if (this._refusalEpisode === 'armed') {
-        this._refusalEpisode = 'reported';
-        this._emitKeyedRefusal(error instanceof ControllerClientError ? error.code : null);
-      }
-    }
-  }
-
-  private _emitKeyedRefusal(reason: string | null): void {
-    console.warn(`[ws] channel refused by the station: ${reason ?? 'no reason given'}`);
-    try {
-      this._keyedRefusalHandler?.(reason);
-    } catch (error) {
-      console.error('[ws] keyed-refusal subscriber failed', error);
-    }
+  private _scheduleMediaRetry(): void {
+    if (this.ws || this.reconnectTimer !== null || !canReconnectChannel()) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this._open();
+    }, calcBackoff(this.attempt++));
   }
 
   send(cmd: WsCommand): boolean {
