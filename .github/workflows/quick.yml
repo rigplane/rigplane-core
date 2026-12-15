@@ -99,6 +99,7 @@ jobs:
       ci: ${{ steps.paths.outputs.ci }}
       docs: ${{ steps.paths.outputs.docs }}
       web: ${{ steps.paths.outputs.web }}
+      deps: ${{ steps.paths.outputs.deps }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       shadow_report: ${{ steps.shadow-mapped.outputs.report }}
     steps:
@@ -718,7 +719,10 @@ jobs:
           --gate tests/golden/validation/ftx1.dry-run.json
 
       - name: Type-check web boundary
-        if: needs.classify.outputs.core == 'true' && needs.classify.outputs.frontend == 'true'
+        # core#5257: dependency-lock PRs (deps) select core but not frontend;
+        # without the deps disjunct this step never ran for them and a stub
+        # break (numpy 2.5) surfaced red on main instead of on the PR.
+        if: needs.classify.outputs.core == 'true' && (needs.classify.outputs.frontend == 'true' || needs.classify.outputs.deps == 'true')
         run: uv run mypy --strict src/rigplane/web
 
       - name: Web Python subset (frontend-only changes)

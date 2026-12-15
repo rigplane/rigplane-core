@@ -500,6 +500,46 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         )
         self.assertIn("uv run pytest tests/web tests/test_web_*.py", quick)
 
+    def test_dependency_lock_changes_select_the_web_boundary_typecheck(
+        self,
+    ) -> None:
+        # core#5257: a lock-only PR (uv.lock / pyproject.toml) selects the core
+        # route but not the frontend route, so the "Type-check web boundary"
+        # step — gated on core && frontend — never ran for it, and the numpy
+        # 2.5 stub break surfaced red on main instead of on the PR.
+        for paths, expected in (
+            (["uv.lock"], True),  # lock-only diff
+            (["pyproject.toml"], True),  # pyproject-only diff
+            (["pyproject.toml", "uv.lock"], True),
+            (["src/rigplane/audio/bridge.py"], False),  # unrelated diff
+            (["frontend/src/lib/meter.ts"], False),
+            (["docs/guide.md"], False),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(CLASSIFIER.selects_dependency_lock(paths), expected)
+        # The dependency pair is the one CORE_EXACT already names (core#5257).
+        self.assertEqual(CLASSIFIER.DEPS_EXACT, {"pyproject.toml", "uv.lock"})
+        self.assertLessEqual(set(CLASSIFIER.DEPS_EXACT), set(CLASSIFIER.CORE_EXACT))
+        # A lock-only diff stays core-only: the widened step condition, not the
+        # frontend route, is what runs the boundary check for it.
+        self.assertEqual(
+            CLASSIFIER.classify(["uv.lock"]),
+            {"core": True, "frontend": False, "ci": False, "docs": False},
+        )
+        # quick.yml wires the new output and the widened step condition; the
+        # run line itself is owned by the boundary-check fix (core#5266).
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        self.assertIn("deps: ${{ steps.paths.outputs.deps }}", quick)
+        step = quick.split("      - name: Type-check web boundary\n", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertIn(
+            "if: needs.classify.outputs.core == 'true' && "
+            "(needs.classify.outputs.frontend == 'true' || "
+            "needs.classify.outputs.deps == 'true')",
+            step,
+        )
+        self.assertIn("run: uv run mypy --strict src/rigplane/web", step)
+
     def test_quick_halves_run_in_parallel_behind_the_required_aggregator(
         self,
     ) -> None:

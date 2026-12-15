@@ -45,6 +45,14 @@ CORE_EXACT = {
     "tests/test_check_radio_smoke.py",
     "tests/test_publish_radio_smoke_gate.py",
 }
+# core#5257: the dependency-lock pair (already named in CORE_EXACT above). A PR
+# that touches only these files selects the core route but not the frontend
+# route, so quick.yml's "Type-check web boundary" step — gated on
+# core && frontend — never ran for dependency updates, and the numpy 2.5 stub
+# break surfaced red on main instead of on the PR. The classifier exposes this
+# pair as the separate `deps` output so quick.yml can run the boundary type
+# check for such diffs too.
+DEPS_EXACT = {"pyproject.toml", "uv.lock"}
 # Rule (not a hand list): machine-readable data files under docs/ are never
 # documentation, because tests parse them — e.g.
 # tests/architecture/test_ui_radio_control_contract.py and
@@ -203,6 +211,11 @@ def selects_web_python_subset(paths: Sequence[str]) -> bool:
     return any(is_frontend_source(path) for path in dict.fromkeys(paths))
 
 
+def selects_dependency_lock(paths: Sequence[str]) -> bool:
+    """True when the diff touches the dependency manifests (pyproject.toml/uv.lock)."""
+    return any(path in DEPS_EXACT for path in dict.fromkeys(paths))
+
+
 def _ensure_commit(repo: Path, sha: str) -> None:
     present = subprocess.run(
         ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
@@ -263,7 +276,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv or sys.argv[1:])
     try:
         paths = changed_paths(args.repo, base=args.base, head=args.head)
-        result = {**classify(paths), "web": selects_web_python_subset(paths)}
+        result = {
+            **classify(paths),
+            "web": selects_web_python_subset(paths),
+            "deps": selects_dependency_lock(paths),
+        }
     except ClassificationError as exc:
         print(f"quick path classification failed: {exc}", file=sys.stderr)
         return 2
