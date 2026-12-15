@@ -114,7 +114,9 @@ def ws_statuses(socket):
     return statuses
 
 
-SDR_STATUS_DOCUMENTS = Path(__file__).parents[1] / "fixtures" / "sdr-status-documents.json"
+SDR_STATUS_DOCUMENTS = (
+    Path(__file__).parents[1] / "fixtures" / "sdr-status-documents.json"
+)
 
 
 @pytest.fixture
@@ -384,9 +386,7 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
             assert provider.failure_reason == reason
             assert provider.failure_detail == str(failure)
             await virtual_clock.elapse(1.0)
-            await await_until(
-                lambda: ws_statuses(control)[-1]["reasonCode"] == reason
-            )
+            await await_until(lambda: ws_statuses(control)[-1]["reasonCode"] == reason)
             document = await assert_status(server, control, "reconnecting")
             assert document["reasonCode"] == reason
             assert document["lastError"] == str(failure)
@@ -404,8 +404,10 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
             assert provider.failure_detail is None
             await virtual_clock.elapse(1.0)
             await await_until(
-                lambda: ws_statuses(control)[-1]["reasonCode"] is None
-                and ws_statuses(control)[-1]["state"] == "streaming"
+                lambda: (
+                    ws_statuses(control)[-1]["reasonCode"] is None
+                    and ws_statuses(control)[-1]["state"] == "streaming"
+                )
             )
             document = await assert_status(server, control, "streaming")
             assert document["reasonCode"] is None
