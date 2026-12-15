@@ -15,6 +15,7 @@ from rigplane.sdr.protocol import IqStartGuard
 from rigplane.sdr.runtime import register_source_kind
 from rigplane.sdr.types import SdrConfig, SoapySourceSpec
 from rigplane.testing.timing import await_until
+from rigplane.web import server as server_module
 from rigplane.web.server import WebConfig, WebServer
 from test_audio_scope_dispatch import _seed_audio_facts
 from test_web_server_coverage import _store_observation
@@ -41,7 +42,8 @@ class GuardedProvider(FakeIqSource):
 async def test_web_seeds_guard_from_observed_rx_deadline_before_open(
     initial, virtual_clock, monkeypatch
 ):
-    virtual_clock.scope_to(monkeypatch, state_store)
+    virtual_clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(state_store, "time", server_module.time)
     provider = GuardedProvider(center_freq_hz=0, sample_rate_hz=48_000)
     assert isinstance(provider, IqStartGuard)
     server = make_server(provider)
@@ -74,7 +76,8 @@ async def test_web_seeds_guard_from_observed_rx_deadline_before_open(
 async def test_web_updates_guard_without_extending_rx_evidence_and_holds_after_tx(
     virtual_clock, monkeypatch
 ):
-    virtual_clock.scope_to(monkeypatch, state_store)
+    virtual_clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(state_store, "time", server_module.time)
     provider = GuardedProvider(center_freq_hz=0, sample_rate_hz=48_000)
     server = make_server(provider)
 

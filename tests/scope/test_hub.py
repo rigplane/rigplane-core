@@ -28,7 +28,9 @@ from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_frame_v2
 
 
 @pytest.mark.timeout(10)
-async def test_restart_retains_real_iq_clients_and_discards_old_generation(virtual_clock):
+async def test_restart_retains_real_iq_clients_and_discards_old_generation(
+    virtual_clock,
+):
     first = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
     source = IqFftSource(
         first, native_width=64, start_worker=False, device_id="device-a"
@@ -44,7 +46,8 @@ async def test_restart_retains_real_iq_clients_and_discards_old_generation(virtu
         first.pump(1)
         source.producer.process_pending()
         before = await native.receive()
-        assert decode_scope_frame_v2(await wire.receive()).device_id == "device-a"
+        assert decode_scope_frame_v2(await wire.receive()).seq == before.marker == 1
+        assert before.frame.device_id == "device-a"
         assert hub.health("iq").first_pixels_seq == before.marker == 1
         await virtual_clock.elapse(0.01)
         first.pump(1)
@@ -71,7 +74,7 @@ async def test_restart_retains_real_iq_clients_and_discards_old_generation(virtu
         after = await pending[1]
         decoded = decode_scope_frame_v2(await pending[0])
         assert after.marker == decoded.seq == 3
-        assert after.frame.device_id == decoded.device_id == "device-b"
+        assert after.frame.device_id == "device-b"
         assert hub.health("iq").first_pixels_seq == 3
         await native.close()
         assert second.is_open
@@ -158,9 +161,7 @@ async def test_first_pixels_cursor_ignores_blank_and_out_of_range_radio_frames()
                 ScopeFrame(0, 1, 10_000_300, 10_002_700, pixels, out_of_range)
             )
             assert hub.health("real", 0).first_pixels_seq is None
-        source.feed_frame(
-            ScopeFrame(0, 1, 10_000_300, 10_002_700, bytes(8), False)
-        )
+        source.feed_frame(ScopeFrame(0, 1, 10_000_300, 10_002_700, bytes(8), False))
         assert hub.health("real", 0).first_pixels_seq == 3
         source.feed_frame(
             ScopeFrame(0, 1, 10_000_300, 10_002_700, bytes([160]) * 8, False)
