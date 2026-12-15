@@ -26,10 +26,12 @@ from rigplane.scope.models import (
 from rigplane.sdr.controller import SdrScopeController
 from rigplane.sdr.iq_scope import IqFftScope
 from rigplane.sdr.protocol import (
+    IqFailureSource,
     IqResolvedSource,
     IqRetuneSource,
     IqScopeSink,
     IqSource,
+    IqStartGuard,
 )
 from rigplane.sdr.types import (
     IqBlock,
@@ -106,7 +108,7 @@ class IqFftSource:
         self._overflow_times: deque[float] = deque()
         self._stats_lock = threading.Lock()
         self._failure_reason: IqFailureReason | None = None
-        self._last_error: str | None = None
+        self._failure_detail: str | None = None
         self._producer = self._make_producer() if provider is not None else None
 
     @property
@@ -178,21 +180,23 @@ class IqFftSource:
     # Compatibility until the web status (PR4) reads failure_reason/failure_detail; removed in PR4.
     @property
     def last_error(self) -> str | None:
-        return self._last_error
+        return self.failure_detail
 
     @property
     def failure_reason(self) -> IqFailureReason | None:
-        if self._active:
-            return (
-                getattr(self._provider, "failure_reason", None) or self._failure_reason
-            )
+        if self._active and isinstance(self._provider, IqFailureSource):
+            return self._provider.failure_reason or self._failure_reason
         return self._failure_reason
 
     @property
     def failure_detail(self) -> str | None:
-        if self._active and getattr(self._provider, "failure_reason", None):
-            return getattr(self._provider, "failure_detail", None)
-        return None
+        if (
+            self._active
+            and isinstance(self._provider, IqFailureSource)
+            and self._provider.failure_reason is not None
+        ):
+            return self._provider.failure_detail
+        return self._failure_detail
 
     @property
     def external_retune(self) -> IqRetune | None:
@@ -279,7 +283,7 @@ class IqFftSource:
         if self._close_pending:
             await self.stop()
         self._active = True
-        self._last_error = None
+        self._failure_detail = None
         self.last_live_frame_at = None
         with self._stats_lock:
             self._overflow_count = 0
@@ -322,13 +326,14 @@ class IqFftSource:
             provider.open()
             self._event_loop_lag_max_s = 0.0
             self._schedule_lag_probe()
+            self._failure_reason = None
             self._schedule_controller()
         except BaseException as exc:
             try:
                 await self.stop()
             finally:
                 if isinstance(exc, Exception):
-                    self._last_error = str(exc)
+                    self._failure_detail = str(exc)
                     self._failure_reason = (
                         exc.reason
                         if isinstance(exc, IqSourceError)
@@ -348,7 +353,8 @@ class IqFftSource:
         if not self._active and not self._close_pending:
             return
         if self._active:
-            self._last_error = None
+            self._failure_reason = None
+            self._failure_detail = None
         self._started_at = None
         self._active = False
         if self._timer is not None:
@@ -364,11 +370,15 @@ class IqFftSource:
         def close() -> None:
             try:
                 try:
-                    if isinstance(provider, IqRetuneSource):
-                        provider.on_retune(None)
+                    if isinstance(provider, IqStartGuard):
+                        provider.set_start_allowed_until(None)
                 finally:
-                    if provider is not None:
-                        provider.on_block(None)
+                    try:
+                        if isinstance(provider, IqRetuneSource):
+                            provider.on_retune(None)
+                    finally:
+                        if provider is not None:
+                            provider.on_block(None)
             finally:
                 try:
                     if provider is not None:
@@ -402,6 +412,7 @@ class IqFftSource:
         self._controller_factory = replacement._controller_factory
         self._invert_spectrum = replacement._invert_spectrum
         self._failure_reason = None
+        self._failure_detail = None
 
     def _external_retuned(
         self, controller: SdrScopeController, event: IqRetune
@@ -493,6 +504,7 @@ class IqFftSource:
         if not self.tx_frozen and self._loop is not None:
             self.last_live_frame_at = self._loop.time()
             self._failure_reason = None
+            self._failure_detail = None
         native = NativeFrame(
             None,
             Coverage(frame.start_freq_hz, frame.end_freq_hz),

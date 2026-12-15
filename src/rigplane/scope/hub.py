@@ -221,12 +221,14 @@ class ScopeHub:
 
         async def transition() -> None:
             demanded = any(client._max_fps > 0 for client in source.clients)
-            self._detach(source)
-            source.health.clear()
-            for client in source.clients:
-                client._clear_frames()
             try:
-                await self._stop(source)
+                try:
+                    self._detach(source)
+                finally:
+                    source.health.clear()
+                    for client in source.clients:
+                        client._clear_frames()
+                    await self._stop(source)
                 configure()
                 if demanded:
                     await self._start(source_id, source)
