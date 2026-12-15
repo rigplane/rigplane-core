@@ -1,6 +1,7 @@
 import { apiFetch, rawApiFetch } from '../api/api-fetch';
 import { getAuthHeaders } from '../auth';
 import { CONTROLLER_TOAST_CODES } from '../controller-toast-codes';
+import { decodeControllerStatus } from '../types/protocol';
 
 export { CONTROLLER_TOAST_CODES };
 
@@ -155,11 +156,10 @@ export class ControllerClient {
             headers: { ...getAuthHeaders(), ...this.headers() }, signal, redirect: 'error',
           }).catch(() => null);
           const error = probe === null ? null : await ControllerClientError.fromResponse(probe);
-          const status: unknown = this.remote && probe?.ok ? await probe.clone().json().catch(() => null) : null;
-          const unknownSession = record(status) && status.protocol_version === 1
-            && status.mode === 'remote' && (status.state === 'idle'
-              || (typeof status.generation === 'number' && Number.isSafeInteger(status.generation)
-                && status.generation !== this.#grant?.generation));
+          const status = this.remote && probe?.ok
+            ? decodeControllerStatus(await probe.clone().json().catch(() => null)) : null;
+          const unknownSession = this.remote && (status === null || status.mode !== 'remote'
+            || status.state !== 'held' || status.generation !== this.#grant?.generation);
           if (error?.code !== 'controller_invalid' && !unknownSession
             && epoch === this.epoch && this.recoveryClaim?.epoch !== epoch) {
             if (current()) this.recoveries.delete(owner);
@@ -204,7 +204,9 @@ export class ControllerClient {
     };
     const response = await send();
     const error = await ControllerClientError.fromResponse(response);
-    if (error?.code !== 'controller_invalid' || init?.signal?.aborted) return response;
+    if (error?.code !== 'controller_invalid') return response;
+    if ((init?.method ?? 'GET').toUpperCase() !== 'GET') throw error;
+    if (init?.signal?.aborted) return response;
     const owner = {};
     const report: RefusalReporter = (failure) => {
       for (const callback of [...this.refusals]) { try { callback(failure); } catch { /* isolate subscribers */ } }
