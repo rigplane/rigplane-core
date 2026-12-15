@@ -277,6 +277,8 @@ describe('one managed scope owner through the real region and panel', () => {
   ] as const)('projects SDR %s / %s through the real host and scope channel', async (state, reasonCode, testId, text) => {
     setCapabilities({ ...getCapabilities()!, scopeSource: 'sdr',
       scopeSources: ['iq_fft'], scopeDefaultSourceId: 'iq_fft' });
+    const caps = getCapabilities()!;
+    h.scope.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
     deliver(s => { s.sdr = { state, reasonCode, device: 'driver=fake', sampleRateHz: 48_000,
       spanHz: 12_000, txFrozen: false, overflowCount: 0, overflowPerMin: 0,
       lastError: 'SUPPORT-ONLY DETAIL' }; });
@@ -293,6 +295,8 @@ describe('one managed scope owner through the real region and panel', () => {
     wire.frame(0, [0, 128, 255], scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
       pixels: new Uint8Array([0, 128, 255]), viewStartHz: 14_000_000, viewEndHz: 14_100_000 }));
     draw();
+    expect(h.scope.hardwareScopeFrameLive).toBe(true);
+    expect(h.scope.stream('hardware').selectedSlot).toBe('iq_fft:*');
     expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
     for (const id of ['scope-sdr-starting-overlay', 'scope-sdr-reconnecting-overlay', 'scope-sdr-reason-overlay']) {
       expect(target.querySelector(`[data-testid="${id}"]`)).toBeNull();
