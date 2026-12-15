@@ -1,4 +1,6 @@
-import { loadScopeControlGolden, loadScopeWireGolden, scopeWire, scopeWireGoldenNames as names } from './scope-wire-fixture';
+import {
+  loadScopeControlGolden, loadScopeWireGolden, scopeWire, scopeWireGoldenFrame, scopeWireGoldenNames as names,
+} from './scope-wire-fixture';
 import { describe, expect, it } from 'vitest';
 import { ingressScopeFrame, parseCurrentScopeFrame, parseScopeGranted } from '../adapters/scope-adapter';
 import type { ScopeLevels } from '../scope-frame';
@@ -16,25 +18,15 @@ function pixelOffset(buffer: ArrayBuffer): number {
   return offset;
 }
 
-/** The levels TLV a sidecar states, mapped from the producer's field names; nothing when it states none. */
-function goldenLevels(sidecar: Record<string, unknown>): { levels?: ScopeLevels } {
-  const raw = sidecar.levels;
-  if (raw === null || typeof raw !== 'object') return {};
-  const { level_max, db_floor, db_per_step } = raw as Record<string, unknown>;
-  return typeof level_max === 'number' && typeof db_floor === 'number' && typeof db_per_step === 'number'
-    ? { levels: { levelMax: level_max, dbFloor: Math.fround(db_floor), dbPerStep: Math.fround(db_per_step) } }
-    : {};
-}
-
 describe('shared Python v2 scope wire fixtures', () => {
   it('exposes the wire decoders from the pure frame contract', async () => {
     expect(await import('../scope-frame')).toMatchObject({ parseCurrentScopeFrame, parseScopeGranted });
   });
   it('discovers the producer fixtures with their sidecars', () => {
-    // MOR-5509 S1: the list grows with `iq_fft_levels.bin` (lane S1-wire); the eight it
-    // grew from stay pinned.
+    // MOR-5509 S1: `iq_fft_levels.bin` (lane S1-wire, the levels TLV) joins the
+    // eight the list grew from; the Python suite pins the same nine.
     expect(names).toEqual(expect.arrayContaining([
-      'audio_fft.bin', 'desktop_2800.bin', 'iq_fft.bin', 'out_of_range.bin',
+      'audio_fft.bin', 'desktop_2800.bin', 'iq_fft.bin', 'iq_fft_levels.bin', 'out_of_range.bin',
       'partial_coverage.bin', 'pixels_null.bin', 'radio.bin', 'rigdeck_1024.bin',
     ]));
     for (const name of names) expect(() => loadScopeWireGolden(name)).not.toThrow();
@@ -45,14 +37,9 @@ describe('shared Python v2 scope wire fixtures', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(result.reason);
     const frame = result.frame;
-    expect(frame).toEqual({
-      source: expected.source, sourceId: expected.source_id, deviceId: expected.device_id ?? undefined,
-      viewStartHz: expected.view_start_hz, viewEndHz: expected.view_end_hz,
-      coverageStartHz: expected.coverage_start_hz, coverageEndHz: expected.coverage_end_hz,
-      width: expected.width, pixels: expected.pixels === null ? null : Uint8Array.from(expected.pixels),
-      outOfRange: expected.out_of_range, epoch: expected.epoch, seq: expected.seq, sentAtMs: expected.sent_at_ms,
-      ...goldenLevels(expected as unknown as Record<string, unknown>),
-    });
+    // The whole producer document, `receiver` included; `deviceId` and `levels`
+    // only where the sidecar states them (no fixture carries a device id).
+    expect(frame).toEqual(scopeWireGoldenFrame(expected));
     expect(Object.isFrozen(frame)).toBe(true);
     if (frame.pixels) {
       expect(frame.pixels.buffer).toBe(buffer);
@@ -183,13 +170,18 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     const buffer = mutate(new Uint8Array(scopeWire({ deviceId: 'x' }))).buffer as ArrayBuffer;
     expect(parseCurrentScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'device id' });
   });
-  it.skipIf(!names.includes('iq_fft_levels.bin'))('decodes the producer levels fixture iq_fft_levels.bin', () => {
+  it('decodes the producer levels fixture iq_fft_levels.bin', () => {
     const { buffer, expected } = loadScopeWireGolden('iq_fft_levels.bin');
     const result = ingressScopeFrame(buffer, context);
     expect(result.ok).toBe(true); if (!result.ok) throw new Error(result.reason);
-    expect(result.frame.levels).toEqual(goldenLevels(expected as unknown as Record<string, unknown>).levels);
+    // Flag 0x08 with TLV 0x01 and no device-id block: the sidecar's `levels`,
+    // then the bins after the header, the source id, the u16 length and the
+    // 11 record bytes (2 header + 9 value), still a view of the same buffer.
+    expect(new DataView(buffer).getUint8(2)).toBe(0x02 | 0x08);
+    expect(result.frame.levels).toEqual(scopeWireGoldenFrame(expected).levels);
+    expect(result.frame).not.toHaveProperty('deviceId');
     expect(result.frame.pixels!.buffer).toBe(buffer);
-    expect(result.frame.pixels!.byteOffset).toBeGreaterThan(56 + new DataView(buffer).getUint8(3));
+    expect(result.frame.pixels!.byteOffset).toBe(56 + new DataView(buffer).getUint8(3) + 2 + 11);
   });
 });
 

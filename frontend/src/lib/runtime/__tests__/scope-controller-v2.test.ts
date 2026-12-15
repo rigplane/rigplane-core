@@ -285,7 +285,7 @@ describe('MOR-5509 S1: feature negotiation and unknown flags (design 3.7)', () =
     expect(hardware.latest('radio:0')?.seq).toBe(6);
     await owner.hardwareScopeDriver.stop(handle);
   });
-  it('asks a surface that states no rate for the source own maxFps, and keeps the rate a surface states (MOR-5509 S1)', async () => {
+  it('asks a surface that states no rate for min(20, the source ceiling), and keeps the rate a surface states (MOR-5509 S1)', async () => {
     const previous = getCapabilities();
     const facts: CanvasSurfaceFacts = { cssW: 390, cssH: 50, backingW: 390, backingH: 50, pixelScale: 1, visible: true };
     const { port, change } = channel(); const owner = new ScopeController(() => port as unknown as WsChannel);
@@ -302,7 +302,8 @@ describe('MOR-5509 S1: feature negotiation and unknown flags (design 3.7)', () =
       expect(hardware.subscriptions).toEqual(expected(10));
       capped.destroy();
       const own = surface();
-      expect(hardware.subscriptions).toEqual(expected(30));
+      // The radio's ceiling is 30; the display rate of track 1 stays 20 (Revision 5).
+      expect(hardware.subscriptions).toEqual(expected(20));
       own.destroy();
       await owner.hardwareScopeDriver.stop(handle);
     } finally {

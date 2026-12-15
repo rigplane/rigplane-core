@@ -1651,11 +1651,14 @@ describe('SpectrumPanel component', () => {
     expect(zoomWidths(target, 'scope-zoom-in', 24).at(-1)).toBeCloseTo(4 * 100_000 / 475, 6);
   });
 
-  it('keeps a radio scope at its own preset ends and asks for its own frame rate (MOR-5509 S1)', async () => {
+  it('keeps a radio scope at its own preset ends and at the display rate of 20, under its ceiling (MOR-5509 S1)', async () => {
     runtimeHarness.state.currentCaps = validateCapabilities({ ...structuredClone(IC7300_CAPABILITIES), ...spanCapabilities, model: 'IC-705',
       scopeSourceCaps: { radio: RADIO_CAP } });
     const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
-    expect(subscriptionOf(target)).toMatchObject({ sourceId: 'radio', maxFps: RADIO_CAP.maxFps });
+    // Revision 5: the radio's 30 is a ceiling. Track 1 leaves the radio panorama at 20,
+    // so an SDR stage does not scroll its waterfall 1.5 times faster.
+    expect(RADIO_CAP.maxFps).toBe(30);
+    expect(subscriptionOf(target)).toMatchObject({ sourceId: 'radio', maxFps: 20 });
     expect(zoomWidths(target, 'scope-zoom-out', 8).at(-1)).toBe(Math.max(...spanCapabilities.span_choices_hz));
     expect(zoomWidths(target, 'scope-zoom-in', 20).at(-1)).toBeCloseTo(4 * (Math.min(...spanCapabilities.span_choices_hz) / 475), 6);
   });

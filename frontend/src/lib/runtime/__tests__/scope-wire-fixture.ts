@@ -87,17 +87,45 @@ export const scopeFixtures = {
 
 const goldenRoot = resolve(process.cwd(), '../tests/fixtures/scope-wire');
 export const scopeWireGoldenNames = readdirSync(goldenRoot).filter(name => name.endsWith('.bin')).sort();
+/**
+ * One producer sidecar as `rigplane_testkit/scope_golden.py` writes it
+ * (`scope_golden_document`), field names included. The two optional wire facts
+ * are keys only where the frame carries them: `device_id` (the device-id
+ * block, flag 0x04) and `levels` (TLV 0x01 in the extension area, flag 0x08).
+ * No shared fixture carries a device id today: the hub keeps it off the wire.
+ */
 type ScopeWireGolden = {
   source: ScopeFrame['source']; source_id: string; receiver: number | null;
   view_start_hz: number; view_end_hz: number; coverage_start_hz: number; coverage_end_hz: number;
   width: number; pixels: number[] | null; out_of_range: boolean; epoch: number; seq: number; sent_at_ms: number | null;
-  /** MOR-5509 S1 (PR #5262 device-id block): present when the fixture carries one. */
-  device_id?: string | null;
+  device_id?: string;
+  levels?: { level_max: number; db_floor: number; db_per_step: number };
 };
 export function loadScopeWireGolden(name: string): { buffer: ArrayBuffer; expected: ScopeWireGolden } {
   const bytes = readFileSync(resolve(goldenRoot, name));
   return { buffer: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
     expected: JSON.parse(readFileSync(resolve(goldenRoot, name.replace('.bin', '.json')), 'utf8')) };
+}
+
+/**
+ * The sidecar as the client's frame contract states it — the fields
+ * `tests/scope/test_wire_v2.py: parse_fixture_json` reads for the Python
+ * decoder: all of them and nothing else. `deviceId` and `levels` are keys only
+ * where the sidecar has them, and the dB pair is float32 as the wire carries
+ * it. The return type makes a dropped field a compile error, not a red test.
+ */
+export function scopeWireGoldenFrame(sidecar: ScopeWireGolden): ScopeFrame {
+  const { levels } = sidecar;
+  return {
+    source: sidecar.source, sourceId: sidecar.source_id, receiver: sidecar.receiver,
+    ...(sidecar.device_id === undefined ? {} : { deviceId: sidecar.device_id }),
+    ...(levels === undefined ? {} : { levels: {
+      levelMax: levels.level_max, dbFloor: Math.fround(levels.db_floor), dbPerStep: Math.fround(levels.db_per_step) } }),
+    viewStartHz: sidecar.view_start_hz, viewEndHz: sidecar.view_end_hz,
+    coverageStartHz: sidecar.coverage_start_hz, coverageEndHz: sidecar.coverage_end_hz,
+    width: sidecar.width, pixels: sidecar.pixels === null ? null : Uint8Array.from(sidecar.pixels),
+    outOfRange: sidecar.out_of_range, epoch: sidecar.epoch, seq: sidecar.seq, sentAtMs: sidecar.sent_at_ms,
+  };
 }
 
 /** MOR-4532: the shared control documents tests/scope/test_wire_v2.py also decodes. */

@@ -44,7 +44,7 @@
   import { scopeSlotKey } from '../../lib/runtime/adapters/scope-adapter';
   import {
     createScopeView, confirmedFollowLegView, panView, viewCenterHz, zoomView, scopeSubscription, scopeSubscriptionSurface,
-    scopeSourceMaxFps, scopeSpanLimits, type ScopeSpanLimits,
+    scopeRequestedMaxFps, scopeSpanLimits, type ScopeSpanLimits,
     type View, type ScopeGranted,
   } from '../../lib/runtime/scope-view';
   import type { ScopeSourceCap } from '../../lib/types/capabilities';
@@ -1056,8 +1056,9 @@
     return scopeSubscription({
       sourceId: stream.sourceId,
       receiver: audioFft || sdrSource ? null : scopeReceiver,
-      // MOR-5509 S1 (design 3.10): the rate asked for is the source's own, not a literal.
-      view, width: facts?.backingW ?? 0, visible: facts?.visible ?? false, maxFps: scopeSourceMaxFps(runtime.caps, stream.sourceId),
+      // MOR-5509 S1 (design 3.10, Revision 5): the rate asked for is min(20, the source's own ceiling) —
+      // 20 unless the source delivers less; never a literal for every source.
+      view, width: facts?.backingW ?? 0, visible: facts?.visible ?? false, maxFps: scopeRequestedMaxFps(runtime.caps, stream.sourceId),
       requestSeq: followRequestTracked ? requestSeq : undefined,
     });
   });
