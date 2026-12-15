@@ -327,7 +327,9 @@ def test_metrics_json_round_trip() -> None:
     seconds: StageSeconds = {"core": 0.2, "modes": 0.4}
     ratio: StageSeconds = {"core": 0.1, "modes": 0.2}
     metrics = DemodMetrics(
-        2.0, StageTiming.from_stage_seconds(seconds), StageTiming.from_stage_seconds(ratio)
+        2.0,
+        StageTiming.from_stage_seconds(seconds),
+        StageTiming.from_stage_seconds(ratio),
     )
     assert DemodMetrics.from_json(metrics.to_json()) == metrics
 
