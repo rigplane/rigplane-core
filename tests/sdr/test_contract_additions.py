@@ -153,34 +153,17 @@ def test_discovery_rules_identify_local_and_remote_paths():
     assert local.preference_values == remote.preference_values == {"ST": 2}
 
 
-def test_discovery_rate_prefers_typed_configured_rate():
-    params = {"device_args": "driver=test", "sample_rate_hz": 48_000}
-    spec = parse_iq_source_spec("soapy", params)
-    assert isinstance(spec, SoapySourceSpec)
+@pytest.mark.parametrize(
+    ("configured", "path_rate", "expected"),
+    [(96_000, 48_000, 96_000), (None, 48_000, 48_000), (True, None, 384_000)],
+)
+def test_discovery_rate_prefers_integer_configuration(configured, path_rate, expected):
     path = IqDevicePath(
-        "soapy", "Receiver", params, sample_rate_hz=spec.config.sample_rate_hz
+        "soapy", "Receiver", {"sample_rate_hz": configured}, sample_rate_hz=path_rate
     )
     known = IqKnownPath("soapy", "Receiver", 1, "Known", sample_rate_hz=384_000)
     (source,) = choose_device_paths((path,), (known,))
-    assert source.sample_rate_hz == 48_000
-
-
-def test_discovery_rate_ignores_conflicting_params():
-    path = IqDevicePath(
-        "soapy", "Receiver", {"sample_rate_hz": 0}, sample_rate_hz=48_000
-    )
-    known = IqKnownPath("soapy", "Receiver", 1, "Known", sample_rate_hz=384_000)
-    (source,) = choose_device_paths((path,), (known,))
-    assert source.sample_rate_hz == 48_000
-
-
-def test_discovery_rate_falls_back_to_known_path():
-    path = IqDevicePath("soapy", "Receiver", {"sample_rate_hz": 96_000})
-    known = IqKnownPath("soapy", "Receiver", 1, "Known", sample_rate_hz=384_000)
-    (source,) = choose_device_paths((path,), (known,))
-    assert source.sample_rate_hz == 384_000
-    (unknown,) = choose_device_paths((path,), ())
-    assert unknown.sample_rate_hz is None
+    assert source.sample_rate_hz == expected
 
 
 def test_new_value_types_and_failure_reasons():

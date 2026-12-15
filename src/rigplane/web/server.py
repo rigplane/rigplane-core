@@ -95,6 +95,7 @@ from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
+    OBSERVED_PTT_PATH,
     ObservedPtt,
     TxMeterLog,
     project_observed_ptt,
@@ -2093,14 +2094,18 @@ class WebServer:
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
 
-    def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool]:
+    def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool, float | None]:
         snapshot = self.command_state_store.snapshot()
         frequency = self._active_primary_freq_mode_value(snapshot, "freq_hz")
         freq_hz = frequency if isinstance(frequency, int) and frequency > 0 else None
-        tx_active = (
-            self.tx_active_hint() or project_observed_ptt(snapshot) is ObservedPtt.ON
-        )
-        return freq_hz, tx_active
+        observed_ptt = project_observed_ptt(snapshot)
+        tx_active = self.tx_active_hint() or observed_ptt is ObservedPtt.ON
+        rx_until_s: float | None = None
+        if not tx_active and observed_ptt is ObservedPtt.OFF:
+            field = snapshot.field(OBSERVED_PTT_PATH)
+            if field.max_age is not None:
+                rx_until_s = field.last_observed_monotonic + field.max_age
+        return freq_hz, tx_active, rx_until_s
 
     def _update_iq_radio_state(self) -> None:
         source = self._iq_scope_source

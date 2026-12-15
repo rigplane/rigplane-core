@@ -88,7 +88,7 @@ class IqSource(Protocol):
 
 @runtime_checkable
 class IqResolvedSource(Protocol):
-    """Optional acquisition readback contract; providers will implement it later."""
+    """Optional acquisition readback, implemented by Soapy, UDP and the fake."""
 
     @property
     def resolved_spec(self) -> IqSourceSpec | None:

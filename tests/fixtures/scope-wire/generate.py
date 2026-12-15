@@ -1,11 +1,12 @@
 """Regenerate the language-neutral fixtures with the production encoder."""
 
 import json
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
 from rigplane.scope.models import ScopeWireFrame
 from rigplane.web.protocol import encode_scope_frame_v2
+from rigplane_testkit.scope_golden import scope_golden_document
 
 
 def fixtures() -> dict[str, ScopeWireFrame]:
@@ -60,8 +61,7 @@ def fixtures() -> dict[str, ScopeWireFrame]:
 def generate(destination: Path) -> None:
     for name, frame in fixtures().items():
         destination.joinpath(name + ".bin").write_bytes(encode_scope_frame_v2(frame))
-        fields = asdict(frame)
-        fields["pixels"] = list(frame.pixels) if frame.pixels is not None else None
+        fields = scope_golden_document(frame)
         # One line per sidecar: pixels stay a JSON array (same contract),
         # just without the one-number-per-line pretty printing.
         destination.joinpath(name + ".json").write_text(
