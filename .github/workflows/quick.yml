@@ -669,7 +669,7 @@ jobs:
         # would fail collection on a clean runner before this contract runs.
         run: >-
           uv run --no-project --with pytest --with 'pyyaml>=6'
-          pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_shadow_mapped_tests.py
+          pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_shadow_mapped_tests.py tests/test_workflow_mypy_version.py
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
@@ -719,7 +719,9 @@ jobs:
 
       - name: Type-check web boundary
         if: needs.classify.outputs.core == 'true' && needs.classify.outputs.frontend == 'true'
-        run: uv run mypy --strict src/rigplane/web
+        run: |
+          # numpy 2.5 stubs use `type` statements: check with the interpreter's own version (MOR-5699)
+          uv run mypy --strict --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/web
 
       - name: Web Python subset (frontend-only changes)
         # Core selection already runs all of tests/ below — in
