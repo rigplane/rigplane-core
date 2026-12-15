@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import errno
 import math
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Literal
 from uuid import uuid4
 
 from rigplane.scope import ScopeFrame
 from rigplane.scope.levels import DEFAULT_PIXEL_MAX
+from rigplane.scope.stats import ScopePipelineStats
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -29,7 +32,9 @@ from rigplane.sdr.protocol import (
     IqRetuneSource,
     IqScopeSink,
     IqSource,
+    IqSourceStats,
     IqStartGuard,
+    IqStartupTiming,
 )
 from rigplane.sdr.types import (
     IqBlock,
@@ -40,6 +45,18 @@ from rigplane.sdr.types import (
 )
 
 FRAME_STALE_S = 2.0
+FIRST_START_GRACE_S = 20.0
+
+_DEFAULT_NATIVE_WIDTH = 689
+_DEFAULT_FPS = 20
+
+
+def iq_scope_capabilities(
+    *, native_width: int = _DEFAULT_NATIVE_WIDTH, fps: int = _DEFAULT_FPS
+) -> SourceCapabilities:
+    return SourceCapabilities(
+        (None,), ("free",), (), native_width, fps, "center ± sample_rate/2"
+    )
 
 
 class _CaptureSink:
@@ -72,8 +89,8 @@ class IqFftSource:
         provider: IqSource | None,
         *,
         fft_size: int = 4096,
-        native_width: int = 689,
-        fps: int = 20,
+        native_width: int = _DEFAULT_NATIVE_WIDTH,
+        fps: int = _DEFAULT_FPS,
         start_worker: bool = True,
         invert_spectrum: bool = False,
         provider_factory: Callable[[], IqSource] | None = None,
@@ -93,12 +110,17 @@ class IqFftSource:
         self._controller: SdrScopeController | None = None
         self._loop = loop
         self._timer: asyncio.TimerHandle | None = None
+        self._lag_timer: asyncio.TimerHandle | None = None
+        self._event_loop_lag_max_s = 0.0
         self._callbacks: list[Callable[[NativeFrame], None]] = []
         self._active = False
         self._close_pending = False
+        self._close_task: asyncio.Task[BaseException | None] | None = None
         self._started_at: float | None = None
         self.last_live_frame_at: float | None = None
         self._overflow_count = 0
+        self._overflow_times: deque[float] = deque()
+        self._stats_lock = threading.Lock()
         self._failure_reason: IqFailureReason | None = None
         self._failure_detail: str | None = None
         self._producer = self._make_producer() if provider is not None else None
@@ -139,8 +161,45 @@ class IqFftSource:
         return self._started_at
 
     @property
+    def stream_activated_at(self) -> float | None:
+        return (
+            self._provider.stream_activated_at
+            if isinstance(self._provider, IqStartupTiming)
+            else self._started_at
+        )
+
+    @property
+    def start_grace_s(self) -> float:
+        measured = (
+            self._provider.startup_high_water_s
+            if isinstance(self._provider, IqStartupTiming)
+            else 0.0
+        )
+        return max(
+            FRAME_STALE_S + measured, FIRST_START_GRACE_S if not measured else 0.0
+        )
+
+    def pipeline_stats(self) -> ScopePipelineStats:
+        return ScopePipelineStats(
+            source=self._provider.source_stats()
+            if isinstance(self._provider, IqSourceStats)
+            else None,
+            engine=self._producer.stats() if self._producer is not None else None,
+            event_loop_lag_max_s=self._event_loop_lag_max_s,
+        )
+
+    @property
     def overflow_count(self) -> int:
-        return self._overflow_count
+        with self._stats_lock:
+            return self._overflow_count
+
+    @property
+    def overflow_per_min(self) -> int:
+        now = time.monotonic()
+        with self._stats_lock:
+            while self._overflow_times and self._overflow_times[0] <= now - 60:
+                self._overflow_times.popleft()
+            return len(self._overflow_times)
 
     # Compatibility until the web status (PR4) reads failure_reason/failure_detail; removed in PR4.
     @property
@@ -182,9 +241,7 @@ class IqFftSource:
         return self._controller is None or self._controller.frequency_in_range
 
     def capabilities(self) -> SourceCapabilities:
-        return SourceCapabilities(
-            (None,), ("free",), (), self._width, self._fps, "center ± sample_rate/2"
-        )
+        return iq_scope_capabilities(native_width=self._width, fps=self._fps)
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
         if receiver is not None:
@@ -250,7 +307,9 @@ class IqFftSource:
         self._active = True
         self._failure_detail = None
         self.last_live_frame_at = None
-        self._overflow_count = 0
+        with self._stats_lock:
+            self._overflow_count = 0
+            self._overflow_times.clear()
         try:
             provider = self._provider
             if provider is None:
@@ -287,6 +346,8 @@ class IqFftSource:
                     )
                 )
             provider.open()
+            self._event_loop_lag_max_s = 0.0
+            self._schedule_lag_probe()
             self._failure_reason = None
             self._schedule_controller()
         except BaseException as exc:
@@ -308,6 +369,11 @@ class IqFftSource:
             raise
 
     async def stop(self, *, release: bool = True) -> None:
+        if self._close_task is not None:
+            close_error = await asyncio.shield(self._close_task)
+            if close_error is not None:
+                raise close_error
+            return
         if not self._active and not self._close_pending:
             return
         if self._active:
@@ -318,32 +384,52 @@ class IqFftSource:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        if self._lag_timer is not None:
+            self._lag_timer.cancel()
+            self._lag_timer = None
         self._controller = None
         provider = self._provider
         producer = self._producer
+        revocation_error: BaseException | None = None
         try:
+            if isinstance(provider, IqStartGuard):
+                provider.set_start_allowed_until(None)
+        except BaseException as exc:
+            revocation_error = exc
+
+        def close() -> None:
             try:
                 try:
-                    if isinstance(provider, IqStartGuard):
-                        provider.set_start_allowed_until(None)
-                finally:
                     if isinstance(provider, IqRetuneSource):
                         provider.on_retune(None)
+                finally:
+                    if provider is not None:
+                        provider.on_block(None)
             finally:
-                if provider is not None:
-                    provider.on_block(None)
-        finally:
+                try:
+                    if provider is not None:
+                        provider.close()
+                finally:
+                    if producer is not None:
+                        try:
+                            producer.on_frame(None)
+                        finally:
+                            producer.close()
+
+        self._close_pending = True
+
+        async def finish_close() -> BaseException | None:
             try:
-                if provider is not None:
-                    self._close_pending = True
-                    provider.close()
-                    self._close_pending = False
+                await asyncio.to_thread(close)
             finally:
-                if producer is not None:
-                    try:
-                        producer.on_frame(None)
-                    finally:
-                        producer.close()
+                self._close_pending = False
+                self._close_task = None
+            return revocation_error
+
+        self._close_task = asyncio.create_task(finish_close())
+        close_error = await asyncio.shield(self._close_task)
+        if close_error is not None:
+            raise close_error
 
     def replace_provider(self, replacement: IqFftSource) -> None:
         """Apply a replacement during a hub-owned restart."""
@@ -372,6 +458,19 @@ class IqFftSource:
             self._controller.on_radio_state(freq_hz, tx_active, rx_until_s)
             self._resume_capture_clock(was_frozen)
             self._schedule_controller()
+
+    def _schedule_lag_probe(self) -> None:
+        if self._active and self._loop is not None:
+            deadline = self._loop.time() + 1.0
+            self._lag_timer = self._loop.call_at(deadline, self._measure_lag, deadline)
+
+    def _measure_lag(self, deadline: float) -> None:
+        self._lag_timer = None
+        if self._active and self._loop is not None:
+            self._event_loop_lag_max_s = max(
+                self._event_loop_lag_max_s, self._loop.time() - deadline
+            )
+            self._schedule_lag_probe()
 
     def _schedule_controller(self) -> None:
         if self._timer is not None:
@@ -415,7 +514,12 @@ class IqFftSource:
         if not self._active:
             return
         if block.overflow:
-            self._overflow_count += 1
+            now = time.monotonic()
+            with self._stats_lock:
+                self._overflow_count += 1
+                self._overflow_times.append(now)
+                while self._overflow_times and self._overflow_times[0] <= now - 60:
+                    self._overflow_times.popleft()
         if block.center_freq_hz != 0:
             (producer or self.producer).feed(block)
 

@@ -12,6 +12,7 @@ from rigplane.diagnostics.contributors.errors import ErrorsContributor
 from rigplane.diagnostics.contributors.invocation import InvocationContributor
 from rigplane.diagnostics.contributors.logs import LogsContributor
 from rigplane.diagnostics.contributors.radio import RadioContributor
+from rigplane.diagnostics.contributors.scope_pipeline import ScopePipelineContributor
 from rigplane.diagnostics.contributors.state import StateContributor
 from rigplane.diagnostics.contributors.system import SystemContributor
 
@@ -23,6 +24,7 @@ __all__ = [
     "InvocationContributor",
     "LogsContributor",
     "RadioContributor",
+    "ScopePipelineContributor",
     "StateContributor",
     "SystemContributor",
 ]

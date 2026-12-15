@@ -355,6 +355,7 @@ export interface RadioHealthPublic {
   lastError: string | null;
   osError?: SerialOpenOsError | null;
   scopeHidden?: boolean | null;
+  scopeHiddenCause?: ("scope_off" | "output_off" | "silent") | null;
 }
 export interface SerialOpenOsError {
   kind: "posix" | "win32";
@@ -401,6 +402,7 @@ export interface SdrStatusPublic {
   spanHz: number;
   txFrozen: boolean;
   overflowCount: number;
+  overflowPerMin?: number;
   lastError: string | null;
 }
 /**

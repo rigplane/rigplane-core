@@ -381,6 +381,11 @@ class RadioHealthPublic(_Strict):
     # screen hidden (operator on a front-panel menu or another screen,
     # MOR-3690). Absent until it has judged; False once the scope is visible.
     scopeHidden: bool | None = None
+    # MOR-5640: the state behind a True ``scopeHidden`` — the radio's panel
+    # scope reads OFF (0x27 0x10), its waveform output reads OFF (0x27
+    # 0x11), or both read ON while frames stop (``silent``, the MOR-3690
+    # menu case). Absent until a hidden verdict carries one.
+    scopeHiddenCause: Literal["scope_off", "output_off", "silent"] | None = None
 
 
 class RadioDetailPublic(_Strict):
@@ -570,6 +575,7 @@ class SdrStatusPublic(_Strict):
     spanHz: int
     txFrozen: bool
     overflowCount: int
+    overflowPerMin: int
     lastError: str | None = None
 
 

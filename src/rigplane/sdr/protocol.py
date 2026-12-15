@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Callable, Protocol, runtime_checkable
 
 from rigplane.scope import ScopeFrame
+from rigplane.scope.stats import SourceStats
 
 from .types import IqBlock, IqFailureReason, IqRetune, IqSourceFacts, IqSourceSpec
 
@@ -112,6 +113,24 @@ class IqStartGuard(Protocol):
     """Optional interlock for providers whose acquisition can tune a radio."""
 
     def set_start_allowed_until(self, deadline_s: float | None) -> None: ...
+
+
+@runtime_checkable
+class IqStartupTiming(Protocol):
+    """Optional reader activation and measured startup timing."""
+
+    @property
+    def stream_activated_at(self) -> float | None: ...
+
+    @property
+    def startup_high_water_s(self) -> float: ...
+
+
+@runtime_checkable
+class IqSourceStats(Protocol):
+    """Optional reader-owned pipeline measurements."""
+
+    def source_stats(self) -> SourceStats: ...
 
 
 @runtime_checkable

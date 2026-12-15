@@ -229,7 +229,20 @@
   // Say so instead of the generic disconnect overlay. Only the native radio
   // scope is the radio's display: the menu says nothing about an audio-FFT
   // or IQ-FFT stream.
+  // MOR-5640: `radioHealth.scopeHiddenCause` says WHY — the panel scope
+  // reads OFF (0x27 0x10), the waveform output reads OFF (0x27 0x11), or
+  // both read ON while frames stop ('silent'). Each gets its own message,
+  // and the overlay offers the operator's explicit "turn the panorama on":
+  // the server reads both settings back and re-sends the enable only for
+  // what reads OFF, so a radio in its menu (both read ON) gets no write.
   let scopeHiddenOnRadio = $derived(!audioFft && !sdrSource && runtime.radioHealth?.scopeHidden === true);
+  let scopeHiddenCause = $derived(runtime.radioHealth?.scopeHiddenCause ?? null);
+  let scopeHiddenMessage = $derived(
+    scopeHiddenCause === 'scope_off' ? t('core.overlay.scopeOffOnRadio')
+      : scopeHiddenCause === 'output_off' ? t('core.overlay.scopeOutputOffOnRadio')
+      : scopeHiddenCause === 'silent' ? t('core.overlay.scopeSilentOnRadio')
+      : t('core.overlay.scopeHiddenOnRadio'),
+  );
   let scopeStatusOverlay = $derived.by(() => {
     if (!scopeDemandOn) return 'off';
     if (scopeWaiting) return 'waiting';
@@ -2020,7 +2033,11 @@
       {:else if scopeStatusOverlay === 'transmitting'}
         <div class="scope-tx-overlay" data-testid="scope-tx-overlay">{t('core.overlay.scopeTransmitting')}</div>
       {:else if scopeStatusOverlay === 'hidden'}
-        <div class="scope-disconnected-overlay" data-testid="scope-hidden-overlay">{t('core.overlay.scopeHiddenOnRadio')}</div>
+        <div class="scope-disconnected-overlay scope-hidden" data-testid="scope-hidden-overlay">
+          <span>{scopeHiddenMessage}</span>
+          <button type="button" data-testid="scope-turn-on" onpointerdown={(event) => event.stopPropagation()}
+            onclick={() => runtime.scope.requestPanoramaEnable()}>{t('core.overlay.scopeTurnOn')}</button>
+        </div>
       {:else if scopeStatusOverlay === 'no-source'}
         <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
       {:else if scopeStatusOverlay === 'disconnected'}
@@ -2530,6 +2547,24 @@
   }
   .scope-out-of-range button {
     pointer-events: auto;
+  }
+
+  /* MOR-5640: the hidden overlay carries the operator's "turn the
+     panorama on" button; the base overlay is pointer-inert, so the
+     button opts back in like the out-of-range one above. */
+  .scope-hidden {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .scope-hidden button {
+    pointer-events: auto;
+    background: none;
+    border: 1px solid var(--text-muted, #888);
+    border-radius: 3px;
+    color: inherit;
+    font: inherit;
+    padding: 2px 10px;
+    cursor: pointer;
   }
 
   /* Mobile: hide dB scale and waterfall scale to maximize spectrum width */

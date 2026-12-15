@@ -1,9 +1,38 @@
 import {
-  loadScopeControlGolden, loadScopeWireGolden, scopeWire, scopeWireGoldenFrame, scopeWireGoldenNames as names,
+  loadScopeControlGolden, loadScopeEnableGolden, loadScopeWireGolden,
+  scopeWire, scopeWireGoldenFrame, scopeWireGoldenNames as names,
 } from './scope-wire-fixture';
 import { describe, expect, it } from 'vitest';
 import { ingressScopeFrame, parseCurrentScopeFrame, parseScopeGranted } from '../adapters/scope-adapter';
 import type { ScopeLevels } from '../scope-frame';
+import { encodeScopeEnable, encodeScopeEnableResult, parseScopeEnable, parseScopeEnableResult } from '../scope-view';
+
+describe('shared enable control documents (MOR-5640)', () => {
+  const golden = loadScopeEnableGolden();
+  it('pins the request serialization and ignores newer peer fields', () => {
+    const request = parseScopeEnable({ ...golden.request, future: 1 });
+    expect(request).toEqual(golden.request);
+    expect(JSON.stringify(encodeScopeEnable(request!))).toBe(JSON.stringify(golden.request));
+  });
+  it.each(['result', 'scope_off', 'output_off', 'already_on'])('pins %s serialization and ignores newer peer fields', name => {
+    const result = parseScopeEnableResult({ ...golden[name], future: 1 });
+    expect(result).toEqual(golden[name]);
+    expect(JSON.stringify(encodeScopeEnableResult(result!))).toBe(JSON.stringify(golden[name]));
+  });
+  it.each([null, [], 'enable', {}, { type: 'enable_result' }, { type: true }])('rejects malformed request %o', document => {
+    expect(parseScopeEnable(document)).toBeNull();
+  });
+  it.each(['type', 'scopeOn', 'outputOn', 'enabled'])('rejects a result missing %s', field => {
+    const document = { ...golden.result };
+    delete document[field];
+    expect(parseScopeEnableResult(document)).toBeNull();
+  });
+  it.each(['scopeOn', 'outputOn', 'enabled'])('rejects non-boolean %s', field => {
+    for (const value of [null, 0, 1, 'false', [], {}]) {
+      expect(parseScopeEnableResult({ ...golden.result, [field]: value })).toBeNull();
+    }
+  });
+});
 
 const load = (name: string) => loadScopeWireGolden(name).buffer;
 const context = { source: 'radio' as const, sourceId: 'ignored-control-hint', epoch: 900, mode: 3 };
@@ -25,6 +54,8 @@ describe('shared Python v2 scope wire fixtures', () => {
   it('discovers the producer fixtures with their sidecars', () => {
     // MOR-5509 S1: `iq_fft_levels.bin` (lane S1-wire, the levels TLV) joins the
     // eight the list grew from; the Python suite pins the same nine.
+    expect(names).toHaveLength(9);
+    expect(names.filter(name => name !== 'iq_fft_levels.bin')).toHaveLength(8);
     expect(names).toEqual(expect.arrayContaining([
       'audio_fft.bin', 'desktop_2800.bin', 'iq_fft.bin', 'iq_fft_levels.bin', 'out_of_range.bin',
       'partial_coverage.bin', 'pixels_null.bin', 'radio.bin', 'rigdeck_1024.bin',

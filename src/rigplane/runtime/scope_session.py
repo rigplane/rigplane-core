@@ -21,6 +21,12 @@ ScopeSetting: TypeAlias = Literal[
 ]
 ScopeValue: TypeAlias = bool | int | ScopeFixedEdge
 
+# MOR-5640: why the panorama is hidden though it is demanded. ``scope_off``
+# is the radio's panel scope (0x27 0x10) reading OFF, ``output_off`` the
+# waveform output (0x27 0x11) reading OFF, ``silent`` both reading ON while
+# frames stop (the radio shows a menu or another screen, MOR-3690).
+ScopeHiddenCause: TypeAlias = Literal["scope_off", "output_off", "silent"]
+
 
 @dataclass(frozen=True)
 class ScopeState:
@@ -37,6 +43,26 @@ class ScopeSessionHealth:
     hidden: bool | None
     last_frame_at: float | None
     out_of_range: bool
+    # The state behind a True ``hidden``; None when hidden is None or False.
+    cause: ScopeHiddenCause | None = None
+
+
+@dataclass(frozen=True)
+class ScopeHiddenDiagnostics:
+    """The evidence published when scope-health flips to hidden (MOR-5640).
+
+    ``scope_on`` / ``output_on`` are the last 0x27 0x10 / 0x27 0x11
+    readbacks the radio reported (None when never read on this session);
+    ``seconds_since_frame`` is the monotonic age of the newest frame
+    (never negative — a frame stamped mid-write, beta.13, reads 0);
+    ``last_frames_all_zero`` tells whether the newest pixel-bearing frames
+    were blank (None when no such frame arrived).
+    """
+
+    scope_on: bool | None
+    output_on: bool | None
+    seconds_since_frame: float | None
+    last_frames_all_zero: bool | None
 
 
 class ScopeSession:
@@ -87,6 +113,13 @@ class ScopeSession:
         self._last_frame_at: float | None = None
         self._out_of_range = False
         self._enabled_at: float | None = None
+        # MOR-5640: the newest pixel-bearing frame's blank verdict; None
+        # until one arrives (an empty-pixel frame proves nothing either way).
+        self._last_frames_all_zero: bool | None = None
+        # MOR-5640: the radio's last reported 0x27 0x10 / 0x27 0x11 values,
+        # from its answers (observe) and from session captures alike.
+        self._scope_on_readback: bool | None = None
+        self._output_on_readback: bool | None = None
         self._paused = False
         self.generation = 0
         self.observed: ScopeState | None = None
@@ -354,6 +387,10 @@ class ScopeSession:
             # follow (MOR-4507), so the key stays protected.
             self._uncertain.discard(key)
         self._applied[key] = value
+        if name == "scope_on":
+            self._scope_on_readback = bool(value)
+        elif name == "output_on":
+            self._output_on_readback = bool(value)
         # Keep the captured per-receiver radio state truthful: later
         # restore captures and follow-mode decisions read ``_views``.
         view = self._views.get(receiver)
@@ -478,6 +515,12 @@ class ScopeSession:
         self._settling.discard((frame.receiver, "span"))
         self._last_frame_at = self._clock()
         self._out_of_range = frame.out_of_range
+        if frame.pixels:
+            # MOR-5640: blank frames keep arriving on the LAN Icoms while
+            # the radio sits in its menu — remember whether the newest
+            # pixel-bearing frame was one of them. An empty payload is not
+            # blank evidence and leaves the verdict alone.
+            self._last_frames_all_zero = not any(frame.pixels)
 
     def span_settled(self, receiver: int) -> bool:
         """See ``RadioScopeWriter.span_settled``: no new clock, only the
@@ -508,7 +551,24 @@ class ScopeSession:
         ):
             self._enabled_at = now
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
-        if not self.enabled or not any(d.active for d in self._demands.values()):
+        demanded = any(d.active for d in self._demands.values())
+        observed = self.observed
+        if demanded and observed is not None:
+            # MOR-5640: the radio's own readbacks say WHY the panorama is
+            # hidden. A panel scope reading OFF (0x27 0x10) and a waveform
+            # output reading OFF (0x27 0x11) are deliberate radio states,
+            # not silence — name them so the overlay can. These verdicts
+            # stay out of the menu guard: only the silent branch marks
+            # ``_hidden_at``.
+            if not observed.scope_on:
+                return ScopeSessionHealth(
+                    True, self._last_frame_at, self._out_of_range, "scope_off"
+                )
+            if not observed.output_on:
+                return ScopeSessionHealth(
+                    True, self._last_frame_at, self._out_of_range, "output_off"
+                )
+        if not self.enabled or not demanded:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         fresh = self._last_frame_at is not None and now - self._last_frame_at <= silence
         if fresh:
@@ -519,7 +579,80 @@ class ScopeSession:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         hidden = now - last > silence
         self._hidden_at = now if hidden else None
-        return ScopeSessionHealth(hidden, self._last_frame_at, self._out_of_range)
+        return ScopeSessionHealth(
+            hidden,
+            self._last_frame_at,
+            self._out_of_range,
+            "silent" if hidden else None,
+        )
+
+    def hidden_diagnostics(self, *, now: float | None = None) -> ScopeHiddenDiagnostics:
+        """The MOR-5640 evidence bundle for a hidden flip.
+
+        Read-only: the last 0x27 0x10 / 0x27 0x11 readbacks, the age of the
+        newest frame, and whether the newest pixel-bearing frames were
+        all-zero. The age is clamped at 0 — a frame landing mid-write may
+        carry a stamp newer than the caller's ``now`` (beta.13).
+        """
+        if now is None:
+            now = self._clock()
+        elapsed = (
+            None if self._last_frame_at is None else max(0.0, now - self._last_frame_at)
+        )
+        return ScopeHiddenDiagnostics(
+            self._scope_on_readback,
+            self._output_on_readback,
+            elapsed,
+            self._last_frames_all_zero,
+        )
+
+    async def user_enable(self) -> ScopeState:
+        """The operator's explicit "turn the panorama on" (MOR-5640).
+
+        Reads 0x27 0x10 (panel scope) and 0x27 0x11 (waveform output) and
+        re-sends the enable ONLY for the settings that read OFF — a radio
+        already showing the panorama gets no write at all. Being the
+        operator's deliberate action, it MAY write ``scope_on`` even though
+        the radio-is-authority adoption (MOR-4385) governs automatic
+        writes; the automatic menu guard is untouched by it.
+
+        Returns the readback the decision was made from.
+        """
+        async with self._lock:
+            state = await self._read()
+            self.observe("scope_on", state.scope_on)
+            self.observe("output_on", state.output_on)
+            self._set_desired(scope_on=True)
+            if not state.scope_on:
+                await self._put("scope_on", True)
+            if not state.output_on:
+                await self._put("output_on", True)
+            return state
+
+    def _set_desired(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
+        if settings.get("mode") == 1 and "fixed_edge" in settings:
+            self._desired.pop((receiver, "span"), None)
+        elif settings.get("mode") == 0 and "span" in settings:
+            self._desired.pop((receiver, "fixed_edge"), None)
+            self._desired.pop((receiver, "edge"), None)
+        for name, value in settings.items():
+            if name == "fixed_edge" and isinstance(value, ScopeFixedEdge):
+                for key, prior in tuple(self._desired.items()):
+                    if (
+                        key[1] == "fixed_edge"
+                        and isinstance(prior, ScopeFixedEdge)
+                        and (prior.range_index, prior.edge)
+                        == (value.range_index, value.edge)
+                    ):
+                        del self._desired[key]
+            # dual is radio-global (0x27 0x13 carries no receiver), so
+            # desired/applied/previous/uncertain key it once, at receiver
+            # 0 — however the caller addressed it (set_dual/set_center/
+            # set_fixed pass the SUB receiver for a SUB subscription).
+            # observe() keys a radio-reported dual the same way.
+            self._desired[
+                0 if name == "dual" else receiver, cast(ScopeSetting, name)
+            ] = value
 
     async def configure(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
         async with self._lock:
@@ -537,29 +670,7 @@ class ScopeSession:
                 if self._validate is not None:
                     self._validate(cast(ScopeSetting, name), value, receiver)
             previous_desired = dict(self._desired)
-            if settings.get("mode") == 1 and "fixed_edge" in settings:
-                self._desired.pop((receiver, "span"), None)
-            elif settings.get("mode") == 0 and "span" in settings:
-                self._desired.pop((receiver, "fixed_edge"), None)
-                self._desired.pop((receiver, "edge"), None)
-            for name, value in settings.items():
-                if name == "fixed_edge" and isinstance(value, ScopeFixedEdge):
-                    for key, prior in tuple(self._desired.items()):
-                        if (
-                            key[1] == "fixed_edge"
-                            and isinstance(prior, ScopeFixedEdge)
-                            and (prior.range_index, prior.edge)
-                            == (value.range_index, value.edge)
-                        ):
-                            del self._desired[key]
-                # dual is radio-global (0x27 0x13 carries no receiver), so
-                # desired/applied/previous/uncertain key it once, at receiver
-                # 0 — however the caller addressed it (set_dual/set_center/
-                # set_fixed pass the SUB receiver for a SUB subscription).
-                # observe() keys a radio-reported dual the same way.
-                self._desired[
-                    0 if name == "dual" else receiver, cast(ScopeSetting, name)
-                ] = value
+            self._set_desired(receiver=receiver, **settings)
             try:
                 await self._reconcile()
             except ValueError:
@@ -710,6 +821,8 @@ class ScopeSession:
             self.observed = self._original
             if self._original.output_on:
                 self._enabled_at = self._clock()
+            self._scope_on_readback = self._original.scope_on
+            self._output_on_readback = self._original.output_on
             for setting in ("scope_on", "output_on"):
                 self._applied[0, setting] = getattr(self._original, setting)
         if any(d.subscribers for d in self._demands.values()):

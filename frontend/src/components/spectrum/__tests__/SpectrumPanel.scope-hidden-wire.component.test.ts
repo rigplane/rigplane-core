@@ -69,7 +69,7 @@ globalThis.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => setTimeou
 globalThis.cancelAnimationFrame = vi.fn((id: number) => clearTimeout(id));
 Element.prototype.scrollIntoView = vi.fn();
 
-const HIDDEN = 'Scope is off on the radio — it is showing a menu or another screen';
+const HIDDEN = 'Scope is on but silent — the radio is showing a menu or another screen';
 
 describe('SpectrumPanel scope-hidden note over the real wire documents (MOR-4014)', () => {
   let target: HTMLElement;
@@ -134,7 +134,10 @@ describe('SpectrumPanel scope-hidden note over the real wire documents (MOR-4014
 
     deliver('hidden');
     expect(runtime.radioHealth?.scopeHidden).toBe(true);
-    expect(note()?.textContent).toBe(HIDDEN);
+    // The wire document's cause is `silent`: the menu message, and the
+    // operator's explicit turn-on button rides the same overlay (MOR-5640).
+    expect(note()?.textContent).toContain(HIDDEN);
+    expect(note()?.querySelector('[data-testid="scope-turn-on"]')?.textContent).toBe('Turn panorama on');
     expect(disconnected()).toBeNull();
 
     deliver('recovered');
