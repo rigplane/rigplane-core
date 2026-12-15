@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A phone or second computer whose controller session expired at the station (Core forgets a session after 6 s without a heartbeat, e.g. while the device was locked or backgrounded) no longer loses audio and the spectrum until reload: a refused audio/scope WebSocket now re-claims the session once through the control channel's own claim and reconnects once with the fresh key, so both resume on their own. Only if that retry is also refused does the page show "Audio was refused by the station: \<reason\>. Reconnect." (or the spectrum twin), never on the first refusal and never at page load; the station also logs the refused upgrade with its closed refusal code, so the support report carries it. (MOR-5728)
+- The panorama now resumes after the radio is switched off and back on, without reloading the page. (MOR-5731)
 
 ## [3.6.5] - 2026-12-13
 

@@ -4547,7 +4547,12 @@ class CivRuntime:
     }
 
     def _stamp_liveness(self, *, notify: bool = False) -> None:
-        self._host.last_valid_frame_monotonic = time.monotonic()
+        now = time.monotonic()
+        previous = self._host.last_valid_frame_monotonic
+        self._host.last_valid_frame_monotonic = now
+        session = getattr(self._host, "_control_scope_session", None)
+        if isinstance(session, ScopeSession):
+            session.on_civ_activity(previous, now)
         if notify:
             self._notify_change("liveness", {})
 

@@ -16,6 +16,9 @@ from rigplane.scope.models import ScopeDemand
 
 logger = logging.getLogger(__name__)
 
+SCOPE_RECOVERY_SILENCE_SECONDS = 5.0
+SCOPE_RECOVERY_FRAME_WAIT_SECONDS = 30.0
+
 ScopeSetting: TypeAlias = Literal[
     "scope_on", "output_on", "mode", "span", "edge", "fixed_edge", "dual"
 ]
@@ -91,6 +94,12 @@ class ScopeSession:
         self.generation = 0
         self.observed: ScopeState | None = None
         self._original: ScopeState | None = None
+        self._reread_pending = False
+        self._recovery_at: float | None = None
+        self._recovery_deadline: float | None = None
+        self._adopt_flags = True
+        # One attempt is enabling; a retry follows a mismatching read.
+        self._unverified_writes = 0
         self._desired: dict[tuple[int, ScopeSetting], ScopeValue] = {}
         self._previous: dict[tuple[int, ScopeSetting], ScopeValue | None] = {}
         self._views: dict[int, ScopeState] = {}
@@ -249,10 +258,18 @@ class ScopeSession:
     def invalidate_now(self, *, connection_epoch: int | None = None) -> None:
         if connection_epoch is not None and connection_epoch == self._connection_epoch:
             return
+        logger.debug(
+            "event=scope_flags_invalidated at=%.6f connection_epoch=%s menu_guard=%s",
+            self._clock(),
+            connection_epoch,
+            self.menu_guard_active(),
+        )
         self._connection_epoch = connection_epoch
         self.generation += 1
         if not self.menu_guard_active():
             self.observed = None
+            self._reread_pending = True
+            self._unverified_writes = 0
             if self._applied:
                 # A silent second loss must not wipe the last acknowledged
                 # values while no observation repopulated _applied.
@@ -332,7 +349,8 @@ class ScopeSession:
                 return
         key = (receiver, name)
         cached = self._applied.get(key)
-        self._adopt_external(key, value)
+        if self._adopt_flags or name not in ("scope_on", "output_on"):
+            self._adopt_external(key, value)
         if (
             key in self._uncertain
             and key not in self._writing
@@ -477,7 +495,28 @@ class ScopeSession:
         # observation that settles the request (MOR-4532, Change C).
         self._settling.discard((frame.receiver, "span"))
         self._last_frame_at = self._clock()
+        if self._recovery_at is not None and self._last_frame_at > self._recovery_at:
+            self._recovery_at = self._recovery_deadline = None
         self._out_of_range = frame.out_of_range
+
+    def on_civ_activity(self, previous: float | None, now: float) -> None:
+        if (
+            previous is None
+            or now - previous <= SCOPE_RECOVERY_SILENCE_SECONDS
+            or not any(d.active for d in self._demands.values())
+            or not self._target_flags()[0]
+        ):
+            return
+        self._recovery_at = now
+        self._recovery_deadline = None
+        self._hidden_at = None
+        self._reread_pending = True
+        self._unverified_writes = 0
+        logger.info(
+            "event=scope_recovery_started at=%.6f civ_gap_seconds=%.3f",
+            now,
+            now - previous,
+        )
 
     def span_settled(self, receiver: int) -> bool:
         """See ``RadioScopeWriter.span_settled``: no new clock, only the
@@ -508,18 +547,85 @@ class ScopeSession:
         ):
             self._enabled_at = now
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
-        if not self.enabled or not any(d.active for d in self._demands.values()):
+        demanded = any(d.active for d in self._demands.values())
+        if (
+            demanded
+            and self._recovery_at is not None
+            and (self._recovery_deadline is None or now < self._recovery_deadline)
+        ):
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
-        fresh = self._last_frame_at is not None and now - self._last_frame_at <= silence
+        if self._unverified_writes == 1:
+            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
+        if not self.enabled or not demanded:
+            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
+        recovery_expired = self._recovery_deadline is not None
+        fresh = (
+            self._last_frame_at is not None
+            and now - self._last_frame_at <= silence
+            and not recovery_expired
+        )
         if fresh:
             self._hidden_at = None
             return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
         last = max(t for t in (self._last_frame_at, self._enabled_at) if t is not None)
         if not civ_flowing:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
-        hidden = now - last > silence
+        hidden = recovery_expired or now - last > silence
+        if hidden and not self.menu_guard_active():
+            panel, output = self._target_flags()
+            observed = self.observed
+            logger.info(
+                "event=scope_guard_refused at=%.6f cause=silent "
+                "scope_on=%s output_on=%s desired_scope_on=%s "
+                "desired_output_on=%s recovery_deadline=%s",
+                now,
+                observed.scope_on if observed is not None else None,
+                observed.output_on if observed is not None else None,
+                panel,
+                output,
+                self._recovery_deadline,
+            )
         self._hidden_at = now if hidden else None
         return ScopeSessionHealth(hidden, self._last_frame_at, self._out_of_range)
+
+    async def _read_flags(self, *, adopt: bool = True) -> ScopeState:
+        self._adopt_flags = adopt
+        try:
+            panel, output = self._target_flags()
+            logger.debug(
+                "event=scope_flags_read_started at=%.6f "
+                "desired_scope_on=%s desired_output_on=%s",
+                self._clock(),
+                panel,
+                output,
+            )
+            state = await self._read()
+            logger.debug(
+                "event=scope_flags_read at=%.6f scope_on=%s output_on=%s "
+                "desired_scope_on=%s desired_output_on=%s",
+                self._clock(),
+                state.scope_on,
+                state.output_on,
+                panel,
+                output,
+            )
+            self.observe("scope_on", state.scope_on)
+            self.observe("output_on", state.output_on)
+            return state
+        except BaseException as exc:
+            logger.debug(
+                "event=scope_flags_read_failed at=%.6f error_type=%s",
+                self._clock(),
+                type(exc).__name__,
+            )
+            raise
+        finally:
+            self._adopt_flags = True
+
+    def _target_flags(self) -> tuple[bool, bool]:
+        state = self.observed or self._original
+        panel = state.scope_on if self._paused and state is not None else True
+        return bool(self._desired.get((0, "scope_on"), panel)), not self._paused
 
     async def configure(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
         async with self._lock:
@@ -598,6 +704,17 @@ class ScopeSession:
         self._writing.add((receiver, name))
         refused = False
         try:
+            if name in ("scope_on", "output_on"):
+                panel, output = self._target_flags()
+                logger.debug(
+                    "event=scope_flag_write at=%.6f flag=%s value=%s "
+                    "desired_scope_on=%s desired_output_on=%s",
+                    self._clock(),
+                    name,
+                    value,
+                    panel,
+                    output,
+                )
             await self._write(name, value, receiver)
         except CommandRejectedError:
             refused = True
@@ -623,6 +740,13 @@ class ScopeSession:
                 else:
                     self._settling.add((receiver, name))
         self._uncertain.discard((receiver, name))
+        if name in ("scope_on", "output_on"):
+            logger.debug(
+                "event=scope_flag_write_acked at=%.6f flag=%s value=%s",
+                self._clock(),
+                name,
+                value,
+            )
         if name == "fixed_edge" and isinstance(value, ScopeFixedEdge):
             for key, prior in tuple(self._applied.items()):
                 if (
@@ -646,11 +770,15 @@ class ScopeSession:
             or (self.tx_probe is not None and self.tx_probe())
         ):
             return
+        if not any(d.active for d in self._demands.values()):
+            self._recovery_at = self._recovery_deadline = None
         if self._restore_pending:
             if self._release_at is not None and self._clock() < self._release_at:
                 return
             if self._original is None:
                 self._restore_pending = False
+                self._reread_pending = False
+                self._unverified_writes = 0
                 self._desired.clear()
                 return
             failures: list[BaseException] = []
@@ -691,6 +819,8 @@ class ScopeSession:
                 raise failures[0]
             self.observed = self.observed or self._original
             self._original = None
+            self._reread_pending = False
+            self._unverified_writes = 0
             self._previous.clear()
             self._fixed.clear()
             self._views.clear()
@@ -700,13 +830,15 @@ class ScopeSession:
             self._restore_pending = self._paused = False
             self._connection_epoch = None
             return
+        state: ScopeState | None = None
         if (
             any(d.subscribers for d in self._demands.values())
             and self._original is None
         ):
             self._applied.clear()
             self._acked.clear()
-            self._original = await self._read()
+            state = await self._read_flags(adopt=not self._reread_pending)
+            self._original = state
             self.observed = self._original
             if self._original.output_on:
                 self._enabled_at = self._clock()
@@ -714,14 +846,40 @@ class ScopeSession:
                 self._applied[0, setting] = getattr(self._original, setting)
         if any(d.subscribers for d in self._demands.values()):
             assert self._original is not None
-            panel = (
-                True if not self._paused else (self.observed or self._original).scope_on
+            if self._reread_pending and state is None:
+                try:
+                    state = await self._read_flags(adopt=False)
+                except (CommandError, TimeoutError, asyncio.TimeoutError):
+                    return
+            panel, output = self._target_flags()
+            if self._reread_pending:
+                assert state is not None
+                self._reread_pending = state.scope_on != panel or state.output_on != (
+                    not self._paused
+                )
+                if self._reread_pending:
+                    self._unverified_writes += 1
+                else:
+                    self._unverified_writes = 0
+            force_enable = (
+                self._recovery_at is not None
+                and self._recovery_deadline is None
+                and panel
+                and output
+                and self._clock() - self._recovery_at >= SCOPE_RECOVERY_SILENCE_SECONDS
             )
-            if (0, "scope_on") in self._desired:
-                panel = bool(self._desired[0, "scope_on"])
-            for name, value in (("scope_on", panel), ("output_on", not self._paused)):
+            if (
+                self._recovery_at is not None
+                and self._recovery_deadline is None
+                and (force_enable or self._reread_pending)
+            ):
+                self._recovery_deadline = (
+                    self._clock() + SCOPE_RECOVERY_FRAME_WAIT_SECONDS
+                )
+            for name, value in (("scope_on", panel), ("output_on", output)):
                 if (
-                    self._applied.get((0, name)) != value
+                    force_enable
+                    or self._applied.get((0, name)) != value
                     or (0, name) in self._uncertain
                 ):
                     await self._put(name, value)
