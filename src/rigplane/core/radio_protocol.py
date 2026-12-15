@@ -1397,6 +1397,7 @@ class ProviderOwnedStateCapable(Protocol):
         web layer must not require a RigPlane profile for it."""
         ...
 
+
 @runtime_checkable
 class ProviderAcquisitionProfileCapable(Protocol):
     """Backend supplies the acquisition contract for its own reads."""

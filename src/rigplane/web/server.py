@@ -1779,7 +1779,9 @@ class WebServer:
             try:
                 profile = self._get_profile()
             except Exception:
-                logger.debug("state acquisition: failed to resolve profile", exc_info=True)
+                logger.debug(
+                    "state acquisition: failed to resolve profile", exc_info=True
+                )
                 return
             # MOR-5463: the declaration for this connection's transport.
             acquisition_profile = (
