@@ -1178,121 +1178,99 @@ async def test_soak_cancelling_during_deadline_completion_finishes_driver_tasks(
     assert leftover == []
 
 
-# One step of the virtual time the leak row below is driven with (MOR-5212).
-# ``elapse`` fires the timers of a step in order and advances the clock by no
-# more than the step per call, so a socket hop of a round trip that is still
-# pending when a call ends costs the cycle at most one step: its few dozen
-# hops cost it a fraction of a second in all, far from the lease margin the
-# scenario keeps.
-_DRIVE_STEP_S = 0.005
-# Virtual seconds the whole soak may take before the test calls it stuck: a
-# bound for a hung run, not its expected length. Generous on purpose: a wait
-# the stack takes on the real clock (a ``ps`` child, a thread) also spends
-# virtual time, one step per drive call, until it ends.
-_RUN_LIMIT_S = 300.0
-# How long the holder's unkey is held back beyond its hold. With the 4 s hold
-# it leaves about 1.5 s of the 8 s lease at the close: without the close-time
-# renew the lease ends that far into the 4 s check window, and the reaper's
-# next tick, one ``HEARTBEAT_MS`` away at most, still falls before the window
-# ends whatever the tick's phase.
-_STEPS_AGE_S = ControllerAuthority.HEARTBEAT_MS / 1000 + 0.5
-
-
-@pytest.mark.timeout(90, method="thread")
+@pytest.mark.timeout(10, method="thread")
+@pytest.mark.parametrize("renew", [True, False], ids=["renewed", "no-renew-control"])
 async def test_soak_multi_session_tx_catches_a_leak_whatever_the_age_of_the_leases(
-    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock, renew: bool
 ) -> None:
-    """The bad phase of the leak check, forced: leases that are old at the close.
+    """An old leaked lease must survive the driver's check after renewal.
 
-    No heartbeat runs and the hold is 4 s of an 8 s lease. On a virtual clock
-    a round trip costs no time but the drive's steps. Left at that, both
-    leases would be exactly half spent at the close and the reaper's tick
-    would fall on the lease end itself, so the holder's unkey is also held
-    back by ``_STEPS_AGE_S``: both leases are then about 6.5 s old, with
-    about 1.5 s left, when the cycle closes its clients — old enough that
-    without the close-time renew a leaked session's lease ends that far
-    into the 4 s check window and the reaper, ticking every
-    ``HEARTBEAT_MS``, ends it there whatever its phase: the alignment that
-    made the check flaky. The cycle must renew the leases before it closes,
-    so the leak is still there whatever the age. Only ``unkey`` can run
-    here: with no heartbeat the TX release of ``cut`` and ``half_open``
-    waits out the holder's lease, which is also the other session's end, so
-    neither session survives to the close.
-
-    MOR-5212: on the wall clock the cycle could outlast the 8 s lease on a
-    loaded runner. Now the whole run is on one virtual clock that only this
-    test moves. The stack's authority reads it for the leases (put on the
-    authority once the stack is up), and the driver reads it for every
-    deadline of the cycle — the PTT polls, the close's check window —
-    through the ``time`` view of its module. The driver's sleeps, like every
-    timer of the stack, stay loop timers: the test fires them step by step
-    while the soak runs as a task, so a slow runner stretches the real time
-    of a round trip, not the clock the leases count.
+    Exercise the real cycle cleanup and authority without socket I/O. The
+    no-renew control proves that these old leases otherwise expire before the
+    check ends, hiding the leak. Other tests cover the full TX/socket path.
     """
-    from rigplane.runtime.controller_authority import ControllerAuthority
-
-    monkeypatch.setattr(soak_driver._TxSessionClient, "start_heartbeat", lambda s: None)
-    monkeypatch.setattr(ControllerAuthority, "detach", lambda self, ticket: None)
     monkeypatch.setattr(ControllerAuthority, "TTL_MS", 8_000)
-    monkeypatch.setattr(soak_driver, "_TX_END_MODES", ("unkey",))
-    monkeypatch.setattr(soak_driver, "TX_HOLD_S", 4.0)
-    # The driver's ``time.monotonic`` reads follow the clock and its
-    # ``asyncio.sleep`` calls stay loop timers: the shared views are built
-    # on a probe and only ``time`` is installed — the same pattern as
-    # ``test_radio_poller_coverage._scope_virtual_time``.
-    driver_views = SimpleNamespace(time=None, asyncio=None)
-    virtual_clock.scope_to(monkeypatch, driver_views)
-    monkeypatch.setattr(soak_driver, "time", driver_views.time)
-    real_start = soak_driver._start_simulator_stack
+    monkeypatch.setattr(soak_driver, "time", SimpleNamespace(monotonic=virtual_clock))
 
-    async def start_stack(*args: Any, **kwargs: Any) -> soak_driver._SimulatorStack:
-        stack = await real_start(*args, **kwargs)
-        controller = stack.web._controller
-        # No lease exists yet, so none keeps a deadline in the old clock's domain.
-        assert not controller._sessions
-        monkeypatch.setattr(controller, "_clock", virtual_clock)
-        return stack
+    async def cleanup() -> None:
+        pass
 
-    monkeypatch.setattr(soak_driver, "_start_simulator_stack", start_stack)
-    real_command = soak_driver._TxSessionClient.command
-    unkeys: list[str] = []
-
-    async def command(
-        self: soak_driver._TxSessionClient,
-        name: str,
-        timeout_s: float = 10.0,
-        *,
-        params: dict[str, Any] | None = None,
-    ) -> bool:
-        if name == "ptt_off" and not unkeys:
-            # The holder's unkey ends the hold: age both leases first.
-            unkeys.append(name)
-            await asyncio.sleep(_STEPS_AGE_S)
-        return await real_command(self, name, timeout_s, params=params)
-
-    monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
-    run = asyncio.ensure_future(
-        soak_driver.run_soak(
-            _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
-        )
+    controller = ControllerAuthority(
+        ready=lambda: True, cleanup=cleanup, clock=virtual_clock
     )
+    closed: list[float] = []
+    renewed: list[float] = []
+    opened = asyncio.Event()
+    finish_steps = asyncio.Event()
+
+    class FakeClient:
+        def __init__(self, base_url: str) -> None:
+            self.ticket: Any = None
+
+        async def open(self) -> None:
+            grant = controller.acquire("pro")
+            self.ticket = controller.attach(grant["controller_key"], "primary", "test")
+
+        async def renew(self) -> None:
+            if renew:
+                controller.heartbeat(self.ticket)
+                renewed.append(virtual_clock())
+
+        async def close(self) -> None:
+            # Simulate a broken channel detach: the actual authority retains it.
+            assert controller.is_session_owner(self.ticket.tx_owner)
+            closed.append(virtual_clock())
+
+    async def steps(
+        self: soak_driver.SoakDriver, mode: str, clients: list[Any], problems: list[str]
+    ) -> None:
+        assert mode == "unkey"
+        for client in clients:
+            await client.open()
+        opened.set()
+        await finish_steps.wait()
+
+    monkeypatch.setattr(soak_driver, "_TxSessionClient", FakeClient)
+    monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_steps", steps)
+    monkeypatch.setattr(soak_driver, "_TX_END_MODES", ("unkey",))
+    driver = soak_driver.SoakDriver(
+        _smoke_config(tx_sessions_interval_s=100.0),
+        "http://unused",
+        "unused",
+        SimpleNamespace(ptt_on=False),
+        session_count=lambda: len(controller._sessions),
+    )
+    driver._connection_state = "connected"
+    run = asyncio.create_task(driver._tx_sessions_once())
     try:
-        spent = 0.0
-        while not run.done():
-            assert spent < _RUN_LIMIT_S, "the soak never finished on virtual time"
-            await virtual_clock.elapse(_DRIVE_STEP_S)
-            spent += _DRIVE_STEP_S
-        report = run.result()
+        await virtual_clock.elapse(0)
+        assert opened.is_set()
+        # Leave 1.5 s of the original 8 s lease before cleanup begins.
+        await virtual_clock.elapse(6.5)
+        finish_steps.set()
+        await virtual_clock.elapse(0)
+        assert len(closed) == 2
+        assert len(renewed) == (2 if renew else 0)
+        assert not run.done()
+        await virtual_clock.elapse(soak_driver._TX_SESSION_END_S + 0.2)
+        assert run.done()
+        run.result()
+        report = driver._build_report()
+        tx = report["criteria"]["txSessions"]
+        if renew:
+            assert tx["status"] == "FAIL", tx
+            assert any("left after the cycle" in v for v in tx["violations"]), tx
+            assert report["verdict"] == "FAIL"
+            assert len(controller._sessions) == 2
+        else:
+            assert tx["status"] == "PASS", tx
+            assert tx["violations"] == [], tx
+            assert not controller._sessions
     finally:
-        if not run.done():
-            # The stack's teardown must not wait on a clock nobody advances.
-            virtual_clock.uninstall(asyncio.get_running_loop())
-            run.cancel()
-            await asyncio.gather(run, return_exceptions=True)
-    assert unkeys == ["ptt_off"], unkeys
-    tx = report["criteria"]["txSessions"]
-    assert tx["status"] == "FAIL", tx
-    assert any("left after the cycle" in v for v in tx["violations"]), tx
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        controller.revoke()
+        await controller.settle()
 
 
 class _TxReplySocket:
