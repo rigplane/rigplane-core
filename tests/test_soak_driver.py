@@ -477,7 +477,9 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
         {
             "error": report["error"],
             "criteria": {
-                name: {key: value for key, value in criterion.items() if key != "samples"}
+                name: {
+                    key: value for key, value in criterion.items() if key != "samples"
+                }
                 for name, criterion in report["criteria"].items()
             },
         },
