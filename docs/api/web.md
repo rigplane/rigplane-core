@@ -1301,9 +1301,9 @@ For a safety-critical read that exhausts the web readiness gate's attempt
 budget, managed CLI mode also emits a flushed JSON stdout line with
 `type="rigplane.startup.exit"`, `exit_class="exited_with_code"`, `exit_code=1`,
 a short `message`, and `critical_read`: `path`, `command` (CI-V hex, e.g.
-`"25 00"`), `outcome` (`"refused"` or `"unanswered"`), `attempts` (the
-gate's total reads, including the initial fetch when applicable, retries,
-and a dispatched read still in flight when the extra-time cap expires),
+`"25 00"`), `outcome` (`"refused"` or `"unanswered"`), `attempts` (confirmed
+refusals, or unanswered reads including the initial fetch when applicable,
+retries, and a dispatched read still in flight when the extra-time cap expires),
 and `elapsed_seconds` (total web readiness gate time including retries,
 excluding connect/initial fetch and teardown). Unanswered critical reads
 receive at most two extra attempts at the existing acquisition cadence,

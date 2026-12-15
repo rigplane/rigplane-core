@@ -108,9 +108,25 @@ _STARTUP_GATE_REPRIME_SECONDS = 1.0
 #: not safety-critical stops blocking the gate this many seconds after the
 #: initial fetch; its control stays unread (dimmed) and polling continues.
 _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS = 10.0
-#: Initial failed-read budget. Unanswered reads then use the shared
-#: scheduler's bounded extension; refusals keep this original budget.
-#: The initial fetch counts only when it sent the main-frequency read.
+#: MOR-2749 (initial budget): a safety-critical path whose request group
+#: reaches this many
+#: failed reads — the initial fetch plus consecutive answer-window timeouts
+#: recorded by the scheduler's consecutive-timeout accounting — fails
+#: startup through the scheduler's declared-command defect record. The
+#: timeouts are recorded where each backend reports answer-window
+#: timeouts — the ``sweep=True`` branch (the Icom ``RadioPoller``) and the
+#: Yaesu CAT and rigctld client backends at their own read sites
+#: (``backends/yaesu_cat/observations.py``,
+#: ``backends/rigctld_client/observations.py``, MOR-2757); on the legacy
+#: ``StatePollable`` branch an unanswered critical path still waits — that
+#: gap is MOR-2757.
+#: MOR-4995: the initial fetch counts as one of these attempts only when
+#: it actually sent the main-frequency read
+#: (``_initial_main_freq_read_sent``); a fetch that withheld or failed to
+#: send that read, and a link with no fetch at all (USB serial), get the
+#: full budget as real sends.
+#: MOR-5748: unanswered critical reads get at most two more attempts / ten
+#: seconds; silent-link release and refused reads keep the initial budget.
 _STARTUP_GATE_CRITICAL_ATTEMPTS = 3
 
 
@@ -580,10 +596,21 @@ async def _await_initial_state_acquisition(
       stops blocking :data:`_STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS`
       after the initial fetch — one WARNING names the paths, their
       controls stay unread (dimmed), and polling continues; and
-    * a safety-critical unanswered read gets at most two extra attempts
-      after its initial budget, at the existing acquisition cadence, with
-      a ten-second cap on the extension. Refusals get no extension. Failure
-      uses the scheduler's existing declared-command defect record; and
+    * originally (MOR-2749), a safety-critical path whose request group reached
+      :data:`_STARTUP_GATE_CRITICAL_ATTEMPTS` failed reads (the initial
+      fetch plus consecutive answer-window timeouts recorded by the
+      scheduler's consecutive-timeout accounting) failed startup with an
+      error naming the field and the command, through the same
+      :class:`DeclaredCommandDefect` record a backend leaves on the
+      scheduler. The scheduler accounting is fed where the web poller
+      reports answer-window timeouts — the ``sweep=True`` branch, the
+      Icom ``RadioPoller``. The Yaesu CAT and rigctld client backends
+      count their own unanswered critical reads at their read sites and
+      record the same defect there (MOR-2757); on the legacy
+      ``StatePollable`` branch an unanswered critical path still waits —
+      that gap is MOR-2757.
+      MOR-5748 extends only unanswered critical reads by up to two attempts
+      / ten seconds at existing cadence, after the MOR-2841 decision below; and
     * MOR-2841 (owner decision, 2026-09-28 09:00 EDT, option (a)): a link
       that answers NOTHING — zero fields observed and the backend's
       link-down detector fired (connection state ``RECONNECTING``, or its
@@ -641,178 +668,184 @@ async def _await_initial_state_acquisition(
     scheduler = _acquisition_scheduler(server)
     if scheduler is None:
         return
-    initial_main_freq_read_sent = _initial_main_freq_read_sent(server)
-    scheduler.begin_startup_read_retry(
-        initial_budget=_STARTUP_GATE_CRITICAL_ATTEMPTS,
-        initial=1 if initial_main_freq_read_sent else 0,
-    )
-    try:
+
+    def unobserved() -> tuple[FieldPath, ...]:
+        snapshot = server.command_state_store.snapshot()
+        availability = resolve_available_when(scheduler._profile, snapshot)
+        profile = getattr(server._radio, "_profile", None)
+        if (
+            isinstance(profile, RadioProfile)
+            and scope_fixed_edge_slot(profile, snapshot) is None
+        ):
+            # No addressed slot can be read yet; startup must not await its reply.
+            availability[FieldPath.scope_control("display", "fixed_edge")] = False
+        return cast(
+            "tuple[FieldPath, ...]",
+            scheduler.unobserved_startup_paths(
+                _observed_paths(server, scheduler), availability=availability
+            ),
+        )
+
+    outstanding = unobserved()
+    if not outstanding:
         _abort_on_startup_defect(scheduler)
-
-        def unobserved() -> tuple[FieldPath, ...]:
-            snapshot = server.command_state_store.snapshot()
-            availability = resolve_available_when(scheduler._profile, snapshot)
-            profile = getattr(server._radio, "_profile", None)
-            if (
-                isinstance(profile, RadioProfile)
-                and scope_fixed_edge_slot(profile, snapshot) is None
-            ):
-                # No addressed slot can be read yet; startup must not await its reply.
-                availability[FieldPath.scope_control("display", "fixed_edge")] = False
-            return cast(
-                "tuple[FieldPath, ...]",
-                scheduler.unobserved_startup_paths(
-                    _observed_paths(server, scheduler), availability=availability
-                ),
-            )
-
-        outstanding = unobserved()
-        if not outstanding:
-            return
-        # MOR-4995: gate reads get the wider answer window while we wait.
-        # Direct typed calls: a renamed poller flag fails loudly here, not
-        # silently in a getattr/callable guard. The flag is cleared in the
-        # finally below on every exit — normal close, silent release, abort,
-        # CancelledError and any other exception.
-        poller = server._radio_poller
-        if poller is not None:
-            poller._startup_gate_open = True
-        try:
-            logger.info(
-                "waiting for initial state acquisition: %d fields outstanding",
-                len(outstanding),
-            )
-            gap = _startup_gap_seconds(server._radio)
-            fewest = len(outstanding)
-            gate_started = last_progress = last_log = time.monotonic()
-            primed_at: dict[FieldPath, float] = {}
-            #: Paths whose non-critical deadline has passed (MOR-2749); they stop
-            #: blocking but stay unread — the poller keeps asking for them.
-            expired: set[FieldPath] = set()
-            while outstanding:
-                now = time.monotonic()
-                if now - gate_started >= _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS:
-                    lapsed = tuple(
-                        path
-                        for path in outstanding
-                        if path not in expired and not startup_critical_path(path)
+        return
+    # MOR-4995: gate reads get the wider answer window while we wait.
+    # Direct typed calls: a renamed poller flag fails loudly here, not
+    # silently in a getattr/callable guard. The flag is cleared in the
+    # finally below on every exit — normal close, silent release, abort,
+    # CancelledError and any other exception.
+    poller = server._radio_poller
+    if poller is not None:
+        poller._startup_gate_open = True
+    initial_main_freq_read_sent = _initial_main_freq_read_sent(server)
+    try:
+        scheduler.begin_startup_read_retry(
+            initial_budget=_STARTUP_GATE_CRITICAL_ATTEMPTS,
+            initial=1 if initial_main_freq_read_sent else 0,
+        )
+        _abort_on_startup_defect(scheduler)
+        logger.info(
+            "waiting for initial state acquisition: %d fields outstanding",
+            len(outstanding),
+        )
+        gap = _startup_gap_seconds(server._radio)
+        fewest = len(outstanding)
+        gate_started = last_progress = last_log = time.monotonic()
+        primed_at: dict[FieldPath, float] = {}
+        #: Paths whose non-critical deadline has passed (MOR-2749); they stop
+        #: blocking but stay unread — the poller keeps asking for them.
+        expired: set[FieldPath] = set()
+        while outstanding:
+            now = time.monotonic()
+            if now - gate_started >= _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS:
+                lapsed = tuple(
+                    path
+                    for path in outstanding
+                    if path not in expired and not startup_critical_path(path)
+                )
+                if lapsed:
+                    expired.update(lapsed)
+                    logger.warning(
+                        "initial state acquisition: no answer for %s after %.0fs; "
+                        "serving without them",
+                        ", ".join(str(path) for path in lapsed),
+                        _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS,
                     )
-                    if lapsed:
-                        expired.update(lapsed)
-                        logger.warning(
-                            "initial state acquisition: no answer for %s after %.0fs; "
-                            "serving without them",
-                            ", ".join(str(path) for path in lapsed),
-                            _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS,
-                        )
-                blocking = tuple(path for path in outstanding if path not in expired)
-                if not blocking:
-                    break
-                for path in blocking:
-                    # MOR-4058: a refused read is a failed read too; the refusals
-                    # include the initial fetch's own read, the timeouts do not.
-                    # MOR-4972: a path the radio refused aborts as refused, not
-                    # unanswered — refusal wins when both budgets are reached,
-                    # because the radio is answering.
-                    if not startup_critical_path(path):
-                        continue
-                    attempts = scheduler.startup_read_failed_attempts(
-                        path, initial=1 if initial_main_freq_read_sent else 0
-                    )
-                    refusals = scheduler.consecutive_refusals(path)
-                    # MOR-4995: the +1 stands for the initial fetch only when
-                    # that fetch actually sent the main-frequency read;
-                    # otherwise only real sends count, so the full budget is
-                    # real attempts.
-                    refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS or (
-                        refusals > 0 and scheduler.startup_read_retry_pending(path)
-                    )
-                    unanswered = not refused and scheduler.startup_read_retry_exhausted(
-                        path,
-                        attempts=attempts,
-                        initial_budget=_STARTUP_GATE_CRITICAL_ATTEMPTS,
-                        now=now,
-                    )
-                    if not (unanswered or refused):
-                        continue
-                    if refused:
-                        reason_code = StartupAbortReason.DECLARED_READ_REFUSED
-                    else:
-                        reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
-                    # MOR-2841, at budget exhaustion as on main: this is
-                    # the only silent-port decision point — there is no
-                    # earlier per-pass release, so nothing serves before the
-                    # budget is spent. The failed gate reads that reached
-                    # this budget are the evidence, so
-                    # _link_answers_nothing alone decides. A radio that
-                    # answers anything has a radio observation, breaks the
-                    # silence in _link_answers_nothing, and still fails
-                    # through the MOR-2749 defect below.
-                    if _link_answers_nothing(server):
-                        _serve_with_silent_link(server)
-                        return
-                    _record_critical_startup_defect(
-                        server,
-                        scheduler,
-                        path,
-                        reason_code=reason_code,
-                        attempts=scheduler.startup_read_total_attempts(
-                            path, failed=max(refusals, attempts)
-                        ),
-                        elapsed_seconds=now - gate_started,
-                    )
-                    _abort_on_startup_defect(scheduler)
-                if sweep:
-                    queued_at = time.monotonic()
-                    withheld = tuple(
-                        path
-                        for path, at in primed_at.items()
-                        if queued_at - at < _STARTUP_GATE_REPRIME_SECONDS
-                    )
-                    # MOR-3630: the startup sweep honors the same conditional
-                    # availability as the gate below — a contradicted field (an
-                    # FM-NAKed read while the mode reads FM) is neither outstanding
-                    # nor primed, and is re-primed once its clause set holds again.
-                    sweep_availability = resolve_available_when(
-                        scheduler._profile, server.command_state_store.snapshot()
-                    )
-                    for request in scheduler.prime_unobserved(
-                        _observed_paths(server, scheduler) + withheld,
-                        reason="startup-gate",
-                        limit=_STARTUP_GATE_PRIME_LIMIT,
-                        availability=sweep_availability,
-                    ):
-                        for path in request.paths:
-                            primed_at[path] = queued_at
-                await asyncio.sleep(
-                    scheduler.startup_read_retry_wait(now=time.monotonic(), gap=gap)
+            blocking = tuple(path for path in outstanding if path not in expired)
+            if not blocking:
+                break
+            for path in blocking:
+                # MOR-4058: a refused read is a failed read too; the refusals
+                # include the initial fetch's own read, the timeouts do not.
+                # MOR-4972: a path the radio refused aborts as refused, not
+                # unanswered — refusal wins when both budgets are reached,
+                # because the radio is answering.
+                if not startup_critical_path(path):
+                    continue
+                attempts = scheduler.startup_read_failed_attempts(
+                    path, initial=1 if initial_main_freq_read_sent else 0
+                )
+                refusals = scheduler.consecutive_refusals(path)
+                # MOR-4995: the +1 stands for the initial fetch only when
+                # that fetch actually sent the main-frequency read;
+                # otherwise only real sends count, so the full budget is
+                # real attempts.
+                unanswered = (
+                    attempts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+                    or scheduler.startup_read_retry_pending(path)
+                )
+                refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS or (
+                    refusals > 0 and scheduler.startup_read_retry_pending(path)
+                )
+                if not (unanswered or refused):
+                    continue
+                if refused:
+                    reason_code = StartupAbortReason.DECLARED_READ_REFUSED
+                else:
+                    reason_code = StartupAbortReason.CRITICAL_PATH_UNANSWERED
+                # MOR-2841, at budget exhaustion as on main: this is
+                # the only silent-port decision point — there is no
+                # earlier per-pass release, so nothing serves before the
+                # budget is spent. The failed gate reads that reached
+                # this budget are the evidence, so
+                # _link_answers_nothing alone decides. A radio that
+                # answers anything has a radio observation, breaks the
+                # silence in _link_answers_nothing, and still fails
+                # through the MOR-2749 defect below.
+                if _link_answers_nothing(server):
+                    _serve_with_silent_link(server)
+                    return
+                if not refused and not scheduler.startup_read_retry_exhausted(
+                    path,
+                    attempts=attempts,
+                    initial_budget=_STARTUP_GATE_CRITICAL_ATTEMPTS,
+                    now=now,
+                ):
+                    continue
+                _record_critical_startup_defect(
+                    server,
+                    scheduler,
+                    path,
+                    reason_code=reason_code,
+                    attempts=(
+                        refusals
+                        if refused
+                        else scheduler.startup_read_total_attempts(path, failed=attempts)
+                    ),
+                    elapsed_seconds=now - gate_started,
                 )
                 _abort_on_startup_defect(scheduler)
-                outstanding = unobserved()
-                now = time.monotonic()
-                if len(outstanding) < fewest:
-                    fewest = len(outstanding)
-                    last_progress = now
-                if blocking and now - last_log >= _STARTUP_GATE_LOG_INTERVAL_SECONDS:
-                    last_log = now
-                    paths = ", ".join(str(path) for path in blocking)
-                    if now - last_progress >= _STARTUP_GATE_STALL_WARNING_SECONDS:
-                        logger.warning(
-                            "initial state acquisition: no new field for %.0fs, "
-                            "still waiting on %s",
-                            now - last_progress,
-                            paths,
-                        )
-                    else:
-                        logger.info(
-                            "initial state acquisition still waiting on %s", paths
-                        )
-            logger.info("initial state acquisition complete")
-        finally:
-            if poller is not None:
-                poller._startup_gate_open = False
+            if sweep:
+                queued_at = time.monotonic()
+                withheld = tuple(
+                    path
+                    for path, at in primed_at.items()
+                    if queued_at - at < _STARTUP_GATE_REPRIME_SECONDS
+                )
+                # MOR-3630: the startup sweep honors the same conditional
+                # availability as the gate below — a contradicted field (an
+                # FM-NAKed read while the mode reads FM) is neither outstanding
+                # nor primed, and is re-primed once its clause set holds again.
+                sweep_availability = resolve_available_when(
+                    scheduler._profile, server.command_state_store.snapshot()
+                )
+                for request in scheduler.prime_unobserved(
+                    _observed_paths(server, scheduler) + withheld,
+                    reason="startup-gate",
+                    limit=_STARTUP_GATE_PRIME_LIMIT,
+                    availability=sweep_availability,
+                ):
+                    for path in request.paths:
+                        primed_at[path] = queued_at
+            await asyncio.sleep(
+                scheduler.startup_read_retry_wait(
+                    now=time.monotonic(), gap=gap, outstanding=outstanding
+                )
+            )
+            _abort_on_startup_defect(scheduler)
+            outstanding = unobserved()
+            now = time.monotonic()
+            if len(outstanding) < fewest:
+                fewest = len(outstanding)
+                last_progress = now
+            if blocking and now - last_log >= _STARTUP_GATE_LOG_INTERVAL_SECONDS:
+                last_log = now
+                paths = ", ".join(str(path) for path in blocking)
+                if now - last_progress >= _STARTUP_GATE_STALL_WARNING_SECONDS:
+                    logger.warning(
+                        "initial state acquisition: no new field for %.0fs, "
+                        "still waiting on %s",
+                        now - last_progress,
+                        paths,
+                    )
+                else:
+                    logger.info("initial state acquisition still waiting on %s", paths)
+        logger.info("initial state acquisition complete")
     finally:
         scheduler.end_startup_read_retry()
+        if poller is not None:
+            poller._startup_gate_open = False
 
 
 async def start_web_server(server: WebServer) -> None:

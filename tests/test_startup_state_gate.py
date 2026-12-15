@@ -503,34 +503,20 @@ def test_yaesu_observation_paths_need_no_receiver_alias() -> None:
 # ---------------------------------------------------------------------------
 
 
-class _RecordingScheduler:
-    """Stands in for :class:`AcquisitionScheduler` at the gate's call sites."""
+class _RecordingScheduler(AcquisitionScheduler):
+    """Real scheduler with a recording, non-dispatching startup sweep."""
 
     def __init__(self, required: Sequence[FieldPath]) -> None:
-        self._required = tuple(required)
-        # ``_observed_paths`` resolves store paths against this profile.
-        self._profile = RadioAcquisitionProfile(
-            provider="test_provider",
-            capabilities=tuple(
-                FieldCapability(path=path, polling=True) for path in required
-            ),
+        super().__init__(
+            profile=RadioAcquisitionProfile(
+                provider="test_provider",
+                capabilities=tuple(
+                    FieldCapability(path=path, polling=True) for path in required
+                ),
+            )
         )
         self.prime_limits: list[int | None] = []
         self.on_prime: Callable[[], None] | None = None
-        self.startup_defect: DeclaredCommandDefect | None = None
-
-    def unobserved_startup_paths(
-        self,
-        observed_paths: Iterable[FieldPath],
-        *,
-        availability: Mapping[FieldPath, bool | None] = MappingProxyType({}),
-    ) -> tuple[FieldPath, ...]:
-        observed = frozenset(observed_paths)
-        return tuple(
-            path
-            for path in self._required
-            if path not in observed and availability.get(path, True) is not False
-        )
 
     def prime_unobserved(
         self,
@@ -539,17 +525,11 @@ class _RecordingScheduler:
         reason: str = "prime-unobserved",
         limit: int | None = 5,
         availability: Mapping[FieldPath, bool | None] = MappingProxyType({}),
-    ) -> tuple[object, ...]:
+    ) -> tuple[AcquisitionRequest, ...]:
         self.prime_limits.append(limit)
         if self.on_prime is not None:
             self.on_prime()
         return ()
-
-    def consecutive_request_timeouts(self, _path: FieldPath) -> int:
-        return 0
-
-    def consecutive_refusals(self, _path: FieldPath) -> int:
-        return 0
 
 
 class _FakeSocket:
@@ -4143,9 +4123,8 @@ async def test_silent_link_serves_instead_of_failing_startup(
 ) -> None:
     """MOR-2841 (a): zero fields observed + link down = powered-off radio.
 
-    The same five failed reads that end startup through the named defect
-    (see ``test_never_answered_critical_path_fails_startup_after_five_attempts``)
-    release the gate instead when the link answers NOTHING: one
+    The initial three failed reads release the gate when the link answers
+    NOTHING, before the MOR-5748 extension for a partially answering radio: one
     WARNING names the radio-not-answering state, no defect is recorded, and
     the wait returns so the listener binds.
     """
@@ -4166,6 +4145,8 @@ async def test_silent_link_serves_instead_of_failing_startup(
             # _GateWindowClosed either (the gate released before 6 s).
             await _await_initial_state_acquisition(server, sweep=True)
 
+    assert scheduler.consecutive_request_timeouts(FREQ) == 3
+    assert not scheduler.startup_read_retry_pending(FREQ)
     assert scheduler.startup_defect is None
     warnings = [
         r

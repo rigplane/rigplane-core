@@ -275,7 +275,9 @@ async def test_main_frequency_startup_failure_and_second_start(
             assert 0 < failure.elapsed_seconds < 40
             assert snapshots[-1][0] is not None
             assert failure == snapshots[-1][0].critical_read
-            assert len(reads) == failure.attempts
+            # A fire-and-forget initial fetch is not a correlated refusal
+            # attempt. Unanswered accounting includes that fetch (MOR-4995).
+            assert len(reads) == failure.attempts + (outcome == "refused")
             assert failure.elapsed_seconds == pytest.approx(gate_seconds, abs=0.1)
             assert failure.elapsed_seconds <= snapshots[-1][2] - reads[0]
             assert str(FREQ) in output.err

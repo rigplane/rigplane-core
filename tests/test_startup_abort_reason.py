@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import errno
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -41,7 +42,7 @@ from rigplane.core.state_acquisition_policy import (
     FieldCapability,
     RadioAcquisitionProfile,
 )
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_pipeline_contracts import ChangeSet, FieldPath
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.runtime.startup_checks import (
     assert_radio_startup_ready,
@@ -265,6 +266,75 @@ def test_shared_startup_retry_time_cap_wins_and_counts_inflight_read() -> None:
     assert scheduler.declared_read_deferred((FREQ,), now=30.0)
     scheduler.end_startup_read_retry()
     assert not scheduler.declared_read_deferred((FREQ,), now=30.0)
+
+
+def test_startup_retry_last_sent_read_keeps_its_answer_window() -> None:
+    scheduler = _scheduler()
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=1)
+    scheduler.startup_read_retry_exhausted(FREQ, attempts=3, initial_budget=3, now=0.0)
+    for read in range(4):
+        scheduler.ensure_fresh(
+            (FREQ,), max_age=1e-9, priority="background", reason="startup-gate"
+        )
+        (request,) = scheduler.pending_requests()
+        scheduler.record_dispatch(request.id, paths=(FREQ,), now=float(read))
+        # The gate clock is independent of the scheduler's real clock here.
+        assert scheduler.dispatchable_requests() == (request,)
+        scheduler.record_acquisition_failure(
+            request,
+            reason="acquisition_request_timeout",
+            failed_paths=(FREQ,),
+            now=float(read),
+            link_healthy=False,
+        )
+    assert scheduler.startup_read_failed_attempts(FREQ, initial=1) == 5
+    assert scheduler.declared_read_deferred((FREQ,), now=4.0)
+    scheduler.ensure_fresh(
+        (FREQ,), max_age=1e-9, priority="background", reason="startup-gate"
+    )
+    assert scheduler.pending_requests() == ()
+    scheduler.end_startup_read_retry()
+
+
+def test_startup_retry_counts_timeouts_even_when_a_sibling_answers() -> None:
+    scheduler = AcquisitionScheduler(
+        profile=replace(
+            _profile((FREQ, MODE)),
+            default_policy=AcquisitionPolicy(cadence_seconds=1.0),
+        )
+    )
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=1)
+    for read in range(4):
+        scheduler.ensure_fresh(
+            (FREQ, MODE), max_age=1e-9, priority="background", reason="startup-gate"
+        )
+        (request,) = scheduler.pending_requests()
+        scheduler.record_dispatch(request.id, paths=(FREQ, MODE), now=float(read))
+        scheduler.record_acquisition_result(
+            replace(request, paths=(MODE,)),
+            ChangeSet(
+                revision=read,
+                freshness_revision=read,
+                observation_seq=read,
+                changes=(),
+                timestamp_monotonic=float(read),
+                sources=(),
+            ),
+        )
+        scheduler.record_acquisition_failure(
+            request,
+            reason="acquisition_request_timeout",
+            failed_paths=(FREQ,),
+            now=float(read),
+            link_healthy=False,
+        )
+        assert scheduler.consecutive_request_timeouts(FREQ) == 1
+        attempts = read + 2  # initial fetch plus the real terminal timeouts
+        assert scheduler.startup_read_failed_attempts(FREQ, initial=1) == attempts
+        assert scheduler.startup_read_retry_exhausted(
+            FREQ, attempts=attempts, initial_budget=3, now=float(read)
+        ) is (attempts == 5)
+    scheduler.end_startup_read_retry()
 
 
 @pytest.mark.parametrize("failure", ["refused", "malformed"])

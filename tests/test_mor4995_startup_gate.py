@@ -239,6 +239,7 @@ async def test_lan_with_initial_fetch_keeps_the_plus_one(model: str) -> None:
 
     assert scheduler.consecutive_request_timeouts(FREQ) == 4
     assert "still unanswered after 5 read attempts" in str(caught.value)
+    assert f"the radio did not answer {FREQ}" in str(caught.value)
     assert "[reason=critical_path_unanswered]" in str(caught.value)
 
 
@@ -285,6 +286,7 @@ async def test_both_silent_still_aborts_with_the_existing_reason() -> None:
     message = str(caught.value)
     assert "receiver.main.active.freq_mode.freq_hz" in message
     assert "still unanswered after 5 read attempts" in message
+    assert f"the radio did not answer {FREQ}" in message
     assert "[reason=critical_path_unanswered]" in message
     assert scheduler.consecutive_request_timeouts(FREQ) == 5
     assert scheduler.startup_defect is not None
@@ -293,6 +295,49 @@ async def test_both_silent_still_aborts_with_the_existing_reason() -> None:
 # ---------------------------------------------------------------------------
 # The bounded extension of the initial read budget
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_retry_answer_preserves_the_noncritical_deadline() -> None:
+    server, _ = _gate_server("IC-7300", fetched=False)
+    optional = FieldPath.global_("slow_state", "af_level")
+    scheduler = AcquisitionScheduler(
+        profile=RadioAcquisitionProfile(
+            provider="test_provider",
+            capabilities=(
+                FieldCapability(path=FREQ, polling=True),
+                FieldCapability(path=optional, polling=True),
+            ),
+            field_policies={
+                FREQ: AcquisitionPolicy(cadence_seconds=1.0),
+                optional: AcquisitionPolicy(cadence_seconds=1.0),
+            },
+        )
+    )
+    server._radio._acquisition_scheduler = scheduler
+    ticks = 0
+    previous = 0.0
+
+    def tick(now: float) -> None:
+        nonlocal ticks, previous
+        assert now > previous, "an answered retry must not leave a zero-sleep loop"
+        previous = now
+        ticks += 1
+        if ticks <= 3:
+            _record_timeout(scheduler, now)
+        elif ticks == 4:
+            assert scheduler.startup_read_retry_pending(FREQ)
+            server.command_state_store.apply(_observation(FREQ, 14_074_000, at=now))
+        else:
+            assert not scheduler.startup_read_retry_pending(FREQ)
+
+    clock = _GateClock(stop_at=12.0)
+    clock.on_tick = tick
+    with _fake_gate_clock(clock):
+        await _await_initial_state_acquisition(server, sweep=True)
+    assert 10.0 <= clock.now < 11.0
+    assert scheduler.startup_defect is None
+    assert optional not in web_startup._observed_paths(server, scheduler)
 
 
 @pytest.mark.asyncio

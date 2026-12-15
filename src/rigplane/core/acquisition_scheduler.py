@@ -1355,7 +1355,7 @@ class AcquisitionScheduler:
         now = self._clock.now()
         return request.priority in _AUTOMATIC_PRIORITIES and all(
             self._availability.get(path, True) is False
-            or self._unavailable_withheld(path, now)
+            or self._unavailable_withheld(path, now, request_id=request.id)
             for path in request.paths
         )
 
@@ -1378,7 +1378,7 @@ class AcquisitionScheduler:
             path
             for path in request.paths
             if self._availability.get(path, True) is not False
-            and not self._unavailable_withheld(path, now)
+            and not self._unavailable_withheld(path, now, request_id=request.id)
         )
         if not askable or askable == request.paths:
             return request
@@ -1845,16 +1845,36 @@ class AcquisitionScheduler:
     def startup_read_retry_pending(self, path: FieldPath) -> bool:
         return self._startup_read_retry is not None and path in self._startup_read_retry
 
-    def startup_read_retry_wait(self, *, now: float, gap: float) -> float:
+    def startup_read_retry_wait(
+        self,
+        *,
+        now: float,
+        gap: float,
+        outstanding: Iterable[FieldPath] | None = None,
+    ) -> float:
         deadlines = self._startup_read_retry
+        if deadlines and outstanding is not None:
+            blocking = frozenset(outstanding)
+            for path in tuple(deadlines):
+                if path not in blocking:
+                    del deadlines[path]
         return min(gap, max(0.0, min(deadlines.values()) - now)) if deadlines else gap
 
-    def _startup_read_withheld(self, path: FieldPath, now: float) -> bool:
+    def _startup_read_withheld(
+        self, path: FieldPath, *, request_id: str | None = None
+    ) -> bool:
         retries = self._startup_read_retry
         if retries is None or path not in retries:
             return False
+        # Keep a sent request visible to the drain until its answer window
+        # closes. Hiding it here would discard its ledger instead of expiring it.
+        if request_id is not None and path in self._dispatch_by_request_id.get(
+            request_id, {}
+        ):
+            return False
         budget, initial = self._startup_read_budget
-        return now >= retries[path] or (
+        # The gate owns the time cap; dispatch only limits the send count.
+        return (
             max(
                 self._startup_read_sends.get(path, 0) + initial,
                 self._startup_read_timeouts.get(path, 0),
@@ -2271,11 +2291,13 @@ class AcquisitionScheduler:
         """Defer a lane read if all its outputs are inside their retry window."""
 
         return bool(paths) and all(
-            self._refusal_withheld(path, now) or self._startup_read_withheld(path, now)
+            self._refusal_withheld(path, now) or self._startup_read_withheld(path)
             for path in paths
         )
 
-    def _unavailable_withheld(self, path: FieldPath, now: float) -> bool:
+    def _unavailable_withheld(
+        self, path: FieldPath, now: float, *, request_id: str | None = None
+    ) -> bool:
         """Whether an automatic ask of *path* waits (MOR-4058/MOR-3856).
 
         True while either unavailability mark — a refusal (NAK) or a read
@@ -2287,7 +2309,7 @@ class AcquisitionScheduler:
         return (
             self._refusal_withheld(path, now)
             or self._unanswered_withheld(path, now)
-            or self._startup_read_withheld(path, now)
+            or self._startup_read_withheld(path, request_id=request_id)
         )
 
     def _unanswered_withheld(self, path: FieldPath, now: float) -> bool:
@@ -2334,6 +2356,21 @@ class AcquisitionScheduler:
         failed = failed.intersection(requested_paths)
         if not failed:
             return
+
+        if (
+            self._startup_read_retry is not None
+            and failure_reason == "acquisition_request_timeout"
+        ):
+            # A sibling's answer resets the request-group counter. Startup
+            # retries must still count this path's real, terminal timeouts.
+            for path in failed:
+                if startup_critical_path(path):
+                    self._startup_read_timeouts[path] = (
+                        self._startup_read_timeouts.get(
+                            path, self._startup_read_budget[1]
+                        )
+                        + 1
+                    )
 
         self._failed_request_count += 1
         self._failure_count_by_reason[failure_reason] = (
