@@ -228,7 +228,7 @@ async def test_usb_without_initial_fetch_gets_the_full_real_budget(model: str) -
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.asyncio
 async def test_lan_with_initial_fetch_keeps_the_plus_one(model: str) -> None:
-    """With the fetch's freq read counted, the 2nd real timeout aborts."""
+    """With the fetch's freq read counted, the fourth real timeout exhausts the extension."""
 
     server, scheduler = _gate_server(model, fetched=True)
     clock = _GateClock(stop_at=30.0)
@@ -237,8 +237,8 @@ async def test_lan_with_initial_fetch_keeps_the_plus_one(model: str) -> None:
     with _fake_gate_clock(clock), pytest.raises(RuntimeError) as caught:
         await _await_initial_state_acquisition(server, sweep=True)
 
-    assert scheduler.consecutive_request_timeouts(FREQ) == 2
-    assert "still unanswered after 3 failed reads" in str(caught.value)
+    assert scheduler.consecutive_request_timeouts(FREQ) == 4
+    assert "still unanswered after 5 read attempts" in str(caught.value)
     assert "[reason=critical_path_unanswered]" in str(caught.value)
 
 
@@ -284,10 +284,75 @@ async def test_both_silent_still_aborts_with_the_existing_reason() -> None:
 
     message = str(caught.value)
     assert "receiver.main.active.freq_mode.freq_hz" in message
-    assert "still unanswered after 3 failed reads of its request group" in message
+    assert "still unanswered after 5 read attempts" in message
     assert "[reason=critical_path_unanswered]" in message
-    assert scheduler.consecutive_request_timeouts(FREQ) == 3
+    assert scheduler.consecutive_request_timeouts(FREQ) == 5
     assert scheduler.startup_defect is not None
+
+
+# ---------------------------------------------------------------------------
+# The bounded extension of the initial read budget
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_startup_retry_cap_aborts_without_fabricating_extra_attempts() -> None:
+    server, scheduler = _gate_server("IC-7300", fetched=False)
+    ticks = 0
+    retry_started = 0.0
+
+    def tick(now: float) -> None:
+        nonlocal ticks, retry_started
+        ticks += 1
+        if ticks <= 3:
+            _record_timeout(scheduler, now)
+            retry_started = now
+
+    clock = _GateClock(stop_at=30.0)
+    clock.on_tick = tick
+    with _fake_gate_clock(clock), pytest.raises(RuntimeError) as caught:
+        await _await_initial_state_acquisition(server, sweep=True)
+
+    failure = caught.value.critical_read
+    assert failure.attempts == 3
+    assert failure.elapsed_seconds == pytest.approx(retry_started + 10.0)
+    assert failure.outcome == "unanswered"
+    assert not scheduler.startup_read_retry_pending(FREQ)
+    assert FREQ not in web_startup._observed_paths(server, scheduler)
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.asyncio
+async def test_startup_retry_requires_an_observation_and_does_not_extend_refusal(
+    refused: bool,
+) -> None:
+    server, scheduler = _gate_server("IC-7300", fetched=False)
+    ticks = 0
+
+    def tick(now: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks <= 3:
+            _record_timeout(scheduler, now)
+            assert FREQ not in web_startup._observed_paths(server, scheduler)
+        elif refused:
+            scheduler.record_read_refusal((FREQ,), now=now)
+        else:
+            server.command_state_store.apply(_observation(FREQ, 14_074_000, at=now))
+
+    clock = _GateClock(stop_at=30.0)
+    clock.on_tick = tick
+    with _fake_gate_clock(clock):
+        if refused:
+            with pytest.raises(RuntimeError) as caught:
+                await _await_initial_state_acquisition(server, sweep=True)
+            assert caught.value.critical_read.outcome == "refused"
+            assert ticks == 4
+        else:
+            await _await_initial_state_acquisition(server, sweep=True)
+            assert FREQ in web_startup._observed_paths(server, scheduler)
+            assert scheduler.startup_defect is None
+    assert not scheduler.startup_read_retry_pending(FREQ)
 
 
 # ---------------------------------------------------------------------------

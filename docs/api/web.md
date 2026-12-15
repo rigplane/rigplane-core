@@ -1302,9 +1302,14 @@ budget, managed CLI mode also emits a flushed JSON stdout line with
 `type="rigplane.startup.exit"`, `exit_class="exited_with_code"`, `exit_code=1`,
 a short `message`, and `critical_read`: `path`, `command` (CI-V hex, e.g.
 `"25 00"`), `outcome` (`"refused"` or `"unanswered"`), `attempts` (the
-gate's counted failed reads, including the initial fetch when applicable),
-and `elapsed_seconds` (web readiness gate time, excluding connect/initial
-fetch and teardown). Supervisors should retain these fields independently
+gate's total reads, including the initial fetch when applicable, retries,
+and a dispatched read still in flight when the extra-time cap expires),
+and `elapsed_seconds` (total web readiness gate time including retries,
+excluding connect/initial fetch and teardown). Unanswered critical reads
+receive at most two extra attempts at the existing acquisition cadence,
+with a ten-second cap on the extension; the first exhausted bound ends
+startup. Refused reads receive no extra budget. Supervisors should retain
+these fields independently
 of any shortened stderr detail and ignore unknown fields. The human stderr
 line and reason token remain available. The shared wire types and tolerant
 decoder are `src/rigplane/startup_abort.py: StartupCriticalReadFailure` and

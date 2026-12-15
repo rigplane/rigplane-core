@@ -41,7 +41,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class StartupCriticalReadFailure:
-    """Critical-read evidence; elapsed seconds cover the web readiness gate."""
+    """Total read attempts and web readiness gate seconds, including retries."""
 
     path: str
     command: str

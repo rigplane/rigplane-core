@@ -9,6 +9,7 @@ import time
 import pytest
 
 from rigplane import cli, startup_abort
+from rigplane.core.acquisition_scheduler import AcquisitionScheduler
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.testing.timing import await_until
 from rigplane.web import web_startup
@@ -49,7 +50,7 @@ class _FrequencyReplyLoss(FaultPlan):
         pytest.param("unanswered", None, id="unanswered"),
         pytest.param("unanswered", 1, id="one-reply-lost-recovers"),
         pytest.param("unanswered", 2, id="two-replies-lost-recovers"),
-        pytest.param("unanswered", 3, id="three-replies-lost-fails-closed"),
+        pytest.param("unanswered", 3, id="three-replies-lost-recovers"),
     ],
 )
 @pytest.mark.usefixtures("isolated_eibi_cache")
@@ -72,6 +73,23 @@ async def test_main_frequency_startup_failure_and_second_start(
     )
     monkeypatch.setattr(cli, "acquire_resident_lock", lambda identity: None)
     snapshots = []
+    retry_starts = []
+    retry_exhausted = AcquisitionScheduler.startup_read_retry_exhausted
+
+    def record_retry(self, path, *, attempts, initial_budget, now):
+        if (
+            path == FREQ
+            and attempts >= initial_budget
+            and not self.startup_read_retry_pending(path)
+        ):
+            retry_starts.append(now)
+        return retry_exhausted(
+            self, path, attempts=attempts, initial_budget=initial_budget, now=now
+        )
+
+    monkeypatch.setattr(
+        AcquisitionScheduler, "startup_read_retry_exhausted", record_retry
+    )
 
     async def cmd_web(radio, args, *, managed_tx_composition=None, **kwargs):
         # Exercise the real web startup gate without audio or resident serving.
@@ -152,6 +170,7 @@ async def test_main_frequency_startup_failure_and_second_start(
         )
         for start in range(2):
             first_read = len(read_times)
+            first_retry = len(retry_starts)
             first_drop = loss.civ_to_client.dropped
             began = time.monotonic()
             task = asyncio.create_task(cli._run(args))
@@ -218,15 +237,20 @@ async def test_main_frequency_startup_failure_and_second_start(
                 f"start={start} exit_code={code} gate_seconds={gate_seconds:.3f} "
                 f"reads={len(reads)} dropped_replies={loss.civ_to_client.dropped - first_drop}"
             )
+            if len(retry_starts) > first_retry:
+                extra_seconds = snapshots[-1][2] - retry_starts[first_retry]
+                record_property(f"{outcome}_{start}_extra_seconds", extra_seconds)
+                timing_reports.append(
+                    f"start={start} extra_seconds={extra_seconds:.3f}"
+                )
+                assert 0 < extra_seconds <= 10.1
             if dropped_replies is not None:
                 assert loss.civ_to_client.dropped == dropped_replies, output.err
             if len(reads) >= 3:
                 record_property(
                     f"{outcome}_{start}_three_reads_seconds", reads[2] - reads[0]
                 )
-            recovers = dropped_replies is not None and (
-                dropped_replies < 3 or start == 1
-            )
+            recovers = dropped_replies is not None
             if recovers:
                 assert code == 0, output.err
                 assert exits == []
@@ -246,16 +270,23 @@ async def test_main_frequency_startup_failure_and_second_start(
             assert failure.path == str(FREQ)
             assert failure.command == "25 00"
             assert failure.outcome == outcome
-            assert failure.attempts == 3
-            assert 0 < failure.elapsed_seconds < 60
+            expected_attempts = 3 if outcome == "refused" else 5
+            assert failure.attempts == expected_attempts
+            assert 0 < failure.elapsed_seconds < 40
             assert snapshots[-1][0] is not None
             assert failure == snapshots[-1][0].critical_read
-            assert len(reads) >= 3
+            assert len(reads) == failure.attempts
             assert failure.elapsed_seconds == pytest.approx(gate_seconds, abs=0.1)
             assert failure.elapsed_seconds <= snapshots[-1][2] - reads[0]
             assert str(FREQ) in output.err
             assert "command '25 00'" in output.err
-            assert "after 3 failed reads" in output.err
+            if outcome == "refused":
+                assert "after 3 failed reads" in output.err
+                assert len(retry_starts) == first_retry
+            else:
+                assert "after 5 read attempts" in output.err
+                assert "the radio did not answer" in output.err
+                assert len(retry_starts) == first_retry + 1
             assert outcome in output.err
             assert "Refusing to start a half-working server." in output.err
         assert not any(
