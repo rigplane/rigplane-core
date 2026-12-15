@@ -3,23 +3,26 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import time
-from functools import partial
-from types import SimpleNamespace
 
 import pytest
 
 from rigplane import cli, startup_abort
 from rigplane.core.state_pipeline_contracts import FieldPath
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import await_until
 from rigplane.web import web_startup
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 from testkit.ic7610_fakes import ic7610_lan_fake
 
-pytestmark = [pytest.mark.mock_integration, pytest.mark.timeout(45)]
+pytestmark = [
+    pytest.mark.mock_integration,
+    pytest.mark.timeout(45),
+    pytest.mark.realtime(
+        reason="production LAN startup uses real UDP sockets and answer-window timers"
+    ),
+]
 FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
 
 
@@ -53,33 +56,11 @@ class _FrequencyReplyLoss(FaultPlan):
 async def test_main_frequency_startup_failure_and_second_start(
     outcome,
     dropped_replies,
-    virtual_clock: VirtualClock,
     monkeypatch,
     capsys,
     tmp_path,
     record_property,
 ):
-    clock = virtual_clock
-    clock_source = SimpleNamespace(**(vars(time) | {"monotonic": clock}))
-    for name in (
-        "rigplane.runtime.radio",
-        "rigplane.runtime._control_phase",
-        "rigplane.runtime._civ_rx",
-        "rigplane.runtime.managed_tx_authority",
-        "rigplane.runtime.startup_steps",
-        "rigplane.core.state_store",
-        "rigplane.core.civ",
-        "rigplane.core.acquisition_drain",
-        "rigplane.core.acquisition_scheduler",
-        "rigplane.web.web_startup",
-        "rigplane.web.server",
-        "rigplane_testkit.icom.simulator",
-    ):
-        module = importlib.import_module(name)
-        monkeypatch.setattr(module, "time", clock_source)
-    monkeypatch.setattr(
-        web_startup, "RadioPoller", partial(web_startup.RadioPoller, clock=clock)
-    )
     # Keep CLI lifecycle/configuration local to this row.
     import platformdirs
 
@@ -118,7 +99,7 @@ async def test_main_frequency_startup_failure_and_second_start(
                 (
                     scheduler.startup_defect,
                     web_startup._observed_paths(server, scheduler),
-                    clock(),
+                    time.monotonic(),
                 )
             )
             await server.stop()
@@ -140,10 +121,11 @@ async def test_main_frequency_startup_failure_and_second_start(
 
     def record_read(cmd, payload, from_addr):
         if cmd == 0x25 and payload == b"\x00":
-            read_times.append(clock())
+            read_times.append(time.monotonic())
         return dispatch(cmd, payload, from_addr)
 
     monkeypatch.setattr(fake, "_dispatch_civ", record_read)
+    timing_reports = []
     await fake.start()
     try:
         args = cli._build_parser().parse_args(
@@ -172,33 +154,25 @@ async def test_main_frequency_startup_failure_and_second_start(
         for start in range(2):
             first_read = len(read_times)
             first_drop = loss.civ_to_client.dropped
-            began = clock()
+            began = time.monotonic()
             task = asyncio.create_task(cli._run(args))
-
-            async def advance():
-                while not task.done():
-                    await clock.elapse(0.01)
-                    await asyncio.sleep(0)
-
-            driver = asyncio.create_task(advance())
             try:
                 await await_until(
-                    lambda: task.done() or driver.done(),
-                    timeout=60.0,
-                    clock=clock,
+                    task.done,
+                    timeout=20.0,
                     description="bounded LAN startup and teardown",
                 )
-                if driver.done():
-                    await driver
                 code = await task
             finally:
-                driver.cancel()
-                await asyncio.gather(driver, return_exceptions=True)
                 if not task.done():
                     task.cancel()
-                    # Restore real timers for cleanup if the row failed.
-                    clock.uninstall(asyncio.get_running_loop())
                 await asyncio.gather(task, return_exceptions=True)
+                total_seconds = time.monotonic() - began
+                record_property(f"{outcome}_{start}_total_seconds", total_seconds)
+                timing_reports.append(
+                    f"start={start} outcome={outcome} dropped_replies={dropped_replies} "
+                    f"total_seconds={total_seconds:.3f}"
+                )
             output = capsys.readouterr()
             events = [
                 json.loads(line)
@@ -210,6 +184,12 @@ async def test_main_frequency_startup_failure_and_second_start(
                 for line in output.out.splitlines()
                 if (event := startup_abort.StartupExitEvent.from_json(line)) is not None
             ]
+            for event in exits:
+                elapsed_seconds = event.critical_read.elapsed_seconds
+                record_property(f"{outcome}_{start}_elapsed_seconds", elapsed_seconds)
+                timing_reports.append(
+                    f"start={start} elapsed_seconds={elapsed_seconds}"
+                )
             assert len(exits) == sum(
                 e.get("type") == "rigplane.startup.exit" for e in events
             ), output.out
@@ -217,7 +197,6 @@ async def test_main_frequency_startup_failure_and_second_start(
             assert reads, f"the production client must send 25 00: {output.err}"
             record_property(f"{outcome}_{start}_exit_class", "exited_with_code")
             record_property(f"{outcome}_{start}_exit_code", code)
-            record_property(f"{outcome}_{start}_total_seconds", clock() - began)
             record_property(
                 f"{outcome}_{start}_read_budget_seconds", snapshots[-1][2] - reads[0]
             )
@@ -236,13 +215,19 @@ async def test_main_frequency_startup_failure_and_second_start(
             assert len(initial_state_end) == 1, output.err
             gate_seconds = initial_state_end[0]["elapsed_ms"] / 1000
             record_property(f"{outcome}_{start}_gate_seconds", gate_seconds)
+            timing_reports.append(
+                f"start={start} exit_code={code} gate_seconds={gate_seconds:.3f} "
+                f"reads={len(reads)} dropped_replies={loss.civ_to_client.dropped - first_drop}"
+            )
             if dropped_replies is not None:
                 assert loss.civ_to_client.dropped == dropped_replies, output.err
             if len(reads) >= 3:
                 record_property(
                     f"{outcome}_{start}_three_reads_seconds", reads[2] - reads[0]
                 )
-            recovers = dropped_replies is not None and (dropped_replies < 3 or start == 1)
+            recovers = dropped_replies is not None and (
+                dropped_replies < 3 or start == 1
+            )
             if recovers:
                 assert code == 0, output.err
                 assert exits == []
@@ -274,6 +259,14 @@ async def test_main_frequency_startup_failure_and_second_start(
             assert "after 3 failed reads" in output.err
             assert outcome in output.err
             assert "Refusing to start a half-working server." in output.err
+        assert not any(
+            frame[4:7] == b"\x1c\x00\x01" for frame in fake.civ_frames_received
+        )
+    except AssertionError as exc:
+        raise AssertionError(f"{exc}\n" + "\n".join(timing_reports)) from exc
     finally:
-        await fake.stop()
-    assert not any(frame[4:7] == b"\x1c\x00\x01" for frame in fake.civ_frames_received)
+        try:
+            await fake.stop()
+        finally:
+            with capsys.disabled():
+                print("\n".join(timing_reports))
