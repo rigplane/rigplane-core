@@ -73,7 +73,9 @@ def test_golden_document_preserves_present_optional_wire_fields():
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert scope_golden_document(enriched) == module.decode(encode_scope_frame_v2(enriched))
+    assert scope_golden_document(enriched) == module.decode(
+        encode_scope_frame_v2(enriched)
+    )
 
 
 @pytest.mark.parametrize("pixels", [b"\x00\x7f\x80\xff", None])
