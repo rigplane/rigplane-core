@@ -164,21 +164,32 @@ async def test_burst_reuses_inferred_slot_while_earlier_write_settles(
     active_slot = FieldPath.active_slot("0")
     slot_frequency = FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")
 
+    first_reply_sampled = asyncio.Event()
+    release_first_reply = asyncio.Event()
+
+    async def hold_first_verification_reply() -> None:
+        if not fake.writes:
+            return  # Let the initial slot inference read through.
+        fake.after_selected_read = None
+        assert fake.reads[-1] == (selected, initial[selected])
+        first_reply_sampled.set()
+        await release_first_reply.wait()
+
+    fake.after_selected_read = hold_first_verification_reply
     async with asyncio.TaskGroup() as tasks:
         first = tasks.create_task(radio.set_freq(_TARGETS[0]))
         await clock.elapse(0)
         assert fake.writes == [(selected, _TARGETS[0])]
-        assert not first.done()
+        assert first_reply_sampled.is_set() and not first.done()
 
-        async def delay_sampled_reply() -> None:
-            fake.after_selected_read = None
-            assert fake.reads[-1] == (selected, initial[selected])
-            await clock.sleep(_RADIO_LAG_S)
-
-        fake.after_selected_read = delay_sampled_reply
         latest = tasks.create_task(radio.set_freq(_TARGETS[1]))
-        await clock.elapse(0.1)
+        await clock.elapse(0)
+        assert fake.writes == [(selected, _TARGETS[0])]
+
+        release_first_reply.set()
+        await clock.elapse(0)
         assert first.done() and not latest.done()
+        assert fake.writes[-1] == (selected, _TARGETS[1])
         with pytest.raises(KeyError):
             radio._state_store.field(active_slot)
         with pytest.raises(KeyError):
@@ -187,6 +198,7 @@ async def test_burst_reuses_inferred_slot_while_earlier_write_settles(
 
     assert fake.slot_queries == [0, 1]
     assert fake.writes == [(selected, hz) for hz in _TARGETS[:2]]
+    assert fake.reads[-1] == (selected, _TARGETS[1])
     assert fake.hz[selected] == _TARGETS[1]
     assert fake.hz[1 - selected] == initial[1 - selected]
     assert radio._state_store.field(active_slot).value == slot
