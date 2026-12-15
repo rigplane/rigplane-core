@@ -48,7 +48,6 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.acquisition_scheduler import (
     AcquisitionRequest,
     AcquisitionScheduler,
-    DeclaredCommandDefect,
     resolve_available_when,
 )
 from rigplane.core.civ import CivFrame

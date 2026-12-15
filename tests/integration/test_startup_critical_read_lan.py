@@ -51,6 +51,7 @@ class _FrequencyReplyLoss(FaultPlan):
         pytest.param("unanswered", 1, id="one-reply-lost-recovers"),
         pytest.param("unanswered", 2, id="two-replies-lost-recovers"),
         pytest.param("unanswered", 3, id="three-replies-lost-recovers"),
+        pytest.param("silence-then-refused", 3, id="three-replies-lost-then-nak"),
     ],
 )
 @pytest.mark.usefixtures("isolated_eibi_cache")
@@ -140,6 +141,8 @@ async def test_main_frequency_startup_failure_and_second_start(
     def record_read(cmd, payload, from_addr):
         if cmd == 0x25 and payload == b"\x00":
             read_times.append(time.monotonic())
+            if outcome == "silence-then-refused" and len(read_times) > 3:
+                fake.refused_civ_commands.add((0x25, 0x00))
         return dispatch(cmd, payload, from_addr)
 
     monkeypatch.setattr(fake, "_dispatch_civ", record_read)
@@ -250,7 +253,9 @@ async def test_main_frequency_startup_failure_and_second_start(
                 record_property(
                     f"{outcome}_{start}_three_reads_seconds", reads[2] - reads[0]
                 )
-            recovers = dropped_replies is not None
+            if dropped_replies == 3 and start == 0:
+                assert len(retry_starts) == first_retry + 1, output.err
+            recovers = dropped_replies is not None and outcome != "silence-then-refused"
             if recovers:
                 assert code == 0, output.err
                 assert exits == []
@@ -269,7 +274,23 @@ async def test_main_frequency_startup_failure_and_second_start(
             failure = event.critical_read
             assert failure.path == str(FREQ)
             assert failure.command == "25 00"
-            assert failure.outcome == outcome
+            assert failure.outcome == (
+                "refused" if outcome == "silence-then-refused" else outcome
+            )
+            if outcome == "silence-then-refused":
+                if start == 0:
+                    assert 4 <= failure.attempts <= 5
+                else:
+                    assert failure.attempts == 3
+                assert len(reads) <= 6
+                assert len(retry_starts) == first_retry + (start == 0)
+                assert failure == snapshots[-1][0].critical_read
+                assert 0 < failure.elapsed_seconds < 40
+                assert failure.elapsed_seconds == pytest.approx(gate_seconds, abs=0.1)
+                assert "refused" in output.err
+                assert "Refusing to start a half-working server." in output.err
+                assert FREQ not in snapshots[-1][1]
+                continue
             expected_attempts = 3 if outcome == "refused" else 5
             assert failure.attempts == expected_attempts
             assert 0 < failure.elapsed_seconds < 40

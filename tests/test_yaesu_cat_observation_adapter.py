@@ -3397,6 +3397,33 @@ _DEFECT_ROWS: tuple[tuple[str, str, int | None, str, tuple[str, ...]], ...] = (
 )
 
 
+@pytest.mark.asyncio
+async def test_critical_refusal_retains_cat_evidence_in_startup_exit() -> None:
+    from rigplane.startup_abort import StartupAborted, StartupExitEvent
+    from rigplane.web.web_startup import _abort_on_startup_defect
+
+    profile = _profile_state_acquisition()
+    scheduler = AcquisitionScheduler(profile=profile)
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    radio = _gate_radio()
+    radio._acquisition_scheduler = scheduler
+    _break_read(radio, "read_freq", 0, failure="reject")
+    adapter = YaesuObservationAdapter(radio, profile=profile, clock=_clock)
+    await adapter.poll_medium()
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.command == "XX;"
+    assert defect.frame == "?;"
+    with pytest.raises(StartupAborted) as caught:
+        _abort_on_startup_defect(scheduler, elapsed_seconds=0.5)
+    failure = caught.value.critical_read
+    assert failure is not None
+    assert failure.command == "XX;"
+    assert failure.outcome == "refused"
+    event = StartupExitEvent(critical_read=failure, message=str(caught.value))
+    assert StartupExitEvent.from_json(event.to_json()) == event
+
+
 @pytest.mark.parametrize("failure", ["parse", "reject"])
 @pytest.mark.parametrize(
     ("method", "receiver", "poll", "expected"),

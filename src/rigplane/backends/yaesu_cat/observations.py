@@ -2010,6 +2010,8 @@ class YaesuObservationAdapter:
             scheduler, AcquisitionScheduler
         ) and scheduler.declared_read_deferred(paths, now=self.clock()):
             return False, None
+        if isinstance(scheduler, AcquisitionScheduler):
+            scheduler.record_declared_read_dispatch(paths)
         try:
             with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
                 value = await read()
@@ -2039,6 +2041,10 @@ class YaesuObservationAdapter:
                 )
             return False, None
         except CatCommandRejected:
+            if isinstance(scheduler, AcquisitionScheduler):
+                if scheduler.declared_read_deferred(paths, now=self.clock()):
+                    return False, None
+                scheduler.record_declared_read_dispatch(paths)
             try:
                 with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
                     value = await read()

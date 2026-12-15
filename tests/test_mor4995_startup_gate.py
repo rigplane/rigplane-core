@@ -32,6 +32,7 @@ from rigplane.core.acquisition_scheduler import (
     AcquisitionPriority,
     AcquisitionRequest,
     AcquisitionScheduler,
+    DeclaredCommandDefect,
 )
 from rigplane.core.state_acquisition_policy import (
     AcquisitionPolicy,
@@ -46,6 +47,7 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.state_store import StateStore
 from rigplane.profiles import resolve_radio_profile
 from rigplane.radio_state import RadioState
+from rigplane.startup_abort import StartupAbortReason
 from rigplane.runtime import _state_queries as state_queries_module
 from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
@@ -403,6 +405,126 @@ async def test_startup_retry_requires_an_observation_and_does_not_extend_refusal
 # ---------------------------------------------------------------------------
 # The fetch signal: set only by a really-sent main-frequency read
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("late_answer", [False, True])
+@pytest.mark.parametrize("link_down", [False, True])
+@pytest.mark.parametrize("timeouts", [False, True])
+@pytest.mark.asyncio
+async def test_nak_on_budget_pass_precedes_extension_and_silent_release(
+    link_down: bool,
+    late_answer: bool,
+    timeouts: bool,
+) -> None:
+    server, scheduler = _gate_server("IC-7300", fetched=False)
+    server._radio._civ_link_down_ever_declared = link_down
+    ticks = 0
+
+    def tick(now: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if timeouts:
+            _record_timeout(scheduler, now)
+        else:
+            scheduler.record_read_refusal((FREQ,), now=now)
+        if ticks == 3:
+            assert not scheduler.startup_read_retry_pending(FREQ)
+            if timeouts:
+                scheduler.record_read_refusal((FREQ,), now=now)
+            if late_answer:
+                scheduler.end_refusals((FREQ,))
+                server.command_state_store.apply(_observation(FREQ, 14_074_000, at=now))
+
+    clock = _GateClock(stop_at=30.0)
+    clock.on_tick = tick
+    with _fake_gate_clock(clock), pytest.raises(RuntimeError) as caught:
+        await _await_initial_state_acquisition(server, sweep=True)
+    assert caught.value.critical_read.outcome == "refused"
+    assert caught.value.critical_read.command == web_startup._startup_path_command(
+        server, FREQ
+    )
+    assert ticks == 3
+    assert not server._served_with_silent_link
+
+
+@pytest.mark.parametrize("answer_offset", [-0.001, 0.0, 0.001])
+@pytest.mark.asyncio
+async def test_retry_answer_uses_reception_deadline_even_when_gate_wakes_late(
+    answer_offset: float,
+) -> None:
+    server, scheduler = _gate_server("IC-7300", fetched=False)
+    ticks = 0
+    deadline = 0.0
+    clock = _GateClock(stop_at=30.0)
+
+    def tick(now: float) -> None:
+        nonlocal ticks, deadline
+        ticks += 1
+        if ticks <= 3:
+            _record_timeout(scheduler, now)
+            deadline = now + 10.0
+            return
+        assert scheduler.startup_read_retry_pending(FREQ)
+        assert not scheduler.declared_read_deferred((FREQ,), now=deadline - 0.001)
+        assert scheduler.declared_read_deferred((FREQ,), now=deadline)
+        clock.now = deadline + 0.01
+        scheduler.end_refusals((FREQ,))
+        server.command_state_store.apply(
+            _observation(FREQ, 14_074_000, at=deadline + answer_offset)
+        )
+
+    clock.on_tick = tick
+    with _fake_gate_clock(clock):
+        if answer_offset < 0:
+            await _await_initial_state_acquisition(server, sweep=True)
+            assert scheduler.startup_defect is None
+        else:
+            with pytest.raises(RuntimeError) as caught:
+                await _await_initial_state_acquisition(server, sweep=True)
+            assert caught.value.critical_read.outcome == "unanswered"
+            assert caught.value.critical_read.attempts == 3
+    assert ticks == 4
+    assert server.command_state_store.snapshot().fields
+
+
+@pytest.mark.parametrize("command", ["FA;", "f"])
+@pytest.mark.parametrize("track_initial_reads", [False, True])
+@pytest.mark.asyncio
+async def test_lane_timeout_retains_producer_evidence_and_inflight_attempt(
+    command: str,
+    track_initial_reads: bool,
+) -> None:
+    server, scheduler = _gate_server("IC-7300", fetched=False)
+    ticks = 0
+
+    def tick(now: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 4 or (track_initial_reads and ticks <= 3):
+            scheduler.record_declared_read_dispatch((FREQ,))
+        if ticks == 3:
+            scheduler.record_declared_read_failure(
+                DeclaredCommandDefect(
+                    label="freq",
+                    paths=(FREQ,),
+                    command=command,
+                    frame="",
+                    detail="declared frequency read timed out",
+                ),
+                reason="timeout",
+                now=now,
+            )
+
+    clock = _GateClock(stop_at=30.0)
+    clock.on_tick = tick
+    with _fake_gate_clock(clock), pytest.raises(RuntimeError) as caught:
+        await _await_initial_state_acquisition(server, sweep=True)
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+    assert caught.value.critical_read.command == command
+    assert caught.value.critical_read.attempts == 4
+    assert caught.value.critical_read.outcome == "unanswered"
 
 
 class _FetchRadio:

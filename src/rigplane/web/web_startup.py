@@ -230,6 +230,10 @@ def _observed_paths(
     return tuple(
         _profile_path_for_observation(profile, field.path)
         for field in server.command_state_store.snapshot().fields
+        if scheduler.startup_read_answered(
+            _profile_path_for_observation(profile, field.path),
+            observed_at=field.last_observed_monotonic,
+        )
     )
 
 
@@ -277,7 +281,9 @@ def _startup_gap_seconds(radio: object) -> float:
     return _STARTUP_GATE_POLL_SECONDS
 
 
-def _abort_on_startup_defect(scheduler: AcquisitionScheduler) -> None:
+def _abort_on_startup_defect(
+    scheduler: AcquisitionScheduler, *, elapsed_seconds: float = 0.0
+) -> None:
     """Raise if a backend has recorded a declared-command defect.
 
     The backend records the defect on the scheduler without raising; that
@@ -289,6 +295,37 @@ def _abort_on_startup_defect(scheduler: AcquisitionScheduler) -> None:
     defect = scheduler.startup_defect
     if defect is None:
         return
+    critical = next(
+        (path for path in defect.paths if startup_critical_path(path)), None
+    )
+    if (
+        critical is not None
+        and defect.critical_read is None
+        and defect.reason_code
+        in (
+            StartupAbortReason.DECLARED_READ_REFUSED,
+            StartupAbortReason.DECLARED_READ_TIMEOUT,
+            StartupAbortReason.CRITICAL_PATH_UNANSWERED,
+        )
+    ):
+        defect.critical_read = StartupCriticalReadFailure(
+            path=str(critical),
+            command=defect.command,
+            outcome=(
+                "refused"
+                if defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+                else "unanswered"
+            ),
+            attempts=scheduler.startup_read_total_attempts(
+                critical,
+                failed=max(
+                    1,
+                    scheduler.consecutive_refusals(critical),
+                    scheduler.startup_read_failed_attempts(critical, initial=0),
+                ),
+            ),
+            elapsed_seconds=elapsed_seconds,
+        )
     raise StartupAborted(
         f"web startup aborted: {defect}"
         f"{startup_abort_reason_token(defect.reason_code)}"
@@ -557,17 +594,27 @@ def _record_critical_startup_defect(
         note = fallback.firmware_note(_startup_path_query(server, path))
         if note and reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED:
             detail = f"{detail}; {note.rstrip('.')}"
+    original = scheduler.startup_read_failure(path)
+    command = (
+        original.command if original is not None else ""
+    ) or _startup_path_command(server, path)
+    if (
+        original is not None
+        and reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED
+    ):
+        reason_code = original.reason_code or reason_code
+        detail = f"{detail}; {original.detail}"
     defect = DeclaredCommandDefect(
         label="startup gate",
         paths=(path,),
-        command=_startup_path_command(server, path),
-        frame="",
+        command=command,
+        frame=original.frame if original is not None else "",
         detail=detail,
         reason_code=reason_code,
         fallback_command=fallback_command,
         critical_read=StartupCriticalReadFailure(
             path=str(path),
-            command=_startup_path_command(server, path),
+            command=command,
             outcome=(
                 "refused"
                 if reason_code is StartupAbortReason.DECLARED_READ_REFUSED
@@ -747,6 +794,7 @@ async def _await_initial_state_acquisition(
                     path, initial=1 if initial_main_freq_read_sent else 0
                 )
                 refusals = scheduler.consecutive_refusals(path)
+                failure = scheduler.startup_read_failure(path)
                 # MOR-4995: the +1 stands for the initial fetch only when
                 # that fetch actually sent the main-frequency read;
                 # otherwise only real sends count, so the full budget is
@@ -755,8 +803,14 @@ async def _await_initial_state_acquisition(
                     attempts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
                     or scheduler.startup_read_retry_pending(path)
                 )
-                refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS or (
-                    refusals > 0 and scheduler.startup_read_retry_pending(path)
+                refused = (
+                    refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+                    or (refusals > 0 and unanswered)
+                    or (
+                        failure is not None
+                        and failure.reason_code
+                        is StartupAbortReason.DECLARED_READ_REFUSED
+                    )
                 )
                 if not (unanswered or refused):
                     continue
@@ -773,7 +827,7 @@ async def _await_initial_state_acquisition(
                 # answers anything has a radio observation, breaks the
                 # silence in _link_answers_nothing, and still fails
                 # through the MOR-2749 defect below.
-                if _link_answers_nothing(server):
+                if not refused and _link_answers_nothing(server):
                     _serve_with_silent_link(server)
                     return
                 if not refused and not scheduler.startup_read_retry_exhausted(
@@ -789,9 +843,11 @@ async def _await_initial_state_acquisition(
                     path,
                     reason_code=reason_code,
                     attempts=(
-                        refusals
-                        if refused
-                        else scheduler.startup_read_total_attempts(path, failed=attempts)
+                        scheduler.startup_read_total_attempts(
+                            path, failed=attempts + int(refused)
+                        )
+                        if unanswered
+                        else refusals
                     ),
                     elapsed_seconds=now - gate_started,
                 )
@@ -823,7 +879,9 @@ async def _await_initial_state_acquisition(
                     now=time.monotonic(), gap=gap, outstanding=outstanding
                 )
             )
-            _abort_on_startup_defect(scheduler)
+            _abort_on_startup_defect(
+                scheduler, elapsed_seconds=time.monotonic() - gate_started
+            )
             outstanding = unobserved()
             now = time.monotonic()
             if len(outstanding) < fewest:
