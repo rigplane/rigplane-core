@@ -26,6 +26,7 @@ from rigplane.audio._usb_snapshot import (
     UsbSnapshot,
 )
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
+from rigplane.profiles import get_radio_profile
 
 
 def _node(id, parent, kind="device", vid="08BB", pid="2901"):
@@ -97,6 +98,47 @@ def test_mor5708_two_serial_functions_one_codec_pairs_for_each_port():
         "serial_ambiguous",
         identity=UsbAudioIdentity(frozenset({UsbFunctionId("08BB", "2901")})),
     )
+
+
+@pytest.mark.parametrize("extra_serial_parent", ["H", "nested"], ids=["sibling", "nested"])
+def test_mor5708_ic9700_no_usb_profile_pairs_with_extra_serial_owner(
+    extra_serial_parent,
+):
+    """Fixed on main, ships with 3.6.6: _usb_pairing.pair S3 defers to S5."""
+    identity = get_radio_profile("IC-9700").usb_identity
+    assert identity is None
+    snapshot = _snapshot(("USB Audio CODEC", "USB Audio CODEC"))
+    nodes = snapshot.usb + (
+        _node("S2", extra_serial_parent, vid="10C4", pid="EA61"),
+    )
+    if extra_serial_parent == "nested":
+        nodes += (_node("nested", "H", "hub"),)
+    port = "/dev/cu.usbserial-radio"
+    snapshot = replace(
+        snapshot,
+        os="macos",
+        usb=nodes,
+        serial_ports=(
+            SerialPortRef(port, "S"),
+            SerialPortRef("/dev/cu.usbserial-extra", "S2"),
+        ),
+        endpoints=(
+            replace(snapshot.endpoints[0], portaudio_index=1),
+            replace(snapshot.endpoints[1], portaudio_index=5),
+        ),
+        portaudio=replace(
+            snapshot.portaudio,
+            hostapis=(HostApiRecord(0, "Core Audio", 2, 1, 5),),
+        ),
+    )
+    result = _assert_paired(snapshot, port=port, identity=identity)
+    assert (result.rx_id, result.tx_id, result.codec_node, result.hostapi) == (
+        "capture",
+        "render",
+        "C",
+        "Core Audio",
+    )
+    assert result.evidence == ("serial:S", "hub:H", "codec:C", "hostapi:Core Audio")
 
 
 @pytest.mark.parametrize("codec_count", [0, 2])
