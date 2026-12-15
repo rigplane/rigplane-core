@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from ..core.acquisition_scheduler import resolve_available_when
 from ..core.radio_transport import control_transport_of
 from ..core.serial_open import SerialOpenOsError
-from ..core.state_acquisition_policy import RadioAcquisitionProfile
+from ..core.state_acquisition_policy import RadioAcquisitionProfile, UnavailableReason
 from ..core.state_pipeline_contracts import FieldFamily, FieldScope, FieldPath, VfoSlot
 from ..core.state_store import (
     FieldSnapshot,
@@ -1890,6 +1890,7 @@ def snapshot_field_status_inputs(
     snapshot: StateSnapshot,
     *,
     mode_blocked_fields: dict[FieldPath, str | None] | None = None,
+    unavailable_reasons: dict[FieldPath, UnavailableReason] | None = None,
 ) -> tuple[dict[FieldPath, bool | None], frozenset[FieldPath]]:
     """Return the ``availability`` / ``declared`` pair for one profile.
 
@@ -1901,7 +1902,10 @@ def snapshot_field_status_inputs(
 
     return (
         resolve_available_when(
-            acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
+            acquisition,
+            snapshot,
+            mode_blocked_fields=mode_blocked_fields,
+            unavailable_reasons=unavailable_reasons,
         ),
         declared_field_paths(acquisition),
     )
@@ -1916,6 +1920,7 @@ def build_public_state_payload_from_snapshot(
     declared: Collection[FieldPath] | None = None,
     read_refusals: Mapping[FieldPath, str] | None = None,
     mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
+    unavailable_reasons: Mapping[FieldPath, UnavailableReason] | None = None,
     updated_at: str | None = None,
     scope_clients: int = 0,
     control_clients: int = 0,
@@ -1970,6 +1975,14 @@ def build_public_state_payload_from_snapshot(
             "message": f"Control is unavailable in {mode} mode.",
             "unavailableMode": mode,
         }
+    # MOR-5710: the profile's own wording for an ``available_when`` gap
+    # rides the same status entry (e.g. FTX-1 ATT above 60 MHz), so a disabled
+    # control can say why instead of greying silently.
+    for path, reason in (unavailable_reasons or {}).items():
+        for public_path in _snapshot_field_public_paths(path):
+            status = statuses.get(public_path)
+            if status is not None and status.get("availability") == "unavailable":
+                status["unavailableReason"] = reason.to_dict()
     state["field_status"] = statuses
     return _build_public_state_payload_from_dict(
         state,

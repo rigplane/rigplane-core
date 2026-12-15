@@ -41,6 +41,7 @@ from rigplane.core.state_acquisition_policy import (
     MeterCoalescingPolicy,
     RadioAcquisitionProfile,
     ReconciliationPriority,
+    UnavailableReason,
     acquisition_policy_for_class,
 )
 from rigplane.core.state_pipeline_contracts import (
@@ -4687,6 +4688,62 @@ def test_a_field_without_clauses_is_absent_from_the_resolution() -> None:
     )
 
     assert resolve_available_when(profile, _snapshot_of({_AVAIL_MODE: "USB"})) == {}
+
+
+# MOR-5710: the profile's unavailable_reason is recorded only while the
+# numeric-bound clauses are what excludes the field — an identity blocker
+# (FTX-1 ATT's `active == "MAIN"` while SUB is active) must not inherit the
+# bound's wording.
+_REASON = UnavailableReason(code="aboveFrequency", limit_hz=60_000_000)
+_REASON_FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
+_REASON_ACTIVE = FieldPath.global_("slow_state", "active")
+
+
+def _reason_profile() -> RadioAcquisitionProfile:
+    return _profile(
+        (_REASON_FREQ, _REASON_ACTIVE, _AVAIL_TARGET),
+        field_policies={
+            _AVAIL_TARGET: AcquisitionPolicy(
+                available_when=(
+                    AvailabilityClause(
+                        field=_REASON_FREQ, operator="max", value=60_000_000
+                    ),
+                    AvailabilityClause(
+                        field=_REASON_ACTIVE, operator="equals", value="MAIN"
+                    ),
+                ),
+                unavailable_reason=_REASON,
+            )
+        },
+    )
+
+
+def test_unavailable_reason_is_recorded_only_for_bound_failures() -> None:
+    profile = _reason_profile()
+
+    # MAIN active at 432 MHz: the 60 MHz bound is what excludes the field.
+    reasons: dict[FieldPath, UnavailableReason] = {}
+    snapshot = _snapshot_of({_REASON_FREQ: 432_000_000, _REASON_ACTIVE: "MAIN"})
+    assert resolve_available_when(profile, snapshot, unavailable_reasons=reasons) == {
+        _AVAIL_TARGET: False
+    }
+    assert reasons == {_AVAIL_TARGET: _REASON}
+
+    # SUB active: the identity clause blocks — the bound reason would lie.
+    reasons = {}
+    snapshot = _snapshot_of({_REASON_FREQ: 14_074_000, _REASON_ACTIVE: "SUB"})
+    assert resolve_available_when(profile, snapshot, unavailable_reasons=reasons) == {
+        _AVAIL_TARGET: False
+    }
+    assert reasons == {}
+
+    # Both clauses hold: nothing to explain.
+    reasons = {}
+    snapshot = _snapshot_of({_REASON_FREQ: 14_074_000, _REASON_ACTIVE: "MAIN"})
+    assert resolve_available_when(profile, snapshot, unavailable_reasons=reasons) == {
+        _AVAIL_TARGET: True
+    }
+    assert reasons == {}
 
 
 def _fm_absent_scheduler() -> AcquisitionScheduler:

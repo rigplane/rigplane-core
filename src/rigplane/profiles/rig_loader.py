@@ -38,6 +38,7 @@ from rigplane.core.state_acquisition_policy import (
     MeterCoalescingPolicy,
     RadioAcquisitionProfile,
     ReconciliationPriority,
+    UnavailableReason,
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import (
@@ -2029,6 +2030,7 @@ _ACQUISITION_POLICY_KEYS = frozenset(
         "tx_only",
         "rx_only",
         "available_when",
+        "unavailable_reason",
         "reason",
     }
 )
@@ -2083,6 +2085,24 @@ def _parse_available_when(
     return tuple(clauses)
 
 
+_UNAVAILABLE_REASON_KEYS = frozenset({"code", "limit_hz"})
+
+
+def _parse_unavailable_reason(
+    filename: str,
+    prefix: str,
+    value: Any,
+) -> UnavailableReason:
+    label = f"{prefix}.unavailable_reason"
+    if not isinstance(value, dict):
+        raise RigLoadError(f"{filename}: {label} must be a table")
+    _reject_unknown_keys(filename, label, value, _UNAVAILABLE_REASON_KEYS)
+    try:
+        return UnavailableReason(code=value.get("code"), limit_hz=value.get("limit_hz"))
+    except (TypeError, ValueError) as exc:
+        raise RigLoadError(f"{filename}: {label} invalid: {exc}") from exc
+
+
 _STATE_ACQUISITION_KEYS = frozenset(
     {
         "provider",
@@ -2129,6 +2149,11 @@ def _parse_acquisition_policy(
         _parse_available_when(filename, prefix, raw["available_when"])
         if "available_when" in raw
         else ()
+    )
+    unavailable_reason = (
+        _parse_unavailable_reason(filename, prefix, raw["unavailable_reason"])
+        if "unavailable_reason" in raw
+        else None
     )
     try:
         return AcquisitionPolicy(
@@ -2252,6 +2277,7 @@ def _parse_acquisition_policy(
                 raw.get("rx_only", defaults.rx_only if defaults is not None else False),
             ),
             available_when=available_when,
+            unavailable_reason=unavailable_reason,
         )
     except (TypeError, ValueError) as exc:
         raise RigLoadError(
