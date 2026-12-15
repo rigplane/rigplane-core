@@ -26,8 +26,12 @@ from rigplane.core.state_pipeline_contracts import (
     startup_critical_path,
 )
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH, normalize_observed_ptt
+from rigplane.exceptions import CommandError
+from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.startup_abort import StartupAbortReason
+
+from .transport import RigctldCommandError
 
 Clock = Callable[[], float]
 _T = TypeVar("_T")
@@ -260,12 +264,16 @@ class RigctldClientObservationAdapter:
         self.clock = clock
 
     async def read_freq_mode_controls(self) -> tuple[Observation, ...]:
-        return (
-            await self.read_freq(),
-            *(await self.read_mode()),
-            await self.read_rf_gain(),
-            await self.read_af_level(),
+        observations = [await self.read_freq(), *(await self.read_mode())]
+        observations.extend(
+            await self._optional_controls(
+                (
+                    (_RF_GAIN, "l RF", self.read_rf_gain),
+                    (_AF_LEVEL, "l AF", self.read_af_level),
+                )
+            )
         )
+        return tuple(observations)
 
     async def read_ptt(self) -> Observation:
         radio = self._require_radio()
@@ -357,14 +365,59 @@ class RigctldClientObservationAdapter:
         )
 
     async def read_slow_controls(self) -> tuple[Observation, ...]:
-        return (
-            await self.read_rf_gain(),
-            await self.read_af_level(),
-            await self.read_preamp(),
-            await self.read_attenuator(),
-            await self.read_nb(),
-            await self.read_nr(),
+        return await self._optional_controls(
+            (
+                (_RF_GAIN, "l RF", self.read_rf_gain),
+                (_AF_LEVEL, "l AF", self.read_af_level),
+                (_PREAMP, "l PREAMP", self.read_preamp),
+                (_ATT, "l ATT", self.read_attenuator),
+                (_NB, "u NB", self.read_nb),
+                (_NR, "u NR", self.read_nr),
+            )
         )
+
+    async def _optional_controls(
+        self,
+        reads: tuple[tuple[FieldPath, str, Callable[[], Awaitable[Observation]]], ...],
+    ) -> tuple[Observation, ...]:
+        """Keep optional failures in the shared acquisition refusal ledger."""
+        radio = self._require_radio()
+        scheduler = getattr(radio, "_acquisition_scheduler", None)
+        if not isinstance(scheduler, AcquisitionScheduler):
+            scheduler = AcquisitionScheduler(profile=self.profile)
+            setattr(radio, "_acquisition_scheduler", scheduler)
+        observations = []
+        for path, command, read in reads:
+            now = self.clock()
+            if scheduler.declared_read_deferred((path,), now=now):
+                continue
+            try:
+                observation = await read()
+            except (CommandError, RadioTimeoutError, RadioConnectionError) as exc:
+                frame = (
+                    f"RPRT {exc.code}" if isinstance(exc, RigctldCommandError) else ""
+                )
+                failure = DeclaredCommandDefect(
+                    label=path.name,
+                    paths=(path,),
+                    command=command,
+                    frame=frame,
+                    detail=str(exc),
+                )
+                scheduler.record_read_refusal(
+                    (path,),
+                    now=self.clock(),
+                    failure=failure,
+                    malformed=isinstance(exc, CommandError)
+                    and not isinstance(exc, RigctldCommandError),
+                )
+                if isinstance(exc, (RadioTimeoutError, RadioConnectionError)):
+                    # A dead transport cannot answer the remaining controls.
+                    break
+            else:
+                scheduler.end_refusals((path,))
+                observations.append(observation)
+        return tuple(observations)
 
     async def read_active_vfo(self) -> Observation | None:
         if not self.profile.capability_for(_ACTIVE_VFO).can_poll:
