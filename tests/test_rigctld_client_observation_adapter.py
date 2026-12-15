@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -74,6 +74,61 @@ def test_rigctld_startup_banner_shows_endpoint(host, expected, capsys):
     radio = RigctldClientRadio(host=host, port=4532)
     _print_startup_banner(radio=radio)
     assert f"External rigctld at {expected}" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="real web listener and production rigctld acquisition")
+async def test_cli_web_startup_banner_shows_external_rigctld_endpoint(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rigplane.cli import main
+
+    monkeypatch.setenv("ICOM_DEBUG", "0")
+    monkeypatch.setenv("ICOM_LOG_FILE", "off")
+    monkeypatch.delenv("ICOM_PID_FILE", raising=False)
+
+    def exit_as_exception(code: int) -> None:
+        raise SystemExit(code)
+
+    def stop_after_start(loop, on_signal):
+        loop.call_soon(on_signal)
+
+    def invoke_main(argv: list[str]) -> int:
+        with (
+            patch("sys.argv", argv),
+            patch("rigplane.cli.signal.signal", autospec=True),
+            patch("rigplane.cli.logging.basicConfig", autospec=True),
+            patch("rigplane.cli.os._exit", side_effect=exit_as_exception),
+            patch(
+                "rigplane.web.server._install_shutdown_signal_handlers", stop_after_start
+            ),
+        ):
+            try:
+                main()
+            except SystemExit as exc:
+                return int(exc.code)
+        raise AssertionError("main() did not exit")
+
+    async with FakeRigctldServer() as server:
+        host, port = server.host, server.port
+        argv = [
+            "rigplane",
+            "--backend",
+            "rigctld",
+            "--host",
+            host,
+            "--control-port",
+            str(port),
+            "web",
+            "--listen",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--no-rigctld",
+            "--no-discovery",
+        ]
+        assert await asyncio.to_thread(invoke_main, argv) == 0
+        assert f"  Radio:    External rigctld at {host}:{port}" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio
