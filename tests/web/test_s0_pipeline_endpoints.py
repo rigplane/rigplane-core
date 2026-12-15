@@ -18,7 +18,12 @@ from pydantic import ValidationError
 from rigplane.sdr import fake, iq_scope, scope_source
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.soapy_source import SoapyIqSource
-from rigplane.sdr.types import IQ_FAILURE_MESSAGES, IqFailureReason, IqSourceError, SdrConfig
+from rigplane.sdr.types import (
+    IQ_FAILURE_MESSAGES,
+    IqFailureReason,
+    IqSourceError,
+    SdrConfig,
+)
 from rigplane.scope.models import Subscription, View
 from rigplane.testing.timing import await_until
 from rigplane.web.handlers.control import ControlHandler
@@ -134,7 +139,9 @@ async def test_http_ws_sdr_failure_reason_and_recovery():
             if failure:
                 with pytest.raises(IqSourceError):
                     await hub.subscribe(
-                        Subscription("iq_fft", None, View(14_090_000, 14_110_000), 64, 20)
+                        Subscription(
+                            "iq_fft", None, View(14_090_000, 14_110_000), 64, 20
+                        )
                     )
             elif provider.fail is False:
                 subscription = await hub.subscribe(
@@ -165,9 +172,9 @@ def test_every_iq_failure_reason_has_an_overlay_translation(locale):
         (root / f"frontend/src/lib/i18n/locales/{locale}.json").read_text()
     )
     prefix = "core.overlay.sdrReason."
-    assert {key.removeprefix(prefix) for key in catalog if key.startswith(prefix)} == set(
-        get_args(IqFailureReason)
-    )
+    assert {
+        key.removeprefix(prefix) for key in catalog if key.startswith(prefix)
+    } == set(get_args(IqFailureReason))
     for reason in get_args(IqFailureReason):
         assert catalog[f"{prefix}{reason}"].strip()
 
@@ -235,8 +242,6 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
             await assert_status(server, control, "reconnecting")
             allow_device.set()
             await await_until(lambda: provider.stream_activated_at is not None)
-            # The first-frame grace restarts from stream activation, not process start.
-            await assert_status(server, control, "starting")
             source = server._iq_scope_source
             reads.put(960)
             await await_until(lambda: source.producer.stats().ring_fill)
