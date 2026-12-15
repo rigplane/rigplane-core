@@ -45,7 +45,12 @@ from ..runtime._state_queries import (
 )
 from ..runtime.selected_read_fallback import SelectedReadFallback, query_wire_text
 from ..runtime.startup_steps import startup_event_output, startup_step
-from ..startup_abort import StartupAbortReason, startup_abort_reason_token
+from ..startup_abort import (
+    StartupAborted,
+    StartupAbortReason,
+    StartupCriticalReadFailure,
+    startup_abort_reason_token,
+)
 from ..startup_checks import assert_radio_startup_ready
 from .discovery import DiscoveryResponder, RadioInfo  # noqa: TID251
 from .dx_cluster import DXClusterClient  # noqa: TID251
@@ -281,10 +286,11 @@ def _abort_on_startup_defect(scheduler: AcquisitionScheduler) -> None:
     defect = scheduler.startup_defect
     if defect is None:
         return
-    raise RuntimeError(
+    raise StartupAborted(
         f"web startup aborted: {defect}"
         f"{startup_abort_reason_token(defect.reason_code)}"
-        ". Refusing to start a half-working server."
+        ". Refusing to start a half-working server.",
+        critical_read=defect.critical_read,
     )
 
 
@@ -511,6 +517,8 @@ def _record_critical_startup_defect(
     path: FieldPath,
     *,
     reason_code: StartupAbortReason = StartupAbortReason.CRITICAL_PATH_UNANSWERED,
+    attempts: int = _STARTUP_GATE_CRITICAL_ATTEMPTS,
+    elapsed_seconds: float = 0.0,
 ) -> None:
     """Record the defect that ends startup for a failed critical path.
 
@@ -555,6 +563,17 @@ def _record_critical_startup_defect(
         detail=detail,
         reason_code=reason_code,
         fallback_command=fallback_command,
+        critical_read=StartupCriticalReadFailure(
+            path=str(path),
+            command=_startup_path_command(server, path),
+            outcome=(
+                "refused"
+                if reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+                else "unanswered"
+            ),
+            attempts=attempts,
+            elapsed_seconds=elapsed_seconds,
+        ),
     )
     scheduler.record_startup_defect(defect)
 
@@ -744,7 +763,16 @@ async def _await_initial_state_acquisition(
                     _serve_with_silent_link(server)
                     return
                 _record_critical_startup_defect(
-                    server, scheduler, path, reason_code=reason_code
+                    server,
+                    scheduler,
+                    path,
+                    reason_code=reason_code,
+                    attempts=(
+                        refusals
+                        if refused
+                        else timeouts + (1 if initial_main_freq_read_sent else 0)
+                    ),
+                    elapsed_seconds=now - gate_started,
                 )
                 _abort_on_startup_defect(scheduler)
             if sweep:

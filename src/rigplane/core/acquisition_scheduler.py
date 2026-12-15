@@ -51,7 +51,7 @@ from rigplane.core.state_store import (
     StateSnapshot,
     StateStore,
 )
-from rigplane.startup_abort import StartupAbortReason
+from rigplane.startup_abort import StartupAbortReason, StartupCriticalReadFailure
 
 __all__ = [
     "AcquisitionMethod",
@@ -112,6 +112,7 @@ class DeclaredCommandDefect(RuntimeError):
         detail: str,
         reason_code: StartupAbortReason | None = None,
         fallback_command: str = "",
+        critical_read: StartupCriticalReadFailure | None = None,
     ) -> None:
         self.label = label
         self.paths = paths
@@ -124,6 +125,7 @@ class DeclaredCommandDefect(RuntimeError):
         #: Typed start-up abort cause (MOR-4972), set by the producer
         #: that builds the defect — never sniffed out of the text.
         self.reason_code = reason_code
+        self.critical_read = critical_read
         parts = [f"declared read {label!r} ({', '.join(str(p) for p in paths)})"]
         if command:
             fallback = f" (fallback {fallback_command!r})" if fallback_command else ""
@@ -1729,6 +1731,7 @@ class AcquisitionScheduler:
                         frame=defect.frame,
                         detail=defect.detail,
                         reason_code=defect.reason_code,
+                        critical_read=defect.critical_read,
                     )
                 )
             else:

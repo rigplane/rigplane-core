@@ -15,6 +15,7 @@ drives the real gate choice that selects that code.
 from __future__ import annotations
 
 import errno
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -62,6 +63,49 @@ MODE = FieldPath.active("main", "freq_mode", "mode")
 SPLIT = FieldPath.global_("tx_state", "split")
 
 _REFUSING = "Refusing to start a half-working server."
+
+
+def test_startup_exit_fields_round_trip_and_ignore_extensions() -> None:
+    from rigplane.startup_abort import StartupCriticalReadFailure, StartupExitEvent
+
+    failure = StartupCriticalReadFailure(
+        path=str(FREQ),
+        command="25 00",
+        outcome="unanswered",
+        attempts=3,
+        elapsed_seconds=6.25,
+    )
+    event = StartupExitEvent(critical_read=failure, message="Required read unanswered.")
+    payload = json.loads(event.to_json())
+    payload["future_field"] = {"ignored": True}
+    payload["critical_read"]["future_evidence"] = "ignored"
+    assert StartupExitEvent.from_json(json.dumps(payload)) == event
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("outcome", "busy"),
+        ("attempts", True),
+        ("attempts", 0),
+        ("elapsed_seconds", -1),
+        ("elapsed_seconds", float("nan")),
+        ("elapsed_seconds", float("inf")),
+        ("elapsed_seconds", "3"),
+        ("path", None),
+        ("command", []),
+    ],
+)
+def test_startup_exit_parser_rejects_invalid_known_fields(field, value) -> None:
+    from rigplane.startup_abort import StartupCriticalReadFailure, StartupExitEvent
+
+    event = StartupExitEvent(
+        critical_read=StartupCriticalReadFailure(str(FREQ), "25 00", "refused", 3, 1.0),
+        message="Required read refused.",
+    )
+    payload = json.loads(event.to_json())
+    payload["critical_read"][field] = value
+    assert StartupExitEvent.from_json(json.dumps(payload)) is None
 
 
 @pytest.mark.parametrize(
@@ -120,11 +164,22 @@ def test_gate_records_unanswered_code_and_abort_carries_token() -> None:
 
     scheduler = _scheduler()
     server = SimpleNamespace(_radio=SimpleNamespace(_profile=None))
-    _record_critical_startup_defect(server, scheduler, FREQ)
+    _record_critical_startup_defect(server, scheduler, FREQ, elapsed_seconds=6.25)
 
     defect = scheduler.startup_defect
     assert defect is not None
     assert defect.reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED
+    assert defect.critical_read is not None
+    assert defect.critical_read.path == str(FREQ)
+    assert defect.critical_read.outcome == "unanswered"
+    assert defect.critical_read.attempts == 3
+    assert defect.critical_read.elapsed_seconds == 6.25
+
+    from rigplane.startup_abort import StartupAborted
+
+    with pytest.raises(StartupAborted) as caught:
+        _abort_on_startup_defect(scheduler)
+    assert caught.value.critical_read is defect.critical_read
 
     message = _abort_text(scheduler)
     assert message.startswith("web startup aborted: ")

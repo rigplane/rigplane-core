@@ -18,18 +18,105 @@ receivers tolerate the unknown.
 
 from __future__ import annotations
 
+import json
+import math
 import re
+from dataclasses import asdict, dataclass
 from enum import StrEnum
+from typing import Literal
 
 from .core.serial_open import SerialOpenOsError, make_serial_open_os_error
 
 __all__ = [
     "StartupAbortReason",
+    "StartupAborted",
+    "StartupCriticalReadFailure",
+    "StartupExitEvent",
     "parse_startup_abort_reason",
     "parse_startup_os_error",
     "startup_abort_reason_token",
     "startup_os_error_token",
 ]
+
+
+@dataclass(frozen=True)
+class StartupCriticalReadFailure:
+    """Critical-read evidence; elapsed seconds cover the web readiness gate."""
+
+    path: str
+    command: str
+    outcome: Literal["refused", "unanswered"]
+    attempts: int
+    elapsed_seconds: float
+
+
+class StartupAborted(RuntimeError):
+    """The existing startup abort, with optional machine-readable evidence."""
+
+    def __init__(
+        self, message: str, *, critical_read: StartupCriticalReadFailure | None = None
+    ) -> None:
+        super().__init__(message)
+        self.critical_read = critical_read
+
+
+@dataclass(frozen=True)
+class StartupExitEvent:
+    """One JSON stdout line for a critical-read startup exit in managed mode."""
+
+    critical_read: StartupCriticalReadFailure
+    message: str
+    type: Literal["rigplane.startup.exit"] = "rigplane.startup.exit"
+    exit_class: Literal["exited_with_code"] = "exited_with_code"
+    exit_code: Literal[1] = 1
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), separators=(",", ":"), allow_nan=False)
+
+    @classmethod
+    def from_json(cls, line: str) -> StartupExitEvent | None:
+        """Read known fields, ignoring extensions; reject unknown outcomes."""
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                return None
+            if (
+                event.get("type") != "rigplane.startup.exit"
+                or event.get("exit_class") != "exited_with_code"
+                or type(event.get("exit_code")) is not int
+                or event["exit_code"] != 1
+                or not isinstance(event.get("message"), str)
+            ):
+                return None
+            failure = event.get("critical_read")
+            if not isinstance(failure, dict):
+                return None
+            path, command = failure.get("path"), failure.get("command")
+            outcome = failure.get("outcome")
+            attempts, elapsed = failure.get("attempts"), failure.get("elapsed_seconds")
+            if (
+                not isinstance(path, str)
+                or not isinstance(command, str)
+                or outcome not in ("refused", "unanswered")
+                or type(attempts) is not int
+                or attempts < 1
+                or type(elapsed) not in (int, float)
+                or not math.isfinite(elapsed)
+                or elapsed < 0
+            ):
+                return None
+            return cls(
+                critical_read=StartupCriticalReadFailure(
+                    path=path,
+                    command=command,
+                    outcome=outcome,
+                    attempts=attempts,
+                    elapsed_seconds=float(elapsed),
+                ),
+                message=event["message"],
+            )
+        except (ValueError, OverflowError):
+            return None
 
 
 class StartupAbortReason(StrEnum):

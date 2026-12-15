@@ -1297,6 +1297,22 @@ from rigplane import StartupAbortReason, parse_startup_abort_reason
 reason = parse_startup_abort_reason(exit_detail)
 ```
 
+For a safety-critical read that exhausts the web readiness gate's attempt
+budget, managed CLI mode also emits a flushed JSON stdout line with
+`type="rigplane.startup.exit"`, `exit_class="exited_with_code"`, `exit_code=1`,
+a short `message`, and `critical_read`: `path`, `command` (CI-V hex, e.g.
+`"25 00"`), `outcome` (`"refused"` or `"unanswered"`), `attempts` (the
+gate's counted failed reads, including the initial fetch when applicable),
+and `elapsed_seconds` (web readiness gate time, excluding connect/initial
+fetch and teardown). Supervisors should retain these fields independently
+of any shortened stderr detail and ignore unknown fields. The human stderr
+line and reason token remain available. The shared wire types and tolerant
+decoder are `src/rigplane/startup_abort.py: StartupCriticalReadFailure` and
+`StartupExitEvent.from_json`; the producer is `src/rigplane/cli/__init__.py:
+_run_with_startup_output`. Loopback coverage and timing properties are in
+`tests/integration/test_startup_critical_read_lan.py:
+test_main_frequency_startup_failure_and_second_start`.
+
 | Code | Producer |
 |------|----------|
 | `critical_path_unanswered` | start-up gate: safety-critical path unanswered after its attempt budget (`web/web_startup.py`, `_record_critical_startup_defect` default) |
