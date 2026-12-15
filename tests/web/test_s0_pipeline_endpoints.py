@@ -245,6 +245,10 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
             reads.put(IqSourceError("no_device"))
             await await_until(backoff_entered.is_set)
             assert provider.stream_activated_at is None
+            # Force a push after the failure: the last pushed status may predate it.
+            pushed = len(control.text)
+            server._broadcast_state_update(force=True)
+            await await_until(lambda: len(control.text) > pushed)
             for status in (
                 (await http(server, "/api/v1/state")).response_json["sdr"],
                 ws_statuses(control)[-1],
