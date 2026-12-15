@@ -1500,6 +1500,11 @@ Canonical full state payload for web consumers (camelCase keys).
 }
 ```
 
+When the scope-health monitor has a verdict, `radioHealth.scopeHidden` reports
+whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`
+is `scope_off`, `output_off`, `silent`, or `null` when there is no cause.
+These additive fields may be absent from state payloads.
+
 `radioHealth.likelyCause` distinguishes these public states:
 
 | Value | Meaning |
