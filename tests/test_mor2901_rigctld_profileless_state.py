@@ -19,19 +19,21 @@ Pins:
 from __future__ import annotations
 
 import json
-import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from rigplane.backends.rigctld_client import RigctldClientRadio
+from rigplane.core import state_store as state_store_module
 from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
     SourceMetadata,
 )
+from rigplane.testing.timing import VirtualClock
+from rigplane.web import server as web_server_module
 from rigplane.web.server import WebConfig, WebServer
 
 _SOURCE = SourceMetadata(source="test", provider="mor2901", transport="fake")
@@ -75,25 +77,45 @@ def _profileless_rigctld_server() -> WebServer:
     return WebServer(radio, WebConfig(host="127.0.0.1", port=0))
 
 
-def _observe_backend_frequency(server: WebServer, freq: int) -> None:
-    """Feed one observation the way the backend's poller would."""
+def _observe_backend_frequency(
+    server: WebServer, freq: int, *, timestamp_monotonic: float
+) -> None:
+    """Feed one observation the way the backend's poller would.
+
+    The stamp is an explicit argument so tests drive it from the shared
+    virtual clock instead of the wall clock (MOR-4075).
+    """
     server.command_state_store.apply(
         Observation(
             path=FieldPath.active("0", "freq_mode", "freq_hz"),
             value=freq,
             source=_SOURCE,
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=timestamp_monotonic,
             provider_generation=server.command_state_store.provider_generation,
         )
     )
 
 
 @pytest.mark.asyncio
-async def test_api_state_serves_200_from_backend_observations_only() -> None:
+@pytest.mark.timeout(30)
+async def test_api_state_serves_200_from_backend_observations_only(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """``/api/v1/state`` answers 200 for a profile-less rigctld radio and
-    carries only what the backend itself reported (MOR-2901 decision (b))."""
+    carries only what the backend itself reported (MOR-2901 decision (b)).
+
+    Virtual time: the backend stamp, the server ``time.monotonic`` reads and
+    the store freshness clock run on the shared virtual clock, with no sleeps.
+    """
+    monkeypatch.setattr(
+        state_store_module.FreshnessClock, "now", lambda self: virtual_clock.now
+    )
+    virtual_clock.scope_to(monkeypatch, web_server_module)
     server = _profileless_rigctld_server()
-    _observe_backend_frequency(server, 14_070_000)
+    _observe_backend_frequency(
+        server, 14_070_000, timestamp_monotonic=virtual_clock.now
+    )
     writer = _MemoryWriter()
     await server._handle_http(  # noqa: SLF001
         writer, "GET", "/api/v1/state", {"host": "localhost:8470"}
@@ -153,16 +175,31 @@ async def test_api_capabilities_omit_power_on_command_without_profile() -> None:
     assert "powerOnCommand" not in payload
 
 
-def test_control_ws_state_envelope_flows_without_closing() -> None:
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_control_ws_state_envelope_flows_without_closing(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The control WebSocket state path survives a profile-less rigctld
     radio: the registration baseline and a broadcast delta are both
     delivered — on main the same calls raise and the socket closes
-    silently (MOR-2901)."""
+    silently (MOR-2901).
+
+    Virtual time: the backend stamp, the server ``time.monotonic`` reads and
+    the store freshness clock run on the shared virtual clock, with no sleeps.
+    """
+    monkeypatch.setattr(
+        state_store_module.FreshnessClock, "now", lambda self: virtual_clock.now
+    )
+    virtual_clock.scope_to(monkeypatch, web_server_module)
     server = _profileless_rigctld_server()
     queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=8)
     baseline = server.register_control_event_queue(queue)  # noqa: SLF001
     assert baseline["type"] == "full"
-    _observe_backend_frequency(server, 14_070_000)
+    _observe_backend_frequency(
+        server, 14_070_000, timestamp_monotonic=virtual_clock.now
+    )
     server._last_state_broadcast = 0.0  # noqa: SLF001
     server._broadcast_state_update(force=True)  # noqa: SLF001
     event = queue.get_nowait()

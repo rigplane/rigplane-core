@@ -245,6 +245,7 @@ _SUB_ALC_METER = 0x13
 _SUB_PREAMP_STATUS = 0x02
 _SUB_DIGISEL_STATUS = 0x4E
 _SUB_PTT = 0x00
+_SUB_TUNER = 0x01
 
 # CI-V 0x1A 05 menu items modelled by the simulator, as
 # ``(item, (default, bcd_bytes))``. The four MOD-input sources (0x0091-
@@ -522,6 +523,12 @@ class MockIcomRadio(AudioPortMixin):
             :meth:`_civ_gap_send_round`, and the silent-client repeat in
             :meth:`_civ_gap_loop`). Default ``time.monotonic``; tests pass
             a hand-advanced clock to pin the round rate without wall time.
+            The repeat loop's own tick timer is the event loop's
+            (``asyncio.sleep``), so a test that also lets the loop repeat
+            installs the same clock as the loop's ``loop.time``
+            (``VirtualClock`` from :mod:`rigplane.testing.timing`); a round
+            is due when the clock passes ``last_round_at + spacing``
+            (:meth:`_civ_round_due`).
         dual_receiver: opt-in native MAIN/SUB receiver select (default
             False: ``07 D0``/``D1`` fall through to ``recorded_answers`` or
             the final NAK and no selection state is kept; ``07 D2`` still
@@ -532,6 +539,12 @@ class MockIcomRadio(AudioPortMixin):
             receivers loaded for ``scope_stream``: True loads MAIN and SUB
             (the recorded dual window), False keeps MAIN only and never
             streams SUB, whatever the scope dual-mode byte says.
+        absolute_vfo_selectors: give the ``25``/``26`` selector byte the
+            absolute meaning (``00`` = VFO A, ``01`` = VFO B) instead of
+            selected/unselected, with ``03``/``04`` still reading the
+            selected VFO; requires ``vfo_ab``. LIVE G7250 over LAN
+            (2026-12-07, MOR-5458/MOR-5463). Default False keeps the Icom
+            selected/unselected meaning.
         scope_stream: opt-in replay of recorded ``27 00`` scope waves at
             the measured MAIN/SUB cadence. Off by default. Only complete
             frames from the committed ``scope`` window are emitted.
@@ -667,12 +680,14 @@ class MockIcomRadio(AudioPortMixin):
         clock: Callable[[], float] | None = None,
         dual_receiver: bool = False,
         vfo_ab: bool = False,
+        absolute_vfo_selectors: bool = False,
         scope_stream: bool = False,
         scope_blank_waves: bool = False,
         rx_source: RxSource | None = None,
         require_control_discovery: bool = False,
         data_capable_modes: frozenset[int] | None = None,
         civ_tx_seq_jump: int = 0,
+        open_marker_delay_s: float = 0.0,
         substream_discovery: Literal["i_am_here", "ping"] = "i_am_here",
         ignored_civ_commands: Iterable[tuple[int, int | None]] | None = None,
         span_preset_semantics: Literal["half_width", "full_width"] | None = None,
@@ -729,6 +744,7 @@ class MockIcomRadio(AudioPortMixin):
         # recorded IC-7610's (rx_write_restore window: bare GET answers
         # "0F <state>", SET 00/01 ACKs).
         self._split_on: bool = False
+        self._tuner_status: int = 0  # 0=off, 1=on, 2=tuning (0x1C 0x01)
         self._power: int = 100  # 0-255 level
         self._squelch: int = 0  # 0-255 squelch level, 0 = fully open
         self._s_meter: int = 120  # 0-255
@@ -758,6 +774,9 @@ class MockIcomRadio(AudioPortMixin):
         # selected/unselected pair, selecting the current one is idempotent.
         self._vfo_ab = vfo_ab
         self._selected_vfo_letter: str = "A"
+        if absolute_vfo_selectors and not vfo_ab:
+            raise ValueError("absolute_vfo_selectors requires vfo_ab")
+        self._absolute_vfo_selectors = absolute_vfo_selectors
         # MOR-4036: the set of CI-V mode bytes that can carry the DATA flag
         # (None = every mode, today's behaviour — unchanged for all existing
         # tests). When set, a 0x26 SET whose data byte is non-zero for a mode
@@ -768,6 +787,7 @@ class MockIcomRadio(AudioPortMixin):
         # See the ctor docstring: the open marker's sequence number carries
         # this offset; the counter itself advances by one regardless.
         self.civ_tx_seq_jump: int = civ_tx_seq_jump
+        self.open_marker_delay_s: float = open_marker_delay_s
         self._ctl_mem_menu_items = _CTL_MEM_MENU_STARTUP_ITEMS.copy()
         if radio_addr == 0xA4:
             # IC-705 lan_probe: 01 16 01 28 is USB MOD Level (two BCD bytes).
@@ -1020,7 +1040,8 @@ class MockIcomRadio(AudioPortMixin):
         self._civ_gap_task: asyncio.Task[None] | None = None
         # The retransmit-request pacing reads only this clock; every other
         # ``time.monotonic`` use in the simulator keeps the wall clock, so
-        # the default is behaviour-identical to a hardcoded call.
+        # the default is behaviour-identical to a hardcoded call. The repeat
+        # loop's tick timer itself is the event loop's own (``asyncio.sleep``).
         self.clock: Callable[[], float] = clock if clock is not None else time.monotonic
         # Counters / observability for simulator-fidelity tests
         self.busy_rejects: int = 0  # number of 0xFFFFFFFF rejects sent
@@ -2216,12 +2237,18 @@ class MockIcomRadio(AudioPortMixin):
                 self._arm_civ_silence_after_open()
                 if not self._civ_standby:
                     civ = self._civ_frame(to=0x00, frm=self._radio_addr, cmd=0x00)
-                    self._send(
-                        proto,
-                        self._wrap_civ(civ, sender_id, seq_shift=self.civ_tx_seq_jump),
-                        addr,
-                        "civ",
+                    marker = self._wrap_civ(
+                        civ, sender_id, seq_shift=self.civ_tx_seq_jump
                     )
+                    if self.open_marker_delay_s > 0:
+                        asyncio.get_running_loop().call_later(
+                            self.open_marker_delay_s,
+                            lambda m=marker, p=proto, a=addr: (
+                                self._civ_udp is not None and self._send(p, m, a, "civ")
+                            ),
+                        )
+                    else:
+                        self._send(proto, marker, addr, "civ")
                 key = (addr, sender_id)
                 if self._civ_gap_gate(
                     key, "openclose", data, addr, sender_id, seq, proto
@@ -2471,9 +2498,7 @@ class MockIcomRadio(AudioPortMixin):
                 # (recorded rounds never come closer than 77 ms; row 143
                 # @1.005 draws no round 3 ms after one). The 0.1 s loop
                 # stays as the fallback for a silent client.
-                now = self.clock()
-                last = tracker.last_round_at
-                if last is None or now - last >= _CIV_GAP_ROUND_MIN_SPACING_S:
+                if self._civ_round_due(tracker, _CIV_GAP_ROUND_MIN_SPACING_S):
                     self._civ_gap_send_round(tracker, proto)
             else:
                 # The last missing number arrived ahead of the expected
@@ -2536,6 +2561,25 @@ class MockIcomRadio(AudioPortMixin):
             off += 4
         return bytes(pkt)
 
+    def _civ_round_due(self, tracker: _CivGapState, spacing: float) -> bool:
+        """Whether the tracker's last round is at least ``spacing`` old.
+
+        Judged against the deadline ``last_round_at + spacing`` on the pacing
+        clock (:attr:`clock`), never through the difference
+        ``now - last_round_at``. A repeat tick of :meth:`_civ_gap_loop` fires
+        once the event loop's own time reaches the deadline its timer
+        computed (``loop.time() + spacing``, this same float expression). On
+        a virtual loop ``now`` is exactly that deadline, and the difference
+        taken there rounds below ``spacing`` for whole binades of clock
+        offsets (every uptime of ``2**18..2**20`` and ``2**22..2**24``
+        seconds): the tick after every round then read "not 0.1 s yet" and
+        the loop fell to one round per 0.2 s (MOR-5231). The wall clock
+        never lands on the boundary (a tick fires microseconds late), which
+        is why only the virtual clock showed it.
+        """
+        last = tracker.last_round_at
+        return last is None or self.clock() >= last + spacing
+
     def _civ_gap_send_round(
         self, tracker: _CivGapState, proto: _MockProtocol | None
     ) -> None:
@@ -2562,6 +2606,10 @@ class MockIcomRadio(AudioPortMixin):
 
         A fallback for a silent client: a round goes out only when the
         previous round (packet-triggered or not) is at least 0.1 s old.
+        The tick is a timer on the event loop's own time (``asyncio.sleep``)
+        and the round decision reads the pacing clock (:attr:`clock`)
+        against a deadline (:meth:`_civ_round_due`), the same expression
+        the timer computed: on a virtual loop both are one clock.
         An inherited tracker whose client sent nothing past the inherited
         frontier yet stays silent (MOR-3418 fix1, recorded w50 a).
         Each tick is also the pacing window of an inherited tracker: its
@@ -2598,11 +2646,10 @@ class MockIcomRadio(AudioPortMixin):
                             for num in list(counts):
                                 if num not in tracker.missing:
                                     del counts[num]
-                    if tracker.missing:
-                        now = self.clock()
-                        last = tracker.last_round_at
-                        if last is None or now - last >= _CIV_GAP_RETRANSMIT_PERIOD_S:
-                            self._civ_gap_send_round(tracker, proto)
+                    if tracker.missing and self._civ_round_due(
+                        tracker, _CIV_GAP_RETRANSMIT_PERIOD_S
+                    ):
+                        self._civ_gap_send_round(tracker, proto)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2722,6 +2769,12 @@ class MockIcomRadio(AudioPortMixin):
             # of the SET rather than a bare FB.
             return self._civ_frame(to, frm, cmd, data=payload)
         return reply
+
+    def _selector_is_selected(self, selector: int) -> bool:
+        """Whether a ``25``/``26`` selector byte addresses the selected VFO."""
+        if self._absolute_vfo_selectors:
+            return ("A" if selector == 0x00 else "B") == self._selected_vfo_letter
+        return selector == 0x00
 
     def _swap_selected_unselected(self) -> None:
         """Exchange the selected and unselected receiver/VFO state pairs."""
@@ -2871,7 +2924,9 @@ class MockIcomRadio(AudioPortMixin):
             if len(payload) == 1 and payload[0] in (0x00, 0x01):  # GET
                 selector = payload[0]
                 freq = (
-                    self._frequency if selector == 0x00 else self._unselected_frequency
+                    self._frequency
+                    if self._selector_is_selected(selector)
+                    else self._unselected_frequency
                 )
                 return self._civ_frame(
                     to,
@@ -2881,7 +2936,7 @@ class MockIcomRadio(AudioPortMixin):
                 )
             if len(payload) == 6 and payload[0] in (0x00, 0x01):  # SET
                 freq = bcd_decode(payload[1:6])
-                if payload[0] == 0x00:
+                if self._selector_is_selected(payload[0]):
                     self._frequency = freq  # shared with 0x03/0x05
                 else:
                     self._unselected_frequency = freq
@@ -2896,7 +2951,7 @@ class MockIcomRadio(AudioPortMixin):
         if cmd == _CMD_SELECTED_MODE:
             if len(payload) == 1 and payload[0] in (0x00, 0x01):  # GET
                 selector = payload[0]
-                if selector == 0x00:
+                if self._selector_is_selected(selector):
                     body = bytes([self._mode, self._data_mode, self._filter])
                 else:
                     body = bytes(
@@ -2919,7 +2974,7 @@ class MockIcomRadio(AudioPortMixin):
                     and mode not in self._data_capable_modes
                 ):
                     return self._civ_nak(to, frm)
-                if payload[0] == 0x00:
+                if self._selector_is_selected(payload[0]):
                     self._mode = mode  # shared with 0x04/0x06
                     self._data_mode = data_mode
                     self._filter = filt
@@ -3062,6 +3117,19 @@ class MockIcomRadio(AudioPortMixin):
                 return self._civ_frame(
                     to, frm, _CMD_PTT, sub=_SUB_PTT, data=bytes([state])
                 )
+            if (
+                sub == _SUB_TUNER
+                and rest in (b"\x00", b"\x01", b"\x02")
+                and self.recorded_answers is None
+            ):
+                # 0x01 tuner/ATU SET off/on/tune. Only the SET is modelled,
+                # and only without a recorded personality mounted: the GET
+                # (and, on a recorded IC-705, the whole 1C 01 family) keeps
+                # the recorded fallthrough — the bench IC-705 refuses it
+                # with a bare FA (MOR-4058). A SET the radio accepts is
+                # confirmed FB like any applied write.
+                self._tuner_status = rest[0]
+                return self._civ_ack(to, frm)
             if self._stateful_ptt and sub == _SUB_PTT and rest in (b"\x00", b"\x01"):
                 # Opt-in stateful PTT (MOR-3251): SET on/off answers FB and
                 # flips the simulated state. Reached only after the

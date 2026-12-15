@@ -8,6 +8,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / ".github/scripts/check-workflow-runs-on.py"
@@ -36,6 +37,36 @@ def write_workflow(repo: Path, name: str, body: str) -> None:
 def test_repo_workflows_pass() -> None:
     result = run_checker(REPO_ROOT)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_sensitive_workflow_jobs_use_home_and_limit_permissions() -> None:
+    workflows = {}
+    for name in ("docs.yml", "dispatch-downstream.yml"):
+        path = REPO_ROOT / ".github/workflows" / name
+        workflows[name] = yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    def labels(job: dict) -> list:
+        runs_on = job["runs-on"]
+        if isinstance(runs_on, dict):
+            runs_on = runs_on["labels"]
+        return runs_on if isinstance(runs_on, list) else [runs_on]
+
+    docs = workflows["docs.yml"]
+    assert "home" in labels(docs["jobs"]["deploy"])
+    assert "home" in labels(
+        workflows["dispatch-downstream.yml"]["jobs"]["bump-downstream"]
+    )
+    assert docs["jobs"]["deploy"]["permissions"]["pages"] == "write"
+    assert docs["jobs"]["deploy"]["permissions"]["id-token"] == "write"
+
+    for job in docs["jobs"].values():
+        job_labels = labels(job)
+        if "light" in job_labels and "home" not in job_labels:
+            permissions = job.get("permissions", docs.get("permissions"))
+            assert isinstance(permissions, dict)
+            assert all(
+                permissions.get(scope) != "write" for scope in ("pages", "id-token")
+            )
 
 
 def test_rejects_ubuntu_latest(tmp_path: Path) -> None:
@@ -77,7 +108,8 @@ def test_rejects_light_pool_without_linux(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "labels", ["Linux, light", "Linux, ARM64, light", "linux, light"]
+    "labels",
+    ["Linux, light", "Linux, ARM64, light", "linux, light", "Linux, light, home"],
 )
 def test_accepts_approved_light_pool(tmp_path: Path, labels: str) -> None:
     write_workflow(

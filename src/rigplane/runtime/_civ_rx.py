@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
+from .managed_tx_composition import release_managed_tx_before_retirement
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -70,6 +71,7 @@ from rigplane.core.exceptions import (
     TimeoutError,
 )
 from rigplane.core.transport import IcomTransport
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
 from rigplane.core.tx_safety import ProviderPttObservation, RadioTx
 from rigplane.core.tx_target import (
@@ -105,6 +107,10 @@ from rigplane.core.types import (
 from rigplane.runtime.scope_session import ScopeSession, ScopeSetting
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
+from rigplane.runtime.callable_support import (
+    _absolute_vfo_frequency_readback,
+    _vfo_readback_for_transport,
+)
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
@@ -785,6 +791,7 @@ class CivRuntime:
         self._ptt_read_lock = asyncio.Lock()
         self._active_ptt_read: _AuthoritativePttRead | None = None
         self._active_rx_source_generation: int | None = None
+        self._pump_source_generation: int | None = None
         self._civ_data_transaction: _CivDataTransaction | None = None
         self._managed_tx_ports: dict[int, _ManagedTxPortToken] = {}
         self._poisoned_managed_tx_generations: set[int] = set()
@@ -794,7 +801,9 @@ class CivRuntime:
     @property
     def _ptt_reply_ledger(self) -> PttReplyLedger:
         if self._ptt_ledger is None:
-            self._ptt_ledger = PttReplyLedger(answer_window=self._host._civ_get_timeout)
+            self._ptt_ledger = PttReplyLedger(
+                clock=time.monotonic, answer_window=self._host._civ_get_timeout
+            )
         return self._ptt_ledger
 
     def _note_ptt_dispatch(
@@ -839,6 +848,7 @@ class CivRuntime:
         """Start always-on CI-V receive pump."""
         if self._host._civ_rx_task is None or self._host._civ_rx_task.done():
             source_generation = self._host._civ_epoch
+            self._pump_source_generation = source_generation
             store_provider_generation = self._host._state_store.provider_generation
             self._host._civ_rx_task = asyncio.create_task(
                 self._civ_rx_loop(
@@ -1102,8 +1112,22 @@ class CivRuntime:
         if retired_live_transport:
             self._host._civ_resume_seq = token.transport.send_seq
 
+    def retire_pump(self) -> None:
+        """Cancel and detach the previous receive pump."""
+        task = self._host._civ_rx_task
+        if task is not None and not task.done():
+            logger.warning(
+                "Retiring live CI-V pump: generation %s -> %s",
+                self._pump_source_generation,
+                self._host._civ_epoch,
+            )
+            task.cancel()
+        self._host._civ_rx_task = None
+
     async def stop_pump(self) -> None:
         """Stop CI-V receive pump and fail pending request futures."""
+        me = asyncio.current_task()
+        cancelling = me.cancelling() if me is not None else 0
         self._host._civ_request_tracker.fail_all(
             ConnectionError("CI-V RX pump stopped")
         )
@@ -1112,15 +1136,24 @@ class CivRuntime:
             try:
                 await self._host._civ_rx_task
             except asyncio.CancelledError:
-                # See MOR-2081: same discriminator IcomCommander._loop uses
-                # (#2145). item.future.cancelled()-style checks alone cannot
-                # tell "the rx task I just cancelled finished" from "this
-                # task itself was cancelled from outside" -- Task.cancelling()
-                # (3.11+) exposes this task's own pending cancel request.
-                me = asyncio.current_task()
-                if me is not None and me.cancelling():
-                    raise
+                # Either the pump we just cancelled finished, or this task was
+                # cancelled from outside and the pump swallowed the forwarded
+                # cancel. Both end here; a pending outer cancellation is
+                # re-raised below, once the pump is gone (MOR-2081: the same
+                # Task.cancelling() discriminator IcomCommander._loop uses).
+                pass
         self._host._civ_rx_task = None
+        if me is not None and me.cancelling() > cancelling:
+            raise asyncio.CancelledError
+
+    @staticmethod
+    async def defer_pump_cancellation(stop: Awaitable[None]) -> bool:
+        """Report cancellation so the caller can finish teardown first."""
+        try:
+            await stop
+        except asyncio.CancelledError:
+            return True
+        return False
 
     def start_data_watchdog(self) -> None:
         """Start CI-V data watchdog task."""
@@ -1961,7 +1994,13 @@ class CivRuntime:
                 pending = self._pending_replacement
                 if pending is not None and pending[0] is asyncio.current_task():
                     self._pending_replacement = None
-            await self._host._force_cleanup_civ()
+            transport = self._host._civ_transport
+            async with release_managed_tx_before_retirement(
+                self._host,
+                transport,
+                eligible=getattr(transport, "_udp_transport", None) is not None,
+            ):
+                await self._host._force_cleanup_civ()
             self._recovery_cleaned_task = asyncio.current_task()
             if escalate:
                 if full_reconnect_reason is not None:
@@ -2142,7 +2181,8 @@ class CivRuntime:
         """Continuously consume CI-V transport packets and route events."""
         assert self._host._civ_transport is not None
         self._active_rx_source_generation = source_generation
-        self._host._last_civ_data_received = time.monotonic()
+        if source_generation == self._host._civ_epoch:
+            self._host._last_civ_data_received = time.monotonic()
         try:
             while self._host._civ_transport is not None:
                 receiving_transport = self._host._civ_transport
@@ -2166,10 +2206,14 @@ class CivRuntime:
                 for pkt in packets:
                     if len(pkt) <= CIV_HEADER_SIZE:
                         continue
-                    self._host._last_civ_data_received = time.monotonic()
-                    self._soft_recovery_epoch = None
-                    self._host._civ_stream_ready = True
-                    self._host._civ_recovering = False
+                    if source_generation == self._host._civ_epoch:
+                        self._host._last_civ_data_received = time.monotonic()
+                        self._soft_recovery_epoch = None
+                        if not getattr(
+                            receiving_transport, "ingress_reanchoring", False
+                        ):
+                            self._host._civ_stream_ready = True
+                        self._host._civ_recovering = False
                     payload = pkt[CIV_HEADER_SIZE:]
                     frames: list[tuple[bytes, CivFrame]] = []
                     for frame_bytes in iter_civ_frames(payload):
@@ -2671,8 +2715,7 @@ class CivRuntime:
 
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
-            and getattr(self._host._profile, "vfo_readback", "none")
-            == "selected_unselected"
+            and self._vfo_readback() == "selected_unselected"
         ):
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,
@@ -2938,7 +2981,9 @@ class CivRuntime:
             tracker.restore_refused_reads(refused)
             return
         profile = self._host._profile
-        resolve = acquisition_query_resolver_for_profile(profile)
+        resolve = acquisition_query_resolver_for_profile(
+            profile, transport=control_transport_of(self._host)
+        )
         # MOR-4063: a scope read goes out under the receiver selected at
         # DISPATCH time, and the operator can flip that selection before the
         # refusal lands. The refusal identity carries the dispatched
@@ -3072,8 +3117,7 @@ class CivRuntime:
 
         if (
             frame.command in (0x25, 0x26)
-            and getattr(self._host._profile, "vfo_readback", "none")
-            == "selected_unselected"
+            and self._vfo_readback() == "selected_unselected"
             and getattr(self._host, "_relative_vfo_observations_suspended", False)
             is True
         ):
@@ -3141,11 +3185,20 @@ class CivRuntime:
                         )
                     )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
+            if self._absolute_vfo_readback():
+                return (
+                    self._observation(
+                        FieldPath.vfo_slot(
+                            "0", "B" if frame.data[0] else "A", "freq_mode", "freq_hz"
+                        ),
+                        bcd_decode(frame.data[1:6]),
+                        frame=frame,
+                    ),
+                )
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
-                getattr(self._host._profile, "vfo_readback", "none")
-                == "selected_unselected"
+                self._vfo_readback() == "selected_unselected"
                 and self._host._profile.receiver_count == 1
             )
             path = (
@@ -3166,8 +3219,7 @@ class CivRuntime:
             relative = getattr(
                 self._host._profile, "split_tx_target", "none"
             ) == "main_unselected" or (
-                getattr(self._host._profile, "vfo_readback", "none")
-                == "selected_unselected"
+                self._vfo_readback() == "selected_unselected"
                 and self._host._profile.receiver_count == 1
             )
 
@@ -3732,6 +3784,22 @@ class CivRuntime:
         fallback = getattr(self._host, "_selected_read_fallback", None)
         return fallback if isinstance(fallback, SelectedReadFallback) else None
 
+    def _vfo_readback(self) -> str:
+        """Effective 0x25/0x26 semantics for this connection (MOR-5463)."""
+        profile = getattr(self._host, "_profile", None)
+        if profile is None:
+            return "none"
+        return _vfo_readback_for_transport(profile, control_transport_of(self._host))
+
+    def _absolute_vfo_readback(self) -> bool:
+        """Whether 0x25 answers are absolute A/B slots on this connection."""
+        profile = getattr(self._host, "_profile", None)
+        if profile is None:
+            return False
+        return _absolute_vfo_frequency_readback(
+            profile, control_transport_of(self._host)
+        )
+
     def _receiver_context(self, frame: CivFrame) -> tuple[str, str]:
         """Return receiver id and name for a frame."""
 
@@ -3795,7 +3863,10 @@ class CivRuntime:
             return active
         profile = self._host._profile
         if not _relative_vfo_routing_available(
-            profile, profile.command_map, ("get_selected_freq", "get_unselected_freq")
+            profile,
+            profile.command_map,
+            ("get_selected_freq", "get_unselected_freq"),
+            transport=control_transport_of(self._host),
         ):
             return active
         acquisition = profile.state_acquisition
@@ -3822,7 +3893,9 @@ class CivRuntime:
         """Decode a 0x1A/0x03 filter-width frame to Hz.
 
         Profile-dependent: ``segmented_bcd_index`` BCD-decodes the response
-        byte, while ``raw_byte_index`` uses the first data byte directly. The
+        byte, while ``segmented_binary_index`` and ``raw_byte_index`` use the
+        first data byte directly. The encoding may be overridden per
+        transport by ``[filters].encoding_by_transport`` (MOR-5172). The
         resulting index is mapped to Hz via the mode/data-mode filter rule.
         Shared by ``_observations_from_frame`` and ``_handle_1a`` (MOR-437).
         """
@@ -3830,14 +3903,24 @@ class CivRuntime:
         from rigplane.commands import _bcd_decode_value, filter_index_to_hz
 
         profile = getattr(self._host, "_profile", None)
-        encoding = getattr(profile, "filter_width_encoding", None)
-        if encoding == "raw_byte_index":
+        if profile is not None:
+            # MOR-5172: the index byte's encoding is per-transport profile
+            # data (``[filters].encoding_by_transport``) — e.g. the G7250
+            # answers 1A 03 with the index in packed BCD over USB serial and
+            # in plain binary over LAN (LIVE 2026-12-02).
+            encoding = profile.filter_width_encoding_for_transport(
+                control_transport_of(self._host)
+            )
+        else:
+            encoding = None
+        if encoding in {"raw_byte_index", "segmented_binary_index"}:
             filter_index = frame.data[0]
         else:
             filter_index = _bcd_decode_value(frame.data)
         rx = self._resolve_filter_width_receiver(frame)
         if profile is not None and encoding in {
             "segmented_bcd_index",
+            "segmented_binary_index",
             "raw_byte_index",
         }:
             rule = profile.resolve_filter_rule(
@@ -4314,6 +4397,8 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
+            if self._absolute_vfo_readback():
+                return
             rcvr_byte = frame.data[0]
             if (
                 getattr(self._host._profile, "split_tx_target", "none")
@@ -4462,7 +4547,12 @@ class CivRuntime:
     }
 
     def _stamp_liveness(self, *, notify: bool = False) -> None:
-        self._host.last_valid_frame_monotonic = time.monotonic()
+        now = time.monotonic()
+        previous = self._host.last_valid_frame_monotonic
+        self._host.last_valid_frame_monotonic = now
+        session = getattr(self._host, "_control_scope_session", None)
+        if isinstance(session, ScopeSession):
+            session.on_civ_activity(previous, now)
         if notify:
             self._notify_change("liveness", {})
 
@@ -4753,10 +4843,25 @@ class CivRuntime:
                 exc_info=True,
             )
 
+    def _handoff_in_progress(self) -> bool:
+        """The data watchdog's detached recovery still owes the lifecycle its
+        recovery (``_watchdog_recover``): it is live and no lifecycle recovery
+        is running yet.
+        """
+        live = self._reconnect_task
+        if live is None or live.done():
+            return False
+        return not self._host._session_lifecycle.recovery_in_flight()
+
     async def _wait_for_civ_transport_recovery(
         self, timeout: "float | None" = None
     ) -> None:
-        """Wait for CI-V transport recovery or trigger a fast soft-reconnect."""
+        """Wait for CI-V transport recovery or trigger a fast soft-reconnect.
+
+        Never a second recovery beside the data watchdog's own hand-off
+        (MOR-5569): until that hand-off starts the lifecycle recovery, this
+        wait only waits.
+        """
         wait_timeout = (
             timeout
             if timeout is not None
@@ -4785,8 +4890,24 @@ class CivRuntime:
             # without ever progressing recovery — the #1217 freeze.  With the
             # rebuild-on-stall fix in ``soft_reconnect``, kicking it now makes
             # the poller actively drive recovery.
+            #
+            # Not while the watchdog's own recovery still owes the lifecycle
+            # its hand-off (MOR-5569). Between ``_force_cleanup_civ`` and that
+            # ``soft_reconnect()`` the recovery releases the control session;
+            # a kick inside that release ran the lifecycle recovery as a
+            # second driver on the same transports. The re-login completed
+            # first, the release then lost the old socket's close
+            # confirmation behind the new endpoint, waited out its 1 s bound,
+            # and its tail (``conn_state = DISCONNECTED``) landed on the fresh
+            # session: the lifecycle stayed CONNECTED and nothing ever
+            # reconnected. Once the lifecycle recovery runs, a kick only
+            # coalesces onto it, as before.
             stalled = civ_t is not None and not getattr(self._host, "_connected", False)
-            if (civ_t is None or stalled) and not fast_attempted:
+            if (
+                (civ_t is None or stalled)
+                and not fast_attempted
+                and not self._handoff_in_progress()
+            ):
                 fast_attempted = True
                 lock = getattr(self._host, "_civ_recovery_lock", None)
                 if isinstance(lock, asyncio.Lock):
@@ -4795,7 +4916,11 @@ class CivRuntime:
                         still_stalled = civ_t2 is not None and not getattr(
                             self._host, "_connected", False
                         )
-                        if (civ_t2 is None or still_stalled) and ctrl_alive:
+                        if (
+                            (civ_t2 is None or still_stalled)
+                            and ctrl_alive
+                            and not self._handoff_in_progress()
+                        ):
                             await self._await_fast_soft_reconnect(deadline)
                 else:
                     await self._await_fast_soft_reconnect(deadline)
@@ -4836,7 +4961,15 @@ class CivRuntime:
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
-        if self._host._civ_transport is None or not self._host._connected:
+        transport = self._host._civ_transport
+        composition = getattr(self._host, "_managed_tx_composition", None)
+        retiring_release = (
+            transport is not None
+            and getattr(composition, "retiring_command_path", None) is transport
+            and priority in (Priority.FORCE_RELEASE, Priority.ABORT)
+            and is_current is not None
+        )
+        if transport is None or (not self._host._connected and not retiring_release):
             command_map = self._host._profile.command_map
             body = unwrap_receiver_prefix(civ_frame[4:-1])
             cw_start = (
@@ -5259,11 +5392,13 @@ class CivRuntime:
             # exception that ``result()`` re-raises here.
             nak_pending.result()
             logger.debug(
-                "CI-V command 0x%02X refused (NAK)",
+                "CI-V command 0x%02X refused (NAK); request=%s",
                 request_key.command,
+                civ_frame.hex(" "),
             )
             raise CommandRejectedError(
-                f"CI-V command 0x{request_key.command:02X} refused (NAK)"
+                f"CI-V command 0x{request_key.command:02X} refused (NAK); "
+                f"request={civ_frame.hex(' ')}"
             )
         except Exception:
             check_current(pre_wire=not sent)

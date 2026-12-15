@@ -44,8 +44,10 @@
   import { scopeSlotKey } from '../../lib/runtime/adapters/scope-adapter';
   import {
     createScopeView, confirmedFollowLegView, panView, viewCenterHz, zoomView, scopeSubscription, scopeSubscriptionSurface,
+    scopeRequestedMaxFps, scopeSpanLimits, type ScopeSpanLimits,
     type View, type ScopeGranted,
   } from '../../lib/runtime/scope-view';
+  import type { ScopeSourceCap } from '../../lib/types/capabilities';
   import { ScopeRenderScheduler } from '../../lib/canvas/scope-render-scheduler';
   import { CanvasSurface } from '../../lib/canvas/canvas-surface.svelte';
   import { bindPanoramaSnapshotSource, type PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
@@ -165,6 +167,23 @@
   // (MOR-3201); an absent leaf reads as null, never a fabricated default.
   let sdrSource = $derived(selectedScopeId === 'iq_fft');
   let sdrState = $derived(sdrSource ? runtime.state?.sdr ?? null : null);
+  function sdrReasonKey(reason: string | null | undefined): string {
+    switch (reason) {
+      case 'binding_missing':
+      case 'native_loader_failed':
+      case 'module_missing':
+      case 'vendor_api_missing':
+      case 'vendor_api_unavailable':
+      case 'remote_connection_refused':
+      case 'no_device':
+      case 'device_busy':
+      case 'stream_stalled':
+      case 'unknown':
+        return `core.overlay.sdrReason.${reason}`;
+      default:
+        return 'core.overlay.sdrUnavailable';
+    }
+  }
   let sdrTxFrozen = $derived(sdrState?.txFrozen === true);
   // Every source the info payload advertises next to the selected SDR
   // source; the selector renders itself only when more than one exists.
@@ -227,9 +246,29 @@
   // Say so instead of the generic disconnect overlay. Only the native radio
   // scope is the radio's display: the menu says nothing about an audio-FFT
   // or IQ-FFT stream.
+  // MOR-5640: `radioHealth.scopeHiddenCause` says WHY — the panel scope
+  // reads OFF (0x27 0x10), the waveform output reads OFF (0x27 0x11), or
+  // both read ON while frames stop ('silent'). Each gets its own message,
+  // and the overlay offers the operator's explicit "turn the panorama on":
+  // the server reads both settings back and re-sends the enable only for
+  // what reads OFF, so a radio in its menu (both read ON) gets no write.
   let scopeHiddenOnRadio = $derived(!audioFft && !sdrSource && runtime.radioHealth?.scopeHidden === true);
+  let scopeHiddenCause = $derived(runtime.radioHealth?.scopeHiddenCause ?? null);
+  let scopeHiddenMessage = $derived(
+    scopeHiddenCause === 'scope_off' ? t('core.overlay.scopeOffOnRadio')
+      : scopeHiddenCause === 'output_off' ? t('core.overlay.scopeOutputOffOnRadio')
+      : scopeHiddenCause === 'silent' ? t('core.overlay.scopeSilentOnRadio')
+      : t('core.overlay.scopeHiddenOnRadio'),
+  );
   let scopeStatusOverlay = $derived.by(() => {
     if (!scopeDemandOn) return 'off';
+    if (sdrSource && !scopeConnected) {
+      if (!scopeAttached) return 'disconnected';
+      if (sdrState?.reasonCode != null) return 'sdr-reason';
+      if (sdrState?.state === 'reconnecting') return 'sdr-reconnecting';
+      if (sdrState?.state === 'starting') return 'sdr-starting';
+      return scopeWaiting ? 'waiting' : null;
+    }
     if (scopeWaiting) return 'waiting';
     if (scopeConnected) return scopeContentState === 'out-of-range' ? 'out-of-range' : null;
     if (scopeTxKnown) return 'transmitting';
@@ -742,12 +781,10 @@
   let panoramaCenter = new PanoramaViewportCenter(0);  let visualCenterHz = $state(0);
   // MOR-4271: the one redraw scheduler paces the panorama glide too — woken
   // while the center is settling, cancelled when it settles or on retarget.
-  // The document gate pauses the glide while hidden: no animation frame is
-  // ever requested for a panorama nobody can see.
   const panoramaScheduler = new ScopeRenderScheduler((now) => {
     visualCenterHz = panoramaCenter.sample(now);
     if (panoramaCenter.settling(now)) panoramaScheduler.wake('view');
-  }, { active: () => !document.hidden });
+  });
   let panoramaKeyApplied = $state<string | null>(null);
   let panoramaTargetApplied: number | null = null;
 
@@ -1056,7 +1093,9 @@
     return scopeSubscription({
       sourceId: stream.sourceId,
       receiver: audioFft || sdrSource ? null : scopeReceiver,
-      view, width: facts?.backingW ?? 0, visible: facts?.visible ?? false, maxFps: 20,
+      // MOR-5509 S1 (design 3.10, Revision 5): the rate asked for is min(20, the source's own ceiling) —
+      // 20 unless the source delivers less; never a literal for every source.
+      view, width: facts?.backingW ?? 0, visible: facts?.visible ?? false, maxFps: scopeRequestedMaxFps(runtime.caps, stream.sourceId),
       requestSeq: followRequestTracked ? requestSeq : undefined,
     });
   });
@@ -1064,8 +1103,16 @@
     const mode = spectrumAuthority?.scopeControls?.mode.reading;
     if (mode?.status === 'known') runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware').setMode(mode.value);
   });
+  // MOR-5509 S1 (design 3.10): the selected source's own published facts. A server that
+  // publishes no `scopeSourceCaps` (an older Core) offers only the radio's global preset
+  // list, which is the radio scope's and no other source's.
+  let sourceCap = $derived.by((): ScopeSourceCap | null => selectedScopeId === null
+    ? null : runtime.caps?.scopeSourceCaps?.[selectedScopeId] ?? null);
+  /** The selected source's span presets — the list SPAN steps and the zoom ends read. */
+  let sourceSpanChoices = $derived(sourceCap !== null ? sourceCap.spanChoicesHz
+    : selectedScopeId === 'radio' ? runtime.caps?.span_choices_hz : undefined);
   $effect(() => {
-    if (audioFft || sdrSource || !runtime.caps?.span_choices_hz?.length) return;
+    if (audioFft || !sourceSpanChoices?.length) return;
     const control = {
       get spanHz(): number | null { return radioFrameWidthHz(); },
       step(delta: -1 | 1): void {
@@ -1076,7 +1123,7 @@
         if (isSpanDisabledScope(scopeMode)) return;
         // MOR-4532: CENTER and SCROLL-C step from followGestureBaseHz.
         const current = followGestureBaseHz(control.spanHz);
-        const choices = runtime.caps?.span_choices_hz ?? [];
+        const choices = sourceSpanChoices ?? [];
         if (current === null) return;
         const next = delta > 0 ? choices.find(span => span > current)
           : [...choices].reverse().find(span => span < current);
@@ -1160,15 +1207,21 @@
   // view may already be the clipped crop (never the native coverage) on
   // either grant contract, so the narrowest published choice is the honest
   // source. Shared by the CENTER and FIX zoom branches; 0 while unknown.
-  function zoomFloorHz(): number {
+  function zoomFloorHz(choices: readonly number[] | undefined): number {
     const geometry = frameGeometry;
-    const choices = runtime.caps?.span_choices_hz;
     const narrowestHz = choices?.length ? Math.min(...choices)
       : (geometry !== null ? geometry.view.endHz - geometry.view.startHz : 0);
     const binHz = geometry !== null && geometry.width > 0 && narrowestHz > 0
       ? narrowestHz / geometry.width : 0;
     return binHz > 0 ? ZOOM_FLOOR_BINS * binHz : 0;
   }
+
+  // MOR-5509 S1 (design 3.10): zoom floor and ceiling are the selected
+  // source's own facts (`scopeSourceCaps`: `minSpanHz` / `maxSpanHz`, or its
+  // presets). An IQ source therefore zooms out past the radio's widest
+  // preset, and zooms in only as far as it can render.
+  let spanLimits = $derived.by((): ScopeSpanLimits => scopeSpanLimits(sourceCap,
+    { choicesHz: sourceSpanChoices, binFloorHz: zoomFloorHz(sourceSpanChoices) }));
 
   function nudgeScopeZoom(factor: number): void {
     if (effectiveView.endHz <= effectiveView.startHz) return;
@@ -1188,8 +1241,8 @@
       // no-op: without it repeated ZOOM+ collapses the crop until float
       // rounding equalises both edges and ZOOM− sticks.
       let crop = clipped;
-      const floorHz = zoomFloorHz();
-      if (floorHz > 0 && clipped.endHz - clipped.startHz < floorHz) {
+      const floorHz = spanLimits.floorHz;
+      if (floorHz !== null && clipped.endHz - clipped.startHz < floorHz) {
         const centerHz = viewCenterHz(clipped);
         crop = panView({ startHz: centerHz - floorHz / 2, endHz: centerHz + floorHz / 2 }, 0, geometry.view);
       }
@@ -1215,16 +1268,13 @@
     // reconstruction, so the floor/cap no-op is exact (1-ulp idempotence).
     const current = followGestureBaseHz(radioFrameWidthHz()) ?? effectiveView.endHz - effectiveView.startHz;
     let next = current * factor;
+    // MOR-5509 S1: the floor and the widest preset (or the source's own
+    // `maxSpanHz`) are the exact no-ops at both ends (1-ulp idempotence).
+    const { floorHz, ceilingHz } = spanLimits;
     if (factor < 1) {
-      // The floor is a few bins of the NARROWEST span choice (see
-      // zoomFloorHz above).
-      const floorHz = zoomFloorHz();
-      if (floorHz > 0) next = Math.max(next, floorHz);
-    } else {
-      const choices = runtime.caps?.span_choices_hz;
-      if (choices?.length) next = Math.min(next, Math.max(...choices));
-    }
-    if (next === current) return; // the bin floor / widest preset is a no-op
+      if (floorHz !== null) next = Math.max(next, floorHz);
+    } else if (ceilingHz !== null) next = Math.min(next, ceilingHz);
+    if (next === current) return; // the floor / ceiling is a no-op
     requestedView = null;
     explicitView = null;
     requestFollowSpan(next);
@@ -1242,6 +1292,17 @@
   // pixel-identical to before the toggle existed.
   let waterfallRefLevel = $derived(autoFloor ? brtLevel + autoFloorRef : refLevel);
 
+  // MOR-5509 S1 (design 3.10): a frame's levels TLV states its own scale —
+  // `levelMax` is the byte value at the top of it — so the SDR's 0..160
+  // bytes are no longer drawn against 0..80. The newest frame's value
+  // (`frameLevelMax`) feeds both renderer option sets; the dB pair stays on
+  // the frame for a later grid. Without a TLV the legacy guess per source
+  // kind stays: 160 for audio FFT, 80 for the rest.
+  let frameLevelMax = $state.raw<number | null>(null);
+  // A zero maximum is a degenerate scale: zero stays at the floor, with a
+  // one-byte rendering denominator so neither renderer divides by zero.
+  let sampleAmplitudeMax = $derived(Math.max(1, frameLevelMax ?? (audioFft ? 160 : 80)));
+
   let spectrumOptions = $derived<SpectrumOptions>({
     ...defaultSpectrumOptions,
     ...spectrumColorRolesToOptions(resolvedColorRoles),
@@ -1258,7 +1319,7 @@
       : null,
     sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
-    sampleAmplitudeMax: audioFft ? 160 : 80,
+    sampleAmplitudeMax,
     showRfOverlays: !audioFft,
     showTuneIndicator: !audioFft && tuneVisible,
     centerHz: panoramaViewportHz,
@@ -1281,7 +1342,7 @@
     coverage: audioFft ? undefined : displayGeometry?.coverage,
     sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
-    sampleAmplitudeMax: audioFft ? 160 : 80,
+    sampleAmplitudeMax,
     centerHz: panoramaViewportHz,
     panoramaShiftHz: viewportShiftHz,
     refLevel: waterfallRefLevel,
@@ -1375,8 +1436,8 @@
     return current && current.frequencyHz !== null ? current : null;
   }
 
-  function readSampleGeometry(element: HTMLElement): SampleGeometry | null {
-    if (scopeGestureBlocked) return null;
+  function readSampleGeometry(element: HTMLElement, heldPan = false): SampleGeometry | null {
+    if (scopeGestureBlocked && !heldPan) return null;
     const { width } = element.getBoundingClientRect();
     if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(startFreq)
       || !Number.isFinite(endFreq) || endFreq <= startFreq
@@ -1434,7 +1495,10 @@
   // identity/geometry the gesture actually depends on.
   function captureFrequencyStillCurrent(capture: GestureCapture, element: HTMLElement): boolean {
     const current = readAuthority();
-    const geometry = readSampleGeometry(element);
+    // MOR-5192: a pan already under way continues through the short frame gap
+    // the panel holds its picture through (MOR-5086). Its maths read only the
+    // values captured at pointerdown.
+    const geometry = readSampleGeometry(element, dragging && scopeWaiting);
     const ownReadback = current !== null && current.frequencyHz !== null
       && isTuningBurstObservation(current.receiver, current.frequencyHz);
     return current?.providerGeneration === capture.authority.providerGeneration
@@ -1740,6 +1804,7 @@
   function retirePanorama(options?: { repaint?: boolean }): void {
     if (paintedSlot === null) return;
     paintedSlot = null;
+    frameLevelMax = null;
     clearSample();
     waterfallClear?.(options);
     sampleIdentity += 1;
@@ -1747,7 +1812,8 @@
 
   $effect(() => {
     if (!scopeTraceVisible) untrack(clearSample);
-    else if (scopeWaiting) untrack(cancelScopeGestures);
+    // A pan under way survives the wait; a press not yet panned and a resize do not.
+    else if (scopeWaiting) untrack(() => { if (!dragging) cancelScopeGestures(); });
   });
 
   $effect(() => { if (managed) scopeDemandOn = scopeDemanded; });
@@ -1827,6 +1893,8 @@
         if (pixels === null) { clearSample(); return; }
         paintedSlot = slotKey;
         samplePlaneLive = true;
+        // MOR-5509 S1: the frame's own level scale reaches both renderer option sets above.
+        if (frame.levels !== undefined && frameLevelMax !== frame.levels.levelMax) frameLevelMax = frame.levels.levelMax;
         spectrumPush?.(pixels, token);
         // MOR-3158: a TX-frozen SDR source adds no waterfall row — the
         // panorama holds its last pre-transmit image under the TX marker;
@@ -1991,11 +2059,21 @@
       {:else if scopeStatusOverlay === 'transmitting'}
         <div class="scope-tx-overlay" data-testid="scope-tx-overlay">{t('core.overlay.scopeTransmitting')}</div>
       {:else if scopeStatusOverlay === 'hidden'}
-        <div class="scope-disconnected-overlay" data-testid="scope-hidden-overlay">{t('core.overlay.scopeHiddenOnRadio')}</div>
+        <div class="scope-disconnected-overlay scope-hidden" data-testid="scope-hidden-overlay">
+          <span>{scopeHiddenMessage}</span>
+          <button type="button" data-testid="scope-turn-on" onpointerdown={(event) => event.stopPropagation()}
+            onclick={() => runtime.scope.requestPanoramaEnable()}>{t('core.overlay.scopeTurnOn')}</button>
+        </div>
       {:else if scopeStatusOverlay === 'no-source'}
         <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
       {:else if scopeStatusOverlay === 'disconnected'}
         <div class="scope-disconnected-overlay">{t('core.overlay.scopeDisconnected')}</div>
+      {:else if scopeStatusOverlay === 'sdr-reason'}
+        <div class="scope-disconnected-overlay" data-testid="scope-sdr-reason-overlay">{t(sdrReasonKey(sdrState?.reasonCode))}</div>
+      {:else if scopeStatusOverlay === 'sdr-reconnecting'}
+        <div class="scope-disconnected-overlay" data-testid="scope-sdr-reconnecting-overlay">{t('core.overlay.sdrReconnecting')}</div>
+      {:else if scopeStatusOverlay === 'sdr-starting'}
+        <div class="scope-disconnected-overlay" data-testid="scope-sdr-starting-overlay">{t('core.overlay.sdrStarting')}</div>
       {:else if scopeStatusOverlay === 'out-of-range'}
         <div class="scope-disconnected-overlay scope-out-of-range" data-testid="scope-out-of-range">
           <span>{t('core.overlay.scopeOutOfRange', {
@@ -2098,7 +2176,7 @@
             // registration or post-gap burst, defeating latest-wins). This
             // wiring is pinned by the 'consolidates backlog handling into
             // the rAF pump' case in SpectrumPanel.component.test.ts; the
-            // delayed case of scope-hidden-delivery.characterization.test.ts
+            // delayed case of scope-hidden-delivery.characterization.component.test.ts
             // mirrors this registration. The registration replay below is a
             // canvas repaint of the current sample, not a delivery.
             waterfallPush = fn;
@@ -2501,6 +2579,24 @@
   }
   .scope-out-of-range button {
     pointer-events: auto;
+  }
+
+  /* MOR-5640: the hidden overlay carries the operator's "turn the
+     panorama on" button; the base overlay is pointer-inert, so the
+     button opts back in like the out-of-range one above. */
+  .scope-hidden {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .scope-hidden button {
+    pointer-events: auto;
+    background: none;
+    border: 1px solid var(--text-muted, #888);
+    border-radius: 3px;
+    color: inherit;
+    font: inherit;
+    padding: 2px 10px;
+    cursor: pointer;
   }
 
   /* Mobile: hide dB scale and waterfall scale to maximize spectrum width */

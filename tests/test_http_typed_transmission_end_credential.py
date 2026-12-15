@@ -29,13 +29,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from rigplane.runtime.controller_authority import ControllerError
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.radio_poller import SendCiv
 from rigplane.web.server import WebServer
 from test_controller_authority import Safety
@@ -374,13 +374,18 @@ async def test_single_truncated_body_keeps_credential_refusal() -> None:
         await _release(srv)
 
 
-async def test_keyed_stalled_body_fails_with_todays_status_without_second_wait() -> (
-    None
-):
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_keyed_stalled_body_fails_with_todays_status_without_second_wait(
+    virtual_clock: VirtualClock,
+) -> None:
     """A keyed stall costs one read timeout, then today's 500 — not two.
 
     The peek must not hand its half-drained reader downstream: the handler
-    would wait out its own read timeout on top of the peek's.
+    would wait out its own read timeout on top of the peek's. The handler
+    runs as a task while the virtual clock advances past the single 5 s
+    capped-body timeout; a second downstream wait would need 10 s of
+    virtual time, so the task still pending at 6 s fails the test.
     """
     srv, _ = _remote_server()
     try:
@@ -388,15 +393,20 @@ async def test_keyed_stalled_body_fails_with_todays_status_without_second_wait()
         reader = asyncio.StreamReader()
         reader.feed_data(b'{"nam')
         writer = _FakeWriter()
-        started = time.monotonic()
-        await srv._handle_http(  # noqa: SLF001
-            writer,  # type: ignore[arg-type]
-            "POST",
-            "/api/v1/commands",
-            headers={"content-length": "64", "x-rigplane-controller": key},
-            reader=reader,
+        started = virtual_clock.now
+        task = asyncio.create_task(
+            srv._handle_http(  # noqa: SLF001
+                writer,  # type: ignore[arg-type]
+                "POST",
+                "/api/v1/commands",
+                headers={"content-length": "64", "x-rigplane-controller": key},
+                reader=reader,
+            )
         )
-        elapsed = time.monotonic() - started
+        await virtual_clock.elapse(6.0)
+        assert task.done()
+        await task
+        elapsed = virtual_clock.now - started
         assert writer.response_status == 500
         assert writer.response_body["error"] == "internal server error"
         assert elapsed <= 6.0

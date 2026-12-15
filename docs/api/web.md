@@ -507,6 +507,14 @@ re-login waits, else the hold's cooldown between attempts (pinned by
 
 Machine-readable runtime status for managed local supervisors and diagnostics.
 
+The additive `scopePipeline` field carries source and engine measurements plus
+`event_loop_lag_max_s`, or `null` when no IQ source exists. Its wire contract is
+`src/rigplane/web/api_contract.py: RuntimeMeasurementsPayload`; the server and
+bench share `src/rigplane/web/runtime_contract.py: encode_runtime_measurements`
+and `decode_runtime_scope_pipeline`. Older servers may omit the field.
+`tests/web/test_s0_pipeline_endpoints.py` exercises the HTTP/WS status and
+support ZIP paths.
+
 ```json
 {
   "pid": 12345,
@@ -1374,6 +1382,49 @@ ambiguous ids raise the existing unknown/ambiguous override error
 (`src/rigplane/audio/_usb_pairing.py: candidate_stable_id`,
 `src/rigplane/audio/usb_driver.py: _find_by_override`).
 
+Every RX-start failure also carries `detail`: `reason`, the internal reason
+behind `reason`, and `candidates`, what the OS lists for the radio:
+
+```json
+{
+  "reason": "usb_topology_unavailable",
+  "detail": {
+    "reason": "serial_not_found",
+    "candidates": [
+      {
+        "direction": "capture",
+        "hostApi": "MME",
+        "nearRadio": false,
+        "nameClass": "usb_audio_codec"
+      }
+    ]
+  }
+}
+```
+
+`detail.reason` comes from one closed vocabulary: the shared pairing rule's own
+refusal (`unavailable`, `serial_not_found`, `topology_incomplete`,
+`containment_unproven`, `serial_ambiguous`, `no_codec`, `codec_ambiguous`,
+`codec_identity_mismatch`, `contested`, `endpoint_names`), the device selection
+around it (`override_ambiguous`, `override_not_found`, `no_rx_device`,
+`no_tx_device`, `topology_mismatch`), the stream open (`audio_library_missing`,
+`open_timeout`, `device_in_use`, `device_access_denied`, `format`), or
+`unclassified` when Core has no typed reason
+(`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). Receivers
+keep a value they do not know. `detail.candidates` is the list the refusal
+itself offered, or one taken after the failure through the on-demand candidate
+listing of `GET /api/v1/audio/candidates`. It is `null` when no list was taken
+(the radio has no USB audio driver, the audio library is missing, the open ran
+out of its time bound, or the listing failed) and `[]` when a list was taken
+and is empty. Each entry has `direction`, `hostApi`, `nearRadio` and
+`nameClass` — the class the radio-name heuristic gives the device name, one of
+`usb_audio_codec`, `usb_audio`, `icom`, `yaesu`, `kenwood`, `c_media`,
+`cmedia`, `ftdi`, `other` — and never a stable id, a device name or a path, so
+a support event may carry it (`src/rigplane/web/handlers/audio.py:
+audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
+carries the category, never the detail reason. This is an additive field; the
+schema version remains 1.
+
 ```json
 {
   "server": "rigplane",
@@ -1449,6 +1500,17 @@ Canonical full state payload for web consumers (camelCase keys).
     "lastError": null
   },
   "wsClients": { "scope": 1, "control": 1, "audio": 0 },
+  "sdr": {
+    "state": "disabled",
+    "device": "",
+    "sampleRateHz": 0,
+    "spanHz": 0,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": null,
+    "lastError": null
+  },
   "connection": {
     "rigConnected": true,
     "radioReady": true,
@@ -1456,6 +1518,21 @@ Canonical full state payload for web consumers (camelCase keys).
   }
 }
 ```
+
+The server-injected `sdr.reasonCode` is null without a retained failure, otherwise
+one of `binding_missing`, `native_loader_failed`, `module_missing`,
+`vendor_api_missing`, `vendor_api_unavailable`, `remote_connection_refused`,
+`no_device`, `device_busy`, `stream_stalled`, or `unknown`
+(`src/rigplane/sdr/types.py: IqFailureReason`,
+`src/rigplane/web/server.py: WebServer._sdr_status_payload`). Receivers tolerate
+an absent field from older servers and unfamiliar strings from newer servers.
+The UI maps this code to locale strings; `sdr.lastError` is diagnostic support
+text, not a banner message.
+
+When the scope-health monitor has a verdict, `radioHealth.scopeHidden` reports
+whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`
+is `scope_off`, `output_off`, `silent`, or `null` when there is no cause.
+These additive fields may be absent from state payloads.
 
 `radioHealth.likelyCause` distinguishes these public states:
 
@@ -1484,6 +1561,7 @@ Notable fields:
 | `vfoScheme` | `"ab"` \| `"main_sub"` \| `"ab_shared"` \| `"single"` | VFO label scheme |
 | `powerOnByCommand` | `"from_standby"` \| `"unsupported"` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1 (which has only the separate `powerOnCommand` field saying the profile binds a power-on command, not that it brings a powered-off radio back). Whether a power-on command turns the radio back on over the active connection's transport (profile `[power].power_on_by_command`; `unsupported` for a rigctld or unknown backend). `from_standby`: it does, but only from standby: the radio must still be powered and its control link (USB serial port, LAN server) still up after power-off; on radios with a "Power OFF Setting (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB as well as LAN, also needs that menu set to Standby. `unsupported`: the radio cannot be turned back on by command reliably, or it is not proven (IC-7300 over USB: two bench power cycles passed, but after a later power-off Windows lost USB enumeration of the radio until the cable was replugged). The `from_standby` values (IC-7610, IC-905, IC-9700) are from Icom documentation, not bench-proven. More values may be added: a client must treat a value it does not know as `unsupported` and must not fail on it |
 | `powerOnByCommandByTransport` | `{"serial": string, "lan": string}` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1. The same value for each transport (`unsupported` for a transport the radio does not have), so a client can tell what another connection would allow. Same values and the same rule for unknown values as `powerOnByCommand` |
+| `unappliedWrites` | `{command_name: reason}` | Optional map of write command names to human-readable reasons, for the active control transport. Entries identify writes known not to apply; reads remain independent. Absence of an entry does not prove a write works. Clients must tolerate unknown fields and command names. |
 | `freqRanges[].bands[].bsrCode` | `int` (optional) | Band Stack Register code for `set_band` |
 | `maxPowerW` | `int` (optional) | The profile's flat rated maximum TX power in watts (`[power].max_watts`): the base the per-band `txBands[].maxPowerW` rows are compared with. Absent when the profile declares none. Also in `/api/v1/info` `capabilities` |
 | `txBands[].maxPowerW` | `int` (optional) | Rated maximum TX power of that band in watts (profile band row `max_power_w`), never above `maxPowerW`. The RF power slider follows the band the active receiver is on, by `powerUnit`: `raw_255` keeps the full range and labels the level in watts (level x band maximum); `watts` scales the range to the band maximum over the flat `maxPowerW`. Full range and a percent label when no band declares a maximum, `powerUnit` is absent or the frequency is unknown. It is display data only: a power value that is sent is never clamped or rescaled by it |
@@ -1532,13 +1610,17 @@ requests with the same message:
 | Backend cannot send CW text (external rigctld) | `radio does not support this command` | `409` `unsupported_command` | `unsupported_command` | `Error: <message>`, exit 1 |
 | Ended by a CW stop before it was sent (Yaesu CAT only) | `CW text send to <model> was cancelled by a CW stop` | `409` `command_cancelled` | `command_cancelled` | `Error: <message>`, exit 1 |
 | Ended by a transmit abort before it was sent | `CW text send to <model> was cancelled by a transmit abort` | `409` `command_cancelled` | `command_cancelled` | not reached (see below) |
+| Read-only mode enabled | `read-only mode: send_cw_text rejected` | `403` `read_only` | `command_failed` | `Error: <message>`, exit 1 |
+| Controller / TX authority refusal (remote-only session, another TX owner, radio already transmitting, controller not ready) | `<refusal code>` (`controller_tx_unsupported`, `radio_tx_unowned`, `controller_busy`, `controller_not_ready`, ...) | refusal's own status (`403`, `409`, `503`) `<refusal code>` | `command_failed` | not reached |
+| Unexpected failure | `<reason>` (radio-control HTTP responses redact credentials/tokens; file paths are shown as-is) | `500` `command_failed` | `command_failed` | `Error: <message>`, exit 1 |
 
 Clients only display these values.
 
 The last two rows are sends that were accepted but still pending when a
 stop or a transmit abort arrived; the HTTP rows apply to
 `POST /api/v1/radio/cw/send` and to `send_cw_text` on
-`POST /api/v1/commands` (there in its `ok: false` envelope).
+`POST /api/v1/commands` (there in its `ok: false` envelope, with the raw
+reason text: the generic commands path does not redact).
 
 - CW stop (`POST /api/v1/radio/cw/stop`, WebSocket `stop_cw_text`): on a
   Yaesu CAT radio it ends every send admitted before it, including one

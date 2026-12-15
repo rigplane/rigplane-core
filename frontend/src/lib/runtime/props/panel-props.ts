@@ -97,19 +97,71 @@ export function relativeVfoIdentityUnknown(
   receiverKey: 'main' | 'sub' = 'main',
 ): boolean {
   if (!state || !caps || caps.receivers !== 1 || caps.vfoScheme !== 'ab') return false;
-  if (fieldObserved(state, `${receiverKey}.activeSlot`)) return false;
+  // MOR-5291: slots that report only a frequency name no VFO's mode or filter,
+  // so a confirmed slot letter does not make the selected readout slotted.
+  if (hasFrequencyOnlySlots(state, caps, receiverKey)) return true;
+  // MOR-5388: on a `none` provider a slot letter alone (the absolute A/B
+  // marker) names no mode or filter either; only slot readings below do.
+  if (caps.vfoReadback !== 'none' && fieldObserved(state, `${receiverKey}.activeSlot`)) return false;
   if (caps.vfoReadback === 'selected_unselected') return true;
   // `none` (a provider with no A/B readback, e.g. the Xiegu G7250/X6100/X6200
   // over CI-V) names no slot either: it takes the same evidence rule as an
   // older payload, so the selected VFO's readout is not blanked (MOR-4562).
   if (caps.vfoReadback !== undefined && caps.vfoReadback !== 'none') return false;
 
+  // Slot frequencies alone name no VFO's mode or filter, so they are not slot
+  // identity (MOR-5291): see `absoluteSlotFrequenciesObserved`.
   const hasObservedAbsoluteSlots = (['vfoA', 'vfoB'] as const).every((slotKey) =>
-    (['freqHz', 'mode', 'filterNum', 'dataMode'] as const).some((leaf) =>
+    (['mode', 'filterNum', 'dataMode'] as const).some((leaf) =>
       fieldObserved(state, `${receiverKey}.${slotKey}.${leaf}`),
     ),
   );
   return !hasObservedAbsoluteSlots;
+}
+
+/**
+ * Some slot reports a mode, filter or data mode of its own. Slot frequencies
+ * alone do not, and a width read without a slot tag belongs to no named slot
+ * (MOR-5291), so the passband must not be labelled with one.
+ */
+export function slotCarriesModeOrFilter(
+  state: ServerState | null,
+  receiverKey: 'main' | 'sub' = 'main',
+): boolean {
+  return !!state && (['vfoA', 'vfoB'] as const).some((slotKey) =>
+    (['mode', 'filterNum', 'dataMode'] as const).some((leaf) =>
+      fieldObserved(state, `${receiverKey}.${slotKey}.${leaf}`),
+    ),
+  );
+}
+
+/**
+ * A provider that publishes no relative readback (`none`) and reports slot
+ * frequencies without any slot mode or filter: the slots are frequency rows,
+ * not identity for the selected readout (MOR-5291).
+ */
+export function hasFrequencyOnlySlots(
+  state: ServerState | null,
+  caps: Capabilities | null,
+  receiverKey: 'main' | 'sub' = 'main',
+): boolean {
+  return !!caps && (caps.vfoReadback === undefined || caps.vfoReadback === 'none')
+    && absoluteSlotFrequenciesObserved(state, receiverKey)
+    && !slotCarriesModeOrFilter(state, receiverKey);
+}
+
+/**
+ * An absolute slot frequency (CI-V 0x25 00/01) is observed on this receiver.
+ * One answer is enough: each slot row shows as soon as its own slot answers
+ * (MOR-5382).
+ */
+export function absoluteSlotFrequenciesObserved(
+  state: ServerState | null,
+  receiverKey: 'main' | 'sub' = 'main',
+): boolean {
+  return !!state && (['vfoA', 'vfoB'] as const).some((slotKey) =>
+    fieldObserved(state, `${receiverKey}.${slotKey}.freqHz`),
+  );
 }
 
 /* ── VFO ─────────────────────────────────────────────────────── */
@@ -453,6 +505,15 @@ export interface FilterProps {
    *  lit (MOR-2978). */
   filterShape: number | null;
   hasFilterShape: boolean;
+  /**
+   * MOR-5172 review round: whether the radio has a REAL `set_filter_width`
+   * command of its own (the write-side `filter_width` tag). Read-only
+   * radios (G7250, X6200) carry the `filter_width_readback` tag but not
+   * this one — `FilterPanel.svelte` gates its width slider, preset
+   * sliders and reset paths on this flag while the BW readout keeps
+   * showing the observed reading. Same shape as `hasFilterShape` above.
+   */
+  hasFilterWidth: boolean;
   filterLabels: string[];
   filterWidth: number;
   /** MOR-3677: the Hz-less width display states the legacy sidebar names
@@ -550,6 +611,10 @@ export function toFilterProps(
     // buttons commanding a control the radio does not have (same class
     // as MOR-1494's IF-shift row).
     hasFilterShape: hasCap(caps, 'filter_shape'),
+    // MOR-5172 review round: the width WRITE gate — the write-side
+    // `filter_width` tag, never the read-side `filter_width_readback`
+    // tag the width READING follows.
+    hasFilterWidth: hasCap(caps, 'filter_width'),
     filterLabels: caps?.filters ?? [],
     filterWidth: rx?.filterWidth ?? Number.NaN,
     // MOR-3677: both leaves are gated on their own field availability, the

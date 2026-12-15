@@ -102,10 +102,46 @@ export function createManagedBrowserDependencies() {
       }
     });
   };
+  // MOR-5457: the retained claim is armed by the reconnect gap alone — a
+  // STALE document whose last server truth was keyed or owed. A fresh
+  // keyed document does not arm it (a key is not a reconnect): armed
+  // there, the claim outlived an ordinary release on a radio whose
+  // readback never says `off`, as a permanent false "release owed". It
+  // dies on positive RX evidence or on an explicit clear (intentional
+  // disconnect / radio change), and `projectManagedTx` consults it only
+  // on a radio whose readback can still observe that RX. It is
+  // claim-only (see `projectManagedTx`): it never carries intent into
+  // gesture routing or PTT admission.
+  let retainedClaim = false;
+  let claimSuppressed = false;
   const dependencies: ManagedTxDependencies = {
-    snapshot: () => projectManagedTx(
-      managedTransmitSnapshot(), managedTransmitIsStale(), managedTransmitRemainingMs(),
-    ),
+    snapshot: () => {
+      const document = managedTransmitSnapshot();
+      const stale = managedTransmitIsStale();
+      if (claimSuppressed) {
+        // Suppression lasts until a fresh document arrives; that
+        // document's own facts (not the cleared claim) then govern.
+        if (stale || document?.managedTransmit.status !== 'available') {
+          return projectManagedTx(null, false);
+        }
+        claimSuppressed = false;
+      }
+      if (document?.managedTransmit.status === 'available') {
+        const managed = document.managedTransmit;
+        const observedPtt = document.txObservation.observedPtt;
+        const owed = managed.releaseRequired || managed.intent.kind !== 'rx' || observedPtt === 'on';
+        const positiveRx = managed.intent.kind === 'rx' && observedPtt === 'off' && !managed.releaseRequired;
+        if (stale) {
+          if (owed) retainedClaim = true;
+        } else if (positiveRx) {
+          retainedClaim = false;
+        }
+      }
+      return projectManagedTx(
+        document, stale, managedTransmitRemainingMs(), retainedClaim,
+      );
+    },
+    clearClaim: () => { retainedClaim = false; claimSuppressed = true; },
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,

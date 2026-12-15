@@ -39,7 +39,11 @@
  * Re-capture: re-run the script above against the live stand and commit the
  * refreshed JSON pair plus an updated header comment here (capture date,
  * backend HEAD SHA). The two JSON files carry no embedded metadata of their
- * own on purpose — they must stay exactly what the API returned.
+ * own on purpose — they must stay exactly what the API returned, with ONE
+ * documented exception: MOR-5172 appended the loader-derived
+ * `filter_width_readback` tag to the capabilities list by hand (the capture
+ * predates the tag; every IC-7300 server at HEAD emits it, so producer and
+ * consumer would otherwise disagree). A re-capture simply supersedes it.
  */
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';

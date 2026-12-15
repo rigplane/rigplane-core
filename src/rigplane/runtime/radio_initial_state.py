@@ -42,6 +42,8 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
     from rigplane.core.acquisition_scheduler import resolve_available_when
     from rigplane.core.state_pipeline_contracts import FieldPath
 
+    from rigplane.core.radio_transport import control_transport_of
+
     from ._state_queries import (
         acquisition_query_resolver_for_profile,
         availability_source_queries,
@@ -52,9 +54,10 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
     try:
         # MOR-4995: the one query whose send the startup gate counts as
         # its +1 — the main-frequency read the profile declares.
-        main_freq_query = acquisition_query_resolver_for_profile(radio._profile)(
-            FieldPath.active("main", "freq_mode", "freq_hz")
-        )
+        transport = control_transport_of(radio)
+        main_freq_query = acquisition_query_resolver_for_profile(
+            radio._profile, transport=transport
+        )(FieldPath.active("main", "freq_mode", "freq_hz"))
         is_serial = not radio._profile.has_lan
         gap = (
             radio._INITIAL_STATE_GAP_SERIAL
@@ -71,7 +74,9 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
         # filters on that, not on the stale snapshot. A source that does not
         # answer is read once more, then keeps its stored value (MOR-3924).
         answered = await _refresh_sources(
-            radio, availability_source_queries(radio._profile), gap=gap
+            radio,
+            availability_source_queries(radio._profile, transport=transport),
+            gap=gap,
         )
         if main_freq_query is not None and main_freq_query in answered:
             # An answered availability source was really sent (awaited).
@@ -79,7 +84,9 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
         snapshot = store.snapshot()
         queries = [
             query
-            for query in build_state_queries(radio._profile, snapshot=snapshot)
+            for query in build_state_queries(
+                radio._profile, snapshot=snapshot, transport=transport
+            )
             if query not in answered
         ]
         if not queries:
@@ -109,7 +116,9 @@ async def fetch_initial_state(radio: IcomRadio) -> None:
             if resolved != availability:
                 availability = resolved
                 eligible = frozenset(
-                    build_state_queries(radio._profile, snapshot=snapshot)
+                    build_state_queries(
+                        radio._profile, snapshot=snapshot, transport=transport
+                    )
                 )
             if query not in eligible:
                 withheld += 1

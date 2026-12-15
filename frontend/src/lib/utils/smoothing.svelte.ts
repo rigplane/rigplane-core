@@ -1,15 +1,108 @@
+import { browserRenderTiming } from '../canvas/scope-render-scheduler';
+
+// MOR-2551 P2a: ONE shared reactive state object for the life of the module.
+// Recreating it on every re-subscribe stranded surviving reactive readers of
+// prefersReducedMotion() on the discarded object. The unsubscribe/subscribe
+// cycle below only adds/removes the native media-query listener; the cached
+// query and this state survive it, so getter consumers (which own no
+// teardown handle) and late subscribers always observe the same object.
+const motionState = $state({ reduced: false });
+let motionQuery: MediaQueryList | null = null;
+let queryFactory: typeof window.matchMedia | null = null;
+let detachMotionQuery: (() => void) | null = null;
+let motionListening = false;
+// MOR-2551 P2c: plain bookkeeping, not $state. `motionState.reduced` mirrors
+// the live query only as far as the change event has been observed: a detach
+// or a brand-new query leaves it out of sync, because the OS preference may
+// change while nobody listens. While it is out of sync prefersReducedMotion()
+// answers from the live query.
+let motionSynced = false;
+// The live value last handed out while out of sync. A reactive reader that saw
+// it holds no matching $state, so the next change event commits it first.
+let unsyncedMotion = false;
+const motionSubscribers = new Set<(reduced: boolean) => void>();
+
+function attachMotionListener(query: MediaQueryList): void {
+  const handler = () => {
+    const reduced = query.matches;
+    if (!motionSynced && motionState.reduced !== unsyncedMotion) {
+      // Readers that re-attached while out of sync saw `unsyncedMotion`
+      // without a write (the read path never writes). Commit it now so the
+      // update below re-runs them even when the preference has just returned
+      // to the stale shared value.
+      motionState.reduced = unsyncedMotion;
+    }
+    // The one runtime write of the shared value: only from the change event.
+    motionState.reduced = reduced;
+    motionSynced = true;
+    // MOR-2551 P2b: re-check membership per callback — a subscriber removed
+    // by an earlier callback in this same dispatch must not run (its
+    // snapshotted entry is stale and could resurrect disposed animation).
+    for (const callback of [...motionSubscribers]) {
+      if (motionSubscribers.has(callback)) callback(reduced);
+    }
+  };
+  if (typeof query.addEventListener === 'function') {
+    query.addEventListener('change', handler);
+    detachMotionQuery = () => query.removeEventListener('change', handler);
+  } else if (typeof query.addListener === 'function') {
+    query.addListener(handler);
+    detachMotionQuery = () => query.removeListener?.(handler);
+  } else {
+    detachMotionQuery = null;
+  }
+  motionListening = true;
+}
+
 /**
- * MOR-1233: live (uncached) prefers-reduced-motion check. Shared by the
- * ballistics loop below and by rAF-driven peak-hold consumers (e.g.
- * LinearSMeter) so both respect the same signal without duplicating the
- * matchMedia guard.
+ * Owns the cached query and the native listener. Plain module state only: it
+ * never writes `motionState`, so a template or `$derived` may reach it through
+ * `prefersReducedMotion()`. (MOR-2551 P2c: the resync write that used to live
+ * here was a `state_unsafe_mutation` from any reactive read — in the app too,
+ * e.g. LinearSMeter's template through `afterglowFraction`, not only in tests.)
  */
+function ensureMotionQuery(): MediaQueryList | null {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return null;
+  if (motionQuery && queryFactory === window.matchMedia) {
+    if (!motionListening) {
+      // Re-attaching after a detached spell: listen again. A change that
+      // landed while detached is seen by the next read (the shared value is
+      // out of sync, so it answers from the live query) — no `.matches`
+      // polling while the listener is attached and the value is in sync.
+      attachMotionListener(motionQuery);
+    }
+    return motionQuery;
+  }
+  detachMotionQuery?.();
+  detachMotionQuery = null;
+  motionListening = false;
+  motionSynced = false;
+  queryFactory = window.matchMedia;
+  const query = window.matchMedia('(prefers-reduced-motion: reduce)');
+  motionQuery = query;
+  attachMotionListener(query);
+  return query;
+}
+
+/**
+ * Initialises the shared value from the live query. A `$state` write, so only
+ * the subscription path calls it (from `start()`, never from a reactive read).
+ */
+function syncMotionState(query: MediaQueryList): void {
+  motionState.reduced = query.matches;
+  motionSynced = true;
+}
+
 export function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
+  const query = ensureMotionQuery();
+  if (query === null) return false;
+  const reduced = motionState.reduced;
+  if (motionSynced) return reduced;
+  // Out of sync (a fresh query, or re-attached after a detached spell). This
+  // may be a template or $derived, so the shared value is never written here:
+  // answer from the live query and let the next change event commit it.
+  unsyncedMotion = query.matches;
+  return unsyncedMotion;
 }
 
 /**
@@ -23,17 +116,24 @@ export function onReducedMotionChange(callback: (reduced: boolean) => void): () 
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return () => {};
   }
-  const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const handler = () => callback(mql.matches);
-  if (typeof mql.addEventListener === 'function') {
-    mql.addEventListener('change', handler);
-    return () => mql.removeEventListener('change', handler);
-  }
-  if (typeof mql.addListener === 'function') {
-    mql.addListener(handler);
-    return () => mql.removeListener?.(handler);
-  }
-  return () => {};
+  const query = ensureMotionQuery();
+  if (query === null) return () => {};
+  if (!motionSynced) syncMotionState(query);
+  const subscriber = (reduced: boolean) => callback(reduced);
+  motionSubscribers.add(subscriber);
+  return () => {
+    motionSubscribers.delete(subscriber);
+    if (motionSubscribers.size !== 0) return;
+    // MOR-2551 P2a: only the native listener is removed here. The cached
+    // query and the shared $state survive so surviving reactive readers and
+    // getter consumers keep observing the same object; re-subscribing only
+    // re-attaches the listener (see ensureMotionQuery).
+    detachMotionQuery?.();
+    detachMotionQuery = null;
+    motionListening = false;
+    // The preference may change from here until the next read or subscriber.
+    motionSynced = false;
+  };
 }
 
 /**
@@ -90,17 +190,17 @@ export function createSmoother(attack = 0.12, release = 0.32, initialValue = 0) 
       return;
     }
 
-    frameId = requestAnimationFrame(tick);
+    frameId = browserRenderTiming.requestFrame(tick);
   }
 
   function loop() {
     lastTime = performance.now();
-    frameId = requestAnimationFrame(tick);
+    frameId = browserRenderTiming.requestFrame(tick);
   }
 
   function start() {
     if (frameId) {
-      cancelAnimationFrame(frameId);
+      browserRenderTiming.cancelFrame(frameId);
       frameId = 0;
     }
     started = true;
@@ -115,11 +215,15 @@ export function createSmoother(attack = 0.12, release = 0.32, initialValue = 0) 
     unsubscribe = onReducedMotionChange((reduced) => {
       if (reduced) {
         if (frameId) {
-          cancelAnimationFrame(frameId);
+          browserRenderTiming.cancelFrame(frameId);
           frameId = 0;
         }
         current = target;
-      } else if (!frameId) {
+      } else if (started && !frameId) {
+        // MOR-2551 P2b: never restart the loop after stop(). A stale
+        // dispatch entry removed mid-dispatch is already skipped by the
+        // membership check, but started === false means this callback is
+        // teardown-orphaned — looping here would resurrect disposed work.
         loop();
       }
     });
@@ -128,7 +232,7 @@ export function createSmoother(attack = 0.12, release = 0.32, initialValue = 0) 
   function stop() {
     started = false;
     if (frameId) {
-      cancelAnimationFrame(frameId);
+      browserRenderTiming.cancelFrame(frameId);
       frameId = 0;
     }
     unsubscribe?.();

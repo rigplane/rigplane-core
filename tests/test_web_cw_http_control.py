@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from rigplane.capabilities import CAP_CW
+from rigplane.runtime.controller_authority import ControllerError
 from rigplane.web.server import WebConfig, WebServer
 
 
@@ -117,3 +119,195 @@ async def test_http_cw_send_respects_read_only_mode() -> None:
     assert writer.response_status == 403
     assert writer.response_body["error"] == "read_only"
     radio.send_cw_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        ("controller_tx_unsupported", 403),
+        ("radio_tx_unowned", 409),
+        ("controller_not_ready", 503),
+    ],
+)
+async def test_http_cw_send_surfaces_controller_error_status_and_code(
+    code: str, status: int
+) -> None:
+    radio = _cw_radio()
+    radio.send_cw_text = AsyncMock(side_effect=ControllerError(code, status))
+    srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    payload = json.dumps({"text": "CQ"}).encode()
+    writer = _FakeWriter()
+
+    await srv._handle_http(  # noqa: SLF001
+        writer,  # type: ignore[arg-type]
+        "POST",
+        "/api/v1/radio/cw/send",
+        headers={"content-length": str(len(payload))},
+        reader=_reader_for(payload),
+    )
+
+    assert writer.response_status == status
+    assert writer.response_body == {"error": code, "message": code}
+
+
+@pytest.mark.asyncio
+async def test_http_cw_send_remote_controller_session_returns_controller_tx_unsupported() -> (
+    None
+):
+    radio = _cw_radio()
+    srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    radio._controller_authority = srv._controller  # noqa: SLF001
+    srv._controller._is_ready = lambda: True  # type: ignore[method-assign]  # noqa: SLF001
+    await srv._controller.set_mode("remote")  # noqa: SLF001
+    lease = srv._controller.acquire("pro")  # noqa: SLF001
+    primary = srv._controller.attach(str(lease["controller_key"]), "primary", "native")  # noqa: SLF001
+    srv._controller.register_control(primary)  # noqa: SLF001
+    payload = json.dumps({"text": "CQ"}).encode()
+    writer = _FakeWriter()
+
+    with srv._controller.bind(primary):  # noqa: SLF001
+        await srv._handle_radio_control(  # noqa: SLF001
+            "/api/v1/radio/cw/send",
+            writer,  # type: ignore[arg-type]
+            headers={"content-length": str(len(payload))},
+            reader=_reader_for(payload),
+        )
+
+    assert writer.response_status == 403
+    assert writer.response_body == {
+        "error": "controller_tx_unsupported",
+        "message": "controller_tx_unsupported",
+    }
+    radio.send_cw_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_http_cw_send_unexpected_failure_returns_typed_500_and_logs_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    radio = _cw_radio()
+    radio.send_cw_text = AsyncMock(
+        side_effect=OSError("cannot open /tmp/cw.data: password=hunter2")
+    )
+    srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    payload = json.dumps({"text": "CQ"}).encode()
+    writer = _FakeWriter()
+
+    with caplog.at_level(logging.ERROR):
+        await srv._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/radio/cw/send",
+            headers={"content-length": str(len(payload))},
+            reader=_reader_for(payload),
+        )
+
+    assert writer.response_status == 500
+    body = writer.response_body
+    assert body["error"] == "command_failed"
+    # A file path shown to the user's own clients is not a leak.
+    assert "/tmp/cw.data" in body["message"]
+    assert "hunter2" not in body["message"]
+    assert "password=<REDACTED>" in body["message"]
+    assert any(
+        rec.levelno == logging.ERROR and rec.exc_info is not None
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_http_cw_send_unexpected_runtime_error_returns_typed_500_and_logs_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    radio = _cw_radio()
+    radio.send_cw_text = AsyncMock(side_effect=RuntimeError("boom at /tmp/cw.lock"))
+    srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    payload = json.dumps({"text": "CQ"}).encode()
+    writer = _FakeWriter()
+
+    with caplog.at_level(logging.ERROR):
+        await srv._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/radio/cw/send",
+            headers={"content-length": str(len(payload))},
+            reader=_reader_for(payload),
+        )
+
+    assert writer.response_status == 500
+    body = writer.response_body
+    assert body["error"] == "command_failed"
+    assert body["message"] == "boom at /tmp/cw.lock"
+    assert any(
+        rec.levelno == logging.ERROR and rec.exc_info is not None
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_http_cw_stop_surfaces_controller_error_and_typed_500(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    radio = _cw_radio()
+    radio.stop_cw_text = AsyncMock(
+        side_effect=ControllerError("controller_not_ready", 503)
+    )
+    srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = _FakeWriter()
+
+    await srv._handle_http(  # noqa: SLF001
+        writer,  # type: ignore[arg-type]
+        "POST",
+        "/api/v1/radio/cw/stop",
+        headers={"content-length": "0"},
+        reader=_reader_for(b""),
+    )
+
+    assert writer.response_status == 503
+    assert writer.response_body == {
+        "error": "controller_not_ready",
+        "message": "controller_not_ready",
+    }
+
+    radio.stop_cw_text = AsyncMock(side_effect=OSError())
+    writer2 = _FakeWriter()
+    with caplog.at_level(logging.ERROR):
+        await srv._handle_http(  # noqa: SLF001
+            writer2,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/radio/cw/stop",
+            headers={"content-length": "0"},
+            reader=_reader_for(b""),
+        )
+
+    assert writer2.response_status == 500
+    assert writer2.response_body == {"error": "command_failed", "message": "OSError"}
+    assert any(
+        rec.levelno == logging.ERROR and rec.exc_info is not None
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_http_commands_cw_send_surfaces_controller_error() -> None:
+    radio = _cw_radio()
+    radio.send_cw_text = AsyncMock(side_effect=ControllerError("radio_tx_unowned", 409))
+    srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    payload = json.dumps({"name": "send_cw_text", "params": {"text": "CQ"}}).encode()
+    writer = _FakeWriter()
+
+    await srv._handle_http(  # noqa: SLF001
+        writer,  # type: ignore[arg-type]
+        "POST",
+        "/api/v1/commands",
+        headers={"content-length": str(len(payload))},
+        reader=_reader_for(payload),
+    )
+
+    assert writer.response_status == 409
+    assert writer.response_body == {
+        "ok": False,
+        "error": "radio_tx_unowned",
+        "message": "radio_tx_unowned",
+    }

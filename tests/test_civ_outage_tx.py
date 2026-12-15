@@ -321,11 +321,13 @@ async def test_yaesu_ptt_on_while_disconnected_fails_fast_and_keys_nothing_after
 
             # Positive control: the reconnected link keys, so the
             # assertions above observe a live wire, not a dead one.
+            # A CAT write returns once sent; the fake applies it when it
+            # reads it (MOR-5594).
             await radio.set_ptt(True)
-            assert fake.ptt is True
+            assert await await_until(lambda: fake.ptt is True, timeout=5.0)
             assert "TX1;" in fake.commands
             await radio.set_ptt(False)
-            assert fake.ptt is False
+            assert await await_until(lambda: fake.ptt is False, timeout=5.0)
         finally:
             await radio.disconnect()
     finally:

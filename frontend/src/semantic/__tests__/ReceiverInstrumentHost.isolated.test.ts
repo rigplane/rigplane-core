@@ -669,7 +669,7 @@ describe('ReceiverInstrumentHost', () => {
 describe('receiver facts handles (MOR-2852)', () => {
   function factsPublication(): Publication {
     const pub = publication();
-    (pub.caps as Capabilities).capabilities = ['dual_rx', 'filter_width', 'agc', 'nb', 'nr'];
+    (pub.caps as Capabilities).capabilities = ['dual_rx', 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr'];
     (pub.caps as Capabilities).agcModes = [0, 1, 2];
     (pub.caps as Capabilities).agcLabels = { 0: 'OFF', 1: 'FAST', 2: 'SLOW' };
     const s = pub.state as ServerState;

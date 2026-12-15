@@ -25,6 +25,7 @@ import aiohttp
 
 from rigplane.audio import AudioPacket
 from rigplane.audio.session import RxSubscription
+from rigplane.testing.timing import await_until
 from scripts.soak import soak_driver
 
 
@@ -81,8 +82,11 @@ async def test_rx_frames_resume_after_owner_reconnect() -> None:
             "RX frames never resumed on the held subscription after the "
             "owner disconnect + connect (MOR-3415)"
         )
-        assert sim.audio_rx_frames_sent > sent_before, (
-            "simulator stopped sending RX audio after the owner reconnect"
+        # Playout can deliver buffered media between simulator sends.
+        await await_until(
+            lambda: sim.audio_rx_frames_sent > sent_before,
+            timeout=20.0,
+            description="the simulator to send more RX audio after the owner reconnect",
         )
 
         await sub.release()

@@ -12,7 +12,7 @@ import sys
 import textwrap
 from unittest import mock
 
-import pytest
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
 
 def test_radio_command_output_survives_piped_stdout() -> None:
@@ -29,7 +29,10 @@ def test_radio_command_output_survives_piped_stdout() -> None:
 
         import rigplane.cli
 
-        async def _fake_run(args):
+        factory = object()
+
+        async def _fake_run(args, *, listening_pipeline_factory=None):
+            assert listening_pipeline_factory is factory
             print("MOR3010_MARKER status-ok")
             return 0
 
@@ -40,7 +43,7 @@ def test_radio_command_output_survives_piped_stdout() -> None:
             "--serial-port", "/dev/null",
             "status",
         ]
-        rigplane.cli.main()
+        rigplane.cli.main(listening_pipeline_factory=factory)
         """
     )
 
@@ -63,8 +66,8 @@ def test_radio_command_output_survives_piped_stdout() -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_backstop_forced_exit_skips_stdio_flush() -> None:
+@virtual_clock
+async def test_backstop_forced_exit_skips_stdio_flush(clock: VirtualClock) -> None:
     """The backstop's forced exit must not flush stdio (MOR-3010 review).
 
     ``_ShutdownBackstop._enforce`` runs on the event-loop thread, where an
@@ -91,7 +94,15 @@ async def test_backstop_forced_exit_skips_stdio_flush() -> None:
             mock.patch.object(cli, "_flush_stdio_before_forced_exit") as flush_mock,
             mock.patch.object(cli.os, "_exit") as exit_mock,
         ):
-            await asyncio.wait_for(backstop._enforce(), timeout=30)  # noqa: SLF001
+            enforce = asyncio.create_task(backstop._enforce())  # noqa: SLF001
+            # The bound (0 s) plus the forced-exit grace (3 s), with margin.
+            await clock.elapse(4.0)
+            await await_until(
+                lambda: exit_mock.called,
+                timeout=5.0,
+                description="the backstop forced exit",
+            )
+            await enforce
     finally:
         stop.set()
         shutdown.cancel()

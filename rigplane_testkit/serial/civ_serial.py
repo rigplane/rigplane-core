@@ -294,6 +294,28 @@ class CivSerialFake:
             and command_map.has("get_main_sub_band")
         )
         self._accepts_selected_mode = profile.set_mode_via_selected
+        # MOR-5463: the unselected VFO and the A/B selection, for a profile
+        # that declares the 0x25/0x26 selector-01 pair and the 07 select
+        # (LIVE G7250 USB 2026-12-07: 25 01 answers the unselected VFO,
+        # 26 01 its mode/DATA/filter, and 07 00/01 selects VFO A/B, after
+        # which 25 00 answers the newly selected VFO). A request the
+        # recorded table answers keeps the recorded answer.
+        ab = profile.vfo_scheme == "ab" and command_map is not None
+        self._answers_unselected_vfo = ab and all(
+            command_map.has(name) and profile.supports_command(name)
+            for name in ("get_unselected_freq", "get_unselected_mode")
+        )
+        self._writes_relative_vfo_freq = self._answers_unselected_vfo and all(
+            command_map.has(name) and profile.supports_command(name)
+            for name in ("set_selected_freq", "set_unselected_freq")
+        )
+        self._writes_unselected_mode = self._answers_unselected_vfo and (
+            command_map.has("set_unselected_mode")
+            and profile.supports_command("set_unselected_mode")
+        )
+        self._selects_vfo_slot = self._answers_unselected_vfo and (
+            command_map.has("set_vfo") and profile.supports_command("set_vfo")
+        )
         self._data_mode_count = profile.data_mode_count
         self._can_read_data_mode = profile.supports_command("get_data_mode")
         self._can_write_data_mode = profile.supports_command("set_data_mode")
@@ -325,6 +347,13 @@ class CivSerialFake:
         self._mode = mode
         self._data_mode = 0
         self._filter_width = filter_width
+        # The unselected VFO starts as a copy of the selected one; VFO A is
+        # selected.
+        self._unselected_frequency_hz = frequency_hz
+        self._unselected_mode = mode
+        self._unselected_data_mode = 0
+        self._unselected_filter_width = filter_width
+        self._selected_slot = 0
         self._ptt = False
         self._s_meter = s_meter
 
@@ -951,7 +980,86 @@ class CivSerialFake:
             recorded = self._recorded_answers.lookup(frame)
             if recorded is not None:
                 return recorded.reply  # None: the recording shows silence
+        if parsed.receiver is None:
+            relative = self._relative_vfo_answer(parsed)
+            if relative is not None:
+                return relative
         return self._nak()
+
+    def _swap_selected_unselected(self) -> None:
+        self._frequency_hz, self._unselected_frequency_hz = (
+            self._unselected_frequency_hz,
+            self._frequency_hz,
+        )
+        self._mode, self._unselected_mode = self._unselected_mode, self._mode
+        self._data_mode, self._unselected_data_mode = (
+            self._unselected_data_mode,
+            self._data_mode,
+        )
+        self._filter_width, self._unselected_filter_width = (
+            self._unselected_filter_width,
+            self._filter_width,
+        )
+
+    def _relative_vfo_answer(self, parsed: CivFrame) -> bytes | None:
+        """``25 01`` / ``26 01`` reads, ``25 0x`` writes and ``07 00/01``.
+
+        ``None``: not one of these requests (the caller NAKs it).
+        """
+        if not self._answers_unselected_vfo or parsed.sub is not None:
+            return None
+        cmd, data = parsed.command, bytes(parsed.data)
+        if cmd == _CMD_SEL_FREQ_GET and data == b"\x01":
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SEL_FREQ_GET,
+                data=b"\x01" + bcd_encode(self._unselected_frequency_hz),
+            )
+        if cmd == _CMD_SEL_MODE and data == b"\x01":
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SEL_MODE,
+                data=bytes(
+                    [
+                        0x01,
+                        self._unselected_mode,
+                        self._unselected_data_mode,
+                        self._unselected_filter_width,
+                    ]
+                ),
+            )
+        if (
+            cmd == _CMD_SEL_FREQ_GET
+            and self._writes_relative_vfo_freq
+            and len(data) == 6
+            and data[0] in (0x00, 0x01)
+        ):
+            if data[0] == 0x00:
+                self._frequency_hz = bcd_decode(data[1:])
+            else:
+                self._unselected_frequency_hz = bcd_decode(data[1:])
+            return self._ack()
+        if (
+            cmd == _CMD_SEL_MODE
+            and self._writes_unselected_mode
+            and len(data) == 4
+            and data[0] == 0x01
+        ):
+            _, mode, data_mode, filt = data
+            if data_mode <= self._data_mode_count and filt in (1, 2, 3):
+                self._unselected_mode = mode
+                self._unselected_data_mode = data_mode
+                self._unselected_filter_width = filt
+                return self._ack()
+            return None
+        if cmd == _CMD_VFO and self._selects_vfo_slot and data in (b"\x00", b"\x01"):
+            if data[0] != self._selected_slot:
+                self._selected_slot = data[0]
+                self._swap_selected_unselected()
+            return self._ack()
+        return None
 
     def _memory_select(self, data: bytes) -> bytes:
         """``08``: the Memory mode, a channel or (``08 A0``) a group."""

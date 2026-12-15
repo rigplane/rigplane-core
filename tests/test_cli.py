@@ -41,7 +41,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxState,
     ReleasePlan,
 )
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 class TestParseFrequency:
@@ -2171,14 +2171,7 @@ class TestListAudioDevices:
 
 class TestCheckPortsAvailable:
     def test_free_port_does_not_raise(self):
-        import socket
-
-        # Find a free port dynamically.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("", 0))
-            port = s.getsockname()[1]
-        # Port is free now — should not raise.
-        check_ports_available([("", port)])
+        check_ports_available([("", 0)])
 
     def test_occupied_port_raises_runtime_error(self):
         import socket
@@ -2289,11 +2282,7 @@ class TestCheckPortsAvailable:
 
         from rigplane.cli import _run
 
-        # A free web port (released before use — same pattern as the
-        # existing web-port preflight test above).
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_probe:
-            free_probe.bind(("", 0))
-            free_web_port = free_probe.getsockname()[1]
+        free_web_port = 0
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2893,13 +2882,14 @@ class TestProductionManagedTxComposition:
             ["--host", "1.2.3.4", "--model", "IC-7610", "web", "--no-rigctld"]
         )
         radio = self._Radio()
+        listening_factory = MagicMock()
         with (
             patch("rigplane.cli.create_radio", return_value=radio),
             patch("rigplane.cli.check_ports_available"),
             patch("rigplane.cli._cmd_web", new_callable=AsyncMock) as command,
         ):
             command.return_value = 0
-            result = await _run(args)
+            result = await _run(args, listening_pipeline_factory=listening_factory)
 
         assert result == 0
         assert radio.entered
@@ -2908,7 +2898,11 @@ class TestProductionManagedTxComposition:
         backstop = command.await_args.kwargs["shutdown_backstop"]
         assert isinstance(backstop, _ShutdownBackstop)
         command.assert_awaited_once_with(
-            radio, args, managed_tx_composition=composition, shutdown_backstop=backstop
+            radio,
+            args,
+            managed_tx_composition=composition,
+            shutdown_backstop=backstop,
+            listening_pipeline_factory=listening_factory,
         )
 
     @pytest.mark.asyncio
@@ -3179,7 +3173,10 @@ class TestStartupBusyHoldOrdering:
         )
 
     @pytest.mark.asyncio
-    async def test_normal_first_connect_is_awaited_before_cmd_web(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_normal_first_connect_is_awaited_before_cmd_web(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         """Without a busy hold the first connect still completes first."""
 
         import asyncio
@@ -3194,7 +3191,7 @@ class TestStartupBusyHoldOrdering:
         with p1, p2, p3, p4:
             run_task = asyncio.ensure_future(_run(args))
             await await_until(lambda: radio.enter_calls == 1, timeout=2.0)
-            await asyncio.sleep(0.2)
+            await virtual_clock.elapse(0.2)
             assert _BusyHoldWebServer.instances == []
             radio._grant.set()
             await await_until(
@@ -3206,13 +3203,68 @@ class TestStartupBusyHoldOrdering:
             )
             server = _BusyHoldWebServer.instances[-1]
             server._serve_done.set()
-            result = await asyncio.wait_for(run_task, timeout=10.0)
+            result = await run_task
 
         assert result == 0
         assert radio.events == ["enter-start", "enter-done", "radio-exit"]
         assert server.events[0] == "serve-start"
         assert server.finish_calls == 0
         composition.transport_ready.assert_awaited_once_with(radio)
+        assert len(radio.exits) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command", ["web", "station"])
+    @pytest.mark.parametrize("busy", [False, True], ids=["immediate", "busy-hold"])
+    async def test_listening_pipeline_factory_reaches_cmd_web(
+        self, command: str, busy: bool
+    ) -> None:
+        """The injected provider survives BOTH start-up orderings.
+
+        CoreRadio exposes ``startup_busy_hold_event`` even when the first
+        connect completes immediately, so ``_run`` always routes through
+        ``_run_web_station_with_busy_hold``; the factory must reach
+        ``_cmd_web`` on the immediate branch and on the busy-hold branch
+        alike, for ``web`` and ``station``.
+        """
+
+        import asyncio
+
+        from rigplane.cli import _run
+
+        radio = _BusyHoldRadio()
+        composition = _busy_hold_composition()
+        argv = ["--host", "1.2.3.4", "--model", "IC-7610", command]
+        if command == "web":
+            argv.append("--no-rigctld")
+        args = _build_parser().parse_args(argv)
+        factory = MagicMock(name="listening_pipeline_factory")
+        p1, p2, p3, p4 = self._patches(radio, composition)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch("rigplane.cli._cmd_web", new_callable=AsyncMock) as cmd_web,
+        ):
+            cmd_web.return_value = 0
+            if busy:
+                radio.startup_busy_hold_event.set()
+            else:
+                radio._grant.set()
+            result = await asyncio.wait_for(
+                _run(args, listening_pipeline_factory=factory), timeout=10.0
+            )
+
+        assert result == 0
+        cmd_web.assert_awaited_once()
+        kwargs = cmd_web.await_args.kwargs
+        assert kwargs["listening_pipeline_factory"] is factory
+        if busy:
+            assert isinstance(kwargs["startup_enter"], asyncio.Task)
+            assert radio.enter_cancelled is True
+        else:
+            assert "startup_enter" not in kwargs
+            composition.transport_ready.assert_awaited_once_with(radio)
         assert len(radio.exits) == 1
 
     @pytest.mark.asyncio
@@ -3269,16 +3321,22 @@ class TestStartupBusyHoldOrdering:
 
         from rigplane.cli import _run
         from rigplane.core.exceptions import ConnectionError as RigplaneConnectionError
+        from rigplane.rigctld.server import RigctldServer
         from rigplane.runtime._control_phase import _session_reject_hint
 
         radio = _BusyHoldRadio()
         composition = _busy_hold_composition()
         _BusyHoldWebServer.instances.clear()
-        import socket
+        rigctld_port = 0
+        bound_rigctld_port = 0
+        start_rigctld = RigctldServer.start
 
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            rigctld_port = probe.getsockname()[1]
+        async def start_and_record_port(candidate: RigctldServer) -> None:
+            nonlocal bound_rigctld_port
+            await start_rigctld(candidate)
+            assert candidate._server is not None
+            bound_rigctld_port = candidate._server.sockets[0].getsockname()[1]
+
         args = _build_parser().parse_args(
             [
                 "--host",
@@ -3288,13 +3346,19 @@ class TestStartupBusyHoldOrdering:
                 "web",
                 "--managed",
                 "--port",
-                "8080",
+                "0",
                 "--rigctld-port",
                 str(rigctld_port),
             ]
         )
         p1, p2, p3, p4 = self._patches(radio, composition)
-        with p1, p2, p3, p4:
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch.object(RigctldServer, "start", start_and_record_port),
+        ):
             radio.startup_busy_hold_event.set()
             radio.fail_with = RigplaneConnectionError(
                 "radio busy: another client holds the session. "
@@ -3330,9 +3394,12 @@ class TestStartupBusyHoldOrdering:
         composition.transport_ready.assert_not_awaited()
         assert len(radio.exits) == 1
         assert rigctld_addr == f"127.0.0.1:{rigctld_port}"
+        # Runtime metadata keeps the configured port (0); probe the socket's
+        # actual port so this still detects a listener leaked by shutdown.
+        assert bound_rigctld_port > 0
         with pytest.raises(ConnectionRefusedError):
             await asyncio.wait_for(
-                asyncio.open_connection("127.0.0.1", rigctld_port), timeout=5.0
+                asyncio.open_connection("127.0.0.1", bound_rigctld_port), timeout=5.0
             )
 
     @pytest.mark.asyncio
@@ -3607,7 +3674,10 @@ class TestDisconnectDuringStartupBusyHold:
         )
 
     @pytest.mark.asyncio
-    async def test_disconnect_during_busy_hold_keeps_serving(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_disconnect_during_busy_hold_keeps_serving(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         """The cancelled background enter ends serving only at shutdown."""
 
         import asyncio
@@ -3651,7 +3721,7 @@ class TestDisconnectDuringStartupBusyHold:
 
             # Still serving after a bounded wait: no Error, no exit, the
             # listener task still held.
-            await asyncio.sleep(1.0)
+            await virtual_clock.elapse(1.0)
             assert not run_task.done()
             assert "serve-cancelled" not in server.events
             assert "serve-returned" not in server.events
@@ -3659,14 +3729,17 @@ class TestDisconnectDuringStartupBusyHold:
 
             # Intentional shutdown ends cleanly: rc 0, radio exit once.
             run_task.cancel()
-            result = await asyncio.wait_for(run_task, timeout=10.0)
+            result = await run_task
 
         assert result == 0
         assert len(radio.exits) == 1
         composition.transport_ready.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_disconnect_after_normal_start_keeps_serving(self) -> None:
+    @pytest.mark.timeout(30)
+    async def test_disconnect_after_normal_start_keeps_serving(
+        self, virtual_clock: VirtualClock
+    ) -> None:
         """Control: the same disconnect after a normal start keeps serving."""
 
         import asyncio
@@ -3699,13 +3772,13 @@ class TestDisconnectDuringStartupBusyHold:
 
             await radio.disconnect()
 
-            await asyncio.sleep(1.0)
+            await virtual_clock.elapse(1.0)
             assert not run_task.done()
             assert "serve-cancelled" not in server.events
             assert "serve-returned" not in server.events
 
             run_task.cancel()
-            result = await asyncio.wait_for(run_task, timeout=10.0)
+            result = await run_task
 
         assert result == 0
         assert len(radio.exits) == 1
@@ -3747,8 +3820,12 @@ class TestFirstSignalShutdownBound:
         return composition
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_a_release_slower_than_the_bound_unkeys_before_the_bound_acts(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        virtual_clock: VirtualClock,
     ) -> None:
         import asyncio
 
@@ -3773,16 +3850,19 @@ class TestFirstSignalShutdownBound:
         backstop = _ShutdownBackstop(shutdown, bound_s=0.1)
         session = _ManagedTxRadioSession(radio, composition, backstop)
         backstop.arm()
-        await asyncio.wait({shutdown}, timeout=2.0)
-        await asyncio.wait({session._shutdown_task}, timeout=2.0)  # noqa: SLF001
+        await virtual_clock.elapse(1.0)
+        await shutdown
+        assert session._shutdown_task is not None
+        await session._shutdown_task  # noqa: SLF001
         backstop.disarm()
 
         assert events == ["unkey", "radio exit"]
         assert self._errors(caplog) == []
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_the_forced_exit_waits_for_a_release_started_after_the_cancel(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
         import asyncio
 
@@ -3809,15 +3889,18 @@ class TestFirstSignalShutdownBound:
         shutdown = asyncio.create_task(shutdown_sequence())
         backstop = _ShutdownBackstop(shutdown, bound_s=0.1)
         backstop.arm()
-        await asyncio.wait_for(backstop._clock, 2.0)  # noqa: SLF001
+        await virtual_clock.elapse(1.0)
+        assert backstop._clock is not None
+        await backstop._clock  # noqa: SLF001
         hang.set()
         await asyncio.gather(shutdown, return_exceptions=True)
 
         assert events == ["unkey", "exit 130"]
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_the_forced_exit_waits_for_a_web_ptt_drain_started_after_the_cancel(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
         """The web stop outlasts the bound, then resumes into its PTT drain,
         which reaches the backstop through serve_forever's on_tx_release."""
@@ -3870,16 +3953,18 @@ class TestFirstSignalShutdownBound:
         ):
             shutdown = asyncio.create_task(shutdown_sequence())
             backstop = _ShutdownBackstop(shutdown, bound_s=0.1)
-            while not handlers:
-                await asyncio.sleep(0)
+            await await_until(
+                lambda: handlers,
+                timeout=5.0,
+                description="the shutdown signal handler",
+            )
             srv._discovery = _StuckDiscovery()
             srv._radio_poller = _Poller()
             handlers[0]()  # the first SIGTERM
-            await asyncio.wait_for(backstop._clock, 2.0)  # noqa: SLF001
-            for _ in range(100):  # the drain outlives a wrong exit; let it end
-                if "unkey" in events:
-                    break
-                await asyncio.sleep(0.01)
+            await virtual_clock.elapse(2.0)
+            assert backstop._clock is not None
+            await backstop._clock  # noqa: SLF001
+            assert "unkey" in events
             hang.set()
             await asyncio.gather(shutdown, return_exceptions=True)
 
@@ -3995,8 +4080,12 @@ class TestFirstSignalShutdownBound:
         assert cli._first_signal_shutdown_bound_s() == sum(steps) + margin
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     async def test_a_managed_tx_shutdown_that_never_finishes_is_left_after_its_bound(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        virtual_clock: VirtualClock,
     ) -> None:
         import asyncio
 
@@ -4021,9 +4110,11 @@ class TestFirstSignalShutdownBound:
             ),
             never_finishes,
         )
-        await asyncio.wait_for(cli._shutdown_managed_tx_composition(composition), 1.0)
+        work = asyncio.ensure_future(cli._shutdown_managed_tx_composition(composition))
+        await virtual_clock.elapse(1.0)
+        await work
         release.set()
-        await asyncio.sleep(0.01)
+        await virtual_clock.elapse(0)
 
         assert terminated == [True]
         (error,) = self._errors(caplog)
@@ -4073,9 +4164,7 @@ class TestRemainingPortPreflight:
 
         from rigplane.cli import _run
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_probe:
-            free_probe.bind(("", 0))
-            free_web_port = free_probe.getsockname()[1]
+        free_web_port = 0
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -4141,9 +4230,7 @@ class TestRemainingPortPreflight:
 
         from rigplane.cli import _run
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_probe:
-            free_probe.bind(("127.0.0.1", 0))
-            free_web_port = free_probe.getsockname()[1]
+        free_web_port = 0
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -4281,25 +4368,6 @@ class _AlwaysBusyMechanism:
 
     async def release(self) -> None:
         self.release_calls += 1
-
-
-class _StartupClock:
-    """Virtual clock seam for the start-up busy-cap row.
-
-    The lifecycle sizes the start-up busy wait in its own clock seam
-    (``session_lifecycle.time.monotonic`` and ``session_lifecycle.asyncio.sleep``);
-    advancing it inside the fake cooldown sleep plays a full budget in
-    real milliseconds.
-    """
-
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-    async def sleep(self, delay: float) -> None:
-        self.now += delay
 
 
 class _RecordingCapRadio(_LifecycleBusyHoldRadio):
@@ -4474,14 +4542,10 @@ class TestLiveOwnerExitCode:
             ConnectionError as RigplaneConnectionError,
         )
         from rigplane.core.exceptions import RadioSessionHeldError
+        from rigplane.runtime import session_lifecycle
 
-        clock = _StartupClock()
-        monkeypatch.setattr(
-            "rigplane.runtime.session_lifecycle.time.monotonic", clock.monotonic
-        )
-        monkeypatch.setattr(
-            "rigplane.runtime.session_lifecycle.asyncio.sleep", clock.sleep
-        )
+        clock = VirtualClock()
+        clock.scope_to(monkeypatch, session_lifecycle)
         radio = self._cap_lifecycle_radio()
         args = _build_parser().parse_args(
             ["--host", "1.2.3.4", "--model", "IC-7610", "status"]

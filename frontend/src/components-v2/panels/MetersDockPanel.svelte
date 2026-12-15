@@ -49,6 +49,9 @@
     compMeter?: number;
     compressorOn?: boolean;
     txActive: boolean;
+    /** MOR-5457: TX relevance stays on `txActive`; the header label alone
+     *  says whether that TX is confirmed or only an uncertain claim. */
+    txUncertain?: boolean;
   }
 
   let {
@@ -61,6 +64,7 @@
     compMeter,
     compressorOn,
     txActive,
+    txUncertain = false,
   }: Props = $props();
 
   const PEAK_KEYS = ['po', 'swr', 'alc', 'id'] as const;
@@ -280,7 +284,7 @@
 <article class="meters-dock-panel" data-testid="meters-dock-panel">
   <header class="dock-header">
     <span class="dock-title">STATION METERS</span>
-    <span class="dock-tx-state" data-active={txActive}>{txActive ? 'TX' : 'RX'}</span>
+    <span class="dock-tx-state" data-active={txActive} data-uncertain={txActive && txUncertain ? 'true' : undefined}>{txActive ? (txUncertain ? 'TX…' : 'TX') : 'RX'}</span>
   </header>
 
   <div class="dock-grid">

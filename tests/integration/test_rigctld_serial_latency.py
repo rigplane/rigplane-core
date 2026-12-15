@@ -163,7 +163,18 @@ async def test_two_clients_frequency_readback_latency(silent: bool) -> None:
             start = time.monotonic()
             reply = await exchange(2, reader2, writer2, f"F {frequency}")
             write_duration = time.monotonic() - start
-            assert reply == ["RPRT 0"], reply
+            # MOR-5593: name the sub-case on failure. The radio either saw
+            # the write (its answer was lost on a blipped link) or never
+            # got it (the shared serial slot was parked by another
+            # client's lost poll answer); the last split poll shows the
+            # overlap.
+            prior_split = [e for e in transcript if e["command"] == "s"][-1:]
+            assert reply == ["RPRT 0"], (
+                f"F {frequency} answered {reply} after {write_duration:.3f}s; "
+                f"radio holds {fake.frequency_hz} Hz "
+                f"(applied={fake.frequency_hz == frequency}); "
+                f"last split poll={prior_split}"
+            )
             while time.monotonic() - start < 15:
                 observed = await exchange(2, reader2, writer2, "f")
                 if observed == [str(frequency)]:

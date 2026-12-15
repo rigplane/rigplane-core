@@ -9,7 +9,6 @@ Uses mock transport and scope helpers; no real hardware.
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from typing import ClassVar, TYPE_CHECKING
 from unittest.mock import call, create_autospec
 
@@ -30,7 +29,7 @@ from rigplane.scope.models import (
     Subscription,
     View,
 )
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import bcd_encode
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import (
@@ -296,21 +295,25 @@ async def test_scope_stress_slow_consumer_queue_bounded(
         ]
         assert handler not in server._scope_handlers
     finally:
+        ws.abort()
         consumer.cancel()
-        with suppress(asyncio.CancelledError):
-            await consumer
+        await await_until(
+            consumer.done, description="scope handler cancellation settles"
+        )
+        await asyncio.gather(consumer, return_exceptions=True)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(20)
 async def test_scope_stress_clean_teardown_no_lingering_tasks(
     radio_with_mock: tuple[IcomRadio, MockTransport],
+    virtual_clock: VirtualClock,
 ) -> None:
     """After stop (disconnect / pump stopped), background tasks are cancelled and no lingering work."""
     radio, transport = radio_with_mock
     for pkt in _make_scope_udp_packets(150):
         transport.queue_response(pkt)
 
-    radio._civ_runtime.start_pump()
     received: list[ScopeFrame] = []
     consumer_done: asyncio.Event = asyncio.Event()
 
@@ -318,21 +321,51 @@ async def test_scope_stress_clean_teardown_no_lingering_tasks(
         try:
             async for frame in stream:
                 received.append(frame)
+                # Virtual-clock sleep: follows the installed loop time, so the
+                # test drives this slow consumer via virtual_clock.elapse.
                 await asyncio.sleep(0.01)
         finally:
             consumer_done.set()
 
     consumer_task = asyncio.create_task(consume(radio.scope_stream()))
-    await asyncio.sleep(0.5)
-    radio._connected = False
-    await asyncio.wait_for(consumer_task, timeout=2.0)
-    assert consumer_done.is_set()
+    try:
+        await virtual_clock.elapse(0)
+        radio._civ_runtime.start_pump()
+        await virtual_clock.elapse(0.5)
+        assert received
+        radio._connected = False
+        await virtual_clock.elapse(1.5)
+        assert consumer_task.done()
+        await consumer_task
+        assert consumer_done.is_set()
 
-    await radio._civ_runtime.stop_pump()
-    await asyncio.sleep(0.15)
+        stopping = asyncio.create_task(radio._civ_runtime.stop_pump())
+        try:
+            await await_until(stopping.done, description="scope pump stops")
+            await stopping
+        finally:
+            stopping.cancel()
+        await virtual_clock.elapse(0.15)
 
-    civ_rx_task = getattr(radio, "_civ_rx_task", None)
-    assert civ_rx_task is None or civ_rx_task.done(), (
-        "CIV RX pump task should be stopped"
-    )
-    assert consumer_task.done()
+        civ_rx_task = getattr(radio, "_civ_rx_task", None)
+        assert civ_rx_task is None or civ_rx_task.done(), (
+            "CIV RX pump task should be stopped"
+        )
+        assert consumer_task.done()
+    finally:
+        radio._connected = False
+        consumer_task.cancel()
+        try:
+            await await_until(
+                consumer_task.done, description="scope consumer cancellation settles"
+            )
+            await asyncio.gather(consumer_task, return_exceptions=True)
+        finally:
+            stopping = asyncio.create_task(radio._civ_runtime.stop_pump())
+            try:
+                await await_until(
+                    stopping.done, description="scope pump cleanup completes"
+                )
+                await stopping
+            finally:
+                stopping.cancel()

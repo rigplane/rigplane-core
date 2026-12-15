@@ -894,22 +894,27 @@ describe('the rendered TX permit is the LIVE-frequency answer (7B carry-forward 
    * THE FAIL-OPEN REGRESSION PIN, end to end. MAIN sits at 7.250 MHz: inside
    * the 40m band-plan band (7.000–7.300) but OUTSIDE the 40m TX segment
    * (7.000–7.200). The band's DEFAULT frequency (7.100) is inside that segment,
-   * so a surface reading `defaultHzTxPermit` would tell the operator "allowed"
-   * at a frequency where transmission is not permitted.
+   * so a surface reading `defaultHzTxPermit` would print "listed" where the
+   * live frequency is outside the listed ranges. MOR-5396: both readouts are
+   * information in the catalog's words — the adapter's raw `allowed` /
+   * `denied` never reaches the operator.
    */
-  it('reads denied at a live frequency outside a narrower TX segment', () => {
+  it('reads outside the listed ranges at a live frequency outside a narrower TX segment', () => {
     h.state = liveState({ main: { ...slot(7250000), vfoA: slot(7250000), activeSlot: 'A' } } as
       unknown as Partial<ServerState>);
     render();
     expect(el('current-value')!.textContent!.trim()).toBe('40m');
-    expect(el('choice-permit-40m')!.textContent).toContain('allowed');
-    expect(el('tx-value')!.textContent!.trim()).toBe('denied');
+    expect(el('choice-permit-40m')!.textContent).toBe(t('core.band.tx.defaultPermit.label', {
+      frequency: '7.100 MHz', status: t('core.band.tx.defaultPermit.status.allowed'),
+    }));
+    expect(el('tx-value')!.textContent!.trim()).toBe(t('core.band.tx.here.status.denied'));
+    expect(el('tx')!.dataset.tx).toBe('denied');
   });
 
-  it('reads allowed once the live frequency is inside the segment', () => {
+  it('reads inside the listed ranges once the live frequency is inside the segment', () => {
     render();
     expect(el('current-value')!.textContent!.trim()).toBe('20m');
-    expect(el('tx-value')!.textContent!.trim()).toBe('allowed');
+    expect(el('tx-value')!.textContent!.trim()).toBe(t('core.band.tx.here.status.allowed'));
   });
 });
 
@@ -924,26 +929,28 @@ describe('a split TX target surfaces the caveat, end to end (fix-round F1)', () 
    * 7.250 — inside the 40m band-plan band but OUTSIDE the 40m TX segment
    * (7.000-7.200) — so the authoritative `view.txPermit` (`tx-capabilities.ts`,
    * keyed off `txTarget.frequencyHz`) reads `denied`. A surface that shows
-   * only `band.currentBandTx` renders an unqualified "TX HERE: allowed"
-   * while the radio would refuse to key. The caveat must be visible.
+   * only `band.currentBandTx` renders an unqualified "TX HERE: inside the
+   * listed ranges" while the frequency the radio would actually transmit on
+   * is outside them. The caveat must be visible (MOR-5396: it is information
+   * about the listed ranges, never a permission).
    */
-  it('shows TX HERE: allowed but a denied TX-target caveat under split', () => {
+  it('shows TX HERE inside the listed ranges but an outside TX-target caveat under split', () => {
     h.state = liveState({
       split: true,
       sub: { ...slot(7250000), vfoA: slot(7250000), activeSlot: 'A', filter: 1 },
       txTarget: { status: 'known', receiver: 'SUB', slot: 'A', frequencyHz: 7250000 },
     } as unknown as Partial<ServerState>);
     render();
-    expect(el('tx-value')!.textContent!.trim()).toBe('allowed');
+    expect(el('tx-value')!.textContent!.trim()).toBe(t('core.band.tx.here.status.allowed'));
     expect(el('tx-caveat')).not.toBeNull();
     // MOR-1448 review F2/F4: pinned to the FULL rendered caveat text, end to
-    // end through the real adapter, not a loose substring. The old
-    // `.toContain('denied')` check would have kept passing even if the
-    // sentence itself regressed to contract-speak or a raw-enum interpolation
-    // — the composed text below is the actual honest-wording contract:
-    // `out-of-band` names the TRANSMIT frequency (SUB's 7.250, not the
-    // displayed MAIN/20m frequency) as the thing that's out of range, and
-    // the caveat states plainly that transmitting there is not allowed.
+    // end through the real adapter, not a loose substring. A loose
+    // `.toContain(...)` check would keep passing even if the sentence itself
+    // regressed to contract-speak or a raw-enum interpolation — the composed
+    // text below is the actual honest-wording contract: `out-of-band` names
+    // the TRANSMIT frequency (SUB's 7.250, not the displayed MAIN/20m
+    // frequency) as the one outside the listed ranges, and the caveat says
+    // so plainly without claiming a permission.
     expect(el('tx-caveat')!.textContent).toBe(t('core.band.tx.caveat.denied', {
       reason: t('core.band.tx.reason.outOfBand'),
     }));

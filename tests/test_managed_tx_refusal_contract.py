@@ -26,7 +26,7 @@ from test_web_managed_ptt_rejection import (
 from rigplane.core.exceptions import CommandError
 from rigplane.diagnostics._logging import _DIAGNOSTIC_FORMATTER
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
-from rigplane.runtime.managed_tx_state import ManagedTxOutcome
+from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.web.protocol import decode_json
 
 WIRE = json.loads(
@@ -83,9 +83,12 @@ async def test_refusal_goldens_from_real_queue_and_authority(
     release = None
     try:
         await _key(stack, stack.handler("a"))
+        assert await asyncio.wait_for(stack.lane.started.get(), 5.0)
         if releasing:
             gate = stack.lane.block_next()
             release = await stack.authority.submit_ptt(False, "websocket-a")
+            old = await asyncio.wait_for(stack.lane.started.get(), 5.0)
+            assert old.operation is ActuationOperation.FORCE_RECEIVE
         stack.enqueued.clear()
         writer = _Writer()
         ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
@@ -111,12 +114,44 @@ async def test_refusal_goldens_from_real_queue_and_authority(
         await _wait_barrier(stack.enqueued)
         await _drain_one(stack)
         await task
+        if releasing:
+            # MOR-5576: a pending release admits the new key. The shared
+            # refusal goldens stay pinned for the frontend (which still
+            # tolerates the code), but the live stack no longer emits them.
+            if surface == "http":
+                assert writer.status == 202
+                assert writer.payload == {
+                    "ok": True,
+                    "operation": "transmit_on",
+                    "result": "accepted",
+                }
+            else:
+                body = decode_json(ws.send_text.await_args.args[0])
+                assert body["ok"] is True
+            assert not gate.is_set()
+            assert [effect.operation for effect in stack.lane.effects] == [
+                ActuationOperation.PTT_ON,
+                ActuationOperation.FORCE_RECEIVE,
+                (
+                    ActuationOperation.TRANSMIT_ON
+                    if surface == "http"
+                    else ActuationOperation.PTT_ON
+                ),
+            ]
+            failed = [
+                record
+                for record in caplog.records
+                if record.name == "rigplane.web.handlers.control"
+                and "failed:" in record.getMessage()
+            ]
+            assert failed == []
+            return
         body = (
             writer.payload
             if surface == "http"
             else decode_json(ws.send_text.await_args.args[0])
         )
-        assert body == WIRE[surface + ("Releasing" if releasing else "Held")]
+        assert body == WIRE[surface + "Held"]
         if surface == "ws":
             records = [
                 record

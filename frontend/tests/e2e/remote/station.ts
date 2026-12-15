@@ -1,5 +1,6 @@
 import { inflateRawSync } from 'node:zlib';
 import { expect, type Page } from '@playwright/test';
+import { journeyPort } from '../journey/server-process';
 import { deletePreview, previewBundle, saveBundle } from '../../../src/lib/api/diagnostics';
 import { ControllerClient } from '../../../src/lib/transport/controller-client';
 import {
@@ -15,7 +16,11 @@ import type { ServerStatePublic } from '../../../src/lib/types/state';
  * without any test hook inside src/.
  */
 
-export const STATION_PORT = 18780;
+// Base ports of the remote rows' station; the per-leg JOURNEY_PORT_OFFSET
+// (MOR-4685) shifts them on sharded journey legs, and the sidecar origin
+// derives from the same shifted port. Remote runs never set the offset, so
+// they keep the historical ports.
+export const STATION_PORT = journeyPort(18780);
 export const STATION_ORIGIN = `http://127.0.0.1:${STATION_PORT}`;
 const SIM_ORIGIN = `http://127.0.0.1:${STATION_PORT + 1}`;
 

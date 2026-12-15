@@ -41,6 +41,7 @@ from typing import Any
 
 import pytest
 
+from rigplane.core.state_store import FreshnessClock
 from rigplane.core.tx_safety import TxPhase
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.testing.timing import VirtualClock, virtual_clock
@@ -126,7 +127,9 @@ async def _web_reacquire(radio: Any) -> tuple[Any, Any, Any, Any]:
     )
     from rigplane.web.server import WebServer
 
-    poller, vfo_radio, store = connect_vfo_poller()
+    poller, vfo_radio, store, _freshness = connect_vfo_poller(
+        freshness=FreshnessClock()
+    )
     server = WebServer(radio)
     server._radio_poller = poller  # noqa: SLF001
     # Production wiring (web_startup): the radio owns the callback.
@@ -303,7 +306,10 @@ async def test_full_reconnect_real_path_arms_clean_fetch_once_select_once(
     # test show the OFF ahead of the fetch.
     await runtime.set_provider_ready(ready=True)
     await radio._shutdown_managed_tx()
-    assert radio.provider.log.count("ptt(off)") == 1
+    # The rearm's owed release wrote one OFF; the session teardown then
+    # writes its own OFF unconditionally — no "already released" shortcut
+    # may suppress the shutdown OFF (MOR-5567 rule 2).
+    assert radio.provider.log.count("ptt(off)") == 2
     assert radio._managed_tx_runtime is None
     mark = len(radio.provider.log)
 

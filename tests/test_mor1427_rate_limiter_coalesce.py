@@ -17,10 +17,9 @@ that is actually flushed gets the real enqueue ack.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import random
-import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -28,6 +27,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers import ControlHandler
 from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import PttOff, SetFilterWidth, SetFreq, SetMode
@@ -51,11 +51,15 @@ def _control_handler(
     server: object | None = None,
     session_id: str | None = None,
     managed_tx_authority: object | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> ControlHandler:
     if ws is None:
         ws = SimpleNamespace(
             outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock()
         )
+    kwargs: dict[str, Any] = {}
+    if clock is not None:
+        kwargs["clock"] = clock
     return ControlHandler(
         ws,
         radio,
@@ -64,6 +68,7 @@ def _control_handler(
         server=server,
         session_id=session_id,
         managed_tx_authority=managed_tx_authority,  # type: ignore[arg-type]
+        **kwargs,
     )
 
 
@@ -105,13 +110,17 @@ async def _await_flush(handler: ControlHandler, name: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_burst_coalesces_to_last_value_not_dropped() -> None:
+@pytest.mark.timeout(10)
+async def test_burst_coalesces_to_last_value_not_dropped(
+    virtual_clock: VirtualClock,
+) -> None:
     ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock())
     queue = _QueueRecorder()
     handler = _control_handler(
         ws=ws,
         radio=SimpleNamespace(connected=True),
         server=SimpleNamespace(command_queue=queue),
+        clock=virtual_clock,
     )
 
     n = 10
@@ -121,7 +130,7 @@ async def test_burst_coalesces_to_last_value_not_dropped() -> None:
     await handler._handle_command(
         {"id": "0", "name": "set_freq", "params": {"freq": base_freq}}
     )
-    handler._cmd_last[key] = time.monotonic()  # noqa: SLF001
+    handler._cmd_last[key] = virtual_clock()  # noqa: SLF001
 
     for i in range(1, n):
         await handler._handle_command(
@@ -133,6 +142,9 @@ async def test_burst_coalesces_to_last_value_not_dropped() -> None:
     assert isinstance(queue.items[0], SetFreq)
     assert queue.items[0].freq == base_freq
 
+    # Fire the deferred paced flush on the virtual clock instead of sleeping
+    # out the 50 ms window on the wall clock.
+    await virtual_clock.elapse(handler._CMD_MIN_INTERVAL)  # noqa: SLF001
     await _await_flush(handler, "set_freq")
 
     # Exactly one more physical enqueue happens at the paced flush, carrying
@@ -191,19 +203,24 @@ async def test_superseded_frames_get_honest_reply_flushed_frame_gets_real_ack() 
 # ---------------------------------------------------------------------------
 
 
-async def test_slower_than_window_commands_are_unaffected() -> None:
+@pytest.mark.timeout(10)
+async def test_slower_than_window_commands_are_unaffected(
+    virtual_clock: VirtualClock,
+) -> None:
     ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock())
     queue = _QueueRecorder()
     handler = _control_handler(
         ws=ws,
         radio=SimpleNamespace(connected=True),
         server=SimpleNamespace(command_queue=queue),
+        clock=virtual_clock,
     )
 
     await handler._handle_command(
         {"id": "x", "name": "set_freq", "params": {"freq": 14_074_000}}
     )
-    await asyncio.sleep(handler._CMD_MIN_INTERVAL + 0.02)  # noqa: SLF001
+    # Cross the pacing window on the virtual clock instead of the wall clock.
+    await virtual_clock.elapse(handler._CMD_MIN_INTERVAL + 0.02)  # noqa: SLF001
     await handler._handle_command(
         {"id": "y", "name": "set_freq", "params": {"freq": 14_075_000}}
     )
@@ -306,13 +323,17 @@ async def test_coalesce_counter_is_accurate_and_logged(
 # ---------------------------------------------------------------------------
 
 
-async def test_late_flush_gate_diverts_to_coalescing_when_frame_pending() -> None:
+@pytest.mark.timeout(10)
+async def test_late_flush_gate_diverts_to_coalescing_when_frame_pending(
+    virtual_clock: VirtualClock,
+) -> None:
     ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock())
     queue = _QueueRecorder()
     handler = _control_handler(
         ws=ws,
         radio=SimpleNamespace(connected=True),
         server=SimpleNamespace(command_queue=queue),
+        clock=virtual_clock,
     )
 
     base_freq = 14_000_000
@@ -326,7 +347,7 @@ async def test_late_flush_gate_diverts_to_coalescing_when_frame_pending() -> Non
 
     # Anchor the pacing window after F1's full dispatch/ACK path so cold-start
     # work cannot move F2 outside the raw timing window under test.
-    handler._cmd_last[key] = time.monotonic()  # noqa: SLF001
+    handler._cmd_last[key] = virtual_clock()  # noqa: SLF001
 
     # F2: arrives inside the window -> coalesced, schedules the deferred
     # flush task for "set_freq".
@@ -344,7 +365,7 @@ async def test_late_flush_gate_diverts_to_coalescing_when_frame_pending() -> Non
     # Construct the late-flush state directly: the raw pacing window has
     # elapsed while F2 and its deferred flush task are still pending.
     handler._cmd_last[key] = (  # noqa: SLF001
-        time.monotonic() - handler._CMD_MIN_INTERVAL - 1.0  # noqa: SLF001
+        virtual_clock() - handler._CMD_MIN_INTERVAL - 1.0  # noqa: SLF001
     )
 
     # F3: arrives after the constructed raw window has elapsed, while F2 is
@@ -359,6 +380,8 @@ async def test_late_flush_gate_diverts_to_coalescing_when_frame_pending() -> Non
     assert pending[2]["freq"] == base_freq + 2
     assert handler._cmd_flush_tasks[key] is flush_task  # noqa: SLF001
 
+    # Fire the deferred flush on the virtual clock, then join it.
+    await virtual_clock.elapse(handler._CMD_MIN_INTERVAL)  # noqa: SLF001
     await flush_task
 
     # The LAST physical enqueue carries F3's value -- never the stale F2.
@@ -381,10 +404,12 @@ async def test_late_flush_gate_diverts_to_coalescing_when_frame_pending() -> Non
 
 # ---------------------------------------------------------------------------
 # (g) Battery/property test (MOR-1427 review evidence-tier requirement):
-#     many randomized bursts, with synchronous loop stalls injected at
-#     randomized offsets around the flush boundary, occasional cross-name
-#     interleaving, and occasional mid-burst teardown. Fixed seeds keep this
-#     deterministic in CI. Runtime budget: well under ~20s.
+#     many randomized bursts, with virtual stalls injected at randomized
+#     offsets around the flush boundary, occasional cross-name interleaving,
+#     and occasional mid-burst teardown. Fixed seeds keep this deterministic
+#     in CI. Real-time budget: well under ~20s (the timeout mark enforces
+#     it -- it must stay a real watchdog, never a virtual-duration
+#     assertion, so it still detects a CPU regression).
 #
 #     Invariants asserted per iteration:
 #       (a) the last physical write for a name always carries the value of
@@ -418,16 +443,18 @@ def _reply_id_counts(ws: SimpleNamespace) -> dict[str, int]:
     return counts
 
 
-async def _run_one_battery_iteration(rng: random.Random) -> None:
+async def _run_one_battery_iteration(rng: random.Random, clock: VirtualClock) -> None:
     ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock())
     queue = _QueueRecorder()
     handler = _control_handler(
         ws=ws,
         radio=SimpleNamespace(connected=True),
         server=SimpleNamespace(command_queue=queue),
+        clock=clock,
     )
-    # Shrink the pacing window so stalls stay small (same code path, faster
-    # wall-clock) -- _CMD_MIN_INTERVAL is a plain instance attribute.
+    # Shrink the pacing window so stalls stay small (same code path, less
+    # virtual time per iteration) -- _CMD_MIN_INTERVAL is a plain instance
+    # attribute.
     handler._CMD_MIN_INTERVAL = 0.01  # noqa: SLF001
 
     primary = rng.choice(_BATTERY_PRIMARY_NAMES)
@@ -440,11 +467,18 @@ async def _run_one_battery_iteration(rng: random.Random) -> None:
     teardown_fired = False
 
     for step in range(burst_len):
-        # Occasionally stall the loop synchronously, at a randomized offset
-        # around the flush boundary (sometimes short of it, sometimes past
-        # it -- exercising the exact B1 race window).
+        # Occasionally stall the loop at a randomized offset around the
+        # flush boundary (sometimes short of it, sometimes past it --
+        # exercising the exact B1 race window). The stall advances virtual
+        # time synchronously WITHOUT firing timers, exactly like the
+        # original time.sleep blocked the loop with a flush task still
+        # pending: a crossed deadline must leave the frame pending so the
+        # next command/teardown still observes the late-flush ordering.
+        # The due flush fires only at the drain boundary below.
         if rng.random() < 0.35:
-            time.sleep(rng.uniform(0.0, handler._CMD_MIN_INTERVAL * 1.6))  # noqa: SLF001
+            clock.advance(
+                rng.uniform(0.0, handler._CMD_MIN_INTERVAL * 1.6)  # noqa: SLF001
+            )
 
         # Occasionally interleave a one-shot secondary-name command. It is
         # never itself rate-limited within this iteration (fresh handler,
@@ -485,15 +519,15 @@ async def _run_one_battery_iteration(rng: random.Random) -> None:
         )
 
     if not teardown_fired:
-        # Let any still-pending flush for either name settle physically
-        # before asserting.
+        # Fire any still-pending flush for either name on the virtual clock
+        # and let it settle before asserting.
+        await clock.elapse(handler._CMD_MIN_INTERVAL)  # noqa: SLF001
         await _await_flush(handler, primary)
         await _await_flush(handler, secondary)
     else:
         # Give any already-cancelled callback a chance to unwind; nothing
         # further should ever append to the queue after this point.
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await clock.elapse(0)
 
     reply_counts = _reply_id_counts(ws)
 
@@ -553,17 +587,20 @@ async def _run_one_battery_iteration(rng: random.Random) -> None:
         assert not handler._cmd_flush_tasks  # noqa: SLF001
 
 
-async def test_battery_coalescing_survives_stalls_interleaving_and_teardown() -> None:
+@pytest.mark.timeout(20)
+async def test_battery_coalescing_survives_stalls_interleaving_and_teardown(
+    virtual_clock: VirtualClock,
+) -> None:
     """MOR-1427 review evidence-tier requirement: property/burst battery.
 
     200 iterations across 4 fixed seeds, each with a randomized burst,
-    randomized synchronous loop stalls around the flush boundary, occasional
-    cross-name interleaving, and occasional mid-burst teardown.
+    randomized blocked-loop stalls around the flush boundary, occasional
+    cross-name interleaving, and occasional mid-burst teardown. The 20s
+    mark above is a REAL-time watchdog (same bound the original wall-clock
+    assertion enforced); pacing and flush deadlines stay on the virtual
+    clock.
     """
-    started = time.monotonic()
     for seed in (1427, 1405, 2377, 42):
         rng = random.Random(seed)
         for _ in range(50):
-            await _run_one_battery_iteration(rng)
-    elapsed = time.monotonic() - started
-    assert elapsed < 20.0, f"battery took {elapsed:.1f}s, budget is 20s"
+            await _run_one_battery_iteration(rng, virtual_clock)

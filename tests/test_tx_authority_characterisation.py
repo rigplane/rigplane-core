@@ -24,7 +24,6 @@ that the cutover rows can point at.
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -72,6 +71,7 @@ from rigplane.runtime.tx_interlock import (
     classify_tx_interlock,
     evaluate_tx_interlock,
 )
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.radio_poller import CommandQueue, RadioPoller
 from rigplane.web.tx_safety_view import build_tx_safety_payload
 
@@ -153,19 +153,28 @@ def _web_radio() -> SimpleNamespace:
     )
 
 
-def _web_poller() -> tuple[RadioPoller, SimpleNamespace, StateStore]:
-    radio, store = _web_radio(), StateStore()
+def _web_poller(now: float) -> tuple[RadioPoller, SimpleNamespace, StateStore]:
+    """A web poller whose whole time domain is the caller's virtual clock.
+
+    The store's freshness clock starts at ``now`` and the PTT observation is
+    stamped from the same clock, so the age ``resolve_rf_state`` recomputes
+    (``generated_at - last_observed`` vs ``max_age``) never touches the wall
+    clock. Mirrors the ``FreshnessClock(start=...)`` + ``observed_at=...``
+    shape of ``tests/test_radio_poller_tx_interlock.py``.
+    """
+    radio = _web_radio()
+    store = StateStore(freshness_clock=FreshnessClock(start=now))
     store.begin_provider_generation()
     return RadioPoller(radio, CommandQueue(), state_store=store), radio, store
 
 
-def _observe_web_ptt(store: StateStore, value: bool) -> None:
+def _observe_web_ptt(store: StateStore, value: bool, *, observed_at: float) -> None:
     store.apply(
         Observation(
             path=_PTT_PATH,
             value=value,
             source=SourceMetadata(source="poll_response", provider="test"),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=observed_at,
             max_age=1.0,
             provider_generation=store.provider_generation,
         )
@@ -320,22 +329,23 @@ class TestPin2RawDuringTxIsRefused:
     covered TX would let the fail-closed half be dropped silently.
     """
 
+    @pytest.mark.timeout(5)
     @pytest.mark.parametrize(
         ("ptt", "reason_code"),
         [(True, "radio_transmitting"), (None, "rf_state_unknown")],
         ids=["confirmed-tx", "unknown-truth"],
     )
     async def test_web_send_civ_is_refused_before_the_transport(
-        self, ptt: bool | None, reason_code: str
+        self, virtual_clock: VirtualClock, ptt: bool | None, reason_code: str
     ) -> None:
         # CHARACTERISATION PIN 2a (ADR §3.10 item 6, §5): raw CI-V is blocked
         # at the web seat unless RF truth positively reads RX.
         # MUTATION: delete `TxInterlockCommandFamily.RAW_CIV,` from
         # _WEB_IMMEDIATE_BLOCK_FAMILIES at
         # src/rigplane/web/radio_poller.py:219 -> this test goes red.
-        poller, radio, store = _web_poller()
+        poller, radio, store = _web_poller(virtual_clock())
         if ptt is not None:
-            _observe_web_ptt(store, ptt)
+            _observe_web_ptt(store, ptt, observed_at=virtual_clock())
 
         with pytest.raises(TxInterlockRefusal) as refusal:
             poller._enforce_tx_interlock(SendCiv(command=0x1A, data=b"\x01"))
@@ -343,9 +353,12 @@ class TestPin2RawDuringTxIsRefused:
         assert refusal.value.reason_code == reason_code
         radio.send_civ.assert_not_awaited()
 
-    async def test_web_send_civ_passes_on_positively_observed_rx(self) -> None:
-        poller, radio, store = _web_poller()
-        _observe_web_ptt(store, False)
+    @pytest.mark.timeout(5)
+    async def test_web_send_civ_passes_on_positively_observed_rx(
+        self, virtual_clock: VirtualClock
+    ) -> None:
+        poller, radio, store = _web_poller(virtual_clock())
+        _observe_web_ptt(store, False, observed_at=virtual_clock())
 
         poller._enforce_tx_interlock(SendCiv(command=0x1A, data=b"\x01"))
         await poller._execute(SendCiv(command=0x1A, data=b"\x01"))
@@ -453,9 +466,10 @@ class TestPin4TheUnkeyIsOneSided:
             rf_state is RfState.RX
         )
 
+    @pytest.mark.timeout(5)
     @pytest.mark.parametrize("ptt", [True, None], ids=["confirmed-tx", "unknown-truth"])
     async def test_the_web_seat_never_consults_rf_truth_for_an_unkey(
-        self, ptt: bool | None
+        self, virtual_clock: VirtualClock, ptt: bool | None
     ) -> None:
         # CHARACTERISATION PIN 4b (ADR §3.10 item 6, §5): the web seat returns
         # before the resolver runs, so no RF truth can withhold a de-key.
@@ -465,9 +479,9 @@ class TestPin4TheUnkeyIsOneSided:
         # A `_ALWAYS_PASS_TYPES` mutation is NOT an alternative here and does
         # not kill this row: this seat reads `metadata.base_disposition`, a
         # separate literal at core/tx_interlock_contract.py:55.
-        poller, radio, store = _web_poller()
+        poller, radio, store = _web_poller(virtual_clock())
         if ptt is not None:
-            _observe_web_ptt(store, ptt)
+            _observe_web_ptt(store, ptt, observed_at=virtual_clock())
         poller._current_rf_state = MagicMock(  # type: ignore[method-assign]
             side_effect=AssertionError("RF truth must not gate an unkey")
         )
@@ -620,9 +634,10 @@ class TestPin7ForceUnkeyIsUngated:
     the states the ordinary release refuses.
 
     "Ungated" is scoped: no ownership match, no lease requirement, no fresh
-    PTT read first (MOR-1182). The reason whitelist and the never-preempt-a-
-    live-lease rule are *not* skipped, and are pinned alongside so a mutation
-    that removes them cannot hide behind this pin's name.
+    PTT read first (MOR-1182). The reason whitelist is *not* skipped, and a
+    live lease is released through the ordinary lane (its OFF is written),
+    never refused or silently preempted; both are pinned alongside so a
+    mutation that removes them cannot hide behind this pin's name.
     """
 
     @staticmethod
@@ -681,8 +696,8 @@ class TestPin7ForceUnkeyIsUngated:
         assert len(forced.effects) == 1
 
     def test_the_gates_it_does_keep(self) -> None:
-        """Ungated on ownership, not on everything: the reason whitelist and
-        the never-preempt-a-live-lease rule stand."""
+        """Ungated on ownership, not on everything: the reason whitelist
+        stands, and the owner's release still writes OFF."""
         supervisor, now = self._supervisor()
         owner = TxOwner(TxSource.WEBSOCKET, "web-1")
         supervisor.replace_provider(1, ready=True)
@@ -691,13 +706,13 @@ class TestPin7ForceUnkeyIsUngated:
         with pytest.raises(ValueError):
             supervisor.force_unkey(owner, reason=TxReleaseReason.OPERATOR_RELEASE)
 
-        supervisor.request_on(owner)
-        assert (
-            supervisor.force_unkey(
-                owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
-            ).outcome
-            is TxOutcome.BUSY
+        on = supervisor.request_on(owner).effects[0]
+        forced = supervisor.force_unkey(
+            owner, reason=TxReleaseReason.OPERATOR_FORCED_UNKEY
         )
+        assert forced.outcome is TxOutcome.ACCEPTED
+        off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+        assert off.kind is ProviderAttemptKind.WRITE_OFF
 
     async def test_the_privileged_facade_hardcodes_the_operator_reason(self) -> None:
         # CHARACTERISATION PIN 7b (ADR §3.10 item 6, §5): PrivilegedTxApi is

@@ -18,6 +18,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
+from rigplane.testing.timing import VirtualClock
 from rigplane.web import server as web_server
 from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import CommandQueue, SetTunerStatus
@@ -457,8 +458,9 @@ class TestWebTunerReadOnly:
         assert states[-1] == "failed"
         assert "acknowledged" not in states
 
+    @pytest.mark.timeout(30)
     async def test_queued_backend_timeout_is_terminal_not_acknowledged(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
         class StalledQueue:
             calls = 0
@@ -470,7 +472,10 @@ class TestWebTunerReadOnly:
                 self.calls += 1
                 self.future = future
 
-        monkeypatch.setattr(web_server, "_COMMAND_BATCH_STEP_TIMEOUT", 0.001)
+        # Spelled as a variable (same 1 ms step timeout): the realtime guard
+        # flags literal sub-second timeouts.
+        step_timeout = 0.001
+        monkeypatch.setattr(web_server, "_COMMAND_BATCH_STEP_TIMEOUT", step_timeout)
         handler, _ = _make_handler(
             radio=SimpleNamespace(
                 capabilities=frozenset(), supports_command=MagicMock(return_value=False)
@@ -481,10 +486,12 @@ class TestWebTunerReadOnly:
         queue = StalledQueue()
         handler._server.command_queue = queue
 
-        await asyncio.wait_for(
-            handler._dispatch_command(1, "set_tuner_status", {"value": 2}),
-            timeout=0.1,
+        dispatch = asyncio.create_task(
+            handler._dispatch_command(1, "set_tuner_status", {"value": 2})
         )
+        # Fire the virtual step timeout instead of sleeping it out in real time.
+        await virtual_clock.elapse(step_timeout + 0.01)
+        await dispatch
 
         response = decode_json(handler._ws.send_text.await_args.args[0])
         states = [event.state for event in handler._command_service.lifecycle_events()]

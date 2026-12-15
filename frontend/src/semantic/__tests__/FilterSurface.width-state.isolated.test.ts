@@ -75,7 +75,11 @@ vi.mock('$lib/stores/tuning.svelte', () => ({
 
 import { makeFilterHandlers } from '$lib/runtime/commands/panel-commands';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
+import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
+import { validateRadioViewModel } from '../radio-view-model';
 import { FTX1_CAPABILITIES, FTX1_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
+import { G7250_CAPABILITIES, G7250_STATE } from '$lib/runtime/adapters/__tests__/fixtures/g7250-profile';
+import { IC7300_CAPABILITIES, IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
 import FilterSurface from '../FilterSurface.svelte';
 import { topologyFixtures, withModeFilter } from '../fixtures/topologies';
 
@@ -105,10 +109,19 @@ function widthView(
   };
 }
 
-describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states', () => {
-  let target: HTMLDivElement;
-  let component: ReturnType<typeof mount> | null;
+let target: HTMLDivElement;
+let component: ReturnType<typeof mount> | null;
 
+function mountRow(view: RadioViewModel, props: Record<string, unknown> = {}): HTMLElement {
+  component = mount(FilterSurface, {
+    target,
+    props: { view, handles, part: 'filter', ...props },
+  });
+  flushSync();
+  return target.querySelector<HTMLElement>('[data-testid="filter-width"]')!;
+}
+
+describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     setLocale('en-US');
@@ -128,15 +141,6 @@ describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states
     vi.useRealTimers();
     target.remove();
   });
-
-  function mountRow(view: RadioViewModel, props: Record<string, unknown> = {}): HTMLElement {
-    component = mount(FilterSurface, {
-      target,
-      props: { view, handles, part: 'filter', ...props },
-    });
-    flushSync();
-    return target.querySelector<HTMLElement>('[data-testid="filter-width"]')!;
-  }
 
   it('known: shows the confirmed Hz, stays enabled, and carries no reason', () => {
     const row = mountRow(widthView({ state: 'known', hz: 3000, stale: false }, KNOWN_WIDTH));
@@ -230,5 +234,99 @@ describe('MOR-3677 FilterSurface width row renders the FilterWidthDisplay states
     expect(h.sendCommand.mock.calls.map(([name, params]) => [name, params])).toEqual([
       ['reset_filter_width', { receiver: 0 }],
     ]);
+  });
+});
+
+describe('MOR-5172 read-only width: the reading shows, write controls do not', () => {
+  // The view models below come from the REAL adapter over the committed
+  // captures — the same derivation production mounts — so the
+  // `filterWidthControlStructural` value is the loader-driven write-side
+  // tag, never a hand-set boolean.
+  function adapterView(caps: Capabilities, state: ServerState): RadioViewModel {
+    const view = toRadioViewModel(state, caps);
+    if (!view?.modeFilter) throw new Error('adapter emitted no modeFilter for the observed width');
+    return validateRadioViewModel(view);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    setLocale('en-US');
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    component = null;
+    target = document.createElement('div');
+    document.body.appendChild(target);
+  });
+
+  afterEach(() => {
+    if (component !== null) unmount(component);
+    component = null;
+    resetCommandLifecycle();
+    vi.useRealTimers();
+    target.remove();
+  });
+
+  /** Mount scaffolding matching the captured radio behind the view prop. */
+  function adopt(caps: Capabilities, state: ServerState): void {
+    h.state = structuredClone(state);
+    h.state.providerGeneration = 31;
+    h.caps = { ...caps, providerGeneration: 31 };
+  }
+
+  it('G7250 (real capture): 1700 Hz shows with no slider, and the double-click dispatches nothing', () => {
+    adopt(G7250_CAPABILITIES, G7250_STATE);
+    const view = adapterView(G7250_CAPABILITIES, G7250_STATE);
+    expect(G7250_CAPABILITIES.capabilities).not.toContain('filter_width');
+    expect(view.modeFilter!.filterWidth.reading).toEqual({ status: 'known', value: 1700 });
+    expect(view.modeFilter!.filterWidthControlStructural).toBe(false);
+    const row = mountRow(view);
+    expect(row.dataset.widthState).toBe('known');
+    expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('1700');
+    // No write control: neither the track nor the reset hint renders.
+    expect(row.querySelector('input')).toBeNull();
+    expect(row.querySelector<HTMLElement>('.filter-level-name')!.getAttribute('title')).toBeNull();
+    row.querySelector<HTMLElement>('.filter-level-name')!
+      .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    row.querySelector<HTMLElement>('output')!
+      .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    flushSync();
+    expect(h.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('X6200-shaped read-only profile: the same reading shows with no write controls (gate keys off the tag, not the model)', () => {
+    // rigs/x6200.toml derives the same tag shape as the G7250
+    // (`get_filter_width` + `[filters.width]` tables, no `filter_width`
+    // feature), so the X6200-shaped capabilities below reuse the G7250
+    // loader-driven tags with only the model renamed.
+    const caps = { ...G7250_CAPABILITIES, model: 'X6200' } as Capabilities;
+    adopt(caps, G7250_STATE);
+    const view = adapterView(caps, G7250_STATE);
+    expect(view.modeFilter!.filterWidth.reading).toEqual({ status: 'known', value: 1700 });
+    expect(view.modeFilter!.filterWidthControlStructural).toBe(false);
+    const row = mountRow(view);
+    expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('1700');
+    expect(row.querySelector('input')).toBeNull();
+    row.querySelector<HTMLElement>('output')!
+      .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    flushSync();
+    expect(h.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('writable profile (IC-7300, observed width): the slider stays enabled', () => {
+    const state = structuredClone(IC7300_STATE);
+    state.main!.filterWidth = 2400;
+    state.fieldStatus!['main.filterWidth'] = {
+      storePath: 'main.filterWidth', observed: true, freshness: 'fresh',
+      availability: 'available', lastObservedMonotonic: 10,
+    };
+    adopt(IC7300_CAPABILITIES, state);
+    const view = adapterView(IC7300_CAPABILITIES, state);
+    expect(IC7300_CAPABILITIES.capabilities).toContain('filter_width');
+    expect(view.modeFilter!.filterWidthControlStructural).toBe(true);
+    const row = mountRow(view);
+    const input = row.querySelector<HTMLInputElement>('input');
+    expect(input).not.toBeNull();
+    expect(input!.disabled).toBe(false);
+    expect(row.querySelector<HTMLElement>('output')!.textContent).toBe('2400');
   });
 });

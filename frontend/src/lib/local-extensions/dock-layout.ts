@@ -8,6 +8,14 @@ export const LOCAL_EXTENSION_DOCK_LAYOUT_VERSION = 2;
 export const LOCAL_EXTENSION_FLOATING_WIDTH = 420;
 export const LOCAL_EXTENSION_HEADER_HEIGHT = 40;
 
+/** Smallest floating-panel size that stays usable (title, a few content rows, input). */
+export const LOCAL_EXTENSION_MIN_WIDTH = 320;
+export const LOCAL_EXTENSION_MIN_HEIGHT = 260;
+
+/** First-open size on a large window, clamped to the available host area below. */
+export const LOCAL_EXTENSION_DEFAULT_WIDTH = 560;
+export const LOCAL_EXTENSION_DEFAULT_HEIGHT = 600;
+
 export type LocalExtensionDockMode =
   | 'floating'
   | 'dock-bottom'
@@ -26,10 +34,18 @@ export interface LocalExtensionViewport {
   height: number;
 }
 
+/** Width and height of a floating panel, in px inside the host area. */
+export interface LocalExtensionFloatingSize {
+  width: number;
+  height: number;
+}
+
 export interface LocalExtensionDockPlacement {
   mode: LocalExtensionDockMode;
   /** Present only after the user dragged the panel; absent means the default stack place. */
   position?: LocalExtensionFloatingPosition;
+  /** Present only after the user resized the panel; absent means the default size. */
+  size?: LocalExtensionFloatingSize;
 }
 
 export interface LocalExtensionDockLayoutState {
@@ -78,6 +94,19 @@ function parsePosition(value: unknown): LocalExtensionFloatingPosition | undefin
   return { x: Math.round(raw.x as number), y: Math.round(raw.y as number) };
 }
 
+function parseSize(value: unknown): LocalExtensionFloatingSize | undefined {
+  const raw = asObject(value);
+  if (!raw || !Number.isFinite(raw.width) || !Number.isFinite(raw.height)) {
+    return undefined;
+  }
+  const width = Math.round(raw.width as number);
+  const height = Math.round(raw.height as number);
+  if (width <= 0 || height <= 0) {
+    return undefined;
+  }
+  return { width, height };
+}
+
 /**
  * Keep a floating panel inside the viewport: fully inside horizontally, and
  * vertically at least its header, so the header can always be grabbed again.
@@ -94,6 +123,34 @@ export function clampLocalExtensionPosition(
     x: Math.round(Math.min(Math.max(position.x, 0), maxX)),
     y: Math.round(Math.min(Math.max(position.y, 0), maxY)),
   };
+}
+
+/** Keep a floating-panel size usable and inside the host area. */
+export function clampLocalExtensionSize(
+  size: LocalExtensionFloatingSize,
+  viewport: LocalExtensionViewport,
+): LocalExtensionFloatingSize {
+  const maxWidth = Math.max(LOCAL_EXTENSION_MIN_WIDTH, viewport.width - 24);
+  const maxHeight = Math.max(LOCAL_EXTENSION_MIN_HEIGHT, viewport.height - 24);
+  return {
+    width: Math.round(Math.min(Math.max(size.width, LOCAL_EXTENSION_MIN_WIDTH), maxWidth)),
+    height: Math.round(Math.min(Math.max(size.height, LOCAL_EXTENSION_MIN_HEIGHT), maxHeight)),
+  };
+}
+
+/**
+ * First-open size: the panel's declared preference when it fits, otherwise a
+ * roomier-than-before default, always clamped to the available host area.
+ */
+export function defaultLocalExtensionSize(
+  viewport: LocalExtensionViewport,
+  preferred?: LocalExtensionFloatingSize | null,
+): LocalExtensionFloatingSize {
+  const size = preferred && Number.isFinite(preferred.width) && Number.isFinite(preferred.height)
+    && preferred.width > 0 && preferred.height > 0
+    ? { width: Math.round(preferred.width), height: Math.round(preferred.height) }
+    : { width: LOCAL_EXTENSION_DEFAULT_WIDTH, height: LOCAL_EXTENSION_DEFAULT_HEIGHT };
+  return clampLocalExtensionSize(size, viewport);
 }
 
 export function isLocalExtensionDockMode(value: unknown): value is LocalExtensionDockMode {
@@ -120,7 +177,11 @@ export function normalizeLocalExtensionDockLayout(
       continue;
     }
     const position = parsePosition(placement.position);
-    extensions[id] = position ? { mode: placement.mode, position } : { mode: placement.mode };
+    const size = parseSize(placement.size);
+    const kept: LocalExtensionDockPlacement = { mode: placement.mode };
+    if (position) kept.position = position;
+    if (size) kept.size = size;
+    extensions[id] = kept;
   }
 
   return {
@@ -207,10 +268,43 @@ export function setLocalExtensionPosition(
     return { version: LOCAL_EXTENSION_DOCK_LAYOUT_VERSION, extensions: current };
   }
   const mode = current[id]?.mode ?? DEFAULT_LOCAL_EXTENSION_DOCK_MODE;
-  const placement: LocalExtensionDockPlacement = position && Number.isFinite(position.x)
-    && Number.isFinite(position.y)
-    ? { mode, position: { x: Math.round(position.x), y: Math.round(position.y) } }
-    : { mode };
+  const size = current[id]?.size;
+  const placement: LocalExtensionDockPlacement = { mode };
+  if (size) placement.size = size;
+  if (position && Number.isFinite(position.x) && Number.isFinite(position.y)) {
+    placement.position = { x: Math.round(position.x), y: Math.round(position.y) };
+  }
+  return {
+    version: LOCAL_EXTENSION_DOCK_LAYOUT_VERSION,
+    extensions: { ...current, [id]: placement },
+  };
+}
+
+export function getLocalExtensionSize(
+  state: LocalExtensionDockLayoutState,
+  id: string,
+): LocalExtensionFloatingSize | undefined {
+  return state.extensions[id]?.size;
+}
+
+/** Store (or, with null, forget) the size the user gave a floating panel. */
+export function setLocalExtensionSize(
+  state: LocalExtensionDockLayoutState,
+  id: string,
+  size: LocalExtensionFloatingSize | null,
+): LocalExtensionDockLayoutState {
+  const current = normalizeLocalExtensionDockLayout(state).extensions;
+  if (id.trim() === '') {
+    return { version: LOCAL_EXTENSION_DOCK_LAYOUT_VERSION, extensions: current };
+  }
+  const mode = current[id]?.mode ?? DEFAULT_LOCAL_EXTENSION_DOCK_MODE;
+  const position = current[id]?.position;
+  const placement: LocalExtensionDockPlacement = { mode };
+  if (position) placement.position = position;
+  if (size && Number.isFinite(size.width) && Number.isFinite(size.height)
+    && size.width > 0 && size.height > 0) {
+    placement.size = { width: Math.round(size.width), height: Math.round(size.height) };
+  }
   return {
     version: LOCAL_EXTENSION_DOCK_LAYOUT_VERSION,
     extensions: { ...current, [id]: placement },

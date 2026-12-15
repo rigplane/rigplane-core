@@ -101,8 +101,9 @@ additional serial device under a nested hub still refuses with
 
 An omitted `[usb]` gives `usb_identity = None`. Omitted or empty lists default
 to empty (an empty set for `audio_codec`, an empty tuple for `serial_functions`):
-no codec filter for `audio_codec`, and the strict single-serial
-rule for `serial_functions`. Either list may be supplied alone.
+no codec filter for `audio_codec`. When both lists are empty, multiple serial
+owners can pair only if the shared rule finds a unique codec pair; otherwise it
+retains the serial ambiguity refusal (MOR-5708). Either list may be supplied alone.
 `RigConfig.to_profile` copies the identity to `RadioProfile`.
 See `docs/internals/usb-audio-pairing.md` for the complete rule.
 
@@ -208,8 +209,9 @@ Optional per-field policy overrides. Supported keys are `cadence_seconds`,
 `freshness_ttl_seconds`, `reconciliation_priority`, `external_cat_pause`,
 `adaptive_decay`, `adaptive_decay_idle_multiplier`,
 `adaptive_decay_max_cadence_seconds`, `meter_coalescing_window_seconds`,
-`tx_only`, `available_when`, and `reason` (the set the loader accepts is
-`_ACQUISITION_POLICY_KEYS` in `rig_loader.py`; anything else is rejected).
+`tx_only`, `available_when`, `unavailable_reason`, and `reason` (the set the
+loader accepts is `_ACQUISITION_POLICY_KEYS` in `rig_loader.py`; anything
+else is rejected).
 Field-specific `meter_coalescing_window_seconds` is valid only for meter paths.
 
 `reason` is a string that says why the entry exists. The loader rejects a
@@ -246,6 +248,25 @@ error naming the policy path and the clause
 available_when = [
     { field = "receiver.main.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
 ]
+```
+
+`unavailable_reason` is an optional table that says WHY the field is gone
+when its `available_when` clauses read false — the text a disabled control
+shows instead of staying silent. It is valid only together with a non-empty
+`available_when` and carries a `code` (a catalog token the frontend resolves
+under `core.disabledReason.*`, e.g. `aboveFrequency`) plus an optional
+`limit_hz` integer parameter the catalog entry renders (e.g. "60 MHz"). The
+server serves it on the field's status entry as
+`unavailableReason = { code, limitHz }` while the clauses read false
+(`rig_loader.py: _parse_unavailable_reason`,
+`web/runtime_helpers.py: build_public_state_payload_from_snapshot`).
+
+```toml
+[state_acquisition.field_policies."receiver.main.operator_controls.att"]
+available_when = [
+    { field = "receiver.main.active.freq_mode.freq_hz", max = 60000000 },
+]
+unavailable_reason = { code = "aboveFrequency", limit_hz = 60000000 }
 ```
 
 An omitted key inherits the profile-level default rather than clearing it, so
@@ -524,7 +545,8 @@ Additional optional fields:
 
 | Field            | Type   | Required | Description                                      |
 |------------------|--------|----------|--------------------------------------------------|
-| `encoding`       | string | no       | `"segmented_bcd_index"` (default, Icom BCD index), `"raw_byte_index"` (raw byte index), or `"table_index"` (Yaesu) |
+| `encoding`       | string | no       | `"segmented_bcd_index"` (default, Icom BCD index), `"segmented_binary_index"` (segmented index, plain-binary byte), `"raw_byte_index"` (raw byte index), or `"table_index"` (Yaesu) |
+| `encoding_by_transport` | table | no | Per-transport override of `encoding` for the width-index read, keyed by control transport (`serial`, `lan`); values limited to the segmented family (`"segmented_bcd_index"`, `"segmented_binary_index"`). A transport left out keeps `encoding`. MOR-5172: the Xiegu G7250 answers 1A 03 BCD over USB serial and plain binary over LAN. |
 | `first_code`     | int    | no       | First wire code carrying a width value (default `0`). Codes below it carry no Hz value (e.g. the FTX-1 code-00 "(Default)"). The loader reads it as `filter_width_first_code` (`rig_loader.py: load_rig`, first_code default 0; `radio_default_code` must sit below it) and Yaesu width lookups index the per-mode table as `code - first_code`. |
 | `radio_default_code` | int | no     | Writeable code returning the width to the radio's own mode-dependent default. Must sit below `first_code`. Read side (MOR-3677): a width answer equal to this code carries no Hz value; the Yaesu read reports it as a null width plus the `filter_width_radio_default` observation flag. |
 | `width_min_hz`   | int    | no       | Minimum IF filter width in Hz                    |

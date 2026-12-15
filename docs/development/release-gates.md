@@ -18,7 +18,7 @@ On 2026-10-12 it returned two contexts, `quick` and `Agent Review Gate`; [base-c
 
 | Tier | What runs | Runner labels | Trigger | Status |
 |---|---|---|---|---|
-| Development | Every pull request to `main`, before merge: the two required contexts and the other per-pull-request checks; `focused.yml` is an optional author tool | `[self-hosted, linux, light]`, `[self-hosted, linux, build]` | `pull_request`, `pull_request_target`, `issue_comment`, `workflow_run`; `workflow_dispatch` for `focused.yml` and `visual.yml` | Required: `quick`, `Agent Review Gate`. All else informational |
+| Development | Every pull request to `main`, before merge: the two required contexts and the other per-pull-request checks; `focused.yml` is an optional author tool | `[self-hosted, linux, light]`, `[self-hosted, linux, build]` | `pull_request`, `issue_comment`, `workflow_run`; `workflow_dispatch` for `focused.yml` and `visual.yml` | Required: `quick`, `Agent Review Gate`. All else informational |
 | Merge queue | The tree that lands on `main`: `quick.yml` on the batch, with the queue-side counterpart of the pull-request `Agent Review Gate` | `[self-hosted, linux, light]`, `[self-hosted, linux, queue]` (reserved queue lane; `[self-hosted, linux, ARM64, queue-arm64]` for the `visual` e2e leg) | `merge_group` | Required: `quick`, `Agent Review Gate` |
 | Integration | On a schedule, on `main`. There is no run on the push that follows the merge queue: the queue already tested that tree (MOR-3878) | `[self-hosted, linux, build]`, `[self-hosted, macOS, ARM64, platform]`, `[self-hosted, macOS, ARM64, bench]` | `schedule` | Informational |
 | Release Candidate | `full.yml` on a `v*rc*` tag, or dispatched with `rc=true` | `[self-hosted, linux, build]` | `push` of a tag, `workflow_dispatch` | Informational |
@@ -31,20 +31,83 @@ Every pull request to `main`, before it merges. `AGENTS.md`, section "Delivery b
 
 | Workflow | Trigger | Runner labels | What it runs | Status |
 |---|---|---|---|---|
-| `quick.yml` (jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests`, `quick`) | `pull_request` to `main` (opened, reopened, synchronize, ready_for_review) and `merge_group`; documentation paths ignored on `pull_request` | `quick-frontend` and the `quick-frontend-e2e` legs `guards`/`journey-1`–`journey-3`: `[self-hosted, Linux, build]` (arch-neutral: any ARM64 or X64 build runner may serve them, owner direction 2026-11-20); the `visual` leg: `[self-hosted, Linux, ARM64, queue-arm64]` on every event (its pixel baselines are arm64 Linux renders; on the build pool arch-neutral jobs took every ARM64 slot and starved it, 2026-11-25); `quick-python` and the `quick-python-tests` matrix (shards 1-4): `[self-hosted, Linux, build]` (arch-neutral, same direction), all in parallel; on `merge_group` the same workers request the reserved queue lane instead — `[self-hosted, Linux, queue]` (queue runners carry no `build` label, so a merge group does not wait behind pull-request runs, MOR-4097) (not the 2 GiB gate pool: MOR-4214; the sharding is MOR-4373); `quick` (aggregator): `[self-hosted, linux, light]`; `classify`: `[self-hosted, linux, light]` | Path-selected. `quick-python`: Ruff, import-linter, three `validate --dry-run` golden gates and the workflow-control tests. `quick-python-tests` (core route only): `pytest tests/` sharded 4 ways by `.github/scripts/pytest_shard.py` on Python 3.11. `quick-frontend`: frontend lint, i18n check, type-check, Vitest, build. `quick-frontend-e2e` (frontend route): the Playwright tiers — i18n visual smoke and fixture-harness capture (`visual`), placeholder-guard, chrome-top inset and FTX-1 RIT e2e (`guards`), operator journey sharded 3 ways by `playwright --shard=i/n`, each leg shifting all journey server ports by `(shard - 1) * 4000` so legs sharing a CI host cannot collide (`journey-1`–`journey-3`, MOR-4685). `quick` runs no checks: it fails unless every selected half and tier succeeded and every unselected one was skipped | Required (`quick`) |
-| `docs-only-quick.yml` | `pull_request_target` to `main` (opened, reopened, synchronize, ready_for_review) | `[self-hosted, linux, light]` | No tests. Publishes the `quick` status as success when every changed file passes `.github/scripts/docs-only-paths.js: allDocumentationFiles` | Required (`quick`), for documentation-only heads |
+| `quick.yml` (jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests`, `quick`) | `pull_request` to `main` (opened, reopened, synchronize, ready_for_review) and `merge_group`; documentation paths ignored on `pull_request` | `quick-frontend` and the `quick-frontend-e2e` legs `journey-1`–`journey-3`: `[self-hosted, Linux, build]` (arch-neutral: any ARM64 or X64 build runner may serve them, owner direction 2026-11-20); the `visual` leg: `[self-hosted, Linux, ARM64, queue-arm64]` on every event (its pixel baselines are arm64 Linux renders; on the build pool arch-neutral jobs took every ARM64 slot and starved it, 2026-11-25); `quick-python` and the `quick-python-tests` matrix (six plain shards and two release-interpreter legs): `[self-hosted, Linux, build]` (arch-neutral, same direction), all in parallel; on `merge_group` the same workers request the reserved queue lane instead — `[self-hosted, Linux, queue]` (queue runners carry no `build` label, so a merge group does not wait behind pull-request runs, MOR-4097) (not the 2 GiB gate pool: MOR-4214); `quick` (aggregator): `[self-hosted, linux, light]`; `classify`: `[self-hosted, linux, light]` | Path-selected. `quick-python`: Ruff, import-linter, three `validate --dry-run` golden gates and the workflow-control tests. `quick-python-tests` (core route only): `pytest tests/` balanced by recorded duration across six shards by `.github/scripts/pytest_shard.py` on Python 3.11 (MOR-5314), plus shard 1 of the same partition on Python 3.12 and 3.13 (`1-py3.12` and `1-py3.13`, matching `publish.yml` validate). `quick-frontend`: frontend lint, i18n check, type-check, Vitest, build. `quick-frontend-e2e` (frontend route): the Playwright tiers — i18n visual smoke, fixture-harness capture, placeholder-guard, chrome-top inset and FTX-1 RIT e2e (`visual`), operator journey sharded 3 ways by `playwright --shard=i/n`, each leg shifting all journey server ports by `(shard - 1) * 4000` so legs sharing a CI host cannot collide (`journey-1`–`journey-3`, MOR-4685). `quick` runs no checks: it fails unless every selected half and tier succeeded and every unselected one was skipped | Required (`quick`) |
+| `docs-only-quick.yml` | `pull_request` to `main` (opened, reopened, synchronize, ready_for_review); skips fork heads, whose read-only token cannot publish the status | `[self-hosted, linux, light]` | No tests. Publishes the `quick` status as success when every changed file passes `.github/scripts/docs-only-paths.js: allDocumentationFiles` | Required (`quick`), for documentation-only heads |
 | `agent-review-gate.yml` | `pull_request` (opened, reopened, synchronize, ready_for_review, labeled, unlabeled), `pull_request_review` (submitted, dismissed), `issue_comment` (created, edited, deleted) and `workflow_dispatch` (input `pr_number`, to re-evaluate after a review thread is resolved) | `[self-hosted, linux, light]` | Publishes `Agent Review Gate`: green when a trusted exact-head `Agent Review: PASS` directive (posted after the local Codex CLI review of that head) exists and no active BLOCKED directive does; the GitHub Codex bot review and its open threads are advisory text only | Required (`Agent Review Gate`) |
-| `agent-review-gate-v2.yml`, `quick-v2.yml` | `pull_request_target` to `main`, plus `issue_comment` and `workflow_run` of `Tests (quick)` respectively | `[self-hosted, linux, light]` | Publish the observation-only contexts `Agent Review Gate v2 observe` and `quick-v2-observe` | Informational; [base-controlled-required-gates.md](../internals/base-controlled-required-gates.md) says they must never be configured as required checks |
+| `agent-review-gate-v2.yml`, `quick-v2.yml` | `issue_comment` and `workflow_run` of `Tests (quick)` respectively (`pull_request_target` removed 2026-12-07: GitHub blocks the event by default in public repositories without an applicable Actions event policy) | `[self-hosted, linux, light]` | Publish the observation-only contexts `Agent Review Gate v2 observe` and `quick-v2-observe` | Informational; [base-controlled-required-gates.md](../internals/base-controlled-required-gates.md) says they must never be configured as required checks |
 | `visual.yml` | `pull_request` to `main` when a non-documentation file under `frontend/` changes; `workflow_dispatch` | `changes`: `[self-hosted, linux, light]`; `visual`: `[self-hosted, linux, build]` | Pixel-diff against the approved baselines; the `regenerate` dispatch input renders new baselines and uploads them as an artifact | Informational |
 | `consumer-contracts-gate.yml` | `pull_request` to `main`, path-filtered | `[self-hosted, linux, light]` | `scripts/run_consumer_contracts.py`: checks the expectations in `contracts/consumer-expectations/` against the producer surface | Informational |
 | `state-types-gate.yml` | `pull_request` to `main`, path-filtered | `[self-hosted, linux, light]` | `scripts/gen_state_types.py --check`: fails when the generated block of `frontend/src/lib/types/state.ts` is stale | Informational |
 | `rebrand-gate.yml` | `pull_request` to `main` (no path filter) and `merge_group` | `[self-hosted, linux, light]` | `.github/scripts/check-rebrand-allowlist.sh` (job `grep-gate`) | Reports on every PR and merge group so it can be a required context; required once the ruleset lists `grep-gate` |
-| `doc-citation-gate.yml` | `pull_request` to `main`, only when `.github/scripts/check-doc-citations.sh` or the workflow file changes | `[self-hosted, linux, light]` | The citation, link and dangling-citation checks of `check-doc-citations.sh` | Informational |
+| `doc-citation-gate.yml` | `pull_request` to `main`, only when `docs/**`, a `*.md` file, `.github/scripts/check-doc-citations.sh` or the workflow file changes | `[self-hosted, linux, light]` | The citation, link and dangling-citation checks of `check-doc-citations.sh` | Informational |
 | `focused.yml` (optional, run by the author) | `workflow_dispatch` | `[self-hosted, linux, build]` | Checks out the commit given as the `revision` input and runs only the pytest, Ruff and Vitest targets passed as JSON arrays | Informational; not a required status |
 
 While a pull request is a draft, the self-hosted jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests` and `quick` (`quick.yml`) and `visual` (`visual.yml`) are skipped by their `if:` conditions (`github.event.pull_request.draft == false`). They start when the pull request is marked ready for review.
 
-`quick.yml` passes no `-m` to pytest, so `addopts` in `pyproject.toml` (`-m 'not slow and not benchmark'`) deselects the `slow`-marked tests; `tests/test_ci_pytest_invocation.py: test_quick_passes_no_marker_selection` pins that. The ledger meta-tests described in [Test-quality gates](test-quality-gates.md) are ordinary files under `tests/`, so they run inside the sharded `pytest tests/` steps of `quick` (`quick-python-tests`; the crc32 shard partition keeps every test in exactly one leg, MOR-4373).
+`quick.yml` passes no `-m` to pytest, so `addopts` in `pyproject.toml` (`-m 'not slow and not benchmark'`) deselects the `slow`-marked tests. `tests/test_ci_pytest_invocation.py: test_quick_passes_no_marker_selection` pins that. The ledger meta-tests described in [Test-quality gates](test-quality-gates.md) run in the sharded `pytest tests/` steps of `quick` (`quick-python-tests`). The duration-balanced partition uses `tests/fixtures/pytest_durations.json` and falls back to crc32 if the timing data is missing or invalid. Both algorithms assign each selected test to exactly one of the six shards (MOR-5314). The Python 3.12 and 3.13 legs each run shard 1 (MOR-5174).
+
+For one week after rollout (MOR-5324), the `classify` job records which Python
+test files a mapped mode would select on `pull_request` runs. A separate
+`shadow-mapped-upload` job publishes the `shadow-mapped-tests` artifact.
+The existing workflow outputs still select the tests that actually run.
+
+Build `expected-runs.json` from the Actions list of `quick.yml` pull-request
+runs in the observation window, including cancelled runs and runs with no
+artifacts. Map each run ID to its attempts, in order starting at 1. Each attempt
+has a `conclusion` and a `shards` object mapping matrix labels to pytest exit
+codes (0 for success, the process exit code from a failed **Run tests** step,
+or `null` when the code is unknown). Use the jobs from each attempt and compare
+their timestamps to omit reused jobs from retries. Include a record for every
+attempt, even if its jobs or conclusion are unavailable. For example,
+`{"100":[{"conclusion":"failure","shards":{"1":0,"5":1}},{"conclusion":"success","shards":{"5":0}}]}`
+shows a partial initial record and a retry of shard 5. An empty `shards` object
+is unknown evidence, including for a retry with no recorded shard jobs; do not
+infer completeness from a successful workflow conclusion alone.
+
+To estimate runner minutes, also record `timing` on each attempt, keyed by each
+recorded shard: `{"job_seconds":40,"test_seconds":20}`. Derive job seconds
+from that job's Actions `started_at`/`completed_at`, and test seconds from the
+same attempt's **Run tests** step timestamps. Preserve the full JUnit XML with
+per-test `time` values and the list of all expected PR quick runs, including
+missing data. A missing, invalid, or incomplete timing makes that run's estimate
+unknown; never fill it with zero.
+
+Collect the shadow JSON under each run ID and download each shard artifact by
+its ID from the corresponding job's upload log, before the one-day retention
+expires. Both attempts can publish the same artifact name. Extract each under
+`<run-id>/attempt-<number>/shard-pytest-output-<matrix-label>/`.
+Run `python3 .github/scripts/shadow_mapped_compare.py <collection-directory>` at the end
+of the week. Observed failures count across attempts, so a green retry keeps
+the initial failure. Coverage is unknown if the shadow is missing, an attempt
+was aborted, or expected shard evidence is incomplete. The reported misses are
+a lower bound and the selected file share uses only runs with complete evidence.
+
+In [quick run 47193983508, attempt 1][mor-5324-cost], the Actions timestamps
+showed 1 second for the mapping step and 14 seconds of runner time for the
+upload job, including setup and teardown. At that rate, 584 PR quick runs
+(the count for Nov 27 through Dec 3, 2026 UTC) would cost about 146 additional
+light runner-minutes per week if each run executes both once. Applying the same
+cost to all 632 attempts in that window would give about 158 runner-minutes.
+Both projections assume the same traffic and runner timings, exclude queue
+wait, and treat retries that reuse those jobs as free in the first projection.
+The selected file share measures file count. Runtime savings require timing data.
+The comparator estimates gross shard runner minutes by retaining each job's
+measured non-test time and scaling its measured test-step time by the fraction
+of JUnit testcase time belonging to selected files, separately for each shard
+and attempt. This assumes selected tests consume wall time in the same
+proportion as their summed testcase times; xdist scheduling and per-shard
+imbalance can change the actual result. It assumes all original shard jobs and
+their fixed setup still run, excludes the shadow overhead above and all other
+jobs, and is not a prediction of elapsed CI time. Sum the estimate over a full
+week of eligible PR pushes; report the number with complete timing and unknown
+runs alongside it. Subtract separately measured shadow overhead only when the
+same population and retry accounting are used. Missing data prevents a claim
+of total weekly savings.
+
+Remove the shadow step, upload job, and temporary CI test invocation after
+the observation window.
+
+[mor-5324-cost]: https://github.com/rigplane/rigplane-core/actions/runs/47193983508/attempts/1
 
 ## Merge queue
 
@@ -60,7 +123,7 @@ Scheduled against `main` (each also has `workflow_dispatch`):
 
 | Workflow | Schedule (UTC) | Runner labels | What it runs | Status |
 |---|---|---|---|---|
-| `full.yml` | Weekdays, every 3 hours from 00:00. A tick is skipped when that commit already passed `full.yml` (the `fresh` job) | `[self-hosted, linux, build]` | Python 3.11, 3.12 and 3.13: frontend checks and build, Ruff on `src/rigplane/web`, mypy strict on the web boundary, import-linter, `pytest tests/` with `slow` deselected; plus the `capture-harness` job; plus, called from the same file, the informational gates `visual.yml`, `state-types-gate.yml`, `consumer-contracts-gate.yml`, `doc-citation-gate.yml` and `rebrand-gate.yml`. Not path-selected. Also updates the tests, version and mypy badges | Informational |
+| `full.yml` | Daily 06:00. A tick is skipped when that commit already passed `full.yml` (the `fresh` job) | `[self-hosted, linux, build]` | Python 3.12 and 3.13: Ruff on `src/rigplane/web`, mypy strict on the web boundary, import-linter and `pytest tests/` with `slow` deselected; plus frontend checks and build, the `capture-harness` job and the informational gates `visual.yml`, `state-types-gate.yml`, `consumer-contracts-gate.yml`, `doc-citation-gate.yml` and `rebrand-gate.yml`. Not path-selected. Also updates the tests, version and mypy badges | Informational |
 | `platform-subset.yml` | Daily 01:30 | `[self-hosted, macOS, ARM64, platform]` | A fixed list of platform-sensitive test files; see [Platform subset workflow](../internals/ci-platform-subset.md) | Informational |
 | `bench-nightly.yml` | Daily 01:30 (weekday and weekend entries) | `[self-hosted, macOS, ARM64, bench]` | Checks of the bench radios; see [Bench nightly](../internals/bench-nightly.md) | Informational |
 | `soak-nightly.yml` | Daily 03:17 | `[self-hosted, linux, build]` | A soak of the web stack against the IC-7610 simulator, 3600 s unless the `duration` dispatch input says otherwise; see [Operated soak](../internals/soak.md) | Informational |
@@ -76,7 +139,7 @@ gh workflow run full.yml --ref main -f rc=true
 gh workflow run full.yml --ref release/<major>.<minor>.x -f rc=true
 ```
 
-`rc` is a boolean `workflow_dispatch` input, default false. When it is true, or the run is on a tag, the `Run tests` step passes `-m "not benchmark"`, which replaces the `addopts` selection, so the `slow`-marked tests run as well. Everything else is the scheduled `full.yml` run described above: the `test` job on Python 3.11, 3.12 and 3.13 and the `capture-harness` job, on `[self-hosted, linux, build]`. `tests/test_ci_pytest_invocation.py: test_full_runs_the_slow_tests_only_for_an_rc_dispatch_or_rc_tag` pins the selection for `rc` true, false and unset, and for a tag. The final is a separate version-only commit on top of the candidate (see "rc receipts for a version-only final" below), so the candidate run plus the checker's version-only proof cover the final tree.
+`rc` is a boolean `workflow_dispatch` input, default false. When it is true, or the run is on a tag, the `Run tests` step passes `-m "not benchmark"`, which replaces the `addopts` selection, so the `slow`-marked tests run as well. RC tags and all dispatches run the `test` job on Python 3.11, 3.12 and 3.13, along with the other jobs described above. `tests/test_ci_pytest_invocation.py: test_full_runs_the_slow_tests_only_for_an_rc_dispatch_or_rc_tag` pins the selection for `rc` true, false and unset, and for a tag. The final is a separate version-only commit on top of the candidate (see "rc receipts for a version-only final" below), so the candidate run plus the checker's version-only proof cover the final tree.
 
 The run is a workflow run on `main`, on the release branch or on the tag, not a status on any pull request, and it is informational for merges. One reader exists (MOR-4544): on a release, `publish.yml`'s `validate` looks for a successful tag-push run of this workflow on the radio-tested commit (the commit the receipts checker validated) and, if there is one, skips re-running the suite; the receipts check itself is never skipped.
 
@@ -109,6 +172,7 @@ Both receipts are JSON objects written before the release is published and uploa
 | `verdict` | both | string | `"PASS"` |
 | `generated_at` | both | string | ISO 8601 timestamp, parseable and not in the future |
 | `radios` | `rx` | object | non-empty map of radio name to `"PASS"` |
+| `audio_rows` | `rx` | object | optional map of `session/row` to `{verdict, frames_received}` — since MOR-5313 every listed audio row carries its delivered-frame count (integer ≥ 0), and a `PASS` row needs at least one frame |
 | `sequences` | `tx` | object | exactly the keys `single`, `rekey_150ms`, `rekey_immediate`, `double_cycle`, `force_off_inflight`, each `"PASS"` |
 | `stuck_tx` | `tx` | boolean | `false` — no wedged transmitter was observed |
 | `release_debt` | `tx` | boolean | `false` — no undrained TX-side work remained |
@@ -116,7 +180,31 @@ Both receipts are JSON objects written before the release is published and uploa
 
 ### rc receipts for a version-only final
 
-Release candidates keep the rc version in the version file (e.g. `3.1.0rc1` in `pyproject.toml`). The final is a separate commit that differs from the candidate only in the version: the `version =` line in `pyproject.toml`, the project's own entry in `uv.lock`, and the heading/compare links of `docs/CHANGELOG.md`. The candidate's radio smoke (the RX+TX receipts) is not re-run for such a version-only final, while `publish.yml`'s `validate` job runs its own checks (frontend, Ruff, mypy, import-linter, the pytest matrix) on the final commit unless a successful `full.yml` tag run already exists for the receipts' tested commit (MOR-4544); any other difference means a new rc.
+Release candidates keep the rc version in `pyproject.toml` and the project's entry in
+`uv.lock`. Before cutting the RC tag, check the committed candidate's version files and
+release heading:
+
+```sh
+uv run --no-project python scripts/release/promotion_proof.py check \
+  --candidate HEAD --candidate-only --repo .
+```
+
+The final is a separate commit. Its only permitted differences are the project version
+assignment in `pyproject.toml`, the project's version assignment in `uv.lock`, and
+candidate-to-final version substitutions in the release heading and compare links of
+`docs/CHANGELOG.md`. The changelog may already use the final heading, or remain unchanged;
+its body and all other lines must remain unchanged. Added, removed, renamed, or mode-changed
+files are forbidden. Before pushing the final tag, prove the committed final against the
+RC tag:
+
+```sh
+uv run --no-project python scripts/release/promotion_proof.py check \
+  --candidate vX.Y.ZrcN --final HEAD --repo .
+```
+
+`scripts/release/promotion_proof.py: prove_promotion` implements this rule. A different
+change requires a new RC. The candidate's RX+TX smoke receipts cover a version-only final;
+`publish.yml` validates the final unless an eligible `full.yml` run is reused (MOR-4544).
 
 So a receipt pair produced against the candidate (`core_version` `X.Y.ZrcN`, `git_sha` the candidate commit, tag `vX.Y.ZrcN` on it) also validates for the final tag `vX.Y.Z` — the receipts keep naming what was really tested, and the checker (`uv run --no-project python scripts/release/check_radio_smoke.py check --tag vX.Y.Z --git-sha FINAL --rx … --tx … --repo …`) proves the version-only diff in the checked-out repo. `publish.yml`'s `validate` job checks out full history with tags (`fetch-depth: 0`) and passes `--repo "$GITHUB_WORKSPACE"` for exactly this. A receipt pair naming the final tag version and commit validates exactly as before, without touching the repo. A mix of one final-matching and one candidate receipt fails.
 
@@ -124,9 +212,9 @@ The candidate path requires all of the following; each failure prints one `rc:`-
 
 0. rx and tx name the same candidate (`core_version` and `git_sha` equal; the version is `X.Y.ZrcN` with the same `X.Y.Z` as the tag, `N >= 1`, and the sha is 40 hex) — a mix of one final-matching and one candidate receipt fails;
 1. tag `vX.Y.ZrcN` resolves through `refs/tags/` to the receipt `git_sha` (a same-named branch is not a tag), and the candidate commit is an ancestor of the final commit;
-2. `git diff-tree -r --raw --no-renames --no-abbrev -z` candidate-to-final lists only identical-mode (`100644`) modifications of exactly `pyproject.toml`, `uv.lock` and `docs/CHANGELOG.md` — any other path, status, mode change, symlink, or rename fails and prints path and status;
-3. both revisions of `pyproject.toml` and `uv.lock` parse with `tomllib`: `project.version` must be the candidate version in the candidate revision and the tag version in the final revision, and the project's own `[[package]]` `version` in `uv.lock` likewise (the project name is read from `pyproject.toml`, never hard-coded); after deleting that one version key the two parsed documents must be equal — top-level fields and every other package included. A file the tree diff skips must still carry the claimed version (e.g. an unchanged lock still saying the rc version fails);
-4. `docs/CHANGELOG.md` at the final commit carries a line starting with `## [X.Y.Z]` and no line starting with `## [X.Y.ZrcN]`, while the candidate revision carries the latter. Nothing else about the changelog is checked: changelog body integrity is not checked.
+2. `promotion_proof.py: prove_promotion` checks that the tree has only permitted
+   version-line changes, and that both TOML files contain the claimed candidate and
+   final versions. It rejects changes to changelog body lines and unrelated files.
 
 A candidate of a different `X.Y.Z`, a malformed sha, a missing repo/commit/tag, or any git error fails closed. Verdict, timestamps and the per-kind rules are unchanged in both modes.
 
@@ -136,8 +224,8 @@ A candidate of a different `X.Y.Z`, a malformed sha, a missing repo/commit/tag, 
 
 | Workflow | Trigger | Runner labels | What it does |
 |---|---|---|---|
-| `docs.yml` | `push` to `main` when `docs/**`, `mkdocs.yml`, `src/rigplane/**`, the build script or the workflow file change; `workflow_dispatch` | `[self-hosted, linux, light]` | Builds the versioned documentation site, deploys it to GitHub Pages from `main`, then pings IndexNow. No `pull_request` trigger |
-| `dispatch-downstream.yml` | `release` `published`, only when the release is not a pre-release and its body lacks `[no-downstream-bump]` | `[self-hosted, linux, light]` | Opens version-bump pull requests in downstream repositories when its app secrets are set |
+| `docs.yml` | `push` to `main` when `docs/**`, `mkdocs.yml`, `src/rigplane/**`, the build script or the workflow file change; `workflow_dispatch` | `deploy`: `[self-hosted, linux, light, home]`; `build` and `indexnow`: `[self-hosted, linux, light]` | Builds the versioned documentation site, deploys it to GitHub Pages from `main`, then pings IndexNow. No `pull_request` trigger |
+| `dispatch-downstream.yml` | `release` `published`, only when the release is not a pre-release and its body lacks `[no-downstream-bump]` | `[self-hosted, linux, light, home]` | Opens version-bump pull requests in downstream repositories when its app secrets are set |
 | `fleet-native-focused.yml` | `workflow_call` only | Selected by its matrix | Native Core CLI checks, run when another workflow calls it |
 | `private-core-artifact.yml`, `private-core-b14-artifact.yml` | `workflow_dispatch` only | `[self-hosted, linux, build, X64]` | Build Core artifacts from a commit pinned in the workflow and upload them |
 

@@ -91,8 +91,9 @@ prose that *describes* a control rather than *being* its readout),
 error/status messages, and refusal reasons. A faceplate token may appear
 *inside* a translated sentence — the token itself stays literal while the
 surrounding prose translates, e.g. `core.mobile.tx.notAllowedFreq` reads
-"TX запрещена на этой частоте" in ru-RU: `TX` stays English, "запрещена на
-этой частоте" translates. The `i18n-check.mjs` substring lint is
+"Частота вне диапазонов TX, перечисленных для этой модели радио — передавать
+или нет, решает само радио" in ru-RU: `TX` stays English, the rest
+translates. The `i18n-check.mjs` substring lint is
 case-sensitive, so translated prose must reuse whichever casing the English
 source chose for that string, not the "canonical" label casing. See
 `core-string-inventory.md`'s note that

@@ -35,6 +35,8 @@ def test_frozen_views_and_native_contract():
         "epoch",
         "seq",
         "sent_at_ms",
+        "device_id",
+        "levels",
     ]
 
 

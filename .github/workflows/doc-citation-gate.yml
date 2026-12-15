@@ -59,9 +59,12 @@ name: Doc citation gate
 # head.sha is the PR branch's real tip; merge-base against that is the
 # actual fork point.
 #
-# Documentation diffs are accepted by independent review without automated
-# citation/link checks. This workflow now runs only when its executable checker
-# changes, so the checker remains self-validating without taxing docs-only PRs.
+# MOR-5654: this workflow runs on a pull request that touches docs/** or any
+# tracked *.md file (the scope of the citation and link checks above), and
+# when its executable checker changes. Docs-only PRs used to skip it, so a
+# `path:line` citation merged and only the scheduled full.yml run caught it.
+# It stays informational and does not run on merge_group (see
+# docs/development/release-gates.md).
 
 on:
   # MOR-4214: also runs for pull requests into release/<major>.<minor>.x
@@ -70,6 +73,8 @@ on:
   pull_request:
     branches: [main, 'release/**']
     paths:
+      - "docs/**"
+      - "**/*.md"
       - ".github/scripts/check-doc-citations.sh"
       - ".github/workflows/doc-citation-gate.yml"
   # Also called by full.yml for the scheduled run on main (MOR-3878): the merge

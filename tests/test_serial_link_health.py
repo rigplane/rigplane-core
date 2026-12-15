@@ -35,7 +35,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
 )
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.web import runtime_helpers
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
@@ -48,8 +48,14 @@ from test_yaesu_audio import FakeAudioDriver
 def serial_clock(
     virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> VirtualClock:
-    # The fixture drives loop timers; only these modules' monotonic reads
-    # share that clock. No process-wide clock or sleep patch is installed.
+    _patch_serial_monotonic(virtual_clock, monkeypatch)
+    return virtual_clock
+
+
+def _patch_serial_monotonic(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # These modules' monotonic reads use the same clock as the loop timers.
     for module in (
         _icom_serial_base,
         serial_civ_link,
@@ -61,8 +67,7 @@ def serial_clock(
         radio_runtime,
         runtime_helpers,
     ):
-        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=virtual_clock))
-    return virtual_clock
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=clock))
 
 
 class _Cable:
@@ -152,6 +157,7 @@ class _Writer:
 
 
 async def _finish(clock: VirtualClock, operation: Any) -> Any:
+    name = getattr(operation, "__name__", None) or type(operation).__name__
     task = asyncio.create_task(operation)
     try:
         for _ in range(100):
@@ -159,7 +165,9 @@ async def _finish(clock: VirtualClock, operation: Any) -> Any:
             if task.done():
                 return task.result()
             await clock.elapse(0.1)
-        pytest.fail("serial operation did not complete in 10 virtual seconds")
+        # Name the step: connect, start, stop and disconnect all wait here, and
+        # one message for all four cannot say which one hung (MOR-5330).
+        pytest.fail(f"{name} did not complete in 10 virtual seconds")
     finally:
         if not task.done():
             task.cancel()
@@ -259,16 +267,20 @@ async def _api_json(server: WebServer, path: str = "/api/v1/info") -> dict[str, 
         await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.asyncio
+# WebServer.start() probes optional WebRTC support in the executor. Run
+# executor work inline in these server tests so the virtual startup budget
+# does not depend on how long the worker takes to import aiortc.
+@virtual_clock
+@pytest.mark.usefixtures("isolated_eibi_cache")
 @pytest.mark.parametrize("personality", ["icom", "yaesu"])
 @pytest.mark.parametrize("failure", ["write", "read", "eof"])
 async def test_serial_loss_reaches_public_state_and_recovers(
+    clock: VirtualClock,
     personality: str,
     failure: str,
-    serial_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    virtual_clock = serial_clock
+    _patch_serial_monotonic(clock, monkeypatch)
     cable = _Cable(personality)
     if personality == "icom":
         link = SerialCivLink(
@@ -293,8 +305,8 @@ async def test_serial_loss_reaches_public_state_and_recovers(
         WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=True),
     )
     try:
-        await _finish(virtual_clock, radio.connect())
-        await _finish(virtual_clock, server.start())
+        await _finish(clock, radio.connect())
+        await _finish(clock, server.start())
         if personality == "yaesu":
             assert isinstance(server._state_poller, YaesuCatPoller)
         else:
@@ -313,13 +325,11 @@ async def test_serial_loss_reaches_public_state_and_recovers(
         if personality == "icom":
             if failure == "write":
                 with pytest.raises(OSError, match="cable removed"):
-                    await _finish(
-                        virtual_clock, link.send_written(b"\xfe\xfe\x94\xe0\x03\xfd")
-                    )
+                    await _finish(clock, link.send_written(b"\xfe\xfe\x94\xe0\x03\xfd"))
         else:
             if failure == "write":
                 with pytest.raises(cat_transport.CatTransportError):
-                    await _finish(virtual_clock, radio._transport.query("FA;"))
+                    await _finish(clock, radio._transport.query("FA;"))
 
         if failure == "write":
             immediate = await _api_json(server)
@@ -327,7 +337,7 @@ async def test_serial_loss_reaches_public_state_and_recovers(
             assert immediate["connection"]["radioReady"] is False
 
         # The server owns the production poller; no recovery coroutine is replaced.
-        await virtual_clock.elapse(0.2)
+        await clock.elapse(0.2)
         for _ in range(120):
             state = await _api_json(server)
             assert state["connection"]["controlConnected"] is False
@@ -336,12 +346,12 @@ async def test_serial_loss_reaches_public_state_and_recovers(
             public_state = await _api_json(server, "/api/v1/state")
             assert public_state["radioHealth"]["radioLink"] == "reconnecting"
             assert public_state["radioHealth"]["readiness"] != "ready"
-            await virtual_clock.elapse(0.2)
+            await clock.elapse(0.2)
 
         previous_opens = cable.opens
         cable.present = True
         for _ in range(60):
-            await virtual_clock.elapse(0.2)
+            await clock.elapse(0.2)
             recovered = await _api_json(server)
             if recovered["connection"]["radioReady"] is True:
                 break
@@ -352,7 +362,7 @@ async def test_serial_loss_reaches_public_state_and_recovers(
         recovered_state = await _api_json(server, "/api/v1/state")
         assert recovered_state["radioHealth"]["radioLink"] == "connected"
         assert recovered_state["radioHealth"]["readiness"] == "ready"
-        await _finish(virtual_clock, radio.disconnect())
+        await _finish(clock, radio.disconnect())
         server.note_operator_disconnect()
         stopped_info = await _api_json(server)
         assert stopped_info["connection"]["controlConnected"] is False
@@ -361,9 +371,9 @@ async def test_serial_loss_reaches_public_state_and_recovers(
         assert stopped_state["radioHealth"]["radioLink"] != "reconnecting"
     finally:
         try:
-            await _finish(virtual_clock, server.stop())
+            await _finish(clock, server.stop())
         finally:
-            await _finish(virtual_clock, radio.disconnect())
+            await _finish(clock, radio.disconnect())
 
 
 @pytest.mark.asyncio
@@ -1345,31 +1355,33 @@ async def test_solicited_silence_projects_loss_and_first_reply_recovers(
         await _finish(serial_clock, radio.disconnect())
 
 
-@pytest.mark.asyncio
+@virtual_clock
+@pytest.mark.usefixtures("isolated_eibi_cache")
 @pytest.mark.parametrize(
     ("personality", "unanswered_ingress"),
     [("icom", None), ("yaesu", None), ("icom", b"")],
     ids=["icom", "yaesu", "icom-controller-echo"],
 )
 async def test_production_pollers_bound_open_stream_silence(
+    clock: VirtualClock,
     personality: str,
     unanswered_ingress: bytes | None,
-    serial_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _patch_serial_monotonic(clock, monkeypatch)
     cable, radio, link, server = _silent_radio(personality, monkeypatch)
     try:
-        await _finish(serial_clock, radio.connect())
-        await _finish(serial_clock, server.start())
+        await _finish(clock, radio.connect())
+        await _finish(clock, server.start())
         _assert_public_serial_truth(server, responding=True)
         cable.respond = False
         cable.unanswered_ingress = unanswered_ingress
-        started = serial_clock()
+        started = clock()
         for _ in range(62):
-            await serial_clock.elapse(0.1)
+            await clock.elapse(0.1)
             if not radio.control_connected:
                 break
-        assert serial_clock() - started <= 6.21
+        assert clock() - started <= 6.21
         assert cable.present
         _assert_public_serial_truth(server, responding=False)
         assert not radio.connected and not radio.radio_ready
@@ -1379,17 +1391,17 @@ async def test_production_pollers_bound_open_stream_silence(
         ] is False
         # Neither continued polling nor a successful local reopen is recovery.
         for _ in range(100):
-            await serial_clock.elapse(0.1)
+            await clock.elapse(0.1)
             _assert_public_serial_truth(server, responding=False)
         cable.respond = True
         for _ in range(150):
-            await serial_clock.elapse(0.1)
+            await clock.elapse(0.1)
             if radio.radio_ready:
                 break
         _assert_public_serial_truth(server, responding=True)
     finally:
-        await _finish(serial_clock, server.stop())
-        await _finish(serial_clock, radio.disconnect())
+        await _finish(clock, server.stop())
+        await _finish(clock, radio.disconnect())
 
 
 @pytest.mark.asyncio
@@ -1860,38 +1872,40 @@ async def test_silent_yaesu_startup_retains_identity_owner(
         await _finish(serial_clock, radio.disconnect())
 
 
-@pytest.mark.asyncio
+@virtual_clock
+@pytest.mark.usefixtures("isolated_eibi_cache")
 async def test_icom_silence_recovery_holds_the_reopened_identity_port(
-    serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _patch_serial_monotonic(clock, monkeypatch)
     cable, radio, link, server = _silent_radio("icom", monkeypatch)
     try:
-        await _finish(serial_clock, radio.connect())
-        await _finish(serial_clock, server.start())
+        await _finish(clock, radio.connect())
+        await _finish(clock, server.start())
         cable.respond = False
         for _ in range(200):
-            await serial_clock.elapse(0.1)
+            await clock.elapse(0.1)
         assert radio.connection_identity.status.value == "no_response"
         assert radio._identity_phase_owns_open_link()
         assert cable.opens == 2
         assert link._link_health.no_reply
         _assert_public_serial_truth(server, responding=False)
-        await _finish(serial_clock, radio.set_powerstat(True))
+        await _finish(clock, radio.set_powerstat(True))
         assert not radio.control_connected
         cable.respond = True
         for _ in range(150):
-            await serial_clock.elapse(0.1)
+            await clock.elapse(0.1)
             if radio.radio_ready:
                 break
         _assert_public_serial_truth(server, responding=True)
         assert cable.opens == 2
-        await _finish(serial_clock, server.stop())
-        await _finish(serial_clock, radio.disconnect())
+        await _finish(clock, server.stop())
+        await _finish(clock, radio.disconnect())
         assert not link.io_available
         assert not link._link_health.no_reply
     finally:
-        await _finish(serial_clock, server.stop())
-        await _finish(serial_clock, radio.disconnect())
+        await _finish(clock, server.stop())
+        await _finish(clock, radio.disconnect())
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from rigplane.sdr.runtime import (
     build_source,
     register_source_kind,
     remote_only_env_updates,
+    resolve_legacy_sdr_options,
     resolve_sdr_config,
 )
 from rigplane.sdr.types import SdrConfig, SoapySourceSpec, UdpIqSourceSpec
@@ -35,7 +36,12 @@ def test_build_source_uses_registered_soapy_factory(
         seen.append(received)
         return provider
 
-    monkeypatch.setitem(sdr_runtime._SOURCE_FACTORIES, "soapy", factory)
+    from dataclasses import replace
+
+    kind = sdr_runtime._SOURCE_KINDS["soapy"]
+    monkeypatch.setitem(
+        sdr_runtime._SOURCE_KINDS, "soapy", replace(kind, factory=factory)
+    )
 
     assert build_source(spec) is provider
     assert seen == [spec]
@@ -85,7 +91,7 @@ def test_register_and_build_new_source_kind() -> None:
     try:
         assert build_source(SimpleNamespace(kind=kind)) is provider  # type: ignore[arg-type]
     finally:
-        sdr_runtime._SOURCE_FACTORIES.pop(kind, None)
+        sdr_runtime._SOURCE_KINDS.pop(kind, None)
 
 
 @pytest.mark.parametrize(
@@ -226,6 +232,38 @@ def test_env_overrides_map_to_sdrconfig_fields(monkeypatch: pytest.MonkeyPatch) 
         span_hz=600_000,
         invert_spectrum=True,
         extra_settings={"direct_samp": "2", "biastee": "true"},
+    )
+
+
+def test_legacy_flags_win_over_env_in_typed_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_sdr_env(monkeypatch)
+    monkeypatch.setenv("RIGPLANE_SCOPE_SOURCE", "sdr")
+    monkeypatch.setenv("RIGPLANE_SDR_DEVICE", "driver=env")
+    monkeypatch.setenv("RIGPLANE_SDR_SAMPLE_RATE", "2400000")
+    monkeypatch.setenv("RIGPLANE_SDR_GAIN", "18")
+    monkeypatch.setenv("RIGPLANE_SDR_INVERT", "1")
+    monkeypatch.setenv("RIGPLANE_SDR_SETTINGS", "env=1")
+    scope, spec = resolve_legacy_sdr_options(
+        scope_source="hardware",
+        device_args="driver=flag",
+        gain="auto",
+        invert_spectrum=False,
+        settings=[],
+    )
+    assert scope == "hardware"
+    assert spec == SoapySourceSpec(SdrConfig("driver=flag", sample_rate_hz=2_400_000))
+
+    scope, spec = resolve_legacy_sdr_options()
+    assert scope == "sdr"
+    assert spec == SoapySourceSpec(
+        SdrConfig(
+            "driver=env",
+            gain_db=18,
+            invert_spectrum=True,
+            extra_settings={"env": "1"},
+        )
     )
 
 

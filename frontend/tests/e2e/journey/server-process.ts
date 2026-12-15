@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { connect } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 /**
@@ -37,6 +39,26 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function logTail(file: string, maxBytes = 4096): string {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return '(no output)';
+    throw error;
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    const length = Math.min(size, maxBytes);
+    if (length === 0) return '(no output)';
+    const buffer = Buffer.alloc(length);
+    const bytesRead = fs.readSync(fd, buffer, 0, length, size - length);
+    return bytesRead === 0 ? '(no output)' : buffer.toString('utf8', 0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function portAcceptsConnections(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect({ host: '127.0.0.1', port }, () => {
@@ -61,7 +83,7 @@ async function until(deadlineMs: number, condition: () => Promise<boolean>): Pro
 
 export async function startJourneyServer(
   port: number,
-  freqHz: number,
+  freqHz: number | null,
   extraArgs: string[] = [],
   script = 'tests/e2e/journey_web_server.py',
 ): Promise<JourneyServerHandle> {
@@ -70,39 +92,54 @@ export async function startJourneyServer(
   if (await portAcceptsConnections(port)) {
     throw new Error(`something already listens on port ${port}; not starting a journey server on it`);
   }
-  const child = spawn(
-    'uv',
-    [
-      'run', 'python', script,
-      '--port', String(port), '--freq', String(freqHz),
-      ...extraArgs,
-    ],
-    { cwd: REPO_ROOT, detached: true, stdio: 'ignore' },
-  );
-  if (child.pid === undefined) {
-    throw new Error(`failed to spawn uv for the journey server on port ${port}`);
-  }
-  child.unref();
-  const apiUrl = `http://127.0.0.1:${port}/api/v1/state`;
-  const exited = () => child.exitCode !== null;
-  const answered = async () => {
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'journey-server-'));
+  const logFile = path.join(logDir, 'output.log');
+  let child: ReturnType<typeof spawn>;
+  try {
+    const fd = fs.openSync(logFile, 'a');
     try {
-      return (await fetch(apiUrl)).ok;
-    } catch {
-      return false;
+      child = spawn(
+        'uv',
+        [
+          'run', 'python', script,
+          '--port', String(port),
+          // null: a script (the remote station) that takes no --freq flag.
+          ...(freqHz === null ? [] : ['--freq', String(freqHz)]),
+          ...extraArgs,
+        ],
+        { cwd: REPO_ROOT, detached: true, stdio: ['ignore', fd, fd] },
+      );
+    } finally {
+      fs.closeSync(fd);
     }
-  };
-  const ready = await until(Date.now() + START_TIMEOUT_MS, async () => exited() || (await answered()));
-  if (exited()) {
-    throw new Error(`journey server on port ${port} exited with code ${child.exitCode} before ${apiUrl} answered`);
-  }
-  if (!ready) {
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-    } catch (error) {
-      if ((error as { code?: unknown }).code !== 'ESRCH') throw error;
+    const output = () => `\n--- journey server output (last 4 KiB) ---\n${logTail(logFile)}`;
+    if (child.pid === undefined) {
+      throw new Error(`failed to spawn uv for the journey server on port ${port}${output()}`);
     }
-    throw new Error(`${apiUrl} did not answer within ${START_TIMEOUT_MS} ms`);
+    child.unref();
+    const apiUrl = `http://127.0.0.1:${port}/api/v1/state`;
+    const exited = () => child.exitCode !== null;
+    const answered = async () => {
+      try {
+        return (await fetch(apiUrl)).ok;
+      } catch {
+        return false;
+      }
+    };
+    const ready = await until(Date.now() + START_TIMEOUT_MS, async () => exited() || (await answered()));
+    if (exited()) {
+      throw new Error(`journey server on port ${port} exited with code ${child.exitCode} before ${apiUrl} answered${output()}`);
+    }
+    if (!ready) {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch (error) {
+        if ((error as { code?: unknown }).code !== 'ESRCH') throw error;
+      }
+      throw new Error(`${apiUrl} did not answer within ${START_TIMEOUT_MS} ms${output()}`);
+    }
+  } finally {
+    fs.rmSync(logDir, { recursive: true, force: true });
   }
   let killed = false;
   return {

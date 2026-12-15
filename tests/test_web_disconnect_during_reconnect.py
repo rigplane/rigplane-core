@@ -22,6 +22,7 @@ import pytest
 
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.server import WebConfig, WebServer
 from test_web_server_coverage import _FakeWriter, _response_json
 
@@ -66,7 +67,10 @@ async def test_rest_disconnect_takes_owner_teardown_in_every_state(
 
 
 @pytest.mark.asyncio
-async def test_disconnect_during_recovery_backoff_stops_further_attempts() -> None:
+@pytest.mark.timeout(10)
+async def test_disconnect_during_recovery_backoff_stops_further_attempts(
+    virtual_clock: VirtualClock,
+) -> None:
     """A real IcomRadio mid-recovery: conn_state reads DISCONNECTED in the wait.
 
     Control discovery times out, the lifecycle recovery
@@ -98,16 +102,18 @@ async def test_disconnect_during_recovery_backoff_stops_further_attempts() -> No
     with patch.object(radio._control_phase, "_connect_once", _discovery_timeout):
         recovery = asyncio.create_task(radio.soft_reconnect())
         try:
-            for _ in range(250):
-                if (
+            # 1: the first attempt fails and parks on the inter-attempt
+            # backoff — a loop-delivered event, so wait for it without
+            # advancing the clock (that would fire the backoff timer).
+            await await_until(
+                lambda: (
                     attempts == 1
                     and radio.conn_state is RadioConnectionState.DISCONNECTED
                     and not radio.connected
-                ):
-                    break
-                await asyncio.sleep(0.02)
-            else:
-                pytest.fail("recovery did not reach the inter-attempt wait")
+                ),
+                timeout=5.0,
+                description="recovery to reach the inter-attempt wait",
+            )
             status, body = await _rest_disconnect(server)
             attempts_at_handler = attempts  # 1: first attempt failed, waiting
             assert status == 200  # 2: reply
@@ -115,7 +121,9 @@ async def test_disconnect_during_recovery_backoff_stops_further_attempts() -> No
             # 3: provider epoch invalidated (the real radio's teardown may
             # advance it again on its own; it must at least move once)
             assert server.command_state_store.provider_generation > generation
-            await asyncio.sleep(0.7)  # longer than the 0.5 s inter-attempt wait
+            # Longer than the 0.5 s inter-attempt wait: a recovery still
+            # alive would fire its backoff timer and start attempt 2.
+            await virtual_clock.elapse(0.7)
             assert attempts == attempts_at_handler  # 4: no further attempt
             assert recovery.done()  # 5: the recovery task ended
             assert lifecycle._recover_task is None  # 6: lifecycle owns nothing

@@ -14,7 +14,6 @@ their own field table.
 from __future__ import annotations
 
 import ast
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -53,6 +52,7 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.profiles import resolve_radio_profile
 from rigplane.radio_state import RadioState
 from rigplane.runtime._poller_types import LEGACY_COMMAND_NAMES
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers import ControlHandler
 from rigplane.web.radio_poller import (
     CommandQueue,
@@ -795,7 +795,10 @@ async def test_folded_family_queues_the_written_path_exactly_once(
 
 
 @pytest.mark.asyncio
-async def test_cw_pitch_readback_applies_the_value_the_radio_reports() -> None:
+@pytest.mark.timeout(30)
+async def test_cw_pitch_readback_applies_the_value_the_radio_reports(
+    virtual_clock: VirtualClock,
+) -> None:
     """A mismatched readback now lands in the store.
 
     ``_confirm_global_operator_write`` compared the readback against the
@@ -821,7 +824,7 @@ async def test_cw_pitch_readback_applies_the_value_the_radio_reports() -> None:
             path=path,
             value=600,
             source=SourceMetadata(source="poll_response", provider="test"),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=virtual_clock(),
             provider_generation=generation,
         )
     )
@@ -836,7 +839,7 @@ async def test_cw_pitch_readback_applies_the_value_the_radio_reports() -> None:
             path=path,
             value=650,
             source=SourceMetadata(source="poll_response", provider="test"),
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=virtual_clock(),
             provider_generation=generation,
         )
     )
@@ -892,8 +895,10 @@ class _QueueRecorder:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_coalesced_slider_burst_produces_one_dispatch_and_one_readback(
     monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
     """Ten superseded frames -> one enqueued command -> one readback.
 
@@ -915,8 +920,9 @@ async def test_coalesced_slider_burst_produces_one_dispatch_and_one_readback(
         "9.9.9",
         "IC-7300",
         server=SimpleNamespace(command_queue=queue),
+        clock=virtual_clock,
     )
-    handler._cmd_last["set_nr_level:0"] = time.monotonic()  # noqa: SLF001
+    handler._cmd_last["set_nr_level:0"] = virtual_clock()  # noqa: SLF001
 
     for index in range(10):
         await handler._handle_command(  # noqa: SLF001
@@ -926,6 +932,10 @@ async def test_coalesced_slider_burst_produces_one_dispatch_and_one_readback(
                 "params": {"level": index, "receiver": 0},
             }
         )
+    # The deferred flush sleeps out the 50 ms pacing window on this loop's
+    # clock: advance past it so the single queued flush fires, instead of
+    # waiting it out in real time.
+    await virtual_clock.elapse(0.06)
     for task in list(handler._cmd_flush_tasks.values()):  # noqa: SLF001
         await task
 

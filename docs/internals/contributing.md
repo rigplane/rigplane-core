@@ -55,7 +55,9 @@ workflow runs. What a contributor needs to know:
   paths, and the self-hosted `quick` job runs them (hardware-gated tests
   skip automatically without hardware env vars).
 - Documentation-only pull requests run no tests: `docs-only-quick.yml`
-  publishes the required `quick` status as success for such a head.
+  (on `pull_request`) publishes the required `quick` status as success for
+  such a head. It never checks out code and skips fork heads, whose
+  read-only token cannot publish the status.
 - To force a full matrix run on demand:
 
 ```bash

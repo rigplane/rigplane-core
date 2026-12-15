@@ -60,6 +60,7 @@ expression, evaluated to 60 minutes when that gate is true and 25 otherwise.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import tomllib
@@ -432,10 +433,41 @@ def _job_body(workflow_name: str, job_name: str) -> str:
     raise AssertionError(f"job `{job_name}` not found in {workflow_name}")
 
 
-def test_full_test_job_has_three_python_versions() -> None:
+def test_full_event_matrix_and_main_badges() -> None:
+    fresh = _job_body("full.yml", "fresh")
     body = _job_body("full.yml", "test")
-    assert 'python-version: ["3.11", "3.12", "3.13"]' in body, (
-        "full.yml test matrix must run 3 Python versions (3.11, 3.12, 3.13)"
+    match = re.search(
+        r"^      python-versions: \$\{\{ github\.event_name == 'schedule' && '([^']+)' \|\| '([^']+)' \}\}$",
+        fresh,
+        re.MULTILINE,
+    )
+    assert match, "fresh must select the matrix by event name"
+    scheduled, other = (json.loads(value) for value in match.groups())
+    for event, expected in (
+        ("schedule", ["3.12", "3.13"]),
+        ("push", ["3.11", "3.12", "3.13"]),
+        ("workflow_dispatch", ["3.11", "3.12", "3.13"]),
+    ):
+        assert (scheduled if event == "schedule" else other) == expected
+    assert (
+        "python-version: ${{ fromJSON(needs.fresh.outputs.python-versions) }}" in body
+    )
+    for name in (
+        "Extract version",
+        "Update tests badge",
+        "Update version badge",
+        "Update mypy badge",
+    ):
+        step = re.search(
+            rf"^      - name: {re.escape(name)}\n(.*?)(?=^      - |\Z)",
+            body,
+            re.M | re.S,
+        )
+        assert step, name
+        condition = "matrix.python-version == '3.12' && github.ref == 'refs/heads/main'"
+        assert f"        if: {condition}" in step.group(1), name
+    assert (
+        "matrix.python-version == '3.11' && github.ref == 'refs/heads/main'" not in body
     )
 
 
@@ -464,9 +496,7 @@ def test_full_schedule_and_workflow_dispatch_preserved() -> None:
     )
 
 
-def test_full_matrix_runs_twice_a_day_every_day() -> None:
-    """Adviser decision 2026-11-20: the scheduled full matrix runs at 06:00 and 18:00 UTC every
-    day. The old weekday 3-hourly cron took ~1.7 build slots all day ahead of merge-group jobs
-    and ran nothing on weekends; reverting to it must fail here."""
+def test_full_matrix_runs_once_a_day_every_day() -> None:
+    """MOR-5301: run the scheduled matrix daily at 06:00 UTC."""
     crons = re.findall(r'^\s*-\s*cron:\s*"([^"]+)"', _on_section("full.yml"), re.M)
-    assert crons == ["0 6,18 * * *"]
+    assert crons == ["0 6 * * *"]

@@ -9,6 +9,7 @@ from rigplane.commands.command_map import CommandMap
 from rigplane.core.exceptions import CommandError, CommandRejectedError, TimeoutError
 from rigplane.core.radio_protocol import RelativeVfoModeWritable, RelativeVfoState
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import await_until
 
 from _helpers import observe_selected_receiver
 from test_runtime_relative_vfo_frequency import FakeCivTransport, response
@@ -220,7 +221,7 @@ async def test_selection_methods_mark_epoch_until_completion(
     initial_epoch = radio._vfo_selection_epoch
     task = asyncio.create_task(getattr(radio, method)(*args, **kwargs))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await await_until(entered.is_set, description="selection send started")
         assert radio._vfo_selection_epoch != initial_epoch
         assert radio._vfo_selection_epoch % 2 == 0
         if ending == "cancel":
@@ -265,9 +266,11 @@ async def test_overlapping_selection_changes_stay_in_progress(
     tasks = []
     try:
         tasks.append(asyncio.create_task(radio.set_vfo_slot("B")))
-        await asyncio.wait_for(entered[0].wait(), 1)
+        await await_until(entered[0].is_set, description="first selection send started")
         tasks.append(asyncio.create_task(radio.swap_vfo_ab()))
-        await asyncio.wait_for(entered[1].wait(), 1)
+        await await_until(
+            entered[1].is_set, description="second selection send started"
+        )
         assert radio._vfo_selection_epoch % 2 == 0
         with pytest.raises(CommandRejectedError):
             await radio.write_relative_vfo_mode(0x01, selected=False)

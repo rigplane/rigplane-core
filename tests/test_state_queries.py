@@ -34,6 +34,8 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.profiles.rig_loader import discover_rigs
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime import _state_queries as state_queries_module
+from rigplane.core.radio_transport import RadioTransport
+from rigplane.runtime._state_queries import acquisition_profile_for_transport
 from rigplane.runtime._state_queries import availability_source_queries
 from rigplane.runtime._state_queries import build_state_queries
 from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
@@ -58,6 +60,13 @@ _BARE_SUBS = frozenset({0x12, 0x13, 0x1B, 0x1C})
 
 _FrameParts = tuple[int, int | None, bytes]
 _RIGS_DIR = Path(__file__).resolve().parents[1] / "rigs"
+
+
+def _connection_transports(profile: object) -> tuple[RadioTransport, ...]:
+    """The control links a profile's radio offers: USB serial, plus LAN."""
+    if getattr(profile, "has_lan", False):
+        return (RadioTransport.SERIAL, RadioTransport.LAN)
+    return (RadioTransport.SERIAL,)
 
 
 def _shipped_civ_models() -> tuple[str, ...]:
@@ -980,33 +989,40 @@ class TestBuildStateQueries:
         self, model: str
     ) -> None:
         profile = resolve_radio_profile(model=model)
-        acquisition = profile.state_acquisition
-        assert acquisition is not None
-        pollable = acquisition.pollable_paths()
-        assert pollable
+        # MOR-5463: on every link the radio offers, against the declaration
+        # and 0x25/0x26 meaning of that link.
+        for transport in _connection_transports(profile):
+            acquisition = acquisition_profile_for_transport(profile, transport)
+            assert acquisition is not None
+            pollable = acquisition.pollable_paths()
+            assert pollable
 
-        resolver = acquisition_query_resolver_for_profile(profile)
-        expected = []
-        for path in pollable:
-            if path == FieldPath.scope_control("display", "fixed_edge"):
-                continue  # No snapshot: the addressed slot is unknown.
-            query = resolver(path)
-            assert query is not None, f"{model}: unresolved declared path {path}"
-            if query.receiver is not None and not profile.supports_cmd29(
-                query.command, query.sub
-            ):
-                assert query.receiver == 0, (
-                    f"{model}: declared pollable path {path} has no "
-                    "executable receiver route"
+            resolver = acquisition_query_resolver_for_profile(
+                profile, transport=transport
+            )
+            expected = []
+            for path in pollable:
+                if path == FieldPath.scope_control("display", "fixed_edge"):
+                    continue  # No snapshot: the addressed slot is unknown.
+                query = resolver(path)
+                assert query is not None, (
+                    f"{model} ({transport}): unresolved declared path {path}"
                 )
-                query = replace(query, receiver=None)
-            if query not in expected:
-                expected.append(query)
+                if query.receiver is not None and not profile.supports_cmd29(
+                    query.command, query.sub
+                ):
+                    assert query.receiver == 0, (
+                        f"{model} ({transport}): declared pollable path {path} "
+                        "has no executable receiver route"
+                    )
+                    query = replace(query, receiver=None)
+                if query not in expected:
+                    expected.append(query)
 
-        queries = build_state_queries(profile)
-        assert queries
-        assert queries == expected
-        assert len(queries) == len(set(queries))
+            queries = build_state_queries(profile, transport=transport)
+            assert queries
+            assert queries == expected
+            assert len(queries) == len(set(queries))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("model", _shipped_civ_models())
@@ -1014,33 +1030,36 @@ class TestBuildStateQueries:
         self, model: str
     ) -> None:
         profile = resolve_radio_profile(model=model)
-        acquisition = profile.state_acquisition
-        assert acquisition is not None
-        pollable = tuple(
-            path
-            for path in acquisition.pollable_paths()
-            if path != FieldPath.scope_control("display", "fixed_edge")
-        )
-        sent: list[AcquisitionQueryCase] = []
+        for transport in _connection_transports(profile):
+            acquisition = acquisition_profile_for_transport(profile, transport)
+            assert acquisition is not None
+            pollable = tuple(
+                path
+                for path in acquisition.pollable_paths()
+                if path != FieldPath.scope_control("display", "fixed_edge")
+            )
+            sent: list[AcquisitionQueryCase] = []
 
-        async def sender(
-            query: AcquisitionQueryCase, _priority: str, _class: object = None
-        ) -> None:
-            sent.append(query)
+            async def sender(
+                query: AcquisitionQueryCase, _priority: str, _class: object = None
+            ) -> None:
+                sent.append(query)
 
-        executor = IcomCivAcquisitionExecutor(
-            sender,
-            resolve_query=acquisition_query_resolver_for_profile(profile),
-            supports_cmd29=profile.supports_cmd29,
-        )
-        result = await executor.execute(  # type: ignore[arg-type]
-            SimpleNamespace(paths=pollable, priority="background"),
-            already_sent_paths=frozenset(),
-        )
+            executor = IcomCivAcquisitionExecutor(
+                sender,
+                resolve_query=acquisition_query_resolver_for_profile(
+                    profile, transport=transport
+                ),
+                supports_cmd29=profile.supports_cmd29,
+            )
+            result = await executor.execute(  # type: ignore[arg-type]
+                SimpleNamespace(paths=pollable, priority="background"),
+                already_sent_paths=frozenset(),
+            )
 
-        assert result.sent_paths == pollable
-        assert result.failed_paths == ()
-        assert sent == build_state_queries(profile)
+            assert result.sent_paths == pollable, transport
+            assert result.failed_paths == (), transport
+            assert sent == build_state_queries(profile, transport=transport)
 
     def test_ic9700_polling_paths_have_exact_executable_query_parity(self) -> None:
         profile = resolve_radio_profile(model="IC-9700")

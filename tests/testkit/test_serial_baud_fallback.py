@@ -25,6 +25,7 @@ from rigplane.cli import _print_serial_identity_no_response
 from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.exceptions import CommandRejectedError
 from rigplane.exceptions import ConnectionError as RigplaneConnectionError
+from rigplane.testing.timing import VirtualClock, await_until
 
 from rigplane_testkit.serial import CivSerialFake
 from testkit.ic7300_fakes import FIXTURES, ic7300_usb_fake
@@ -344,14 +345,21 @@ async def test_retired_attempt_does_not_sweep() -> None:
         await radio.disconnect()
 
 
-async def test_interrupted_sweep_puts_the_starting_baud_back() -> None:
+@pytest.mark.timeout(30)
+async def test_interrupted_sweep_puts_the_starting_baud_back(
+    virtual_clock: VirtualClock,
+) -> None:
     fake = ic7300_usb_fake(answers_at_baud=_NO_BAUD)
     radio = _radio(fake)
     task = asyncio.create_task(radio.connect())
     try:
-        async with asyncio.timeout(5):  # hang guard only
-            while _SWEEP[0] not in fake.frame_bauds:  # the trial query was sent
-                await asyncio.sleep(0.01)
+        # The profile-baud answer window (0.2 s) runs on loop time: move the
+        # virtual clock past it so the sweep retunes and sends the trial query.
+        await virtual_clock.elapse(0.3)
+        await await_until(
+            lambda: _SWEEP[0] in fake.frame_bauds,
+            description="the trial query to be sent",
+        )
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task

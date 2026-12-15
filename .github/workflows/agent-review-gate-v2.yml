@@ -1,9 +1,11 @@
 name: Agent Review Gate v2 observation
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+  # pull_request_target was removed 2026-12-07: GitHub blocks the event by
+  # default in public repositories without an applicable Actions event policy
+  # (enforced 2026-12-02; every pull_request_target run ended in
+  # startup_failure before any job started). Observation continues on the
+  # issue_comment leg, which runs the same base-controlled evaluation.
   issue_comment:
     types: [created, edited, deleted]
 
@@ -25,17 +27,18 @@ concurrency:
   # check run on the PR head while the replacement run's check run attaches to
   # main; serial eval runs in the per-PR eval group are cheap and preserve
   # order without orphaning the head's publisher row.
-  group: agent-review-gate-v2-${{ github.event.issue.pull_request && github.event.issue.number || github.event.pull_request.number }}-${{ ((github.event.pull_request.state || github.event.issue.state || 'open') == 'open' && (github.event_name == 'pull_request_target' && (github.event.action != 'edited' || github.event.changes.base) || (github.event.issue.pull_request && (contains(github.event.comment.body, 'Agent Review:') || contains(github.event.changes.body.from, 'Agent Review:'))))) && 'eval' || github.run_id }}
+  group: agent-review-gate-v2-${{ github.event.issue.pull_request && github.event.issue.number || github.event.pull_request.number }}-${{ ((github.event.pull_request.state || github.event.issue.state || 'open') == 'open' && (github.event.issue.pull_request && (contains(github.event.comment.body, 'Agent Review:') || contains(github.event.changes.body.from, 'Agent Review:')))) && 'eval' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   publish:
     name: Trusted review observation publisher
-    # issue_comment legs use the same verdict-relevance predicate as
-    # agent-review-gate.yml; pull_request_target 'edited' is skipped unless
-    # the base changed, the only edit that can move the observation domain.
+    # The issue_comment leg uses the same verdict-relevance predicate as
+    # agent-review-gate.yml. (The pull_request_target leg was removed
+    # 2026-12-07: GitHub blocks the event in public repositories without an
+    # applicable Actions event policy.)
     # MOR-4524: an edit, label or comment on a closed or merged PR publishes nothing.
-    if: (github.event.pull_request.state || github.event.issue.state || 'open') == 'open' && (github.event_name == 'pull_request_target' && (github.event.action != 'edited' || github.event.changes.base) || (github.event.issue.pull_request && (contains(github.event.comment.body, 'Agent Review:') || contains(github.event.changes.body.from, 'Agent Review:'))))
+    if: (github.event.pull_request.state || github.event.issue.state || 'open') == 'open' && (github.event.issue.pull_request && (contains(github.event.comment.body, 'Agent Review:') || contains(github.event.changes.body.from, 'Agent Review:')))
     runs-on: [self-hosted, Linux, light]
     timeout-minutes: 3
     permissions:

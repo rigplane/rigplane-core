@@ -27,6 +27,7 @@ from rigplane.diagnostics import (
     ReportSubmitted,
 )
 from rigplane.diagnostics import _discovery
+from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers.diagnostics import (
     PREVIEW_TTL_SECONDS,
     DiagnosticsHandler,
@@ -711,8 +712,9 @@ def test_diagnostics_upload_error_subtype_translation() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_concurrent_send_uploads_only_once(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, virtual_clock: VirtualClock
 ) -> None:
     """Two concurrent sends with the same valid CSRF must upload exactly once.
 
@@ -721,12 +723,13 @@ async def test_concurrent_send_uploads_only_once(
     the lock window (double-click, retry) would BOTH pass the ``consumed``
     check before either marked the session consumed → bundle uploaded twice.
 
-    The test mocks ``upload_bundle`` with a small ``asyncio.sleep`` so the
-    first coroutine reliably yields (releasing its event-loop slot) after
-    releasing the handler lock, giving the second coroutine a window to
-    enter the critical section. Without the fix, both reach
-    ``upload_bundle``; with the fix, the second sees ``consumed=True`` set
-    inside the lock by the first and is rejected.
+    The test runs on the shared virtual clock and mocks ``upload_bundle``
+    with a bare ``asyncio.sleep(0)`` yield so the first coroutine reliably
+    yields (releasing its event-loop slot, no wall time) after releasing the
+    handler lock, giving the second coroutine a window to enter the critical
+    section. Without the fix, both reach ``upload_bundle``; with the fix,
+    the second sees ``consumed=True`` set inside the lock by the first and
+    is rejected.
     """
     _register_test_contributor()
     _stub_dirs(monkeypatch, tmp_path)
@@ -736,9 +739,11 @@ async def test_concurrent_send_uploads_only_once(
         report = ReportSubmitted("r1", "https://x", 0, "anonymous")
 
         async def _slow_upload(*_args: Any, **_kwargs: Any) -> ReportSubmitted:
-            # Yield once so the second coroutine can enter handle_send and
-            # try to acquire the lock while the first is awaiting upload.
-            await asyncio.sleep(0.01)
+            # Yield one event-loop turn so the second coroutine can enter
+            # handle_send and try to acquire the lock while the first is
+            # parked in upload. A bare sleep(0) schedules nothing on any
+            # clock, so no elapse is needed on the virtual loop.
+            await asyncio.sleep(0)
             return report
 
         with patch(

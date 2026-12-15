@@ -11,7 +11,9 @@
  * the Hz" and "there is no Hz to show". The states, checked in this order
  * (design §1 truth table):
  *
- *  1. `unsupported`      — no `filter_width` capability at all;
+ *  1. `unsupported`      — no `filter_width_readback` capability at all
+ *                          (MOR-5172: the width READING is unobservable; the
+ *                          write-side `filter_width` tag is irrelevant here);
  *     A mode exclusion returns `not-observed` so the row uses the field's
  *     localized availability reason.
  *  2. `narrow`           — NARROW confirmed on AND the width leaf withheld
@@ -73,7 +75,10 @@ export function deriveFilterWidthDisplay(
   caps: Capabilities | null,
   receiver: ReceiverId,
 ): FilterWidthDisplay {
-  if (!hasCap(caps, 'filter_width')) return { state: 'unsupported' };
+  // MOR-5172: READ-side gate — the width row follows the loader-derived
+  // readback tag (a width reading can arrive, e.g. the read-only G7250
+  // width), never the write-side `filter_width`.
+  if (!hasCap(caps, 'filter_width_readback')) return { state: 'unsupported' };
   const base = receiver === 'SUB' ? 'sub.' : 'main.';
   const rx = receiver === 'SUB' ? state?.sub : state?.main;
   const widthStatus = state?.fieldStatus?.[`${base}filterWidth`];

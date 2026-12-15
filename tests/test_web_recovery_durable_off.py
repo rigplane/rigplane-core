@@ -43,6 +43,7 @@ import pytest
 
 from rigplane import transport as transport_module
 from rigplane.core.radio_protocol import ManagedTxSupervisor
+from rigplane.core.state_store import FreshnessClock
 from rigplane.core.tx_safety import (
     ProviderPttObservation,
     RadioTx,
@@ -728,7 +729,7 @@ async def test_reconnect_selects_a_after_refetch_once_per_real_epoch(
     )
     from rigplane.core.state_pipeline_contracts import FieldPath
 
-    poller, radio, store = connect_vfo_poller()
+    poller, radio, store, _freshness = connect_vfo_poller(freshness=FreshnessClock())
     server = WebServer(radio)
     server._radio_poller = poller
     server._config.read_only = read_only
@@ -775,7 +776,7 @@ async def test_explicit_disconnect_connect_uses_the_same_new_epoch_policy() -> N
         observe_connect_ptt_read,
     )
 
-    poller, radio, store = connect_vfo_poller()
+    poller, radio, store, _freshness = connect_vfo_poller(freshness=FreshnessClock())
     server = WebServer(radio)
     server._radio_poller = poller
     _observe_ptt(store, False)
@@ -831,7 +832,7 @@ async def test_operator_disconnect_leaves_no_fresh_radio_field() -> None:
     )
     from test_radio_poller_tx_interlock import connect_vfo_poller
 
-    poller, radio, store = connect_vfo_poller()
+    poller, radio, store, _freshness = connect_vfo_poller(freshness=FreshnessClock())
     server = WebServer(radio)
     server._radio_poller = poller
     assert server.command_state_store is store
@@ -867,7 +868,7 @@ async def test_reconnect_with_ptt_aged_by_refetch_reads_rx_before_selecting_a() 
     )
     from rigplane.core.state_pipeline_contracts import FieldPath
 
-    poller, radio, store = connect_vfo_poller()
+    poller, radio, store, _freshness = connect_vfo_poller(freshness=FreshnessClock())
     server = WebServer(radio)
     server._radio_poller = poller
     radio._civ_epoch += 1

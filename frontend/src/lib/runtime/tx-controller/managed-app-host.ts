@@ -77,10 +77,13 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       // freshness is invalidated. The last known generation and the latched
       // history survive, so the fault line stays until a fresh snapshot
       // supersedes it — and a same-generation reconnect finds it intact.
+      // The MOR-5457 claim rule below applies here unchanged.
       if (providerGeneration !== null) {
+        const wasFresh = controller.snapshot().fresh;
         providerGeneration = null;
         contextRevision++;
         controller.invalidate();
+        if (wasFresh) controller.clearClaim();
       }
       startRefresh();
       return;
@@ -89,6 +92,11 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       && lastKnownProviderGeneration !== next;
     lastKnownProviderGeneration = next;
     if (providerGeneration !== next) {
+      // MOR-5457: a generation change while the previous state was still
+      // fresh is a radio change — the retained claim belongs to the old
+      // radio and clears. A generation change arriving through a stale
+      // reconnect gap keeps the claim until positive RX evidence.
+      const wasFresh = controller.snapshot().fresh;
       providerGeneration = next;
       contextRevision++;
       // A confirmed generation that differs from the previous KNOWN one is
@@ -98,6 +106,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       // freshness and keep the history through `invalidate()`.
       if (isNewAuthority) controller.resetForNewAuthority();
       else controller.invalidate();
+      if (wasFresh) controller.clearClaim();
     }
     startRefresh();
   };
@@ -146,7 +155,14 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
         });
       }
     });
-    offBarrier = bindings.registerPreDisconnectBarrier(release);
+    // The pre-disconnect barrier is the intentional-disconnect signal
+    // (MOR-5457): after releasing, the retained claim clears so no lamp
+    // stays lit for a radio the user chose to leave. Lifecycle releases
+    // (page hide, blur) are not disconnects and keep the claim.
+    offBarrier = bindings.registerPreDisconnectBarrier(async () => {
+      await release();
+      controller.clearClaim();
+    });
     offLifecycle = bindings.lifecycleReleaseSource(() => { void release(); });
     setContext(contextKey, facade);
     return Object.freeze({ refreshAuthority, release, dispose });

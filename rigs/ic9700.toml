@@ -300,11 +300,9 @@ modes = [1, 2, 3]
 labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
 
 [scan_types]
-# CI-V 0x0E family: source IC-9700 CI-V Reference Guide (Icom, 2019) p.4,
-# cross-checked against IC-7300/IC-7610's identical table (MOR-2007
-# ruling 4). 0x13 = fine dF scan, absent from the old code-level
-# VALID_SCAN_TYPES frozenset this domain replaces.
+# CI-V 0x0E: IC-9700 CI-V Reference Guide (Icom, 2019), p.4.
 values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "ΔF scan", "18" = "Fine programmed scan", "19" = "Fine ΔF scan", "34" = "Memory scan", "35" = "Select memory scan" }
 
 [scan_resume]
 # CI-V 0x0E family: source IC-9700 CI-V Reference Guide (Icom, 2019) p.4 --
@@ -313,6 +311,7 @@ values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23]
 # VALID_SCAN_RESUME frozenset which accepted 0xD0-0xD3 on every radio
 # (MOR-2007 ruling 4).
 values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
 
 [antenna]
 # CI-V 0x12: single antenna, no RX antenna

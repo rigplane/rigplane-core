@@ -16,6 +16,7 @@ from rigplane.core.command_service import (
 )
 from rigplane.core.state_store import StateStore
 from rigplane.runtime._poller_types import CommandQueue
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 def test_canonical_queue_keys_use_name_and_target_instead_of_intent_type():
@@ -55,8 +56,11 @@ class _FalsyExecutor(SimpleNamespace):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("fail_override", [False, True], ids=["complete", "failure"])
-async def test_per_call_executor_isolated_from_default_and_cleans_up(fail_override):
+async def test_per_call_executor_isolated_from_default_and_cleans_up(
+    virtual_clock: VirtualClock, fail_override: bool
+) -> None:
     store = StateStore()
     before = store.snapshot().fields
     default = SimpleNamespace(
@@ -64,7 +68,7 @@ async def test_per_call_executor_isolated_from_default_and_cleans_up(fail_overri
             return_value=CommandExecutionResult(details={"executor": "default"})
         )
     )
-    service = CommandService(executor=default, state_store=store)
+    service = CommandService(executor=default, state_store=store, clock=virtual_clock)
     intent = command_intent_from_request(
         "set_rf_gain",
         {"level": 73},
@@ -88,18 +92,22 @@ async def test_per_call_executor_isolated_from_default_and_cleans_up(fail_overri
     override = _FalsyExecutor(execute=AsyncMock(side_effect=held_override))
     task = asyncio.create_task(service.execute(intent, executor=override))
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="override executor to start",
+        )
         assert service._executor is default
         assert service.pending_overlays(
             source="websocket", session_id="foundation", command_id=intent.id
         )
-        result = await asyncio.wait_for(service.execute(overlap), timeout=1.0)
+        result = await service.execute(overlap)
         assert result.executor_result.details == {"executor": "default"}
         assert not task.done()
         release.set()
         if fail_override:
             with pytest.raises(RuntimeError, match="override rejected") as caught:
-                await asyncio.wait_for(task, timeout=1.0)
+                await task
             assert caught.value is error
             assert (
                 service.pending_overlays(
@@ -108,9 +116,9 @@ async def test_per_call_executor_isolated_from_default_and_cleans_up(fail_overri
                 == ()
             )
         else:
-            result = await asyncio.wait_for(task, timeout=1.0)
+            result = await task
             assert result.executor_result.details == {"executor": "override"}
-        result = await asyncio.wait_for(service.execute(follow_on), timeout=1.0)
+        result = await service.execute(follow_on)
         assert result.executor_result.details == {"executor": "default"}
         assert service._executor is default
         default.execute.assert_has_awaits([call(overlap), call(follow_on)])

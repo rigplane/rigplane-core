@@ -45,6 +45,30 @@ class ManagedTxActuationRefused(CommandError):
         self.reason = reason
 
 
+#: What an accepted-but-silent key leaves in ``ManagedTxState.notice``
+#: (MOR-5433): the key command was accepted yet the existing readback kept
+#: reporting receive. A plain code, not a sentence. It is a notice, not
+#: an error: it lives in its own field so no projection can read it as a
+#: failed state, it survives the release that follows so the notice
+#: outlives the over, and the next accepted key clears it (``_on``).
+RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
+
+#: What an accepted key with an unreadable TX state leaves in
+#: ``ManagedTxState.notice`` (MOR-5433 round 2): the key command was
+#: accepted yet at the same one-shot deadline the readback was neither
+#: clearly-receive nor clearly-transmit — unknown, stale, or the radio
+#: stopped answering. Same notice-only lifecycle as
+#: ``RADIO_NOT_TRANSMITTING_LAST_ERROR``: it survives the release that
+#: follows, the next accepted key clears it, and it never refuses, unkeys,
+#: or blocks anything.
+TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
+
+#: Every MOR-5433 notice code (kept name for existing importers).
+NOTICE_LAST_ERRORS = frozenset(
+    {RADIO_NOT_TRANSMITTING_LAST_ERROR, TX_STATE_UNKNOWN_LAST_ERROR}
+)
+
+
 class ReleasePlan(StrEnum):
     PTT_RELEASE = "ptt_release"
     FORCE_RELEASE = "force_release"
@@ -124,6 +148,8 @@ class ManagedTxState:
     current_abort_token: EffectToken | None = None
     last_actuation: ActuationDiagnostic | None = None
     last_error: str | None = None
+    #: MOR-5433 notice about what the radio answered; never an error.
+    notice: str | None = None
     abort_errors: tuple[AbortError, ...] = ()
 
     def __post_init__(self) -> None:
@@ -235,8 +261,6 @@ def submission_refusal_reason(
     reason = getattr(transition, "reason", None)
     if isinstance(reason, ManagedTxRefusalReason):
         return reason
-    if submission_refused_for_release_debt(submission):
-        return ManagedTxRefusalReason.RELEASE_IN_PROGRESS
     intent = getattr(getattr(transition, "state", None), "intent", None)
     owner_token = getattr(intent, "owner_token", None)
     if (
@@ -246,25 +270,6 @@ def submission_refusal_reason(
     ):
         return ManagedTxRefusalReason.TX_HELD_BY_OTHER
     return ManagedTxRefusalReason.OTHER
-
-
-def submission_refused_for_release_debt(submission: object) -> bool:
-    """Whether a refused receipt proves a release is still owed (MOR-3810).
-
-    Only the receipt's immutable transition state is evidence (the MOR-3684
-    discipline): a rejected key-down returns the held state, and
-    ``release_required`` together with an RX intent means a release is
-    being sought, not a latched transmit (which also owes a release) or a
-    missing authority.
-    """
-    state = getattr(getattr(submission, "transition", None), "state", None)
-    return (
-        getattr(submission, "outcome", None) is ManagedTxOutcome.REJECTED
-        and state is not None
-        and bool(getattr(state, "release_required", False))
-        and getattr(getattr(state, "intent", None), "kind", None)
-        is ManagedTxIntentKind.RX
-    )
 
 
 def _token(
@@ -278,6 +283,17 @@ def _token(
         state.effect_epoch if effect_epoch is None else effect_epoch,
         attempt_id,
     )
+
+
+def _refuse_for_force_release_debt(state: ManagedTxState) -> bool:
+    """Whether a key must wait for a non-ordinary release debt (MOR-5576).
+
+    Only the debt an ordinary release leaves behind (``PTT_RELEASE``)
+    admits a rapid re-key. A ``FORCE_RELEASE`` debt — the startup unkey,
+    a failed key, a link loss — refuses exactly as before. The release
+    plan already tells the two apart, so no new flag is needed.
+    """
+    return state.release_required and state.release_plan is not ReleasePlan.PTT_RELEASE
 
 
 def _on(
@@ -299,6 +315,7 @@ def _on(
         pending_effect=effect,
         current_abort_token=None,
         last_error=None,
+        notice=None,
     )
     return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
 
@@ -324,6 +341,9 @@ def _settle(state: ManagedTxState, event: ActuationSettled) -> ManagedTxTransiti
                 if event.result is ActuationResult.ACCEPTED
                 else settled.release_plan
             ),
+            # MOR-5433 notices live in ``notice`` and are untouched here:
+            # a clean release must not clear them, and the next accepted
+            # key clears them in ``_on``.
             last_error=(
                 None
                 if event.result is ActuationResult.ACCEPTED
@@ -359,17 +379,25 @@ def reduce_managed_tx(
     if isinstance(event, PttDown):
         if state.intent == ManagedTxIntent.ptt(event.owner_token):
             return ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
-        if state.intent.kind is not ManagedTxIntentKind.RX or state.release_required:
+        if state.intent.kind is not ManagedTxIntentKind.RX:
             return ManagedTxTransition(
                 state,
                 ManagedTxOutcome.REJECTED,
                 reason=(
-                    ManagedTxRefusalReason.RELEASE_IN_PROGRESS
-                    if state.intent.kind is ManagedTxIntentKind.RX
-                    else ManagedTxRefusalReason.TX_HELD_BY_OTHER
+                    ManagedTxRefusalReason.TX_HELD_BY_OTHER
                     if state.intent.kind is ManagedTxIntentKind.PTT
                     else ManagedTxRefusalReason.OTHER
                 ),
+            )
+        # MOR-5576: only the debt of an ordinary release admits a rapid
+        # re-key. A FORCE_RELEASE debt (startup unkey, failed key, link
+        # loss) still refuses exactly as before; the release plan already
+        # tells the two apart, so no new flag is needed.
+        if _refuse_for_force_release_debt(state):
+            return ManagedTxTransition(
+                state,
+                ManagedTxOutcome.REJECTED,
+                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
             )
         return _on(
             state,
@@ -381,15 +409,17 @@ def reduce_managed_tx(
     if isinstance(event, TransmitOn):
         if state.intent.kind is ManagedTxIntentKind.TRANSMIT:
             return ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
-        if state.intent.kind is not ManagedTxIntentKind.RX or state.release_required:
+        if state.intent.kind is not ManagedTxIntentKind.RX:
             return ManagedTxTransition(
                 state,
                 ManagedTxOutcome.REJECTED,
-                reason=(
-                    ManagedTxRefusalReason.RELEASE_IN_PROGRESS
-                    if state.intent.kind is ManagedTxIntentKind.RX
-                    else ManagedTxRefusalReason.TX_HELD_BY_OTHER
-                ),
+                reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
+            )
+        if _refuse_for_force_release_debt(state):
+            return ManagedTxTransition(
+                state,
+                ManagedTxOutcome.REJECTED,
+                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
             )
         return _on(
             state,

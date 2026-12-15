@@ -8,7 +8,9 @@ loop and the control-transport state gate in
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Coroutine
 from types import SimpleNamespace
+from typing import Any, TypeVar
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -19,6 +21,75 @@ from rigplane.core.transport import ConnectionState
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.session_lifecycle import AttemptOutcome, AttemptResult
+from rigplane.testing.timing import VirtualClock, await_until
+
+T = TypeVar("T")
+
+
+async def _run_with_clock(
+    clock: VirtualClock,
+    step: str,
+    coro: Coroutine[Any, Any, T],
+    *,
+    budget_s: float = 30.0,
+    granule_s: float = 0.05,
+) -> T:
+    """Run ``coro`` to completion while advancing ``clock`` (MOR-4075).
+
+    Awaiting the coroutine directly would freeze on a virtual timer nobody
+    advances; each :meth:`VirtualClock.elapse` step fires every timer on the
+    way and settles loop callbacks. On success the coroutine's own result is
+    returned; only an exhausted budget raises ``AssertionError`` (never a
+    timeout error), cancelling the step first so nothing keeps running into
+    teardown.
+    """
+    task = asyncio.create_task(coro)
+    spent = 0.0
+    try:
+        while not task.done():
+            if spent >= budget_s:
+                break
+            await clock.elapse(min(granule_s, budget_s - spent))
+            spent += granule_s
+        if task.done():
+            return task.result()
+    except BaseException:  # noqa: BLE001 — must free the step task
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        raise
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    raise AssertionError(f"{step} did not finish within {budget_s:g} virtual s")
+
+
+async def _elapse_until(
+    clock: VirtualClock,
+    description: str,
+    condition: Callable[[], bool],
+    *,
+    budget_s: float = 5.0,
+    granule_s: float = 0.05,
+) -> None:
+    """Advance ``clock`` in ``granule_s`` steps until ``condition`` holds.
+
+    A virtual-time bound for a loop-delivered event (no raised timeout): only
+    an exhausted budget raises ``AssertionError``.
+    """
+    spent = 0.0
+    while not condition():
+        if spent >= budget_s:
+            raise AssertionError(
+                f"{description} did not happen within {budget_s:g} virtual s"
+            )
+        await clock.elapse(granule_s)
+        spent += granule_s
 
 
 def _exhaustion_radio() -> tuple[IcomRadio, list[dict]]:
@@ -62,8 +133,10 @@ def _exhaustion_radio() -> tuple[IcomRadio, list[dict]]:
     return radio, statuses
 
 
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("failure", ["timeout", "busy_reject"])
 async def test_handed_off_loop_survives_failed_attempts_until_user_disconnect(
+    virtual_clock: VirtualClock,
     failure: str,
 ) -> None:
     """Recovery exhaustion hands off to the real resident reconnect loop.
@@ -112,13 +185,11 @@ async def test_handed_off_loop_survives_failed_attempts_until_user_disconnect(
                     "next_retry_seconds": radio._reconnect_delay,
                 }
             ]
-            parked_wait = asyncio.create_task(parked.wait())
-            await asyncio.wait(
-                {parked_wait, loop_task},
-                timeout=5.0,
-                return_when=asyncio.FIRST_COMPLETED,
+            await _elapse_until(
+                virtual_clock,
+                "the third reconnect round to park",
+                lambda: parked.is_set() or loop_task.done(),
             )
-            parked_wait.cancel()
             assert not loop_task.done(), "a failed attempt ended the loop"
             assert radio._reconnect_task is loop_task
             assert len(entry_states) == 3
@@ -127,11 +198,15 @@ async def test_handed_off_loop_survives_failed_attempts_until_user_disconnect(
             assert [s["attempt"] for s in statuses] == [1, 1, 2, 3]
             assert status_states == [RadioConnectionState.RECONNECTING] * 4
 
-            await radio.disconnect()
-            await asyncio.wait({loop_task}, timeout=2.0)
+            await _run_with_clock(virtual_clock, "user disconnect", radio.disconnect())
+            await await_until(
+                loop_task.done,
+                timeout=5.0,
+                description="the reconnect loop to exit after user disconnect",
+            )
             assert loop_task.done()
             assert radio._conn_state is RadioConnectionState.DISCONNECTED
-            await asyncio.sleep(0.3)
+            await virtual_clock.elapse(0.3)
             assert len(entry_states) == 3
             assert len(statuses) == 4
     finally:
@@ -143,7 +218,10 @@ async def test_handed_off_loop_survives_failed_attempts_until_user_disconnect(
         radio._conn_state = RadioConnectionState.DISCONNECTED
 
 
-async def test_user_disconnect_during_lifecycle_recovery_starts_no_loop() -> None:
+@pytest.mark.timeout(60)
+async def test_user_disconnect_during_lifecycle_recovery_starts_no_loop(
+    virtual_clock: VirtualClock,
+) -> None:
     """A user ``disconnect`` while the escalated recovery's lifecycle attempt
     is in flight cancels that recovery; the cancellation is not taken for
     exhaustion, so no reconnect loop starts afterwards."""
@@ -163,13 +241,21 @@ async def test_user_disconnect_during_lifecycle_recovery_starts_no_loop() -> Non
     recovery = radio._civ_runtime._reconnect_task
     assert recovery is not None
     try:
-        await asyncio.wait_for(entered.wait(), 5.0)
-        await radio.disconnect()
-        await asyncio.wait({recovery}, timeout=2.0)
+        await await_until(
+            entered.is_set,
+            timeout=5.0,
+            description="the recovery attempt to start",
+        )
+        await _run_with_clock(virtual_clock, "user disconnect", radio.disconnect())
+        await await_until(
+            recovery.done,
+            timeout=5.0,
+            description="the recovery task to finish cancelling",
+        )
         assert recovery.cancelled()
         assert radio._reconnect_task is None
         assert radio._conn_state is RadioConnectionState.DISCONNECTED
-        await asyncio.sleep(0.3)
+        await virtual_clock.elapse(0.3)
         assert radio._reconnect_task is None
         assert statuses == []
     finally:

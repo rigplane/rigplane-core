@@ -33,11 +33,12 @@ live request path.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from rigplane.core.serial_open import SerialOpenOsError
+from rigplane.sdr.types import IqFailureReason
 
 __all__ = [
     "VfoSlotPublic",
@@ -45,6 +46,7 @@ __all__ = [
     "FixedEdgePublic",
     "ScopeControlsPublic",
     "FieldStatusPublic",
+    "UnavailableReasonPublic",
     "KnownTxTargetPublic",
     "UnknownTxTargetPublic",
     "TxTargetPublic",
@@ -56,6 +58,8 @@ __all__ = [
     "MonitorMuteSavedAfPublic",
     "MonitorMutePublic",
     "AudioDeviceCandidatePublic",
+    "AudioCandidateSummaryPublic",
+    "AudioStartFailureDetailPublic",
     "AudioReceiveFailurePublic",
     "AudioReceivePublic",
     "ManagedTxIntentPublic",
@@ -236,6 +240,22 @@ class ScopeControlsPublic(_Strict):
     fixedEdge: FixedEdgePublic | None = None
 
 
+class UnavailableReasonPublic(_Strict):
+    """Profile-declared reason an ``available_when`` condition excludes the
+    field (MOR-5710).
+
+    ``code`` is a catalog token the frontend resolves under
+    ``core.disabledReason.*``; ``limitHz`` is its optional numeric parameter
+    (e.g. the 60000000 of an FTX-1 ATT ceiling, rendered "60 MHz"). Served
+    only while the profile's clauses read false and the failing ones are the
+    numeric-bound clauses the reason vocabulary describes
+    (``acquisition_scheduler.resolve_available_when``).
+    """
+
+    code: str
+    limitHz: int | None = None
+
+
 class FieldStatusPublic(_Strict):
     """Per-field freshness / availability entry (snapshot path only).
 
@@ -243,6 +263,8 @@ class FieldStatusPublic(_Strict):
     ``source`` and ``quality``. A declared read failure adds a
     ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
     that contradicts a profile availability condition.
+    ``unavailableReason`` carries the profile's own wording for an
+    ``available_when`` gap (MOR-5710).
 
     ``available`` and ``stale`` come from an observed entry's freshness
     (``runtime_helpers._freshness_availability``). ``missing``,
@@ -262,6 +284,7 @@ class FieldStatusPublic(_Strict):
     availability: Literal["missing", "available", "stale", "unavailable", "undeclared"]
     message: str | None = None
     unavailableMode: str | None = None
+    unavailableReason: UnavailableReasonPublic | None = None
     lastObservedMonotonic: float | None = None
     maxAge: float | None = None
     source: dict[str, object] | None = None
@@ -379,6 +402,11 @@ class RadioHealthPublic(_Strict):
     # screen hidden (operator on a front-panel menu or another screen,
     # MOR-3690). Absent until it has judged; False once the scope is visible.
     scopeHidden: bool | None = None
+    # MOR-5640: the state behind a True ``scopeHidden`` — the radio's panel
+    # scope reads OFF (0x27 0x10), its waveform output reads OFF (0x27
+    # 0x11), or both read ON while frames stop (``silent``, the MOR-3690
+    # menu case). Absent until a hidden verdict carries one.
+    scopeHiddenCause: Literal["scope_off", "output_off", "silent"] | None = None
 
 
 class RadioDetailPublic(_Strict):
@@ -425,11 +453,40 @@ class AudioDeviceCandidatePublic(_Strict):
     nearRadio: bool
 
 
+class AudioCandidateSummaryPublic(_Strict):
+    """One device the OS lists for the radio, without its id, name or path
+    (MOR-5389): what an RX-start failure ``detail`` may describe."""
+
+    direction: str
+    hostApi: str
+    nearRadio: bool
+    nameClass: str
+
+
+class AudioStartFailureDetailPublic(_Strict):
+    """Why an RX-start failure happened behind its category (MOR-5389):
+    the internal reason, and what the OS lists (``None`` when no list was
+    taken). ``pairingCheck`` can give a more specific cause for a pairing
+    refusal."""
+
+    reason: str
+    candidates: list[AudioCandidateSummaryPublic] | None
+    pairingCheck: str = Field(default=None)
+    treeReadCause: Literal[
+        "native_pending", "powershell_fallback", "pool_saturated"
+    ] = Field(default=None)
+    treeReadDurationMs: int = Field(default=None)
+    treeSource: Literal["last_good"] = Field(default=None)
+    treeAgeMs: int = Field(default=None)
+
+
 class AudioReceiveFailurePublic(_Strict):
     """Retained RX-start or RX-restoration failure (schema version 1).
 
     Exhausted LAN repair uses ``stage=rx_recovery``,
     ``code=core_rx_restore_failed``, ``reason=retries_exhausted``.
+    Every RX-start failure carries ``detail`` (MOR-5389); a failure without
+    one omits the key, and it is never ``null``.
     """
 
     stage: str
@@ -438,6 +495,12 @@ class AudioReceiveFailurePublic(_Strict):
     message: str | None = None
     holder: str | None = None
     candidates: list[AudioDeviceCandidatePublic] = Field(default_factory=list)
+    # Optional without ``None`` in the type, as the producer contract has it
+    # (``api_contract``: ``NotRequired[...]``). pydantic leaves a defaulted
+    # field out of ``required`` and does not validate the default, so the
+    # wire type is the record alone: absent means no detail, and
+    # ``"detail": null`` is refused.
+    detail: AudioStartFailureDetailPublic = Field(default=None)
 
 
 class AudioReceivePublic(_Strict):
@@ -493,6 +556,8 @@ class ManagedTransmitBlockPublic(_Strict):
     intent: ManagedTxIntentPublic | None = None
     releaseRequired: bool | None = None
     lastError: str | None = None
+    notice: str | None = None
+    txReadback: Literal["supported", "unsupported"] | None = None
     lastActuation: ManagedTxActuationPublic | None = None
     abortErrors: list[ManagedTxAbortErrorPublic] = Field(default_factory=list)
     tot: ManagedTxTotPublic | None = None
@@ -501,7 +566,8 @@ class ManagedTransmitBlockPublic(_Strict):
 class TxObservationPublic(_Strict):
     """The ``txObservation`` block: canonical observed-PTT evidence
     (``core.tx_observation.ObservedPtt``), independent of the managed
-    authority."""
+    authority. Exactly its pre-MOR-5433 shape (round 4): the readback
+    capability travels as ``managedTransmit.txReadback`` instead."""
 
     observedPtt: Literal["on", "off", "unknown"]
 
@@ -536,6 +602,17 @@ class SdrStatusPublic(_Strict):
     spanHz: int
     txFrozen: bool
     overflowCount: int
+    overflowPerMin: int
+    # Keep producer validation closed; json2ts receivers tolerate future codes.
+    reasonCode: IqFailureReason | None = Field(
+        default=None,
+        json_schema_extra={
+            "tsType": " | ".join(
+                [f'"{reason}"' for reason in get_args(IqFailureReason)]
+                + ["string", "null"]
+            )
+        },
+    )
     lastError: str | None = None
 
 

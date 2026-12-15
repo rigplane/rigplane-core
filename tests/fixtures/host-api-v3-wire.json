@@ -62,6 +62,9 @@
     "type": "controller_heartbeat",
     "generation": 2
   },
+  "controllerInvalidRefusal": {
+    "error": "controller_invalid"
+  },
   "controllerBusyRefusal": {
     "error": "controller_busy"
   },

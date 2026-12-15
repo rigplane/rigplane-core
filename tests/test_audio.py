@@ -15,6 +15,7 @@ from rigplane.audio import (
     build_audio_packet,
     parse_audio_packet,
 )
+from rigplane.testing.timing import await_until
 from rigplane.types import PacketType
 
 
@@ -265,8 +266,8 @@ class TestAudioStreamRx:
         # packet stays held below the default depth.
         await stream.start_rx(lambda pkt: received.append(pkt), jitter_depth=0)
 
-        # Give the rx loop a moment to process
-        await asyncio.sleep(0.05)
+        # Wait for the rx loop to deliver the packet, not a wall-time moment.
+        await await_until(lambda: len(received) == 1, description="rx callback")
         await stream.stop_rx()
 
         assert len(received) == 1
@@ -284,7 +285,12 @@ class TestAudioStreamRx:
         received = []
         stream = AudioStream(t)
         await stream.start_rx(lambda pkt: received.append(pkt))
-        await asyncio.sleep(0.05)
+        # The short packet is skipped synchronously after the first fetch,
+        # so the second fetch proves the rx loop moved past it.
+        await await_until(
+            lambda: t.receive_packet.await_count >= 2,
+            description="rx loop consuming the short packet",
+        )
         await stream.stop_rx()
 
         assert len(received) == 0
@@ -443,7 +449,9 @@ class TestAudioStreamStats:
         stream = AudioStream(t)
         received = []
         await stream.start_rx(lambda pkt: received.append(pkt), jitter_depth=2)
-        await asyncio.sleep(0.05)
+        # Wait for all three packets (seq 0, 2, 3, plus the None gap for the
+        # missing seq 1) to come out of the jitter buffer.
+        await await_until(lambda: len(received) >= 4, description="jittered delivery")
 
         stats = stream.get_audio_stats()
         assert stats["active"] is True

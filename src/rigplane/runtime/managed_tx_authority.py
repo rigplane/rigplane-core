@@ -40,6 +40,8 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxTransition,
     PttDown,
     PttUp,
+    RADIO_NOT_TRANSMITTING_LAST_ERROR,
+    TX_STATE_UNKNOWN_LAST_ERROR,
     RetryForceReceive,
     TransmitOn,
     reduce_managed_tx,
@@ -55,6 +57,26 @@ class RadioTxProbe(Protocol):
 
     def radio_tx_since(self, since: float) -> bool:
         """Whether the radio reported TX in an observation newer than ``since``."""
+        ...
+
+    def radio_rx_since(self, since: float) -> bool:
+        """Whether the radio reported RX in an observation newer than ``since``.
+
+        The MOR-5433 accepted-but-silent verdict's readback leg: strictly
+        receive, never unknown or stale. A probe without this leg (a radio
+        that reports no TX state) yields no verdict; the authority calls
+        it through ``getattr`` so such probes stay silent.
+        """
+        ...
+
+    def tx_readback_supported(self) -> bool:
+        """Whether the profile declares a TX-state readback at all.
+
+        Optional on a probe: absent reads as supported (a probe that can
+        answer the two legs above). A radio whose profile declares no
+        TX-state observation (X6100, TX-500) returns ``False`` here, from
+        the profile capability — never from a model name.
+        """
         ...
 
 
@@ -156,6 +178,12 @@ TX_SUBMISSION_BUDGET_S: float = 0.25
 #: and the UI already renders a non-null one as the TX fault.
 TOT_EXPIRED_LAST_ERROR = "tot_expired"
 
+#: Delay after an accepted key before the accepted-but-silent verdict reads
+#: the existing readback (MOR-5433). Long enough for the regular TX-state
+#: observation (Yaesu polls PTT at 5 Hz; Icom answers 0x1C and transceive
+#: traffic) to arrive, short enough to tell the operator promptly.
+NOT_TRANSMITTING_CHECK_DELAY_S: float = 1.0
+
 
 def _log_release_attempt(settled: ActuationSettled) -> None:
     """Log one settled FORCE_RECEIVE; an UNCERTAIN one also warns (MOR-2860)."""
@@ -204,6 +232,7 @@ class ManagedTxAuthority:
         self._attempt_timeout = attempt_timeout_seconds
         self._retry_delay = retry_delay_seconds
         self._lock = asyncio.Lock()
+        self._provider_retiring = False
         # Serializes an admitted owner-specific TX audio push
         # (``owned_tx_submission``) and the ``before_on`` keying preparation
         # against every Core-client keying transition. Lock order is this
@@ -211,7 +240,6 @@ class ManagedTxAuthority:
         # both); unkeying, settlement, scheduler and shutdown never take it.
         self._tx_admission_lock = asyncio.Lock()
         self._state = ManagedTxState()
-        self._latest_on_epoch = 0
         self._change_listeners: set[ManagedTxChangeListener] = set()
         self._provider_generation = provider_generation
         self._generation_high_water = (
@@ -219,6 +247,13 @@ class ManagedTxAuthority:
         )
         self._attempt = 0
         self._retry_due: float | None = None
+        # MOR-5433: one-shot due for the accepted-but-silent verdict, armed
+        # when an accepted key settles and read by the existing scheduler.
+        self._not_transmitting_due: float | None = None
+        # The accepted key command's clock reading, stamped when the
+        # accepted settlement is processed; readback older than this is
+        # stale for the verdict even when newer than the key request.
+        self._not_transmitting_since: float | None = None
         self._release_drained = asyncio.Event()
         self._release_drained.set()
         self._shutting_down = False
@@ -253,6 +288,7 @@ class ManagedTxAuthority:
             and not (
                 self._closing
                 or self._closed
+                or self._provider_retiring
                 or self._shutdown_requested
                 or self._shutting_down
                 or self._terminated
@@ -416,6 +452,8 @@ class ManagedTxAuthority:
                 async with self._tx_admission_lock:
                     async with self._lock:
                         self._require_ingress_open_locked()
+                        if self._provider_retiring:
+                            raise RuntimeError("managed TX provider is retiring")
                         if controller_ticket is not None:
                             controller_ticket.authority.validate_positive(
                                 controller_ticket
@@ -615,10 +653,8 @@ class ManagedTxAuthority:
                     error=error,
                 )
             )
-        # A rejected key-down returns the held state; ``release_required``
-        # with an RX intent is what marks the release as still owed
-        # (MOR-3810). The empty effect list still schedules the
-        # ``force_receive`` retry when ``_execute`` refreshes the retry.
+        # The empty effect list still schedules the owed release retry
+        # when ``_execute`` refreshes the retry.
         return ManagedTxTransition(rejected.state, ManagedTxOutcome.REJECTED)
 
     async def _start_ptt_operation(
@@ -825,19 +861,15 @@ class ManagedTxAuthority:
         self, token: EffectToken, operation: ActuationOperation | AbortOperation
     ) -> bool:
         if operation is ActuationOperation.FORCE_RECEIVE:
-            return (
-                token.effect_epoch >= self._latest_on_epoch
-                and not (self._closing or self._closed or self._terminated)
-                and not (
-                    self._shutdown_termination is not None
-                    and self._shutdown_termination.is_set()
-                )
+            return not (self._closing or self._closed or self._terminated) and not (
+                self._shutdown_termination is not None
+                and self._shutdown_termination.is_set()
             )
         pending = self._state.pending_effect
         if isinstance(operation, AbortOperation):
             operation = ActuationOperation.FORCE_RECEIVE
         if operation is not ActuationOperation.FORCE_RECEIVE:
-            if self._shutdown_requested:
+            if self._shutdown_requested or self._provider_retiring:
                 return False
             ticket = self._controller_effects.get(token)
             if ticket is None and self._controller is not None:
@@ -933,6 +965,20 @@ class ManagedTxAuthority:
         not wait on a stuck authority (MOR-2875); no ``await`` runs between
         its reads."""
         return self._projection_locked()
+
+    def fence_provider_retirement(self) -> None:
+        self._provider_retiring = True
+
+    @property
+    def provider_retiring(self) -> bool:
+        return self._provider_retiring
+
+    def note_unconfirmed_retirement(self) -> None:
+        self._state = replace(
+            self._state,
+            last_error="unkey unconfirmed; the radio may still be transmitting",
+        )
+        self._notify_changed_locked()
 
     def tx_holder_nowait(self) -> str | None:
         """Owner of the held transmitter, read without the lock (MOR-3534).
@@ -1058,6 +1104,7 @@ class ManagedTxAuthority:
                 raise ValueError("provider generation must increase")
             self._generation_high_water = generation
             self._provider_generation = generation
+            self._provider_retiring = False
             if self._release_is_retryable_locked():
                 transition = self._reduce_locked(
                     RetryForceReceive(generation, self._attempt_id_locked())
@@ -1376,9 +1423,95 @@ class ManagedTxAuthority:
                 and not state.release_required
                 and state.pending_effect is None
                 and state.last_error is None
+                and state.notice is None
             ):
                 self._state = replace(state, last_error=TOT_EXPIRED_LAST_ERROR)
                 self._notify_changed_locked()
+
+    def _arm_not_transmitting_locked(self) -> None:
+        """Schedule the one-shot accepted-but-silent verdict (MOR-5433).
+
+        Runs under the lock when an accepted key settles. The existing
+        scheduler wakes at the due; the existing readback then decides —
+        no new polling loop, no new guard.
+        """
+        self._not_transmitting_since = self._clock()
+        self._not_transmitting_due = (
+            self._not_transmitting_since + NOT_TRANSMITTING_CHECK_DELAY_S
+        )
+
+    def _note_not_transmitting_locked(self) -> None:
+        """Notice-only verdicts for an accepted key the readback never confirms.
+
+        Fires about a second after an accepted key while transmit is still
+        requested. A clearly-receive observation newer than the accepted
+        key command records
+        ``radio_not_transmitting``; a readback that is neither clearly
+        receive nor clearly transmit — unknown, stale, or the radio stopped
+        answering — records ``tx_state_unknown``. Never unknown-from-before
+        the key, never stale-as-receive: short unknown samples around key
+        and release resolve before this one-shot deadline, so they produce
+        no verdict on their own and the line never flickers. Sets
+        ``notice`` — not ``last_error`` — so no projection can read it as
+        a failed state (the UI notice line and the support report carry
+        it) with one warning log; it never unkeys, refuses or blocks
+        anything. A radio whose profile declares no TX readback gives no
+        verdict at all: the frontend already renders its key as
+        unconfirmed from that same profile capability.
+        """
+        state = self._state
+        # Newer than the ACCEPTED key command, not the key request: an
+        # observation stamped while the command was still in flight (the
+        # PTT TTL can exceed the check delay) proves nothing about the key.
+        started = self._not_transmitting_since
+        probe = getattr(self._radio_tx, "radio_rx_since", None)
+        supported = getattr(self._radio_tx, "tx_readback_supported", None)
+        if callable(supported):
+            try:
+                supported = bool(supported())
+            except Exception:
+                logger.debug(
+                    "managed TX readback-capability check failed", exc_info=True
+                )
+                return
+        if (
+            state.intent.kind is ManagedTxIntentKind.RX
+            or started is None
+            or state.last_error is not None
+            or state.notice is not None
+            or probe is None
+            or supported is False
+        ):
+            return
+        try:
+            clearly_receive = bool(probe(started))
+        except Exception:
+            logger.debug("managed TX not-transmitting readback failed", exc_info=True)
+            return
+        if clearly_receive:
+            self._state = replace(state, notice=RADIO_NOT_TRANSMITTING_LAST_ERROR)
+            logger.warning(
+                "managed TX key accepted but the radio still reports receive; "
+                "leaving the key held (notice only)"
+            )
+            self._notify_changed_locked()
+            return
+        tx_probe = getattr(self._radio_tx, "radio_tx_since", None)
+        try:
+            clearly_transmit = (
+                bool(tx_probe(started)) if tx_probe is not None else False
+            )
+        except Exception:
+            logger.debug("managed TX not-transmitting readback failed", exc_info=True)
+            return
+        if clearly_transmit:
+            return
+        self._state = replace(state, notice=TX_STATE_UNKNOWN_LAST_ERROR)
+        logger.warning(
+            "managed TX key accepted but the radio's TX state is unknown; "
+            "leaving the key held (notice only)"
+        )
+        self._notify_changed_locked()
 
     def _reduce_locked(self, event: ManagedTxEvent) -> ManagedTxTransition:
         transition = reduce_managed_tx(self._state, event)
@@ -1387,8 +1520,13 @@ class ManagedTxAuthority:
         self._state = transition.state
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
-        if was_clean and self._state.intent.kind is not ManagedTxIntentKind.RX:
-            self._latest_on_epoch = self._state.effect_epoch
+        if (
+            changed
+            and isinstance(event, (PttDown, TransmitOn))
+            and transition.outcome is ManagedTxOutcome.ACCEPTED
+        ):
+            self._retry_due = None
+            self._not_transmitting_due = None
         if self._state_is_clean_locked():
             if not was_clean:
                 self._idle_since = self._clock()
@@ -1460,9 +1598,11 @@ class ManagedTxAuthority:
                         and isinstance(event, ActuationSettled)
                         and event.operation
                         in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON)
-                        and event.result is ActuationResult.UNCERTAIN
                     ):
-                        followup = self._force_off_locked()
+                        if event.result is ActuationResult.UNCERTAIN:
+                            followup = self._force_off_locked()
+                        elif event.result is ActuationResult.ACCEPTED:
+                            self._arm_not_transmitting_locked()
                 self._refresh_retry_locked()
                 self._wakeup.wake()
             if followup is None:
@@ -1506,6 +1646,12 @@ class ManagedTxAuthority:
                     transition = self._reduce_locked(
                         RetryForceReceive(generation, self._attempt_id_locked())
                     )
+            elif (
+                self._not_transmitting_due is not None
+                and self._not_transmitting_due <= now
+            ):
+                self._not_transmitting_due = None
+                self._note_not_transmitting_locked()
         if transition is not None:
             await self._execute(transition.effects, full_force=full_force)
         if tot_cut:
@@ -1524,7 +1670,11 @@ class ManagedTxAuthority:
     def _next_due_locked(self) -> float | None:
         due = [
             item
-            for item in (self._tot_deadline_locked(), self._retry_due)
+            for item in (
+                self._tot_deadline_locked(),
+                self._retry_due,
+                self._not_transmitting_due,
+            )
             if item is not None
         ]
         return min(due, default=None)

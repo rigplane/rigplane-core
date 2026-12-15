@@ -39,6 +39,7 @@ from rigplane.core.exceptions import CommandError
 from rigplane.core.exceptions import TimeoutError as RigplaneTimeoutError
 from rigplane.profiles import MemoryWriteUnverifiedError
 from rigplane.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock
 from rigplane.types import MemoryChannel
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
@@ -1123,6 +1124,24 @@ async def test_memories_listing_stays_unavailable_for_ic7610() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _realtime_sim_radio(model: str, transport: MockTransport) -> IcomRadio:
+    """The layouts module's simulator double for the HTTP round trips, which
+    run on the real clock.
+
+    ``_sim_radio`` stamps the double from a ``VirtualClock`` that its own
+    tests scope into the runtime modules, so the radio's finite idle window
+    covers them. Nothing scopes a clock here and the runtime reads the real
+    one, so the double keeps the contract this file was written against: a
+    stamp that never moves and an idle window that never expires. No wall
+    clock is read (the realtime guard).
+    """
+    from test_memory_write_layouts import _sim_radio
+
+    radio = _sim_radio(model, transport, VirtualClock())
+    radio._civ_ready_idle_timeout = float("inf")
+    return radio
+
+
 @asynccontextmanager
 async def _memory_store_peer(
     model: str,
@@ -1130,7 +1149,7 @@ async def _memory_store_peer(
     """A web peer whose radio writes to and reads back from a simulated
     memory store built from the SAME layout declaration the production
     encoder uses (``_MemoryStoreTransport``); the radio harness is the
-    wall-clock-free ``_sim_radio`` (the realtime guard)."""
+    wall-clock-free simulator double (the realtime guard)."""
     from rigplane.core.state_pipeline_contracts import (
         FieldPath,
         Observation,
@@ -1141,12 +1160,11 @@ async def _memory_store_peer(
         _CASES,
         _memory,
         _MemoryStoreTransport,
-        _sim_radio,
     )
 
     radio_addr, group, channel = _CASES[model]
     transport = _MemoryStoreTransport(_memory(model), radio_addr)
-    radio = _sim_radio(model, transport)
+    radio = _realtime_sim_radio(model, transport)
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     poller = RadioPoller(radio, web.command_queue, state_store=web.command_state_store)
     web.command_state_store.apply_current(
@@ -1240,10 +1258,9 @@ async def test_http_memory_write_refuses_invalid_dtcs_fields(
     """The refused DTCS inputs never leave the ingress: the client gets the
     reason, no command is queued and no frame is transmitted."""
     from test_memory_write_layouts import _mem as layout_mem
-    from test_memory_write_layouts import _sim_radio
 
     transport = MockTransport()
-    radio = _sim_radio(model, transport)
+    radio = _realtime_sim_radio(model, transport)
     web = await _serve(radio)
     try:
         status, body = await _request(

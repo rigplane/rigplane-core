@@ -1,4 +1,5 @@
-import { expect } from '@playwright/test';
+import { writeFile } from 'node:fs/promises';
+import { expect, type Page, type TestInfo } from '@playwright/test';
 import { awaitRenderPipeline, clickPanorama } from './panorama-ready';
 import type { ScopePassbandDiagnostics } from '../../../src/lib/runtime/adapters/scope-passband-display';
 import { parseCurrentScopeFrame } from '../../../src/lib/runtime/scope-frame';
@@ -15,6 +16,7 @@ interface PassbandSample {
 declare global {
   interface Window {
     passbandSamples: PassbandSample[];
+    passbandZoomClicks: number[];
     stopPassbandSampler: () => void;
     /** Page-clock arrival of every binary message of the scope socket (MOR-5192). */
     scopeFrameArrivals: number[];
@@ -35,6 +37,14 @@ declare global {
 export async function installSampler(page: import('@playwright/test').Page): Promise<void> {
   await page.addInitScript(() => {
     window.passbandSamples = [];
+    window.passbandZoomClicks = [];
+    // Use the page's sample clock at the click, after Playwright's actionability waits.
+    const recordZoomClick = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('[data-testid="scope-zoom-in"]')) {
+        window.passbandZoomClicks.push(performance.now());
+      }
+    };
+    document.addEventListener('click', recordZoomClick, true);
     // MOR-5192: scope frames as the transport saw them, not as the page
     // reports them. One binary message is one scope frame on the simulator.
     // The listener is registered in the constructor, so it runs before the
@@ -81,6 +91,7 @@ export async function installSampler(page: import('@playwright/test').Page): Pro
     window.stopPassbandSampler = () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
+      document.removeEventListener('click', recordZoomClick, true);
     };
   });
 }
@@ -256,6 +267,60 @@ export function passbandGaps(samples: PassbandSample[], fromT: number, toT: numb
   }
   if (!entered && run !== null) gaps.push({ ...run, startMs: fromT, durationMs: 0 });
   return gaps;
+}
+
+const MAX_DUMP_SAMPLES = 300;
+const MAX_DUMP_GAPS = 100;
+
+interface PassbandDumpContext {
+  actionTimes?: readonly number[];
+  arrivals?: readonly number[];
+}
+
+export function readPassbandTrace(page: Page) {
+  return page.evaluate(() => ({ samples: window.passbandSamples, zoomClicks: window.passbandZoomClicks }));
+}
+
+export function passbandFailureDump(
+  samples: PassbandSample[], gaps: Gap[] | null, fromT: number, toT: number,
+  { actionTimes = [fromT], arrivals }: PassbandDumpContext = {},
+) {
+  const windows = actionTimes.map(actionT => ({ actionT, startT: actionT - 500, endT: actionT + 1000 }));
+  const inWindow = (t: number) => windows.some(({ startT, endT }) => t >= startT && t <= endT);
+  const windowSamples = samples.filter(({ t }) => inWindow(t));
+  const windowArrivals = arrivals?.filter(inWindow);
+  return {
+    fromT, toT, windows,
+    samples: windowSamples.slice(0, MAX_DUMP_SAMPLES),
+    sampleCount: windowSamples.length,
+    gaps: gaps?.slice(0, MAX_DUMP_GAPS) ?? null,
+    gapCount: gaps?.length ?? null,
+    arrivals: windowArrivals?.slice(0, MAX_DUMP_SAMPLES),
+    arrivalCount: windowArrivals?.length,
+  };
+}
+
+export async function checkPassbandWithFailureDump(
+  info: TestInfo, { samples, zoomClicks }: Awaited<ReturnType<typeof readPassbandTrace>>,
+  fromT: number, toT: number, check: (gaps: Gap[]) => void, arrivals?: readonly number[],
+): Promise<void> {
+  let gaps: Gap[] | null = null;
+  try {
+    gaps = passbandGaps(samples, fromT, toT);
+    check(gaps);
+  } catch (error) {
+    try {
+      const clicks = zoomClicks.filter(t => t >= fromT && t <= toT);
+      const dump = passbandFailureDump(samples, gaps, fromT, toT, {
+        actionTimes: clicks.length ? clicks : [fromT], arrivals,
+      });
+      const path = info.outputPath('passband-gap-failure.json');
+      await writeFile(path, JSON.stringify(dump, null, 2));
+    } catch (dumpError) {
+      console.warn('Could not write passband-gap-failure.json', dumpError);
+    }
+    throw error;
+  }
 }
 
 /** Gaps an operator could have seen (at least one painted absent frame) longer than `minMs`. */

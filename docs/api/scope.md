@@ -132,7 +132,7 @@ limiting, so sequence gaps can be intentional.
 ### Binary wire v2
 
 All multibyte fields are little-endian. The fixed header is 56 bytes, followed
-by the source ID and optional pixels. The encoder and decoder are
+by the source ID, optional blocks and optional pixels. The encoder and decoder are
 `src/rigplane/web/protocol.py: encode_scope_frame_v2` and
 `src/rigplane/web/protocol.py: decode_scope_frame_v2`; portable examples and
 the standalone decoder are in `tests/fixtures/scope-wire/`.
@@ -141,7 +141,7 @@ the standalone decoder are in `tests/fixtures/scope-wire/`.
 | --- | --- | --- |
 | 0 | 1 | Message type `0x02` |
 | 1 | 1 | Source: radio `0`, audio FFT `1`, IQ FFT `2` |
-| 2 | 1 | Flags: bit 0 out of range, bit 1 pixels present |
+| 2 | 1 | Flags: bit 0 out of range, bit 1 pixels present, bit 2 device ID, bit 3 extensions |
 | 3 | 1 | Source ID length `L`, 1–255 |
 | 4 | 2 | Receiver uint16; `65535` means null |
 | 6 | 2 | Width uint16, 1–65535 |
@@ -153,10 +153,22 @@ the standalone decoder are in `tests/fixtures/scope-wire/`.
 | 40 | 8 | Coverage start float64 Hz |
 | 48 | 8 | Coverage end float64 Hz |
 | 56 | `L` | Printable ASCII source ID without spaces |
-| `56+L` | width or 0 | Pixel bytes when flag bit 1 is set |
+| `56+L` | variable | Optional device ID and extension blocks, then pixels |
 
-Equal coverage edges represent no covered range. The total length is
-`56 + L + (width if pixels are present else 0)`.
+The device ID block, when present, is a byte length and ASCII identity. Current
+hub deliveries omit it. The extension block, when present, is a uint16 byte
+length followed by TLVs: a byte type, a byte value length, then that many value
+bytes. Type 1 has length 9 and carries `level_max` (uint8), `db_floor`
+(float32), and `db_per_step` (float32). Skip unknown TLVs by length; drop a
+frame with unknown flags without clearing the last displayed trace. Equal
+coverage edges represent no covered range.
+
+Clients send an optional `features` array on subscribe containing only features
+advertised in the server capabilities' `scopeFeatures` array. The server sends
+the extension only when `ext` was requested and the source supplies a complete
+scale; unknown features and JSON keys are ignored. Legacy peers omit both fields.
+`scopeSourceCaps`, when advertised, maps source IDs to `resolution`,
+`spanChoicesHz`, `minSpanHz`, `maxSpanHz` and `maxFps`.
 
 The headless simulator benchmark is
 `uv run python qa/bench/dogfood/scope_fps.py --radio simulator --transport sim --both`.

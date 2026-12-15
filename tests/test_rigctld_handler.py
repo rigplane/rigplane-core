@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from unittest import mock
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 
@@ -32,6 +32,7 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.state_store import FreshnessState, StateStore
+from rigplane.core.radio_protocol import RelativeVfoState
 from rigplane.exceptions import CommandError as IcomCommandError
 from rigplane.exceptions import CommandRejectedError
 from rigplane.exceptions import ConnectionError as IcomConnectionError
@@ -833,6 +834,11 @@ async def test_get_mode_uses_pending_mode_without_packet_label(
     profile = resolve_radio_profile(model=model)
     mock_radio.profile = profile
     mock_radio.supports_command = profile.supports_command
+    if model == "X6200":
+        mock_radio.write_relative_vfo_mode = AsyncMock()
+        mock_radio.read_relative_vfo = AsyncMock(
+            return_value=RelativeVfoState(14_250_000, "USB", 1, 0)
+        )
     store = StateStore()
     mock_radio.state_store = store
     _apply_store_value(store, "receiver.main.active.freq_mode.mode", "CW")
@@ -849,9 +855,43 @@ async def test_get_mode_uses_pending_mode_without_packet_label(
     reply = await handler.execute(get_cmd("get_mode"))
 
     assert written.ok
-    mock_radio.set_mode.assert_awaited_once_with("USB", filter_width=None)
+    if model == "X6200":
+        mock_radio.write_relative_vfo_mode.assert_awaited_once_with(
+            Mode.USB.value, selected=True, data=False, filter_width=None, before_set=ANY
+        )
+    else:
+        mock_radio.set_mode.assert_awaited_once_with("USB", filter_width=None)
     assert reply.values == ["USB", "3000"]
     assert state.main.mode == "CW"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["X6200", "IC-7300"])
+async def test_packet_mode_uses_profile_data_route(
+    mock_radio: AsyncMock, model: str
+) -> None:
+    profile = resolve_radio_profile(model=model)
+    mock_radio.profile = profile
+    mock_radio.supports_command = profile.supports_command
+    mock_radio.get_data_mode.return_value = True
+    mock_radio.get_mode_info.return_value = (Mode.USB, 2)
+    mock_radio.write_relative_vfo_mode = AsyncMock()
+    mock_radio.read_relative_vfo = AsyncMock(
+        return_value=RelativeVfoState(14_074_000, "USB", 2, 1)
+    )
+    handler = RigctldHandler(mock_radio, RigctldConfig())
+    result = await handler.execute(set_cmd("set_mode", "PKTUSB", "2400"))
+    assert result.ok
+    if model == "X6200":
+        mock_radio.write_relative_vfo_mode.assert_awaited_once_with(
+            Mode.USB.value, selected=True, data=True, filter_width=2, before_set=ANY
+        )
+        mock_radio.set_data_mode.assert_not_awaited()
+        assert (await handler.execute(get_cmd("get_mode"))).values == ["PKTUSB", "2400"]
+    else:
+        mock_radio.set_mode.assert_awaited_once_with("USB", filter_width=2)
+        mock_radio.set_data_mode.assert_awaited_once_with(True)
+        mock_radio.write_relative_vfo_mode.assert_not_awaited()
 
 
 @pytest.mark.asyncio

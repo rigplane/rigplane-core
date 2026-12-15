@@ -24,7 +24,7 @@ import {
   type MetersViewModel,
 } from '../radio-view-model';
 import { topologyFixtures, withMeters } from '../fixtures/topologies';
-import { rfState, type RfState, type TxAuthoritySnapshot } from '../rx-tx-surface';
+import { rfState, txClaim, type RfState, type TxAuthoritySnapshot } from '../rx-tx-surface';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
@@ -327,6 +327,48 @@ describe('meters RF state is the server TX projection vocabulary, verbatim (R9)'
       const tx = snapshot(radioTx, txRisk);
       const view = toRadioViewModel(state(), caps(), tx);
       expect(view?.meters?.rfState).toBe(rfState(tx));
+    },
+  );
+
+  it.each([
+    // [phase, intent, radioTx, txRisk, txReadback, meter rfState, txClaim]
+    // Held key, readback not on yet: possibly live, never confirmed —
+    // `unknown`, exactly where `txClaim` reads `keying`.
+    ['key-confirm-pending', 'momentary', 'off', 'none', 'supported', 'unknown', 'keying'],
+    ['key-confirm-pending', 'momentary', 'off', 'none', undefined, 'unknown', 'keying'],
+    ['active', 'momentary', 'off', 'uncertain', 'supported', 'unknown', 'keying'],
+    ['failed', 'momentary', 'unknown', 'none', 'supported', 'unknown', 'keying'],
+    // Held key, radio declares no TX readback: hollow, exactly where
+    // `txClaim` reads `unconfirmed`.
+    ['key-confirm-pending', 'momentary', 'off', 'none', 'unsupported', 'uncertain', 'unconfirmed'],
+    ['active', 'latched', 'unknown', 'uncertain', 'unsupported', 'uncertain', 'unconfirmed'],
+    // Held key, readback lost/expired (unknown + uncertain risk): hollow,
+    // exactly where `txClaim` reads `unconfirmed` — never dark.
+    ['key-confirm-pending', 'momentary', 'unknown', 'uncertain', 'supported', 'uncertain', 'unconfirmed'],
+    ['active', 'latched', 'unknown', 'uncertain', 'supported', 'uncertain', 'unconfirmed'],
+    // A failed release still owed: hollow uncertain, exactly where
+    // `txClaim` reads `owed` (round 4 — the lamp must not go dark).
+    ['failed', null, 'unknown', 'uncertain', 'supported', 'uncertain', 'owed'],
+    ['releasing', null, 'unknown', 'uncertain', 'supported', 'uncertain', 'owed'],
+    // Readback on: confirmed, exactly where `txClaim` reads `on-air`.
+    ['key-confirm-pending', 'momentary', 'on', 'none', 'supported', 'transmitting', 'on-air'],
+    ['active', 'latched', 'on', 'confirmed-on', 'unsupported', 'transmitting', 'on-air'],
+    // Owed release, readback still TX: meters stay confirmed, exactly
+    // where `txClaim` reads `owed-on-air` (solid lamp, UNKEY control).
+    ['releasing', null, 'on', 'confirmed-on', 'supported', 'transmitting', 'owed-on-air'],
+  ] as const)(
+    'a held key reads %s through the adapter for phase=%s intent=%s radioTx=%s txReadback=%s (claim %s)',
+    (phase, intent, radioTx, txRisk, txReadback, rf, claim) => {
+      const tx: TxAuthoritySnapshot = {
+        phase, intent, radioTx, txRisk, fault: null,
+        ...(txReadback === undefined ? {} : { txReadback }),
+      };
+      const view = toRadioViewModel(state(), caps(), tx);
+      // The adapter restates `txClaim` behind its type-only seam: the meter
+      // relevance (`onTx = rfState !== 'receiving'`) stays live while the
+      // key is outstanding, and the lamp value matches the surface's claim.
+      expect(view?.meters?.rfState).toBe(rf);
+      expect(txClaim(tx)).toBe(claim);
     },
   );
 });

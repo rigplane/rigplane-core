@@ -30,7 +30,7 @@
     deriveAutoLanModInputProps,
     setAutoLanModInputEnabled,
   } from '$lib/runtime/adapters/mod-input-auto.svelte';
-  import { faultMessage } from '../../semantic/rx-tx-surface';
+  import { faultMessage, txClaim } from '../../semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
   import ModInputTxWarning from './ModInputTxWarning.svelte';
   import ManagedTotControl from '../controls/ManagedTotControl.svelte';
@@ -192,7 +192,7 @@
   const stopWatchingTx = tx.subscribe((next) => { txState = next; });
   const ptt = createManagedTxGesture(
     {
-      latched: () => tx.snapshot().intent === 'latched',
+      latched: () => { const s = tx.snapshot(); return s.fresh && s.intent === 'latched'; },
       transmitAvailable: () => tx.snapshot().fresh,
       latchAllowed: () => runtime.pttStyle !== 'momentary',
     },
@@ -221,9 +221,14 @@
   let owned = $derived(txState.intent === 'momentary');
   let starting = $derived(txState.phase === 'key-confirm-pending');
   let keyed = $derived(txState.phase === 'key-confirm-pending' || txState.phase === 'active');
-  let latched = $derived(txState.intent === 'latched');
+  let latched = $derived(txState.fresh && txState.intent === 'latched');
   let busy = $derived(txState.phase === 'releasing');
-  let fault = $derived(txState.fault);
+  // MOR-5433 round 2: the button follows the readback, not the command —
+  // `TX` only once the readback says on, the keying wording while our key
+  // is outstanding, the unconfirmed mark where the radio declares no TX
+  // readback. The unkey control below stays ungated whatever the readback.
+  let claim = $derived(txClaim(txState));
+  let fault = $derived(txState.fault ?? txState.notice ?? null);
   // Only the managed projection may name RX/TX. Stale or uncertain stays unknown.
   let rf = $derived(
     txState.radioTx === 'on' || txState.txRisk === 'confirmed-on'
@@ -315,7 +320,7 @@
       aria-disabled={starting || busy}
       use:pttButton
     >
-      {latched ? 'TX 🔒' : starting ? 'MIC…' : keyed ? 'TX' : busy ? 'UNKEYING…' : 'PTT'}
+      {latched && claim === 'on-air' ? 'TX 🔒' : latched && claim === 'unconfirmed' ? 'TX… 🔒' : latched ? 'KEYING…' : starting ? 'MIC…' : keyed && claim === 'on-air' ? 'TX' : keyed ? (claim === 'unconfirmed' ? 'TX…' : 'MIC…') : busy ? 'UNKEYING…' : 'PTT'}
     </button>
     {#if fault}
       <!-- MOR-4978 round 4: same operator sentence as the TX panel

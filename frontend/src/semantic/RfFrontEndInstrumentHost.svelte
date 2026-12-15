@@ -451,6 +451,19 @@
       : reason.code === 'field-not-observed' ? disabledFieldReasonText(rf?.preamp) ?? reasonLabel(reason.code) : reasonLabel(reason.code);
   };
 
+  /** MOR-5710: the profile-supplied availability message (e.g. ATT above
+   *  60 MHz) — the DATA-driven reason a greyed control shows when no coded
+   *  `DisabledReason` covers it. `availability.message` only rides a
+   *  structural-but-not-operational field (`txAuxField`), so its presence
+   *  already means "greyed for a stated reason". */
+  const availabilityNote = (field: RfFrontEndField<unknown> | undefined): string | undefined =>
+    field?.availability.message?.trim() ? field.availability.message : undefined;
+
+  /** MOR-5710: every greyed PRE/ATT says why — the coded disabled reason
+   *  first, then the profile-supplied availability message. */
+  const preampNoteText = (): string | undefined =>
+    reasonLabel(preampDisabledReason()?.code) ?? availabilityNote(rf?.preamp);
+
   /** MOR-2511 B2: safe lookup of disabled reason label — returns undefined if code not in map. */
   const reasonLabel = (code: DisabledReasonCode | undefined): string | undefined =>
     code === undefined ? undefined : (DISABLED_REASON_LABEL[code] ? t(DISABLED_REASON_LABEL[code]!) : undefined);
@@ -478,6 +491,9 @@
     return reason === undefined ? disabledFieldReasonText(rf?.attenuator)
       : reason.code === 'field-not-observed' ? disabledFieldReasonText(rf?.attenuator) ?? reasonLabel(reason.code) : reasonLabel(reason.code);
   };
+  /** MOR-5710: see `preampNoteText`. */
+  const attenuatorNoteText = (): string | undefined =>
+    reasonLabel(attenuatorDisabledReason()?.code) ?? availabilityNote(rf?.attenuator);
   const attenuatorSeat = createChoiceRendererSeat<number>(() => {
     const reason = attenuatorReasonText();
     return {
@@ -620,7 +636,7 @@
         data-disabled-reason={preampDisabledReason()?.code}
         data-preamp-status={pendingPreamp !== null ? 'pending' : 'confirmed'}
         aria-describedby={[
-          preampDisabledReason() === undefined ? null : preampMutexId,
+          preampNoteText() === undefined ? null : preampMutexId,
           pendingPreamp === null ? null : pendingPreampId,
         ].filter(Boolean).join(' ') || undefined}
       >
@@ -652,8 +668,8 @@
             <output class="sr-only" aria-label="PRE value" data-testid="rf-front-end-preamp-value">{readingText(rf.preamp, preampChoiceText)}</output>
           {/if}
         {/if}
-        {#if preampDisabledReason()}
-          <p id={preampMutexId} data-testid="rf-front-end-preamp-mutex-reason">{reasonLabel(preampDisabledReason()!.code)}</p>
+        {#if preampNoteText() !== undefined}
+          <p id={preampMutexId} class="rf-front-end-reason" data-testid="rf-front-end-preamp-mutex-reason">{preampNoteText()}</p>
         {/if}
         {#if pendingPreamp !== null}
           <span id={pendingPreampId} class="sr-only">{t('core.rfFrontEnd.preamp.pendingAnnouncement')}</span>
@@ -678,7 +694,7 @@
         data-disabled-reason={attenuatorDisabledReason()?.code}
         data-att-status={pendingAtt !== null ? 'pending' : 'confirmed'}
         aria-describedby={[
-          attenuatorDisabledReason() === undefined ? null : attenuatorMutexId,
+          attenuatorNoteText() === undefined ? null : attenuatorMutexId,
           pendingAtt === null ? null : pendingAttId,
         ].filter(Boolean).join(' ') || undefined}
       >
@@ -724,8 +740,8 @@
             <output class="sr-only" aria-label="ATT value" data-testid="rf-front-end-attenuator-value">{readingText(rf.attenuator, attenuatorChoiceText)}</output>
           {/if}
         {/if}
-        {#if attenuatorDisabledReason()}
-          <p id={attenuatorMutexId} data-testid="rf-front-end-attenuator-mutex-reason">{reasonLabel(attenuatorDisabledReason()!.code)}</p>
+        {#if attenuatorNoteText() !== undefined}
+          <p id={attenuatorMutexId} class="rf-front-end-reason" data-testid="rf-front-end-attenuator-mutex-reason">{attenuatorNoteText()}</p>
         {/if}
         {#if pendingAtt !== null}
           <span id={pendingAttId} class="sr-only">{t('core.rfFrontEnd.att.pendingAnnouncement')}</span>
@@ -795,6 +811,18 @@
   .rf-front-end-choices > button { flex: 1 1 4.5ch; }
   .rf-front-end-att-control { min-width: 0; margin: 0; padding: 0; border: 0; }
   .rf-front-end-unknown { grid-column: 2; color: var(--v2-text-primary); }
+  /* MOR-5710: the reason note is a BLOCK ROW spanning the FULL panel width
+     (`1 / -1` across `.rf-front-end-row`'s 34px+1fr grid). Plain auto-
+     placement dropped it into the 34px label column and squeezed it to one
+     syllable per line. `break-word` wraps at word boundaries and only
+     splits a word that alone exceeds the row. */
+  .rf-front-end-reason {
+    grid-column: 1 / -1;
+    display: block;
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
   .rf-front-end-choice[aria-checked='true'] { font-weight: 700; }
   /* MOR-2527: the toggle key's light — the same structural (forced-colors
      safe) weight the preamp choices use, on the state attribute itself. */

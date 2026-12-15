@@ -89,7 +89,7 @@ from rigplane.web.web_startup import (
     _await_initial_state_acquisition,
     _observed_paths,
 )
-from rigplane.testing.timing import ManualClock, await_until
+from rigplane.testing.timing import ManualClock, VirtualClock, await_until
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from rigplane_testkit.fixture_rows import CatPairRow, read_cat_rows
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -680,9 +680,12 @@ async def test_civ_startup_binds_only_after_the_predicate_is_satisfied() -> None
         patch("rigplane.web.web_startup.RadioPoller", return_value=fake_poller),
     ):
         start = asyncio.create_task(server.start())
-        await asyncio.sleep(0.05)
+        await await_until(
+            lambda: scheduler.prime_limits,
+            timeout=30.0,
+            description="startup sweep to prime",
+        )
         assert binds == [], "listener bound before the predicate was satisfied"
-        assert scheduler.prime_limits, "startup sweep never primed"
 
         server.command_state_store.apply(_observation(FREQ, 14_074_000, at=1.0))
         await start
@@ -4186,8 +4189,11 @@ async def test_silent_link_serves_instead_of_failing_startup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_silent_link_serves_even_after_the_reconnect_reopens_the_port(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
     """MOR-2841 stand recheck (2026-09-28): the raced sequence serves too.
 
@@ -4210,12 +4216,19 @@ async def test_silent_link_serves_even_after_the_reconnect_reopens_the_port(
     from rigplane import IC_7610_ADDR
     from rigplane.backends.icom7610 import Icom7610SerialRadio
     from rigplane.commands import _CMD_FREQ_GET
-    from rigplane.exceptions import TimeoutError as RigplaneTimeoutError
     from rigplane.runtime._connection_state import RadioConnectionState
-    from test_icom7610_serial_radio import _FakeSerialCivLink, _silence_clock_reset_gap
+    from test_icom7610_serial_radio import (
+        _connect_driven,
+        _disconnect_driven,
+        _elapse_until,
+        _expect_civ_timeout,
+        _pin_time_to_clock,
+        _silence_clock_reset_gap,
+    )
 
     # Phase A — the stand sequence through the real backend: silent link,
     # link-down fires, and the reconnect REOPENS the silent port.
+    _pin_time_to_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink()  # connect always succeeds; never answers
     radio = Icom7610SerialRadio(
         device="/dev/ttyUSB0",
@@ -4227,67 +4240,69 @@ async def test_silent_link_serves_even_after_the_reconnect_reopens_the_port(
     radio._civ_min_interval = 0.001
     radio._civ_get_timeout = 0.03
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
-    await radio.connect()
+    try:
+        await _connect_driven(radio, virtual_clock)
 
-    frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
-    with caplog.at_level(logging.ERROR, logger="rigplane.backends._icom_serial_base"):
-        for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD):
-            with pytest.raises(RigplaneTimeoutError):
-                await radio._send_civ_raw(frame, wait_response=True)
-            # MOR-2861 (merge of #3866): back-to-back timed-out commands run
-            # the silence clock continuously across their answer windows and
-            # declare link-down at 2 x window + one watchdog tick — mid-send,
-            # before the consecutive-timeout threshold this phase pins. The
-            # quiet gap between sends is the same idiom the MOR-2861 suite
-            # uses (``_silence_clock_reset_gap``).
-            await _silence_clock_reset_gap(radio)
-        # ...and the reopen: connect call #2 succeeds on the silent port, so
-        # the state machine is back to CONNECTED before the gate ever
-        # decides. (The transient RECONNECTING window lasts one watchdog
-        # tick ~5 ms — too short to poll for; the link-down ERROR record
-        # below is its durable witness.)
-        assert await await_until(
-            lambda: (
-                link.connect_calls >= 2
-                and radio.conn_state == RadioConnectionState.CONNECTED
-            ),
-            timeout=2.0,
-        )
-    link_down_errors = [
-        r
-        for r in caplog.records
-        if r.levelno >= logging.ERROR and "link-down" in r.getMessage()
-    ]
-    assert len(link_down_errors) == 1
-    await radio._stop_civ_data_watchdog()  # freeze the raced instant
+        frame = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, _CMD_FREQ_GET)
+        with caplog.at_level(
+            logging.ERROR, logger="rigplane.backends._icom_serial_base"
+        ):
+            for _ in range(radio._SERIAL_LINK_DOWN_TIMEOUT_THRESHOLD):
+                await _expect_civ_timeout(radio, virtual_clock, frame)
+                # MOR-2861 (merge of #3866): back-to-back timed-out commands run
+                # the silence clock continuously across their answer windows and
+                # declare link-down at 2 x window + one watchdog tick — mid-send,
+                # before the consecutive-timeout threshold this phase pins. The
+                # quiet gap between sends is the same idiom the MOR-2861 suite
+                # uses (``_silence_clock_reset_gap``).
+                await _silence_clock_reset_gap(radio, virtual_clock)
+            # Wait for the second connect to restore CONNECTED before the gate
+            # runs. The ERROR record below captures the earlier link-down.
+            await _elapse_until(
+                virtual_clock,
+                lambda: (
+                    link.connect_calls >= 2
+                    and radio.conn_state == RadioConnectionState.CONNECTED
+                ),
+                total=2.0,
+                step=radio._SERIAL_WATCHDOG_INTERVAL_S,
+                description="the serial watchdog reopening the port",
+            )
+        link_down_errors = [
+            r
+            for r in caplog.records
+            if r.levelno >= logging.ERROR and "link-down" in r.getMessage()
+        ]
+        assert len(link_down_errors) == 1
+        await radio._stop_civ_data_watchdog()  # freeze the raced instant
 
-    # Phase B — the gate decides three failed critical reads in, exactly
-    # as at 11:35:34 on the stand: connection state CONNECTED, zero radio
-    # observations, link-down having fired earlier in the same startup.
-    FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
-    scheduler = AcquisitionScheduler(profile=_critical_wait_profile(path=FREQ))
-    server = WebServer(radio, _gated_config())
-    radio._acquisition_scheduler = scheduler
-    radio._INITIAL_STATE_GAP_LAN = radio._INITIAL_STATE_GAP_SERIAL = 0.05
-    assert scheduler.unobserved_startup_paths(()) == (FREQ,)
+        # Phase B — the gate decides three failed critical reads in, exactly
+        # as at 11:35:34 on the stand: connection state CONNECTED, zero radio
+        # observations, link-down having fired earlier in the same startup.
+        FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
+        scheduler = AcquisitionScheduler(profile=_critical_wait_profile(path=FREQ))
+        server = WebServer(radio, _gated_config())
+        radio._acquisition_scheduler = scheduler
+        radio._INITIAL_STATE_GAP_LAN = radio._INITIAL_STATE_GAP_SERIAL = 0.05
+        assert scheduler.unobserved_startup_paths(()) == (FREQ,)
 
-    clock = _GateClock(stop_at=6.0)
-    clock.on_tick = _re_read_without_answer(scheduler, FREQ)
-    with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
-        with _fake_gate_clock(clock):
-            # Returns instead of raising: no RuntimeError, no
-            # _GateWindowClosed (the gate released before 6 s).
-            await _await_initial_state_acquisition(server, sweep=True)
+        clock = _GateClock(stop_at=6.0)
+        clock.on_tick = _re_read_without_answer(scheduler, FREQ)
+        with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
+            with _fake_gate_clock(clock):
+                # Returns instead of raising: no RuntimeError, no
+                # _GateWindowClosed (the gate released before 6 s).
+                await _await_initial_state_acquisition(server, sweep=True)
 
-    assert scheduler.startup_defect is None
-    warnings = [
-        r
-        for r in caplog.records
-        if r.levelno >= logging.WARNING and "not answering" in r.getMessage()
-    ]
-    assert len(warnings) == 1
-
-    await radio.disconnect()
+        assert scheduler.startup_defect is None
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelno >= logging.WARNING and "not answering" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+    finally:
+        await _disconnect_driven(radio, virtual_clock)
 
 
 async def _served_silent_server_with_reopened_port() -> tuple[WebServer, IcomRadio]:
@@ -5308,11 +5323,14 @@ async def test_audio_scope_grant_for_broadcast_fm_covers_the_pcm_span() -> None:
                 assert document["type"] == "granted", document
                 grant = decode_scope_granted(message.data)
 
+                # The grant is live: its subscription armed the radio's RX.
+                # MOR-5534: checked while subscribed; closing the socket
+                # withdraws the only RX demand and stops the stream.
+                assert [stream.running for stream in audio.rx_streams] == [True]
+
             assert (grant.source_id, grant.receiver) == ("audio_fft", None)
             assert grant.view == View(96_876_000, 96_924_000)
             assert grant.coverage == Coverage(96_876_000, 96_924_000)
-            # The grant is live: its subscription armed the radio's RX.
-            assert [stream.running for stream in audio.rx_streams] == [True]
     finally:
         await fake.stop()
 

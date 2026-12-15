@@ -1,31 +1,37 @@
-"""Deterministic test-level sharding for the quick CI matrix (MOR-4373).
+"""Deterministic duration-balanced sharding for quick CI (MOR-5314).
 
-Loaded exactly like ``pytest_worker_diagnostics``: the CI step puts this
-directory on ``PYTHONPATH`` and passes ``-p pytest_shard``. The option
-``--shard I/N`` (1-based) keeps a collected item iff
-``zlib.crc32(nodeid.encode("utf-8")) % N == I - 1`` and reports the rest
-through ``pytest_deselected``. The assignment depends only on the node id,
-so every shard leg — and every pytest-xdist worker inside a leg, which is
-just another pytest process collecting the same node ids — computes the
-identical partition, and the union of the legs is exactly the unsharded
-run. The spec is parsed once in ``pytest_configure`` so a bad value fails
-with a clean usage error before any test runs.
+Quick loads this plugin with ``-p pytest_shard`` and selects a 1-based leg
+with ``--shard I/N``. After pytest's own ``-m``/``-k`` deselection, put each
+node ID in order of descending duration and ascending ID on the lightest
+shard, breaking load ties by shard index. Each leg and its xdist workers
+compute the same partition from the same selected IDs and weights. The
+union of the legs is the unsharded selection. Node IDs without a recorded
+duration use 0.01 seconds. With missing or invalid timing data, the plugin
+warns and uses the original crc32 partition.
 
-The hook is ``trylast``: it runs after pytest's own ``-m``/``-k``
-deselection, so ``--shard`` composes with marker selection instead of
-resurrecting deselected tests. Without ``--shard`` nothing here changes any
-behaviour. There is no report file and no aggregator: the partition is by
-construction (a pure function of the node id) and is unit-tested in
-``tests/test_pytest_shard.py``.
+To refresh ``tests/fixtures/pytest_durations.json``, extract the
+``shard-pytest-output-1`` through ``shard-pytest-output-6`` artifacts from a
+single green quick run. These Python 3.11 artifacts cover the full partition.
+From the repo root run
+``uv run --no-sync python .github/scripts/update_pytest_durations.py
+<artifact-dir>/shard-pytest-output-[1-6]/pytest-junit-*.xml``.
 """
 
 from __future__ import annotations
 
+import heapq
+import json
+import logging
+import math
+import warnings
 import zlib
+from collections.abc import Iterable, Mapping
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 import pytest
 
-_SHARD: pytest.StashKey[tuple[int, int]] = pytest.StashKey()
+_DEFAULT_DURATION = Decimal("0.01")
 
 
 def parse_shard_spec(spec: str) -> tuple[int, int]:
@@ -52,9 +58,52 @@ def parse_shard_spec(spec: str) -> tuple[int, int]:
     return index, total
 
 
-def shard_assignment(nodeid: str, total: int) -> int:
-    """The 1-based shard a node id belongs to (stable across runs and hosts)."""
-    return zlib.crc32(nodeid.encode("utf-8")) % total + 1
+def load_durations(path: Path) -> dict[str, Decimal] | None:
+    """Load positive weights, or warn and return ``None`` for crc32 fallback."""
+    try:
+        durations = json.loads(
+            path.read_text(encoding="utf-8"), parse_float=Decimal, parse_int=Decimal
+        )
+        if not isinstance(durations, dict) or not all(
+            nodeid and isinstance(seconds, Decimal) and 0 < float(seconds) < math.inf
+            for nodeid, seconds in durations.items()
+        ):
+            raise ValueError(
+                "expected a JSON object mapping node IDs to positive seconds"
+            )
+    except (OSError, ValueError, InvalidOperation, RecursionError) as exc:
+        message = (
+            f"Could not load pytest durations from {path}: {exc}; falling back to crc32"
+        )
+        try:
+            warnings.warn(message, pytest.PytestWarning, stacklevel=2)
+        except pytest.PytestWarning:
+            # The fallback also applies when pytest runs with -W error.
+            logging.getLogger(__name__).warning(message)
+        return None
+    return durations
+
+
+def assign_shards(
+    nodeids: Iterable[str], total: int, durations: Mapping[str, Decimal] | None
+) -> dict[str, int]:
+    """Assign every node ID to one of ``total`` shards, numbered from 1."""
+    if durations is None:
+        return {
+            nodeid: zlib.crc32(nodeid.encode("utf-8")) % total + 1 for nodeid in nodeids
+        }
+
+    weighted = [
+        (nodeid, durations.get(nodeid, _DEFAULT_DURATION)) for nodeid in nodeids
+    ]
+    # Equal initial loads and ascending indices already form a min-heap.
+    loads = [(Decimal(0), index) for index in range(1, total + 1)]
+    assignment = {}
+    for nodeid, duration in sorted(weighted, key=lambda item: (-item[1], item[0])):
+        load, index = heapq.heappop(loads)
+        assignment[nodeid] = index
+        heapq.heappush(loads, (load + duration, index))
+    return assignment
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -64,30 +113,47 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store",
         default=None,
         metavar="I/N",
-        help="Run only the tests of shard I of N (1-based, crc32 of the node id).",
+        help="Run only the tests of duration-balanced shard I of N (1-based).",
+    )
+    group.addoption(
+        "--shard-durations",
+        type=Path,
+        metavar="PATH",
+        help="Override the repository's pytest duration baseline for --shard.",
     )
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    spec = config.getoption("shard")
-    if spec is not None:
-        config.stash[_SHARD] = parse_shard_spec(spec)
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(
-    config: pytest.Config, items: list[pytest.Item]
-) -> None:
-    shard = config.stash.get(_SHARD, None)
-    if shard is None:
+    spec = config.getoption("shard", default=None)
+    if spec is None:
         return
-    index, total = shard
-    kept: list[pytest.Item] = []
-    dropped: list[pytest.Item] = []
-    for item in items:
-        (kept if shard_assignment(item.nodeid, total) == index else dropped).append(
-            item
+    index, total = parse_shard_spec(spec)
+    durations_path = config.getoption("shard_durations")
+    if durations_path is None:
+        durations_path = (
+            Path(__file__).resolve().parents[2] / "tests/fixtures/pytest_durations.json"
         )
-    items[:] = kept
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
+    config.pluginmanager.register(_ShardSelection(index, total, durations_path))
+
+
+class _ShardSelection:
+    def __init__(self, index: int, total: int, durations_path: Path) -> None:
+        self.index = index
+        self.total = total
+        self.durations_path = durations_path
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(
+        self, config: pytest.Config, items: list[pytest.Item]
+    ) -> None:
+        durations = load_durations(self.durations_path)
+        assignment = assign_shards(
+            (item.nodeid for item in items), self.total, durations
+        )
+        kept: list[pytest.Item] = []
+        dropped: list[pytest.Item] = []
+        for item in items:
+            (kept if assignment[item.nodeid] == self.index else dropped).append(item)
+        items[:] = kept
+        if dropped:
+            config.hook.pytest_deselected(items=dropped)

@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
 import {
-  frameUnavailableNotRestored, installSampler, missingLivePassband, paintedOutages, passbandGaps, passbandProbeReady,
-  requireProbeStimulus, scopeFrameArrivals, stopSampler,
+  frameUnavailableNotRestored, installSampler, missingLivePassband, paintedOutages, passbandFailureDump, passbandGaps,
+  passbandProbeReady, requireProbeStimulus, scopeFrameArrivals, stopSampler,
 } from '../../../../tests/e2e/journey/panorama-passband-probe';
 import type { ScopePassbandDiagnostics } from '../adapters/scope-passband-display';
 import { installPanoramaWorkProbe } from '../../../../tests/e2e/journey/panorama-ready';
@@ -22,7 +22,7 @@ describe('passband sampler and renderer work', () => {
           return id;
         },
         cancelAnimationFrame: (id: number) => queued.delete(id),
-        document: { querySelector: () => null },
+        document: { addEventListener() {}, removeEventListener() {}, querySelector: () => null },
         HTMLElement: class {},
         MutationObserver: class {
           observe() { observing = true; }
@@ -87,6 +87,32 @@ describe('passband probe evidence', () => {
       tupleFrameMode, tupleReason: null, tupleStale: false, passbandHz: 3000,
       spanPositive: true, overlay: true,
     } satisfies ScopePassbandDiagnostics,
+  });
+  it('dumps the inclusive sample windows around each action and the computed gaps', () => {
+    const firstWindow = [current(500, 1), sample(1000, false, 'dom'), sample(1016, false), current(2000, 1)];
+    const secondWindow = [current(3500, 1), current(5000, 1)];
+    const samples = [sample(499, true), ...firstWindow, sample(2001, true), sample(3499, true),
+      ...secondWindow, sample(5001, true)];
+    const gaps = passbandGaps(samples, 1000, 5500);
+    const dump = passbandFailureDump(samples, gaps, 1000, 5500, {
+      actionTimes: [1000, 4000], arrivals: [499, 500, 2001, 5000, 5001],
+    });
+    expect(dump.windows).toEqual([
+      { actionT: 1000, startT: 500, endT: 2000 }, { actionT: 4000, startT: 3500, endT: 5000 },
+    ]);
+    expect(dump.samples).toEqual([...firstWindow, ...secondWindow]);
+    expect(dump.arrivals).toEqual([500, 5000]);
+    expect(dump.gaps).toEqual(gaps);
+  });
+  it('caps the dump entries and reports the original counts', () => {
+    const samples = Array.from({ length: 500 }, (_, i) => sample(999 + i, i % 2 === 0));
+    const gaps = passbandGaps(samples, 1000, 2000);
+    const arrivals = samples.map(({ t }) => t);
+    const dump = passbandFailureDump(samples, gaps, 1000, 2000, { arrivals });
+    expect(dump.samples).toEqual(samples.slice(0, 300));
+    expect(dump.arrivals).toEqual(arrivals.slice(0, 300));
+    expect(dump.gaps).toEqual(gaps.slice(0, 100));
+    expect(dump).toMatchObject({ sampleCount: 500, arrivalCount: 500, gapCount: 250 });
   });
   it('accepts a painted CENTER tuple with either a centered marker or a requested window', () => {
     for (const proportional of [false, true]) {

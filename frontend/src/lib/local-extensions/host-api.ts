@@ -1,4 +1,5 @@
 import type { Capabilities } from '$lib/types/capabilities';
+import type { LocalExtensionFloatingSize } from './dock-layout';
 import type { ServerState } from '$lib/types/state';
 import { getCapabilities } from '$lib/stores/capabilities.svelte';
 import { getRadioState, subscribeRadioState } from '$lib/stores/radio.svelte';
@@ -83,6 +84,12 @@ export interface LocalExtensionRegistration {
   id: string;
   title?: string;
   mount?: string;
+  /**
+   * First-open floating size the panel asks for (MOR-5354). The host clamps it
+   * to the available window and to the usable minimum; the user's own resize,
+   * once stored, wins over it. No per-panel code in the host reads this.
+   */
+  preferredSize?: LocalExtensionFloatingSize;
   render(container: HTMLElement, api: LocalExtensionHostApiV3): void | (() => void);
 }
 

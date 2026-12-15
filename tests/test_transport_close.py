@@ -10,7 +10,6 @@ leaves the port bound and the follow-up bind fails with EADDRINUSE.
 from __future__ import annotations
 
 import asyncio
-import socket
 import struct
 from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, patch
@@ -21,7 +20,10 @@ from rigplane.core.transport import ConnectionState
 from rigplane.core.types import PacketType
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.transport import CONTROL_SIZE, IcomTransport
+
+pytestmark = pytest.mark.timeout(10)
 
 _RADIO_ID = 0xDEADBEEF
 
@@ -69,30 +71,23 @@ async def echo_port() -> AsyncGenerator[int]:
     transport.close()
 
 
-def _free_local_port() -> int:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    return port
-
-
 async def test_disconnect_releases_the_local_udp_port_before_returning(
     echo_port: int,
 ) -> None:
     """A reconnecting bind of the same local port must succeed immediately
     after ``disconnect()`` returns, with no intervening await."""
-    local_port = _free_local_port()
-
     t1 = IcomTransport()
     t2 = IcomTransport()
     try:
-        await t1.connect("127.0.0.1", echo_port, local_port=local_port)
+        await t1.connect("127.0.0.1", echo_port, local_host="127.0.0.1", local_port=0)
         assert t1._udp_transport is not None
+        local_port = t1._udp_transport.get_extra_info("sockname")[1]
+        assert local_port != 0
         assert t1.remote_id == _RADIO_ID
         await t1.disconnect()
         await t2.connect("127.0.0.1", echo_port, local_port=local_port)
         assert t2._udp_transport is not None
+        assert t2._udp_transport.get_extra_info("sockname")[1] == local_port
     finally:
         await t1.disconnect()
         await t2.disconnect()
@@ -167,7 +162,9 @@ async def test_disconnect_closes_endpoint_before_first_yield() -> None:
         await task
 
 
-async def test_cancel_during_close_wait_still_ends_disconnected() -> None:
+async def test_cancel_during_close_wait_still_ends_disconnected(
+    virtual_clock: VirtualClock,
+) -> None:
     """Cancel after the close-confirmation wait actually starts."""
     t = IcomTransport()
     endpoint = _UnconfirmedClose()
@@ -177,7 +174,11 @@ async def test_cancel_during_close_wait_still_ends_disconnected() -> None:
     t._udp_close_event = close_event
     task = asyncio.create_task(t.disconnect())
     try:
-        await asyncio.wait_for(close_event.entered.wait(), 1)
+        await await_until(
+            close_event.entered.is_set,
+            timeout=5.0,
+            description="disconnect reaches the close-confirmation wait",
+        )
         assert endpoint.closed
         assert not task.done()
         task.cancel()

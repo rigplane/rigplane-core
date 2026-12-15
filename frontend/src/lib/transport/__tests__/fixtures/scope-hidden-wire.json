@@ -1,10 +1,10 @@
 {
  "hidden": {
   "deltaVersion": 2,
-  "freshnessRevision": 12,
-  "observationSeq": 13,
+  "freshnessRevision": 13,
+  "observationSeq": 14,
   "providerGeneration": 0,
-  "revision": 13,
+  "revision": 14,
   "set": [
    [
     [
@@ -22,6 +22,13 @@
    ],
    [
     [
+     "radioHealth",
+     "scopeHiddenCause"
+    ],
+    "silent"
+   ],
+   [
+    [
      "fieldStatus",
      "radioHealth.scopeHidden",
      "lastObservedMonotonic"
@@ -30,13 +37,45 @@
    ],
    [
     [
+     "fieldStatus",
+     "radioHealth.scopeHiddenCause"
+    ],
+    {
+     "availability": "available",
+     "freshness": "fresh",
+     "lastObservedMonotonic": 100.0,
+     "maxAge": null,
+     "observed": true,
+     "quality": [
+      "confirmed"
+     ],
+     "source": {
+      "capabilityId": null,
+      "commandSource": null,
+      "nativeId": null,
+      "provider": "scope_health",
+      "sessionId": null,
+      "source": "local_reconcile",
+      "transport": "web"
+     },
+     "storePath": "health.health.scope_hidden_cause"
+    }
+   ],
+   [
+    [
      "revision"
     ],
-    13
+    14
    ],
    [
     [
      "stateRevision"
+    ],
+    14
+   ],
+   [
+    [
+     "freshnessRevision"
     ],
     13
    ],
@@ -44,7 +83,7 @@
     [
      "observationSeq"
     ],
-    13
+    14
    ],
    [
     [
@@ -68,7 +107,7 @@
    ]
   ],
   "stateContractVersion": 1,
-  "stateRevision": 13,
+  "stateRevision": 14,
   "transportSeq": 3,
   "type": "delta"
  },
@@ -1674,6 +1713,8 @@
     "device": "",
     "lastError": null,
     "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": null,
     "sampleRateHz": 0,
     "spanHz": 0,
     "state": "disabled",
@@ -1776,10 +1817,10 @@
  },
  "recovered": {
   "deltaVersion": 2,
-  "freshnessRevision": 12,
-  "observationSeq": 14,
+  "freshnessRevision": 13,
+  "observationSeq": 16,
   "providerGeneration": 0,
-  "revision": 14,
+  "revision": 16,
   "set": [
    [
     [
@@ -1797,6 +1838,13 @@
    ],
    [
     [
+     "radioHealth",
+     "scopeHiddenCause"
+    ],
+    null
+   ],
+   [
+    [
      "fieldStatus",
      "radioHealth.scopeHidden",
      "lastObservedMonotonic"
@@ -1805,21 +1853,29 @@
    ],
    [
     [
+     "fieldStatus",
+     "radioHealth.scopeHiddenCause",
+     "lastObservedMonotonic"
+    ],
+    100.0
+   ],
+   [
+    [
      "revision"
     ],
-    14
+    16
    ],
    [
     [
      "stateRevision"
     ],
-    14
+    16
    ],
    [
     [
      "observationSeq"
     ],
-    14
+    16
    ],
    [
     [
@@ -1843,7 +1899,7 @@
    ]
   ],
   "stateContractVersion": 1,
-  "stateRevision": 14,
+  "stateRevision": 16,
   "transportSeq": 4,
   "type": "delta"
  },

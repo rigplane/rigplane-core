@@ -44,6 +44,7 @@ test_handlers_coverage.py
 test_ic705.py
 test_memory_commands.py
 test_mock_integration.py
+test_mor1427_rate_limiter_coalesce.py
 test_mor1544_digisel_shift_cap.py
 test_mor2161_command_dispatch.py
 test_mor2636_narrow.py
@@ -61,7 +62,6 @@ test_rigctld_client_backend.py
 test_rigctld_consistency.py
 test_rigctld_level_quantize.py
 test_rigctld_server.py
-test_rigctld_server_coverage.py
 test_scope_render_coverage.py
 test_sync.py
 test_sync_coverage.py

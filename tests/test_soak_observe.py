@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
-import socket
 import sys
 from collections import Counter
 from pathlib import Path
@@ -28,9 +27,11 @@ from typing import Any, Callable
 
 import aiohttp
 import pytest
+
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from rigplane.testing.timing import await_until
 from scripts.soak import observe, soak_driver
 
 # asyncio_mode=auto (pyproject.toml) drives the async tests; no marker.
@@ -375,10 +376,9 @@ async def test_a_server_that_stops_answering_counts_as_down(tmp_path: Path) -> N
 
 async def test_server_that_never_answers_is_one_open_episode_and_fails(
     tmp_path: Path,
+    unavailable_tcp_port: int,
 ) -> None:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{probe.getsockname()[1]}"
+    url = f"http://127.0.0.1:{unavailable_tcp_port}"
     report = await observe.run_observe(_cfg(url, tmp_path, 1.0))
     (episode,) = report["episodes"]
     assert (episode["recovered"], episode["exceedsBudget"]) == (False, True)
@@ -414,6 +414,11 @@ async def test_null_process_fields_are_recorded_null_and_not_evaluated(
 async def test_report_is_written_when_the_run_is_signalled(
     tmp_path: Path, sig: signal.Signals
 ) -> None:
+    # No virtual-clock fixture: the observer under test runs in a separate OS
+    # process on real time, so no in-process clock seam can drive it. Both
+    # waits below are real events (polls arriving over a socket, the child
+    # exiting on the signal) and go through await_until with the original
+    # bounds; the test itself holds no wall-clock sleep and no timeout.
     report_path = tmp_path / "report.json"
     async with _FakeServer(lambda n: _runtime_doc()) as server:
         proc = await asyncio.create_subprocess_exec(
@@ -428,13 +433,21 @@ async def test_report_is_written_when_the_run_is_signalled(
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            async with asyncio.timeout(60.0):
-                while server.counts["/api/v1/runtime"] < 4:
-                    assert proc.returncode is None, "observer exited early"
-                    await asyncio.sleep(0.05)
+            await await_until(
+                lambda: (
+                    server.counts["/api/v1/runtime"] >= 4 or proc.returncode is not None
+                ),
+                timeout=60.0,
+                description="the observer to poll the fake server",
+            )
+            assert proc.returncode is None, "observer exited early"
             proc.send_signal(sig)
-            async with asyncio.timeout(30.0):
-                stdout, _ = await proc.communicate()
+            await await_until(
+                lambda: proc.returncode is not None,
+                timeout=30.0,
+                description="the signalled observer to exit",
+            )
+            stdout, _ = await proc.communicate()
         finally:
             if proc.returncode is None:
                 proc.kill()

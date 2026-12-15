@@ -31,6 +31,7 @@ from rigplane.audio.backend import (
 from rigplane.audio.usb_driver import UsbAudioDriver
 from rigplane.backends.ic705.serial import Ic705SerialRadio
 from rigplane.exceptions import CommandError
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import AudioCodec
 
 
@@ -384,8 +385,11 @@ async def test_zero_channel_device_is_not_clamped_to_zero() -> None:
     assert 0 not in backend.rx_open_channels
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.asyncio
-async def test_x6200_path_self_heals_without_codec_preference() -> None:
+async def test_x6200_path_self_heals_without_codec_preference(
+    virtual_clock: VirtualClock,
+) -> None:
     """The X6200 mono capture flows even when the codec asks for stereo.
 
     Proves the clamp alone suffices: the radio is built with the *default*
@@ -419,7 +423,13 @@ async def test_x6200_path_self_heals_without_codec_preference() -> None:
         assert backend.rx_open_channels == [1], "channels were not clamped to mono"
         pcm_frame = b"\xab\xcd" * 480
         backend.rx_streams[0].inject_frame(pcm_frame)
-        await asyncio.sleep(0.01)
+        # The virtual_clock fixture owns this test's loop time; the frame
+        # delivery is a real event (inject → inline callback), so wait for
+        # it instead of a wall-clock pause.
+        await await_until(
+            lambda: packets,
+            description="the clamped mono frame to reach the radio callback",
+        )
         # PCM codec → no Opus transcode → raw mono PCM forwarded verbatim.
         assert packets == [pcm_frame]
     finally:

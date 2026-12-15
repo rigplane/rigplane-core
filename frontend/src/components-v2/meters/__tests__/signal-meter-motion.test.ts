@@ -4,7 +4,10 @@ import type {
   MeterSourceIdentity,
 } from '../../../primitives/meters/meter-ballistics.svelte';
 import type { SignalMeterProjection } from '../smeter-scale';
-import { AFTERGLOW_FADE_MILLISECONDS, createSignalMeterMotion } from '../signal-meter-motion.svelte';
+import {
+  AFTERGLOW_FADE_MILLISECONDS,
+  createSignalMeterMotion as createMotion,
+} from '../signal-meter-motion.svelte';
 
 const MAIN_SOURCE = {
   providerGeneration: 1,
@@ -98,17 +101,55 @@ function installMotionHarness(initialReduced = false): MotionHarness {
 }
 
 let harness: MotionHarness | undefined;
+const bindings: ReturnType<typeof createMotion>[] = [];
+
+function createSignalMeterMotion(...args: Parameters<typeof createMotion>): ReturnType<typeof createMotion> {
+  const binding = createMotion(...args);
+  bindings.push(binding);
+  return binding;
+}
+
+function stopBindings(): void {
+  for (const binding of bindings) binding.stop();
+  bindings.length = 0;
+}
 
 beforeEach(() => {
   harness = installMotionHarness();
 });
 
 afterEach(() => {
+  stopBindings();
   harness?.restore();
   harness = undefined;
 });
 
 describe('createSignalMeterMotion', () => {
+  it('cleans up multiple started bindings at the end of a test', () => {
+    const first = createSignalMeterMotion({ projection: projection(0.5), present: true });
+    const second = createSignalMeterMotion({ projection: projection(0.8), present: true });
+    first.start();
+    second.start();
+    expect(harness!.activeFrames).toBe(4);
+    stopBindings();
+    expect(harness!.activeFrames).toBe(0);
+    expect(harness!.listenerCount).toBe(0);
+  });
+
+  it('does not schedule frames from earlier bindings after replacing the harness', () => {
+    const current = createSignalMeterMotion({ projection: projection(0.3), present: true });
+    current.start();
+    expect(harness!.activeFrames).toBe(2);
+    stopBindings();
+    expect(harness!.activeFrames).toBe(0);
+    expect(harness!.listenerCount).toBe(0);
+    harness!.restore();
+    harness = installMotionHarness();
+    harness!.setReduced(true);
+    harness!.setReduced(false);
+    expect(harness!.activeFrames).toBe(0);
+  });
+
   it('owns exactly the existing smoother and peak schedules with idempotent lifecycle', () => {
     const binding = createSignalMeterMotion({ projection: projection(0.75), present: true });
     expect(harness!.activeFrames).toBe(0);
@@ -116,9 +157,7 @@ describe('createSignalMeterMotion', () => {
     binding.start();
     binding.start();
     expect(harness!.activeFrames).toBe(2);
-    // Smoother + peak ticker subscribe; the MOR-2509 afterglow envelope
-    // adds its own listener without scheduling a frame at rest.
-    expect(harness!.listenerCount).toBe(3);
+    expect(harness!.listenerCount).toBe(1);
 
     binding.stop();
     binding.stop();

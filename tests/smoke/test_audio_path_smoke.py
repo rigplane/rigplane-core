@@ -21,8 +21,9 @@ this file): assertions check that frames FLOW and are NON-SILENT (some
 non-zero payload byte), never specific codec bytes or frame sizes.
 
 Determinism: no fixed multi-second sleeps. All waits are condition polls
-(``_wait_for``, 5 ms cadence, bounded deadline); RX frames are injected
-through the fakes' synchronous callbacks; the health watchdog runs with
+(``await_until``) or virtual-clock drives (``clock.elapse``); RX frames are
+injected through the fakes' synchronous callbacks; the health watchdog row
+runs on the shared virtual clock (``monotonic`` seams + ``elapse``) with
 per-instance low thresholds (MOR-581 kwargs) seeded into the radio's lazy
 ``_audio_session`` slot.
 
@@ -45,7 +46,6 @@ import base64
 import hashlib
 import json
 import struct
-import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -58,6 +58,7 @@ from test_managed_tx_web_projection import _GatePort, _gate_authority
 from rigplane.audio import AudioPacket
 from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBackend
 from rigplane.audio.bridge import AudioBridge, BridgeState
+from rigplane.audio.bus import AudioBus
 from rigplane.audio.session import AudioSession, AudioSessionState
 from rigplane.audio.usb_driver import UsbAudioDriver
 from rigplane.backends.icom7610 import Icom7610SerialRadio
@@ -78,7 +79,7 @@ from rigplane.web.protocol import (
     encode_audio_frame,
 )
 from rigplane.web.server import WebConfig, WebServer
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import VirtualClock, await_until
 
 # ── Devices ──────────────────────────────────────────────────────────────────
 
@@ -279,7 +280,9 @@ def _make_usb_serial_rig() -> _UsbSerialRig:
 _IDENTITY_HOLD_CLEAR_TIMEOUT_S = 10.0
 
 
-async def _wait_for_identity_hold_clear(radio: Icom7610SerialRadio) -> None:
+async def _wait_for_identity_hold_clear(
+    radio: Icom7610SerialRadio, clock: VirtualClock | None = None
+) -> None:
     """Wait until the connect-time serial identity hold clears.
 
     ``connect()`` returns while the hold is active when the link's answer
@@ -288,6 +291,10 @@ async def _wait_for_identity_hold_clear(radio: Icom7610SerialRadio) -> None:
     (``_IcomSerialRadioBase._SERIAL_IDENTITY_REREAD_BACKOFF_S``) gets an
     answer. Poll that same production signal instead of starting
     bridge/web consumers on a held radio.
+
+    On a virtual clock the background re-read rides loop timers, which
+    only move on ``clock.elapse()`` — so walk virtual time forward instead
+    of waiting on the wall.
     """
 
     def _commands_accepted() -> bool:
@@ -297,9 +304,17 @@ async def _wait_for_identity_hold_clear(radio: Icom7610SerialRadio) -> None:
             return False
         return True
 
-    cleared = await await_until(
-        _commands_accepted, timeout=_IDENTITY_HOLD_CLEAR_TIMEOUT_S
-    )
+    if clock is None:
+        cleared = await await_until(
+            _commands_accepted, timeout=_IDENTITY_HOLD_CLEAR_TIMEOUT_S
+        )
+    else:
+        cleared = _commands_accepted()
+        elapsed = 0.0
+        while not cleared and elapsed < _IDENTITY_HOLD_CLEAR_TIMEOUT_S:
+            await clock.elapse(1.0)
+            elapsed += 1.0
+            cleared = _commands_accepted()
     assert cleared, (
         "radio identity hold still active "
         f"{_IDENTITY_HOLD_CLEAR_TIMEOUT_S:.0f} s after connect(); "
@@ -709,7 +724,10 @@ async def test_session_lifecycle_via_bridge_and_web_tx_lease(
 # ── (d/e) Health watchdog surfaces RECOVERING + runtime payload blocks ───────
 
 
-async def test_watchdog_recovering_surfaces_in_runtime_payload() -> None:
+@pytest.mark.timeout(30)
+async def test_watchdog_recovering_surfaces_in_runtime_payload(
+    virtual_clock: VirtualClock,
+) -> None:
     """Silent RX flips the session to RECOVERING; frames resume it — and the
     `/api/v1/runtime` payload exposes both ``audioSession`` and ``audioBus``.
 
@@ -717,12 +735,23 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload() -> None:
     ``_audio_session`` slot (the MOR-579 singleton seam), so the bridge, the
     web server, and the watchdog all observe ONE session — no real
     multi-second waits (per-instance MOR-581 thresholds).
+
+    Runs on the shared virtual clock (MOR-4075): the session's and the
+    bus's ``monotonic`` seams both read ``virtual_clock`` (the MOR-607
+    caveat — the bus heartbeat must come from the SAME clock the liveness
+    check compares against), and every wait is a ``clock.elapse()`` drive.
     """
     rig = _make_usb_serial_rig()
+    # Seed the bus before connect() so no default real-clock bus is ever
+    # created: same lazy-slot pattern as the ``_audio_session`` seed below.
+    rig.radio._audio_bus = AudioBus(rig.radio, monotonic=virtual_clock)
     await rig.radio.connect()
-    await _wait_for_identity_hold_clear(rig.radio)
+    await _wait_for_identity_hold_clear(rig.radio, virtual_clock)
     rig.radio._audio_session = AudioSession(
-        rig.radio, watchdog_interval=_WD_INTERVAL, rx_liveness_timeout=_WD_TIMEOUT
+        rig.radio,
+        watchdog_interval=_WD_INTERVAL,
+        rx_liveness_timeout=_WD_TIMEOUT,
+        monotonic=virtual_clock,
     )
     session = rig.radio.audio_session
 
@@ -742,6 +771,9 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload() -> None:
 
         # No RX frame ever arrives — the silent-death shape (AUHAL -50
         # class): the watchdog must surface RECOVERING, not stay silent.
+        # Drive virtual time past the liveness timeout; the watchdog loop
+        # rides loop timers, so this is what fires it — no wall wait.
+        await virtual_clock.elapse(_WD_TIMEOUT + _WD_INTERVAL)
         assert await await_until(
             lambda: session.state is AudioSessionState.RECOVERING
         ), "watchdog never surfaced the silent RX death"
@@ -753,15 +785,12 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload() -> None:
         assert runtime["audioSession"]["lastEvent"]["reason"] == "rx_silent"
         assert runtime["audioBus"]["enabled"] is True
 
-        # Frames resume (keep the heartbeat advancing while polling) → the
-        # session returns to its demand-derived state.
-        deadline = time.monotonic() + 3.0
-        while (
-            session.state is not AudioSessionState.RX_ONLY
-            and time.monotonic() < deadline
-        ):
-            rig.inject_rx(_NONSILENT_PCM)
-            await asyncio.sleep(0.005)
+        # One resumed frame stamps a fresh heartbeat; one more watchdog
+        # period observes it → the session returns to its demand-derived
+        # state. A single inject plus a single elapse is exact: the
+        # heartbeat age (one interval) is well under the liveness timeout.
+        rig.inject_rx(_NONSILENT_PCM)
+        await virtual_clock.elapse(_WD_INTERVAL)
         assert session.state is AudioSessionState.RX_ONLY
         assert session.last_event is not None
         assert session.last_event.reason == "rx_resumed"

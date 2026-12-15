@@ -19,7 +19,7 @@ from rigplane.web.api_contract import (
 )
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.profiles import resolve_radio_profile
-from rigplane.rig_loader import load_rig
+from rigplane.rig_loader import RigLoadError, load_rig
 
 
 class _Writer:
@@ -45,7 +45,9 @@ def _golden_controls() -> dict[str, object]:
     return json.loads(fixture.read_text(encoding="utf-8"))
 
 
-def _golden_profile(tmp_path: Path):
+def _golden_profile(
+    tmp_path: Path, *, scan_types_labels: str = "", scan_resume_labels: str = ""
+):
     huge = "1" + "0" * 399
     half_huge = "5" + "0" * 398
     toml = f"""\
@@ -78,9 +80,11 @@ has_rx_ant = true
 
 [scan_types]
 values = [0x01, 0x03, 0x13, 0x23]
+{scan_types_labels}
 
 [scan_resume]
 values = [0xD0, 0xD3]
+{scan_resume_labels}
 
 [controls.identity]
 mapping = "identity"
@@ -184,6 +188,87 @@ async def test_control_domains_round_trip_through_both_capability_endpoints(
         assert capability_payload["hasRxAntenna"] is True
         assert capability_payload["scanTypeValues"] == [0x01, 0x03, 0x13, 0x23]
         assert capability_payload["scanResumeValues"] == [0xD0, 0xD3]
+        assert "scanTypeLabels" not in capability_payload
+        assert "scanResumeLabels" not in capability_payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, has_mode_select",
+    [
+        ("IC-705", True),
+        ("IC-7300", False),
+        ("IC-7300MK2", False),
+        ("IC-7610", False),
+        ("IC-905", True),
+        ("IC-9700", False),
+    ],
+)
+async def test_scan_labels_reach_profile_and_both_capability_endpoints(
+    model: str, has_mode_select: bool
+) -> None:
+    profile = resolve_radio_profile(model=model)
+    assert profile.scan_type_values
+    assert profile.scan_resume_values == (0xD0, 0xD3)
+    assert profile.scan_type_labels is not None
+    assert profile.scan_type_labels.keys() == {
+        str(code) for code in profile.scan_type_values
+    }
+    assert all(label.strip() for label in profile.scan_type_labels.values())
+    assert profile.scan_type_labels["1"] == (
+        "Programmed or memory scan"
+        if model == "IC-7300MK2"
+        else "Programmed/memory scan"
+    )
+    assert profile.scan_type_labels["3"] == "ΔF scan"
+    assert profile.scan_type_labels["19"] == "Fine ΔF scan"
+    assert profile.scan_type_labels.get("36") == (
+        "Mode select scan" if has_mode_select else None
+    )
+    assert profile.scan_resume_labels == {"208": "Resume off", "211": "Resume on"}
+
+    radio = SimpleNamespace(
+        model=profile.model,
+        profile=profile,
+        capabilities=set(profile.capabilities),
+        connected=False,
+        control_connected=False,
+        radio_ready=False,
+    )
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    for path in ("/api/v1/info", "/api/v1/capabilities"):
+        writer = _Writer()
+        await server._handle_http(writer, "GET", path, headers={})  # noqa: SLF001
+        status, payload = _json_response(writer)
+        assert status == 200
+        capabilities = payload["capabilities"] if path == "/api/v1/info" else payload
+        assert capabilities["scanTypeValues"] == list(profile.scan_type_values)
+        assert capabilities["scanResumeValues"] == list(profile.scan_resume_values)
+        assert capabilities["scanTypeLabels"] == profile.scan_type_labels
+        assert capabilities["scanResumeLabels"] == profile.scan_resume_labels
+
+
+@pytest.mark.parametrize(
+    "section, labels, error",
+    [
+        (
+            "scan_types",
+            '"1" = "Programmed/memory scan", "3" = "ΔF scan", "19" = "Fine ΔF scan"',
+            r"missing entry for values \['35'\]",
+        ),
+        ("scan_resume", '"208" = "Resume off"', r"missing entry for values \['211'\]"),
+        (
+            "scan_resume",
+            '"208" = "Resume off", "211" = " "',
+            "values must be non-empty strings",
+        ),
+    ],
+)
+def test_scan_label_table_rejects_missing_or_blank_labels(
+    tmp_path: Path, section: str, labels: str, error: str
+) -> None:
+    with pytest.raises(RigLoadError, match=rf"\[{section}\]\.labels {error}"):
+        _golden_profile(tmp_path, **{f"{section}_labels": f"labels = {{ {labels} }}"})
 
 
 @pytest.mark.asyncio

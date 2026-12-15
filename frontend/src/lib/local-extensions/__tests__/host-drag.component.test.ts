@@ -103,7 +103,7 @@ describe('floating local extension panels can be dragged', () => {
   it('clamps the drag so the header stays reachable', async () => {
     await start();
     await drag('alpha', [750, 320], [5000, 5000]);
-    expect(stored().extensions.alpha.position).toEqual({ x: 780, y: 760 });
+    expect(stored().extensions.alpha.position).toEqual({ x: 640, y: 760 });
     await drag('alpha', [750, 320], [-5000, -5000]);
     expect(stored().extensions.alpha.position).toEqual({ x: 0, y: 0 });
   });
@@ -111,19 +111,19 @@ describe('floating local extension panels can be dragged', () => {
   it('re-clamps a stored position when the window shrinks, without losing it', async () => {
     await start();
     await drag('alpha', [750, 320], [700, 400]);
-    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('650px');
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('640px');
 
     setViewport(800, 600);
     window.dispatchEvent(new Event('resize'));
     flushSync();
-    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('380px');
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('240px');
     expect(panel('alpha').style.getPropertyValue('--lx-y')).toBe('380px');
 
     setViewport(1200, 800);
     window.dispatchEvent(new Event('resize'));
     flushSync();
-    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('650px');
-    expect(stored().extensions.alpha.position).toEqual({ x: 650, y: 380 });
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('640px');
+    expect(stored().extensions.alpha.position).toEqual({ x: 640, y: 380 });
   });
 
   it('brings the dragged or focused panel to the front', async () => {
@@ -193,15 +193,15 @@ describe('floating local extension panels can be dragged', () => {
     header('alpha').dispatchEvent(pointer('pointerdown', { clientX: 750, clientY: 320 }));
     header('alpha').dispatchEvent(pointer('pointermove', { clientX: 1150, clientY: 700 }));
     flushSync();
-    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('780px');
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('640px');
 
     setViewport(600 + 161, 500);
     window.dispatchEvent(new Event('resize'));
     flushSync();
-    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('341px');
+    expect(panel('alpha').style.getPropertyValue('--lx-x')).toBe('201px');
     expect(panel('alpha').style.getPropertyValue('--lx-y')).toBe('460px');
     header('alpha').dispatchEvent(pointer('pointerup', { clientX: 1150, clientY: 700 }));
-    expect(stored().extensions.alpha.position).toEqual({ x: 341, y: 460 });
+    expect(stored().extensions.alpha.position).toEqual({ x: 201, y: 460 });
   });
 
   it('lets one pointer own a drag: a second pointer cannot take over or save', async () => {

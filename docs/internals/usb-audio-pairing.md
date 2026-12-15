@@ -20,13 +20,12 @@ The stages run in order, stopping at the first refusal:
 - **S2/S3 — containment and uniqueness.** The serial device's direct parent H
   must be an ordinary hub, never a root hub or controller. Inspect H's direct
   children and the children of any direct child hub, with no deeper search.
-  There must be exactly one serial-owning USB device (the requested device),
-  unless the profile declares `serial_functions`. Multiple serial owners may
+  Multiple serial owners may
   count as one radio only when each is directly under H and the multiset of
   their VID:PID is contained in the declared multiset (observed count per
   VID:PID at most the declared count; duplicates mean several functions of
-  the same chip type). Undeclared, nested, or over-count additional serial
-  owners refuse with `serial_ambiguous`.
+  the same chip type). With a nonempty identity list, undeclared, nested, or
+  over-count additional serial owners refuse with `serial_ambiguous`.
   Multiple ports on one USB owner still count as one device. There must also
   be exactly one USB device owning both capture and render endpoints; a
   capture-only camera does not qualify. Missing parent links, cycles, and
@@ -58,14 +57,15 @@ lists, stored as
 justify entries. Each `serial_functions` entry is one serial function, so the
 same VID:PID may be listed more than once. A non-empty `audio_codec` list checks the chosen codec after
 containment; a mismatch refuses with `codec_identity_mismatch`. Absence or an
-empty codec list omits that check. Absence or an empty `serial_functions` list
-retains strict single-serial S3. Radio facts belong in profile data; the
+empty codec list omits that check. Without either identity list, multiple serial
+owners can pair only if S4 and S5 establish a unique codec pair; otherwise the
+original `serial_ambiguous` refusal is retained (MOR-5708). Radio facts belong in profile data; the
 mechanism has no model-specific branches or product-name heuristics.
 
 **Accepted residual risk:** without a codec list, a serial device directly on
 a shared external hub can pair with a foreign headset when the radio codec is
 absent, that headset is the only capture-and-render device within the boundary,
-and no second serial device is present. A recorded codec list rejects a headset
+even when another serial device is present. A recorded codec list rejects a headset
 whose VID:PID differs. The graph test
 `tests/test_usb_pairing_rules.py: test_s2_residual_risk_shared_hub_foreign_headset_without_identity_pairs`
 pins this accepted behavior; the rule does not prove an internal radio boundary.

@@ -146,7 +146,7 @@
   import type {
     VfoOperationCallbacks, VfoOperationProjectionInput,
   } from '../../semantic/vfo-operation-projection';
-  import { faultMessage, isCompletedCutFault, keyBlockedReasons } from '../../semantic/rx-tx-surface';
+  import { faultMessage, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice, keyBlockedReasons } from '../../semantic/rx-tx-surface';
   import VfoSurface, { type VfoSelection } from '../../semantic/VfoSurface.svelte';
   import SemanticControlPanel from '../layout/SemanticControlPanel.svelte';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
@@ -1455,7 +1455,19 @@
     }
     const active = canonicalView?.vfos.filter(vfo => vfo.isActive) ?? [];
     const vfo = active.length === 1 ? active[0] : null;
-    const selection = vfo && (vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unslotted')
+    // A 'relative' SELECTED slot maps to 'single' only when the slot concept
+    // genuinely does not apply (MOR-4562 — vfoReadback 'none', e.g. the
+    // G7250, or a legacy payload with no absolute slot evidence): the
+    // receiver-level selected-VFO leaves are the only identity the radio can
+    // ever report, the same rule `inspect` re-derives from the same
+    // (state, caps) via `relativeVfoIdentityUnknown`. With
+    // 'selected_unselected' readback the same view-model shape is a
+    // TRANSIENT unknown — `activeSlot` is merely unobserved on a radio that
+    // does report it — so the selection stays null: an unknown relative
+    // slot is never projected as a known one, never an invented slot letter.
+    const relativeSelectedIsSlotless = runtime.caps?.vfoReadback !== 'selected_unselected';
+    const selection = vfo && (vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unslotted'
+        || (vfo.slot.kind === 'relative' && vfo.slot.role === 'selected' && relativeSelectedIsSlotless))
       ? { receiver: vfo.receiver, slot: vfo.slot.kind === 'slotted' ? vfo.slot.id : 'single' as const } : null;
     const stream = scopeStream;
     const authority = scopeAuthority;
@@ -2321,13 +2333,20 @@
 
   <!-- Server failure stays visible beside every RX/TX presentation. -->
   {#snippet txFaultRecovery()}
-    {#if txState.phase === 'failed'}
+    {#if txState.phase === 'failed' || txState.notice}
       <!-- MOR-4978 round 4: a drained TOT cut is a completed, clean release,
            not pending recovery — the recovery note must not claim otherwise
            once the state is settled back in RX. The narrow layout (which has
            no RX/TX fault line since MOR-2816) then shows the same operator
-           sentence as the TX panel, through `faultMessage`. -->
-      {@const settledCut = isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none'}
+           sentence as the TX panel, through `faultMessage`.
+           MOR-5433: the accepted-but-silent notice is likewise never
+           pending recovery — it reads as its sentence from the moment it
+           fires, whether the key is still held or already released.
+           Round 2: the unknown-TX-state notice is the same class.
+           Round 4: a notice never overrides the recovery warning — while
+           the phase is 'failed' (a release still owed), the recovery line
+           wins even when a preserved notice is also present. -->
+      {@const settledCut = (txState.notice != null && txState.phase !== 'failed') || (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
       <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
         {#if settledCut}
           <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>
@@ -2726,8 +2745,9 @@
     `__tests__/semantic-cw-keyer-wiring.component.test.ts`.
 
     It takes NO authority snapshot and no key intent: break-in is a SETTING,
-    gated inside the surface on the model's one `txPermit`, and the key/unkey
-    authority stays the single `<RxTxSurface>` above (decomposition R9).
+    gated inside the surface on its own reading alone (MOR-5396 — the band
+    table is information and never disables it), and the key/unkey authority
+    stays the single `<RxTxSurface>` above (decomposition R9).
   -->
   {#snippet cwKeyerSurface(showKeyerSpeed = true, showPitchHz = true, standard = false)}
     {#if view?.cwKeyer}

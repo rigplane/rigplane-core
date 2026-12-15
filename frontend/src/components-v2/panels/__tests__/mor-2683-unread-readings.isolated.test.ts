@@ -56,6 +56,7 @@ const filterProps = vi.hoisted(() => ({
     currentFilter: 2,
     filterShape: 0,
     hasFilterShape: true,
+    hasFilterWidth: true,
     filterLabels: ['FIL1', 'FIL2', 'FIL3'],
     filterWidth: 2400,
     filterWidthMin: 50,

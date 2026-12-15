@@ -19,6 +19,9 @@ from rigplane.audio._macos_uid import (
 )
 
 
+from ._usb_reader_failure import UsbReaderFailure
+
+
 class CoreAudioDeviceRow(TypedDict):
     """One CoreAudio device exactly as ``_read_coreaudio`` records it.
 
@@ -40,7 +43,7 @@ class RawMacos:
     usb_devices: tuple[dict[str, Any], ...] = ()
     serial_devices: tuple[dict[str, Any], ...] = ()
     audio_devices: tuple[CoreAudioDeviceRow, ...] = ()
-    unavailable: tuple[dict[str, str], ...] = ()
+    unavailable: tuple[UsbReaderFailure, ...] = ()
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
@@ -103,10 +106,10 @@ def _channels(ca: Any, obj: int, scope: str) -> int:
     )
 
 
-def _read_coreaudio() -> tuple[list[CoreAudioDeviceRow], list[dict[str, str]]]:
+def _read_coreaudio() -> tuple[list[CoreAudioDeviceRow], list[UsbReaderFailure]]:
     ca = _load_coreaudio()
     devices: list[CoreAudioDeviceRow] = []
-    unavailable = []
+    unavailable: list[UsbReaderFailure] = []
     for (obj,) in struct.iter_unpack("=I", _property(ca, 1, "dev#")):
         row: dict[str, Any] = {"device_id": obj}
         for field, read in (
@@ -190,7 +193,7 @@ def read_raw_macos(timeout_s: float) -> RawMacos:
         return RawMacos(unavailable=({"part": "macos", "reason": "invalid timeout"},))
     deadline = time.monotonic() + timeout_s
     results: dict[str, Any] = {}
-    unavailable = []
+    unavailable: list[UsbReaderFailure] = []
     for part, command in (
         ("usb", ["/usr/sbin/ioreg", "-a", "-l", "-p", "IOUSB"]),
         ("serial", ["/usr/sbin/ioreg", "-a", "-l", "-p", "IOService"]),

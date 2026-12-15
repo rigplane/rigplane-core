@@ -30,6 +30,7 @@ from rigplane.audio.lan_stream import SYNTHETIC_RX_IDENT
 from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.core.radio_protocol import AudioTransport
+from rigplane.testing.timing import await_until
 
 _PCM_FRAMES = [b"\x01\x02" * 960, b"\x03\x04" * 960]
 _TX_FRAME = b"\x11\x22" * 960
@@ -115,13 +116,17 @@ async def test_start_rx_delivers_on_owner_loop_from_audio_thread() -> None:
         seen.append((packet, threading.get_ident()))
 
     await radio.start_rx(record)
-    _emit_rx_pcm_off_thread(usb_audio, _PCM_FRAMES)
-    for _ in range(100):
-        if len(seen) == len(_PCM_FRAMES):
-            break
-        await asyncio.sleep(0.001)
-    await radio.stop_rx()
-    await radio.disconnect()
+    try:
+        _emit_rx_pcm_off_thread(usb_audio, _PCM_FRAMES)
+        await await_until(
+            lambda: len(seen) == len(_PCM_FRAMES),
+            timeout=0.1,
+            interval=0.001,
+            description="off-thread RX frames to arrive on the owner loop",
+        )
+    finally:
+        await radio.stop_rx()
+        await radio.disconnect()
 
     assert [p.data for p, _ in seen] == _PCM_FRAMES
     assert [p.send_seq for p, _ in seen] == [0, 1]
@@ -143,16 +148,20 @@ async def test_start_rx_frame_queued_across_stop_restart_is_discarded() -> None:
     assert packets == []
 
     await radio.start_rx(sink)
-    await _drain_rx_delivery()
-    assert packets == []
+    try:
+        await _drain_rx_delivery()
+        assert packets == []
 
-    usb_audio.emit_rx_pcm(_PCM_FRAMES[1])
-    for _ in range(100):
-        if packets:
-            break
-        await asyncio.sleep(0.001)
-    await radio.stop_rx()
-    await radio.disconnect()
+        usb_audio.emit_rx_pcm(_PCM_FRAMES[1])
+        await await_until(
+            lambda: bool(packets),
+            timeout=0.1,
+            interval=0.001,
+            description="restarted stream to deliver the new frame",
+        )
+    finally:
+        await radio.stop_rx()
+        await radio.disconnect()
 
     assert [p.data for p in packets] == [_PCM_FRAMES[1]]
     assert packets[0].send_seq == 0

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from math import floor
-from typing import assert_never
+from typing import Literal, assert_never
 
 from rigplane.core.tx_observation import ObservedPtt
 from rigplane.runtime.managed_tx_authority import ManagedTxProjection
 from rigplane.runtime.managed_tx_state import ManagedTxIntent, ManagedTxIntentKind
 
-from .api_contract import ManagedTransmitDocument, ManagedTxIntentRecord  # noqa: TID251
+from .api_contract import (  # noqa: TID251
+    ManagedTransmitDocument,
+    ManagedTxIntentRecord,
+    TxObservationRecord,
+)
 
 __all__ = ["build_managed_tx_view"]
 
@@ -20,15 +24,27 @@ def build_managed_tx_view(
     observed_ptt: ObservedPtt,
     *,
     sampled_at: datetime,
+    tx_readback_supported: bool = True,
 ) -> ManagedTransmitDocument:
     """Serialize one authority snapshot and independent observed PTT evidence.
 
     THE producer of the managed-transmit document record (MOR-4279): the
     HTTP endpoint and the control-WS ``managed_transmit_changed`` event
-    serialize this same typed record.
+    serialize this same typed record. ``tx_readback_supported`` is the
+    profile-declared ``tx_readback`` capability: whether a TX-state reading
+    can arrive at all (MOR-5433 round 2).
     """
 
     sampled_at_text = _utc_milliseconds(sampled_at)
+    # MOR-5433 round 4: `txObservation` keeps exactly the shape it had
+    # before this feature — a browser tab opened before a server upgrade
+    # validates it with an exact key set and must not reject every
+    # snapshot. The readback capability therefore travels inside
+    # `managedTransmit`, whose validator tolerates extra keys.
+    observation: TxObservationRecord = {"observedPtt": observed_ptt.value}
+    tx_readback: Literal["supported", "unsupported"] = (
+        "supported" if tx_readback_supported else "unsupported"
+    )
     if projection is None:
         return {
             "schemaVersion": 1,
@@ -36,8 +52,9 @@ def build_managed_tx_view(
             "managedTransmit": {
                 "status": "unavailable",
                 "reason": "authority_not_composed",
+                "txReadback": tx_readback,
             },
-            "txObservation": {"observedPtt": observed_ptt.value},
+            "txObservation": observation,
         }
 
     state = projection.state
@@ -57,6 +74,8 @@ def build_managed_tx_view(
             "intent": _intent_view(state.intent),
             "releaseRequired": state.release_required,
             "lastError": state.last_error,
+            "notice": state.notice,
+            "txReadback": tx_readback,
             "lastActuation": (
                 None
                 if state.last_actuation is None
@@ -83,7 +102,7 @@ def build_managed_tx_view(
                 ),
             },
         },
-        "txObservation": {"observedPtt": observed_ptt.value},
+        "txObservation": observation,
     }
 
 

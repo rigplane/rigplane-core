@@ -1,0 +1,1 @@
+{"request":{"type":"enable"},"result":{"type":"enable_result","scopeOn":false,"outputOn":false,"enabled":true},"scope_off":{"type":"enable_result","scopeOn":false,"outputOn":true,"enabled":true},"output_off":{"type":"enable_result","scopeOn":true,"outputOn":false,"enabled":true},"already_on":{"type":"enable_result","scopeOn":true,"outputOn":true,"enabled":false}}

@@ -5,15 +5,17 @@ A rotated radio password must be honoured on the next full reconnect.
 must NOT re-authenticate.
 """
 
-import time
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from rigplane.core.auth import build_login_packet as real_build_login_packet
+from rigplane.runtime import _control_phase as _control_phase_module
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import VirtualClock, virtual_clock
 
 
 class _AbortAfterLogin(Exception):
@@ -104,11 +106,17 @@ async def test_full_reconnect_builds_login_packet_with_new_password() -> None:
     assert captured == {"username": "user", "password": "new-pass"}
 
 
-@pytest.mark.asyncio
-async def test_soft_reconnect_reuses_token_and_does_not_reauth() -> None:
+@virtual_clock
+async def test_soft_reconnect_reuses_token_and_does_not_reauth(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     r = IcomRadio(
         "192.168.1.100", username="user", password="old-pass", model="IC-7610"
     )
+    clock.scope_to(monkeypatch, _control_phase_module)
+    # Keep sleeps timer-driven on this loop; only monotonic reads need a view.
+    monkeypatch.setattr(_control_phase_module, "asyncio", asyncio)
     r._ctrl_transport = _FakeCtrlTransport()  # type: ignore[assignment]
     r._token = 0x1234
     # Healthy CI-V transport with fresh data => soft_reconnect noop path.
@@ -116,7 +124,7 @@ async def test_soft_reconnect_reuses_token_and_does_not_reauth() -> None:
     civ._udp_transport = object()
     civ.disconnect = AsyncMock()
     r._civ_transport = civ
-    r._last_civ_data_received = time.monotonic()
+    r._last_civ_data_received = clock()
     r.update_credentials(password="new-pass")
 
     with patch("rigplane.runtime._control_phase.build_login_packet") as mock_login:

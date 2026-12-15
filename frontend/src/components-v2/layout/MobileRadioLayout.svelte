@@ -35,6 +35,7 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import SemanticRadioSurfaces from '../wiring/SemanticRadioSurfaces.svelte';
   import type { VfoFactKind } from '../../semantic/VfoIndicatorRow.svelte';
+  import { txClaim } from '../../semantic/rx-tx-surface';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import type { InstrumentComposition } from '../wiring/instrument-composition';
   import MobileChipBar from './mobile-chip-bar.svelte';
@@ -452,7 +453,10 @@
   onDestroy(stopWatchingTx);
 
   let owned = $derived(txState.intent === 'momentary');
-  let latched = $derived(txState.intent === 'latched');
+  // MOR-5457: a retained (stale) claim carries no intent; a stale snapshot
+  // from any other source must not read as latched either — it would hide
+  // the landscape PTT and route a new press to force-off.
+  let latched = $derived(txState.fresh && txState.intent === 'latched');
   // The server projection is the only displayed RF truth; stale never means RX.
   let managedTxRf: 'on' | 'off' | 'unknown' = $derived(
     txState.radioTx === 'on' || txState.txRisk === 'confirmed-on'
@@ -465,9 +469,23 @@
   let pttMode: 'idle' | 'held' | 'latched' = $derived(
     latched ? 'latched' : owned ? 'held' : 'idle'
   );
+  // MOR-5433 round 2: the FAB follows the readback, not the command — `TX`
+  // only once the readback says on, the unconfirmed mark where the radio
+  // declares no TX readback.
+  let pttFabClaim = $derived(txClaim(txState));
 
-  // ── TX color (depends only on canonical managed RF state) ──
+  // ── TX indicator color: the information channel (managed RF state, then
+  // where the frequency sits against the listed ranges) ──
   let txPermit = $derived(getTxPermit(mainVfo.freq, caps?.txBands));
+  // MOR-5396: the band table is information, never a limit (the owner, 2026-12-07:
+  // the app does not limit transmit, only the radio does). The PTT button
+  // carries no permit styling at all — the same look inside, outside and
+  // without listed ranges. A radio model that lists no TX ranges gives
+  // nothing to compare the frequency with, so the indicator then carries no
+  // permit wording either — instead of the "denied" an absent table
+  // collapses to. The indicator dot and its title stay the information
+  // channel; they are not transmit controls.
+  let txRangesListed = $derived(caps?.txBands != null);
   let txIndicatorColor = $derived(
     managedTxRf === 'on' ? 'var(--v2-accent-red, #ef4444)' :
     managedTxRf === 'unknown' ? 'var(--v2-accent-yellow, #facc15)' :
@@ -478,7 +496,7 @@
   // swaps the PTT button, and a hold must outlive the button it started on.
   const pttGesture = createManagedTxGesture(
     {
-      latched: () => txCtl.snapshot().intent === 'latched',
+      latched: () => { const s = txCtl.snapshot(); return s.fresh && s.intent === 'latched'; },
       transmitAvailable: () => txCtl.snapshot().fresh,
       latchAllowed: () => runtime.pttStyle !== 'momentary',
     },
@@ -632,8 +650,10 @@
         <ChevronRight size={20} />
       </button>
       <span class="m-ls-filter">{activeVfo.filter}</span>
-      {#if txCapable}
-        <!-- Unkey is never gated (NEVER_GUARDED.unkey). -->
+      {#if txCapable || pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
+        <!-- Unkey is never gated (NEVER_GUARDED.unkey). MOR-5457: the
+             retained claim offers it even while a real socket close has
+             cleared the live capability view. -->
         <button
           type="button"
           class="m-ls-unkey"
@@ -641,16 +661,15 @@
           title="Unkey transmitter"
           onclick={() => txCtl.forceOff()}
         >UNKEY</button>
-        {#if !latched}
+        {#if txCapable && !latched}
           <button
             class="m-ls-ptt"
             {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
             class:m-ptt-held={owned}
-            class:m-ls-ptt-dim={txPermit === 'denied' && pttMode === 'idle'}
             use:pttButton
-            title={txPermit === 'denied' ? t('core.mobile.tx.notAllowedFreq') : t('core.mobile.tx.pushToTalk')}
+            title={t('core.mobile.tx.pushToTalk')}
           >
-            {pttMode === 'held' ? 'TX' : 'PTT'}
+            {pttMode === 'held' && pttFabClaim === 'on-air' ? 'TX' : pttMode === 'held' && pttFabClaim === 'unconfirmed' ? 'TX…' : 'PTT'}
           </button>
         {/if}
       {/if}
@@ -709,8 +728,8 @@
     <div class="m-vfo-row">
       <!-- MOR-2705: while the TX state is not known the indicator carries
            NO status title — never a placeholder word. Known states keep
-           their catalog titles. -->
-      <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}" title={managedTxRf === 'unknown' ? undefined : txPermit === 'allowed' ? t('core.mobile.tx.allowed') : t('core.mobile.tx.notAllowedBand')}></span>
+           their catalog titles; MOR-5396: no listed ranges, no title either. -->
+      <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}" title={managedTxRf === 'unknown' || !txRangesListed ? undefined : txPermit === 'allowed' ? t('core.mobile.tx.allowed') : t('core.mobile.tx.notAllowedBand')}></span>
       <div class="m-vfo-freq" bind:this={vfoFreqElement}>
         <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
       </div>
@@ -1088,11 +1107,27 @@
          Both buttons attach the layout's one `pttHold`; the FAB adds
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
-    {#if txCapable}
+    {#if pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
+      <!-- MOR-5456 (round 4): the same ONE claim that keeps the
+           possible-TX lamp lit — while a release is owed/unconfirmed
+           the portrait control offers UNKEY through the existing
+           forceOff path, never PTT. Tapping releases; it never keys,
+           and nothing new blocks transmit. MOR-5457: this branch reads
+           the shared claim alone, so a real socket close (which clears
+           the live capability view) cannot remove the release action. -->
+      <button
+        type="button"
+        class="m-portrait-unkey"
+        aria-label="Unkey transmitter"
+        title="Unkey transmitter"
+        data-testid="ptt-fab-unkey"
+        onclick={() => txCtl.forceOff()}
+      >UNKEY</button>
+    {:else if txCapable}
       <PttFab
         mode={pttMode}
-        txPermit={txPermit}
         hold={pttHold}
+        claim={pttFabClaim}
       />
     {/if}
   </nav>
@@ -1282,9 +1317,8 @@
     align-items: center;
     gap: 12px;
     padding: 4px 8px;
-    background: rgba(0, 0, 0, 0.65);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
+    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone; stays dark in every theme — its text is hard-coded for a dark bar. */
+    background: rgb(0, 0, 0);
     z-index: 60;
     pointer-events: auto;
   }
@@ -1456,18 +1490,27 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  /* MOR-5456: the portrait UNKEY takes the FAB's own 72px place in the
+     tuning strip while a release is owed — same size, warning colours. */
+  .m-portrait-unkey {
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    border: 2.5px solid #facc15;
+    background: rgba(250, 204, 21, 0.14);
+    color: #facc15;
+    font-family: 'Roboto Mono', monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
   .m-ls-ptt.m-ptt-held {
     background: var(--v2-accent-red, #ef4444);
     color: #fff;
     box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
-  }
-
-  /* TX-permit denied (#843): dim border + text so the operator sees at a
-     glance that the current frequency is out-of-band before pressing. */
-  .m-ls-ptt.m-ls-ptt-dim {
-    border-color: rgba(239, 68, 68, 0.35);
-    background: rgba(239, 68, 68, 0.04);
-    color: rgba(239, 68, 68, 0.5);
   }
 
   .m-ls-step-picker {

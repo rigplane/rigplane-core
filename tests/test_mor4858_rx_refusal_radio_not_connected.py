@@ -208,6 +208,8 @@ async def test_icom_not_answering_refuses_rx_with_radio_not_connected(
                     "stage": "rx_start",
                     "code": "core_rx_start_failed",
                     "reason": NEW_REASON,
+                    # MOR-5389: the hold changes the category, not the reason.
+                    "detail": {"reason": "unclassified", "candidates": None},
                 },
             }
             assert [json.loads(frame) for frame in ws.sent] == [_EXPECTED_ERROR_FRAME]
@@ -241,6 +243,8 @@ async def test_yaesu_not_answering_refuses_rx_with_radio_not_connected(
                     "stage": "rx_start",
                     "code": "core_rx_start_failed",
                     "reason": NEW_REASON,
+                    # MOR-5389: the hold changes the category, not the reason.
+                    "detail": {"reason": "unclassified", "candidates": None},
                 },
             }
             assert [json.loads(frame) for frame in ws.sent] == [_EXPECTED_ERROR_FRAME]

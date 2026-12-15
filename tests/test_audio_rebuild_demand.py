@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import contextlib
+import math
+from collections.abc import AsyncIterator, Coroutine
 from types import SimpleNamespace
-from typing import get_args
+from typing import Any, TypeVar, get_args
 
 import pytest
 import pytest_asyncio
+from _audio_rx_heartbeat import (
+    advance_rx_silence,
+    await_rx_heartbeat,
+    elapse_rx_silence,
+)
 from test_audio import _make_audio_bytes
 from test_audio_reconnect_rearm import _connect_fd_only, _reserve_audio_socket
 from test_managed_tx_authority import FakeConfigStore, FakeFence, FakeLane
@@ -69,6 +76,78 @@ async def _request_audio_retry(radio, ingress: str, *, receiver: int = 0) -> dic
     return response["result"]
 
 
+_T = TypeVar("_T")
+
+
+def _innermost_wait(task: asyncio.Task[Any]) -> tuple[str, int, str]:
+    """Innermost Python frame of a suspended task (MOR-5586).
+
+    ``Task.get_stack`` reports only the outermost frame on this
+    interpreter, so walk the ``cr_await`` chain to the frame that is
+    really parked.
+    """
+    frame = None
+    coro: Any = task.get_coro()
+    while coro is not None and hasattr(coro, "cr_frame"):
+        current = coro.cr_frame
+        if current is None:
+            break
+        frame = current
+        nxt = getattr(coro, "cr_await", None)
+        coro = nxt if hasattr(nxt, "cr_frame") else None
+    if frame is None:
+        return ("?", 0, "?")
+    code = frame.f_code
+    return (code.co_filename, frame.f_lineno, code.co_name)
+
+
+async def _await_reporting_waits(
+    label: str, coro: Coroutine[Any, Any, _T], *, timeout: float = 2.0
+) -> _T:
+    """Await ``coro``; on timeout report where it kept waiting (MOR-5586).
+
+    Samples the awaiting task's innermost frame every 50 ms. A bare
+    ``wait_for`` timeout only shows where cancellation landed (usually the
+    datagram-endpoint await), never where the budgeted time went. The
+    timeout still fails the test: same budget, no retry.
+    """
+    samples: list[tuple[str, int, str]] = []
+
+    async def _sample(task: asyncio.Task[Any]) -> None:
+        while True:
+            await asyncio.sleep(0.05)
+            samples.append(_innermost_wait(task))
+
+    async def _sampled() -> _T:
+        # ``coro`` stays inline in the task ``wait_for`` awaits, and nothing
+        # suspends after it returns, so the deadline races it as before.
+        task = asyncio.current_task()
+        assert task is not None
+        sampler = asyncio.ensure_future(_sample(task))
+        try:
+            return await coro
+        finally:
+            sampler.cancel()
+
+    try:
+        return await asyncio.wait_for(_sampled(), timeout=timeout)
+    except TimeoutError as exc:
+        counts: dict[tuple[str, int, str], int] = {}
+        for sample in samples:
+            counts[sample] = counts.get(sample, 0) + 1
+        ranked = sorted(counts.items(), key=lambda item: -item[1])[:3]
+        if ranked:
+            spots = ", ".join(
+                f"{func} ({file.split('/')[-1]}:{line}, {seen}/{len(samples)})"
+                for (file, line, func), seen in ranked
+            )
+        else:
+            spots = "no stack sample captured within the budget"
+        raise TimeoutError(
+            f"{label} timed out after {timeout}s; waited at: {spots}"
+        ) from exc
+
+
 @pytest_asyncio.fixture
 async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomRadio]:
     async def connect(transport: IcomTransport, host: str, port: int, **kwargs) -> None:
@@ -82,7 +161,11 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
     radio._connected = True
     radio._civ_transport = IcomTransport()
     radio._audio_port = 50001
-    clock = ManualClock(start=1000.0)
+    # One time base per test (MOR-5247): root the decision clock at the
+    # running loop's time — the same base VirtualClock.on_running_loop()
+    # uses — so a heartbeat stamped here and a silence check run later
+    # under a virtual clock never compare two bases.
+    clock = ManualClock(start=asyncio.get_running_loop().time())
     session = AudioSession(radio, monotonic=clock)
     radio._audio_session = session
     session.bus._monotonic = clock
@@ -105,6 +188,17 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
             await sub.release()
         await radio._teardown_audio_transport()
         await radio.disconnect()
+
+
+@pytest.mark.parametrize("reference", [1.0 - 2**-52, 1022.082370445, 1030.082370445])
+def test_fake_silence_decision_crosses_threshold_at_first_representable_time(
+    reference: float,
+) -> None:
+    clock = ManualClock(start=reference)
+    reached = advance_rx_silence(clock)
+    assert reached - reference >= RX_LIVENESS_TIMEOUT_S
+    assert math.nextafter(reached, -math.inf) - reference < RX_LIVENESS_TIMEOUT_S
+    assert clock() == reached
 
 
 @pytest.mark.asyncio
@@ -156,7 +250,7 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
 
     with monkeypatch.context() as patch:
         patch.setattr(IcomTransport, "connect", offline)
-        decision_clock.advance(RX_LIVENESS_TIMEOUT_S)
+        advance_rx_silence(decision_clock)
         session._check_liveness_locked()
         task = radio._audio_silence_repair_task
         assert task is not None
@@ -191,7 +285,7 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
         assert packet is not None and packet.data == b"fresh-after-failed"
     assert session.bus.last_rx_frame_monotonic == session._monotonic()
 
-    decision_clock.advance(RX_LIVENESS_TIMEOUT_S)
+    advance_rx_silence(decision_clock)
     session._check_liveness_locked()
     next_episode = radio._audio_silence_repair_task
     assert next_episode is not None
@@ -230,6 +324,12 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
     assert initial_transport is not None
     initial_transport._handle_packet(_make_audio_bytes(b"before-cut", send_seq=1))
     assert await sub.get(timeout=2.0) is not None
+    # Establish the real heartbeat while RX is healthy, before the cut
+    # (MOR-5247): the first queued packet may be concealment filler,
+    # which subscribers receive but which never stamps
+    # ``last_rx_frame_monotonic``; without a real stamp no silence is
+    # ever detected after the cut.
+    await await_rx_heartbeat(session.bus, timeout=2.0)
     connect = IcomTransport.connect
     reestablish = session._reestablish_locked
     attempts: list[float] = []
@@ -260,7 +360,9 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
         monkeypatch.setattr(session, "_reestablish_locked", record_reestablish)
         try:
             await initial_transport.disconnect()
-            await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+            heartbeat = session.bus.last_rx_frame_monotonic
+            assert heartbeat is not None
+            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
             session._check_liveness_locked()
             repair = radio._audio_silence_repair_task
             assert repair is not None
@@ -272,8 +374,10 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             if cut_seconds == 60.0:
                 assert len(attempts) == 3
                 assert recovery == [AudioRecoveryState.FAILED]
-                assert failed_after == [(3, 36.0)]
-                assert attempts == [3.0, 14.0, 26.0]
+                assert len(failed_after) == 1
+                assert failed_after[0][0] == 3
+                assert failed_after[0][1] == pytest.approx(36.0, abs=1e-6)
+                assert attempts == pytest.approx([3.0, 14.0, 26.0], abs=1e-6)
                 assert radio._audio_silence_repair_attempts == 3
                 assert radio._audio_transport is None
                 assert reestablished == []
@@ -325,7 +429,9 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             assert session.last_event.reason == "rx_resumed"
 
             # A subsequent silence starts a new episode with all three attempts.
-            await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+            heartbeat = session.bus.last_rx_frame_monotonic
+            assert heartbeat is not None
+            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
             session._check_liveness_locked()
             next_episode = radio._audio_silence_repair_task
             assert next_episode is not None
@@ -334,6 +440,60 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             await asyncio.gather(next_episode, return_exceptions=True)
         finally:
             restore.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("start", [1012.082370445, 1022.082370445, 1030.082370445])
+async def test_cut_recovery_renews_silence_at_float_boundaries(
+    demanded_radio: IcomRadio, monkeypatch: pytest.MonkeyPatch, start: float
+) -> None:
+    """Drive the real cut/recovery test across first and second silence edges."""
+    session = demanded_radio.audio_session
+    original_factory = VirtualClock.on_running_loop
+    original_check = AudioSession._check_liveness_locked
+    used = False
+    transitions: list[tuple[AudioSessionState, AudioSessionState]] = []
+
+    @contextlib.asynccontextmanager
+    async def boundary_clock() -> AsyncIterator[VirtualClock]:
+        nonlocal used
+        if used:
+            async with original_factory() as clock:
+                yield clock
+            return
+        used = True
+        loop = asyncio.get_running_loop()
+        clock = VirtualClock(start=start)
+        # The existing test established a real heartbeat before the cut.
+        # Rebase that same heartbeat with the loop clock, not onto a second
+        # time base (MOR-5247).
+        previous = session.bus._last_rx_frame_monotonic
+        assert previous is not None
+        session.bus._last_rx_frame_monotonic = clock()
+        clock.install(loop)
+        try:
+            yield clock
+        finally:
+            clock.uninstall(loop)
+            session.bus._last_rx_frame_monotonic = previous
+
+    def check_liveness(current: AudioSession) -> None:
+        before = current.state
+        original_check(current)
+        if current is session:
+            transitions.append((before, current.state))
+
+    monkeypatch.setattr(VirtualClock, "on_running_loop", boundary_clock)
+    monkeypatch.setattr(AudioSession, "_check_liveness_locked", check_liveness)
+    await test_audio_cut_returns_with_one_retry_after_failed(
+        demanded_radio, monkeypatch, 10.0, "python", True
+    )
+    assert transitions == [
+        (AudioSessionState.RX_TX, AudioSessionState.RECOVERING),
+        (AudioSessionState.RX_TX, AudioSessionState.RX_TX),
+        (AudioSessionState.RX_TX, AudioSessionState.RECOVERING),
+    ]
 
 
 @pytest.mark.asyncio
@@ -387,7 +547,7 @@ async def test_explicit_audio_retry_joins_active_repair_and_survives_caller_canc
     monkeypatch.setattr(IcomTransport, "connect", delayed_connect)
     decision_clock = session._monotonic
     assert isinstance(decision_clock, ManualClock)
-    decision_clock.advance(RX_LIVENESS_TIMEOUT_S)
+    advance_rx_silence(decision_clock)
     session._check_liveness_locked()
     repair = radio._audio_silence_repair_task
     assert repair is not None
@@ -609,7 +769,7 @@ async def test_control_run_receives_while_audio_retry_connect_is_pending(
     if join_active:
         clock = radio.audio_session._monotonic
         assert isinstance(clock, ManualClock)
-        clock.advance(RX_LIVENESS_TIMEOUT_S)
+        advance_rx_silence(clock)
         radio.audio_session._check_liveness_locked()
         existing_repair = radio._audio_silence_repair_task
         assert existing_repair is not None
@@ -768,7 +928,7 @@ async def test_tx_rebuild_after_spent_repair_rearms_held_rx(
         patch.setattr(IcomTransport, "connect", offline)
         clock = session._monotonic
         assert isinstance(clock, ManualClock)
-        clock.advance(RX_LIVENESS_TIMEOUT_S)
+        advance_rx_silence(clock)
         session._check_liveness_locked()
         repair = radio._audio_silence_repair_task
         assert repair is not None
@@ -783,10 +943,12 @@ async def test_tx_rebuild_after_spent_repair_rearms_held_rx(
     lease = None
     try:
         if ingress == "session":
-            lease = await asyncio.wait_for(session.acquire_tx("tx"), timeout=2.0)
+            lease = await _await_reporting_waits(
+                "session.acquire_tx", session.acquire_tx("tx")
+            )
             assert session.state is AudioSessionState.RX_TX
         else:
-            await asyncio.wait_for(radio.start_tx(), timeout=2.0)
+            await _await_reporting_waits("radio.start_tx", radio.start_tx())
         stream = radio._audio_stream
         transport = radio._audio_transport
         assert stream is not None and stream.state is AudioState.TRANSMITTING

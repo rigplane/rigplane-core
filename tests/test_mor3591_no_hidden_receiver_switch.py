@@ -1217,11 +1217,20 @@ class TestSuccessfulSubWritesThroughPublicApi:
     _NEW_FREQ = 14_250_000
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("protocol", ["http", "ws"])
-    async def test_set_freq_sub_through_api(self, protocol: str) -> None:
+    async def test_set_freq_sub_through_api(
+        self, protocol: str, virtual_clock: VirtualClock
+    ) -> None:
         from test_web_split_writes import _request, _web_peer
 
-        async with _web_peer("IC-7610") as (web, peer, entries, executed, rigctld):
+        async with _web_peer("IC-7610", virtual_clock) as (
+            web,
+            peer,
+            entries,
+            executed,
+            rigctld,
+        ):
             radio = rigctld[0]
             main_before = peer.slots["A"]
             sub_before = peer.slots["B"]
@@ -1233,7 +1242,11 @@ class TestSuccessfulSubWritesThroughPublicApi:
             )
             assert status == (200 if protocol == "http" else None)
             assert result["ok"] is True
-            await asyncio.wait_for(executed.wait(), 2)
+            await await_until(
+                executed.is_set,
+                timeout=2,
+                description="command consumer to execute the SUB frequency write",
+            )
             assert len(entries) == 1
             # Final outcome on the fake radio: SUB moved, MAIN untouched.
             assert peer.slots["A"] == main_before
@@ -1259,12 +1272,21 @@ class TestSuccessfulSubWritesThroughPublicApi:
             assert not [r for r in peer.requests if r[0] == 0x07]
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(30)
     @pytest.mark.parametrize("protocol", ["http", "ws"])
-    async def test_set_mode_sub_through_api(self, protocol: str) -> None:
+    async def test_set_mode_sub_through_api(
+        self, protocol: str, virtual_clock: VirtualClock
+    ) -> None:
         from test_web_split_writes import _request, _web_peer
         from rigplane.types import Mode
 
-        async with _web_peer("IC-7610") as (web, peer, entries, executed, rigctld):
+        async with _web_peer("IC-7610", virtual_clock) as (
+            web,
+            peer,
+            entries,
+            executed,
+            rigctld,
+        ):
             radio = rigctld[0]
             main_before = peer.slots["A"]
             freq_before, _mode_before, filt_before, data_before = peer.slots["B"]
@@ -1276,7 +1298,11 @@ class TestSuccessfulSubWritesThroughPublicApi:
             )
             assert status == (200 if protocol == "http" else None)
             assert result["ok"] is True
-            await asyncio.wait_for(executed.wait(), 2)
+            await await_until(
+                executed.is_set,
+                timeout=2,
+                description="command consumer to execute the SUB mode write",
+            )
             assert len(entries) == 1
             # Final outcome: SUB mode changed, freq/DATA/filter preserved,
             # MAIN untouched, selection never moved.

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import pytest
 
 from civ_fake import CivRadioFake, CivSerialPort
 from rigplane.profiles import resolve_radio_profile
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import CivFrame
 
 _PROBE_CMD = bytes(
@@ -89,26 +91,37 @@ def test_handle_ignores_frames_for_other_addresses() -> None:
 
 
 @pytest.mark.asyncio
-async def test_silent_port_accepts_writes_but_reads_never_yield() -> None:
+@pytest.mark.timeout(5)
+async def test_silent_port_accepts_writes_but_reads_never_yield(
+    virtual_clock: VirtualClock,
+) -> None:
     port = CivSerialPort(CivRadioFake("X6200"), silent=True)
     reader, writer = await port.opener(url="/dev/x", baudrate=19200)
     writer.write(_XIEGU_MODEL_ID_CMD)
     await writer.drain()
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(reader.read(64), timeout=0.01)
+    pending = asyncio.create_task(reader.read(64))
+    try:
+        await virtual_clock.elapse(0.05)
+        assert not pending.done(), "a silent port yielded bytes for a write"
+    finally:
+        pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pending
     writer.close()
     await writer.wait_closed()
     assert writer.closed is True
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(5)
 async def test_opener_call_shape_and_port_round_trip() -> None:
     port = CivSerialPort(CivRadioFake("IC-7610"))
     reader, writer = await port.opener(url="/dev/ttyUSB0", baudrate=19200, bytesize=8)
     writer.write(_PROBE_CMD)
     await writer.drain()
-    reply = await asyncio.wait_for(reader.read(64), timeout=0.05)
-    assert reply == _IC7610_ID_REPLY
+    pending = asyncio.create_task(reader.read(64))
+    await await_until(pending.done, description="the fake radio's probe reply")
+    assert pending.result() == _IC7610_ID_REPLY
     writer.close()
     await writer.wait_closed()
     # A baud sweep reopens the port: each opener() call yields a fresh pair.
@@ -118,12 +131,20 @@ async def test_opener_call_shape_and_port_round_trip() -> None:
 
 
 @pytest.mark.asyncio
-async def test_port_deframes_split_writes() -> None:
+@pytest.mark.timeout(5)
+async def test_port_deframes_split_writes(virtual_clock: VirtualClock) -> None:
     port = CivSerialPort(CivRadioFake("IC-7610"))
     reader, writer = await port.opener(url="/dev/ttyUSB0", baudrate=19200)
     writer.write(_PROBE_CMD[:4])
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(reader.read(64), timeout=0.01)
+    partial = asyncio.create_task(reader.read(64))
+    try:
+        await virtual_clock.elapse(0.05)
+        assert not partial.done(), "a partial frame drew a reply"
+    finally:
+        partial.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await partial
     writer.write(_PROBE_CMD[4:])
-    reply = await asyncio.wait_for(reader.read(64), timeout=0.05)
-    assert reply == _IC7610_ID_REPLY
+    pending = asyncio.create_task(reader.read(64))
+    await await_until(pending.done, description="the de-framed probe reply")
+    assert pending.result() == _IC7610_ID_REPLY

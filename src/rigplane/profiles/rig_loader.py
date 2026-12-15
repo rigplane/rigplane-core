@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 from rigplane.core.capabilities import (
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
+    CAP_FILTER_WIDTH_READBACK,
+    CAP_TX_READBACK,
     KNOWN_CAPABILITIES,
 )
 from rigplane.core.hamlib_modes import HAMLIB_MODE_MASKS
@@ -36,6 +38,7 @@ from rigplane.core.state_acquisition_policy import (
     MeterCoalescingPolicy,
     RadioAcquisitionProfile,
     ReconciliationPriority,
+    UnavailableReason,
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import (
@@ -72,13 +75,15 @@ from rigplane.commands.command_spec import (
     CommandSpec,
 )
 from rigplane.profiles import (
-    selector_one_is_sub,
+    SELECTED_VFO_READ_FALLBACK_PAIRS,
+    VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     BandInfo,
-    CwTextSpec,
     ControlDomainSpec,
     ControlLookupPoint,
-    EncodedControlChoice,
     ControlSpec,
+    CwTextSpec,
+    EncodedControlChoice,
+    FilterWidthEncodingByTransport,
     FilterWidthRule,
     FilterWidthSegment,
     FreqRangeInfo,
@@ -93,11 +98,13 @@ from rigplane.profiles import (
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
-    SELECTED_VFO_READ_FALLBACK_PAIRS,
     SelectedVfoReadFallback,
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
+    VfoReadback,
+    VfoReadbackByTransport,
+    selector_one_is_sub,
 )
 
 logger = logging.getLogger(__name__)
@@ -918,6 +925,15 @@ class RigConfig:
     filter_width_min: int = 50
     filter_width_max: int = 9999
     filter_width_encoding: str = "segmented_bcd_index"
+    # MOR-5172: ``[filters].encoding_by_transport``; see
+    # ``FilterWidthEncodingByTransport``.
+    filter_width_encoding_by_transport: FilterWidthEncodingByTransport = field(
+        default_factory=FilterWidthEncodingByTransport
+    )
+    # MOR-5463: ``[vfo].readback_by_transport``; see ``VfoReadbackByTransport``.
+    vfo_readback_by_transport: VfoReadbackByTransport = field(
+        default_factory=VfoReadbackByTransport
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -1166,6 +1182,7 @@ class RigConfig:
             equal_main_sub_code=equal_main_sub,
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
+            vfo_readback_by_transport=self.vfo_readback_by_transport,
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
             tx_func=self.tx_func,
@@ -1195,6 +1212,7 @@ class RigConfig:
             filter_width_min=self.filter_width_min,
             filter_width_max=self.filter_width_max,
             filter_width_encoding=self.filter_width_encoding,
+            filter_width_encoding_by_transport=self.filter_width_encoding_by_transport,
             filter_width_first_code=self.filter_width_first_code,
             filter_width_radio_default_code=self.filter_width_radio_default_code,
             filter_config=self.filter_config,
@@ -1885,6 +1903,7 @@ def _parse_enumerated_domain(
     *,
     values_key: str = "values",
     labels_key: str = "labels",
+    require_complete_labels: bool = False,
 ) -> tuple[tuple[int, ...] | None, dict[str, str] | None]:
     """Parse a ``[section] <values_key>/<labels_key>`` enumerated-domain
     declaration, generalizing the ``[agc] modes/labels`` fail-loud pattern
@@ -1893,7 +1912,8 @@ def _parse_enumerated_domain(
     non-integer/empty value lists, orphan label keys, and — the MOR-1522 R1
     (B2) hole class — labels declared without a matching values list, which
     would otherwise load silently as a capability-present control with an
-    empty domain.
+    empty domain. With ``require_complete_labels``, a declared labels table
+    must name every value with a non-empty string.
     """
     if raw_section:
         _reject_unknown_keys(
@@ -1906,7 +1926,12 @@ def _parse_enumerated_domain(
         raise RigLoadError(
             f"{filename}: {section}.{values_key} must be a non-empty list of integers"
         )
-    labels = dict(raw_section[labels_key]) if labels_key in raw_section else None
+    labels = None
+    if labels_key in raw_section:
+        raw_labels = raw_section[labels_key]
+        if require_complete_labels and not isinstance(raw_labels, dict):
+            raise RigLoadError(f"{filename}: {section}.{labels_key} must be a table")
+        labels = dict(raw_labels)
     if labels is not None and values is None:
         raise RigLoadError(
             f"{filename}: {section}.{labels_key} declared without {section}.{values_key}"
@@ -1919,6 +1944,20 @@ def _parse_enumerated_domain(
                 f"{filename}: {section}.{labels_key} key {orphan_labels[0]!r} has no "
                 f"matching entry in {section}.{values_key} {sorted(values)}"
             )
+        if require_complete_labels:
+            missing_labels = sorted(declared - labels.keys())
+            if missing_labels:
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} missing entry for "
+                    f"{values_key} {missing_labels}"
+                )
+            if any(
+                not isinstance(label, str) or not label.strip()
+                for label in labels.values()
+            ):
+                raise RigLoadError(
+                    f"{filename}: {section}.{labels_key} values must be non-empty strings"
+                )
     return values, labels
 
 
@@ -1991,6 +2030,7 @@ _ACQUISITION_POLICY_KEYS = frozenset(
         "tx_only",
         "rx_only",
         "available_when",
+        "unavailable_reason",
         "reason",
     }
 )
@@ -2045,6 +2085,24 @@ def _parse_available_when(
     return tuple(clauses)
 
 
+_UNAVAILABLE_REASON_KEYS = frozenset({"code", "limit_hz"})
+
+
+def _parse_unavailable_reason(
+    filename: str,
+    prefix: str,
+    value: Any,
+) -> UnavailableReason:
+    label = f"{prefix}.unavailable_reason"
+    if not isinstance(value, dict):
+        raise RigLoadError(f"{filename}: {label} must be a table")
+    _reject_unknown_keys(filename, label, value, _UNAVAILABLE_REASON_KEYS)
+    try:
+        return UnavailableReason(code=value.get("code"), limit_hz=value.get("limit_hz"))
+    except (TypeError, ValueError) as exc:
+        raise RigLoadError(f"{filename}: {label} invalid: {exc}") from exc
+
+
 _STATE_ACQUISITION_KEYS = frozenset(
     {
         "provider",
@@ -2091,6 +2149,11 @@ def _parse_acquisition_policy(
         _parse_available_when(filename, prefix, raw["available_when"])
         if "available_when" in raw
         else ()
+    )
+    unavailable_reason = (
+        _parse_unavailable_reason(filename, prefix, raw["unavailable_reason"])
+        if "unavailable_reason" in raw
+        else None
     )
     try:
         return AcquisitionPolicy(
@@ -2214,6 +2277,7 @@ def _parse_acquisition_policy(
                 raw.get("rx_only", defaults.rx_only if defaults is not None else False),
             ),
             available_when=available_when,
+            unavailable_reason=unavailable_reason,
         )
     except (TypeError, ValueError) as exc:
         raise RigLoadError(
@@ -2847,6 +2911,103 @@ def _parse_power_on_by_command(
     return PowerOnByCommandByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_FILTER_WIDTH_ENCODING_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_filter_width_encoding_by_transport(
+    filename: str,
+    filter_section: Any,
+    *,
+    has_lan: bool,
+) -> FilterWidthEncodingByTransport:
+    """Parse ``[filters].encoding_by_transport`` (MOR-5172).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out keeps the profile-level ``[filters].encoding``, and so
+    does the whole table when absent. A closed key and value set
+    (``VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS`` — the segmented-index family;
+    ``table_index`` is Yaesu CAT, not a CI-V transport override): an unknown
+    key or value is a load error. A ``lan`` entry needs
+    ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [filters].encoding_by_transport"
+    raw: Any = {}
+    if isinstance(filter_section, dict):
+        raw = filter_section.get("encoding_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[filters].encoding_by_transport",
+        raw,
+        frozenset(_FILTER_WIDTH_ENCODING_TRANSPORTS),
+    )
+    values: dict[str, str | None] = {}
+    for transport in _FILTER_WIDTH_ENCODING_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if (
+            not isinstance(value, str)
+            or value not in VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS
+        ):
+            raise RigLoadError(
+                f"{key} must be one of "
+                f"{sorted(VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS)}, got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = value
+    return FilterWidthEncodingByTransport(serial=values["serial"], lan=values["lan"])
+
+
+_VFO_READBACK_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_vfo_readback_by_transport(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    has_lan: bool,
+) -> VfoReadbackByTransport:
+    """Parse ``[vfo].readback_by_transport`` (MOR-5463).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out keeps the profile-level ``[vfo].readback``, and so
+    does the whole table when absent. A closed key and value set
+    (``VALID_VFO_READBACK``, the same set ``[vfo].readback`` accepts): an
+    unknown key or value is a load error, exactly as for the base key. A
+    ``lan`` entry needs ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [vfo].readback_by_transport"
+    raw: Any = vfo.get("readback_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[vfo].readback_by_transport",
+        raw,
+        frozenset(_VFO_READBACK_TRANSPORTS),
+    )
+    values: dict[str, VfoReadback | None] = {}
+    for transport in _VFO_READBACK_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if not isinstance(value, str) or value not in VALID_VFO_READBACK:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_VFO_READBACK)}, got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = cast(VfoReadback, value)
+    return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3291,7 +3452,10 @@ _TRANSPORT_GAP_KEYS = frozenset({"lan", "serial", "remote"})
 
 
 def _parse_transport_capability_gaps(
-    filename: str, capabilities_table: dict[str, Any], features: list[str]
+    filename: str,
+    capabilities_table: dict[str, Any],
+    features: list[str],
+    commands: dict[str, CommandSpec],
 ) -> TransportCapabilityGaps:
     """Parse ``[capabilities.transport_gaps]`` (MOR-4437).
 
@@ -3311,7 +3475,39 @@ def _parse_transport_capability_gaps(
         raise RigLoadError(f"{filename}: [capabilities.transport_gaps] must be a table")
     feature_set = set(features)
     parsed: dict[str, frozenset[str]] = {}
+    unapplied: dict[str, dict[str, str]] = {}
     for transport_key, caps in raw.items():
+        if transport_key == "not_applied":
+            if not isinstance(caps, dict):
+                raise RigLoadError(
+                    f"{filename}: transport_gaps.not_applied must be a table"
+                )
+            for transport, entries in caps.items():
+                if transport not in _TRANSPORT_GAP_KEYS or not isinstance(
+                    entries, dict
+                ):
+                    raise RigLoadError(
+                        f"{filename}: transport_gaps.not_applied transport {transport!r} "
+                        "must be lan, serial or remote and contain a table"
+                    )
+                unapplied[transport] = {}
+                for command, reason in entries.items():
+                    if (
+                        not command.startswith("set_")
+                        or command not in commands
+                        or isinstance(commands[command], AbsentCommandSpec)
+                    ):
+                        raise RigLoadError(
+                            f"{filename}: transport_gaps.not_applied unknown write "
+                            f"command {command!r}"
+                        )
+                    if not isinstance(reason, str) or not reason.strip():
+                        raise RigLoadError(
+                            f"{filename}: transport_gaps.not_applied.{transport}.{command} "
+                            "reason must be a non-empty string"
+                        )
+                    unapplied[transport][command] = reason
+            continue
         if transport_key not in _TRANSPORT_GAP_KEYS:
             raise RigLoadError(
                 f"{filename}: [capabilities.transport_gaps] key "
@@ -3334,7 +3530,36 @@ def _parse_transport_capability_gaps(
         lan=parsed.get("lan", frozenset()),
         serial=parsed.get("serial", frozenset()),
         remote=parsed.get("remote", frozenset()),
+        not_applied=unapplied,
     )
+
+
+_TX_STATE_PTT_PATH = FieldPath.global_("tx_state", "ptt")
+
+
+def _tx_readback_declared(
+    state_acquisition: RadioAcquisitionProfile | None,
+) -> bool:
+    """Whether the profile declares a TX-state observation (MOR-5433 round 2).
+
+    True exactly when ``global.tx_state.ptt`` is acquisitive (polled,
+    unsolicited, or command-response observable) and supported — never
+    ``unsupported``/``unknown``. One shared fact for every radio; no
+    per-model branches.
+    """
+    if state_acquisition is None:
+        return False
+    for capability in state_acquisition.capabilities:
+        if capability.path != _TX_STATE_PTT_PATH:
+            continue
+        if capability.availability is not FieldAvailability.SUPPORTED:
+            return False
+        return bool(
+            capability.polling
+            or capability.unsolicited_push
+            or capability.command_response_observable
+        )
+    return False
 
 
 def load_rig(path: Path) -> RigConfig:
@@ -3428,15 +3653,24 @@ def load_rig(path: Path) -> RigConfig:
             "from [filters].radio_default_code and must not be listed in "
             "[capabilities].features"
         )
+    if CAP_FILTER_WIDTH_READBACK in features:
+        raise RigLoadError(
+            f"{filename}: capability {CAP_FILTER_WIDTH_READBACK!r} is derived "
+            "from get_filter_width plus [filters.width] and must not be "
+            "listed in [capabilities].features"
+        )
+    if CAP_TX_READBACK in features:
+        raise RigLoadError(
+            f"{filename}: capability {CAP_TX_READBACK!r} is derived "
+            "from [state_acquisition.capabilities] and must not be "
+            "listed in [capabilities].features"
+        )
     rf_sql_control_model = data["capabilities"].get("rf_sql_control_model", "separate")
     if rf_sql_control_model not in VALID_RF_SQL_CONTROL_MODELS:
         raise RigLoadError(
             f"{filename}: [capabilities].rf_sql_control_model must be one of "
             f"{sorted(VALID_RF_SQL_CONTROL_MODELS)}, got {rf_sql_control_model!r}"
         )
-    transport_capability_gaps = _parse_transport_capability_gaps(
-        filename, data["capabilities"], features
-    )
     ctcss_tones_centihz = _resolve_ctcss_table(path, data, features)
 
     # Validate [validation].write_only_controls — each entry must be a declared
@@ -3496,6 +3730,9 @@ def load_rig(path: Path) -> RigConfig:
             f"{filename}: [vfo].readback must be one of "
             f"{sorted(VALID_VFO_READBACK)}, got {vfo_readback!r}"
         )
+    vfo_readback_by_transport = _parse_vfo_readback_by_transport(
+        filename, vfo, has_lan=bool(radio["has_lan"])
+    )
     tx_receiver_rule = vfo.get("tx_receiver_rule", "none")
     if tx_receiver_rule not in VALID_TX_RECEIVER_RULES:
         raise RigLoadError(
@@ -3569,6 +3806,10 @@ def load_rig(path: Path) -> RigConfig:
     filter_width_min = int(filter_section.get("width_min_hz", 50))
     filter_width_max = int(filter_section.get("width_max_hz", 9999))
     filter_width_encoding = str(filter_section.get("encoding", "segmented_bcd_index"))
+    # MOR-5172: optional per-transport override of that encoding.
+    filter_width_encoding_by_transport = _parse_filter_width_encoding_by_transport(
+        filename, filter_section, has_lan=bool(radio["has_lan"])
+    )
     filter_width_first_code = int(filter_section.get("first_code", 0))
     # MOR-2535: optional ``radio_default_code`` — the writeable code that
     # returns the width to the radio's own mode-dependent default (FTX-1
@@ -3673,6 +3914,9 @@ def load_rig(path: Path) -> RigConfig:
         # Apply overrides
         for key, value in overrides.items():
             commands[key] = _parse_command_value(filename, key, value)
+    transport_capability_gaps = _parse_transport_capability_gaps(
+        filename, data["capabilities"], features, commands
+    )
     # The FT answer/write map and its commands come as a pair, either way:
     # a command without the map has no declared meaning, and a map with no
     # command has no caller.
@@ -4103,10 +4347,16 @@ def load_rig(path: Path) -> RigConfig:
     # generalizing the [agc]-style fail-loud pattern the way break_in/
     # notch/ssb_tx_bw/filter_shape above already did (MOR-1534).
     scan_type_values, scan_type_labels = _parse_enumerated_domain(
-        filename, "[scan_types]", data.get("scan_types", {})
+        filename,
+        "[scan_types]",
+        data.get("scan_types", {}),
+        require_complete_labels=True,
     )
     scan_resume_values, scan_resume_labels = _parse_enumerated_domain(
-        filename, "[scan_resume]", data.get("scan_resume", {})
+        filename,
+        "[scan_resume]",
+        data.get("scan_resume", {}),
+        require_complete_labels=True,
     )
 
     # Parse [data_mode] (optional)
@@ -4492,6 +4742,40 @@ def load_rig(path: Path) -> RigConfig:
             *capability_features,
             CAP_FILTER_WIDTH_RADIO_DEFAULT,
         )
+    # The width-READBACK capability is DERIVED the same way (MOR-5172): the
+    # facts "``get_filter_width`` is declared" and "a ``[filters.width]``
+    # table exists" together mean a width reading can arrive — a radio like
+    # the Xiegu G7250/X6200 reports its passband width (CI-V ``0x1A 0x03``)
+    # without accepting a width WRITE from here, so it carries no
+    # ``filter_width`` feature yet can still be READ. The tag exists exactly
+    # when those two facts hold, never hand-listed in a TOML ``features``
+    # array, so the tag and the readback command cannot drift apart. Every
+    # read-side surface (passband overlay, spectrum authority, width display)
+    # gates on this; ``filter_width`` stays the write-side tag.
+    if (
+        "get_filter_width" in commands
+        and filter_config
+        and CAP_FILTER_WIDTH_READBACK not in capability_features
+    ):
+        capability_features = (
+            *capability_features,
+            CAP_FILTER_WIDTH_READBACK,
+        )
+    # The TX-READBACK capability is DERIVED the same way (MOR-5433 round 2):
+    # the fact "``global.tx_state.ptt`` is declared acquisitive and
+    # supported in ``[state_acquisition.capabilities]``" (polled, pushed
+    # unsolicited, or command-response observable) means a TX-state reading
+    # can arrive. A radio without it (no PTT observation declared, e.g.
+    # TX-500 or X6100) never reports TX state, so every TX surface must
+    # render its key as unconfirmed. Never hand-listed, so the tag and the
+    # observation declaration cannot drift apart.
+    if _tx_readback_declared(state_acquisition) and (
+        CAP_TX_READBACK not in capability_features
+    ):
+        capability_features = (
+            *capability_features,
+            CAP_TX_READBACK,
+        )
 
     _validate_filter_narrow_variant(
         filename,
@@ -4528,6 +4812,7 @@ def load_rig(path: Path) -> RigConfig:
         filter_width_min=filter_width_min,
         filter_width_max=filter_width_max,
         filter_width_encoding=filter_width_encoding,
+        filter_width_encoding_by_transport=filter_width_encoding_by_transport,
         filter_width_first_code=filter_width_first_code,
         filter_width_radio_default_code=filter_width_radio_default_code,
         filter_config=filter_config,
@@ -4538,6 +4823,7 @@ def load_rig(path: Path) -> RigConfig:
         selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
+        vfo_readback_by_transport=vfo_readback_by_transport,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,
