@@ -20,7 +20,180 @@ from rigplane.scope.models import (
     Subscription,
     View,
 )
+from rigplane.sdr.fake import FakeIqSource
+from rigplane.sdr.scope_source import IqFftSource
+from rigplane.sdr.types import IqSourceError
 from rigplane.testing.timing import await_until
+from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_frame_v2
+
+
+@pytest.mark.timeout(10)
+async def test_restart_retains_real_iq_clients_and_discards_old_generation(virtual_clock):
+    first = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source = IqFftSource(
+        first, native_width=64, start_worker=False, device_id="device-a"
+    )
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("iq", source)
+    wire = await hub.subscribe(
+        Subscription("iq", None, View(9_976_000, 10_024_000), 64, 20)
+    )
+    native = await hub.subscribe(ScopeTarget("iq", None))
+    pending = []
+    try:
+        first.pump(1)
+        source.producer.process_pending()
+        before = await native.receive()
+        assert decode_scope_frame_v2(await wire.receive()).device_id == "device-a"
+        assert hub.health("iq").first_pixels_seq == before.marker == 1
+        await virtual_clock.elapse(0.01)
+        first.pump(1)
+        source.producer.process_pending()
+        stale_callback = source._callbacks[0]
+        second = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+        replacement = IqFftSource(
+            second, native_width=64, start_worker=False, device_id="device-b"
+        )
+        await hub.restart("iq", lambda: source.replace_provider(replacement))
+        assert not first.is_open and second.is_open
+        assert hub.health("iq").first_pixels_seq is None
+        assert hub.health("iq").last_frame_at is None
+        pending = [
+            asyncio.create_task(wire.receive()),
+            asyncio.create_task(native.receive()),
+        ]
+        stale_callback(before.frame)
+        await virtual_clock.elapse(0.1)
+        assert not any(task.done() for task in pending)
+        assert hub.health("iq").last_frame_at is None
+        second.pump(1)
+        source.producer.process_pending()
+        after = await pending[1]
+        decoded = decode_scope_frame_v2(await pending[0])
+        assert after.marker == decoded.seq == 3
+        assert after.frame.device_id == decoded.device_id == "device-b"
+        assert hub.health("iq").first_pixels_seq == 3
+        await native.close()
+        assert second.is_open
+    finally:
+        await wire.close()
+        await native.close()
+        await asyncio.gather(*pending, return_exceptions=True)
+    assert not source.active and not second.is_open
+
+
+@pytest.mark.timeout(10)
+async def test_retry_acquires_real_iq_once_for_retained_clients(virtual_clock):
+    class BusyProvider(FakeIqSource):
+        attempts = 0
+        busy = True
+
+        def open(self):
+            self.attempts += 1
+            if self.busy:
+                raise IqSourceError("device_busy")
+            super().open()
+
+    provider = BusyProvider(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source = IqFftSource(provider, native_width=64, start_worker=False)
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("iq", source, retry_interval=0.25)
+    request = Subscription("iq", None, View(9_976_000, 10_024_000), 64, 20)
+    wire = await hub.subscribe(request)
+    native = await hub.subscribe(ScopeTarget("iq", None))
+    try:
+        assert provider.attempts == 1 and not provider.is_open
+        assert source.failure_reason == "device_busy"
+        await virtual_clock.elapse(0.25)
+        assert provider.attempts == 2 and not provider.is_open
+        provider.busy = False
+        await virtual_clock.elapse(0.25)
+        assert provider.attempts == 3 and provider.is_open
+        assert source.failure_reason is None
+        provider.pump(1)
+        source.producer.process_pending()
+        assert decode_scope_frame_v2(await wire.receive()).seq == 1
+        assert (await native.receive()).marker == 1
+        assert hub.health("iq").first_pixels_seq == 1
+        await virtual_clock.elapse(1)
+        assert provider.attempts == 3
+    finally:
+        await wire.close()
+        await native.close()
+    assert not provider.is_open
+    await virtual_clock.elapse(1)
+    assert provider.attempts == 3
+
+
+@pytest.mark.timeout(10)
+async def test_last_close_cancels_failed_real_iq_retry(virtual_clock):
+    class BusyProvider(FakeIqSource):
+        attempts = 0
+
+        def open(self):
+            self.attempts += 1
+            raise IqSourceError("device_busy")
+
+    provider = BusyProvider()
+    source = IqFftSource(provider, start_worker=False)
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("iq", source, retry_interval=0.25)
+    active = await hub.subscribe(ScopeTarget("iq", None))
+    paused = await hub.subscribe(Subscription("iq", None, View(1, 2), 64, 0))
+    await active.close()
+    await virtual_clock.elapse(1)
+    assert provider.attempts == 1 and not provider.is_open
+    assert not source.active
+    await paused.close()
+
+
+async def test_first_pixels_cursor_ignores_blank_and_out_of_range_radio_frames():
+    source, request, _emit = real_flaky_source(CleanupProbe(0))
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("real", source)
+    client = await hub.subscribe(request)
+    try:
+        for pixels, out_of_range in ((b"", False), (bytes(8), True)):
+            source.feed_frame(
+                ScopeFrame(0, 1, 10_000_300, 10_002_700, pixels, out_of_range)
+            )
+            assert hub.health("real", 0).first_pixels_seq is None
+        source.feed_frame(
+            ScopeFrame(0, 1, 10_000_300, 10_002_700, bytes(8), False)
+        )
+        assert hub.health("real", 0).first_pixels_seq == 3
+        source.feed_frame(
+            ScopeFrame(0, 1, 10_000_300, 10_002_700, bytes([160]) * 8, False)
+        )
+        assert hub.health("real", 0).first_pixels_seq == 3
+        assert hub.health("real", 1).first_pixels_seq is None
+    finally:
+        await client.close()
+
+
+async def test_restart_with_only_passive_real_iq_client_does_not_acquire():
+    provider = FakeIqSource(center_freq_hz=10_000_000)
+    source = IqFftSource(provider, start_worker=False, device_id="original")
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("iq", source)
+    paused = await hub.subscribe(Subscription("iq", None, View(1, 2), 64, 0))
+    replacement_provider = FakeIqSource(center_freq_hz=10_000_000)
+    replacement = IqFftSource(
+        replacement_provider, start_worker=False, device_id="replacement"
+    )
+    try:
+        await hub.restart("iq", lambda: source.replace_provider(replacement))
+        assert source.device_id == "replacement"
+        assert not source.active
+        assert not provider.is_open and not replacement_provider.is_open
+        active = await hub.subscribe(ScopeTarget("iq", None))
+        try:
+            assert replacement_provider.is_open and not provider.is_open
+        finally:
+            await active.close()
+        assert not replacement_provider.is_open
+    finally:
+        await paused.close()
 
 
 class FakeSource:

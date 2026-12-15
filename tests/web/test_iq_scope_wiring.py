@@ -5,17 +5,120 @@ from dataclasses import dataclass
 
 import pytest
 
+from rigplane.core import state_store
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH
 from rigplane.core.tx_observation import ObservedPtt
 from rigplane.scope.models import FollowView, Subscription, View
 from rigplane.sdr import runtime as sdr_runtime
 from rigplane.sdr.fake import FakeIqSource
+from rigplane.sdr.protocol import IqStartGuard
 from rigplane.sdr.runtime import register_source_kind
 from rigplane.sdr.types import SdrConfig, SoapySourceSpec
 from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from test_audio_scope_dispatch import _seed_audio_facts
 from test_web_server_coverage import _store_observation
+
+
+class GuardedProvider(FakeIqSource):
+    deadline: float | None = None
+    opened_with_deadline: float | None = None
+    closed_with_deadline: float | None = None
+
+    def set_start_allowed_until(self, deadline_s: float | None) -> None:
+        self.deadline = deadline_s
+
+    def open(self) -> None:
+        self.opened_with_deadline = self.deadline
+        super().open()
+
+    def close(self) -> None:
+        self.closed_with_deadline = self.deadline
+        super().close()
+
+
+@pytest.mark.parametrize("initial", ["missing", "rx", "tx", "expired", "managed"])
+async def test_web_seeds_guard_from_observed_rx_deadline_before_open(
+    initial, virtual_clock, monkeypatch
+):
+    virtual_clock.scope_to(monkeypatch, state_store)
+    provider = GuardedProvider(center_freq_hz=0, sample_rate_hz=48_000)
+    assert isinstance(provider, IqStartGuard)
+    server = make_server(provider)
+    if initial == "managed":
+        server._managed_tx_keyed = True
+    observed_at = virtual_clock() - (2 if initial == "expired" else 0)
+    if initial != "missing":
+        server.command_state_store.apply_current(
+            _store_observation(
+                OBSERVED_PTT_PATH,
+                ObservedPtt.ON if initial == "tx" else ObservedPtt.OFF,
+                at=observed_at,
+                max_age=1,
+            )
+        )
+    subscription = await server.scope_hub.subscribe(
+        Subscription("iq_fft", None, View(14_090_000, 14_110_000), 64, 20)
+    )
+    try:
+        expected = observed_at + 1 if initial == "rx" else None
+        assert provider.opened_with_deadline == provider.deadline == expected
+        assert provider.center_freq_hz > 0
+    finally:
+        await subscription.close()
+    assert provider.closed_with_deadline is None
+    assert not provider.is_open
+
+
+@pytest.mark.timeout(10)
+async def test_web_updates_guard_without_extending_rx_evidence_and_holds_after_tx(
+    virtual_clock, monkeypatch
+):
+    virtual_clock.scope_to(monkeypatch, state_store)
+    provider = GuardedProvider(center_freq_hz=0, sample_rate_hz=48_000)
+    server = make_server(provider)
+
+    def observe(ptt, *, max_age=1):
+        server.command_state_store.apply_current(
+            _store_observation(
+                OBSERVED_PTT_PATH, ptt, at=virtual_clock(), max_age=max_age
+            )
+        )
+
+    observe(ObservedPtt.OFF)
+    deadline = virtual_clock() + 1
+    subscription = await server.scope_hub.subscribe(
+        Subscription("iq_fft", None, View(14_090_000, 14_110_000), 64, 20)
+    )
+    source = server._iq_scope_source
+    try:
+        assert provider.deadline == deadline
+        await virtual_clock.elapse(0.2)
+        server._update_iq_radio_state()
+        assert provider.deadline == deadline
+        await virtual_clock.elapse(0.81)
+        server._update_iq_radio_state()
+        assert provider.deadline is None
+        observe(ObservedPtt.ON)
+        server._update_iq_radio_state()
+        assert source.tx_frozen and provider.deadline is None
+        observe(ObservedPtt.UNKNOWN)
+        server._update_iq_radio_state()
+        await virtual_clock.elapse(0.31)
+        assert source.tx_frozen and provider.deadline is None
+        observe(ObservedPtt.OFF)
+        deadline = virtual_clock() + 1
+        server._update_iq_radio_state()
+        await virtual_clock.elapse(0.29)
+        assert source.tx_frozen and provider.deadline is None
+        await virtual_clock.elapse(0.02)
+        assert not source.tx_frozen and provider.deadline == deadline
+        observe(ObservedPtt.UNKNOWN)
+        server._update_iq_radio_state()
+        assert provider.deadline is None
+    finally:
+        await subscription.close()
+    assert provider.closed_with_deadline is None
 
 
 @dataclass(frozen=True)
