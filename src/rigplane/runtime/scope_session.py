@@ -287,6 +287,7 @@ class ScopeSession:
         self.generation += 1
         if not self.menu_guard_active():
             self.observed = None
+            self._reread_pending = True
             if self._applied:
                 # A silent second loss must not wipe the last acknowledged
                 # values while no observation repopulated _applied.
@@ -817,13 +818,15 @@ class ScopeSession:
             self._restore_pending = self._paused = False
             self._connection_epoch = None
             return
+        state: ScopeState | None = None
         if (
             any(d.subscribers for d in self._demands.values())
             and self._original is None
         ):
             self._applied.clear()
             self._acked.clear()
-            self._original = await self._read()
+            state = await self._read()
+            self._original = state
             self.observed = self._original
             if self._original.output_on:
                 self._enabled_at = self._clock()
@@ -833,9 +836,7 @@ class ScopeSession:
                 self._applied[0, setting] = getattr(self._original, setting)
         if any(d.subscribers for d in self._demands.values()):
             assert self._original is not None
-            reread = self.observed is None or self._reread_pending
-            if reread:
-                self._reread_pending = True
+            if self._reread_pending and state is None:
                 try:
                     state = await self._read_flags()
                 except (CommandError, TimeoutError, asyncio.TimeoutError):
@@ -845,23 +846,25 @@ class ScopeSession:
             )
             if (0, "scope_on") in self._desired:
                 panel = bool(self._desired[0, "scope_on"])
-            wrote_flags = False
+            if self._reread_pending:
+                assert state is not None
+                self._reread_pending = state.scope_on != panel or state.output_on != (
+                    not self._paused
+                )
             for name, value in (("scope_on", panel), ("output_on", not self._paused)):
                 if (
                     self._applied.get((0, name)) != value
                     or (0, name) in self._uncertain
                 ):
                     await self._put(name, value)
-                    wrote_flags = True
-            if reread:
-                if wrote_flags:
-                    try:
-                        state = await self._read_flags()
-                    except (CommandError, TimeoutError, asyncio.TimeoutError):
-                        return
-                self._reread_pending = state.scope_on != panel or state.output_on != (
-                    not self._paused
+            if self._reread_pending and state is not None:
+                self.observed = replace(
+                    self.observed or self._original,
+                    scope_on=state.scope_on,
+                    output_on=state.output_on,
                 )
+                self._scope_on_readback = state.scope_on
+                self._output_on_readback = state.output_on
         for (receiver, name), value in sorted(
             self._desired.items(),
             key=lambda item: (

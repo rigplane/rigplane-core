@@ -8,6 +8,7 @@ import pytest
 
 from rigplane.core.exceptions import CommandError, TimeoutError as RadioTimeoutError
 from rigplane.runtime.scope_session import ScopeSession, ScopeState
+from rigplane.scope.models import ScopeDemand
 from rigplane.testing.timing import VirtualClock
 from test_scope_hidden_states_mor5640 import (
     _Writer,
@@ -73,10 +74,24 @@ async def test_acked_but_unapplied_enable_is_retried(
     flags.state = state
     flags.apply = False
     session.invalidate_now(connection_epoch=1)
+    assert session._reread_pending
+    session.observe("mode", 1)
+    assert session.observed is not None
+    assert session._reread_pending
 
     await session.set_ready(True)
 
+    assert flags.events.count("read") == 1
+    assert ("output_on", True, 0) in flags.events
+    assert session._reread_pending
     assert session.health(civ_flowing=True).cause == cause
+    diagnostics = session.hidden_diagnostics()
+    assert (diagnostics.scope_on, diagnostics.output_on) == (
+        state.scope_on,
+        state.output_on,
+    )
+    session.invalidate_now(connection_epoch=1)
+    assert session._reread_pending
     flags.events.clear()
     flags.apply = True
     await session.reconcile()
@@ -84,6 +99,12 @@ async def test_acked_but_unapplied_enable_is_retried(
     assert flags.events[0] == "read"
     assert ("output_on", True, 0) in flags.events
     assert flags.state.scope_on and flags.state.output_on
+    assert flags.events.count("read") == 1
+    assert session._reread_pending
+    flags.events.clear()
+    await session.reconcile()
+    assert flags.events == ["read"]
+    assert not session._reread_pending
     flags.events.clear()
     await session.reconcile()
     assert flags.events == []
@@ -98,6 +119,10 @@ async def test_invalidate_kept_on_flags_need_no_writes(virtual_clock) -> None:
     await session.set_ready(True)
 
     assert flags.events == ["read"]
+    assert not session._reread_pending
+    flags.events.clear()
+    await session.reconcile()
+    assert flags.events == []
 
 
 @pytest.mark.parametrize(
@@ -116,6 +141,7 @@ async def test_reconnect_read_failure_retries_without_writing(
     await session.set_ready(True)
 
     assert flags.events == ["read"]
+    assert session._reread_pending
     flags.failure = None
     await session.reconcile()
     assert flags.events[1:4] == [
@@ -123,36 +149,125 @@ async def test_reconnect_read_failure_retries_without_writing(
         ("scope_on", True, 0),
         ("output_on", True, 0),
     ]
+    assert flags.events.count("read") == 2
 
 
-async def test_failed_post_write_read_is_retried(virtual_clock, monkeypatch) -> None:
+async def test_persistent_refusal_reads_once_per_tick(virtual_clock) -> None:
     flags = _Flags()
     session = await _demanded_session(virtual_clock, flags)
     flags.state = ScopeState(False, False)
     flags.apply = False
-    read_count = 0
-
-    async def boot_read() -> ScopeState:
-        nonlocal read_count
-        read_count += 1
-        if read_count == 2:
-            raise TimeoutError("boot read after ACK")
-        return await flags.read()
-
-    monkeypatch.setattr(session, "_read", boot_read)
     session.invalidate_now(connection_epoch=1)
     await session.set_ready(True)
+
+    for _ in range(4):
+        flags.events.clear()
+        await session.reconcile()
+        assert flags.events == [
+            "read",
+            ("scope_on", True, 0),
+            ("output_on", True, 0),
+        ]
+        assert session._reread_pending
+        assert flags.state == ScopeState(False, False)
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError, asyncio.TimeoutError, RadioTimeoutError, CommandError]
+)
+async def test_next_tick_read_failure_is_retried(
+    virtual_clock, error: type[Exception]
+) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    flags.state = ScopeState(False, False)
+    flags.apply = False
+    session.invalidate_now(connection_epoch=1)
     flags.events.clear()
-    flags.apply = True
-
-    await session.reconcile()
-
-    assert read_count == 4
-    assert flags.events[:3] == [
+    await session.set_ready(True)
+    assert flags.events == [
         "read",
         ("scope_on", True, 0),
         ("output_on", True, 0),
     ]
+    flags.events.clear()
+    flags.failure = error("boot read after ACK")
+
+    await session.reconcile()
+
+    assert flags.events == ["read"]
+    assert session._reread_pending
+    flags.events.clear()
+    flags.failure = None
+    flags.apply = True
+
+    await session.reconcile()
+
+    assert flags.events == [
+        "read",
+        ("scope_on", True, 0),
+        ("output_on", True, 0),
+    ]
+    assert session._reread_pending
+    flags.events.clear()
+    await session.reconcile()
+    assert flags.events == ["read"]
+    assert not session._reread_pending
+    flags.events.clear()
+    await session.reconcile()
+    assert flags.events == []
+
+
+async def test_first_capture_after_invalidation_is_the_ticks_only_read(
+    virtual_clock,
+) -> None:
+    flags = _Flags()
+    flags.state = ScopeState(False, False)
+    flags.apply = False
+    session = ScopeSession(flags.read, flags.write, clock=virtual_clock)
+    session.invalidate_now(connection_epoch=1)
+    await session.set_demand(ScopeDemand(1, 1))
+
+    await session.set_ready(True)
+
+    assert flags.events == [
+        "read",
+        ("scope_on", True, 0),
+        ("output_on", True, 0),
+    ]
+    assert session._reread_pending
+
+
+async def test_menu_guard_preserves_proven_flags_without_arming_reread(
+    virtual_clock,
+) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    virtual_clock.advance(2)
+    assert session.health(civ_flowing=True).cause == "silent"
+    assert session.menu_guard_active()
+    observed = session.observed
+    flags.events.clear()
+
+    session.invalidate_now(connection_epoch=1)
+    await session.set_ready(True)
+
+    assert session.observed is observed
+    assert not session._reread_pending
+    assert flags.events == []
+
+
+async def test_completed_restore_clears_pending_reread(virtual_clock) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    session.invalidate_now(connection_epoch=1)
+    await session.set_output(False)
+    assert session._reread_pending
+
+    await session.set_ready(True)
+
+    assert not session.restoring
+    assert not session._reread_pending
 
 
 @pytest.mark.parametrize(

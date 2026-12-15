@@ -50,12 +50,12 @@ class _RebootScopeRadio(ScopeControlSimulator):
 
 
 @pytest.mark.realtime(reason="real LAN simulator, reconnect and scope websocket")
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(180)
 @pytest.mark.parametrize(
     ("model", "address", "model_id"), _PROFILES, ids=[p[0] for p in _PROFILES]
 )
 async def test_scope_frames_return_after_power_cycle_without_enable(
-    model: str, address: int, model_id: bytes
+    model: str, address: int, model_id: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sim = _RebootScopeRadio(address, model_id)
     await sim.start()
@@ -112,12 +112,50 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                     description="scope subscription enables the radio session output",
                 )
                 await await_until(lambda: frames > 0, timeout=10)
-                sim.reboot(at=0, down_for=6, notice=False)
+                session = radio.scope_session()
+                connect_steps: list[str] = []
+                ready_states: list[tuple[bool, bool, bool]] = []
+                complete_connect = radio._complete_connect
+                fetch_initial_state = radio._fetch_initial_state
+                scope_session_ready = radio._scope_session_ready
+
+                async def record_complete_connect() -> None:
+                    connect_steps.append("full_connect")
+                    await complete_connect()
+
+                async def record_initial_state() -> None:
+                    await fetch_initial_state()
+                    connect_steps.append("initial_state")
+
+                async def record_scope_ready() -> None:
+                    connect_steps.append("scope_ready")
+                    ready_states.append(
+                        (
+                            session.observed is not None,
+                            (0, "mode") in session._applied,
+                            session._reread_pending,
+                        )
+                    )
+                    await scope_session_ready()
+
+                monkeypatch.setattr(radio, "_complete_connect", record_complete_connect)
+                monkeypatch.setattr(radio, "_fetch_initial_state", record_initial_state)
+                monkeypatch.setattr(radio, "_scope_session_ready", record_scope_ready)
+                sim.reboot(at=0, down_for=35, notice=False)
                 await await_until(lambda: sim.reboot_count == 1)
                 await await_until(lambda: not radio.radio_ready, timeout=20)
-                await await_until(lambda: radio.radio_ready, timeout=40)
-                await await_until(lambda: sim.ignored_output_writes == 1, timeout=10)
-                await await_until(lambda: sim._scope_11 == 1, timeout=25)
+                await await_until(lambda: radio.radio_ready, timeout=70)
+                recovery_timeout = 2 * server._scope_health_interval + 5
+                await await_until(
+                    lambda: sim.ignored_output_writes == 1, timeout=recovery_timeout
+                )
+                await await_until(lambda: sim._scope_11 == 1, timeout=recovery_timeout)
+                assert any(
+                    connect_steps[index : index + 3]
+                    == ["full_connect", "initial_state", "scope_ready"]
+                    for index in range(len(connect_steps) - 2)
+                )
+                assert ready_states[-1] == (True, True, True)
                 before_recovered_frame = frames
                 await await_until(lambda: frames > before_recovered_frame, timeout=10)
                 await await_until(
@@ -125,7 +163,7 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                         server.build_public_state()["radioHealth"].get("scopeHidden")
                         is not True
                     ),
-                    timeout=15,
+                    timeout=recovery_timeout,
                 )
                 health = server.build_public_state()["radioHealth"]
                 assert health.get("scopeHiddenCause") is None
@@ -144,6 +182,7 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 ]
                 assert panel_read < output_read < panel_set < output_sets[0]
                 assert len(output_sets) == 2
+                assert b"\x27\x10" in wire[output_sets[0] + 1 : output_sets[1]]
                 assert b"\x27\x11" in wire[output_sets[0] + 1 : output_sets[1]]
     finally:
         if reader is not None:
