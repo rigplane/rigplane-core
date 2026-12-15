@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from rigplane.scope.hub import HubSubscription
 from rigplane.scope.models import GrantedSubscription, ScopeTarget
@@ -22,10 +22,35 @@ from ..protocol import (  # noqa: TID251
 from ..transport import Connection  # noqa: TID251
 
 if TYPE_CHECKING:
+    from rigplane.scope.hub import ScopeHub
     from ..server import WebServer  # noqa: TID251
 
-__all__ = ["ScopeHandler"]
+__all__ = ["SCOPE_FEATURES", "ScopeHandler", "ScopeSourceCaps", "scope_source_caps"]
 logger = logging.getLogger(__name__)
+SCOPE_FEATURES = ("ext",)
+
+
+class ScopeSourceCaps(TypedDict):
+    resolution: Literal["fixed", "view"]
+    spanChoicesHz: list[float]
+    minSpanHz: float | None
+    maxSpanHz: float | None
+    maxFps: float
+
+
+def scope_source_caps(hub: ScopeHub) -> dict[str, ScopeSourceCaps]:
+    """Build the capability contract from registered source capabilities."""
+    result: dict[str, ScopeSourceCaps] = {}
+    for source_id in hub.source_ids():
+        caps = hub.capabilities(source_id)
+        result[source_id] = ScopeSourceCaps(
+            resolution="fixed",
+            spanChoicesHz=list(caps.span_choices_hz),
+            minSpanHz=None,
+            maxSpanHz=None,
+            maxFps=caps.max_fps,
+        )
+    return result
 
 
 @dataclass

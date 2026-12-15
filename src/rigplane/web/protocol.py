@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import struct
 from collections.abc import Mapping
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from rigplane.scope.models import (
     Coverage,
     FollowView,
     GrantedSubscription,
+    ScopeLevels,
     ScopeTarget,
     ScopeWireFrame,
     SourceKind,
@@ -48,6 +49,7 @@ class ScopeSourceCapabilities(TypedDict):
     # half-width (Icom CI-V) preset appears as twice its number. The client
     # reads span_choices_hz[i] as the native width with no further ×2.
     span_choices_hz: list[int]
+    scopeFeatures: NotRequired[list[str]]
 
 
 # Message type constants
@@ -150,13 +152,21 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
     device_id = frame.device_id.encode("ascii") if frame.device_id else b""
     device_identity = bytes([len(device_id)]) + device_id if device_id else b""
     pixels: bytes = frame.pixels if frame.pixels is not None else b""
+    extension = b""
+    if frame.levels is not None:
+        levels = frame.levels
+        tlv = struct.pack(
+            "<BBBff", 1, 9, levels.level_max, levels.db_floor, levels.db_per_step
+        )
+        extension = struct.pack("<H", len(tlv)) + tlv
     return (
         SCOPE_V2_HEADER.pack(
             MSG_TYPE_SCOPE_V2,
             _SOURCE_KINDS.index(frame.source),
             int(frame.out_of_range)
             | (2 if frame.pixels is not None else 0)
-            | (4 if device_id else 0),
+            | (4 if device_id else 0)
+            | (8 if extension else 0),
             len(source_id),
             65535 if frame.receiver is None else frame.receiver,
             frame.width,
@@ -170,6 +180,7 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
         )
         + source_id
         + device_identity
+        + extension
         + pixels
     )
 
@@ -193,7 +204,7 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         low,
         high,
     ) = SCOPE_V2_HEADER.unpack_from(data)
-    if msg != MSG_TYPE_SCOPE_V2 or source >= len(_SOURCE_KINDS) or flags & ~7:
+    if msg != MSG_TYPE_SCOPE_V2 or source >= len(_SOURCE_KINDS) or flags & ~15:
         raise ValueError("invalid v2 message type, source or flags")
     source_end = SCOPE_V2_HEADER_SIZE + length
     offset = source_end
@@ -208,6 +219,27 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
             device_id = data[device_start:offset].decode("ascii")
         except UnicodeDecodeError as exc:
             raise ValueError("invalid device identity") from exc
+    levels = None
+    if flags & 8:
+        if offset + 2 > len(data):
+            raise ValueError("missing extension length")
+        ext_len = struct.unpack_from("<H", data, offset)[0]
+        offset += 2
+        end_ext = offset + ext_len
+        if end_ext > len(data):
+            raise ValueError("truncated extension")
+        while offset < end_ext:
+            if offset + 2 > end_ext:
+                raise ValueError("truncated TLV header")
+            kind, size = data[offset : offset + 2]
+            offset += 2
+            if offset + size > end_ext:
+                raise ValueError("truncated TLV")
+            if kind == 1:
+                if size != 9 or levels is not None:
+                    raise ValueError("invalid levels TLV")
+                levels = ScopeLevels(*struct.unpack_from("<Bff", data, offset))
+            offset += size
     if len(data) != offset + (width if flags & 2 else 0):
         raise ValueError("invalid v2 message length")
     try:
@@ -229,6 +261,7 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         seq,
         None if stamp == -1 else stamp,
         device_id,
+        levels,
     )
 
 
@@ -241,9 +274,9 @@ def _scope_view_json(view: View | FollowView) -> dict[str, Any]:
 def _parse_scope_view(value: Any) -> View | FollowView:
     if not isinstance(value, dict):
         raise ValueError("view must be an object")
-    if set(value) == {"follow", "spanHz"}:
+    if {"follow", "spanHz"} <= set(value):
         return FollowView(value["follow"], value["spanHz"])
-    if set(value) == {"startHz", "endHz"}:
+    if {"startHz", "endHz"} <= set(value):
         return View(value["startHz"], value["endHz"])
     raise ValueError("invalid view fields")
 
@@ -263,18 +296,20 @@ def encode_scope_subscription(request: Subscription) -> str:
     }
     if request.request_seq is not None:
         document["requestSeq"] = request.request_seq
+    if request.features:
+        document["features"] = list(request.features)
     return encode_json(document)
 
 
 def decode_scope_subscription(text: str) -> Subscription:
     obj = decode_json(text)
-    if (
-        set(obj) not in (_SUBSCRIPTION_FIELDS, _SUBSCRIPTION_FIELDS | {"requestSeq"})
-        or obj["type"] != "subscribe"
-    ):
+    if not _SUBSCRIPTION_FIELDS <= set(obj) or obj["type"] != "subscribe":
         raise ValueError("invalid subscription fields")
     if "requestSeq" in obj and obj["requestSeq"] is None:
         raise ValueError("requestSeq must be an integer when present")
+    features = obj.get("features", [])
+    if not isinstance(features, list) or any(not isinstance(f, str) for f in features):
+        raise ValueError("features must be an array of strings")
     return Subscription(
         obj["sourceId"],
         obj["receiver"],
@@ -282,6 +317,7 @@ def decode_scope_subscription(text: str) -> Subscription:
         obj["width"],
         obj["maxFps"],
         obj.get("requestSeq"),
+        tuple(features),
     )
 
 
@@ -321,11 +357,7 @@ def encode_scope_granted(granted: GrantedSubscription) -> str:
 
 def decode_scope_granted(text: str) -> GrantedSubscription:
     obj = decode_json(text)
-    if (
-        set(obj)
-        not in (_GRANTED_FIELDS, _GRANTED_FIELDS | {"requestSeq", "requestState"})
-        or obj["type"] != "granted"
-    ):
+    if not _GRANTED_FIELDS <= set(obj) or obj["type"] != "granted":
         raise ValueError("invalid granted fields")
     if "requestSeq" in obj and obj["requestSeq"] is None:
         raise ValueError("requestSeq must be an integer when present")
