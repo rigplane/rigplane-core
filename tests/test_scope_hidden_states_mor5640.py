@@ -38,6 +38,7 @@ from rigplane.runtime.scope_session import (
     ScopeState,
 )
 from rigplane.scope import ScopeFrame
+from rigplane.scope.models import ScopeDemand
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.server import WebServer
@@ -323,6 +324,30 @@ async def test_user_enable_may_write_scope_on_despite_adoption(virtual_clock) ->
 
     await session.user_enable()
 
+    assert writer.writes == [("scope_on", True, 0)]
+
+
+async def test_user_enable_supersedes_sdk_scope_off_intent(virtual_clock) -> None:
+    writer = _Writer(ScopeState(False, False))
+    session = ScopeSession(writer.read, writer.write, ready=True, clock=virtual_clock)
+    # The public session calls made by enable_scope(output=False).
+    await session.set_demand(ScopeDemand(1, 0), owner="sdk")
+    await session.configure(scope_on=True)
+    await session.set_output(True)
+
+    writer.state = replace(writer.state, scope_on=False)
+    session.observe("scope_on", False)
+    writer.writes.clear()
+    await session.reconcile()
+    assert writer.writes == []
+
+    await session.user_enable()
+
+    assert writer.state.scope_on is True
+    assert writer.writes == [("scope_on", True, 0)]
+    virtual_clock.advance(1)
+    await session.reconcile()
+    assert writer.state.scope_on is True
     assert writer.writes == [("scope_on", True, 0)]
 
 

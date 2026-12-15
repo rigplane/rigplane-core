@@ -238,6 +238,7 @@
   let scopeHiddenMessage = $derived(
     scopeHiddenCause === 'scope_off' ? t('core.overlay.scopeOffOnRadio')
       : scopeHiddenCause === 'output_off' ? t('core.overlay.scopeOutputOffOnRadio')
+      : scopeHiddenCause === 'silent' ? t('core.overlay.scopeSilentOnRadio')
       : t('core.overlay.scopeHiddenOnRadio'),
   );
   let scopeStatusOverlay = $derived.by(() => {

@@ -622,11 +622,37 @@ class ScopeSession:
             state = await self._read()
             self.observe("scope_on", state.scope_on)
             self.observe("output_on", state.output_on)
+            self._set_desired(scope_on=True)
             if not state.scope_on:
                 await self._put("scope_on", True)
             if not state.output_on:
                 await self._put("output_on", True)
             return state
+
+    def _set_desired(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
+        if settings.get("mode") == 1 and "fixed_edge" in settings:
+            self._desired.pop((receiver, "span"), None)
+        elif settings.get("mode") == 0 and "span" in settings:
+            self._desired.pop((receiver, "fixed_edge"), None)
+            self._desired.pop((receiver, "edge"), None)
+        for name, value in settings.items():
+            if name == "fixed_edge" and isinstance(value, ScopeFixedEdge):
+                for key, prior in tuple(self._desired.items()):
+                    if (
+                        key[1] == "fixed_edge"
+                        and isinstance(prior, ScopeFixedEdge)
+                        and (prior.range_index, prior.edge)
+                        == (value.range_index, value.edge)
+                    ):
+                        del self._desired[key]
+            # dual is radio-global (0x27 0x13 carries no receiver), so
+            # desired/applied/previous/uncertain key it once, at receiver
+            # 0 — however the caller addressed it (set_dual/set_center/
+            # set_fixed pass the SUB receiver for a SUB subscription).
+            # observe() keys a radio-reported dual the same way.
+            self._desired[
+                0 if name == "dual" else receiver, cast(ScopeSetting, name)
+            ] = value
 
     async def configure(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
         async with self._lock:
@@ -644,29 +670,7 @@ class ScopeSession:
                 if self._validate is not None:
                     self._validate(cast(ScopeSetting, name), value, receiver)
             previous_desired = dict(self._desired)
-            if settings.get("mode") == 1 and "fixed_edge" in settings:
-                self._desired.pop((receiver, "span"), None)
-            elif settings.get("mode") == 0 and "span" in settings:
-                self._desired.pop((receiver, "fixed_edge"), None)
-                self._desired.pop((receiver, "edge"), None)
-            for name, value in settings.items():
-                if name == "fixed_edge" and isinstance(value, ScopeFixedEdge):
-                    for key, prior in tuple(self._desired.items()):
-                        if (
-                            key[1] == "fixed_edge"
-                            and isinstance(prior, ScopeFixedEdge)
-                            and (prior.range_index, prior.edge)
-                            == (value.range_index, value.edge)
-                        ):
-                            del self._desired[key]
-                # dual is radio-global (0x27 0x13 carries no receiver), so
-                # desired/applied/previous/uncertain key it once, at receiver
-                # 0 — however the caller addressed it (set_dual/set_center/
-                # set_fixed pass the SUB receiver for a SUB subscription).
-                # observe() keys a radio-reported dual the same way.
-                self._desired[
-                    0 if name == "dual" else receiver, cast(ScopeSetting, name)
-                ] = value
+            self._set_desired(receiver=receiver, **settings)
             try:
                 await self._reconcile()
             except ValueError:

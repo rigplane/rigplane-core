@@ -66,17 +66,20 @@ globalThis.cancelAnimationFrame = vi.fn((id: number) => clearTimeout(id));
 Element.prototype.scrollIntoView = vi.fn();
 
 const SILENT = 'Scope is on but silent — the radio is showing a menu or another screen';
+const GENERIC = 'The radio is not sending panorama data';
 const SCOPE_OFF = 'Scope is off on the radio';
 const OUTPUT_OFF = 'Waveform output is off on the radio';
 const TURN_ON = 'Turn panorama on';
 
 /** The hidden wire document re-cast with another cause. */
-const hiddenDelta = (cause: string | null) => {
+const hiddenDelta = (cause: string | null | undefined) => {
   const doc = JSON.parse(JSON.stringify(scopeHiddenWire.hidden));
   doc.set = doc.set.filter(
     ([path]: [string[], unknown]) => !(path[0] === 'radioHealth' && (path[1] === 'scopeHidden' || path[1] === 'scopeHiddenCause')),
   );
-  doc.set.unshift([['radioHealth', 'scopeHidden'], true], [['radioHealth', 'scopeHiddenCause'], cause]);
+  doc.set.unshift([['radioHealth', 'scopeHidden'], true]);
+  if (cause === undefined) doc.unset = [['radioHealth', 'scopeHiddenCause']];
+  else doc.set.unshift([['radioHealth', 'scopeHiddenCause'], cause]);
   return doc;
 };
 
@@ -91,7 +94,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   };
   /** The live verdict, then the hidden one carrying `cause`, in the wire
    * documents' own revision order. */
-  const deliverHidden = (cause: string | null) => {
+  const deliverHidden = (cause: string | null | undefined) => {
     deliver(scopeHiddenWire.shown);
     deliver(hiddenDelta(cause));
   };
@@ -138,19 +141,30 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   it('names the silent (menu) state when both settings read ON', () => {
     deliverHidden('silent');
     expect(note()?.textContent).toContain(SILENT);
+    expect(note()?.textContent).not.toContain(GENERIC);
     expect(button()?.textContent).toBe(TURN_ON);
+  });
+
+  it.each(['tx_holdoff', null, undefined])('uses the generic message for unknown or missing cause %s', (cause) => {
+    deliverHidden(cause);
+    expect(note()?.textContent).toContain(GENERIC);
+    expect(note()?.textContent).not.toContain(SILENT);
+    expect(note()?.textContent).not.toContain(SCOPE_OFF);
+    expect(note()?.textContent).not.toContain(OUTPUT_OFF);
   });
 
   it('names the panel scope reading OFF (0x27 0x10) instead of guessing menu', () => {
     deliverHidden('scope_off');
     expect(note()?.textContent).toContain(SCOPE_OFF);
     expect(note()?.textContent).not.toContain('silent');
+    expect(note()?.textContent).not.toContain(GENERIC);
   });
 
   it('names the waveform output reading OFF (0x27 0x11) instead of guessing menu', () => {
     deliverHidden('output_off');
     expect(note()?.textContent).toContain(OUTPUT_OFF);
     expect(note()?.textContent).not.toContain('silent');
+    expect(note()?.textContent).not.toContain(GENERIC);
   });
 
   it('the button asks the server for the explicit enable over the scope channel', () => {
