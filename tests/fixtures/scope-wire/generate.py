@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from rigplane.scope.models import ScopeWireFrame
+from rigplane.scope.models import ScopeLevels, ScopeWireFrame
 from rigplane.web.protocol import (
     ScopeEnableRequest,
     ScopeEnableResult,
@@ -45,6 +45,14 @@ def fixtures() -> dict[str, ScopeWireFrame]:
         ),
         "iq_fft": replace(
             base, source="iq_fft", source_id="iq:main", receiver=None, sent_at_ms=None
+        ),
+        "iq_fft_levels": replace(
+            base,
+            source="iq_fft",
+            source_id="iq:main",
+            receiver=None,
+            sent_at_ms=None,
+            levels=ScopeLevels(255, -120.0, 0.5),
         ),
         "out_of_range": replace(
             base,

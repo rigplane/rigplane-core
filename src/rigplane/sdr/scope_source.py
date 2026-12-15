@@ -13,6 +13,7 @@ from typing import Literal
 from uuid import uuid4
 
 from rigplane.scope import ScopeFrame
+from rigplane.scope.levels import DEFAULT_PIXEL_MAX
 from rigplane.scope.stats import ScopePipelineStats
 from rigplane.scope.models import (
     Coverage,
@@ -46,6 +47,17 @@ from rigplane.sdr.types import (
 FRAME_STALE_S = 2.0
 FIRST_START_GRACE_S = 20.0
 
+_DEFAULT_NATIVE_WIDTH = 689
+_DEFAULT_FPS = 20
+
+
+def iq_scope_capabilities(
+    *, native_width: int = _DEFAULT_NATIVE_WIDTH, fps: int = _DEFAULT_FPS
+) -> SourceCapabilities:
+    return SourceCapabilities(
+        (None,), ("free",), (), native_width, fps, "center ± sample_rate/2"
+    )
+
 
 class _CaptureSink:
     """Forward acquisition/TX while the hub owns display-view projection."""
@@ -77,8 +89,8 @@ class IqFftSource:
         provider: IqSource | None,
         *,
         fft_size: int = 4096,
-        native_width: int = 689,
-        fps: int = 20,
+        native_width: int = _DEFAULT_NATIVE_WIDTH,
+        fps: int = _DEFAULT_FPS,
         start_worker: bool = True,
         invert_spectrum: bool = False,
         provider_factory: Callable[[], IqSource] | None = None,
@@ -229,9 +241,7 @@ class IqFftSource:
         return self._controller is None or self._controller.frequency_in_range
 
     def capabilities(self) -> SourceCapabilities:
-        return SourceCapabilities(
-            (None,), ("free",), (), self._width, self._fps, "center ± sample_rate/2"
-        )
+        return iq_scope_capabilities(native_width=self._width, fps=self._fps)
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
         if receiver is not None:
@@ -532,6 +542,7 @@ class IqFftSource:
             mode="free",
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
+            level_max=DEFAULT_PIXEL_MAX,
             device_id=device_id or self.device_id,
         )
         for callback in tuple(self._callbacks):

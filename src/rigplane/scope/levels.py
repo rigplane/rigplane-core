@@ -33,7 +33,9 @@ from rigplane.core._optional_deps import _require_numpy
 if TYPE_CHECKING:
     import numpy as np
 
-__all__ = ["AdaptiveLevelMapper", "MappedScopeLevels"]
+__all__ = ["AdaptiveLevelMapper", "MappedScopeLevels", "DEFAULT_PIXEL_MAX"]
+
+DEFAULT_PIXEL_MAX = 160
 
 
 def _import_numpy() -> Any:
@@ -90,7 +92,7 @@ class AdaptiveLevelMapper:
         floor_alpha: float = 0.05,
         ceil_attack: float = 0.30,
         ceil_decay: float = 0.05,
-        pixel_max: int = 160,
+        pixel_max: int = DEFAULT_PIXEL_MAX,
         inband_bins: tuple[int, int] | None = None,
         floor_margin_db: float = 5.0,
         ceil_margin_db: float = 3.0,
