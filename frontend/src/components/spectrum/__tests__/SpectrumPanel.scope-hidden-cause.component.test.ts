@@ -207,6 +207,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
         expect(scopeController.panoramaEnableResult).toBeNull();
         expect(notifications).toContainEqual(expect.objectContaining({
           type: 'notification', level: 'error', message: 'Invalid scope enable result',
+          code: 'scopeEnableResultInvalid',
         }));
 
         scopeSocket.simulateMessage(JSON.stringify({ ...reply, future: 1 }));

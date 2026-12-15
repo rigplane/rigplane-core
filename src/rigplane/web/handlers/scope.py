@@ -128,6 +128,8 @@ class ScopeHandler:
         try:
             message = decode_json(text)
             kind = message.get("type")
+            if not isinstance(kind, str):
+                raise ValueError("missing or invalid scope control type")
             if kind == "ping":
                 await self._ws.send_text(encode_json({"type": "pong"}))
             elif kind == "unsubscribe":
@@ -179,9 +181,8 @@ class ScopeHandler:
                     raise
                 stream.sender = asyncio.create_task(self._sender(subscription, grant))
             else:
-                kind_key = repr(kind)
-                if kind_key not in self._unknown_control_types:
-                    self._unknown_control_types.add(kind_key)
+                if kind not in self._unknown_control_types:
+                    self._unknown_control_types.add(kind)
                     logger.info("scope control type %r not supported; ignoring", kind)
         except Exception as exc:
             error: dict[str, object] = {"type": "error", "message": str(exc)}

@@ -433,7 +433,11 @@ export class ScopeController {
         if (!current() || channel.state !== 'connected') return;
         if (message.type === 'enable_result') {
           this.panoramaEnableResult = parseScopeEnableResult(message);
-          if (this.panoramaEnableResult === null) this._notify?.('error', 'Invalid scope enable result');
+          if (this.panoramaEnableResult === null) this._notify?.(
+            'error',
+            'Invalid scope enable result',
+            'scopeEnableResultInvalid',
+          );
           return;
         }
         for (const active of new Set(this._bindings.values())) {
