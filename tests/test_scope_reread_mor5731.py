@@ -1,0 +1,203 @@
+"""MOR-5731: demanded scope flags are re-proved after invalidation."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from rigplane.core.exceptions import CommandError, TimeoutError as RadioTimeoutError
+from rigplane.runtime.scope_session import ScopeSession, ScopeState
+from rigplane.testing.timing import VirtualClock
+from test_scope_hidden_states_mor5640 import (
+    _Writer,
+    _demanded_session,
+    _fresh_civ,
+    _run_monitor,
+    _scope_hidden_cause,
+)
+from test_web_server_coverage import (
+    _elapse_scope_windows,
+    _feed_scope_health,
+    _live_scope_frame,
+    _scope_hidden_verdict,
+    _virtual_scope_server,
+)
+
+
+class _Flags(_Writer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[object] = []
+        self.apply = True
+        self.failure: Exception | None = None
+
+    async def read(self) -> ScopeState:
+        self.events.append("read")
+        if self.failure is not None:
+            raise self.failure
+        return self.state
+
+    async def write(self, name, value, receiver) -> None:
+        self.events.append((name, value, receiver))
+        if self.apply:
+            await super().write(name, value, receiver)
+
+
+async def test_invalidate_reads_before_reasserting_scope(virtual_clock) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    flags.events.clear()
+    flags.state = ScopeState(False, False)
+    session.invalidate_now(connection_epoch=1)
+
+    await session.set_ready(True)
+
+    assert flags.events[:3] == [
+        "read",
+        ("scope_on", True, 0),
+        ("output_on", True, 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("state", "cause"),
+    [(ScopeState(False, False), "scope_off"), (ScopeState(True, False), "output_off")],
+)
+async def test_acked_but_unapplied_enable_is_retried(
+    virtual_clock, state: ScopeState, cause: str
+) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    flags.events.clear()
+    flags.state = state
+    flags.apply = False
+    session.invalidate_now(connection_epoch=1)
+
+    await session.set_ready(True)
+
+    assert session.health(civ_flowing=True).cause == cause
+    flags.events.clear()
+    flags.apply = True
+    await session.reconcile()
+
+    assert flags.events[0] == "read"
+    assert ("output_on", True, 0) in flags.events
+    assert flags.state.scope_on and flags.state.output_on
+    flags.events.clear()
+    await session.reconcile()
+    assert flags.events == []
+
+
+async def test_invalidate_kept_on_flags_need_no_writes(virtual_clock) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    flags.events.clear()
+    session.invalidate_now(connection_epoch=1)
+
+    await session.set_ready(True)
+
+    assert flags.events == ["read"]
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError, asyncio.TimeoutError, RadioTimeoutError, CommandError]
+)
+async def test_reconnect_read_failure_retries_without_writing(
+    virtual_clock, error: type[Exception]
+) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    flags.events.clear()
+    flags.state = ScopeState(False, False)
+    flags.failure = error("booting")
+    session.invalidate_now(connection_epoch=1)
+
+    await session.set_ready(True)
+
+    assert flags.events == ["read"]
+    flags.failure = None
+    await session.reconcile()
+    assert flags.events[1:4] == [
+        "read",
+        ("scope_on", True, 0),
+        ("output_on", True, 0),
+    ]
+
+
+async def test_failed_post_write_read_is_retried(virtual_clock, monkeypatch) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    flags.state = ScopeState(False, False)
+    flags.apply = False
+    read_count = 0
+
+    async def boot_read() -> ScopeState:
+        nonlocal read_count
+        read_count += 1
+        if read_count == 2:
+            raise TimeoutError("boot read after ACK")
+        return await flags.read()
+
+    monkeypatch.setattr(session, "_read", boot_read)
+    session.invalidate_now(connection_epoch=1)
+    await session.set_ready(True)
+    flags.events.clear()
+    flags.apply = True
+
+    await session.reconcile()
+
+    assert read_count == 4
+    assert flags.events[:3] == [
+        "read",
+        ("scope_on", True, 0),
+        ("output_on", True, 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("state", "cause"),
+    [(ScopeState(False, False), "scope_off"), (ScopeState(True, False), "output_off")],
+)
+async def test_monitor_reproves_reconnect_and_clears_hidden(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    state: ScopeState,
+    cause: str,
+) -> None:
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    session = srv._radio_scope_session
+    assert isinstance(session, ScopeSession)
+    flags = _Flags()
+    flags.state = state
+    flags.apply = False
+    monkeypatch.setattr(session, "_read", flags.read)
+    monkeypatch.setattr(session, "_write", flags.write)
+    session.invalidate_now(connection_epoch=1)
+    await session.set_ready(True)
+
+    async def scenario() -> None:
+        await _elapse_scope_windows(
+            virtual_clock,
+            3,
+            between=lambda: _fresh_civ(radio, virtual_clock),
+        )
+        assert "read" in flags.events
+        assert _scope_hidden_verdict(srv) is True
+        assert _scope_hidden_cause(srv) == cause
+        health = srv.build_public_state()["radioHealth"]
+        assert (health["scopeHidden"], health["scopeHiddenCause"]) == (True, cause)
+        flags.apply = True
+        await session.reconcile()
+
+        def feed() -> None:
+            _fresh_civ(radio, virtual_clock)
+            _feed_scope_health(srv, _live_scope_frame())
+
+        await _elapse_scope_windows(virtual_clock, 2, between=feed)
+        assert _scope_hidden_verdict(srv) is False
+        assert _scope_hidden_cause(srv) is None
+        health = srv.build_public_state()["radioHealth"]
+        assert (health["scopeHidden"], health["scopeHiddenCause"]) == (False, None)
+
+    await _run_monitor(srv, scenario())

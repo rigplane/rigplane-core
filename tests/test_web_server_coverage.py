@@ -3738,6 +3738,7 @@ async def test_scope_health_monitor_unconfirmed_session_does_not_reenable(
     assert queued == []
     # Post-reconnect state: the session needs a re-enable but is not ready,
     # so the monitor must withhold the write until readiness is confirmed.
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(
         connection_epoch=srv.command_state_store.provider_generation
     )
@@ -3861,6 +3862,7 @@ async def _virtual_scope_server(
 
     async def record_enable(**kwargs):
         queued.append(EnableScope())
+        radio.get_scope_session_state.return_value = (True, True)
         if on_enable is not None:
             on_enable()
 
@@ -3915,6 +3917,7 @@ async def test_scope_health_monitor_keyed_tx_queues_nothing(
     # session must pause its radio writes until the key releases. Removing
     # the TX suppression makes the setup and the keyed windows write.
     srv._managed_tx_keyed = True  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(
         connection_epoch=srv.command_state_store.provider_generation
     )
@@ -3967,6 +3970,7 @@ async def test_scope_health_monitor_observed_ptt_on_queues_nothing(
     assert srv._managed_tx_keyed is False  # noqa: SLF001
     # A re-enable is pending (post-reconnect state) while observed PTT is ON:
     # the session must pause its radio writes until the PTT releases.
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(connection_epoch=generation)
     await session.set_ready(True)
     assert not session.enabled
@@ -4015,6 +4019,7 @@ async def test_scope_health_monitor_long_tx_never_gives_up(
     # A re-enable stays pending through a long keyed TX: the session pauses
     # its radio writes for the whole stall and never gives up on the intent.
     srv._managed_tx_keyed = True  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(
         connection_epoch=srv.command_state_store.provider_generation
     )

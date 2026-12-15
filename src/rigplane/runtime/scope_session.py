@@ -124,6 +124,7 @@ class ScopeSession:
         self.generation = 0
         self.observed: ScopeState | None = None
         self._original: ScopeState | None = None
+        self._reread_pending = False
         self._desired: dict[tuple[int, ScopeSetting], ScopeValue] = {}
         self._previous: dict[tuple[int, ScopeSetting], ScopeValue | None] = {}
         self._views: dict[int, ScopeState] = {}
@@ -606,6 +607,12 @@ class ScopeSession:
             self._last_frames_all_zero,
         )
 
+    async def _read_flags(self) -> ScopeState:
+        state = await self._read()
+        self.observe("scope_on", state.scope_on)
+        self.observe("output_on", state.output_on)
+        return state
+
     async def user_enable(self) -> ScopeState:
         """The operator's explicit "turn the panorama on" (MOR-5640).
 
@@ -619,9 +626,7 @@ class ScopeSession:
         Returns the readback the decision was made from.
         """
         async with self._lock:
-            state = await self._read()
-            self.observe("scope_on", state.scope_on)
-            self.observe("output_on", state.output_on)
+            state = await self._read_flags()
             self._set_desired(scope_on=True)
             if not state.scope_on:
                 await self._put("scope_on", True)
@@ -802,6 +807,7 @@ class ScopeSession:
                 raise failures[0]
             self.observed = self.observed or self._original
             self._original = None
+            self._reread_pending = False
             self._previous.clear()
             self._fixed.clear()
             self._views.clear()
@@ -827,17 +833,35 @@ class ScopeSession:
                 self._applied[0, setting] = getattr(self._original, setting)
         if any(d.subscribers for d in self._demands.values()):
             assert self._original is not None
+            reread = self.observed is None or self._reread_pending
+            if reread:
+                self._reread_pending = True
+                try:
+                    state = await self._read_flags()
+                except (CommandError, TimeoutError, asyncio.TimeoutError):
+                    return
             panel = (
                 True if not self._paused else (self.observed or self._original).scope_on
             )
             if (0, "scope_on") in self._desired:
                 panel = bool(self._desired[0, "scope_on"])
+            wrote_flags = False
             for name, value in (("scope_on", panel), ("output_on", not self._paused)):
                 if (
                     self._applied.get((0, name)) != value
                     or (0, name) in self._uncertain
                 ):
                     await self._put(name, value)
+                    wrote_flags = True
+            if reread:
+                if wrote_flags:
+                    try:
+                        state = await self._read_flags()
+                    except (CommandError, TimeoutError, asyncio.TimeoutError):
+                        return
+                self._reread_pending = state.scope_on != panel or state.output_on != (
+                    not self._paused
+                )
         for (receiver, name), value in sorted(
             self._desired.items(),
             key=lambda item: (
