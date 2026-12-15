@@ -43,6 +43,10 @@ import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-
 import { ScopeRenderTrace, type TraceReceipt } from '$lib/runtime/scope-render-trace';
 import { radio } from '$lib/stores/radio.svelte';
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
+import enUS from '$lib/i18n/locales/en-US.json';
+import jaJP from '$lib/i18n/locales/ja-JP.json';
+import ruRU from '$lib/i18n/locales/ru-RU.json';
+import { setLocale } from '$lib/i18n';
 
 /** MOR-4534: feeds a grant the real handler produced; it must answer the request this panel sent. */
 function feedReply(stream: ScopeStream, name: string): void {
@@ -3578,6 +3582,90 @@ describe('SDR scope source routing (MOR-3158)', () => {
     });
     refreshSpectrumAuthority();
   }
+
+  describe('typed SDR status overlays (MOR-5509)', () => {
+    beforeEach(() => { runtimeHarness.state.mockScopeFrameLive = false; });
+    afterEach(() => { setLocale('en-US'); });
+
+    for (const [locale, catalog] of [['en-US', enUS], ['ja-JP', jaJP], ['ru-RU', ruRU]] as const) {
+      const reasons = Object.entries(catalog).filter(([key]) => key.startsWith('core.overlay.sdrReason.'));
+      it.each(reasons)(`${locale} maps %s to its localized message`, (key, message) => {
+        setLocale(locale);
+        selectSdrSource(sdrLeaf({ state: 'reconnecting', reasonCode: key.split('.').at(-1),
+          lastError: 'SUPPORT-ONLY DETAIL' }));
+        const target = mountPanel();
+        expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')?.textContent).toBe(message);
+        expect(target.textContent).not.toContain('SUPPORT-ONLY DETAIL');
+      });
+    }
+
+    it.each([
+      ['starting', 'scope-sdr-starting-overlay', 'SDR starting…'],
+      ['reconnecting', 'scope-sdr-reconnecting-overlay', 'SDR reconnecting device…'],
+    ])('shows %s when the device is silent and the transport is up', (state, testId, message) => {
+      selectSdrSource(sdrLeaf({ state, reasonCode: null }));
+      const target = mountPanel();
+      expect(target.querySelector(`[data-testid="${testId}"]`)?.textContent).toBe(message);
+      expect(target.textContent).not.toContain('Scope disconnected');
+    });
+
+    it('keeps unfamiliar codes visible with a neutral fallback', () => {
+      selectSdrSource(sdrLeaf({ state: 'starting', reasonCode: 'future_failure' }));
+      const target = mountPanel();
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')?.textContent)
+        .toBe(enUS['core.overlay.sdrUnavailable']);
+    });
+
+    it('does not call a silent SDR stream a transport loss while its channel is up', () => {
+      selectSdrSource(sdrLeaf({ state: 'streaming', reasonCode: null }));
+      const target = mountPanel();
+      expect(target.textContent).not.toContain(enUS['core.overlay.scopeDisconnected']);
+    });
+
+    it.each(['starting', 'reconnecting'])('prioritizes transport loss over an SDR reason and %s', (state) => {
+      selectSdrSource(sdrLeaf({ state, reasonCode: 'no_device' }));
+      runtimeHarness.state.mockScopeConnected = false;
+      const target = mountPanel();
+      expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe(enUS['core.overlay.scopeDisconnected']);
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')).toBeNull();
+    });
+
+    it('never interprets support text or a radio menu as an SDR banner', () => {
+      selectSdrSource(sdrLeaf({ state: 'starting', lastError: 'device busy', reasonCode: null }));
+      runtimeHarness.state.currentRadioHealth = {
+        serverReachable: true, radioLink: 'connected', readiness: 'ready', likelyCause: 'unknown',
+        sinceMs: 0, lastError: null, scopeHidden: true,
+      };
+      const target = mountPanel();
+      expect(target.querySelector('[data-testid="scope-hidden-overlay"]')).toBeNull();
+      expect(target.querySelector('[data-testid="scope-sdr-starting-overlay"]')).not.toBeNull();
+    });
+
+    it('clears the reason banner when live SDR frames arrive', () => {
+      selectSdrSource(sdrLeaf({ reasonCode: 'stream_stalled' }));
+      const target = mountPanel();
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')).not.toBeNull();
+      runtimeHarness.state.mockScopeFrameLive = true;
+      emitFrame();
+      expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+    });
+
+    it.each(['radio', 'audio_fft'] as const)('leaves %s overlay behavior unchanged despite SDR status', (sourceId) => {
+      selectSdrSource(sdrLeaf({ state: 'starting', reasonCode: 'no_device' }));
+      runtimeHarness.state.currentCaps = validateCapabilities({ ...IC7300_CAPABILITIES,
+        scopeSource: sourceId === 'radio' ? 'hardware' : 'audio_fft',
+        scopeSources: [sourceId], scopeDefaultSourceId: sourceId });
+      runtimeHarness.state.mockScopeConnected = false;
+      const target = mountPanel();
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')).toBeNull();
+      expect(target.querySelector('[data-testid="scope-sdr-starting-overlay"]')).toBeNull();
+      if (sourceId === 'radio') {
+        expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe(enUS['core.overlay.scopeDisconnected']);
+      } else {
+        expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+      }
+    });
+  });
 
   it('routes the SDR source over the hardware path and mounts only the badge', () => {
     selectSdrSource();

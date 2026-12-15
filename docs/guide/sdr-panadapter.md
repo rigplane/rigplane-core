@@ -83,12 +83,18 @@ A radio's own LAN IQ can replace a separate SDR: Xiegu UDP carries 48,000 comple
 
 The public state payload carries a live `sdr` object
 (`state_schema.py: SdrStatusPublic`): `state` (`disabled`, `starting`,
-`streaming`, `reconnecting`, or `error` with the message in `lastError`),
+`streaming`, `reconnecting`, or `error`),
 plus `device`, `sampleRateHz`, `spanHz`, `txFrozen`, `overflowCount` and
 `overflowPerMin` (overflows in the last 60 seconds;
 `scope_source.py: IqFftSource.overflow_per_min`). The server always sends
 `overflowPerMin`; frontend receivers treat it as optional for older servers
 (`gen_state_types.py: _REQUIRED_BY_MODEL`).
+`reasonCode` is an `IqFailureReason` value or null (`types.py: IqFailureReason`,
+`server.py: WebServer._sdr_status_payload`); `lastError` retains the diagnostic
+text for support reports. The banner maps known codes to localized messages
+and uses a neutral message for an unfamiliar code. With no code it shows SDR
+starting or reconnecting from `state`; the disconnect banner denotes scope
+WebSocket transport loss (`SpectrumPanel.svelte: scopeStatusOverlay`).
 
 ## Environment variables
 

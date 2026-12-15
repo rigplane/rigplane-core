@@ -165,6 +165,23 @@
   // (MOR-3201); an absent leaf reads as null, never a fabricated default.
   let sdrSource = $derived(selectedScopeId === 'iq_fft');
   let sdrState = $derived(sdrSource ? runtime.state?.sdr ?? null : null);
+  function sdrReasonKey(reason: string | null | undefined): string {
+    switch (reason) {
+      case 'binding_missing':
+      case 'native_loader_failed':
+      case 'module_missing':
+      case 'vendor_api_missing':
+      case 'vendor_api_unavailable':
+      case 'remote_connection_refused':
+      case 'no_device':
+      case 'device_busy':
+      case 'stream_stalled':
+      case 'unknown':
+        return `core.overlay.sdrReason.${reason}`;
+      default:
+        return 'core.overlay.sdrUnavailable';
+    }
+  }
   let sdrTxFrozen = $derived(sdrState?.txFrozen === true);
   // Every source the info payload advertises next to the selected SDR
   // source; the selector renders itself only when more than one exists.
@@ -230,6 +247,13 @@
   let scopeHiddenOnRadio = $derived(!audioFft && !sdrSource && runtime.radioHealth?.scopeHidden === true);
   let scopeStatusOverlay = $derived.by(() => {
     if (!scopeDemandOn) return 'off';
+    if (sdrSource && !scopeConnected) {
+      if (!scopeAttached) return 'disconnected';
+      if (sdrState?.reasonCode != null) return 'sdr-reason';
+      if (sdrState?.state === 'reconnecting') return 'sdr-reconnecting';
+      if (sdrState?.state === 'starting') return 'sdr-starting';
+      return scopeWaiting ? 'waiting' : null;
+    }
     if (scopeWaiting) return 'waiting';
     if (scopeConnected) return scopeContentState === 'out-of-range' ? 'out-of-range' : null;
     if (scopeTxKnown) return 'transmitting';
@@ -1998,6 +2022,12 @@
         <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
       {:else if scopeStatusOverlay === 'disconnected'}
         <div class="scope-disconnected-overlay">{t('core.overlay.scopeDisconnected')}</div>
+      {:else if scopeStatusOverlay === 'sdr-reason'}
+        <div class="scope-disconnected-overlay" data-testid="scope-sdr-reason-overlay">{t(sdrReasonKey(sdrState?.reasonCode))}</div>
+      {:else if scopeStatusOverlay === 'sdr-reconnecting'}
+        <div class="scope-disconnected-overlay" data-testid="scope-sdr-reconnecting-overlay">{t('core.overlay.sdrReconnecting')}</div>
+      {:else if scopeStatusOverlay === 'sdr-starting'}
+        <div class="scope-disconnected-overlay" data-testid="scope-sdr-starting-overlay">{t('core.overlay.sdrStarting')}</div>
       {:else if scopeStatusOverlay === 'out-of-range'}
         <div class="scope-disconnected-overlay scope-out-of-range" data-testid="scope-out-of-range">
           <span>{t('core.overlay.scopeOutOfRange', {

@@ -134,6 +134,7 @@ from ..sdr import (
 )
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
+from ..sdr.types import IqFailureReason, IqSourceError
 from ..scope.hub import ScopeHub
 from ..scope.models import ScopeTarget, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource
@@ -1504,6 +1505,7 @@ class WebServer:
             )
         self._iq_scope_source: IqFftSource | None = None
         self._iq_scope_construction_error: str | None = None
+        self._iq_scope_construction_reason: IqFailureReason | None = None
         self._has_audio = (
             CAP_AUDIO in radio.capabilities if radio is not None else False
         )
@@ -2005,6 +2007,13 @@ class WebServer:
             )
         except Exception as exc:
             self._iq_scope_construction_error = str(exc)
+            self._iq_scope_construction_reason = (
+                exc.reason
+                if isinstance(exc, IqSourceError)
+                else "binding_missing"
+                if isinstance(exc, ImportError)
+                else "unknown"
+            )
             raise
         loop = asyncio.get_running_loop()
 
@@ -2022,6 +2031,7 @@ class WebServer:
         hub.register("iq_fft", source)
         self._iq_scope_source = source
         self._iq_scope_construction_error = None
+        self._iq_scope_construction_reason = None
 
     def register_scope_handler(self, handler: "ScopeHandler") -> None:
         self._scope_handlers.add(handler)
@@ -2087,6 +2097,9 @@ class WebServer:
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
             "overflowPerMin": source.overflow_per_min if source is not None else 0,
+            "reasonCode": source.failure_reason
+            if source is not None
+            else self._iq_scope_construction_reason,
             "lastError": last_error,
         }
 

@@ -264,6 +264,32 @@ afterEach(async () => {
 });
 
 describe('one managed scope owner through the real region and panel', () => {
+  it.each([
+    ['starting', null, 'scope-sdr-starting-overlay', 'SDR starting…'],
+    ['reconnecting', null, 'scope-sdr-reconnecting-overlay', 'SDR reconnecting device…'],
+    ['reconnecting', 'no_device', 'scope-sdr-reason-overlay', 'Connect the IQ device'],
+    ['starting', 'future_failure', 'scope-sdr-reason-overlay', 'SDR unavailable'],
+  ] as const)('projects SDR %s / %s through the real host and scope channel', async (state, reasonCode, testId, text) => {
+    setCapabilities({ ...getCapabilities()!, scopeSource: 'sdr',
+      scopeSources: ['iq_fft'], scopeDefaultSourceId: 'iq_fft' });
+    deliver(s => { s.sdr = { state, reasonCode, device: 'driver=fake', sampleRateHz: 48_000,
+      spanHz: 12_000, txFrozen: false, overflowCount: 0, overflowPerMin: 0,
+      lastError: 'SUPPORT-ONLY DETAIL' }; });
+    publishAuthority();
+    await mountHost();
+    expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe('Scope disconnected — reconnecting…');
+    wire.connected(); flushSync();
+    expect(target.querySelector(`[data-testid="${testId}"]`)?.textContent).toContain(text);
+    expect(target.textContent).not.toContain('SUPPORT-ONLY DETAIL');
+    expect(target.querySelector('[data-testid="scope-hidden-overlay"]')).toBeNull();
+    wire.disconnect(); flushSync();
+    expect(target.querySelector('.scope-disconnected-overlay')?.textContent).toBe('Scope disconnected — reconnecting…');
+    wire.connected(); flushSync();
+    wire.frame(0, [0, 128, 255], scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
+      pixels: new Uint8Array([0, 128, 255]), viewStartHz: 14_000_000, viewEndHz: 14_100_000 }));
+    expect(target.querySelector('.scope-disconnected-overlay')).toBeNull();
+  });
+
   it('admits known receiver geometry while an unobserved active slot keeps passband authority closed', async () => {
     fixture('ab');
     deliver(state => { state.fieldStatus!['main.activeSlot'].observed = false; });

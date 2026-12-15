@@ -1500,6 +1500,17 @@ Canonical full state payload for web consumers (camelCase keys).
     "lastError": null
   },
   "wsClients": { "scope": 1, "control": 1, "audio": 0 },
+  "sdr": {
+    "state": "disabled",
+    "device": "",
+    "sampleRateHz": 0,
+    "spanHz": 0,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": null,
+    "lastError": null
+  },
   "connection": {
     "rigConnected": true,
     "radioReady": true,
@@ -1507,6 +1518,16 @@ Canonical full state payload for web consumers (camelCase keys).
   }
 }
 ```
+
+The server-injected `sdr.reasonCode` is null without a retained failure, otherwise
+one of `binding_missing`, `native_loader_failed`, `module_missing`,
+`vendor_api_missing`, `vendor_api_unavailable`, `remote_connection_refused`,
+`no_device`, `device_busy`, `stream_stalled`, or `unknown`
+(`src/rigplane/sdr/types.py: IqFailureReason`,
+`src/rigplane/web/server.py: WebServer._sdr_status_payload`). Receivers tolerate
+an absent field from older servers and unfamiliar strings from newer servers.
+The UI maps this code to locale strings; `sdr.lastError` is diagnostic support
+text, not a banner message.
 
 `radioHealth.likelyCause` distinguishes these public states:
 
