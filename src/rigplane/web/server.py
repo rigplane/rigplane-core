@@ -249,6 +249,7 @@ from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,
     radio_audio_ready,
@@ -1788,17 +1789,22 @@ class WebServer:
         radio = self._radio
         if radio is None:
             return
-        try:
-            profile = self._get_profile()
-        except Exception:
-            logger.debug("state acquisition: failed to resolve profile", exc_info=True)
-            return
-        # MOR-5463: the declaration for this connection's transport.
-        acquisition_profile = (
-            acquisition_profile_for_transport(profile, control_transport_of(radio))
-            if isinstance(profile, RadioProfile)
-            else getattr(profile, "state_acquisition", None)
-        )
+        if isinstance(radio, ProviderAcquisitionProfileCapable):
+            acquisition_profile = radio.provider_acquisition_profile()
+        else:
+            try:
+                profile = self._get_profile()
+            except Exception:
+                logger.debug(
+                    "state acquisition: failed to resolve profile", exc_info=True
+                )
+                return
+            # MOR-5463: the declaration for this connection's transport.
+            acquisition_profile = (
+                acquisition_profile_for_transport(profile, control_transport_of(radio))
+                if isinstance(profile, RadioProfile)
+                else getattr(profile, "state_acquisition", None)
+            )
         if acquisition_profile is None:
             return
         scheduler = AcquisitionScheduler(

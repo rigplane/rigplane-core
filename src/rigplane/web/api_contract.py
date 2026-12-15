@@ -220,6 +220,12 @@ class AudioStartFailureDetailRecord(TypedDict):
     reason: str
     candidates: list[AudioCandidateSummaryRecord] | None
     pairingCheck: NotRequired[str]
+    treeReadCause: NotRequired[
+        Literal["native_pending", "powershell_fallback", "pool_saturated"]
+    ]
+    treeReadDurationMs: NotRequired[int]
+    treeSource: NotRequired[Literal["last_good"]]
+    treeAgeMs: NotRequired[int]
 
 
 class AudioReceiveFailureRecord(TypedDict):
