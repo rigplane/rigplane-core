@@ -1,0 +1,235 @@
+{
+  "levelMax": {
+    "min": 0,
+    "max": 255
+  },
+  "dbPerStep": {
+    "exclusiveMin": 0.0
+  },
+  "finiteFields": [
+    "db_floor",
+    "db_per_step"
+  ],
+  "cases": [
+    {
+      "name": "level_max=-1",
+      "levels": {
+        "level_max": -1,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": false
+    },
+    {
+      "name": "level_max=0",
+      "levels": {
+        "level_max": 0,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "level_max=1",
+      "levels": {
+        "level_max": 1,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "level_max=254",
+      "levels": {
+        "level_max": 254,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "level_max=255",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "level_max=256",
+      "levels": {
+        "level_max": 256,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": false
+    },
+    {
+      "name": "level_max=1.5",
+      "levels": {
+        "level_max": 1.5,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": false
+    },
+    {
+      "name": "level_max=nan",
+      "levels": {
+        "level_max": "nan",
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": false
+    },
+    {
+      "name": "level_max=inf",
+      "levels": {
+        "level_max": "inf",
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": false
+    },
+    {
+      "name": "level_max=-inf",
+      "levels": {
+        "level_max": "-inf",
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": false
+    },
+    {
+      "name": "db_floor=0.0",
+      "levels": {
+        "level_max": 255,
+        "db_floor": 0.0,
+        "db_per_step": 1.5
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_floor=-130.0",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_floor=nan",
+      "levels": {
+        "level_max": 255,
+        "db_floor": "nan",
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_floor=inf",
+      "levels": {
+        "level_max": 255,
+        "db_floor": "inf",
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_floor=-inf",
+      "levels": {
+        "level_max": 255,
+        "db_floor": "-inf",
+        "db_per_step": 1.5
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_per_step=0.0",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": 0.0
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_per_step=-1.0",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": -1.0
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_per_step=1.401298464324817e-45",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": 1.401298464324817e-45
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_per_step=1.5",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": 1.5
+      },
+      "accepted": true,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_per_step=nan",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": "nan"
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_per_step=inf",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": "inf"
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    },
+    {
+      "name": "db_per_step=-inf",
+      "levels": {
+        "level_max": 255,
+        "db_floor": -130.0,
+        "db_per_step": "-inf"
+      },
+      "accepted": false,
+      "wireRepresentable": true
+    }
+  ]
+}

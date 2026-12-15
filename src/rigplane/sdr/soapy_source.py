@@ -32,7 +32,7 @@ from .descriptors import (
     IqProviderDiscovery,
 )
 from .protocol import IqSourceStats, IqStartupTiming
-from .types import IqBlock, IqSourceFacts, SdrConfig
+from .types import IqBlock, IqFailureReason, IqSourceError, IqSourceFacts, SdrConfig
 
 __all__ = ["SoapyIqSource"]
 
@@ -391,6 +391,18 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         self._first_sample_delay_s: float | None = None
         self._startup_high_water_s = 0.0
         self._reader_stats = SourceStatsRecorder()
+        self._failure_reason: IqFailureReason | None = None
+        self._failure_detail: str | None = None
+
+    @property
+    def failure_reason(self) -> IqFailureReason | None:
+        with self._lock:
+            return self._failure_reason
+
+    @property
+    def failure_detail(self) -> str | None:
+        with self._lock:
+            return self._failure_detail
 
     @property
     def stream_activated_at(self) -> float | None:
@@ -511,6 +523,24 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
                 saw_live_read = self._stream_loop(session)
             except Exception as exc:  # noqa: BLE001 - any device error reconnects
                 if not self._stop.is_set():
+                    with self._lock:
+                        self._failure_reason = (
+                            exc.reason
+                            if isinstance(exc, IqSourceError)
+                            else "device_busy"
+                            if isinstance(exc, OSError) and exc.errno == errno.EBUSY
+                            else "no_device"
+                            if isinstance(exc, OSError)
+                            and exc.errno in (errno.ENODEV, errno.ENXIO)
+                            else "remote_connection_refused"
+                            if isinstance(exc, ConnectionRefusedError)
+                            else "vendor_api_unavailable"
+                            if _sdrplay_api_unavailable(str(exc))
+                            else "stream_stalled"
+                            if session is not None
+                            else "unknown"
+                        )
+                        self._failure_detail = str(exc)
                     if warned:
                         logger.debug("SoapySDR still failing (%s); retrying", exc)
                     else:
@@ -604,6 +634,8 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
             saw_live_read = True
 
             with self._lock:
+                self._failure_reason = None
+                self._failure_detail = None
                 if (
                     self._first_sample_delay_s is None
                     and self._stream_activated_at is not None

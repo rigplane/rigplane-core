@@ -403,6 +403,19 @@ export interface SdrStatusPublic {
   txFrozen: boolean;
   overflowCount: number;
   overflowPerMin?: number;
+  reasonCode?:
+    | "binding_missing"
+    | "native_loader_failed"
+    | "module_missing"
+    | "vendor_api_missing"
+    | "vendor_api_unavailable"
+    | "remote_connection_refused"
+    | "no_device"
+    | "device_busy"
+    | "stream_stalled"
+    | "unknown"
+    | string
+    | null;
   lastError: string | null;
 }
 /**
