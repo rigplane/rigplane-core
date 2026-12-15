@@ -44,6 +44,7 @@ class ScopeHandler:
         self._ws = ws
         self._server = server
         self._streams: dict[ScopeTarget, _Stream] = {}
+        self._unknown_control_types: set[str] = set()
         # MOR-4532: the last requestSeq whose follow width was applied (per
         # connection: the client allocates one rising number across all its
         # targets) and, per target, the highest one sent as settled. A fresh
@@ -177,6 +178,11 @@ class ScopeHandler:
                     await self._unsubscribe(target)
                     raise
                 stream.sender = asyncio.create_task(self._sender(subscription, grant))
+            else:
+                kind_key = repr(kind)
+                if kind_key not in self._unknown_control_types:
+                    self._unknown_control_types.add(kind_key)
+                    logger.info("scope control type %r not supported; ignoring", kind)
         except Exception as exc:
             error: dict[str, object] = {"type": "error", "message": str(exc)}
             if target is not None:
