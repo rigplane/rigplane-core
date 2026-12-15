@@ -192,8 +192,17 @@ export class WsChannel {
   private reconnectPendingVisibility = false;
   private controllerEpoch = 0;
   private opening = 0;
+  /** True once any socket of this channel reached 'open' — page-load failures stay quiet. */
+  private _everOpened = false;
+  /** True when the keyed-refusal policy claimed the latest pre-open close. */
+  private _keyedRefusalOwned = false;
+  private _keyedRefusalHandler: ((reason: string | null) => void) | null = null;
 
   constructor(private readonly control = true) {
+    if (control) controllerClient.onRefusal((error) => {
+      const code = error?.code ?? 'controller_invalid';
+      this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
+    });
     controllerClient.onLoss(() => {
       this.sendQueue = [];
       this.pendingPttRelease = null;
@@ -210,6 +219,21 @@ export class WsChannel {
       const resume = canReconnectChannel() && !this.intentionalClose && !!this.url;
       this.disconnect();
       if (resume) this.connect(this.url);
+    });
+    controllerClient.onReauth(() => {
+      // MOR-5728: the session was re-claimed after a keyed media refusal.
+      // Same reconnect as the local-loss resume above — in BOTH modes, and
+      // without the remote-mode loss toast (nothing was reported lost) — so
+      // the fresh session gets its primary control channel before auxiliary
+      // retries. The refusal episode survives the teardown: this cascade IS
+      // the episode's one retry.
+      this.sendQueue = [];
+      this.pendingPttRelease = null;
+      this.trackedPttCommands.clear();
+      this.cancelNonPtt('controller_reauth');
+      const resume = canReconnectChannel() && !this.intentionalClose && !!this.url;
+      this._teardownChannel();
+      if (resume && controllerClient.session) this.connect(this.url);
     });
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this._onVisibilityChange);
@@ -293,6 +317,7 @@ export class WsChannel {
     this.setState(this.attempt === 0 ? 'connecting' : 'reconnecting');
     void (controllerClient.remote ? Promise.resolve() : controllerClient.prepare())
       .then(() => {
+        if (controllerClient.remote && !controllerClient.session) throw new ControllerClientError('controller_lost');
         const epoch = controllerClient.epoch;
         const ready = this.control ? Promise.resolve() : controllerClient.waitForPrimary();
         return ready.then(() => {
@@ -339,6 +364,12 @@ export class WsChannel {
       }
       socketEpoch = ++this.transportEpoch;
       this.attempt = 0;
+      // MOR-5728: a genuine open ends the keyed-refusal episode (and arms the
+      // page-load-quiet gate: only a channel that once connected may raise the
+      // generic attach-failure notice).
+      this._everOpened = true;
+      controllerClient.attached(this);
+      this._keyedRefusalOwned = false;
       this.setState('connected');
       if (
         this.ws !== ws
@@ -430,12 +461,40 @@ export class WsChannel {
       this.trackedNonPttCommands.clear();
       this.trackedLifecycleCommands.clear();
       this.ws = null;
-      if (this.control && !this.intentionalClose
+      if (this.control && opened && !this.intentionalClose
         && controllerClient.session && controllerClient.valid(epoch)) {
         controllerClient.lose();
         return;
       }
+      // MOR-5728: a keyed media channel refused before open (the station's
+      // HTTP 403 never reaches page script — the browser WebSocket reports
+      // only an anonymous 1006) re-claims the session ONCE through the
+      // control channel's own claim path (controllerClient.reacquire, the
+      // prepare/claim the control socket uses) and retries the connect ONCE
+      // with the fresh key. The first refusal stays silent; only the failed
+      // retry (or a failed re-claim) is reported, once per episode. Keyless
+      // failures — the page opens the spectrum before the key exists — never
+      // enter this policy.
+      const keyedRefusal = !opened && !this.intentionalClose
+        && protocols.length > 0 && controllerClient.sessionMode
+        && (this.control ? controllerClient.valid(epoch) : controllerClient.current(epoch)) && canReconnectChannel();
+      this._keyedRefusalOwned = keyedRefusal;
       this.setState('disconnected', !opened && !this.intentionalClose ? 'pre-open-close' : undefined);
+      if (keyedRefusal) {
+        // Capture the notification sink before control teardown retires its subscriber.
+        const notify = this._keyedRefusalHandler;
+        const report = (error: ControllerClientError | null) => {
+          if (this.control) {
+            const code = error?.code ?? 'controller_invalid';
+            this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
+          } else notify?.(error?.code ?? null);
+        };
+        void controllerClient.recover(this, epoch, report, false, undefined, !this.control)
+          .then(() => {
+            if (!this.intentionalClose) this._scheduleMediaRetry();
+          });
+        return;
+      }
       if (!this.intentionalClose && canReconnectChannel()) {
         if (isTabHidden()) {
           // Don't burn attempts against a throttled handshake — resume from
@@ -459,6 +518,15 @@ export class WsChannel {
   }
 
   disconnect() {
+    this._keyedRefusalOwned = false;
+    this._teardownChannel();
+  }
+
+  /**
+   * The disconnect body, shared with the re-auth cascade: the cascade must
+   * NOT end the refusal episode — its reconnect IS the episode's one retry.
+   */
+  private _teardownChannel() {
     this.opening += 1;
     this.intentionalClose = true;
     this._clearTimers();
@@ -472,6 +540,41 @@ export class WsChannel {
     this.setState('disconnected');
     this.attempt = 0;
     if (this.control && controllerClient.remote && controllerClient.valid(this.controllerEpoch)) controllerClient.lose();
+  }
+
+  /** True once any socket of this channel reached 'open' (MOR-5728). */
+  get everOpened(): boolean {
+    return this._everOpened;
+  }
+
+  /**
+   * True when the keyed-refusal policy (MOR-5728) claimed the latest
+   * pre-open close — the channel owner must NOT also raise its generic
+   * attach-failure notice for that close.
+   */
+  get keyedRefusalOwned(): boolean {
+    return this._keyedRefusalOwned;
+  }
+
+  /**
+   * MOR-5728: subscribe to the media channel's final keyed-refusal report.
+   * Fires exactly once per refusal episode, after the one re-claim + one
+   * retry both failed; `reason` is the station's closed refusal code when
+   * the re-claim carried one, `null` when the server sent none readable.
+   */
+  onKeyedRefusal(handler: (reason: string | null) => void): () => void {
+    this._keyedRefusalHandler = handler;
+    return () => {
+      if (this._keyedRefusalHandler === handler) this._keyedRefusalHandler = null;
+    };
+  }
+
+  private _scheduleMediaRetry(): void {
+    if (this.ws || this.reconnectTimer !== null || !canReconnectChannel()) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this._open();
+    }, calcBackoff(this.attempt++));
   }
 
   send(cmd: WsCommand): boolean {

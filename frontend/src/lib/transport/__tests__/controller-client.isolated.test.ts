@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import hostWire from '../../../../../tests/fixtures/host-api-v3-wire.json';
+import { decodeControllerStatus } from '../../types/protocol';
+import type { ManagedTxState } from '../../runtime/tx-controller/managed-state';
 
 const key = 'a'.repeat(64);
 const grant = { controller_key: key, generation: 4, ttl_ms: 6000, heartbeat_ms: 2000 };
@@ -167,10 +170,199 @@ describe('controller protocol v1 client', () => {
     await expect(managed.command('force_off')).resolves.toBe('accepted');
     expect(fetcher.mock.calls.at(-1)?.[1]).toMatchObject({
       method: 'POST', redirect: 'error',
-      headers: { 'X-RigPlane-Controller': key, 'Content-Type': 'application/json' },
+      headers: { 'X-RigPlane-Controller': key, 'content-type': 'application/json' },
       body: JSON.stringify({ operation: 'force_off' }),
     });
     await controllerClient.release();
+  });
+
+  it.each(([
+    { 'X-RIGPLANE-CONTROLLER': 'stale', 'Content-Type': 'application/json' },
+    [['X-RIGPLANE-CONTROLLER', 'stale'], ['Content-Type', 'application/json']],
+    new Headers({ 'X-RIGPLANE-CONTROLLER': 'stale', 'Content-Type': 'application/json' }),
+  ] satisfies HeadersInit[]).map((headers) => ({ headers })))(
+    'replaces a stale credential and preserves caller headers ($headers)', async ({ headers }) => {
+      const fetcher = api({ ...grant, controller_role: 'auxiliary' });
+      vi.stubGlobal('fetch', fetcher);
+      const { ControllerClient } = await import('../controller-client');
+      const client = new ControllerClient();
+      await client.prepare();
+      const reply = response({ ok: true });
+      fetcher.mockResolvedValueOnce(reply);
+      const init: RequestInit = { method: 'POST', headers, body: '{}' };
+      expect(await client.request('/api/v1/eibi/fetch', init)).toBe(reply);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(fetcher.mock.calls[2]).toEqual(['/api/v1/eibi/fetch', {
+        ...init, headers: { 'content-type': 'application/json', 'X-RigPlane-Controller': key },
+      }]);
+      expect(new Headers(headers).get('X-RigPlane-Controller')).toBe('stale');
+      await client.release();
+    },
+  );
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'post'])(
+    'never recovers or retries a refused non-GET request (%s)', async method => {
+      const fetcher = api();
+      vi.stubGlobal('fetch', fetcher);
+      const { ControllerClient, ControllerClientError } = await import('../controller-client');
+      const client = new ControllerClient();
+      await client.prepare();
+      const epoch = client.epoch;
+      client.onReauth(() => client.controlOpened(vi.fn()));
+      fetcher.mockResolvedValueOnce(response({ error: 'controller_invalid' }, 403));
+      const operation = client.request('/api/v1/example', { method });
+      await expect(operation).rejects.toBeInstanceOf(ControllerClientError);
+      await expect(operation).rejects.toMatchObject({ code: 'controller_invalid' });
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(client.epoch).toBe(epoch);
+      await client.release();
+    },
+  );
+
+  it.each([undefined, 'GET', 'get'])('retries a refused GET only once (%s)', async method => {
+    const attempts: string[] = [];
+    let claims = 0;
+    const freshKey = 'b'.repeat(64);
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/controller') {
+        if (init?.method === 'POST') {
+          claims += 1;
+          return response({ ...grant, controller_key: claims === 1 ? key : freshKey }, 201);
+        }
+        return response(status);
+      }
+      attempts.push(new Headers(init?.headers).get('X-RigPlane-Controller')!);
+      return response({ error: 'controller_invalid' }, 403);
+    }));
+    const { ControllerClient, ControllerClientError } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    client.onReauth(() => client.controlOpened(vi.fn()));
+    const operation = client.request('/api/v1/example', { method });
+    await expect(operation).rejects.toBeInstanceOf(ControllerClientError);
+    expect(attempts).toEqual([key, freshKey]);
+    expect(claims).toBe(2);
+    await client.release();
+  });
+
+  it('never replays transmit_on after expiry and completed reauthentication retires the gesture', async () => {
+    const freshKey = 'b'.repeat(64);
+    const onRequests: string[] = [];
+    let claims = 0;
+    let radioOn = false;
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/controller') {
+        if (init?.method === 'POST') {
+          claims += 1;
+          return response({ ...grant, controller_key: claims === 1 ? key : freshKey,
+            generation: grant.generation + claims - 1 }, 201);
+        }
+        return response({ ...status, mode: 'local' });
+      }
+      const credential = new Headers(init?.headers).get('X-RigPlane-Controller')!;
+      if (path === '/api/v1/managed-transmit/command') {
+        expect(JSON.parse(init!.body as string)).toEqual({ operation: 'transmit_on' });
+        onRequests.push(credential);
+        if (credential === key) return response({ error: 'controller_invalid' }, 403);
+        radioOn = true;
+        return response({}, 202);
+      }
+      return credential === key ? response({ error: 'controller_invalid' }, 403) : response({});
+    }));
+    const { controllerClient } = await import('../controller-client');
+    const { ManagedTransmitClient } = await import('../managed-transmit-client');
+    const { ManagedTxController } = await import('../../runtime/tx-controller/managed-controller');
+    await controllerClient.prepare();
+    controllerClient.controlOpened(vi.fn());
+    const state: ManagedTxState = {
+      phase: 'idle', intent: null, radioTx: 'off', txRisk: 'none', fault: null, faultDetail: null,
+      fresh: true, releaseRequired: false, configuredSeconds: 180, remainingMs: null, lastOperation: null,
+    };
+    const managed = new ManagedTransmitClient();
+    const startAudio = vi.fn(async () => null);
+    const stopAudio = vi.fn();
+    const tx = new ManagedTxController({
+      snapshot: () => state, refresh: async () => {}, invalidate: vi.fn(),
+      sendPtt: async () => 'accepted', submit: operation => managed.command(operation),
+      setTot: async () => {}, startAudio, stopLocalAudio: stopAudio, onAudioDied: () => () => {},
+    });
+    const retired = vi.fn(() => { void tx.releaseSession(); });
+    const offReauth = controllerClient.onReauth(retired);
+    try {
+      tx.transmitOn();
+      await vi.waitFor(() => expect(onRequests).toEqual([key]));
+      const read = controllerClient.request('/api/v1/managed-transmit');
+      await vi.waitFor(() => expect(retired).toHaveBeenCalledOnce());
+      expect(claims).toBe(2);
+      controllerClient.controlOpened(vi.fn());
+      expect((await read).ok).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controllerClient.headers()).toEqual({ 'X-RigPlane-Controller': freshKey });
+      expect(startAudio).toHaveBeenCalledOnce();
+      expect(stopAudio).toHaveBeenCalledOnce();
+      expect(onRequests).toEqual([key]);
+      expect(radioOn).toBe(false);
+    } finally {
+      offReauth(); tx.dispose(); await controllerClient.release();
+    }
+  });
+
+  // Producer equality is pinned by test_controller_documents and
+  // test_controller_remote_loss_documents in tests/test_host_api_v3_wire_contract.py.
+  it.each([
+    hostWire.controllerStatus, hostWire.controllerStatusApiChannel,
+    hostWire.controllerStatusRemoteIdle, hostWire.controllerStatusRemoteHeld,
+  ])('decodes the producer ControllerStatus replay document (%j)', document => {
+    expect(decodeControllerStatus(JSON.parse(JSON.stringify(document)))).toEqual(document);
+  });
+
+  it.each([
+    null, [], 'held', {},
+    ...Object.keys(hostWire.controllerStatusRemoteHeld).map(field => ({
+      ...hostWire.controllerStatusRemoteHeld, [field]: undefined,
+    })),
+    ...[
+      { protocol_version: 2 }, { mode: 'other' }, { ptt_style: 'other' }, { state: false },
+      { generation: '2' }, { generation: NaN }, { generation: -1 },
+      { generation: Number.MAX_SAFE_INTEGER + 1 }, { ttl_ms: 0 },
+      { heartbeat_ms: 1.5 }, { remaining_ms: -1 },
+    ].map(delta => ({ ...hostWire.controllerStatusRemoteHeld, ...delta })),
+  ])('rejects a malformed ControllerStatus (%j)', document => {
+    expect(decodeControllerStatus(document)).toBeNull();
+  });
+
+  it.each([
+    null, [], {}, { ...hostWire.controllerStatusRemoteHeld, generation: '4' },
+    { ...hostWire.controllerStatusRemoteHeld, generation: 4, state: false },
+    { ...hostWire.controllerStatusRemoteHeld, generation: 4, ttl_ms: undefined },
+  ])('reclaims rather than trusting a malformed remote recovery status (%j)', async document => {
+    const fetcher = api();
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    client.controlOpened(vi.fn());
+    client.onReauth(() => client.controlOpened(vi.fn()));
+    fetcher.mockResolvedValueOnce(response(document));
+    expect(await client.recover({}, client.epoch, vi.fn())).toBe(true);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2);
+    await client.release();
+  });
+
+  it('retains the grant when the decoded remote status proves the same held generation', async () => {
+    const fetcher = api();
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    client.controlOpened(vi.fn());
+    const epoch = client.epoch;
+    fetcher.mockResolvedValueOnce(response({ ...hostWire.controllerStatusRemoteHeld,
+      generation: grant.generation }));
+    expect(await client.recover({}, epoch, vi.fn())).toBe(true);
+    expect(client.epoch).toBe(epoch);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    await client.release();
   });
 
   it('expires on missing primary acknowledgements and fences before notifying consumers', async () => {

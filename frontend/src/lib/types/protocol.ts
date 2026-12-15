@@ -80,6 +80,36 @@ export interface InfoResponse {
   audioReceive?: AudioReceivePublic | null;
 }
 
+/** /api/v1/controller: runtime/controller_authority.py: ControllerStatus. */
+export interface ControllerStatus {
+  protocol_version: 1;
+  mode: 'local' | 'remote';
+  ptt_style: 'latch' | 'momentary';
+  state: string;
+  generation: number;
+  ttl_ms: number;
+  heartbeat_ms: number;
+  remaining_ms: number;
+}
+
+export function decodeControllerStatus(value: unknown): ControllerStatus | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const status = value as Record<string, unknown>;
+  const integer = (field: unknown): field is number =>
+    typeof field === 'number' && Number.isSafeInteger(field) && field >= 0;
+  if (status.protocol_version !== 1 || (status.mode !== 'local' && status.mode !== 'remote')
+    || (status.ptt_style !== 'latch' && status.ptt_style !== 'momentary')
+    || typeof status.state !== 'string' || !integer(status.generation)
+    || !integer(status.ttl_ms) || status.ttl_ms === 0
+    || !integer(status.heartbeat_ms) || status.heartbeat_ms === 0
+    || !integer(status.remaining_ms)) return null;
+  return {
+    protocol_version: status.protocol_version, mode: status.mode, ptt_style: status.ptt_style,
+    state: status.state, generation: status.generation, ttl_ms: status.ttl_ms,
+    heartbeat_ms: status.heartbeat_ms, remaining_ms: status.remaining_ms,
+  };
+}
+
 // Command type constants
 export const CMD_SET_FREQ = 'set_freq';
 export const CMD_SET_MODE = 'set_mode';

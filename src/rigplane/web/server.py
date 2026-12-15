@@ -8856,6 +8856,11 @@ class WebServer:
             params = ClientChannelParams.from_ws(query, protocols, path)
             ticket = self._resolve_client_ticket(params, kind)
         except ControllerError as exc:
+            # MOR-5728: a refused upgrade is invisible to the page script (a
+            # browser WebSocket reports only an anonymous 1006 close), so the
+            # station log — which the support report bundles — is the one
+            # place the refusal and its closed code survive.
+            self._log_refused_request(f"websocket upgrade ({exc.code})", path, headers)
             await self._send_json(writer, exc.status, "Forbidden", {"error": exc.code})
             return
         selected_protocol = protocols[0] if protocols else ""
