@@ -46,6 +46,7 @@ export class ManagedTxController {
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
+  #refusalRefresh: Promise<void> | null = null;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
   #offAuthorityChanged: () => void;
@@ -116,8 +117,7 @@ export class ManagedTxController {
 
   transmitOn(): void {
     if (!this.dependencies.snapshot().fresh) {
-      this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
-      void this.refresh();
+      this.#refuseStaleLatch();
       return;
     }
     const generation = ++this.#generation;
@@ -231,6 +231,10 @@ export class ManagedTxController {
       }
       this.#pttAttempted = false;
     }
+    if (!this.dependencies.snapshot().fresh) {
+      this.#refuseStaleLatch();
+      return;
+    }
     let outcome: Outcome;
     let failure: unknown;
     try { outcome = await this.dependencies.submit('transmit_on'); }
@@ -246,6 +250,13 @@ export class ManagedTxController {
       this.dependencies.onLatchRefusal?.(failure);
     }
     this.#publish();
+  }
+
+  #refuseStaleLatch(): void {
+    // A double-tap may have cancelled the gesture's delayed momentary release.
+    void this.pttOff({ automatic: true });
+    this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+    this.#refusalRefresh ??= this.refresh().finally(() => { this.#refusalRefresh = null; });
   }
 
   #completeOnCycle(): void {
