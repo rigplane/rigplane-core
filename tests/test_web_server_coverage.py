@@ -463,6 +463,11 @@ async def test_managed_tx_start_still_registers_reconnect_recovery_pass() -> Non
     post-soft-reconnect state refetch and scope re-enable.
     """
     radio = _ManagedTxStateNotifyRadio()
+
+    async def apply_enable(**kwargs: Any) -> None:
+        radio.get_scope_session_state.return_value = (True, True)
+
+    radio.enable_scope.side_effect = apply_enable
     radio.state_cache = MagicMock()
     radio.disconnect = AsyncMock()
     radio.connected = True
@@ -502,6 +507,7 @@ async def test_managed_tx_start_still_registers_reconnect_recovery_pass() -> Non
         await srv._radio_scope_session.set_output(True)
         radio.enable_scope.reset_mock()
         await radio._fetch_initial_state()
+        radio.get_scope_session_state.return_value = (True, False)
         radio._reconnect_callback()
         await await_until(
             lambda: radio.enable_scope.await_count == 1,
@@ -509,6 +515,8 @@ async def test_managed_tx_start_still_registers_reconnect_recovery_pass() -> Non
             description="scope re-enable queued by reconnect",
         )
 
+        radio.get_scope_session_state.return_value = (True, True)
+        await srv._radio_scope_session.reconcile()
         radio._fetch_initial_state.assert_awaited_once()
         radio.enable_scope.assert_awaited_once()
         assert srv._radio_scope_session.enabled
@@ -3593,6 +3601,12 @@ async def test_on_radio_reconnect_enables_scope_without_waiting_for_broadcast() 
     srv.scope_hub
     await srv._radio_scope_session.set_output(True)
     radio.enable_scope.reset_mock()
+
+    async def apply_enable(**kwargs: Any) -> None:
+        radio.get_scope_session_state.return_value = (True, True)
+
+    radio.enable_scope.side_effect = apply_enable
+    radio.get_scope_session_state.return_value = (True, False)  # came back OFF
     srv._on_radio_reconnect()  # noqa: SLF001
     # The scope re-enable is what must not wait: the Web reacquire queues
     # it directly. MOR-4382: the initial fetch is the radio layer's, and
@@ -3604,6 +3618,8 @@ async def test_on_radio_reconnect_enables_scope_without_waiting_for_broadcast() 
         description="scope re-enable queued by reconnect",
     )
 
+    radio.get_scope_session_state.return_value = (True, True)
+    await srv._radio_scope_session.reconcile()
     radio.enable_scope.assert_awaited_once()
     assert srv._radio_scope_session.enabled
     assert radio.radio_ready is False  # gate was bypassed, not flipped
@@ -3738,6 +3754,7 @@ async def test_scope_health_monitor_unconfirmed_session_does_not_reenable(
     assert queued == []
     # Post-reconnect state: the session needs a re-enable but is not ready,
     # so the monitor must withhold the write until readiness is confirmed.
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(
         connection_epoch=srv.command_state_store.provider_generation
     )
@@ -3753,6 +3770,8 @@ async def test_scope_health_monitor_unconfirmed_session_does_not_reenable(
         # performs exactly the one withheld re-enable write, and the monitor
         # then holds the converged state without a duplicate.
         await session.set_ready(True)
+        radio.get_scope_session_state.return_value = (True, True)
+        await session.reconcile()
         assert radio.enable_scope.await_count == 1
         assert len(queued) == 1
         assert session.enabled
@@ -3861,6 +3880,7 @@ async def _virtual_scope_server(
 
     async def record_enable(**kwargs):
         queued.append(EnableScope())
+        radio.get_scope_session_state.return_value = (True, True)
         if on_enable is not None:
             on_enable()
 
@@ -3915,6 +3935,7 @@ async def test_scope_health_monitor_keyed_tx_queues_nothing(
     # session must pause its radio writes until the key releases. Removing
     # the TX suppression makes the setup and the keyed windows write.
     srv._managed_tx_keyed = True  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(
         connection_epoch=srv.command_state_store.provider_generation
     )
@@ -3967,6 +3988,7 @@ async def test_scope_health_monitor_observed_ptt_on_queues_nothing(
     assert srv._managed_tx_keyed is False  # noqa: SLF001
     # A re-enable is pending (post-reconnect state) while observed PTT is ON:
     # the session must pause its radio writes until the PTT releases.
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(connection_epoch=generation)
     await session.set_ready(True)
     assert not session.enabled
@@ -4015,6 +4037,7 @@ async def test_scope_health_monitor_long_tx_never_gives_up(
     # A re-enable stays pending through a long keyed TX: the session pauses
     # its radio writes for the whole stall and never gives up on the intent.
     srv._managed_tx_keyed = True  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
     await session.invalidate(
         connection_epoch=srv.command_state_store.provider_generation
     )

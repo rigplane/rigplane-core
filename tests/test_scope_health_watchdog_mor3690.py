@@ -155,6 +155,7 @@ async def test_captured_out_of_range_is_present_not_hidden(
         assert "all-zero" not in caplog.text
         assert not srv._radio_scope_session.menu_guard_active()  # noqa: SLF001
         _feed_scope_health(srv, _live_scope_frame())  # noqa: SLF001
+        radio.get_scope_session_state.return_value = (True, False)
         await srv._refetch_and_reenable()  # noqa: SLF001
         assert len(queued) == 1
 
@@ -326,11 +327,12 @@ async def test_stale_menu_verdict_does_not_block_reconnect_enable(
     This is the genuinely-unobserved case: no monitor window ran to
     re-confirm the verdict, so its evidence clock rightly ages out.
     """
-    srv, _radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
+    srv, radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
     virtual_clock.advance(srv._scope_health_interval + 1)
     assert srv._radio_scope_session.health(civ_flowing=True).hidden is True
     srv._publish_scope_hidden(True, now=virtual_clock())  # noqa: SLF001
     virtual_clock.advance(srv._radio_scope_session.hidden_grace_seconds + 1.0)  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
 
     await srv._refetch_and_reenable()  # noqa: SLF001
 
@@ -346,10 +348,13 @@ async def test_link_fault_with_scope_visible_reenables_once(
     """Real link fault with the scope screen on: the reconnect re-enables —
     at most once per viewing session, not on every reconnect cycle."""
     caplog.set_level("INFO", logger="rigplane.web.server")
-    srv, _radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
+    srv, radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
     srv._publish_scope_hidden(False, now=virtual_clock())  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
 
     await srv._refetch_and_reenable()  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, True)
+    await srv._radio_scope_session.reconcile()
     assert len(queued) == 1
     assert srv._radio_scope_session.enabled
 
@@ -371,8 +376,9 @@ async def test_new_connection_epoch_rearms_reconnect_enable(
     so a second real outage (or a radio power cycle) while the viewer stays
     connected still gets its scope output restored.
     """
-    srv, _radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
+    srv, radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
     srv._publish_scope_hidden(False, now=virtual_clock())  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
 
     await srv._refetch_and_reenable()  # noqa: SLF001
     assert len(queued) == 1
@@ -382,6 +388,7 @@ async def test_new_connection_epoch_rearms_reconnect_enable(
     # A genuinely new connection epoch begins (the provider invalidation
     # edge the web seat already subscribes to).
     srv.command_state_store.begin_provider_generation()
+    radio.get_scope_session_state.return_value = (True, False)
     await srv._refetch_and_reenable()  # noqa: SLF001
     assert len(queued) == 2
     await srv._refetch_and_reenable()  # noqa: SLF001 — bounded again in this epoch
@@ -408,8 +415,10 @@ async def test_overlapping_reconnect_refetches_send_one_enable(
         future = asyncio.get_running_loop().create_future()
         held.append(future)
         await future
+        radio.get_scope_session_state.return_value = (True, True)
 
     radio.enable_scope.side_effect = observe_and_hold
+    radio.get_scope_session_state.return_value = (True, False)
 
     first = asyncio.create_task(srv._refetch_and_reenable())  # noqa: SLF001
     second = asyncio.create_task(srv._refetch_and_reenable())  # noqa: SLF001
@@ -509,6 +518,7 @@ async def test_live_frames_clear_hidden_then_reconnect_enables_once(
     assert _scope_hidden_verdict(srv) is False
     assert queued == []
 
+    radio.get_scope_session_state.return_value = (True, False)
     await srv._refetch_and_reenable()  # noqa: SLF001
     assert len(queued) == 1
 
@@ -520,7 +530,8 @@ async def test_new_viewing_session_allows_one_reconnect_enable(
 ) -> None:
     """The once-per-session bound is per viewing session: a fresh viewer
     generation earns one more reconnect re-enable, not unlimited ones."""
-    srv, _radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
+    srv, radio, queued = await _virtual_scope_server(monkeypatch, virtual_clock)
+    radio.get_scope_session_state.return_value = (True, False)
 
     await srv._refetch_and_reenable()  # noqa: SLF001
     await srv._refetch_and_reenable()  # noqa: SLF001
@@ -532,6 +543,7 @@ async def test_new_viewing_session_allows_one_reconnect_enable(
     await srv._radio_scope_session.set_output(True)
     user_enable = len(queued)  # the user-demand enable, if any, is not counted
 
+    radio.get_scope_session_state.return_value = (True, False)
     await srv._refetch_and_reenable()  # noqa: SLF001
     assert len(queued) == user_enable + 1
     await srv._refetch_and_reenable()  # noqa: SLF001
