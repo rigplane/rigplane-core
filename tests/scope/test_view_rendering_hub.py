@@ -5,6 +5,8 @@ from dataclasses import replace
 import aiohttp
 import pytest
 
+from rigplane.backends.ic7300.serial import Ic7300SerialRadio
+from rigplane.core.types import AudioCodec
 from rigplane.scope.hub import ScopeHub
 from rigplane.scope.models import (
     Coverage,
@@ -84,13 +86,16 @@ async def _receive_frame(ws: aiohttp.ClientWebSocketResponse) -> ScopeWireFrame:
 
 
 async def test_websockets_deliver_rendered_views_and_recover_after_retune():
-    server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
+    server = WebServer(
+        Ic7300SerialRadio(device="/dev/null", audio_codec=AudioCodec.OPUS_1CH),
+        WebConfig(host="127.0.0.1", port=0),
+    )
     source = FakeViewRenderingSource()
     server.scope_hub.register("iq_fft", source)
     request = replace(
         REQUEST, source_id="iq_fft", view=View(200, 300), features=("ext",)
     )
-    await server.start()
+    server._server = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
     try:
         assert server._server is not None
         port = server._server.sockets[0].getsockname()[1]
