@@ -534,6 +534,30 @@ def test_release_read_failure_allows_another_key_after_wire_off(
     assert supervisor.request_on(owner).outcome is TxOutcome.ACCEPTED
 
 
+def test_on_after_off_dispatch_keeps_release_owed_when_read_fails(
+    supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
+) -> None:
+    lease, on = acquire(supervisor, clock, owner)
+    supervisor.request_off(owner, lease)
+    off = supervisor.settle_attempt(on.id, 1, succeeded=False).effects[0]
+    assert off.kind is ProviderAttemptKind.WRITE_OFF
+    clock.advance(0.01)
+    observe(supervisor, clock, RadioTx.ON, sequence=2)
+    read = supervisor.settle_attempt(off.id, 1, succeeded=True).effects[0]
+    assert read.kind is ProviderAttemptKind.READ_PTT
+
+    failed = supervisor.settle_attempt(read.id, 1, succeeded=False)
+    assert failed.snapshot.lease_id == lease
+    assert failed.snapshot.owner == owner
+    assert failed.snapshot.radio_tx is RadioTx.ON
+    assert failed.snapshot.release_reason is not None
+    assert supervisor.tick().effects == ()
+    clock.advance(0.25)
+    retry = supervisor.tick().effects[0]
+    assert retry.kind is ProviderAttemptKind.WRITE_OFF
+    assert supervisor.snapshot.release_attempt_count == 2
+
+
 def test_acquisition_read_failure_does_not_force_off(
     supervisor: TxSafetySupervisor, clock: Clock, owner: TxOwner
 ) -> None:

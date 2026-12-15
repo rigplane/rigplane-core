@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from importlib import import_module
 from unittest.mock import AsyncMock
@@ -16,7 +17,12 @@ from rigplane.core.civ import CivRequestKey
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.commander import IcomCommander, Priority
-from rigplane.core.exceptions import ConnectionError, StaleBeforeWireError, TimeoutError
+from rigplane.core.exceptions import (
+    CommandError,
+    ConnectionError,
+    StaleBeforeWireError,
+    TimeoutError,
+)
 from rigplane.core.tx_observation import TX_READ_DEADLINE_SECONDS, TxStateReading
 from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_effect_lane import (
@@ -77,6 +83,45 @@ def _token() -> EffectToken:
 
 def test_icom_radio_satisfies_managed_tx_actuator_protocol() -> None:
     assert isinstance(_profile_bound_radio(), ManagedTxActuator)
+
+
+@pytest.mark.asyncio
+async def test_manual_cw_stop_ng_is_an_idempotent_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    radio = IcomRadio("", model="IC-7300")
+    radio._check_connected = lambda: None
+    radio._send_civ_raw = AsyncMock(
+        return_value=parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFA)
+        )
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="rigplane.runtime.radio"):
+        await radio.stop_cw_text()
+
+    radio._send_civ_raw.assert_awaited_once_with(
+        bytes.fromhex("fe fe 94 e0 17 ff fd"), priority=Priority.IMMEDIATE
+    )
+    assert any(
+        record.levelno == logging.DEBUG and "nothing to stop" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cw_send_ng_remains_an_error() -> None:
+    radio = IcomRadio("", model="IC-7300")
+    radio._check_connected = lambda: None
+    radio._send_civ_expect = AsyncMock(
+        return_value=parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFA)
+        )
+    )
+
+    with pytest.raises(CommandError, match="Radio rejected CW text"):
+        await radio.send_cw_text("CQ")
 
 
 @pytest.mark.asyncio

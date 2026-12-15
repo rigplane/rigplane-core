@@ -437,9 +437,12 @@ class TestCW:
     async def test_stop_cw_nak(
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
+        # MOR-5656: NG to the stop frame means nothing to stop -- success.
         mock_transport.queue_response(_nak_response())
-        with pytest.raises(CommandError, match="Radio rejected CW stop"):
-            await radio.stop_cw_text()
+        await radio.stop_cw_text()
+        sent = mock_transport.sent_packets[-1]
+        frame = parse_civ_frame(sent[sent.index(b"\xfe\xfe") :])
+        assert (frame.command, frame.data) == (0x17, b"\xff")
 
     @pytest.mark.asyncio
     async def test_cw_disconnected(self) -> None:

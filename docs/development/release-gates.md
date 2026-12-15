@@ -39,7 +39,7 @@ Every pull request to `main`, before it merges. `AGENTS.md`, section "Delivery b
 | `consumer-contracts-gate.yml` | `pull_request` to `main`, path-filtered | `[self-hosted, linux, light]` | `scripts/run_consumer_contracts.py`: checks the expectations in `contracts/consumer-expectations/` against the producer surface | Informational |
 | `state-types-gate.yml` | `pull_request` to `main`, path-filtered | `[self-hosted, linux, light]` | `scripts/gen_state_types.py --check`: fails when the generated block of `frontend/src/lib/types/state.ts` is stale | Informational |
 | `rebrand-gate.yml` | `pull_request` to `main` (no path filter) and `merge_group` | `[self-hosted, linux, light]` | `.github/scripts/check-rebrand-allowlist.sh` (job `grep-gate`) | Reports on every PR and merge group so it can be a required context; required once the ruleset lists `grep-gate` |
-| `doc-citation-gate.yml` | `pull_request` to `main`, only when `.github/scripts/check-doc-citations.sh` or the workflow file changes | `[self-hosted, linux, light]` | The citation, link and dangling-citation checks of `check-doc-citations.sh` | Informational |
+| `doc-citation-gate.yml` | `pull_request` to `main`, only when `docs/**`, a `*.md` file, `.github/scripts/check-doc-citations.sh` or the workflow file changes | `[self-hosted, linux, light]` | The citation, link and dangling-citation checks of `check-doc-citations.sh` | Informational |
 | `focused.yml` (optional, run by the author) | `workflow_dispatch` | `[self-hosted, linux, build]` | Checks out the commit given as the `revision` input and runs only the pytest, Ruff and Vitest targets passed as JSON arrays | Informational; not a required status |
 
 While a pull request is a draft, the self-hosted jobs `quick-frontend`, `quick-frontend-e2e`, `quick-python`, `quick-python-tests` and `quick` (`quick.yml`) and `visual` (`visual.yml`) are skipped by their `if:` conditions (`github.event.pull_request.draft == false`). They start when the pull request is marked ready for review.
@@ -180,7 +180,31 @@ Both receipts are JSON objects written before the release is published and uploa
 
 ### rc receipts for a version-only final
 
-Release candidates keep the rc version in the version file (e.g. `3.1.0rc1` in `pyproject.toml`). The final is a separate commit that differs from the candidate only in the version: the `version =` line in `pyproject.toml`, the project's own entry in `uv.lock`, and the heading/compare links of `docs/CHANGELOG.md`. The candidate's radio smoke (the RX+TX receipts) is not re-run for such a version-only final, while `publish.yml`'s `validate` job runs its own checks (frontend, Ruff, mypy, import-linter, the pytest matrix) on the final commit unless a successful `full.yml` tag run already exists for the receipts' tested commit (MOR-4544); any other difference means a new rc.
+Release candidates keep the rc version in `pyproject.toml` and the project's entry in
+`uv.lock`. Before cutting the RC tag, check the committed candidate's version files and
+release heading:
+
+```sh
+uv run --no-project python scripts/release/promotion_proof.py check \
+  --candidate HEAD --candidate-only --repo .
+```
+
+The final is a separate commit. Its only permitted differences are the project version
+assignment in `pyproject.toml`, the project's version assignment in `uv.lock`, and
+candidate-to-final version substitutions in the release heading and compare links of
+`docs/CHANGELOG.md`. The changelog may already use the final heading, or remain unchanged;
+its body and all other lines must remain unchanged. Added, removed, renamed, or mode-changed
+files are forbidden. Before pushing the final tag, prove the committed final against the
+RC tag:
+
+```sh
+uv run --no-project python scripts/release/promotion_proof.py check \
+  --candidate vX.Y.ZrcN --final HEAD --repo .
+```
+
+`scripts/release/promotion_proof.py: prove_promotion` implements this rule. A different
+change requires a new RC. The candidate's RX+TX smoke receipts cover a version-only final;
+`publish.yml` validates the final unless an eligible `full.yml` run is reused (MOR-4544).
 
 So a receipt pair produced against the candidate (`core_version` `X.Y.ZrcN`, `git_sha` the candidate commit, tag `vX.Y.ZrcN` on it) also validates for the final tag `vX.Y.Z` — the receipts keep naming what was really tested, and the checker (`uv run --no-project python scripts/release/check_radio_smoke.py check --tag vX.Y.Z --git-sha FINAL --rx … --tx … --repo …`) proves the version-only diff in the checked-out repo. `publish.yml`'s `validate` job checks out full history with tags (`fetch-depth: 0`) and passes `--repo "$GITHUB_WORKSPACE"` for exactly this. A receipt pair naming the final tag version and commit validates exactly as before, without touching the repo. A mix of one final-matching and one candidate receipt fails.
 
@@ -188,9 +212,9 @@ The candidate path requires all of the following; each failure prints one `rc:`-
 
 0. rx and tx name the same candidate (`core_version` and `git_sha` equal; the version is `X.Y.ZrcN` with the same `X.Y.Z` as the tag, `N >= 1`, and the sha is 40 hex) — a mix of one final-matching and one candidate receipt fails;
 1. tag `vX.Y.ZrcN` resolves through `refs/tags/` to the receipt `git_sha` (a same-named branch is not a tag), and the candidate commit is an ancestor of the final commit;
-2. `git diff-tree -r --raw --no-renames --no-abbrev -z` candidate-to-final lists only identical-mode (`100644`) modifications of exactly `pyproject.toml`, `uv.lock` and `docs/CHANGELOG.md` — any other path, status, mode change, symlink, or rename fails and prints path and status;
-3. both revisions of `pyproject.toml` and `uv.lock` parse with `tomllib`: `project.version` must be the candidate version in the candidate revision and the tag version in the final revision, and the project's own `[[package]]` `version` in `uv.lock` likewise (the project name is read from `pyproject.toml`, never hard-coded); after deleting that one version key the two parsed documents must be equal — top-level fields and every other package included. A file the tree diff skips must still carry the claimed version (e.g. an unchanged lock still saying the rc version fails);
-4. `docs/CHANGELOG.md` at the final commit carries a line starting with `## [X.Y.Z]` and no line starting with `## [X.Y.ZrcN]`, while the candidate revision carries the latter. Nothing else about the changelog is checked: changelog body integrity is not checked.
+2. `promotion_proof.py: prove_promotion` checks that the tree has only permitted
+   version-line changes, and that both TOML files contain the claimed candidate and
+   final versions. It rejects changes to changelog body lines and unrelated files.
 
 A candidate of a different `X.Y.Z`, a malformed sha, a missing repo/commit/tag, or any git error fails closed. Verdict, timestamps and the per-kind rules are unchanged in both modes.
 

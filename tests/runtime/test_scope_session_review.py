@@ -9,7 +9,7 @@ import aiohttp
 import pytest
 
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
-from rigplane.core.exceptions import CommandError, TimeoutError
+from rigplane.core.exceptions import CommandError, CommandRejectedError, TimeoutError
 from rigplane.core.types import ScopeFixedEdge, bcd_encode
 from rigplane.radio import IcomRadio
 from rigplane.profiles import resolve_radio_profile
@@ -35,7 +35,7 @@ pytestmark = [
 
 
 @pytest.fixture
-async def sdk():
+async def sdk(monkeypatch):
     sim = ScopeControlSimulator(scope_stream=True, dual_receiver=True)
     await sim.start()
     radio = IcomRadio(
@@ -45,12 +45,42 @@ async def sdk():
         password="testpass",
         model="IC-7610",
     )
+    _capture_scope_naks(radio, sim, monkeypatch)
     await radio.connect()
     try:
         yield radio, sim
     finally:
         await radio.disconnect()
         await sim.stop()
+
+
+def _capture_scope_naks(radio, sim, monkeypatch):
+    sim.capture_civ_frames = True
+    send = radio._send_civ_raw
+
+    def dump(frame):
+        print(
+            f"scope NAK: request={frame.hex(' ')} "
+            f"initial_state_fetched={radio._initial_state_fetched} "
+            f"stream_open={sim._scope_owner_open} "
+            f"owner={sim._civ_owner_addr}/{sim._civ_owner_id:#x} "
+            f"client_id={radio._civ_transport.my_id:#x} "
+            f"refusal_hook={sim.refused_civ_commands} "
+            f"scope_state={(sim._scope_10, sim._scope_11, sim._scope_12, sim._scope_13)} "
+            f"last_civ_frames={[raw.hex(' ') for raw in sim.civ_frames_received[-20:]]}"
+        )
+
+    async def send_with_diagnostics(civ_frame, **kwargs):
+        try:
+            response = await send(civ_frame, **kwargs)
+        except CommandRejectedError:
+            dump(civ_frame)
+            raise
+        if response is not None and response.command == 0xFA:
+            dump(civ_frame)
+        return response
+
+    monkeypatch.setattr(radio, "_send_civ_raw", send_with_diagnostics)
 
 
 _WS_TERMINAL_TYPES = frozenset(
@@ -479,6 +509,22 @@ async def test_panel_output_readbacks_allow_sdk_reenable(sdk):
     assert sim._scope_10 == sim._scope_11 == 1
 
 
+async def test_scope_read_nak_reports_request_and_simulator_history(sdk, capsys):
+    radio, sim = sdk
+    sim.refused_civ_commands.add((0x27, 0x10))
+    request = build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x27, sub=0x10)
+    with pytest.raises(CommandRejectedError) as rejected:
+        await radio.get_scope_session_state()
+    assert f"request={request.hex(' ')}" in str(rejected.value)
+    diagnostic = capsys.readouterr().out
+    assert f"request={request.hex(' ')}" in diagnostic
+    assert "initial_state_fetched=True" in diagnostic
+    assert "stream_open=True" in diagnostic
+    assert "refusal_hook={(39, 16)}" in diagnostic
+    assert "last_civ_frames=" in diagnostic
+    assert request.hex(" ") in diagnostic.split("last_civ_frames=", 1)[1]
+
+
 async def test_successive_fixed_sessions_capture_fresh_panel_slot(sdk):
     from rigplane.core.types import ScopeFixedEdge
     from rigplane.scope.models import View
@@ -558,7 +604,7 @@ class _ScopeWindowSimulator(ScopeWindowSimulator):
 
 
 @pytest.fixture
-async def windowed_sdk(request):
+async def windowed_sdk(request, monkeypatch):
     model = getattr(request, "param", "IC-7610")
     profile = resolve_radio_profile(model=model)
     sim = _ScopeWindowSimulator(
@@ -578,6 +624,7 @@ async def windowed_sdk(request):
         password="testpass",
         model=model,
     )
+    _capture_scope_naks(radio, sim, monkeypatch)
     await radio.connect()
     session = radio.scope_session()
     take_frame = session.on_frame
@@ -700,6 +747,7 @@ async def test_capture_read_failure_degrades_through_scope_ws(
         password="testpass",
         model=model,
     )
+    _capture_scope_naks(radio, sim, monkeypatch)
     await radio.connect()
     dispatch = sim._dispatch_civ
     failed_reads = 0
