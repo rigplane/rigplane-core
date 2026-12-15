@@ -12,7 +12,7 @@ import {
   emitLocalNotification, getControlSession, onCommandDelivery, onControlSessionTransition, onMessage, sendCommand,
   type CommandDeliveryEvent, type ControlSessionTransition,
 } from '$lib/transport/ws-client';
-import type { ManagedTxDependencies, PttOperation } from './managed-controller';
+import { LocalTxRefusal, type ManagedTxDependencies, type PttOperation } from './managed-controller';
 import { projectManagedTx } from './managed-state';
 
 type Unsubscribe = () => void;
@@ -159,7 +159,7 @@ export function createManagedBrowserDependencies() {
     onLatchRefusal: (error) => {
       error ??= latchRefusal;
       latchRefusal = undefined;
-      const code = error instanceof ManagedTransmitError ? error.code
+      const code = error instanceof ManagedTransmitError || error instanceof LocalTxRefusal ? error.code
         : error === undefined ? 'tx_request_rejected' : 'tx_request_failed';
       console.warn(`[tx] Latch start refused: ${code}`);
       const toastCode = managedTxRefusalToastCode(code);

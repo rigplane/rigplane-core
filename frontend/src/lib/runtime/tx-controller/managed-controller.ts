@@ -5,6 +5,10 @@ export type ManagedOperation = 'transmit_on' | 'force_off';
 export type PttOperation = 'ptt_on' | 'ptt_off';
 type Outcome = 'accepted' | 'rejected';
 
+export class LocalTxRefusal extends Error {
+  constructor(readonly code: 'authority_unavailable') { super(code); }
+}
+
 export interface ManagedTxDependencies {
   snapshot(): ManagedTxState;
   refresh(): Promise<void>;
@@ -111,7 +115,11 @@ export class ManagedTxController {
   }
 
   transmitOn(): void {
-    if (!this.dependencies.snapshot().fresh) return;
+    if (!this.dependencies.snapshot().fresh) {
+      this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+      void this.refresh();
+      return;
+    }
     const generation = ++this.#generation;
     this.#flow = 'transmit';
     this.#onCycle = { pending: true };

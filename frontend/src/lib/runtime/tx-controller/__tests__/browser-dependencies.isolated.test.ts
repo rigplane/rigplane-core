@@ -38,6 +38,7 @@ vi.mock('$lib/transport/ws-client', () => ({
   getControlSession: () => ({ state: h.sessionState, epoch: 4 }),
 }));
 import { createManagedBrowserDependencies } from '../browser-dependencies';
+import { ManagedTxController } from '../managed-controller';
 import { ManagedTransmitClient, ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 const emit = (event: CommandDeliveryEvent) => [...h.deliveries].forEach((fn) => fn(event));
 const emitMessage = (message: { type?: string; name?: string; data?: unknown }) => {
@@ -52,6 +53,45 @@ beforeEach(() => {
   h.refresh.mockClear();
 });
 describe('managed browser TX dependencies', () => {
+  it('reports a stale press and refreshes once without sending or replaying the key', async () => {
+    let finishRefresh!: () => void;
+    const refreshed = new Promise<void>((resolve) => { finishRefresh = resolve; });
+    h.refresh.mockImplementationOnce(() => refreshed);
+    const browser = createManagedBrowserDependencies();
+    const snapshot = vi.spyOn(browser.dependencies, 'snapshot');
+    const controller = new ManagedTxController(browser.dependencies);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      controller.transmitOn();
+
+      expect(h.notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'txAuthorityUnavailable');
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[tx] Latch start refused: authority_unavailable');
+      expect(h.refresh).toHaveBeenCalledExactlyOnceWith();
+      expect(h.start).not.toHaveBeenCalled();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(h.submit).not.toHaveBeenCalled();
+
+      snapshot.mockReturnValue({ ...controller.snapshot(), fresh: true });
+      finishRefresh();
+      await refreshed;
+      await Promise.resolve();
+
+      expect(controller.snapshot().fresh).toBe(true);
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      expect(h.start).not.toHaveBeenCalled();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(h.submit).not.toHaveBeenCalled();
+
+      controller.transmitOn();
+      await vi.waitFor(() => {
+        expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on');
+      });
+    } finally {
+      finishRefresh(); controller.dispose(); browser.dispose();
+      snapshot.mockRestore(); warn.mockRestore();
+    }
+  });
+
   it.each([
     [403, 'controller_tx_unsupported', 'controller_refused', 'controller_tx_unsupported', 'txPressToTalkRequired'],
     [403, 'read_only', 'read_only', 'read_only', 'txReadOnly'],
