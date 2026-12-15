@@ -163,6 +163,7 @@ from .api_contract import (  # noqa: TID251
     ConnectionSessionRecord,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
+    UnappliedWritesCapability,
 )
 from .handlers.scope_summary import (  # noqa: TID251
     ScopeSummaryQuery,
@@ -5213,7 +5214,10 @@ class WebServer:
                 )
             )
             if unapplied_writes:
-                payload["unappliedWrites"] = dict(unapplied_writes)
+                write_capability: UnappliedWritesCapability = {
+                    "unappliedWrites": dict(unapplied_writes)
+                }
+                payload.update(write_capability)
             freq_ranges = [
                 {
                     "start": r.start,

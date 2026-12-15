@@ -1,15 +1,21 @@
 """Per-transport write facts travel from profiles to the capability document."""
 
 from pathlib import Path
+from typing import cast
 
 import pytest
-from test_mor4437_transport_capabilities import _MINIMAL_TOML
-from test_web_capability_guards import _FakeWriter, _make_radio, _parse_json_body
+from test_mor4437_transport_capabilities import (
+    _MINIMAL_TOML,
+    TestCapabilitiesEndpointTransportGate as _CapabilitiesEndpoint,
+)
 
+from rigplane.backends.ic705.serial import XieguSerialRadio
+from rigplane.backends.ic7300.serial import Ic7300SerialRadio
 from rigplane.core.radio_transport import RadioTransport
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import RigLoadError, load_rig
-from rigplane.web.server import WebServer
+from rigplane.radio import IcomRadio
+from rigplane.web.api_contract import UnappliedWritesCapability
 
 
 def _load(tmp_path: Path, extra: str):
@@ -57,38 +63,41 @@ def test_invalid_entries_rejected(tmp_path: Path, extra: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("backend_id", "expected"),
-    [
-        (
-            "rigplane",
-            {
-                "set_nr_level",
-                "set_nb_level",
-                "set_key_speed",
-                "set_cw_pitch",
-                "set_agc",
-                "set_scope_mode",
-            },
-        ),
-        ("icom_serial", {"set_cw_pitch"}),
-        ("rigctld", set()),
-        ("unknown", set()),
-    ],
-)
-async def test_g7250_capabilities_project_active_transport(
-    backend_id, expected
-) -> None:
-    radio = _make_radio("G7250")
-    radio.backend_id = backend_id
-    server = WebServer(radio)
-    writer = _FakeWriter()
-    await server._serve_capabilities(writer)  # noqa: SLF001
-    payload = _parse_json_body(writer)
-    entries = payload.get("unappliedWrites", {})
-    assert set(entries) == expected
-    assert all(
-        isinstance(reason, str) and reason.strip() for reason in entries.values()
+async def test_g7250_capabilities_project_active_transport() -> None:
+    served = _CapabilitiesEndpoint._served_capabilities
+    lan = await served(IcomRadio(host="192.0.2.1", model="G7250"))
+    serial = await served(XieguSerialRadio(device="/dev/null", model="G7250"))
+    unaffected = await served(Ic7300SerialRadio(device="/dev/null", model="IC-7300"))
+
+    acknowledged = "The radio acknowledges this write but does not apply it over LAN."
+    expected_lan: UnappliedWritesCapability = {
+        "unappliedWrites": {
+            "set_nr_level": acknowledged,
+            "set_nb_level": acknowledged,
+            "set_key_speed": acknowledged,
+            "set_cw_pitch": acknowledged,
+            "set_agc": "The radio does not apply AGC writes over LAN; readback is always raw 2.",
+            "set_scope_mode": acknowledged,
+        }
+    }
+    expected_serial: UnappliedWritesCapability = {
+        "unappliedWrites": {
+            "set_cw_pitch": "The radio does not apply CW pitch writes over USB."
+        }
+    }
+    assert (
+        cast(UnappliedWritesCapability, lan)["unappliedWrites"]
+        == expected_lan["unappliedWrites"]
     )
-    if not expected:
-        assert "unappliedWrites" not in payload
+    assert (
+        cast(UnappliedWritesCapability, serial)["unappliedWrites"]
+        == expected_serial["unappliedWrites"]
+    )
+    assert "unappliedWrites" not in cast(UnappliedWritesCapability, unaffected)
+    for payload in (lan, serial):
+        assert {"nr", "nb", "agc", "cw", "meters"} <= set(payload["capabilities"])
+        assert {"nr_level", "nb_level", "key_speed", "cw_pitch"} <= set(
+            payload["controls"]
+        )
+    assert lan["scope"] is True
+    assert serial["scope"] is False  # The separate serial scope gap still applies.

@@ -14,6 +14,16 @@ WEB_API_CONTRACT_VERSION: Final[int] = 1
 AudioRetryRefusalReason = Literal["unsupported", "not_applicable"]
 
 
+class UnappliedWritesCapability(TypedDict, total=False):
+    """Optional transport-specific write failures in the capabilities body.
+
+    Keys are command names and values explain why their writes do not apply.
+    Omission does not establish that other writes work.
+    """
+
+    unappliedWrites: dict[str, str]
+
+
 class AudioRetryResult(TypedDict):
     """Result of the structured ``audio_retry`` command."""
 
