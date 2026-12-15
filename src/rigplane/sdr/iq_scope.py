@@ -35,15 +35,21 @@ import math
 import threading
 import time
 from collections import deque
-from typing import Any, Callable
+from dataclasses import dataclass
+from typing import Any, Callable, Literal, ParamSpec
 
 from rigplane.scope import ScopeFrame
-from rigplane.scope.levels import AdaptiveLevelMapper, MappedScopeLevels
+from rigplane.scope.levels import (
+    DEFAULT_PIXEL_MAX,
+    AdaptiveLevelMapper,
+    MappedScopeLevels,
+)
+from rigplane.scope.models import RenderRequest, View
 from rigplane.scope.stats import EnginePlan, EngineStats
 
 from .types import IqBlock
 
-__all__ = ["IqFftScope"]
+__all__ = ["EngineLine", "IqFftScope", "RenderPlan"]
 
 _log = logging.getLogger(__name__)
 
@@ -53,6 +59,17 @@ _SCOPE_MODE_CENTER = 0
 # source produces ~586 blocks/s while a 20 fps worker consumes one per
 # tick, so 64 slots hold far more than one fps interval of backlog.
 _QUEUE_LIMIT = 64
+_RENDER_QUEUE_LIMIT = 512
+
+# Starting values pending the S0 Pi-class tick-duration measurement.
+_DIRECT_MAX = 32_768
+_MAX_WINDOW_S = 0.5
+_CANONICAL_BIN_HZ = 125
+_RENDER_FPS = 30
+_ZOOM_ALIAS_FREE = 0.8
+_DC_BLANK_HZ = 1200
+_OVERLOAD_S = 1.0
+_RECOVERY_S = 10.0
 
 # FFT bins blanked around DC (±2) to hide the RTL-SDR LO spike before
 # the max-hold resample can spread it into neighbouring pixels.
@@ -83,6 +100,35 @@ def _blackman_harris(size: int) -> Any:
         + 0.14128 * np.cos(2.0 * t)
         - 0.01168 * np.cos(3.0 * t)
     )
+
+
+@dataclass(frozen=True)
+class RenderPlan:
+    """A subscription key and its source-resolved absolute view."""
+
+    key: RenderRequest
+    view: View
+    width: int
+
+    def __post_init__(self) -> None:
+        if type(self.width) is not int or self.width != self.key.width:
+            raise ValueError("render width must match the request")
+
+
+@dataclass(frozen=True)
+class EngineLine:
+    """DSP output. Frozen and out-of-range lines carry no levels."""
+
+    view: View
+    levels: MappedScopeLevels | None
+    native_width: int
+    out_of_range: bool = False
+    degraded: Literal["cpu"] | None = None
+    level_max: int = DEFAULT_PIXEL_MAX
+
+
+def _next_pow2(value: float) -> int:
+    return 1 << (max(1, math.ceil(value)) - 1).bit_length()
 
 
 # Zoom FFT (MOR-3200): engage only for spans below 1/8 of the sample
@@ -156,7 +202,7 @@ def _translate(np: Any, taps: Any, rad_per_tap: float) -> Any:
     return (taps * phasor).astype(np.complex64)
 
 
-def _zoom_decimation(rate_hz: int, span_hz: int) -> int:
+def _zoom_decimation(rate_hz: int, span_hz: float) -> int:
     """Largest tabulated decimation keeping the rate >= span * oversample."""
     d_max = rate_hz / (_ZOOM_OVERSAMPLE * span_hz)
     for d in reversed(_ZOOM_DECIMATIONS):
@@ -165,7 +211,7 @@ def _zoom_decimation(rate_hz: int, span_hz: int) -> int:
     return 2
 
 
-def _split_stages(decimation: int, rate_hz: int, span_hz: int) -> tuple[int, int]:
+def _split_stages(decimation: int, rate_hz: int, pass_hz: float) -> tuple[int, int]:
     """Split ``decimation`` into two stage factors minimising modelled cost.
 
     Cost is output-count * taps per input sample. The single-stage
@@ -180,14 +226,14 @@ def _split_stages(decimation: int, rate_hz: int, span_hz: int) -> tuple[int, int
     if decimation == 2:
         return 1, 2
     rate_d = rate_hz / decimation
-    n_single = _kaiser_tap_count(rate_hz, 0.55 * span_hz, 0.49 * rate_d)
+    n_single = _kaiser_tap_count(rate_hz, pass_hz, 0.49 * rate_d)
     best = (1, decimation)
     best_cost = n_single / decimation
     for d1 in range(2, decimation // 2 + 1):
         if decimation % d1:
             continue
-        n1 = _kaiser_tap_count(rate_hz, 0.55 * span_hz, 0.49 * rate_hz / d1)
-        n2 = _kaiser_tap_count(rate_hz / d1, 0.55 * span_hz, 0.49 * rate_d)
+        n1 = _kaiser_tap_count(rate_hz, pass_hz, 0.49 * rate_hz / d1)
+        n2 = _kaiser_tap_count(rate_hz / d1, pass_hz, 0.49 * rate_d)
         cost = n1 / d1 + n2 / decimation
         if cost < best_cost:
             best, best_cost = (d1, decimation // d1), cost
@@ -286,23 +332,30 @@ class _ZoomChain:
         np: Any,
         center_hz: int,
         rate_hz: int,
-        span_hz: int,
-        view_hz: int,
+        span_hz: float,
+        view_hz: float,
+        *,
+        decimation: int | None = None,
     ) -> None:
         self._np = np
         self.center_hz = center_hz
         self.rate_hz = rate_hz
         self.span_hz = span_hz
         self.view_hz = view_hz
-        self.decimation = _zoom_decimation(rate_hz, span_hz)
-        d1, d2 = _split_stages(self.decimation, rate_hz, span_hz)
+        self.decimation = decimation or _zoom_decimation(rate_hz, span_hz)
         self.decimated_rate_hz = rate_hz / self.decimation
+        pass_hz = (
+            self.decimated_rate_hz * _ZOOM_ALIAS_FREE / 2
+            if decimation is not None
+            else 0.55 * span_hz
+        )
+        d1, d2 = _split_stages(self.decimation, rate_hz, pass_hz)
         offset_hz = float(view_hz - center_hz)
 
         # Stage 1 (skipped for D == 2): passband = the view span (all
         # stage 2 keeps), stopband = this stage's own output Nyquist.
         if d1 > 1:
-            taps = _kaiser_lowpass(np, rate_hz, 0.55 * span_hz, 0.49 * rate_hz / d1)
+            taps = _kaiser_lowpass(np, rate_hz, pass_hz, 0.49 * rate_hz / d1)
             self._stage1: _DecimStage | None = _DecimStage(
                 np, _translate(np, taps, 2.0 * math.pi * offset_hz / rate_hz), d1
             )
@@ -314,7 +367,7 @@ class _ZoomChain:
         taps2 = _kaiser_lowpass(
             np,
             rate_hz / d1,
-            0.55 * span_hz,
+            pass_hz,
             0.49 * self.decimated_rate_hz,
         )
         self._stage2 = _DecimStage(
@@ -361,6 +414,19 @@ class _ZoomChain:
         self._stage2.reset()
 
 
+@dataclass
+class _RenderState:
+    mapper: AdaptiveLevelMapper
+    chain: _ZoomChain | None = None
+    center_hz: float = 0.0
+    tail: Any = None
+    settle: int = 0
+    fft_size: int = 0
+
+
+_CallbackArgs = ParamSpec("_CallbackArgs")
+
+
 class IqFftScope:
     """FFT scope turning IQ blocks into :class:`ScopeFrame` at ``fps``.
 
@@ -386,7 +452,8 @@ class IqFftScope:
 
     Args:
         fft_size: FFT window size in samples (power of 2 recommended).
-        fps: Worker ticks per second; one frame at most per tick.
+        fps: Worker ticks per second for legacy-only delivery. Typed delivery
+            enables the 30 Hz render worker.
         avg_count: Exponential-averaging length in frames; the blend
             weight of a new frame is ``1 / avg_count``.
         pixel_width: Output pixel count per frame (ScopeFrame
@@ -431,6 +498,25 @@ class IqFftScope:
         self._tx_active = False
 
         self._callback: Callable[[ScopeFrame], None] | None = None
+        self._canonical_callback: Callable[[EngineLine], None] | None = None
+        self._canonical_coverage: Callable[[int, int], View | None] | None = None
+        self._render_callback: Callable[[RenderPlan, EngineLine], None] | None = None
+        self._plans: tuple[RenderPlan, ...] = ()
+        self._render_states: dict[RenderRequest, _RenderState] = {}
+        self._canonical_mapper = AdaptiveLevelMapper()
+        self._canonical_fft_size = 0
+        self._last_canonical: EngineLine | None = None
+        self._raw_history: deque[Any] = deque()
+        self._raw_samples = 0
+        self._render_last_drops = 0
+        self._queue_capacity = _QUEUE_LIMIT
+        self._render_plans: tuple[EnginePlan, ...] = ()
+        self._windows: dict[int, Any] = {self._fft_size: self._window}
+        self._fft_limit: int | None = None
+        self._wide_limited = False
+        self._slow = False
+        self._overrun_since: float | None = None
+        self._headroom_since: float | None = None
         self._queue: deque[IqBlock] = deque()
         self._dropped_blocks = 0
         self._tick_durations: deque[float] = deque(maxlen=2048)
@@ -473,14 +559,14 @@ class IqFftScope:
     def feed(self, block: IqBlock) -> None:
         """Enqueue one IQ block; never processes on the caller's thread.
 
-        The queue is bounded at 64 blocks; the oldest block is dropped
+        The queue is bounded; the oldest block is dropped
         and counted in :attr:`dropped_blocks` when it overflows.
         Feeding a closed sink is ignored.
         """
         with self._queue_lock:
-            if self._closed:
+            if self._closed or self._tx_active:
                 return
-            if len(self._queue) >= _QUEUE_LIMIT:
+            if len(self._queue) >= self._queue_capacity:
                 self._queue.popleft()
                 self._dropped_blocks += 1
             self._queue.append(block)
@@ -493,12 +579,18 @@ class IqFftScope:
         return self._dropped_blocks
 
     def stats(self) -> EngineStats:
-        with self._lock, self._queue_lock:
+        with self._lock:
+            with self._queue_lock:
+                fill, capacity, dropped = (
+                    len(self._queue),
+                    self._queue_capacity,
+                    self._dropped_blocks,
+                )
             durations = sorted(self._tick_durations)
             return EngineStats(
-                ring_fill=len(self._queue),
-                ring_capacity=_QUEUE_LIMIT,
-                dropped_blocks=self._dropped_blocks,
+                ring_fill=fill,
+                ring_capacity=capacity,
+                dropped_blocks=dropped,
                 tick_p50_s=durations[(len(durations) - 1) // 2] if durations else None,
                 tick_p95_s=durations[int((len(durations) - 1) * 0.95)]
                 if durations
@@ -506,14 +598,75 @@ class IqFftScope:
                 tick_max_s=durations[-1] if durations else None,
                 late_ticks=self._late_ticks,
                 frames_rendered=self._frames_rendered,
-                active_plans=(
-                    EnginePlan(
-                        "zoom" if self._zoom is not None else "direct", self._fft_size
-                    ),
-                )
-                if self._input_geometry is not None
-                else (),
+                active_plans=self._render_plans,
+                degraded=self.degraded,
             )
+
+    @property
+    def degraded(self) -> Literal["cpu"] | None:
+        """Current CPU degradation, readable without waiting on the DSP lock."""
+        return "cpu" if self._fft_limit is not None or self._wide_limited else None
+
+    def set_plans(self, plans: tuple[RenderPlan, ...]) -> None:
+        """Replace the complete plan set between ticks."""
+        if len({plan.key for plan in plans}) != len(plans):
+            raise ValueError("render plan keys must be unique")
+        with self._lock:
+            self._plans = plans
+            self._wide_limited = False
+            self._render_states = {
+                plan.key: self._render_states[plan.key]
+                for plan in plans
+                if plan.key in self._render_states
+            }
+
+    def on_render(
+        self, callback: Callable[[RenderPlan, EngineLine], None] | None
+    ) -> None:
+        with self._lock:
+            self._render_callback = callback
+            if callback is None:
+                self._wide_limited = False
+            self._set_render_queue_capacity()
+        if callback is not None:
+            self._ensure_worker()
+
+    def on_canonical(
+        self,
+        callback: Callable[[EngineLine], None] | None,
+        *,
+        coverage_for: Callable[[int, int], View | None] | None = None,
+    ) -> None:
+        """Set native-line delivery and optional source-owned RF coverage.
+
+        Coverage receives the centre and sample rate of the very block being
+        rendered. Returning None suppresses delivery for that capture.
+        """
+        with self._lock:
+            self._canonical_callback = callback
+            self._canonical_coverage = coverage_for
+            self._last_canonical = None
+            self._canonical_mapper.reset()
+            self._set_render_queue_capacity()
+        if callback is not None:
+            self._ensure_worker()
+
+    @property
+    def _render_enabled(self) -> bool:
+        return self._canonical_callback is not None or self._render_callback is not None
+
+    def _set_render_queue_capacity(self) -> None:
+        capacity = _RENDER_QUEUE_LIMIT if self._render_enabled else _QUEUE_LIMIT
+        with self._queue_lock:
+            self._queue_capacity = capacity
+            while len(self._queue) > capacity:
+                self._queue.popleft()
+                self._dropped_blocks += 1
+        if not self._render_enabled:
+            self._reset_renders()
+            self._fft_limit = None
+            self._slow = False
+            self._overrun_since = self._headroom_since = None
 
     # -- IqScopeSink: controller thread ---------------------------------------
 
@@ -542,9 +695,16 @@ class IqFftScope:
         Incoming blocks are discarded.
         """
         with self._lock:
-            if active != self._tx_active:
-                _log.info("IqFftScope: tx_active=%s", active)
-            self._tx_active = bool(active)
+            if active == self._tx_active:
+                return
+            _log.info("IqFftScope: tx_active=%s", active)
+            with self._queue_lock:
+                self._tx_active = bool(active)
+                self._queue.clear()
+            self._zoom_resume_reset = True
+            self._reset_renders()
+            self._render_plans = ()
+            self._overrun_since = self._headroom_since = None
 
     def on_frame(self, callback: Callable[[ScopeFrame], None] | None) -> None:
         """Set (or clear with ``None``) the single frame callback."""
@@ -564,15 +724,16 @@ class IqFftScope:
             self._zoom = None
             self._zoom_buf = []
             self._zoom_len = 0
+            self._reset_renders()
             thread = self._thread
         self._stop_event.set()
-        if thread is not None:
+        if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_CLOSE_JOIN_TIMEOUT_S)
 
     # -- stepping --------------------------------------------------------------
 
     def process_pending(self) -> None:
-        """Drain the queue and emit at most one frame (one worker tick).
+        """Drain the queue and step the registered outputs once.
 
         The worker thread calls this at ``fps``; with
         ``start_worker=False`` it is the synchronous stepping entry
@@ -600,52 +761,58 @@ class IqFftScope:
             thread.start()
 
     def _worker_loop(self) -> None:
-        interval = 1.0 / self._fps
-        while not self._stop_event.wait(interval):
+        delay = self._tick_interval
+        while not self._stop_event.wait(delay):
             with self._lock:
                 if self._closed:
                     break
                 try:
-                    self._drain_and_process()
+                    elapsed = self._drain_and_process()
                 except Exception:
                     _log.exception("IqFftScope: frame processing error")
+                    elapsed = 0.0
+                delay = self._tick_interval
+                if self._render_enabled:
+                    delay = max(0.0, delay - elapsed)
 
-    def _drain_and_process(self) -> None:
+    @property
+    def _tick_interval(self) -> float:
+        if self._render_enabled:
+            return (2 if self._slow else 1) / _RENDER_FPS
+        return 1 / self._fps
+
+    def _drain_and_process(self) -> float:
         started = time.monotonic()
+        interval = self._tick_interval
+        tiers: tuple[EnginePlan, ...] = ()
         try:
-            self._process_tick()
+            tiers = self._process_tick()
         finally:
-            elapsed = time.monotonic() - started
+            now = time.monotonic()
+            elapsed = now - started
             self._tick_durations.append(elapsed)
-            if elapsed > 1 / self._fps:
+            if elapsed > interval:
                 self._late_ticks += 1
+            if self._render_enabled and not self._tx_active:
+                self._update_cpu_budget(started, now, elapsed, interval, tiers)
+        return elapsed
 
-    def _process_tick(self) -> None:
-        """Process queued blocks and emit at most one frame (one worker tick).
-
-        The zoom path dequeues every queued block per tick and filters
-        the newest samples the next window needs (older ones are
-        skipped phase-continuously — see :meth:`_ZoomChain.skip`); the
-        crop path uses only the newest block, as before. Caller holds
-        the lock.
-        """
+    def _process_tick(self) -> tuple[EnginePlan, ...]:
+        """Process the newest capture epoch. Caller holds the DSP lock."""
         callback = self._callback
         with self._queue_lock:
             blocks = list(self._queue)
             self._queue.clear()
-        if callback is None:
-            return
-        overflow = any(block.overflow for block in blocks)
+            drops = self._dropped_blocks
+        if callback is None and not self._render_enabled:
+            return ()
 
         if self._tx_active:
-            # Blocks are discarded; the zoom stream resumes from a
-            # clean continuity state after TX.
-            self._zoom_resume_reset = True
-            self._emit(callback, self._tx_frame())
-            return
+            self._emit_frozen()
+            return ()
 
         if not blocks:
-            return
+            return ()
 
         newest = blocks[-1]
         geometry = (newest.center_freq_hz, newest.sample_rate_hz)
@@ -666,15 +833,32 @@ class IqFftScope:
             self._avg_db = None
             self._mapper = AdaptiveLevelMapper()
             self._last_live = None
+            self._last_canonical = None
             self._zoom = None
             self._zoom_key = None
             self._zoom_buf = []
             self._zoom_len = 0
+            self._reset_renders()
         blocks = blocks[first:]
+        legacy = self._legacy_tick(callback, blocks) if callback is not None else ()
+        renders = (
+            self._render_tick(blocks, drops)
+            if self._render_enabled and not self._closed and not self._tx_active
+            else ()
+        )
+        if not self._tx_active and not self._closed:
+            self._render_plans = legacy + renders
+        return renders
+
+    def _legacy_tick(
+        self, callback: Callable[[ScopeFrame], None], blocks: list[IqBlock]
+    ) -> tuple[EnginePlan, ...]:
+        newest = blocks[-1]
         chain = self._zoom_chain_for(newest)
+        tier = (EnginePlan("zoom" if chain is not None else "direct", self._fft_size),)
         frame: ScopeFrame | None
         if chain is None:
-            if overflow:
+            if any(block.overflow for block in blocks):
                 # A sample discontinuity invalidates the average; the
                 # frame that contains it re-seeds from its own block.
                 self._avg_db = None
@@ -682,13 +866,314 @@ class IqFftScope:
         else:
             frame = self._zoom_tick(blocks, chain)
             if frame is None:
-                return
+                return tier
         self._last_live = (
             frame.start_freq_hz,
             frame.end_freq_hz,
             frame.pixels,
         )
         self._emit(callback, frame)
+        return tier
+
+    def _reset_renders(self) -> None:
+        self._raw_history.clear()
+        self._raw_samples = 0
+        self._render_states.clear()
+        self._canonical_mapper.reset()
+
+    def _emit_frozen(self) -> None:
+        if self._callback is not None:
+            self._emit(self._callback, self._tx_frame())
+        if self._canonical_callback is not None and self._last_canonical is not None:
+            last = self._last_canonical
+            self._emit(
+                self._canonical_callback,
+                EngineLine(last.view, None, last.native_width, True, self.degraded),
+            )
+        callback = self._render_callback
+        if callback is not None:
+            for plan in self._plans:
+                if not self._tx_active or self._closed:
+                    break
+                self._emit(
+                    callback,
+                    plan,
+                    EngineLine(plan.view, None, plan.width, True, self.degraded),
+                )
+
+    def _update_cpu_budget(
+        self,
+        started: float,
+        now: float,
+        elapsed: float,
+        interval: float,
+        tiers: tuple[EnginePlan, ...],
+    ) -> None:
+        if tiers and elapsed > interval:
+            self._headroom_since = None
+            if self._overrun_since is None:
+                self._overrun_since = started
+            if now - self._overrun_since >= _OVERLOAD_S:
+                if self._fft_limit is None:
+                    self._fft_limit = max(2, max(tier.fft_size for tier in tiers) // 2)
+                else:
+                    self._slow = True
+                self._overrun_since = None
+        else:
+            self._overrun_since = None
+            if self._fft_limit is None or not tiers or elapsed > 1 / _RENDER_FPS:
+                self._headroom_since = None
+            elif self._headroom_since is None:
+                self._headroom_since = started
+            elif now - self._headroom_since >= _RECOVERY_S:
+                self._fft_limit = None
+                self._slow = False
+                self._headroom_since = None
+
+    def _remember_raw(self, samples: Any) -> None:
+        if not samples.size:
+            return
+        if samples.size > _DIRECT_MAX:
+            samples = samples[-_DIRECT_MAX:].copy()
+        self._raw_history.append(samples)
+        self._raw_samples += samples.size
+        while self._raw_samples - self._raw_history[0].size >= _DIRECT_MAX:
+            self._raw_samples -= self._raw_history.popleft().size
+
+    def _recent_raw(self, size: int) -> Any:
+        chunks = []
+        for samples in reversed(self._raw_history):
+            chunks.append(samples[-size:])
+            size -= chunks[-1].size
+            if size == 0:
+                break
+        return chunks[0] if len(chunks) == 1 else self._np.concatenate(chunks[::-1])
+
+    def _fft_db(self, samples: Any, window: Any) -> Any:
+        np = self._np
+        spectrum = np.fft.fftshift(np.fft.fft(samples * window))
+        return 20.0 * np.log10(np.maximum(np.abs(spectrum), 1e-10) / len(samples))
+
+    def _render_db(self, samples: Any, rate: float, dc_offset: float) -> Any:
+        size = len(samples)
+        if size not in self._windows:
+            self._windows[size] = _blackman_harris(size)
+        db = self._fft_db(samples, self._windows[size])
+        bin_hz = rate / size
+        lo = max(0, math.ceil(size / 2 + (dc_offset - _DC_BLANK_HZ) / bin_hz))
+        hi = min(size, math.floor(size / 2 + (dc_offset + _DC_BLANK_HZ) / bin_hz) + 1)
+        if hi > lo:
+            db[lo:hi] = self._np.median(db)
+        if self._invert_spectrum:
+            db = self._np.roll(db[::-1], 1)
+        return db
+
+    def _crop(self, db: Any, center: float, rate: float, view: View) -> Any:
+        size = len(db)
+        lo = math.ceil(size / 2 + (view.start_hz - center) / rate * size)
+        hi = math.ceil(size / 2 + (view.end_hz - center) / rate * size)
+        return db[max(0, lo) : min(size, hi)]
+
+    def _render_tick(self, blocks: list[IqBlock], drops: int) -> tuple[EnginePlan, ...]:
+        newest = blocks[-1]
+        center, rate = newest.center_freq_hz, newest.sample_rate_hz
+        if rate <= 0 or center + rate / 2 <= 0:
+            return ()
+        overflow_at = next(
+            (i for i in range(len(blocks) - 1, -1, -1) if blocks[i].overflow), None
+        )
+        if overflow_at is not None or drops != self._render_last_drops:
+            self._reset_renders()
+            blocks = blocks[overflow_at:]
+        self._render_last_drops = drops
+        for block in blocks:
+            self._remember_raw(block.samples)
+
+        capture = View(max(0, center - rate / 2), center + rate / 2)
+        tiers = []
+        direct: dict[int, Any] = {}
+
+        def direct_db(size: int) -> Any:
+            if size not in direct and self._raw_samples >= size:
+                direct[size] = self._render_db(self._recent_raw(size), rate, 0)
+            return direct.get(size)
+
+        canonical_callback = self._canonical_callback
+        if canonical_callback is not None:
+            coverage = (
+                self._canonical_coverage(center, rate)
+                if self._canonical_coverage is not None
+                else capture
+            )
+            if coverage is not None:
+                low = max(coverage.start_hz, capture.start_hz)
+                high = min(coverage.end_hz, capture.end_hz)
+                if low < high:
+                    wanted = min(
+                        16_384, max(4096, _next_pow2(rate / _CANONICAL_BIN_HZ))
+                    )
+                    size = self._limit_fft(wanted)
+                    if size != self._canonical_fft_size:
+                        self._canonical_mapper.reset()
+                        self._canonical_fft_size = size
+                    tiers.append(EnginePlan("canonical", size))
+                    db = direct_db(size)
+                    if db is not None:
+                        view = View(low, high)
+                        crop = self._crop(db, center, rate, view)
+                        if crop.size:
+                            line = EngineLine(
+                                view,
+                                self._canonical_mapper.map_with_scale(crop),
+                                crop.size,
+                                degraded=self._line_degradation(size, wanted),
+                            )
+                            self._last_canonical = line
+                            self._emit(canonical_callback, line)
+
+        zoom_input = None
+        wide_limited = False
+        plans, callback = self._plans, self._render_callback
+        for plan in plans:
+            if callback is None or self._tx_active or self._closed:
+                break
+            view = plan.view
+            if view.start_hz < capture.start_hz or view.end_hz > capture.end_hz:
+                self._render_states.pop(plan.key, None)
+                self._emit(
+                    callback,
+                    plan,
+                    EngineLine(view, None, plan.width, True, self.degraded),
+                )
+                continue
+            span = view.end_hz - view.start_hz
+            decimation = (
+                next(
+                    (d for d in reversed(_ZOOM_DECIMATIONS) if rate / d >= 2 * span), 1
+                )
+                if plan.width * rate > _DIRECT_MAX * span
+                else 1
+            )
+            decimated_rate = rate / decimation
+            floor_limit = 1 << (
+                max(2, int(decimated_rate * _MAX_WINDOW_S)).bit_length() - 1
+            )
+            wanted = max(
+                2, _next_pow2(min(plan.width * decimated_rate / span, floor_limit))
+            )
+            if decimation == 1 and wanted > _DIRECT_MAX:
+                # A wide view can lack any decimator preserving 2x its span.
+                wide_limited = True
+            size = self._limit_fft(
+                min(wanted, _DIRECT_MAX) if decimation == 1 else wanted
+            )
+            state = self._render_states.get(plan.key)
+            if state is None:
+                state = self._render_states[plan.key] = _RenderState(
+                    AdaptiveLevelMapper()
+                )
+            if state.fft_size != size:
+                state.mapper.reset()
+                state.fft_size = size
+            if decimation == 1:
+                state.chain = state.tail = None
+                band_center = float(center)
+                db = direct_db(size)
+            else:
+                if zoom_input is None:
+                    zoom_input = self._np.concatenate(
+                        [block.samples for block in blocks]
+                    )
+                band_center, db = self._render_zoom(
+                    state, zoom_input, newest, view, decimation, size
+                )
+            tiers.append(EnginePlan("direct" if decimation == 1 else "zoom", size))
+            if db is not None:
+                crop = self._crop(db, band_center, decimated_rate, view)
+                if not crop.size:
+                    nearest = int(
+                        (view.start_hz - band_center) * size / decimated_rate + size / 2
+                    )
+                    nearest = min(size - 1, max(0, nearest))
+                    crop = db[nearest : nearest + 1]
+                levels = state.mapper.map_with_scale(self._max_hold(crop, plan.width))
+                self._emit(
+                    callback,
+                    plan,
+                    EngineLine(
+                        view,
+                        levels,
+                        plan.width,
+                        degraded=self._line_degradation(size, wanted),
+                    ),
+                )
+        if plans is self._plans and callback is self._render_callback:
+            self._wide_limited = wide_limited
+        return tuple(tiers)
+
+    def _limit_fft(self, size: int) -> int:
+        return min(size, self._fft_limit) if self._fft_limit is not None else size
+
+    def _line_degradation(self, actual: int, wanted: int) -> Literal["cpu"] | None:
+        return "cpu" if actual < wanted or self._slow else None
+
+    def _render_zoom(
+        self,
+        state: _RenderState,
+        samples: Any,
+        block: IqBlock,
+        view: View,
+        decimation: int,
+        size: int,
+    ) -> tuple[float, Any]:
+        rate, capture_center = block.sample_rate_hz, block.center_freq_hz
+        span = view.end_hz - view.start_hz
+        view_center = view.start_hz + span / 2
+        half_band = _ZOOM_ALIAS_FREE * rate / decimation / 2
+        chain = state.chain
+        if (
+            chain is None
+            or chain.decimation != decimation
+            or abs(view_center - state.center_hz) + span / 2 > half_band
+        ):
+            grid = span / 2
+            grid_index = view_center / grid if grid else math.inf
+            state.center_hz = (
+                round(grid_index) * grid if math.isfinite(grid_index) else view_center
+            )
+            tuned = (
+                2 * capture_center - state.center_hz
+                if self._invert_spectrum
+                else state.center_hz
+            )
+            chain = state.chain = _ZoomChain(
+                self._np, capture_center, rate, span, tuned, decimation=decimation
+            )
+            state.tail = None
+            state.settle = _ZOOM_SKIP_MARGIN_OUT
+            state.mapper.reset()
+        skip = (
+            (samples.size - (size + _ZOOM_SKIP_MARGIN_OUT) * decimation) // decimation
+        ) * decimation
+        if skip > 0:
+            chain.skip(skip)
+            samples = samples[skip:]
+            state.tail = None
+            state.settle = _ZOOM_SKIP_MARGIN_OUT
+        chunk = chain.process(samples)
+        if state.settle:
+            discard = min(state.settle, chunk.size)
+            state.settle -= discard
+            chunk = chunk[discard:]
+        tail = (
+            chunk if state.tail is None else self._np.concatenate((state.tail, chunk))
+        )
+        state.tail = tail[-size:].copy()
+        if state.tail.size < size:
+            return state.center_hz, None
+        return state.center_hz, self._render_db(
+            state.tail, chain.decimated_rate_hz, capture_center - chain.view_hz
+        )
 
     def _tx_frame(self) -> ScopeFrame:
         """Frame repeating the last live pixels, marked out_of_range."""
@@ -720,8 +1205,7 @@ class IqFftScope:
         else:
             samples = samples[-n:]
 
-        spectrum = np.fft.fftshift(np.fft.fft(samples * self._window))
-        db = 20.0 * np.log10(np.maximum(np.abs(spectrum), 1e-10) / n)
+        db = self._fft_db(samples, self._window)
 
         # Blank ±2 bins around DC (the RTL-SDR LO spike) before the
         # max-hold resample can spread it into neighbouring pixels.
@@ -783,13 +1267,15 @@ class IqFftScope:
 
     def _pixels_from_bins(self, crop: Any) -> MappedScopeLevels:
         """Max-hold resample bins to ``pixel_width`` and adaptive-map."""
+        return self._mapper.map_with_scale(self._max_hold(crop, self._pixel_width))
+
+    def _max_hold(self, crop: Any, width: int) -> Any:
         np = self._np
         # Each output pixel takes the maximum of the bins it covers, so
         # a narrow CW signal survives decimation. With fewer bins than
         # pixels the same indexing repeats bins.
-        starts = (np.arange(self._pixel_width) * len(crop)) // self._pixel_width
-        reduced = np.maximum.reduceat(crop, starts)
-        return self._mapper.map_with_scale(reduced)
+        starts = (np.arange(width) * len(crop)) // width
+        return np.maximum.reduceat(crop, starts)
 
     # -- zoom path (MOR-3200) -------------------------------------------
 
@@ -895,8 +1381,7 @@ class IqFftScope:
         np = self._np
         n = self._fft_size
 
-        spectrum = np.fft.fftshift(np.fft.fft(samples * self._window))
-        db = 20.0 * np.log10(np.maximum(np.abs(spectrum), 1e-10) / n)
+        db = self._fft_db(samples, self._window)
 
         # The LO spike now sits at the block centre's offset from the
         # view centre; blank it there before the max-hold resample can
@@ -934,9 +1419,14 @@ class IqFftScope:
             db_floor=mapped.db_floor,
         )
 
-    def _emit(self, callback: Callable[[ScopeFrame], None], frame: ScopeFrame) -> None:
+    def _emit(
+        self,
+        callback: Callable[_CallbackArgs, None],
+        *args: _CallbackArgs.args,
+        **kwargs: _CallbackArgs.kwargs,
+    ) -> None:
         self._frames_rendered += 1
         try:
-            callback(frame)
+            callback(*args, **kwargs)
         except Exception:
             _log.exception("IqFftScope: frame callback error")

@@ -94,6 +94,7 @@ _DISABLED_SDR = {
     "txFrozen": False,
     "overflowCount": 0,
     "overflowPerMin": 0,
+    "engineDegraded": None,
     "reasonCode": None,
     "lastError": None,
 }

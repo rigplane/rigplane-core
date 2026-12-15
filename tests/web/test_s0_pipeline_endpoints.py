@@ -32,7 +32,9 @@ from rigplane.sdr.types import (
     IqSourceFacts,
     SdrConfig,
 )
-from rigplane.scope.models import Subscription, View
+from rigplane.scope.models import RenderRequest, Subscription, View
+from rigplane.scope.stats import EnginePlan
+from rigplane.sdr.iq_scope import RenderPlan
 from rigplane.testing.timing import await_until
 from rigplane.web import server as server_module
 from rigplane.web import web_startup
@@ -540,12 +542,17 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
         provider.set_overflow(False)
         await virtual_clock.elapse(0.25)
         provider.pump(5)
+        source.producer.on_canonical(lambda _line: None)
+        source.producer.on_render(lambda _plan, _line: None)
+        view = View(provider.center_freq_hz - 6000, provider.center_freq_hz + 6000)
+        source.producer.set_plans((RenderPlan(RenderRequest(view, 256), view, 256),))
         source.producer.process_pending()
         await await_until(lambda: scope.binary)
         frame = decode_scope_frame_v2(scope.binary[-1])
         assert frame.source_id == "iq_fft" and frame.pixels
         state = (await http(server, "/api/v1/state")).response_json
         assert state["sdr"]["overflowPerMin"] == state["sdr"]["overflowCount"] == 3
+        assert state["sdr"]["engineDegraded"] is None
 
         # Skip over the already scheduled probe deadline, then dispatch it.
         virtual_clock.advance(1.5)
@@ -574,7 +581,10 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
         assert measured.engine.tick_p50_s == pytest.approx(0.004)
         assert measured.engine.tick_p95_s == pytest.approx(0.004)
         assert measured.engine.tick_max_s == pytest.approx(0.004)
-        assert measured.engine.active_plans
+        assert measured.engine.active_plans[-2:] == (
+            EnginePlan("canonical", 4096),
+            EnginePlan("direct", 1024),
+        )
         assert measured.event_loop_lag_max_s is not None
         assert measured.event_loop_lag_max_s >= 0.5
 
@@ -598,6 +608,11 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
             }
             assert report["engine"]["frames_rendered"] > 0
             assert report["engine"]["tick_max_s"] is not None
+            assert report["engine"]["active_plans"][-1] == {
+                "path": "direct",
+                "fft_size": 1024,
+            }
+            assert report["engine"]["degraded"] is None
             assert report["event_loop_lag_max_s"] >= 0.5
             assert "link" not in report
             manifest = json.loads(bundle.read("manifest.json"))
@@ -620,3 +635,26 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
         scope.incoming.put_nowait(None)
         control.incoming.put_nowait(None)
         await asyncio.gather(scope_task, control_task)
+        await server._diagnostics.stop()
+
+
+@pytest.mark.asyncio
+async def test_cpu_backpressure_reaches_public_sdr_status(virtual_clock, monkeypatch):
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    provider = FakeIqSource(sample_rate_hz=48_000)
+    server = make_server(provider)
+    scope, scope_task = await subscribe(server)
+    try:
+        producer = server._iq_scope_source.producer
+        view = View(provider.center_freq_hz - 6000, provider.center_freq_hz + 6000)
+        plan = RenderPlan(RenderRequest(view, 256), view, 256)
+        producer.on_render(lambda _plan, _line: virtual_clock.advance(0.12))
+        producer.set_plans((plan,))
+        for _ in range(10):
+            provider.pump(1)
+            producer.process_pending()
+        state = (await http(server, "/api/v1/state")).response_json
+        assert SdrStatusPublic.model_validate(state["sdr"]).engineDegraded == "cpu"
+    finally:
+        scope.incoming.put_nowait(None)
+        await scope_task
