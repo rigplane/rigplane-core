@@ -5,7 +5,6 @@ import {
 import { describe, expect, it } from 'vitest';
 import { ingressScopeFrame, parseCurrentScopeFrame, parseScopeGranted } from '../adapters/scope-adapter';
 import type { ScopeLevels } from '../scope-frame';
-import { validScopeLevels } from '../scope-frame';
 import { encodeScopeEnable, encodeScopeEnableResult, parseScopeEnable, parseScopeEnableResult } from '../scope-view';
 
 describe('shared enable control documents (MOR-5640)', () => {
@@ -155,7 +154,7 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     ['the id runs past the frame', (bytes: Uint8Array) => bytes.slice(0, 62)],
   ] as const;
 
-  it('decodes golden and malformed frames from its source alone, as the journey witness does', () => {
+  it('keeps parseCurrentScopeFrame free of module scope because the journey witness injects its source text into the page', () => {
     const standalone = new Function(`return (${parseCurrentScopeFrame.toString()})`)() as typeof parseCurrentScopeFrame;
     const compare = (buffer: ArrayBuffer, ok: boolean) => {
       const expected = parseCurrentScopeFrame(buffer, context);
@@ -211,11 +210,9 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     }
   });
 
-  it.each(loadScopeLevelsContract().cases)('matches the producer levels domain: $name', boundary => {
+  // Non-wire-representable cases are producer constructor checks covered by the Python tests.
+  it.each(loadScopeLevelsContract().cases.filter(boundary => boundary.wireRepresentable))('matches the producer levels domain: $name', boundary => {
     const { levels } = boundary;
-    expect(validScopeLevels(levels)).toBe(boundary.accepted);
-    // setUint8 would wrap 256 to zero: only byte-representable cases have a wire verdict.
-    if (!boundary.wireRepresentable) return;
     const result = parseCurrentScopeFrame(scopeWire({ extension: [{ type: 0x01, levels }] }), context);
     if (boundary.accepted) {
       expect(result.ok).toBe(true);

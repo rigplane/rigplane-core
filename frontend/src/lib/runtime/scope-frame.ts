@@ -11,11 +11,6 @@ export interface ScopeLevels {
   readonly dbPerStep: number;
 }
 
-export function validScopeLevels(levels: ScopeLevels): boolean {
-  return Number.isInteger(levels.levelMax) && levels.levelMax >= 0 && levels.levelMax <= 255
-    && Number.isFinite(levels.dbFloor) && Number.isFinite(levels.dbPerStep) && levels.dbPerStep > 0;
-}
-
 export interface ScopeFrame {
   readonly source: 'radio' | 'audio_fft' | 'iq_fft';
   readonly sourceId: string;
@@ -64,6 +59,11 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
   /** Extension TLV type 0x01: u8 level_max, f32 LE db_floor, f32 LE db_per_step. */
   const SCOPE_TLV_LEVELS = 0x01;
   const SCOPE_LEVELS_BYTES = 9;
+
+  function validScopeLevels(levels: ScopeLevels): boolean {
+    return Number.isInteger(levels.levelMax) && levels.levelMax >= 0 && levels.levelMax <= 255
+      && Number.isFinite(levels.dbFloor) && Number.isFinite(levels.dbPerStep) && levels.dbPerStep > 0;
+  }
 
   /** The identity alphabet both decoders accept: printable ASCII, non-empty. */
   function scopeIdentity(bytes: Uint8Array): string | null {
