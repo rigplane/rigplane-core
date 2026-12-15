@@ -115,6 +115,7 @@ async def test_sdr_status_object_disabled_without_sdr() -> None:
         "sampleRateHz": _RATE,
     }
     server._config.sdr_config = None
+    server._config.iq_source = None
     without_runtime = server.build_public_state(updated_at="t")
     assert without_runtime["sdr"] == _DISABLED_SDR
 
@@ -145,9 +146,12 @@ class _CaptureWebServer:
 
 
 async def _run_cmd_web(
-    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], *cli_flags: str
-) -> tuple[Any, dict[str, Any]]:
-    """Run ``rigplane web`` with *env* and the WebServer class replaced
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    *cli_flags: str,
+    command: str = "web",
+) -> tuple[int, WebConfig | None]:
+    """Run the web/station command with *env* and the WebServer class replaced
     by a config capturer; return ``(exit code, config)``."""
     for var in list(os.environ):
         if var.startswith("RIGPLANE_"):
@@ -156,7 +160,7 @@ async def _run_cmd_web(
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("ICOM_LOG_FILE", "off")
     with patch("sys.stderr", new_callable=io.StringIO):
-        args = _build_parser().parse_args(["web", *cli_flags])
+        args = _build_parser().parse_args([command, *cli_flags])
     args.web_rigctld = False
     captured: dict[str, Any] = {}
 
@@ -192,6 +196,7 @@ async def test_cli_env_falls_back_and_flags_win(
         "2400000",
     )
     assert code == 0
+    assert cfg is not None
     assert cfg.sdr_config == SdrConfig(
         device_args="driver=cli",  # CLI wins over RIGPLANE_SDR_DEVICE
         sample_rate_hz=2_400_000,  # CLI wins over RIGPLANE_SDR_SAMPLE_RATE

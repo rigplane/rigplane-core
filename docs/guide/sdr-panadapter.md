@@ -33,6 +33,27 @@ frames flow. `--scope-source` (`auto`/`hardware`/`sdr`/`audio_fft`) picks the
 source explicitly; the default `auto` uses the SDR when configured, else the
 radio's hardware scope, else the audio FFT.
 
+## Saved IQ selection
+
+Both `station` and `web` accept `--iq-source JSON` as one argument:
+
+```bash
+rigplane station --iq-source '{"kind":"soapy","params":{"device_args":"driver=remote,remote=127.0.0.1","sample_rate_hz":2400000}}'
+```
+
+The object must contain exactly `kind` and `params`; Core validates the
+parameters with `runtime.py: parse_iq_source_spec`. Invalid JSON, unknown kinds
+and invalid parameters are argument errors. Do not combine this flag with
+`--scope-source` or any `--sdr-*` flag. A saved selection supplies the complete
+IQ configuration, without the legacy SDR environment overrides.
+
+The selection uses the existing scope hub and controller, including the
+`sdr.reasonCode` / `sdr.lastError` failure status. The parser contract, shared
+runtime with fake IQ on IC-705/IC-7300/IC-7610 profiles, and open-failure status
+have regression coverage in
+`test_station_iq_source.py: test_selection_uses_shared_controller_hub_and_status` and
+`test_station_iq_source.py: test_open_failure_retains_reason_and_other_services`.
+
 ## RTL-SDR notes
 
 ### HF reception (direct sampling)
@@ -77,7 +98,7 @@ rate (`controller.py: DEFAULT_SPAN_DIVISOR`); at the default 2.4 Msps that is
 
 ## Radio LAN IQ
 
-A radio's own LAN IQ can replace a separate SDR: Xiegu UDP carries 48,000 complex samples/s (±24 kHz); the G7250 profile sets centre = VFO + 8 kHz and 40 kHz usable bandwidth from measured data. Startup writes the VFO, so it waits for a settled, known, in-range centre. The receive port has one exclusive owner. A temporary name-resolution failure leaves the source open and silent; resolution retries at the stall interval. Datagrams must fit IPv4 UDP (`samples_per_datagram <= 16376`). No stop/keepalive exists; the radio streams until powered off. Server and CLI wiring arrives in a follow-up. The G7250 network port has two modes, HDSDR (this IQ stream) and wfview (network control); the radio offers one at a time, so IQ panorama and network control are not available together. See [Xiegu G7250](radios.md#xiegu-g7250).
+A radio's own LAN IQ can replace a separate SDR: Xiegu UDP carries 48,000 complex samples/s (±24 kHz); the G7250 profile sets centre = VFO + 8 kHz and 40 kHz usable bandwidth from measured data. Startup writes the VFO, so it waits for a settled, known, in-range centre. The receive port has one exclusive owner. A temporary name-resolution failure leaves the source open and silent; resolution retries at the stall interval. Datagrams must fit IPv4 UDP (`samples_per_datagram <= 16376`). No stop/keepalive exists; the radio streams until powered off. The G7250 network port has two modes, HDSDR (this IQ stream) and wfview (network control); the radio offers one at a time, so IQ panorama and network control are not available together. See [Xiegu G7250](radios.md#xiegu-g7250).
 
 ## Status in the Web UI state
 
