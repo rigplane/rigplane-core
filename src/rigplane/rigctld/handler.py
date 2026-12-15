@@ -85,6 +85,7 @@ from .contract import (  # noqa: TID251
     COMMAND_TABLE,
     HAMLIB_MODE_MAP,
     HAMLIB_PACKET_MODES,
+    selected_mode_data_capable,
     HamlibError,
     RigctldCommand,
     RigctldConfig,
@@ -673,6 +674,41 @@ class _RigctldCommandExecutor:
             filter_width = params.get("filter_width")
             if filter_width is not None:
                 filter_width = int(filter_width)
+            if (
+                receiver == 0
+                and self.handler._combined_data_mode
+                and (bool(params.get("packet_mode", False)) or mode in ("USB", "LSB"))
+            ):
+                data = (
+                    self.handler._packet_data_mode_value()
+                    if params.get("packet_mode")
+                    else False
+                )
+                if data == 1:
+                    data = True
+                if params.get("packet_mode"):
+                    await apply_wsjtx_data_mod_input(
+                        self.handler._radio,
+                        data_mode=data,
+                        source=self.handler._config.wsjtx_data_mod_input,
+                    )
+                if not isinstance(self.handler._radio, RelativeVfoModeWritable):
+                    raise _RigctldCommandFailure(HamlibError.ENAVAIL)
+                try:
+                    await self.handler._radio.write_relative_vfo_mode(
+                        Mode[mode.replace("-", "_")].value,
+                        selected=True,
+                        data=data,
+                        filter_width=filter_width,
+                        before_set=validate_controller,
+                    )
+                except CommandRejectedError:
+                    raise
+                except ControllerError as exc:
+                    raise _RigctldCommandFailure(HamlibError.EACCESS) from exc
+                except CommandError as exc:
+                    raise _RigctldCommandFailure(HamlibError.ENAVAIL) from exc
+                return CommandExecutionResult()
             if receiver == 0:
                 await self.handler._radio.set_mode(
                     mode,
@@ -936,6 +972,14 @@ class RigctldHandler:
         self._routing = create_routing(radio, getattr(config, "max_power_w", 100.0))
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
+        self._combined_data_mode = bool(
+            mode_profile is not None
+            and selected_mode_data_capable(mode_profile)
+            and not (
+                mode_profile.supports_command("set_data_mode")
+                and mode_profile.supports_command("get_data_mode")
+            )
+        )
         self._mode_profiled = mode_profile is not None
         self._mode_table = profile_mode_table(mode_profile)
         self._native_mode_names = {
@@ -1171,6 +1215,8 @@ class RigctldHandler:
         which has the method but reports no command). Radios predating
         ``supports_command`` fall back to the method's presence.
         """
+        if self._combined_data_mode:
+            return True
         supports = getattr(self._radio, "supports_command", None)
         if callable(supports):
             result = supports("set_data_mode")
@@ -1875,6 +1921,18 @@ class RigctldHandler:
             return _err(HamlibError.EVFO)
 
         receiver = self._receiver_index_for(target)
+        if self._combined_data_mode and receiver == 0:
+            if not isinstance(self._radio, RelativeVfoReadbackCapable):
+                return _err(HamlibError.ENAVAIL)
+            observed = await self._radio.read_relative_vfo(selected=True)
+            return RigctldResponse(
+                values=[
+                    self._mode_response_name(
+                        self._profile_mode_name(observed.mode), observed.data_mode
+                    ),
+                    str(_filter_to_passband(observed.filter_num)),
+                ]
+            )
         mode_path = self._mode_path(receiver)
         # The rigctld passband maps a filter NUMBER (1/2/3), so the projection
         # reads ``filter_num``. ``filter_width`` (decoded Hz) is deliberately
@@ -2090,7 +2148,7 @@ class RigctldHandler:
         # DATA is set explicitly for packet modes (True) and cleared for
         # plain SSB (False); all other non-packet modes keep prior behavior
         # with no DATA operation (MOR-3750).
-        if packet:
+        if packet and not self._combined_data_mode:
             # Read-back sync: keep next get_mode deterministic for CAT clients.
             # Some radios acknowledge set-data quickly but reflect packet mode
             # with a short delay. We wait briefly to reduce client-side stalls.

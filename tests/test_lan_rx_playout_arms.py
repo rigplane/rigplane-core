@@ -1,0 +1,327 @@
+"""Deterministic arrival traces for LAN RX playout (Refs MOR-5673).
+
+The G7250 fixture contains timestamps, payload lengths, sequence numbers and
+identifiers only; no audio samples or network addresses are recorded.
+"""
+
+import json
+import random
+import statistics
+from pathlib import Path
+
+from rigplane.audio import AudioPacket
+from rigplane.audio.lan_stream import _RxPlayoutBuffer
+from rigplane.core.types import AudioCodec
+from rigplane.testing.timing import ManualClock
+
+# Arrival rows are (time, payload bytes, wire sequence, ident).
+Arrival = tuple[float, int, int, int]
+
+
+def replay(
+    arrivals: list[Arrival],
+    duration: float,
+    *,
+    pop_latency: float = 0,
+    include_paced: bool = False,
+) -> dict[str, float]:
+    """Drive ingress and the one-shot deadline timer on a single fake clock.
+
+    Drain the final buffer for 600 ms, but count concealment only inside the
+    observation window. Count each wire sequence only once, including resends.
+    """
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
+    arrivals = sorted(
+        (row for row in arrivals if row[0] < duration), key=lambda row: row[0]
+    )
+    arrived: dict[int, int] = {}
+    real = concealed = 0
+    targets: list[float] = []
+    delays: list[float] = []
+    last_real_at: float | None = None
+    max_real_gap = 0.0
+    index = 0
+    end = duration + 0.600
+    while True:
+        at = arrivals[index][0] if index < len(arrivals) else float("inf")
+        deadline = buffer.deadline
+        due = (
+            max(clock(), deadline + pop_latency)
+            if deadline is not None
+            else float("inf")
+        )
+        when = min(at, due)
+        if when > end:
+            break
+        clock.advance(max(0.0, when - clock()))
+        if at <= due:
+            _, size, seq, ident = arrivals[index]
+            arrived.setdefault(seq, size)
+            packet = AudioPacket(ident, seq, b"\x01" * size, received_at=clock())
+            buffer.push(packet, clock())
+            index += 1
+        else:
+            packet = buffer.pop(clock())
+            if packet is not None:
+                if packet.concealed:
+                    if clock() < duration:
+                        concealed += len(packet.data)
+                else:
+                    real += len(packet.data)
+                    if last_real_at is not None and clock() < duration:
+                        max_real_gap = max(max_real_gap, clock() - last_real_at)
+                    last_real_at = clock()
+        if clock() < duration:
+            targets.append(buffer.target(clock()) * 1000)
+            delays.append(buffer.delay * 1000)
+
+    arrived_seconds = sum(arrived.values()) / 96_000
+    real_seconds = real / 96_000
+    result = {
+        "arrived_seconds": arrived_seconds,
+        "delivered_real_seconds": real_seconds,
+        "concealed_seconds": concealed / 96_000,
+        "discarded_though_arrived_seconds": arrived_seconds - real_seconds,
+        "silence_pct_of_wall": 100 * concealed / 96_000 / duration,
+        "underrun_count": float(buffer.underrun_count),
+        "gap_count": float(buffer.gap_count),
+        "stale_count": float(buffer.stale_count),
+        "max_real_gap_ms": max_real_gap * 1000,
+    }
+    if include_paced:
+        result["paced"] = float(buffer._paced_source)
+    for name, series in (("target_ms", targets), ("delay_ms", delays)):
+        result[f"{name}_max"] = max(series)
+        result[f"{name}_median"] = statistics.median(series)
+        result[f"{name}_final"] = series[-1]
+    return result
+
+
+def pairs(
+    duration: float, rate: float, *, jitter: float = 0, skip: bool = False
+) -> list[Arrival]:
+    rng = random.Random(5673)
+    rows: list[Arrival] = []
+    for frame in range(int(duration * rate)):
+        at = frame / rate + rng.uniform(0, jitter)
+        for fragment, size in enumerate((1364, 556)):
+            seq = frame * 2 + fragment
+            if not skip or seq % 40 != 17:
+                rows.append((at, size, seq & 0xFFFF, 0x80))
+    return rows
+
+
+def network(duration: float, mode: str) -> list[Arrival]:
+    """A full-rate three-fragment 20 ms source with deterministic impairments."""
+    rng = random.Random(5193)
+    rows: list[Arrival] = []
+    for frame in range(int(duration * 50)):
+        sent = frame / 50
+        if mode == "wifi":
+            at = sent + rng.uniform(0, 0.040)
+            if frame % 500 == 100:
+                at += 0.150
+        elif mode == "stall" and 2 <= sent < 2.3:
+            at = 2.3
+        else:
+            at = sent
+        # PCM mono has half the byte rate of the stereo simulator; these
+        # lengths represent the same fragment durations and 20 ms total.
+        for part, size in enumerate((682, 682, 556)):
+            seq = frame * 3 + part
+            arrival = at
+            if mode == "retransmit" and seq % 1000 < 58:
+                arrival += 0.1 + 0.2 * rng.random()
+            rows.append((arrival, size, seq & 0xFFFF, 0x81 if part == 0 else 0x80))
+    return rows
+
+
+def slow_wifi(duration: float, *, spikes: bool) -> list[Arrival]:
+    """Slow pairs with random jitter and optionally three Wi-Fi spikes."""
+    rng = random.Random(5193)
+    rows = pairs(duration, 41)
+    impaired = []
+    for index in range(0, len(rows), 2):
+        frame = index // 2
+        delay = rng.uniform(0, 0.040)
+        if spikes and frame in (100, 510, 920):
+            delay += 0.150
+        impaired.extend(
+            (at + delay, size, seq, ident)
+            for at, size, seq, ident in rows[index : index + 2]
+        )
+    return impaired
+
+
+def test_playout_arms() -> None:
+    duration = 60.0
+    fixture = Path(__file__).parent / "data" / "g7250_rx_arrivals_60s.json"
+    trace = [tuple(row) for row in json.loads(fixture.read_text())]
+    arms = {
+        "R trace": trace,
+        "A pairs": pairs(duration, 50),
+        "A jitter": pairs(duration, 50, jitter=0.0045),
+        "B 41": pairs(duration, 41),
+        "B 87%": pairs(duration, 43.5),
+        "C skipped": pairs(duration, 41, skip=True),
+        "G slow wifi": slow_wifi(duration, spikes=True),
+        "G jitter control": slow_wifi(duration, spikes=False),
+        "D retransmit": network(duration, "retransmit"),
+        "E clean": network(duration, "clean"),
+        "E wifi": network(duration, "wifi"),
+        "E stall": network(duration, "stall"),
+    }
+    results = {name: replay(rows, duration) for name, rows in arms.items()}
+    late = pairs(duration, 50)
+    # Seq 5500 is due at 55.120 s. Ingress beats the 4 ms delayed timer,
+    # although it misses the nominal deadline by 3 ms. End the replay
+    # before the later calm-time delay reduction can discard real media.
+    _, size, seq, ident = late[5500]
+    late[5500] = (55.123, size, seq, ident)
+    results["L late at pop"] = replay(late, duration, pop_latency=0.004)
+    print("\nLAN playout arms: seconds, silence percent, target/delay milliseconds")
+    for name, values in results.items():
+        print(name, " ".join(f"{key}={value:.3f}" for key, value in values.items()))
+
+    for name in (
+        "R trace",
+        "B 41",
+        "B 87%",
+        "C skipped",
+        "G slow wifi",
+        "G jitter control",
+    ):
+        result = results[name]
+        assert result["delivered_real_seconds"] >= 0.99 * result["arrived_seconds"], (
+            name
+        )
+        shortfall = duration - result["arrived_seconds"]
+        assert abs(result["concealed_seconds"] - shortfall) <= 0.02 * duration, name
+        assert result["target_ms_final"] <= 150, name
+        assert result["delay_ms_final"] <= 150, name
+    wifi = results["G slow wifi"]
+    assert wifi["target_ms_max"] >= 170
+    jitter_median = results["G jitter control"]["target_ms_median"]
+    assert wifi["target_ms_median"] >= jitter_median + 30
+    for name in ("A pairs", "A jitter", "E clean"):
+        assert results[name]["target_ms_max"] == 120, name
+        assert results[name]["delay_ms_max"] == 120, name
+        assert results[name]["delivered_real_seconds"] == duration, name
+        assert results[name]["concealed_seconds"] == 0, name
+    late_result = results["L late at pop"]
+    assert late_result["delivered_real_seconds"] == duration
+    assert late_result["concealed_seconds"] == 0
+    assert late_result["stale_count"] == 0
+    assert late_result["target_ms_max"] == 163
+    assert results["E wifi"]["target_ms_max"] <= 216
+    assert results["E wifi"]["concealed_seconds"] <= 0.08
+    # Same as unfixed origin/main in this replay (85.79 ms); the live simulator measured 45-55 ms.
+    assert results["E wifi"]["max_real_gap_ms"] <= 90
+    assert 300 <= results["E stall"]["target_ms_max"] <= 350
+    assert results["E stall"]["concealed_seconds"] <= 0.24
+    retransmit = results["D retransmit"]
+    assert retransmit["target_ms_max"] <= 229
+    assert retransmit["concealed_seconds"] <= 0.074
+    assert retransmit["delivered_real_seconds"] >= 0.99 * retransmit["arrived_seconds"]
+
+
+def test_full_rate_grace_hold_lag_is_repaid() -> None:
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.PCM_1CH_16BIT, 48_000, clock)
+    rate = 50
+    interval = 12
+    dips = range(interval, 9 * interval, interval)
+    # Compare first fragments on clean ingress before the dips and after decay.
+    after = dips[-1] + 35
+    before_seq, after_seq = 2 * rate, 2 * rate * after
+    lateness: dict[int, float] = {}
+    targets: dict[int, float] = {}
+    first_dip_peak = peak_target = 0.0
+
+    for sent, size, seq, ident in pairs(after + 1, rate):
+        # Pause ingress for 140 ms, then release the contiguous pairs in order.
+        dip = int(sent) // interval * interval
+        arrival = max(sent, dip + 0.140) if dip in dips else sent
+        while (deadline := buffer.deadline) is not None and deadline < arrival:
+            now = clock.advance(max(0.0, deadline - clock()))
+            packet = buffer.pop(now)
+            target = buffer.target(now)
+            peak_target = max(peak_target, target)
+            if now < dips[1]:
+                first_dip_peak = peak_target
+            if (
+                packet is not None
+                and not packet.concealed
+                and packet.send_seq in (before_seq, after_seq)
+            ):
+                assert packet.received_at is not None
+                lateness[packet.send_seq] = deadline - packet.received_at
+                targets[packet.send_seq] = target
+        clock.advance(arrival - clock())
+        packet = AudioPacket(ident, seq, b"\x01" * size, received_at=arrival)
+        buffer.push(packet, arrival)
+
+    assert buffer.underrun_count > 0
+    assert peak_target <= first_dip_peak
+    assert targets[after_seq] == targets[before_seq] == 0.120
+    assert abs(lateness[after_seq] - lateness[before_seq]) <= 0.010
+
+
+def test_slow_source_rate_sweep() -> None:
+    for pct in (40, 60, 80, 88, 91.5, 92, 93.5, 95, 98):
+        result = replay(pairs(120.0, 50 * pct / 100), 120.0)
+        assert result["delay_ms_final"] <= 150, pct
+        underrun_limit = 120 if pct == 40 else 5
+        assert result["underrun_count"] <= underrun_limit, pct
+        assert result["silence_pct_of_wall"] <= 100 - pct + 3, pct
+        assert result["discarded_though_arrived_seconds"] <= 1.0, pct
+
+
+def test_full_rate_source_is_unchanged() -> None:
+    result = replay(pairs(120.0, 50.0), 120.0)
+    expected = {
+        "arrived_seconds": 120.0,
+        "delivered_real_seconds": 120.0,
+        "concealed_seconds": 0.0,
+        "discarded_though_arrived_seconds": 0.0,
+        "silence_pct_of_wall": 0.0,
+        "underrun_count": 1.0,
+        "gap_count": 83.0,
+        "stale_count": 0.0,
+        "max_real_gap_ms": 14.2083,
+        "target_ms_max": 120.0,
+        "target_ms_median": 120.0,
+        "target_ms_final": 120.0,
+        "delay_ms_max": 120.0,
+        "delay_ms_median": 120.0,
+        "delay_ms_final": 120.0,
+    }
+    assert {key: round(value, 4) for key, value in result.items()} == expected
+
+
+def test_latency_steps_on_a_full_rate_source_are_not_paced() -> None:
+    duration = 40.0
+    rows = pairs(duration, 50.0)
+    patterns = (
+        [(10.0, 0.2), (11.5, 0.2)],
+        [(10.0, 0.15), (11.0, 0.15)],
+        [(10.0, 0.1), (12.0, 0.1)],
+        [(10.0, 0.1), (12.0, 0.1), (14.0, 0.1)],
+    )
+    for steps in patterns:
+        arrivals = [
+            (at + sum(delay for start, delay in steps if start <= at), size, seq, ident)
+            for at, size, seq, ident in rows
+        ]
+        assert replay(arrivals, duration, include_paced=True)["paced"] == 0.0, steps
+
+
+def test_two_short_gaps_on_a_full_rate_source_are_not_paced() -> None:
+    duration = 40.0
+    arrivals = [
+        row
+        for row in pairs(duration, 50.0)
+        if not (10.0 <= row[0] < 10.15 or 12.0 <= row[0] < 12.15)
+    ]
+    assert replay(arrivals, duration, include_paced=True)["paced"] == 0.0

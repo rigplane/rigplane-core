@@ -19,6 +19,7 @@ from rigplane.core.auth import (
     parse_status_response,
 )
 from ._connection_state import RadioConnectionState
+from ._civ_rx import CivRuntime
 from .managed_tx_composition import release_managed_tx_before_retirement
 from rigplane.core.exceptions import AuthenticationError, ConnectionError, TimeoutError
 from ._audio_recovery import AudioRecoveryState
@@ -564,6 +565,7 @@ class ControlPhaseRuntime:
             h._advance_civ_generation("connect")
         h._civ_last_waiter_gc_monotonic = time.monotonic()
         if civ_rt is not None:
+            civ_rt.retire_pump()
             civ_rt.start_pump()
             civ_rt.start_data_watchdog()
             civ_rt.start_worker()
@@ -589,6 +591,10 @@ class ControlPhaseRuntime:
         # stale session still held, a radio still starting) is not a failed
         # connect: the link stays up, the watchdog keeps nudging it and the
         # post-connect tail runs on its first answer.
+        wait_ingress = getattr(h._civ_transport, "wait_for_ingress_ready", None)
+        if wait_ingress is not None:
+            await wait_ingress(timeout=getattr(h, "_timeout", 5.0))
+
         probe_identity = getattr(h, "probe_connection_identity", None)
         answered = True if probe_identity is None else await probe_identity()
         if answered:
@@ -864,20 +870,25 @@ class ControlPhaseRuntime:
             with _suppress(Exception):
                 await self._send_open_close(open_stream=False)
         # Stop tasks even if a failed attempt already cleared its transport.
+        pump_cancelled = False
         if civ_rt is not None:
             with _suppress(Exception):
                 await civ_rt.stop_data_watchdog()
             with _suppress(Exception):
                 await civ_rt.stop_worker()
             with _suppress(Exception):
-                await civ_rt.stop_pump()
+                pump_cancelled = await CivRuntime.defer_pump_cancellation(
+                    civ_rt.stop_pump()
+                )
         else:
             with _suppress(Exception):
                 await h._stop_civ_data_watchdog()
             with _suppress(Exception):
                 await h._stop_civ_worker()
             with _suppress(Exception):
-                await h._stop_civ_rx_pump()
+                pump_cancelled = await CivRuntime.defer_pump_cancellation(
+                    h._stop_civ_rx_pump()
+                )
         if civ_t is not None:
             with _suppress(Exception):
                 await civ_t.disconnect()
@@ -905,6 +916,8 @@ class ControlPhaseRuntime:
         h._conn_state = RadioConnectionState.DISCONNECTED
         h._civ_stream_ready = False
         h._civ_recovering = False
+        if pump_cancelled:
+            raise asyncio.CancelledError
 
     async def soft_reconnect(self) -> None:
         """Reconnect CI-V transport using existing control session."""

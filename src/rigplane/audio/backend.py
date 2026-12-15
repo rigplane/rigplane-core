@@ -879,8 +879,7 @@ class _WindowsMtaLease:
 
 
 class AudioDeviceBusyError(RuntimeError):
-    """Another program holds the codec: the exclusive open was refused as busy
-    and the shared fallback failed too (MOR-4030).
+    """Another program holds the codec (MOR-4030).
 
     Windows refuses a shared open while an exclusive holder exists, so RX
     cannot start until the holder lets go. ``holder`` is the holding
@@ -1043,14 +1042,15 @@ class _CapturePolicy:
     ) -> AudioDeviceBusyError | None:
         """The in-use refusal when another program holds the device, else None.
 
-        Called only after the shared fallback failed too. It is the case when
-        the exclusive open was refused, the shared failure says the device is
-        held (see ``_is_in_use_refusal``), and the device still enumerates with
-        channels for this direction (so it is not unplugged or missing). Looks
-        up the holder's name (bounded, never raising) and logs its executable
-        name only.
+        The shared failure must say the device is held and the device must
+        still enumerate with channels for this direction.
         """
-        if exclusive_error is None or not _is_in_use_refusal(shared_error):
+        shared_capture = (
+            self.mode == "shared" and direction == "rx" and sys.platform == "win32"
+        )
+        if (exclusive_error is None and not shared_capture) or not _is_in_use_refusal(
+            shared_error
+        ):
             return None
         try:
             info = sd.query_devices(device_index)

@@ -12,7 +12,12 @@ from rigplane.audio._portaudio_enum import (
     PortAudioEnumeration,
 )
 from rigplane.audio._usb_names import endpoint_name_key, mme_listed_matches
-from rigplane.audio._usb_pairing import PairOk, PairRefused, pair
+from rigplane.audio._usb_pairing import (
+    PairOk,
+    PairRefused,
+    candidates_for_serial_port,
+    pair,
+)
 from rigplane.audio._usb_snapshot import (
     AudioEndpoint,
     SerialPortRef,
@@ -71,6 +76,79 @@ def _assert_paired(snapshot, port="COM3", indices=(1, 5), identity=None):
     assert isinstance(result, PairOk)
     assert (result.rx_index, result.tx_index) == indices
     return result
+
+
+@pytest.mark.parametrize(
+    "os_name,api,names",
+    [
+        ("linux", "ALSA", ("USB Audio CODEC: - (hw:2,0)", "Built-in output")),
+        ("macos", "Core Audio", ("USB Audio CODEC", "Mac speakers")),
+        (
+            "windows",
+            "MME",
+            ("Microphone (USB Audio CODEC)", "Speakers (USB Audio CODEC)"),
+        ),
+    ],
+)
+def test_no_codec_offers_every_endpoint_and_matched_case_is_unchanged(
+    os_name, api, names
+):
+    snapshot = _snapshot(names)
+    devices = (
+        _record(1, names[0], inputs=2),
+        _record(5, names[1], outputs=2),
+        _record(6, "Other device", inputs=1, outputs=1, hostapi=1),
+    )
+    snapshot = replace(
+        snapshot,
+        os=os_name,
+        portaudio=PortAudioEnumeration(
+            (HostApiRecord(0, api, 2, 1, 5), HostApiRecord(1, "Other API", 1, 6, 6)),
+            devices,
+            0,
+            True,
+        ),
+    )
+    matched = _assert_paired(snapshot)
+    assert (matched.rx_index, matched.tx_index) == (1, 5)
+    listed = candidates_for_serial_port(snapshot, "COM3")
+    assert [
+        (c.stable_id, c.display_name, c.direction, c.near_radio) for c in listed
+    ] == [
+        (f"{api}|capture", names[0], "capture", True),
+        (f"{api}|render", names[1], "render", True),
+    ]
+
+    missing = replace(snapshot, endpoints=())
+    refusal = _assert_refused(missing, "no_codec")
+    assert refusal.wire_reason == "usb_topology_unavailable"
+    assert refusal.pairing_check == "no_usb_owner_for_both_flows_in_hub"
+    assert candidates_for_serial_port(missing, "COM3") == refusal.candidates
+    expected = {
+        (names[0], "capture", f"{api}|name:{names[0]}"),
+        (names[1], "render", f"{api}|name:{names[1]}"),
+    }
+    if os_name != "windows":
+        expected.update(
+            {
+                ("Other device", "capture", "Other API|name:Other device"),
+                ("Other device", "render", "Other API|name:Other device"),
+            }
+        )
+    assert {
+        (c.display_name, c.direction, c.stable_id) for c in refusal.candidates
+    } == expected
+
+
+def test_no_codec_with_empty_enumeration_has_no_candidates():
+    snapshot = _snapshot()
+    snapshot = replace(
+        snapshot,
+        endpoints=(),
+        portaudio=replace(snapshot.portaudio, devices=()),
+    )
+    assert _assert_refused(snapshot, "no_codec").candidates == ()
+    assert candidates_for_serial_port(snapshot, "COM3") == ()
 
 
 def test_s0_available_s1_unique_port_s2_sibling_codec_s5_first_api():
