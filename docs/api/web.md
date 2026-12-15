@@ -1522,12 +1522,21 @@ Canonical full state payload for web consumers (camelCase keys).
 The server-injected `sdr.reasonCode` is null without a retained failure, otherwise
 one of `binding_missing`, `native_loader_failed`, `module_missing`,
 `vendor_api_missing`, `vendor_api_unavailable`, `remote_connection_refused`,
-`no_device`, `device_busy`, `stream_stalled`, or `unknown`
+`no_device`, `device_busy`, `invalid_setting`, `stream_stalled`, or `unknown`
 (`src/rigplane/sdr/types.py: IqFailureReason`,
 `src/rigplane/web/server.py: WebServer._sdr_status_payload`). Receivers tolerate
 an absent field from older servers and unfamiliar strings from newer servers.
-The UI maps this code to locale strings; `sdr.lastError` is diagnostic support
-text, not a banner message.
+`sdr.lastError` carries the diagnostic text. An `invalid_setting` error can
+mean the configured antenna name was absent from the device's RX antenna list.
+
+`sdr.usableBandwidthHz` is the RX IF bandwidth read back from the IQ device
+after applying its sample rate. `sdr.levels.gains` reports named gain elements
+as returned by the driver. `sdr.levels.clipPct` is the percentage of IQ samples
+whose absolute I or Q component reached 0.98. `sdr.levels.rmsDbfs` is the RMS
+of the complex samples in dBFS, with a floor of −160 dBFS. The server samples
+the readout once per second using blocks received in the preceding second.
+Bandwidth and levels may be absent when no measurement is available, and
+`levels` may be null.
 
 When the scope-health monitor has a verdict, `radioHealth.scopeHidden` reports
 whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`

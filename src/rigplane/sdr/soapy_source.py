@@ -10,6 +10,7 @@ import asyncio
 import errno
 import json
 import logging
+import math
 import sys
 import tempfile
 import threading
@@ -23,16 +24,30 @@ from pathlib import Path
 from typing import Any, Callable
 
 from rigplane.core._optional_deps import _require_numpy, _require_soapysdr
-from rigplane.scope.stats import SourceStats, SourceStatsRecorder
+from rigplane.scope.stats import SourceStatsRecorder
 
 from .descriptors import (
+    SOAPY_AGC,
+    SOAPY_AGC_SETPOINT,
+    SOAPY_ANTENNA,
+    SOAPY_DEVICE_RULES,
+    SOAPY_GAIN,
     IqDevicePath,
     IqDiscoveryReason,
     IqParameterValue,
     IqProviderDiscovery,
+    SoapyDeviceRule,
 )
 from .protocol import IqSourceStats, IqStartupTiming
-from .types import IqBlock, IqFailureReason, IqSourceError, IqSourceFacts, SdrConfig
+from .types import (
+    IqBlock,
+    IqFailureReason,
+    IqLevelMeter,
+    IqSourceError,
+    IqSourceFacts,
+    IqSourceStatsSnapshot,
+    SdrConfig,
+)
 
 __all__ = ["SoapyIqSource"]
 
@@ -224,15 +239,16 @@ async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
         if process.returncode:
             return IqProviderDiscovery("unknown", "error")
         result = json.loads(Path(root, "result.json").read_text("utf-8"))
+
+    def decode_path(path: dict[str, Any]) -> IqDevicePath:
+        facts = path["capabilities"]
+        facts["antennas"] = tuple(facts.get("antennas", ()))
+        return IqDevicePath(**{**path, "capabilities": IqSourceFacts(**facts)})
+
     return IqProviderDiscovery(
         result["availability"],
         result["state"],
-        tuple(
-            IqDevicePath(
-                **{**path, "capabilities": IqSourceFacts(**path["capabilities"])}
-            )
-            for path in result["paths"]
-        ),
+        tuple(decode_path(path) for path in result["paths"]),
         reason=result["reason"],
     )
 
@@ -245,23 +261,135 @@ class _SoapySession:
         device: Any,
         *,
         rx: int,
-        ppm: float,
-        hw_ppm: bool,
+        config: SdrConfig,
+        rule: SoapyDeviceRule | None,
     ) -> None:
         self._device = device
         self._rx = rx
-        self._ppm = ppm
-        self._hw_ppm = hw_ppm
+        self._config = config
+        self._rule = rule
+        self._hw_ppm = True
         self._stream: Any = None
         self._applied_generation: int | None = None
+        self._rate: int | None = None
+        self._gain: tuple[bool, float | None] | None = None
+        self._has_dc_mode = False
+        self.facts = IqSourceFacts()
+        self.gains: dict[str, float] = {}
+
+    def _read_optional(self, method: str, *args: object) -> Any:
+        try:
+            return getattr(self._device, method)(self._rx, 0, *args)
+        except Exception:  # noqa: BLE001 - optional readback must not interrupt RX
+            logger.debug("SoapySDR %s readback unavailable", method, exc_info=True)
+            return None
+
+    def _setpoint(self, rate: int) -> tuple[str, str] | None:
+        value = self._config.agc_setpoint_dbfs
+        if value is None:
+            return None
+        rule = self._rule
+        try:
+            SOAPY_AGC_SETPOINT.validate(value)
+            if rule is None or rule.agc_setpoint is None:
+                raise ValueError(
+                    "agc_setpoint_dbfs: this IQ driver has no setpoint setting"
+                )
+            # The provider's setting takes whole dBFS, even if the config used -30.0.
+            parameter = rule.agc_setpoint
+            for minimum_rate, minimum_dbfs in rule.agc_min_by_rate:
+                if rate >= minimum_rate:
+                    parameter = replace(parameter, minimum=minimum_dbfs)
+            encoded = int(value) if parameter.value_type == "integer" else value
+            if encoded != value:
+                raise ValueError(
+                    "agc_setpoint_dbfs: this IQ driver requires whole dBFS"
+                )
+            parameter.validate(encoded)
+        except ValueError as exc:
+            raise IqSourceError("invalid_setting", str(exc)) from exc
+        return parameter.name, str(encoded)
+
+    def configure_device(self, rate: int) -> None:
+        config = self._config
+        antennas = (
+            self._device.listAntennas(self._rx, 0)
+            if config.antenna is not None
+            else self._read_optional("listAntennas")
+        )
+        antennas = tuple(antennas or ())
+        self.facts = IqSourceFacts(antennas=antennas)
+        try:
+            SOAPY_ANTENNA.validate(config.antenna, choices=self.facts.antennas)
+        except ValueError as exc:
+            raise IqSourceError("invalid_setting") from exc
+        try:
+            SOAPY_AGC.validate(config.agc)
+            SOAPY_GAIN.validate(config.gain_db)
+        except ValueError as exc:
+            raise IqSourceError("invalid_setting", str(exc)) from exc
+
+        settings = dict(config.extra_settings)
+        overridden = [
+            parameter.name
+            for parameter in (SOAPY_ANTENNA, SOAPY_AGC, SOAPY_GAIN)
+            if getattr(config, parameter.name) is not None
+        ]
+        setpoint = self._setpoint(rate)
+        if setpoint is not None:
+            overridden.extend((SOAPY_AGC_SETPOINT.name, setpoint[0]))
+        for key in overridden:
+            if key in settings:
+                logger.warning(
+                    "Typed IQ configuration overrides extra_settings[%r]", key
+                )
+                del settings[key]
+        if setpoint is not None:
+            settings[setpoint[0]] = setpoint[1]
+        for key, value in settings.items():
+            self._device.writeSetting(key, value)
+        if config.antenna is not None:
+            self._device.setAntenna(self._rx, 0, config.antenna)
+        if config.ppm != 0.0:
+            try:
+                self._device.setFrequencyCorrection(self._rx, 0, config.ppm)
+            except Exception:  # noqa: BLE001 - capability probe
+                self._hw_ppm = False
+
+    def enable_dc_correction(self) -> None:
+        self._has_dc_mode = bool(self._read_optional("hasDCOffsetMode"))
+        if self._has_dc_mode:
+            self._device.setDCOffsetMode(self._rx, 0, True)
+
+    def refresh_readback(self, rate: int) -> None:
+        bandwidth = self._read_optional("getBandwidth") or 0
+        dc_mode = self._read_optional("getDCOffsetMode") if self._has_dc_mode else None
+        rule = self._rule
+        self.facts = replace(
+            self.facts,
+            usable_bandwidth_hz=round(bandwidth)
+            if math.isfinite(bandwidth) and bandwidth >= 1
+            else None,
+            dc_correction=dc_mode,
+            dc_blank_hz=rule.dc_blank_hz_by_rate.get(rate)
+            if rule is not None and dc_mode is rule.dc_correction
+            else None,
+        )
+        gains = {}
+        for name in self._read_optional("listGains") or ():
+            value = self._read_optional("getGain", name)
+            if value is not None and math.isfinite(value):
+                gains[name] = float(value)
+        self.gains = gains
 
     def apply_config(
         self,
         generation: int,
         center_freq_hz: int | None,
         sample_rate_hz: int,
+        agc: bool,
         gain_db: float | None,
-    ) -> None:
+    ) -> bool:
         """Push rate/gain/frequency once per ``generation``.
 
         ``center_freq_hz is None`` (no centre requested yet) skips
@@ -269,18 +397,25 @@ class _SoapySession:
         and gain still apply.
         """
         if generation == self._applied_generation:
-            return
-        self._device.setSampleRate(self._rx, 0, sample_rate_hz)
-        if gain_db is None:
-            self._device.setGainMode(self._rx, 0, True)
-        else:
-            self._device.setGainMode(self._rx, 0, False)
-            self._device.setGain(self._rx, 0, gain_db)
+            return False
+        rate_changed = sample_rate_hz != self._rate
+        gain_changed = (agc, gain_db) != self._gain
+        if rate_changed:
+            if self._rate is not None:
+                self._setpoint(sample_rate_hz)
+            self._device.setSampleRate(self._rx, 0, sample_rate_hz)
+        if rate_changed or gain_changed:
+            self._device.setGainMode(self._rx, 0, agc)
+            if not agc and gain_db is not None:
+                self._device.setGain(self._rx, 0, gain_db)
         if center_freq_hz is not None:
-            if not self._hw_ppm and self._ppm != 0.0:
-                center_freq_hz = int(center_freq_hz / (1.0 + self._ppm * 1e-6))
+            if not self._hw_ppm:
+                center_freq_hz = int(center_freq_hz / (1.0 + self._config.ppm * 1e-6))
             self._device.setFrequency(self._rx, 0, center_freq_hz)
         self._applied_generation = generation
+        self._rate = sample_rate_hz
+        self._gain = (agc, gain_db)
+        return rate_changed or gain_changed
 
     def open_stream(self, cf32: int) -> None:
         """Set up and activate the CF32 RX stream."""
@@ -379,6 +514,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         self._center_requested = False
         self._sample_rate: int = int(config.sample_rate_hz)
         self._gain_db = config.gain_db
+        self._agc = config.gain_db is None if config.agc is None else config.agc
         self._config_generation = 1
         self._frequency_range: tuple[int, int] | None = None
         self._callback: Callable[[IqBlock], None] | None = None
@@ -391,6 +527,9 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         self._first_sample_delay_s: float | None = None
         self._startup_high_water_s = 0.0
         self._reader_stats = SourceStatsRecorder()
+        self._facts = IqSourceFacts()
+        self._gains: dict[str, float] = {}
+        self._levels = IqLevelMeter()
         self._failure_reason: IqFailureReason | None = None
         self._failure_detail: str | None = None
 
@@ -414,8 +553,13 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         with self._lock:
             return self._startup_high_water_s
 
-    def source_stats(self) -> SourceStats:
-        return self._reader_stats.snapshot()
+    def source_stats(self) -> IqSourceStatsSnapshot:
+        with self._lock:
+            return IqSourceStatsSnapshot(
+                **asdict(self._reader_stats.snapshot()),
+                usable_bandwidth_hz=self._facts.usable_bandwidth_hz,
+                levels=self._levels.snapshot(self._clock(), self._gains),
+            )
 
     # -- IqSource lifecycle ---------------------------------------------------
 
@@ -453,8 +597,9 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
 
     @property
     def facts(self) -> IqSourceFacts:
-        """SoapySDR sources tune independently of the radio VFO."""
-        return IqSourceFacts()
+        """Read the latest facts published by the reader after configuration."""
+        with self._lock:
+            return self._facts
 
     # -- IqSource configuration ----------------------------------------------
 
@@ -487,6 +632,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         """Request a gain change; ``None`` enables device AGC."""
         with self._lock:
             self._gain_db = None if db is None else float(db)
+            self._agc = db is None
             self._config_generation += 1
 
     def frequency_range_hz(self) -> tuple[int, int]:
@@ -547,13 +693,16 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
                         warned = True
                         logger.warning(
                             "SoapySDR device error (%s); reconnecting with backoff",
-                            exc,
+                            exc.__cause__ or exc,
                         )
             finally:
                 if session is not None:
                     session.close()
                 with self._lock:
                     self._stream_activated_at = None
+                    self._facts = IqSourceFacts()
+                    self._gains = {}
+                    self._levels = IqLevelMeter()
             if saw_live_read:
                 if warned:
                     logger.info("SoapySDR stream recovered")
@@ -567,45 +716,55 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
     def _open_session(self) -> _SoapySession:
         """Open and fully configure the device; runs on the reader thread."""
         sdr = self._sdr
-        device = sdr.Device(sdr.KwargsFromString(self._config.device_args))
-        for key, value in self._config.extra_settings.items():
-            device.writeSetting(key, value)
-
-        hw_ppm = True
-        if self._config.ppm != 0.0:
-            try:
-                device.setFrequencyCorrection(sdr.SOAPY_SDR_RX, 0, self._config.ppm)
-            except Exception:  # noqa: BLE001 - capability probe
-                hw_ppm = False
+        args = dict(sdr.KwargsFromString(self._config.device_args))
+        rule = next(
+            (
+                rule
+                for rule in SOAPY_DEVICE_RULES
+                if any(match.items() <= args.items() for match in rule.matches)
+            ),
+            None,
+        )
+        device = sdr.Device(args)
         session = _SoapySession(
             device,
             rx=sdr.SOAPY_SDR_RX,
-            ppm=self._config.ppm,
-            hw_ppm=hw_ppm,
+            config=self._config,
+            rule=rule,
         )
-        session.apply_config(*self._config_snapshot())
-        session.open_stream(sdr.SOAPY_SDR_CF32)
-        with self._lock:
-            self._stream_activated_at = self._clock()
-            self._first_sample_delay_s = None
-            self._reader_stats.activate(self._stream_activated_at)
-
-        ranges = device.getFrequencyRange(sdr.SOAPY_SDR_RX, 0)
-        with self._lock:
-            self._frequency_range = (
+        generation, center, rate, agc, gain = self._config_snapshot()
+        session.configure_device(rate)
+        session.apply_config(generation, center, rate, agc, gain)
+        session.enable_dc_correction()
+        try:
+            session.open_stream(sdr.SOAPY_SDR_CF32)
+            activated_at = self._clock()
+            session.refresh_readback(rate)
+            ranges = device.getFrequencyRange(sdr.SOAPY_SDR_RX, 0)
+            frequency_range = (
                 int(min(r.minimum() for r in ranges)),
                 int(max(r.maximum() for r in ranges)),
             )
+        except BaseException:
+            session.close()
+            raise
+        with self._lock:
+            self._stream_activated_at = activated_at
+            self._first_sample_delay_s = None
+            self._reader_stats.activate(self._stream_activated_at)
+            self._frequency_range = frequency_range
+            self._facts, self._gains = session.facts, session.gains
         return session
 
-    def _config_snapshot(self) -> tuple[int, int | None, int, float | None]:
-        """Generation, centre (``None`` until first request), rate, gain."""
+    def _config_snapshot(self) -> tuple[int, int | None, int, bool, float | None]:
+        """Generation, centre (``None`` until first request), rate, AGC, gain."""
         with self._lock:
             center = self._center_freq if self._center_requested else None
             return (
                 self._config_generation,
                 center,
                 self._sample_rate,
+                self._agc,
                 self._gain_db,
             )
 
@@ -615,8 +774,12 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         saw_live_read = False
         pending_overflow = False
         while not self._stop.is_set():
-            generation, center, rate, gain = self._config_snapshot()
-            session.apply_config(generation, center, rate, gain)
+            generation, center, rate, agc, gain = self._config_snapshot()
+            if session.apply_config(generation, center, rate, agc, gain):
+                session.refresh_readback(rate)
+                with self._lock:
+                    self._facts, self._gains = session.facts, session.gains
+                    self._levels = IqLevelMeter()
 
             read_size = min(self._block_size, max(1, int(rate * 0.02)))
             result = session.read(self._buffer, read_size, self._read_timeout_us)
@@ -656,6 +819,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
                 overflow=pending_overflow,
             )
             pending_overflow = False
+            self._levels.read(block)
             self._deliver(block)
         return saw_live_read
 

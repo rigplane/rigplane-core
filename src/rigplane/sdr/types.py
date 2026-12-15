@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import math
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+
+from rigplane.scope.stats import SourceStats
 
 if TYPE_CHECKING:
     import numpy as np
@@ -13,6 +18,7 @@ if TYPE_CHECKING:
 __all__ = [
     "IqBlock",
     "IqDisplaySettings",
+    "IqLevels",
     "IqSourceFacts",
     "IqSourceSpec",
     "IqTuning",
@@ -58,6 +64,7 @@ IqFailureReason = Literal[
     "remote_connection_refused",
     "no_device",
     "device_busy",
+    "invalid_setting",
     "stream_stalled",
     "unknown",
 ]
@@ -71,15 +78,16 @@ IQ_FAILURE_MESSAGES: dict[IqFailureReason, str] = {
     "remote_connection_refused": "The SoapyRemote server refused the connection. Check its address and that it is running.",
     "no_device": "Connect the IQ device and check that the provider can discover it.",
     "device_busy": "Close the other application using the IQ device or free its receive port.",
+    "invalid_setting": "The IQ device does not have that antenna. Pick one from the device's antenna list.",
     "stream_stalled": "Check the IQ device and its connection. Waiting for IQ samples.",
     "unknown": "The IQ provider did not identify the cause. Check the device and provider service.",
 }
 
 
 class IqSourceError(RuntimeError):
-    def __init__(self, reason: IqFailureReason) -> None:
+    def __init__(self, reason: IqFailureReason, detail: str | None = None) -> None:
         self.reason = reason
-        super().__init__(IQ_FAILURE_MESSAGES[reason])
+        super().__init__(IQ_FAILURE_MESSAGES[reason] if detail is None else detail)
 
 
 @dataclass(frozen=True)
@@ -89,6 +97,9 @@ class IqSourceFacts:
     tuning: IqTuning = "independent"
     center_offset_hz: int = 0
     usable_bandwidth_hz: int | None = None
+    dc_correction: bool | None = None
+    dc_blank_hz: int | None = None
+    antennas: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.tuning not in ("independent", "slaved"):
@@ -106,6 +117,33 @@ class IqSourceFacts:
                 raise ValueError("usable_bandwidth_hz: must be an integer or None")
             if self.usable_bandwidth_hz <= 0:
                 raise ValueError("usable_bandwidth_hz: must be positive")
+        if self.dc_correction is not None and not isinstance(self.dc_correction, bool):
+            raise ValueError("dc_correction: must be a bool or None")
+        if self.dc_blank_hz is not None and (
+            type(self.dc_blank_hz) is not int or self.dc_blank_hz < 0
+        ):
+            raise ValueError("dc_blank_hz: must be a nonnegative integer or None")
+        if not isinstance(self.antennas, tuple) or any(
+            not isinstance(name, str) or not name.strip() for name in self.antennas
+        ):
+            raise ValueError("antennas: must be a tuple of nonempty names")
+
+
+@dataclass(frozen=True)
+class IqLevels:
+    """Named device gain readback and one-second measurements in complex baseband."""
+
+    gains: dict[str, float]
+    clip_pct: float
+    rms_dbfs: float
+
+
+@dataclass(frozen=True)
+class IqSourceStatsSnapshot(SourceStats):
+    """IQ readout carried by the scope's existing source statistics interface."""
+
+    usable_bandwidth_hz: int | None = None
+    levels: IqLevels | None = None
 
 
 def _is_set(data: Mapping[str, Any], name: str) -> bool:
@@ -134,6 +172,51 @@ class IqBlock:
     overflow: bool = False
 
 
+class IqLevelMeter:
+    """Sample-weighted summaries of blocks received in the last second."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._blocks: deque[tuple[float, int, int, float]] = deque()
+        self._count = self._clipped = 0
+        self._power = 0.0
+
+    def read(self, block: IqBlock) -> None:
+        samples = block.samples
+        count = len(samples)
+        real, imag = samples.real, samples.imag
+        clipped = int(((abs(real) >= 0.98) | (abs(imag) >= 0.98)).sum())
+        power = float((real * real + imag * imag).sum(dtype="float64"))
+        if not count or not math.isfinite(power):
+            return
+        with self._lock:
+            self._expire(block.timestamp_s)
+            self._blocks.append((block.timestamp_s, count, clipped, power))
+            self._count += count
+            self._clipped += clipped
+            self._power += power
+
+    def _expire(self, now: float) -> None:
+        while self._blocks and self._blocks[0][0] <= now - 1.0:
+            _, count, clipped, power = self._blocks.popleft()
+            self._count -= count
+            self._clipped -= clipped
+            self._power -= power
+        if not self._blocks:
+            self._power = 0.0
+
+    def snapshot(self, now: float, gains: Mapping[str, float]) -> IqLevels | None:
+        with self._lock:
+            self._expire(now)
+            if not self._count:
+                return None
+            return IqLevels(
+                gains=dict(gains),
+                clip_pct=100.0 * self._clipped / self._count,
+                rms_dbfs=10.0 * math.log10(max(self._power / self._count, 1e-16)),
+            )
+
+
 @dataclass(frozen=True)
 class SdrConfig:
     """How to open a SoapySDR-backed IQ source.
@@ -142,13 +225,16 @@ class SdrConfig:
         device_args: SoapySDR kwargs string, e.g.
             ``"driver=remote,remote=127.0.0.1,remote:driver=rtlsdr"``.
         sample_rate_hz: Complex sample rate in Hz.
-        gain_db: Hardware gain in dB; ``None`` = device AGC.
+        gain_db: Hardware gain in dB; ``None`` leaves gain to the AGC policy.
         ppm: Frequency error correction in ppm.
         freq_offset_hz: IF-tap offset in Hz; ``0`` = antenna tap.
         invert_spectrum: Flip the frequency axis (conjugate the samples).
         span_hz: Display span in Hz; ``None`` = full sample rate.
         extra_settings: Driver settings (e.g. ``direct_samp=2`` for
             RTL-SDR V3 HF); stored read-only.
+        antenna: Exact device antenna name; ``None`` leaves selection to the device.
+        agc: Force automatic/manual gain; ``None`` selects AGC when gain is unset.
+        agc_setpoint_dbfs: Optional hardware AGC target for supporting drivers.
     """
 
     device_args: str
@@ -161,6 +247,9 @@ class SdrConfig:
     extra_settings: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType[str, str]({})
     )
+    antenna: str | None = None
+    agc: bool | None = None
+    agc_setpoint_dbfs: float | None = None
 
     def __post_init__(self) -> None:
         # Wrap any plain mapping so every construction path stores a
@@ -186,6 +275,9 @@ class SdrConfig:
                 self.invert_spectrum,
                 self.span_hz,
                 tuple(sorted(self.extra_settings.items())),
+                self.antenna,
+                self.agc,
+                self.agc_setpoint_dbfs,
             )
         )
 
@@ -228,6 +320,23 @@ class SdrConfig:
 
         if _is_set(data, "gain_db"):
             values["gain_db"] = cls._real_number(data, "gain_db")
+
+        if _is_set(data, "antenna"):
+            antenna = data["antenna"]
+            if not isinstance(antenna, str) or not antenna.strip():
+                raise ValueError("antenna: must be a nonempty string")
+            values["antenna"] = antenna
+
+        if _is_set(data, "agc"):
+            if not isinstance(data["agc"], bool):
+                raise ValueError("agc: must be a bool")
+            values["agc"] = data["agc"]
+
+        if _is_set(data, "agc_setpoint_dbfs"):
+            setpoint = cls._real_number(data, "agc_setpoint_dbfs")
+            if not math.isfinite(setpoint):
+                raise ValueError("agc_setpoint_dbfs: must be finite")
+            values["agc_setpoint_dbfs"] = setpoint
 
         if _is_set(data, "ppm"):
             values["ppm"] = cls._real_number(data, "ppm")
