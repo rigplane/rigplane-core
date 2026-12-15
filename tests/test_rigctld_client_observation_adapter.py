@@ -100,7 +100,8 @@ async def test_cli_web_startup_banner_shows_external_rigctld_endpoint(
             patch("rigplane.cli.logging.basicConfig", autospec=True),
             patch("rigplane.cli.os._exit", side_effect=exit_as_exception),
             patch(
-                "rigplane.web.server._install_shutdown_signal_handlers", stop_after_start
+                "rigplane.web.server._install_shutdown_signal_handlers",
+                stop_after_start,
             ),
         ):
             try:
@@ -128,7 +129,9 @@ async def test_cli_web_startup_banner_shows_external_rigctld_endpoint(
             "--no-discovery",
         ]
         assert await asyncio.to_thread(invoke_main, argv) == 0
-        assert f"  Radio:    External rigctld at {host}:{port}" in capsys.readouterr().out
+        assert (
+            f"  Radio:    External rigctld at {host}:{port}" in capsys.readouterr().out
+        )
 
 
 @pytest.mark.asyncio
