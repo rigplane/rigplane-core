@@ -54,6 +54,7 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import await_until
 from rigplane.web.protocol import decode_json
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
@@ -659,6 +660,21 @@ class _RuntimeTaskAdapter:
             if self._ports
             else None
         )
+
+    def rigctld_connection_tasks(
+        self, writer: asyncio.StreamWriter
+    ) -> set[asyncio.Task[Any]]:
+        ports = _probe_connection_ports(writer)
+        if ports is None:
+            return set()
+        rigctld = getattr(self._stack, "rigctld", None)
+        matches: set[asyncio.Task[Any]] = set()
+        for task in getattr(rigctld, "_client_tasks", ()):
+            frame = getattr(task.get_coro(), "cr_frame", None)
+            peer = None if frame is None else frame.f_locals.get("writer")
+            if _probe_connection_ports(peer) == ports:
+                matches.add(task)
+        return matches
 
     def install(self) -> None:
         web = self._stack.web
@@ -2023,9 +2039,21 @@ class SoakDriver:
         except (OSError, asyncio.TimeoutError) as exc:
             failed_step = f"io: {exc!r}"
         finally:
+            server_tasks = (
+                self._runtime_task_adapter.rigctld_connection_tasks(writer)
+                if self._runtime_task_adapter is not None
+                else set()
+            )
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
+            if server_tasks:
+                # The local close does not join the server's retirement.
+                await await_until(
+                    lambda: all(task.done() for task in server_tasks),
+                    timeout=_TRANSIENT_DRAIN_TIMEOUT_S,
+                    description="the replay's server-side connection retiring",
+                )
         if failed_step is None:
             self._counts["rigctldReplays"] += 1
         else:
