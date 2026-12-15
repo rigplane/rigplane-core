@@ -14,16 +14,21 @@ from .models import (
     GrantedSubscription,
     GrantedView,
     NativeFrame,
-    ScopeLevels,
+    RenderedFrame,
+    RenderRequest,
     RequestState,
+    Resolution,
+    ScopeDemand,
+    ScopeLevels,
     ScopeSample,
     ScopeSourcePlugin,
-    ScopeDemand,
     ScopeTarget,
     ScopeWireFrame,
     SourceCapabilities,
     Subscription,
     View,
+    ViewRenderingSource,
+    intersect_coverage,
 )
 from .resample import max_hold
 
@@ -45,6 +50,9 @@ class _Source:
     plugin: ScopeSourcePlugin
     on_demand: Callable[[ScopeDemand], Awaitable[None]] | None = None
     retry_interval: float | None = None
+    renderer: ViewRenderingSource | None = None
+    unsubscribe_render: Callable[[], None] | None = None
+    renders_ready: bool = False
     retry_task: asyncio.Task[None] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     clients: set[HubSubscription | NativeScopeSubscription] = field(default_factory=set)
@@ -66,14 +74,6 @@ async def _finish(operation: Awaitable[None]) -> None:
     task.result()
     if cancelled:
         raise asyncio.CancelledError
-
-
-def _intersection(view: View, coverage: Coverage | None) -> Coverage | None:
-    if coverage is None:
-        return None
-    start = max(view.start_hz, coverage.start_hz)
-    end = min(view.end_hz, coverage.end_hz)
-    return Coverage(start, end) if start < end else None
 
 
 _Delivery = TypeVar("_Delivery")
@@ -151,10 +151,24 @@ class HubSubscription(_Subscription[tuple[GrantedSubscription, bytes]]):
         source: _Source,
         request: Subscription,
         granted: GrantedSubscription,
+        resolution: Resolution,
     ) -> None:
         super().__init__(hub, source, granted.max_fps)
         self._request = request
         self.granted = granted
+        self._canonical_view = granted.view
+        self._view_resolution = resolution == "view"
+        self._render_request = (
+            RenderRequest(request.view, granted.width)
+            if source.renderer is not None and granted.max_fps > 0
+            else None
+        )
+        self._has_rendered = False
+
+    def _clear_render_frames(self) -> None:
+        self._has_rendered = False
+        self._latest = self._pending = None
+        self._ready.clear()
 
     async def receive(self) -> bytes:
         return (await self.receive_delivery())[1]
@@ -214,7 +228,8 @@ class ScopeHub:
     ) -> None:
         if source_id in self._sources:
             raise ValueError(f"duplicate scope source: {source_id}")
-        self._sources[source_id] = _Source(plugin, on_demand, retry_interval)
+        renderer = plugin if isinstance(plugin, ViewRenderingSource) else None
+        self._sources[source_id] = _Source(plugin, on_demand, retry_interval, renderer)
 
     async def restart(self, source_id: str, configure: Callable[[], None]) -> None:
         """Reconfigure under the source lock and retain its subscriptions."""
@@ -229,6 +244,8 @@ class ScopeHub:
                     source.health.clear()
                     for client in source.clients:
                         client._clear_frames()
+                        if isinstance(client, HubSubscription):
+                            client._has_rendered = False
                     await self._stop(source)
                 configure()
                 if demanded:
@@ -302,6 +319,7 @@ class ScopeHub:
                 source.clients.add(subscription)
                 try:
                     await self._notify_demand(source)
+                    self._update_renders(request.source_id, source)
                 except BaseException:
                     subscription._discard()
                     source.clients.remove(subscription)
@@ -327,7 +345,17 @@ class ScopeHub:
             source.unsubscribe = source.plugin.on_frame(
                 lambda frame: self._receive_frame(source_id, source, generation, frame)
             )
+            if source.renderer is not None:
+
+                def receive_render(frame: RenderedFrame) -> None:
+                    self._loop.call_soon_threadsafe(
+                        self._on_render, source_id, source, generation, frame
+                    )
+
+                source.unsubscribe_render = source.renderer.on_render(receive_render)
             await source.plugin.start()
+            if source.clients:
+                self._update_renders(source_id, source)
         except BaseException:
             try:
                 self._detach(source)
@@ -396,25 +424,30 @@ class ScopeHub:
                 # in-view crop.
                 grant.coverage
                 if isinstance(request.view, FollowView)
-                else _intersection(grant.view, grant.coverage),
-                # No upsampling: a request wider than the source's
-                # native bins is granted at native resolution, and
-                # the granted message reports the actual width.
+                else intersect_coverage(grant.view, grant.coverage),
+                # Fixed sources cap the grant at the observed native width.
                 min(request.width, native_width)
-                if native_width is not None
+                if caps.resolution == "fixed" and native_width is not None
                 else request.width,
                 min(request.max_fps, caps.max_fps),
                 request.request_seq,
                 _request_state(source, request),
             ),
+            caps.resolution,
         )
 
     @staticmethod
     def _detach(source: _Source) -> None:
         source.generation += 1
-        if source.unsubscribe is not None:
-            unsubscribe, source.unsubscribe = source.unsubscribe, None
-            unsubscribe()
+        source.renders_ready = False
+        try:
+            if source.unsubscribe is not None:
+                unsubscribe, source.unsubscribe = source.unsubscribe, None
+                unsubscribe()
+        finally:
+            if source.unsubscribe_render is not None:
+                unsubscribe, source.unsubscribe_render = source.unsubscribe_render, None
+                unsubscribe()
 
     async def _unsubscribe(
         self, client: HubSubscription | NativeScopeSubscription
@@ -430,7 +463,13 @@ class ScopeHub:
                 return
             client._discard()
             source.clients.remove(client)
+            source_id = (
+                client._request.source_id
+                if isinstance(client, HubSubscription)
+                else client._target.source_id
+            )
             try:
+                self._update_renders(source_id, source)
                 await self._notify_demand(source)
             finally:
                 if not any(c._max_fps > 0 for c in source.clients):
@@ -458,6 +497,87 @@ class ScopeHub:
         source.stop_pending = True
         await source.plugin.stop(release=not source.clients)
         source.stop_pending = False
+
+    @staticmethod
+    def _update_renders(source_id: str, source: _Source) -> None:
+        if source.renderer is None:
+            return
+        requests = tuple(
+            dict.fromkeys(
+                client._render_request
+                for client in source.clients
+                if isinstance(client, HubSubscription)
+                and client._render_request is not None
+            )
+        )
+        try:
+            source.renderer.set_renders(requests)
+        except Exception as exc:
+            logger.warning("Scope source %s set_renders failed: %s", source_id, exc)
+            source.renders_ready = False
+            for client in source.clients:
+                if isinstance(client, HubSubscription) and client._has_rendered:
+                    client._clear_render_frames()
+        else:
+            source.renders_ready = True
+
+    def _on_render(
+        self, source_id: str, source: _Source, generation: int, rendered: RenderedFrame
+    ) -> None:
+        if generation != source.generation or not source.renders_ready:
+            return
+        request, view, frame = rendered.request, rendered.view, rendered.frame
+        clients = [
+            client
+            for client in source.clients
+            if isinstance(client, HubSubscription)
+            and client._render_request == request
+            and client.granted.receiver == frame.receiver
+        ]
+        if not clients:
+            return
+        coverage = rendered.coverage
+        seq = source.sequences.get(frame.receiver, 0) + 1
+        source.sequences[frame.receiver] = seq
+        levels = (
+            ScopeLevels(frame.level_max, frame.db_floor, frame.db_per_pixel)
+            if frame.level_max is not None and frame.db_per_pixel is not None
+            else None
+        )
+        encoded: dict[bool, bytes] = {}
+        for client in clients:
+            has_levels = levels is not None and "ext" in client._request.features
+            if has_levels not in encoded:
+                encoded[has_levels] = self._encoder(
+                    ScopeWireFrame(
+                        source.plugin.kind,
+                        source_id,
+                        frame.receiver,
+                        view.start_hz,
+                        view.end_hz,
+                        coverage.start_hz if coverage else view.start_hz,
+                        coverage.end_hz if coverage else view.start_hz,
+                        request.width,
+                        frame.pixels,
+                        frame.out_of_range,
+                        frame.epoch,
+                        seq % (2**32),
+                        None,
+                        levels=levels if has_levels else None,
+                    )
+                )
+            grant = client.granted
+            state = grant.request_state
+            if state == "pending" and source.plugin.view_settled(frame.receiver):
+                state = "settled"
+            client.granted = replace(
+                grant, view=view, coverage=coverage, request_state=state
+            )
+            if not client._has_rendered:
+                # A queued canonical line belongs to the fallback period.
+                client._clear_render_frames()
+                client._has_rendered = True
+            client._offer((client.granted, encoded[has_levels]))
 
     def _receive_frame(
         self, source_id: str, source: _Source, generation: int, frame: NativeFrame
@@ -505,6 +625,7 @@ class ScopeHub:
             if frame.native_width is not None
             else source.plugin.capabilities().native_width_for(frame.receiver)
         )
+        renders_changed = False
         for client in tuple(source.clients):
             if isinstance(client, NativeScopeSubscription):
                 if client._target.receiver == frame.receiver:
@@ -512,12 +633,24 @@ class ScopeHub:
                 continue
             if client.granted.receiver != frame.receiver:
                 continue
-            client.granted = replace(
-                client.granted,
-                width=min(client._request.width, native_width)
-                if native_width is not None
-                else client._request.width,
-            )
+            if not client._view_resolution:
+                client.granted = replace(
+                    client.granted,
+                    width=min(client._request.width, native_width)
+                    if native_width is not None
+                    else client._request.width,
+                )
+            if (
+                client._render_request is not None
+                and client._render_request.width != client.granted.width
+            ):
+                client._render_request = RenderRequest(
+                    client._request.view, client.granted.width
+                )
+                client._clear_render_frames()
+                renders_changed = True
+            if client._has_rendered:
+                continue
             if client.granted.request_state == "pending" and (
                 source.plugin.view_settled(frame.receiver)
             ):
@@ -536,15 +669,15 @@ class ScopeHub:
                     view = source.plugin.resolve_view(
                         client._request.view, frame.receiver
                     )
-                    coverage = _intersection(view, frame.coverage)
+                    coverage = intersect_coverage(view, frame.coverage)
                 else:
                     view = source.plugin.resolve_follow(
                         client._request.view, frame.coverage, frame.receiver
                     )
                     coverage = frame.coverage
             else:
-                view = grant.view
-                coverage = _intersection(view, frame.coverage)
+                view = client._canonical_view
+                coverage = intersect_coverage(view, frame.coverage)
             client.granted = replace(grant, view=view, coverage=coverage)
             if grant.max_fps == 0:
                 # Passive attach (MOR-4385): the grant tracks the source
@@ -554,7 +687,7 @@ class ScopeHub:
             # The wire frame always carries the in-view intersection
             # (ScopeWireFrame requires coverage inside view) while the
             # grant above keeps the truthful native coverage.
-            wire_coverage = _intersection(view, frame.coverage)
+            wire_coverage = intersect_coverage(view, frame.coverage)
             has_levels = (
                 "ext" in client._request.features
                 and frame.level_max is not None
@@ -592,3 +725,5 @@ class ScopeHub:
                     )
                 )
             client._offer((client.granted, encoded[key]))
+        if renders_changed:
+            self._update_renders(source_id, source)
