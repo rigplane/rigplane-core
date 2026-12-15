@@ -115,6 +115,7 @@ class ScopeSession:
         self.observed: ScopeState | None = None
         self._original: ScopeState | None = None
         self._reread_pending = False
+        self._adopt_flags = True
         # Reconnect verdicts use snapshots, while observed stays optimistic.
         self._proven: tuple[bool, bool] | None = None
         # One attempt is enabling; a retry follows a mismatching read.
@@ -363,7 +364,8 @@ class ScopeSession:
                 return
         key = (receiver, name)
         cached = self._applied.get(key)
-        self._adopt_external(key, value)
+        if self._adopt_flags or name not in ("scope_on", "output_on"):
+            self._adopt_external(key, value)
         if (
             key in self._uncertain
             and key not in self._writing
@@ -600,12 +602,16 @@ class ScopeSession:
             self._last_frames_all_zero,
         )
 
-    async def _read_flags(self) -> ScopeState:
-        state = await self._read()
-        self._proven = (state.scope_on, state.output_on)
-        self.observe("scope_on", state.scope_on)
-        self.observe("output_on", state.output_on)
-        return state
+    async def _read_flags(self, *, adopt: bool = True) -> ScopeState:
+        self._adopt_flags = adopt
+        try:
+            state = await self._read()
+            self._proven = (state.scope_on, state.output_on)
+            self.observe("scope_on", state.scope_on)
+            self.observe("output_on", state.output_on)
+            return state
+        finally:
+            self._adopt_flags = True
 
     async def user_enable(self) -> ScopeState:
         """The operator's explicit "turn the panorama on" (MOR-5640).
@@ -821,7 +827,7 @@ class ScopeSession:
         ):
             self._applied.clear()
             self._acked.clear()
-            state = await self._read_flags()
+            state = await self._read_flags(adopt=not self._reread_pending)
             self._original = state
             self.observed = self._original
             if self._original.output_on:
@@ -834,7 +840,7 @@ class ScopeSession:
             assert self._original is not None
             if self._reread_pending and state is None:
                 try:
-                    state = await self._read_flags()
+                    state = await self._read_flags(adopt=False)
                 except (CommandError, TimeoutError, asyncio.TimeoutError):
                     return
             panel = (

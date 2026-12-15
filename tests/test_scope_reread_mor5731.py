@@ -77,6 +77,51 @@ async def test_invalidate_reads_before_reasserting_scope(virtual_clock) -> None:
     assert flags.events == []
 
 
+@pytest.mark.parametrize("civ_observations", [False, True])
+async def test_reconnect_read_preserves_user_enable_intent(
+    virtual_clock, civ_observations: bool
+) -> None:
+    flags = _Flags()
+    session = await _demanded_session(virtual_clock, flags)
+    if civ_observations:
+        read = flags.read
+
+        async def observed_read() -> ScopeState:
+            state = await read()
+            session.observe("scope_on", state.scope_on)
+            session.observe("output_on", state.output_on)
+            return state
+
+        session._read = observed_read
+    await session.user_enable()
+    assert session._desired[0, "scope_on"] is True
+    flags.state = ScopeState(False, False)
+    session.invalidate_now(connection_epoch=1)
+    assert session._acked[0, "scope_on"] is True
+    flags.events.clear()
+
+    await session.set_ready(True)
+
+    assert flags.events == [
+        "read",
+        ("scope_on", True, 0),
+        ("output_on", True, 0),
+    ]
+    assert session._desired[0, "scope_on"] is True
+    assert flags.state == ScopeState(True, True)
+    assert session._proven == (False, False)
+    assert session.observed == ScopeState(True, True)
+    assert session._reread_pending
+    flags.events.clear()
+
+    await session.reconcile()
+
+    assert flags.events == ["read"]
+    assert session._proven == (True, True)
+    assert session._desired[0, "scope_on"] is True
+    assert not session._reread_pending
+
+
 @pytest.mark.parametrize(
     ("state", "cause"),
     [(ScopeState(False, False), "scope_off"), (ScopeState(True, False), "output_off")],

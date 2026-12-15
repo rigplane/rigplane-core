@@ -11,7 +11,13 @@ from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.scope_session import ScopeState
 from rigplane.scope.models import FollowView, Subscription
 from rigplane.testing.timing import await_until
-from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_subscription
+from rigplane.web.protocol import (
+    ScopeEnableRequest,
+    decode_scope_enable_result,
+    decode_scope_frame_v2,
+    encode_scope_enable,
+    encode_scope_subscription,
+)
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom.scope_control import ScopeControlSimulator
 
@@ -55,8 +61,13 @@ class _RebootScopeRadio(ScopeControlSimulator):
 @pytest.mark.parametrize(
     ("model", "address", "model_id"), _PROFILES, ids=[p[0] for p in _PROFILES]
 )
+@pytest.mark.parametrize("enable_before_reboot", [False, True])
 async def test_scope_frames_return_after_power_cycle_without_enable(
-    model: str, address: int, model_id: bytes, monkeypatch: pytest.MonkeyPatch
+    model: str,
+    address: int,
+    model_id: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_before_reboot: bool,
 ) -> None:
     sim = _RebootScopeRadio(address, model_id)
     await sim.start()
@@ -89,6 +100,7 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 f"http://127.0.0.1:{server.port}/api/v1/scope"
             ) as ws:
                 frames = 0
+                enable_received = asyncio.Event()
 
                 async def receive() -> None:
                     nonlocal frames
@@ -98,6 +110,10 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                             frames += 1
                         elif message.type is aiohttp.WSMsgType.TEXT:
                             assert '"type":"error"' not in message.data
+                            if message.json().get("type") == "enable_result":
+                                result = decode_scope_enable_result(message.data)
+                                assert result.scope_on and result.output_on
+                                enable_received.set()
 
                 reader = asyncio.create_task(receive())
                 await ws.send_str(
@@ -115,6 +131,10 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 )
                 await await_until(lambda: frames > 0, timeout=10)
                 session = radio.scope_session()
+                if enable_before_reboot:
+                    await ws.send_str(encode_scope_enable(ScopeEnableRequest()))
+                    await await_until(enable_received.is_set, timeout=10)
+                    assert session._desired[0, "scope_on"] is True
                 read_flags = session._read
 
                 async def gated_read_flags() -> ScopeState:
@@ -161,6 +181,9 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 )
                 allow_verification.set()
                 await await_until(lambda: sim._scope_11 == 1, timeout=recovery_timeout)
+                assert sim._scope_10 == sim._scope_11 == 1
+                if enable_before_reboot:
+                    assert session._desired[0, "scope_on"] is True
                 # Soft reconnect; full: test_acked_but_unapplied_enable_is_retried.
                 assert ready_states[-1][2] is True
                 before_recovered_frame = frames
