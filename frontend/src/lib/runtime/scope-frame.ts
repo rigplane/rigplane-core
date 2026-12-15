@@ -47,60 +47,61 @@ export type ScopeParseError = 'short header' | 'message type' | 'pixel length' |
 export type ScopeParseResult = { readonly ok: true; readonly frame: ScopeFrame }
   | { readonly ok: false; readonly reason: ScopeParseError };
 
-/** Source kinds in header byte 1 order. */
-const SCOPE_SOURCES = ['radio', 'audio_fft', 'iq_fft'] as const;
-/** Header `<BBBBHHIIqdddd`: type, source, flags, source-id length, receiver, width, epoch, seq, sent-at, view, coverage. */
-const SCOPE_HEADER_BYTES = 56;
-/**
- * MOR-5509 S1 (design 3.7) flag bits: 0x01 out of range, 0x02 pixels, 0x04
- * device-id block, 0x08 extension area. A bit outside this mask, like a
- * source kind outside `SCOPE_SOURCES`, is a newer sender's: the frame is
- * refused (`flags` / `source`) and the stream drops it without clearing the
- * live trace. Future per-frame facts are TLVs, never new bits.
- */
-const SCOPE_KNOWN_FLAGS = 0x0F;
-/** Extension TLV type 0x01: u8 level_max, f32 LE db_floor, f32 LE db_per_step. */
-const SCOPE_TLV_LEVELS = 0x01;
-const SCOPE_LEVELS_BYTES = 9;
-
-/** The identity alphabet both decoders accept: printable ASCII, non-empty. */
-function scopeIdentity(bytes: Uint8Array): string | null {
-  return bytes.length === 0 || bytes.some(byte => byte < 33 || byte > 126)
-    ? null : String.fromCharCode(...bytes);
-}
-
-/**
- * The extension area: u16 LE total length, then `u8 type, u8 len, value[len]`
- * records. An unknown type is skipped by its length; a known type with the
- * wrong length, or a record running past the area, is a malformed frame.
- */
-function parseScopeExtension(wire: DataView, start: number): { ok: true; levels?: ScopeLevels; end: number } | { ok: false } {
-  const malformed = { ok: false as const };
-  if (start + 2 > wire.byteLength) return malformed;
-  const end = start + 2 + wire.getUint16(start, true);
-  if (end > wire.byteLength) return malformed;
-  let levels: ScopeLevels | undefined;
-  let offset = start + 2;
-  while (offset < end) {
-    if (offset + 2 > end) return malformed;
-    const type = wire.getUint8(offset);
-    const length = wire.getUint8(offset + 1);
-    offset += 2;
-    if (offset + length > end) return malformed;
-    if (type === SCOPE_TLV_LEVELS) {
-      if (length !== SCOPE_LEVELS_BYTES || levels !== undefined) return malformed;
-      const levelMax = wire.getUint8(offset);
-      const dbFloor = wire.getFloat32(offset + 1, true);
-      const dbPerStep = wire.getFloat32(offset + 5, true);
-      if (!validScopeLevels({ levelMax, dbFloor, dbPerStep })) return malformed;
-      levels = Object.freeze({ levelMax, dbFloor, dbPerStep });
-    }
-    offset += length;
-  }
-  return { ok: true, levels, end };
-}
-
+/** Stringified into the page by the journey witness (operator-journey.spec.ts); must not reference module scope. */
 export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScopeContext): ScopeParseResult {
+  /** Source kinds in header byte 1 order. */
+  const SCOPE_SOURCES = ['radio', 'audio_fft', 'iq_fft'] as const;
+  /** Header `<BBBBHHIIqdddd`: type, source, flags, source-id length, receiver, width, epoch, seq, sent-at, view, coverage. */
+  const SCOPE_HEADER_BYTES = 56;
+  /**
+   * MOR-5509 S1 (design 3.7) flag bits: 0x01 out of range, 0x02 pixels, 0x04
+   * device-id block, 0x08 extension area. A bit outside this mask, like a
+   * source kind outside `SCOPE_SOURCES`, is a newer sender's: the frame is
+   * refused (`flags` / `source`) and the stream drops it without clearing the
+   * live trace. Future per-frame facts are TLVs, never new bits.
+   */
+  const SCOPE_KNOWN_FLAGS = 0x0F;
+  /** Extension TLV type 0x01: u8 level_max, f32 LE db_floor, f32 LE db_per_step. */
+  const SCOPE_TLV_LEVELS = 0x01;
+  const SCOPE_LEVELS_BYTES = 9;
+
+  /** The identity alphabet both decoders accept: printable ASCII, non-empty. */
+  function scopeIdentity(bytes: Uint8Array): string | null {
+    return bytes.length === 0 || bytes.some(byte => byte < 33 || byte > 126)
+      ? null : String.fromCharCode(...bytes);
+  }
+
+  /**
+   * The extension area: u16 LE total length, then `u8 type, u8 len, value[len]`
+   * records. An unknown type is skipped by its length; a known type with the
+   * wrong length, or a record running past the area, is a malformed frame.
+   */
+  function parseScopeExtension(wire: DataView, start: number): { ok: true; levels?: ScopeLevels; end: number } | { ok: false } {
+    const malformed = { ok: false as const };
+    if (start + 2 > wire.byteLength) return malformed;
+    const end = start + 2 + wire.getUint16(start, true);
+    if (end > wire.byteLength) return malformed;
+    let levels: ScopeLevels | undefined;
+    let offset = start + 2;
+    while (offset < end) {
+      if (offset + 2 > end) return malformed;
+      const type = wire.getUint8(offset);
+      const length = wire.getUint8(offset + 1);
+      offset += 2;
+      if (offset + length > end) return malformed;
+      if (type === SCOPE_TLV_LEVELS) {
+        if (length !== SCOPE_LEVELS_BYTES || levels !== undefined) return malformed;
+        const levelMax = wire.getUint8(offset);
+        const dbFloor = wire.getFloat32(offset + 1, true);
+        const dbPerStep = wire.getFloat32(offset + 5, true);
+        if (!validScopeLevels({ levelMax, dbFloor, dbPerStep })) return malformed;
+        levels = Object.freeze({ levelMax, dbFloor, dbPerStep });
+      }
+      offset += length;
+    }
+    return { ok: true, levels, end };
+  }
+
   if (buffer.byteLength < SCOPE_HEADER_BYTES) return { ok: false, reason: 'short header' };
   const wire = new DataView(buffer);
   if (wire.getUint8(0) !== 2) return { ok: false, reason: 'message type' };

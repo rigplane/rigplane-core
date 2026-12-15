@@ -38,6 +38,16 @@ describe('shared enable control documents (MOR-5640)', () => {
 const load = (name: string) => loadScopeWireGolden(name).buffer;
 const context = { source: 'radio' as const, sourceId: 'ignored-control-hint', epoch: 900, mode: 3 };
 
+const malformedHeaderCases = [
+  ['source', (wire: DataView) => wire.setUint8(1, 3)],
+  ['flags', (wire: DataView) => wire.setUint8(2, 0x10)],
+  ['source id', (wire: DataView) => wire.setUint8(56, 32)],
+  ['width', (wire: DataView) => wire.setUint16(6, 0, true)],
+  ['sent time', (wire: DataView) => wire.setBigInt64(16, -2n, true)],
+  ['view NaN', (wire: DataView) => wire.setFloat64(24, NaN, true)],
+  ['coverage outside view', (wire: DataView) => wire.setFloat64(40, 0, true)],
+] as const;
+
 /** Where the bins start (design 3.7): source id, device-id block (0x04), extension area (0x08). */
 function pixelOffset(buffer: ArrayBuffer): number {
   const wire = new DataView(buffer);
@@ -82,15 +92,7 @@ describe('shared Python v2 scope wire fixtures', () => {
       view: { startHz: expected.view_start_hz, endHz: expected.view_end_hz },
       coverage: { startHz: expected.coverage_start_hz, endHz: expected.coverage_end_hz } });
   });
-  it.each([
-    ['source', (wire: DataView) => wire.setUint8(1, 3)],
-    ['flags', (wire: DataView) => wire.setUint8(2, 0x10)],
-    ['source id', (wire: DataView) => wire.setUint8(56, 32)],
-    ['width', (wire: DataView) => wire.setUint16(6, 0, true)],
-    ['sent time', (wire: DataView) => wire.setBigInt64(16, -2n, true)],
-    ['view NaN', (wire: DataView) => wire.setFloat64(24, NaN, true)],
-    ['coverage outside view', (wire: DataView) => wire.setFloat64(40, 0, true)],
-  ] as const)('rejects malformed %s', (_name, mutate) => {
+  it.each(malformedHeaderCases)('rejects malformed %s', (_name, mutate) => {
     const buffer = load('radio.bin'); mutate(new DataView(buffer));
     expect(parseCurrentScopeFrame(buffer, context).ok).toBe(false);
   });
@@ -137,6 +139,77 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
   /** A plain frame with one levels TLV; the mutation points are its area's offsets. */
   const levelsFrame = () => scopeWire({ source: 'iq_fft', receiver: null, extension: [{ type: 0x01, levels: LEVELS }] });
   const EXT_LENGTH = 56 + 'scope'.length, TLV_TYPE = EXT_LENGTH + 2, LEVEL_MAX = TLV_TYPE + 2;
+
+  const malformedExtensionCases = [
+    ['the area runs past the frame', (wire: DataView) => wire.setUint16(EXT_LENGTH, 20, true)],
+    ['a TLV header is cut', (wire: DataView) => wire.setUint16(EXT_LENGTH, 1, true)],
+    ['a TLV value overruns the area', (wire: DataView) => wire.setUint8(TLV_TYPE + 1, 10)],
+    ['the levels TLV has another length', (wire: DataView) => { wire.setUint16(EXT_LENGTH, 10, true); wire.setUint8(TLV_TYPE + 1, 8); }],
+    ['a dB value is not a number', (wire: DataView) => wire.setFloat32(LEVEL_MAX + 1, NaN, true)],
+  ] as const;
+
+  const malformedDeviceIdCases = [
+    ['the length byte is missing', (bytes: Uint8Array) => bytes.slice(0, 61)],
+    ['the id is empty', (bytes: Uint8Array) => { bytes[61] = 0; return bytes; }],
+    ['the id is not printable ASCII', (bytes: Uint8Array) => { bytes[62] = 10; return bytes; }],
+    ['the id runs past the frame', (bytes: Uint8Array) => bytes.slice(0, 62)],
+  ] as const;
+
+  it('decodes golden and malformed frames from its source alone, as the journey witness does', () => {
+    const standalone = new Function(`return (${parseCurrentScopeFrame.toString()})`)() as typeof parseCurrentScopeFrame;
+    const compare = (buffer: ArrayBuffer, ok: boolean) => {
+      const expected = parseCurrentScopeFrame(buffer, context);
+      const actual = standalone(buffer, context);
+      expect(expected.ok).toBe(ok);
+      // Includes every frame field on success and the exact reason on rejection.
+      expect(actual).toEqual(expected);
+      if (actual.ok) {
+        expect(Object.isFrozen(actual.frame)).toBe(true);
+        if (actual.frame.levels) expect(Object.isFrozen(actual.frame.levels)).toBe(true);
+        if (actual.frame.pixels) {
+          expect(actual.frame.pixels.buffer).toBe(buffer);
+          expect(actual.frame.pixels.byteOffset).toBe(pixelOffset(buffer));
+        }
+      }
+      return actual;
+    };
+    for (const name of names) {
+      const { buffer, expected } = loadScopeWireGolden(name);
+      expect(compare(buffer, true)).toEqual({ ok: true, frame: scopeWireGoldenFrame(expected) });
+    }
+    for (const buffer of [designFrame(), scopeWire(), scopeWire({ extension: [] }),
+      scopeWire({ extension: [{ type: 0x01, levels: { ...LEVELS, dbPerStep: 0.1 } }] }),
+      scopeWire({ extension: [{ type: 0x7f, value: new Uint8Array([1, 2, 3]) },
+        { type: 0x01, levels: LEVELS }, { type: 0x02, value: new Uint8Array() }] }),
+    ]) compare(buffer, true);
+    for (const boundary of loadScopeLevelsContract().cases) {
+      if (boundary.wireRepresentable) {
+        compare(scopeWire({ extension: [{ type: 0x01, levels: boundary.levels }] }), boundary.accepted);
+      }
+    }
+    for (const [, mutate] of malformedHeaderCases) {
+      const buffer = load('radio.bin'); mutate(new DataView(buffer));
+      compare(buffer, false);
+    }
+    for (const bit of [0x10, 0x20, 0x40, 0x80]) {
+      const buffer = load('radio.bin'); new DataView(buffer).setUint8(2, 2 | bit);
+      compare(buffer, false);
+    }
+    const v1 = load('radio.bin'); new DataView(v1).setUint8(0, 1);
+    const original = new Uint8Array(load('radio.bin'));
+    const trailing = new Uint8Array(original.length + 1); trailing.set(original);
+    for (const buffer of [v1, original.buffer.slice(0, -1), new ArrayBuffer(55), trailing.buffer]) {
+      compare(buffer, false);
+    }
+    for (const [, mutate] of malformedExtensionCases) {
+      const buffer = levelsFrame(); mutate(new DataView(buffer));
+      compare(buffer, false);
+    }
+    compare(scopeWire({ extension: [{ type: 0x01, levels: LEVELS }, { type: 0x01, levels: LEVELS }] }), false);
+    for (const [, mutate] of malformedDeviceIdCases) {
+      compare(mutate(new Uint8Array(scopeWire({ deviceId: 'x' }))).buffer as ArrayBuffer, false);
+    }
+  });
 
   it.each(loadScopeLevelsContract().cases)('matches the producer levels domain: $name', boundary => {
     const { levels } = boundary;
@@ -190,13 +263,7 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     // 2 (length) + 5 (unknown) + 11 (levels) + 2 (empty unknown) bytes of area before the bins.
     expect(frame.frame.pixels!.byteOffset).toBe(56 + 'scope'.length + 20);
   });
-  it.each([
-    ['the area runs past the frame', (wire: DataView) => wire.setUint16(EXT_LENGTH, 20, true)],
-    ['a TLV header is cut', (wire: DataView) => wire.setUint16(EXT_LENGTH, 1, true)],
-    ['a TLV value overruns the area', (wire: DataView) => wire.setUint8(TLV_TYPE + 1, 10)],
-    ['the levels TLV has another length', (wire: DataView) => { wire.setUint16(EXT_LENGTH, 10, true); wire.setUint8(TLV_TYPE + 1, 8); }],
-    ['a dB value is not a number', (wire: DataView) => wire.setFloat32(LEVEL_MAX + 1, NaN, true)],
-  ] as const)('rejects a frame whose extension area is malformed: %s', (_name, mutate) => {
+  it.each(malformedExtensionCases)('rejects a frame whose extension area is malformed: %s', (_name, mutate) => {
     const buffer = levelsFrame(); mutate(new DataView(buffer));
     expect(parseCurrentScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'extension' });
   });
@@ -205,12 +272,7 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     expect(parseCurrentScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'extension' });
   });
   // `scopeWire({ deviceId: 'x' })`: header, `scope`, `01 78`, four bins — the length byte is at 61.
-  it.each([
-    ['the length byte is missing', (bytes: Uint8Array) => bytes.slice(0, 61)],
-    ['the id is empty', (bytes: Uint8Array) => { bytes[61] = 0; return bytes; }],
-    ['the id is not printable ASCII', (bytes: Uint8Array) => { bytes[62] = 10; return bytes; }],
-    ['the id runs past the frame', (bytes: Uint8Array) => bytes.slice(0, 62)],
-  ] as const)('rejects a device-id block where %s', (_name, mutate) => {
+  it.each(malformedDeviceIdCases)('rejects a device-id block where %s', (_name, mutate) => {
     const buffer = mutate(new Uint8Array(scopeWire({ deviceId: 'x' }))).buffer as ArrayBuffer;
     expect(parseCurrentScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'device id' });
   });
