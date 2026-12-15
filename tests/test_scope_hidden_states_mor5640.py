@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import runpy
 from dataclasses import replace
 from pathlib import Path
@@ -74,6 +75,36 @@ from test_web_server_coverage import (
 
 SCOPE_HIDDEN_CAUSE_PATH = FieldPath.parse("health.health.scope_hidden_cause")
 ENABLE_GOLDEN = Path(__file__).parent / "fixtures/scope-wire/enable-control.json"
+UPDATE_STATE_GOLDENS = "RIGPLANE_UPDATE_SCOPE_HIDDEN_CAUSE_WIRE"
+
+
+def _visibility_document(document: dict[str, Any], revision: int) -> dict[str, Any]:
+    """Keep the received visibility operations; pin delivery counters for replay.
+
+    Other leaves belong to the poller and connection-health seams. Neither
+    visibility path nor its value is synthesized here.
+    """
+    assert document["type"] == "delta"
+    assert document["deltaVersion"] == 2
+    paths = (
+        ["radioHealth", "scopeHidden"],
+        ["radioHealth", "scopeHiddenCause"],
+    )
+    operations = [item for item in document["set"] if item[0] in paths]
+    assert [path for path, _ in operations] == list(paths)
+    assert not any(path in paths for path in document.get("unset", []))
+    normalized = {**document, "set": operations}
+    normalized.pop("unset", None)
+    for key in (
+        "revision",
+        "stateRevision",
+        "freshnessRevision",
+        "observationSeq",
+        "transportSeq",
+    ):
+        assert isinstance(document[key], int)
+        normalized[key] = revision
+    return normalized
 
 
 def test_enable_control_codecs_match_shared_golden() -> None:
@@ -640,9 +671,33 @@ async def test_recovery_clears_the_published_cause(
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("cause", "scope_on", "output_on", "reply_name"),
+    [
+        ("scope_off", False, False, "result"),
+        ("output_off", True, False, "output_off"),
+    ],
+)
 async def test_enable_over_real_scope_websocket_restores_panorama_frames(
     virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+    scope_on: bool,
+    output_on: bool,
+    reply_name: str,
 ) -> None:
+    """Capture OFF/recovery control deltas alongside the real scope enable.
+
+    Regenerate the visibility documents with
+    ``RIGPLANE_UPDATE_SCOPE_HIDDEN_CAUSE_WIRE=1``. The mounted panel replays
+    the same visibility operations, with delivery counters pinned to 100/101.
+    """
+    from rigplane.web import server as server_module
+
+    # Use the shared clock view for the broadcast throttle, and keep sleeps
+    # on the installed virtual loop so only elapse() advances monitor time.
+    virtual_clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(server_module, "asyncio", asyncio)
     documents = json.loads(ENABLE_GOLDEN.read_text())
     radio = _e2e_scope_radio()
     radio.get_scope_session_state.return_value = (True, True)
@@ -652,15 +707,55 @@ async def test_enable_over_real_scope_websocket_restores_panorama_frames(
         clock=virtual_clock,
         disable_grace_seconds=0,
     )
+    hardware_write = session._write  # noqa: SLF001
     server = WebServer(
         radio,
         WebConfig(host="127.0.0.1", port=0, keepalive_interval=9999.0),
     )
+    interval = server._scope_health_interval  # noqa: SLF001
+    received: list[dict[str, Any]] = []
+    collector: asyncio.Task[None] | None = None
+
+    async def collect_control(control: aiohttp.ClientWebSocketResponse) -> None:
+        async for message in control:
+            assert message.type is aiohttp.WSMsgType.TEXT
+            event = json.loads(message.data)
+            if event.get("type") == "state_update":
+                received.append(event["data"])
+
+    async def visibility(hidden: bool, wanted: str | None, after: int) -> int:
+        def matches(document: dict[str, Any]) -> bool:
+            operations = document.get("set", [])
+            return [["radioHealth", "scopeHidden"], hidden] in operations and [
+                ["radioHealth", "scopeHiddenCause"],
+                wanted,
+            ] in operations
+
+        await await_until(
+            lambda: any(matches(document) for document in received[after:]),
+            timeout=5.0,
+            description=f"scope visibility {hidden}/{wanted} on the control socket",
+        )
+        return next(
+            index for index in range(after, len(received)) if matches(received[index])
+        )
+
     try:
         await server.start()
         host, port = _addr(server)
         async with aiohttp.ClientSession() as client:
-            async with client.ws_connect(f"http://{host}:{port}/api/v1/scope") as ws:
+            async with (
+                client.ws_connect(f"http://{host}:{port}/api/v1/scope") as ws,
+                client.ws_connect(
+                    f"http://{host}:{port}/api/v1/ws?state_delta=2"
+                ) as control,
+            ):
+                collector = asyncio.create_task(collect_control(control))
+                await await_until(
+                    lambda: any(doc["type"] == "full" for doc in received),
+                    timeout=5.0,
+                    description="the control client's initial full state",
+                )
 
                 async def receive_scope() -> aiohttp.WSMessage:
                     receiving = asyncio.create_task(ws.receive())
@@ -684,8 +779,20 @@ async def test_enable_over_real_scope_websocket_restores_panorama_frames(
                 radio.scope_writes.clear()
                 radio.enable_scope.reset_mock()
 
-                # The operator turns both registers off after subscribing.
-                radio.get_scope_session_state.return_value = (False, False)
+                # Hardware reports OFF after subscription and refuses automatic
+                # reasserts until the operator explicitly asks to enable it.
+                radio.get_scope_session_state.return_value = (scope_on, output_on)
+                session.observe("scope_on", scope_on)
+                session.observe("output_on", output_on)
+                off_flags = [
+                    name
+                    for name, on in (("scope_on", scope_on), ("output_on", output_on))
+                    if not on
+                ]
+                _refuse_scope_flag_writes(session, *off_flags)
+                await virtual_clock.elapse(interval + 0.1)
+                hidden_index = await visibility(True, cause, 0)
+                session._write = hardware_write  # noqa: SLF001
                 await ws.send_str("{}")
                 error = json.loads((await receive_scope()).data)
                 assert error["type"] == "error"
@@ -697,26 +804,29 @@ async def test_enable_over_real_scope_websocket_restores_panorama_frames(
                 reply = await receive_scope()
                 assert reply.type is aiohttp.WSMsgType.TEXT
                 assert reply.data == json.dumps(
-                    documents["result"], separators=(",", ":")
+                    documents[reply_name], separators=(",", ":")
                 )
                 result = decode_scope_enable_result(reply.data)
-                assert not result.scope_on and not result.output_on and result.enabled
-                assert radio.scope_writes == [
-                    ("scope_on", True, 0),
-                    ("output_on", True, 0),
+                assert (result.scope_on, result.output_on, result.enabled) == (
+                    scope_on,
+                    output_on,
+                    True,
+                )
+                expected_writes = [
+                    (name, True, 0)
+                    for name, on in (("scope_on", scope_on), ("output_on", output_on))
+                    if not on
                 ]
+                assert radio.scope_writes == expected_writes
                 radio.enable_scope.assert_awaited_once_with(policy="fast")
 
-                # Hardware resumes its waveform after the two enable writes.
+                # Hardware resumes its waveform after the enable writes.
                 radio.get_scope_session_state.return_value = (True, True)
                 await ws.send_str(json.dumps({**documents["request"], "future": 1}))
                 assert (
                     json.loads((await receive_scope()).data) == documents["already_on"]
                 )
-                assert radio.scope_writes == [
-                    ("scope_on", True, 0),
-                    ("output_on", True, 0),
-                ]
+                assert radio.scope_writes == expected_writes
                 radio.enable_scope.assert_awaited_once_with(policy="fast")
                 live = _producer_live_frame()
                 session.on_frame(live)
@@ -738,8 +848,25 @@ async def test_enable_over_real_scope_websocket_restores_panorama_frames(
                 assert frame.width == min(grant.width, len(live.pixels))
                 assert len(frame.pixels) == frame.width
                 assert not frame.out_of_range
+                await virtual_clock.elapse(interval)
+                recovered_index = await visibility(False, None, hidden_index + 1)
+                delivered = {
+                    "hidden": _visibility_document(received[hidden_index], 100),
+                    "recovered": _visibility_document(received[recovered_index], 101),
+                }
     finally:
+        session._write = hardware_write  # noqa: SLF001
+        if collector is not None:
+            collector.cancel()
+            await asyncio.gather(collector, return_exceptions=True)
         await server.stop()
+
+    golden = ENABLE_GOLDEN.parent / f"{cause.replace('_', '-')}-state.json"
+    encoded = json.dumps(delivered, indent=2, sort_keys=True) + "\n"
+    if os.environ.get(UPDATE_STATE_GOLDENS) == "1":
+        golden.write_text(encoded)
+    else:
+        assert golden.read_text() == encoded
 
 
 class _FakeScopeSocket:

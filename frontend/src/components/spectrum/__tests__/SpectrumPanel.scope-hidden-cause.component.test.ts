@@ -14,9 +14,14 @@ import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
  * The documents ride the real ws-client, the real stores and the real
  * runtime facade into a MOUNTED SpectrumPanel; only the browser's
  * WebSocket and canvas are stand-ins.
- * The real endpoint counterpart is tests/test_scope_hidden_states_mor5640.py::
- * test_enable_over_real_scope_websocket_restores_panorama_frames; both tests
- * read tests/fixtures/scope-wire/enable-control.json.
+ * tests/test_scope_hidden_states_mor5640.py::
+ * test_enable_over_real_scope_websocket_restores_panorama_frames produces and
+ * verifies tests/fixtures/scope-wire/{scope-off,output-off}-state.json from
+ * /api/v1/ws?state_delta=2 alongside the enable on /api/v1/scope. These retain
+ * the received visibility operations and pin delivery counters to 100/101;
+ * unrelated polling leaves are excluded. Regenerate with
+ * RIGPLANE_UPDATE_SCOPE_HIDDEN_CAUSE_WIRE=1. Both tests also read
+ * tests/fixtures/scope-wire/enable-control.json.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
@@ -27,7 +32,7 @@ import { validateCapabilities } from '$lib/types/capabilities';
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { radio } from '$lib/stores/radio.svelte';
 import { scopeController } from '$lib/runtime/scope-controller.svelte';
-import { loadScopeEnableGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
+import { loadScopeEnableGolden, loadScopeHiddenCauseGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
 import * as wsClient from '$lib/transport/ws-client';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import SpectrumPanel from '../SpectrumPanel.svelte';
@@ -75,17 +80,9 @@ const SCOPE_OFF = 'Scope is off on the radio';
 const OUTPUT_OFF = 'Waveform output is off on the radio';
 const TURN_ON = 'Turn panorama on';
 const enableGolden = loadScopeEnableGolden();
-
-/** The hidden wire document re-cast with another cause. */
-const hiddenDelta = (cause: string | null | undefined) => {
-  const doc = JSON.parse(JSON.stringify(scopeHiddenWire.hidden));
-  doc.set = doc.set.filter(
-    ([path]: [string[], unknown]) => !(path[0] === 'radioHealth' && (path[1] === 'scopeHidden' || path[1] === 'scopeHiddenCause')),
-  );
-  doc.set.unshift([['radioHealth', 'scopeHidden'], true]);
-  if (cause === undefined) doc.unset = [['radioHealth', 'scopeHiddenCause']];
-  else doc.set.unshift([['radioHealth', 'scopeHiddenCause'], cause]);
-  return doc;
+const offWire = {
+  scope_off: loadScopeHiddenCauseGolden('scope_off'),
+  output_off: loadScopeHiddenCauseGolden('output_off'),
 };
 
 describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)', () => {
@@ -96,12 +93,6 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   const deliver = (data: unknown) => {
     instances[0].simulateMessage(JSON.stringify({ type: 'state_update', data }));
     flushSync();
-  };
-  /** The live verdict, then the hidden one carrying `cause`, in the wire
-   * documents' own revision order. */
-  const deliverHidden = (cause: string | null | undefined) => {
-    deliver(scopeHiddenWire.shown);
-    deliver(hiddenDelta(cause));
   };
   const note = () => target.querySelector('[data-testid="scope-hidden-overlay"]');
   const button = () => target.querySelector('[data-testid="scope-turn-on"]');
@@ -146,14 +137,24 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   });
 
   it('names the silent (menu) state when both settings read ON', () => {
-    deliverHidden('silent');
+    deliver(scopeHiddenWire.shown);
+    deliver(scopeHiddenWire.hidden);
     expect(note()?.textContent).toContain(SILENT);
     expect(note()?.textContent).not.toContain(GENERIC);
     expect(button()?.textContent).toBe(TURN_ON);
   });
 
   it.each(['tx_holdoff', null, undefined])('uses the generic message for unknown or missing cause %s', (cause) => {
-    deliverHidden(cause);
+    // Unsupported/legacy payloads are explicit mutations, outside the OFF
+    // journeys whose documents are captured by the real-server test.
+    const document = JSON.parse(JSON.stringify(scopeHiddenWire.hidden));
+    document.set = document.set.filter(
+      ([path]: [string[], unknown]) => !(path[0] === 'radioHealth' && path[1] === 'scopeHiddenCause'),
+    );
+    if (cause === undefined) document.unset = [['radioHealth', 'scopeHiddenCause']];
+    else document.set.push([['radioHealth', 'scopeHiddenCause'], cause]);
+    deliver(scopeHiddenWire.shown);
+    deliver(document);
     expect(note()?.textContent).toContain(GENERIC);
     expect(note()?.textContent).not.toContain(SILENT);
     expect(note()?.textContent).not.toContain(SCOPE_OFF);
@@ -161,22 +162,28 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   });
 
   it('names the panel scope reading OFF (0x27 0x10) instead of guessing menu', () => {
-    deliverHidden('scope_off');
+    deliver(offWire.scope_off.hidden);
     expect(note()?.textContent).toContain(SCOPE_OFF);
     expect(note()?.textContent).not.toContain('silent');
     expect(note()?.textContent).not.toContain(GENERIC);
   });
 
   it('names the waveform output reading OFF (0x27 0x11) instead of guessing menu', () => {
-    deliverHidden('output_off');
+    deliver(offWire.output_off.hidden);
     expect(note()?.textContent).toContain(OUTPUT_OFF);
     expect(note()?.textContent).not.toContain('silent');
     expect(note()?.textContent).not.toContain(GENERIC);
   });
 
-  it('sends the shared enable request, consumes its reply and clears the recovered overlay', async () => {
-    deliverHidden('scope_off');
+  it.each([
+    ['scope_off', 'result', SCOPE_OFF],
+    ['output_off', 'output_off', OUTPUT_OFF],
+  ] as const)('enables %s and clears the overlay with its captured recovery', async (cause, replyName, overlayText) => {
+    const reply = enableGolden[replyName];
+    deliver(offWire[cause].hidden);
+    expect(note()?.textContent).toContain(overlayText);
     expect(button()).not.toBeNull();
+    expect(button()?.textContent).toBe(TURN_ON);
     // The shared scope channel, as the app's demand opens it (the singleton
     // controller the panel's `runtime.scope` facade wraps).
     const handle = scopeController.hardwareScopeDriver.start();
@@ -193,7 +200,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
       const notifications: unknown[] = [];
       const stopNotifications = wsClient.onMessage(message => notifications.push(message));
       try {
-        const malformed = { ...enableGolden.result };
+        const malformed = { ...reply };
         delete malformed.enabled;
         scopeSocket.simulateMessage(JSON.stringify(malformed));
         flushSync();
@@ -202,15 +209,15 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
           type: 'notification', level: 'error', message: 'Invalid scope enable result',
         }));
 
-        scopeSocket.simulateMessage(JSON.stringify({ ...enableGolden.result, future: 1 }));
+        scopeSocket.simulateMessage(JSON.stringify({ ...reply, future: 1 }));
         flushSync();
-        expect(scopeController.panoramaEnableResult).toEqual(enableGolden.result);
+        expect(scopeController.panoramaEnableResult).toEqual(reply);
         expect(scopeController.panoramaEnableResult?.enabled).toBe(true);
-        expect(scopeController.panoramaEnableResult?.scopeOn).toBe(false);
-        expect(scopeController.panoramaEnableResult?.outputOn).toBe(false);
-        expect(note()?.textContent).toContain(SCOPE_OFF);
+        expect(scopeController.panoramaEnableResult?.scopeOn).toBe(reply.scopeOn);
+        expect(scopeController.panoramaEnableResult?.outputOn).toBe(reply.outputOn);
+        expect(note()?.textContent).toContain(overlayText);
 
-        deliver(scopeHiddenWire.recovered);
+        deliver(offWire[cause].recovered);
         expect(note()).toBeNull();
         expect(button()).toBeNull();
       } finally {
