@@ -54,6 +54,7 @@ first_group = 0
 last_group = 0
 first_channel = 1
 last_channel = 99
+recall = false
 
 [capabilities]
 # NOTE: ``notch`` KEEPS the capability tag but intentionally declares NO

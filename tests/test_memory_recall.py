@@ -11,12 +11,14 @@ operation writes no contents and sends no transmit-start command.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 
 from _helpers import CIV_HEADER_SIZE, wrap_civ_in_udp
 from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK
 from rigplane.commands._frame import build_civ_frame
+from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -230,7 +232,14 @@ async def test_two_recalls_never_interleave_their_group_and_channel_selects() ->
 
 
 @pytest.fixture
-async def recall_web(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch):
+def recall_model() -> str:
+    return "IC-705"
+
+
+@pytest.fixture
+async def recall_web(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, recall_model: str
+):
     # ``IcomRadio.radio_ready`` subtracts ``_last_civ_data_received`` from the
     # radio module's own ``time.monotonic``: scope that module to the shared
     # virtual clock so the seed below and the reader share one time domain no
@@ -239,7 +248,7 @@ async def recall_web(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatc
     # control handler's 0.1 s readiness polls could never elapse).
     virtual_clock.scope_to(monkeypatch, radio_module)
     transport = MockTransport()
-    radio = _radio("IC-705", transport)
+    radio = _radio(recall_model, transport)
     radio._civ_stream_ready = True
     radio._last_civ_data_received = virtual_clock()
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
@@ -280,6 +289,7 @@ async def recall_web(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatc
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize("explicit_recall", [False, True])
 @pytest.mark.parametrize(
     ("channel", "channel_frame"),
     [(0, "fefea4e0080000fd"), (4, "fefea4e0080004fd")],
@@ -287,6 +297,7 @@ async def recall_web(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatc
 async def test_ic705_web_recall_executes_group_then_channel(
     recall_web,
     protocol: str,
+    explicit_recall: bool,
     channel: int,
     channel_frame: str,
     virtual_clock: VirtualClock,
@@ -295,8 +306,11 @@ async def test_ic705_web_recall_executes_group_then_channel(
     web, transport, entries, consumer = recall_web
     _ack_each(transport, 3)
 
+    params = {"group": 12, "channel": channel}
+    if explicit_recall:
+        params["recall"] = True
     request_task = asyncio.create_task(
-        _request(web, protocol, "set_memory_mode", {"group": 12, "channel": channel})
+        _request(web, protocol, "set_memory_mode", params)
     )
     status, result = await _await_request(
         request_task, "the recall request to complete"
@@ -315,6 +329,116 @@ async def test_ic705_web_recall_executes_group_then_channel(
         bytes.fromhex(channel_frame),
         bytes.fromhex("fefea4e008fd"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize(
+    ("recall_model", "addr", "channel", "frames"),
+    [
+        ("IC-7300", 0x94, 4, ["fefe94e0080004fd", "fefe94e008fd"]),
+        (
+            "IC-705",
+            0xA4,
+            0,
+            ["fefea4e008a00000fd", "fefea4e0080000fd", "fefea4e008fd"],
+        ),
+        ("IC-7610", 0x98, 101, ["fefe98e0080101fd", "fefe98e008fd"]),
+    ],
+)
+async def test_explicit_web_recall_defaults_to_first_group(
+    recall_web, protocol: str, addr: int, channel: int, frames: list[str]
+) -> None:
+    web, transport, entries, consumer = recall_web
+    _ack_each(transport, len(frames), addr)
+
+    request_task = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"channel": channel, "recall": True})
+    )
+    status, result = await _await_request(request_task, "the recall to complete")
+    await consumer
+
+    assert status == (200 if protocol == "http" else None)
+    assert result["ok"] is True
+    assert result["result"] == {"group": 0, "channel": channel}
+    assert [entry.command for entry in entries] == [SetMemoryMode(channel, 0)]
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
+        bytes.fromhex(frame) for frame in frames
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("recall_model", ["IC-7300"])
+@pytest.mark.parametrize("params", [{"channel": 4}, {"channel": 4, "recall": False}])
+async def test_ic7300_web_channel_only_select_sends_one_frame(
+    recall_web, params: dict[str, object]
+) -> None:
+    web, transport, entries, consumer = recall_web
+
+    request_task = asyncio.create_task(_request(web, "http", "set_memory_mode", params))
+    status, result = await _await_request(
+        request_task, "the channel select to complete"
+    )
+    await consumer
+
+    assert status == 200
+    assert result["ok"] is True
+    assert result["result"] == {"channel": 4}
+    assert [entry.command for entry in entries] == [SetMemoryMode(4)]
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
+        bytes.fromhex("fefe94e0080004fd")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize("recall_model", ["IC-7300"])
+async def test_explicit_web_recall_surfaces_memory_mode_nak(
+    recall_web, protocol: str
+) -> None:
+    web, transport, _entries, consumer = recall_web
+    _ack_each(transport, 1, 0x94)
+    transport.queue_response_on_send(2, _answer(_NAK, 0x94))
+
+    request_task = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"channel": 4, "recall": True})
+    )
+    status, result = await _await_request(request_task, "the recall refusal to arrive")
+    with pytest.raises(CommandRejectedError, match="rejected memory recall 0/4"):
+        await consumer
+
+    assert status == (409 if protocol == "http" else None)
+    assert result["ok"] is False
+    assert result["error"] == "radio_nak"
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
+        bytes.fromhex("fefe94e0080004fd"),
+        bytes.fromhex("fefe94e008fd"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize("recall_model", ["IC-9700"])
+async def test_explicit_web_recall_refuses_band_channel_profile(
+    recall_web, protocol: str
+) -> None:
+    web, transport, entries, _consumer = recall_web
+
+    request_task = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"channel": 4, "recall": True})
+    )
+    status, result = await _await_request(request_task, "the recall refusal to arrive")
+
+    assert status == (409 if protocol == "http" else None)
+    assert result["ok"] is False
+    assert result["error"] == "unsupported_command"
+    assert entries == []
+    assert web.command_queue.drain_entries() == []
+    assert transport.sent_packets == []
 
 
 @pytest.mark.asyncio
@@ -474,6 +598,72 @@ class TestRecallThroughTheControlHandler:
         )
         assert result == {"group": 3, "channel": 0}
         assert queue.drain() == [SetMemoryMode(0, 3)]
+
+    @pytest.mark.asyncio
+    async def test_explicit_ftx1_recall_is_unsupported(self) -> None:
+        handler, queue = self._handler("FTX-1")
+        with pytest.raises(CommandUnsupportedError, match="does not support recall"):
+            await handler._enqueue_command(
+                "set_memory_mode", {"channel": 4, "recall": True}
+            )
+        assert queue.drain() == []
+
+    @pytest.mark.asyncio
+    async def test_explicit_recall_uses_the_profiles_first_group(self) -> None:
+        handler, queue = self._handler("IC-705")
+        profile = handler._radio.profile
+        handler._radio.profile = replace(
+            profile, memory=replace(profile.memory, first_group=3)
+        )
+        assert await handler._enqueue_command(
+            "set_memory_mode", {"channel": 4, "recall": True}, source="http"
+        ) == {"group": 3, "channel": 4}
+        assert queue.drain() == [SetMemoryMode(4, 3)]
+
+    @pytest.mark.asyncio
+    async def test_websocket_can_dispatch_while_recall_waits_for_ack(self) -> None:
+        handler, queue = self._handler("IC-7300")
+        handler._clock = lambda: 1.0
+        recall = {
+            "id": "recall",
+            "name": "set_memory_mode",
+            "params": {"channel": 4, "recall": True},
+        }
+        store_select = {
+            "id": "store-select",
+            "name": "set_memory_mode",
+            "params": {"channel": 5},
+        }
+        try:
+            await asyncio.wait_for(handler._handle_command(recall), timeout=2)
+            handler._ws.send_text.assert_not_awaited()
+            entry = queue.take_entry()
+            assert entry is not None
+            assert entry.command == SetMemoryMode(4, 0)
+            assert entry.future is not None
+            assert not entry.future.done()
+
+            await handler._handle_command(store_select)
+            assert queue.drain() == [SetMemoryMode(5)]
+            handler._ws.send_text.assert_awaited_once()
+            entry.future.set_result(None)
+            await asyncio.gather(*handler._recall_response_tasks)
+            assert handler._ws.send_text.await_count == 2
+        finally:
+            tasks = tuple(handler._recall_response_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("recall", [1, "true", None])
+    async def test_explicit_recall_refuses_non_boolean(self, recall: object) -> None:
+        handler, queue = self._handler("IC-7300")
+        with pytest.raises(ValueError, match="recall must be a boolean"):
+            await handler._enqueue_command(
+                "set_memory_mode", {"channel": 4, "recall": recall}
+            )
+        assert queue.drain() == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
