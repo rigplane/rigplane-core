@@ -44,7 +44,9 @@ def test_pro_validate_station_args_contract(
     command: str, selection: dict[str, Any]
 ) -> None:
     parsed = _build_parser().parse_args([command, "--iq-source", json.dumps(selection)])
-    assert parsed.iq_source == parse_iq_source_spec(selection["kind"], selection["params"])
+    assert parsed.iq_source == parse_iq_source_spec(
+        selection["kind"], selection["params"]
+    )
     assert isinstance(parsed.iq_source, SoapySourceSpec)
     assert dict(parsed.iq_source.config.extra_settings) == {"test.setting": "value"}
 
@@ -149,10 +151,14 @@ async def test_selection_uses_shared_controller_hub_and_status(
     monkeypatch: pytest.MonkeyPatch,
     virtual_clock: VirtualClock,
 ) -> None:
-    parsed = _build_parser().parse_args(["station", "--iq-source", json.dumps(selection)])
+    parsed = _build_parser().parse_args(
+        ["station", "--iq-source", json.dumps(selection)]
+    )
     spec = parsed.iq_source
     assert isinstance(spec, SoapySourceSpec)
-    provider = FakeIqSource(sample_rate_hz=spec.config.sample_rate_hz, resolved_spec=spec)
+    provider = FakeIqSource(
+        sample_rate_hz=spec.config.sample_rate_hz, resolved_spec=spec
+    )
     seen: list[SoapySourceSpec] = []
 
     def factory(received: SoapySourceSpec) -> FakeIqSource:
@@ -290,7 +296,9 @@ async def test_radio_lan_spec_uses_same_registration_without_soapy_config(
         "kind": profile.iq_lan.protocol,
         "params": {"host": "192.0.2.1", **profile.iq_lan.wire_params()},
     }
-    parsed = _build_parser().parse_args(["station", "--iq-source", json.dumps(selection)])
+    parsed = _build_parser().parse_args(
+        ["station", "--iq-source", json.dumps(selection)]
+    )
     spec = parsed.iq_source
     provider = FakeIqSource(
         sample_rate_hz=profile.iq_lan.sample_rate_hz, resolved_spec=spec
@@ -305,7 +313,7 @@ async def test_radio_lan_spec_uses_same_registration_without_soapy_config(
         spec.kind,
         replace(sdr_runtime._SOURCE_KINDS[spec.kind], factory=factory),
     )
-    server = WebServer(None, WebConfig(iq_source=parsed.iq_source))
+    server = WebServer(None, WebConfig(radio_model="G7250", iq_source=parsed.iq_source))
     assert "iq_fft" in server.scope_hub.source_ids()
     assert server._config.sdr_config is None
     status = SdrStatusPublic.model_validate(server.build_public_state()["sdr"])
