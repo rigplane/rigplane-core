@@ -13,7 +13,7 @@ from typing import Protocol
 import numpy as np
 import pytest
 
-from rigplane.sdr.demod import AUDIO_RATE, Demodulator
+from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator
 from rigplane.sdr.demod_core import DemodCore
 from rigplane.sdr.iq_scope import _kaiser_lowpass
 from rigplane.sdr.types import IqBlock
@@ -257,3 +257,170 @@ def test_flush_partial_frame_and_end_of_stream() -> None:
     assert receiver.flush() == []
     with pytest.raises(ValueError, match="flushed"):
         receiver.process(IqBlock(samples, 10_000_000, RATE, 0.0))
+
+
+@pytest.mark.parametrize("rate", [2_000_000, 6_000_000, 10_000_000])
+@pytest.mark.parametrize(
+    ("mode", "bandwidth", "deviation"),
+    [("NFM", 12_500, 3000), ("NFM", 25_000, 3000), ("WFM", 200_000, 40_000)],
+)
+def test_fm_tone_rates_and_chunk_independence(
+    rate: int, mode: str, bandwidth: int, deviation: int
+) -> None:
+    t = np.arange(rate // 5) / rate
+    offset = -350_000
+    signal = np.asarray(
+        np.exp(
+            1j
+            * (
+                2 * np.pi * offset * t
+                + deviation / 1000 * np.sin(2 * np.pi * 1000 * t)
+            )
+        ),
+        dtype=np.complex64,
+    )
+
+    def receive(block_size: int) -> tuple[Demodulator, np.ndarray]:
+        receiver = Demodulator(
+            rate,
+            10_000_000,
+            offset,
+            mode,  # type: ignore[arg-type]
+            bandwidth,
+            agc=False,
+        )
+        frames = []
+        for start in range(0, len(signal), block_size):
+            frames.extend(
+                receiver.process(
+                    IqBlock(
+                        signal[start : start + block_size],
+                        10_000_000,
+                        rate,
+                        start / rate,
+                    )
+                )
+            )
+        frames.extend(receiver.flush())
+        return receiver, np.concatenate(frames)
+
+    receiver, reference = receive(rate // 50)
+    _, split = receive(7919)
+    np.testing.assert_allclose(split, reference, atol=2e-6, rtol=0)
+    assert receiver.audio_rate_hz == AUDIO_RATE == MODES[mode].audio_rate_hz
+    assert len(reference) == AUDIO_RATE // 5
+    audio = reference[4800:8640]
+    spectrum = np.abs(np.fft.rfft(audio * np.hanning(len(audio))))
+    dominant = np.fft.rfftfreq(len(audio), 1 / AUDIO_RATE)[np.argmax(spectrum)]
+    assert abs(dominant - 1000) < 1
+    assert sinad(audio, 1000) > 30
+    assert 0.25 < tone_amplitude(audio, 1000) < 1.0
+
+
+@pytest.mark.parametrize("deemphasis_us", [0.0, 75.0, 300.0])
+@pytest.mark.parametrize(
+    ("mode", "bandwidth", "deviation"),
+    [("NFM", 12_500, 3000), ("WFM", 200_000, 40_000)],
+)
+def test_fm_deemphasis_response(
+    deemphasis_us: float, mode: str, bandwidth: int, deviation: int
+) -> None:
+    rate = 240_000
+    t = np.arange(rate // 5) / rate
+    signal = np.asarray(
+        np.exp(1j * deviation / 1000 * np.sin(2 * np.pi * 1000 * t)),
+        dtype=np.complex64,
+    )
+    receiver = Demodulator(
+        rate,
+        10_000_000,
+        0,
+        mode,  # type: ignore[arg-type]
+        bandwidth,
+        agc=False,
+        deemphasis_us=deemphasis_us,
+    )
+    audio = run_signal(receiver, signal, rate)[4800:8640]
+    alpha = np.exp(-1 / (AUDIO_RATE * deemphasis_us * 1e-6)) if deemphasis_us else 0
+    response = (1 - alpha) / abs(1 - alpha * np.exp(-2j * np.pi * 1000 / AUDIO_RATE))
+    assert tone_amplitude(audio, 1000) == pytest.approx(
+        deviation / MODES[mode].deviation_hz * response, rel=0.015
+    )
+    assert sinad(audio, 1000) > 30
+
+
+@pytest.mark.parametrize("mode", ["NFM", "WFM"])
+def test_cli_fm_modes(tmp_path: Path, mode: str) -> None:
+    source = tmp_path / "signal.cf32"
+    np.ones(40_000, dtype="<c8").tofile(source)
+    wav = tmp_path / "signal.wav"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rigplane.sdr.demod_tool",
+            str(source),
+            str(wav),
+            "--sample-rate",
+            "2000000",
+            "--center",
+            "100000000",
+            "--offset",
+            "0",
+            "--mode",
+            mode,
+            "--bandwidth",
+            "200000" if mode == "WFM" else "25000",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    with wave.open(str(wav)) as audio:
+        assert audio.getframerate() == AUDIO_RATE
+        assert audio.getnframes() == 960
+
+
+@pytest.mark.parametrize("deemphasis_us", [-1, float("nan"), float("inf")])
+def test_invalid_fm_deemphasis(deemphasis_us: float) -> None:
+    with pytest.raises(ValueError, match="de-emphasis"):
+        Demodulator(RATE, 10_000_000, 0, "NFM", 12_500, deemphasis_us=deemphasis_us)
+
+
+def test_wfm_mono_rejects_pilot_and_stereo_subcarrier() -> None:
+    rate = 2_000_000
+    t = np.arange(rate // 5) / rate
+    phase = sum(
+        deviation / hz * np.sin(2 * np.pi * hz * t)
+        for hz, deviation in [
+            (1000, 30_000), (19_000, 6750), (37_000, 5000), (39_000, 5000)
+        ]
+    )
+    signal = np.asarray(np.exp(1j * phase), dtype=np.complex64)
+    receiver = Demodulator(rate, 10_000_000, 0, "WFM", agc=False)
+    audio = run_signal(receiver, signal, rate)[4800:8640]
+    assert 0.3 < tone_amplitude(audio, 1000) < 0.4
+    assert sinad(audio, 1000) > 30
+    for hz in (19_000, 11_000, 9000):
+        assert tone_amplitude(audio, hz) < 0.001
+
+
+@pytest.mark.parametrize("rate", [2_000_000, 6_000_000, 10_000_000])
+def test_wideband_core_tiny_and_empty_blocks(rate: int) -> None:
+    rng = np.random.default_rng(5510)
+    signal = np.asarray(
+        rng.normal(size=10_007) + 1j * rng.normal(size=10_007), dtype=np.complex64
+    )
+    whole = DemodCore(rate, 350_000, 100_000)
+    expected = whole.process(signal)
+    split = DemodCore(rate, 350_000, 100_000)
+    assert split.process(signal[:0]).size == 0
+    actual = np.concatenate(
+        [
+            split.process(signal[start : start + 17])
+            for start in range(0, len(signal), 17)
+        ]
+    )
+    np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
+    assert whole.output_rate_hz == rate / whole.factor
+    assert whole.output_rate_hz >= 250_000

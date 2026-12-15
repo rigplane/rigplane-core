@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from rigplane.sdr.demod import AUDIO_RATE, Demodulator
+from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator
 from rigplane.sdr.types import IqBlock
 
 
@@ -28,12 +28,17 @@ def main() -> None:
         "--offset", type=float, required=True, help="tuning offset in Hz"
     )
     parser.add_argument(
-        "--mode", choices=("USB", "LSB", "CW", "AM", "NFM"), required=True
+        "--mode", choices=tuple(MODES), required=True
     )
     parser.add_argument(
         "--bandwidth", type=float, required=True, help="bandwidth in Hz"
     )
     parser.add_argument("--cw-tone", type=float, default=700.0, help="CW tone in Hz")
+    parser.add_argument(
+        "--deemphasis-us",
+        type=float,
+        help="de-emphasis in microseconds (0 disables; mode default if omitted)",
+    )
     parser.add_argument("--max-seconds", type=float)
     args = parser.parse_args()
     if args.max_seconds is not None and (
@@ -49,6 +54,7 @@ def main() -> None:
         args.mode,
         args.bandwidth,
         cw_tone_hz=args.cw_tone,
+        deemphasis_us=args.deemphasis_us,
     )
     limit = (
         None if args.max_seconds is None else int(args.sample_rate * args.max_seconds)
