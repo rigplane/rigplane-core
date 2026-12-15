@@ -468,6 +468,10 @@ export interface AudioStartFailureDetailPublic {
   reason: string;
   candidates: AudioCandidateSummaryPublic[] | null;
   pairingCheck?: string;
+  treeReadCause?: "native_pending" | "powershell_fallback" | "pool_saturated";
+  treeReadDurationMs?: number;
+  treeSource?: "last_good";
+  treeAgeMs?: number;
 }
 /**
  * One device the OS lists for the radio, without its id, name or path

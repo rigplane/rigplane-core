@@ -9,6 +9,8 @@ import re
 import time
 from typing import Any
 
+from ._usb_reader_failure import UsbReaderFailure
+
 
 @dataclass(frozen=True, slots=True)
 class RawLinux:
@@ -16,7 +18,7 @@ class RawLinux:
     serial_devices: tuple[dict[str, Any], ...] = ()
     audio_devices: tuple[dict[str, Any], ...] = ()
     asound_cards: str | None = None
-    unavailable: tuple[dict[str, str], ...] = ()
+    unavailable: tuple[UsbReaderFailure, ...] = ()
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
@@ -33,7 +35,7 @@ def _read_asound_cards() -> str:
 
 
 def read_raw_linux(sysfs_root: str = "/sys", timeout_s: float = 5.0) -> RawLinux:
-    unavailable: list[dict[str, str]] = []
+    unavailable: list[UsbReaderFailure] = []
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         return RawLinux(unavailable=({"part": "linux", "reason": "invalid timeout"},))
     deadline = time.monotonic() + timeout_s
