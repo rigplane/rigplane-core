@@ -12,20 +12,21 @@ from collections.abc import Callable
 from typing import Literal
 from uuid import uuid4
 
-from rigplane.scope import ScopeFrame
-from rigplane.scope.levels import DEFAULT_PIXEL_MAX
 from rigplane.scope.stats import ScopePipelineStats
 from rigplane.scope.models import (
     Coverage,
     FollowView,
     GrantedView,
     NativeFrame,
+    RenderedFrame,
+    RenderRequest,
     SourceCapabilities,
     View,
     ViewRequest,
+    intersect_coverage,
 )
 from rigplane.sdr.controller import SdrScopeController
-from rigplane.sdr.iq_scope import IqFftScope
+from rigplane.sdr.iq_scope import EngineLine, IqFftScope, RenderPlan
 from rigplane.sdr.protocol import (
     IqFailureSource,
     IqResolvedSource,
@@ -48,37 +49,25 @@ FRAME_STALE_S = 2.0
 FIRST_START_GRACE_S = 20.0
 
 _DEFAULT_NATIVE_WIDTH = 689
-_DEFAULT_FPS = 20
+_DEFAULT_FPS = 30
+# Starting value pending the S0 Pi-class tick-duration measurement.
+_MIN_SPAN_HZ = 1_000
 
 
 def iq_scope_capabilities(
-    *, native_width: int = _DEFAULT_NATIVE_WIDTH, fps: int = _DEFAULT_FPS
+    *, fps: int = _DEFAULT_FPS, max_span_hz: float | None = None
 ) -> SourceCapabilities:
     return SourceCapabilities(
-        (None,), ("free",), (), native_width, fps, "center ± sample_rate/2"
+        (None,),
+        ("center", "free"),
+        (),
+        None,
+        fps,
+        "capture center ± usable bandwidth/2",
+        resolution="view",
+        min_span_hz=min(_MIN_SPAN_HZ, max_span_hz) if max_span_hz else _MIN_SPAN_HZ,
+        max_span_hz=max_span_hz,
     )
-
-
-class _CaptureSink:
-    """Forward acquisition/TX while the hub owns display-view projection."""
-
-    def __init__(self, producer: IqFftScope) -> None:
-        self._producer = producer
-
-    def set_span(self, hz: int | None) -> None:
-        """Controller display advice does not crop the shared capture."""
-
-    def set_view_center(self, hz: int) -> None:
-        """Each hub subscription projects its own display center."""
-
-    def set_tx_active(self, active: bool) -> None:
-        self._producer.set_tx_active(active)
-
-    def feed(self, block: IqBlock) -> None:
-        self._producer.feed(block)
-
-    def on_frame(self, callback: Callable[[ScopeFrame], None] | None) -> None:
-        self._producer.on_frame(callback)
 
 
 class IqFftSource:
@@ -113,6 +102,8 @@ class IqFftSource:
         self._lag_timer: asyncio.TimerHandle | None = None
         self._event_loop_lag_max_s = 0.0
         self._callbacks: list[Callable[[NativeFrame], None]] = []
+        self._render_callbacks: list[Callable[[RenderedFrame], None]] = []
+        self._requests: tuple[RenderRequest, ...] = ()
         self._active = False
         self._close_pending = False
         self._close_task: asyncio.Task[BaseException | None] | None = None
@@ -241,48 +232,72 @@ class IqFftSource:
         return self._controller is None or self._controller.frequency_in_range
 
     def capabilities(self) -> SourceCapabilities:
-        return iq_scope_capabilities(native_width=self._width, fps=self._fps)
+        usable = self._usable_bandwidth(self.sample_rate_hz)
+        return iq_scope_capabilities(fps=self._fps, max_span_hz=usable / 2 or None)
+
+    def _usable_bandwidth(self, rate: int) -> int:
+        provider = self._provider
+        usable = provider.facts.usable_bandwidth_hz if provider is not None else None
+        return min(usable or rate, rate)
+
+    @staticmethod
+    def _capture_coverage(center: int, usable: int) -> Coverage | None:
+        if center <= 0 or usable <= 0:
+            return None
+        half = usable / 2
+        return Coverage(max(0, center - half), center + half)
+
+    def _capture_center(self) -> int:
+        return self._provider.center_freq_hz if self._provider is not None else 0
+
+    def _follow_target(self, center: int) -> int:
+        controller = self._controller
+        target = controller.target_frequency_hz if controller is not None else None
+        return center if target is None else max(0, target)
+
+    @staticmethod
+    def _resolve(
+        view: ViewRequest, target: int, usable: float, capture: Coverage | None
+    ) -> View:
+        if isinstance(view, View):
+            return view
+
+        span = min(view.span_hz, usable / 2) if usable else view.span_hz
+        if not target:
+            return View(0, span)
+        half = span / 2
+
+        # Preserve the midpoint even when an offset or a band edge limits
+        # how much of the capture fits symmetrically around the VFO.
+        if capture is not None and capture.start_hz < target < capture.end_hz:
+            half = min(half, target - capture.start_hz, capture.end_hz - target)
+        half = min(target, max(half, math.ulp(target)))
+        return View(target - half, target + half)
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
-        if receiver is not None:
-            raise ValueError("IQ FFT has no receiver selector")
-        if isinstance(view, FollowView):
-            center = self._provider.center_freq_hz if self._provider is not None else 0
-            if self._controller is not None:
-                target = self._controller.target_frequency_hz
-                if target is not None:
-                    center = target
-            start = max(0.0, center - view.span_hz / 2)
-            return View(start, start + view.span_hz)
-        return view
+        return self._grant(view, receiver).view
 
     def resolve_follow(
         self, view: FollowView, native: Coverage, receiver: int | None = None
     ) -> View:
-        """Granted view for a follow request: the requested crop.
-
-        MOR-4385: following never retunes the IQ provider (a partial
-        view is a zoom crop), so the grant keeps the requested width
-        even when the native passband is wider; the granted coverage
-        carries the truthful native coverage (MOR-4392 gate round 1),
-        while the binary frame's coverage stays the in-view
-        intersection.
-        """
-        return self.resolve_view(view, receiver)
+        if receiver is not None:
+            raise ValueError("IQ FFT has no receiver selector")
+        center = self._capture_center()
+        return self._resolve(
+            view,
+            self._follow_target(center),
+            self._usable_bandwidth(self.sample_rate_hz),
+            native,
+        )
 
     def coverage_for(
         self, view: ViewRequest, receiver: int | None = None
     ) -> Coverage | None:
-        resolved = self.resolve_view(view, receiver)
-        if self._provider is None:
-            return None
-        center = self._provider.center_freq_hz
-        if center <= 0:
-            return None
-        half = self._provider.sample_rate_hz / 2
-        start = max(resolved.start_hz, center - half)
-        end = min(resolved.end_hz, center + half)
-        return Coverage(start, end) if start < end else None
+        if receiver is not None:
+            raise ValueError("IQ FFT has no receiver selector")
+        return self._capture_coverage(
+            self._capture_center(), self._usable_bandwidth(self.sample_rate_hz)
+        )
 
     async def set_view(
         self,
@@ -291,9 +306,30 @@ class IqFftSource:
         *,
         apply_width: bool = True,
     ) -> GrantedView:
-        # The FFT crop writes nothing, so apply_width changes nothing here.
-        resolved = self.resolve_view(view, receiver)
-        return GrantedView(resolved, self.coverage_for(resolved, receiver))
+        return self._grant(view, receiver)
+
+    def _grant(self, view: ViewRequest, receiver: int | None) -> GrantedView:
+        if receiver is not None:
+            raise ValueError("IQ FFT has no receiver selector")
+        center = self._capture_center()
+        usable = self._usable_bandwidth(self.sample_rate_hz)
+        capture = self._capture_coverage(center, usable)
+        resolved = self._resolve(view, self._follow_target(center), usable, capture)
+        return GrantedView(resolved, capture)
+
+    def set_renders(self, requests: tuple[RenderRequest, ...]) -> None:
+        """Replace render demand. The next capture tick resolves the absolute plans."""
+        self._set_fit_span(requests)
+        self._requests = tuple(dict.fromkeys(requests))
+
+    def _set_fit_span(self, requests: tuple[RenderRequest, ...]) -> None:
+        if self._controller is not None:
+            widest = max(
+                (r.view.span_hz for r in requests if isinstance(r.view, FollowView)),
+                default=None,
+            )
+            self._controller.set_fit_span(widest)
+            self._schedule_controller()
 
     def view_settled(self, receiver: int | None = None) -> bool:
         # No radio write: the view is settled once set_view returns.
@@ -319,17 +355,11 @@ class IqFftSource:
             if self._loop is None:
                 self._loop = asyncio.get_running_loop()
             self._started_at = self._loop.time()
-            if self._controller_factory is not None:
-                self._controller = self._controller_factory(_CaptureSink(self.producer))
             producer = self.producer
-            device_id = self.device_id
-            producer.on_frame(
-                lambda frame: (
-                    self._emit(frame, device_id=device_id)
-                    if self._producer is producer
-                    else None
-                )
-            )
+            if self._controller_factory is not None:
+                self._controller = self._controller_factory(producer)
+                self._set_fit_span(self._requests)
+            self._connect_output(producer, self.device_id)
             provider.on_block(
                 lambda block: (
                     self._feed(block, producer=producer)
@@ -412,9 +442,12 @@ class IqFftSource:
                 finally:
                     if producer is not None:
                         try:
-                            producer.on_frame(None)
+                            producer.on_render(None)
                         finally:
-                            producer.close()
+                            try:
+                                producer.on_canonical(None)
+                            finally:
+                                producer.close()
 
         self._close_pending = True
 
@@ -510,6 +543,130 @@ class IqFftSource:
 
         return unsubscribe
 
+    def on_render(
+        self, callback: Callable[[RenderedFrame], None]
+    ) -> Callable[[], None]:
+        self._render_callbacks.append(callback)
+
+        def unsubscribe() -> None:
+            if callback in self._render_callbacks:
+                self._render_callbacks.remove(callback)
+
+        return unsubscribe
+
+    def _connect_output(self, producer: IqFftScope, device_id: str) -> None:
+        capture: Coverage | None = None
+        last_geometry = None
+        views: dict[RenderRequest, View] = {}
+
+        def coverage_for(center: int, rate: int) -> Coverage | None:
+            nonlocal capture, last_geometry, views
+            usable = self._usable_bandwidth(rate)
+            capture = self._capture_coverage(center, usable)
+            target = self._follow_target(center)
+            requests = self._requests
+            geometry = (requests, target, usable, capture)
+            if geometry != last_geometry:
+                # Resolve against the same block as the FFT, even when a
+                # retune is still being applied by the reader.
+                views = {
+                    r: self._resolve(r.view, target, usable, capture) for r in requests
+                }
+                producer.set_plans(
+                    tuple(
+                        RenderPlan(
+                            request,
+                            intersect_coverage(view, capture) or view,
+                            request.width,
+                        )
+                        for request, view in views.items()
+                    )
+                )
+                last_geometry = geometry
+            return capture
+
+        def emit_canonical(line: EngineLine) -> None:
+            if not self._active or self._producer is not producer:
+                return
+            out_of_range = line.out_of_range or not self.frequency_in_range
+            self._note_live_line(line)
+            frame = self._native(
+                line,
+                Coverage(line.view.start_hz, line.view.end_hz),
+                out_of_range=out_of_range,
+                device_id=device_id,
+            )
+            for callback in tuple(self._callbacks):
+                callback(frame)
+
+        def emit_render(plan: RenderPlan, line: EngineLine) -> None:
+            if (
+                not self._active
+                or self._producer is not producer
+                or capture is None
+                or plan.key not in self._requests
+            ):
+                return
+            view = views[plan.key]
+            coverage = intersect_coverage(view, capture)
+            follow = isinstance(plan.key.view, FollowView)
+            out_of_range = (
+                line.out_of_range
+                or not self.frequency_in_range
+                or coverage is None
+                or (
+                    follow
+                    and (
+                        coverage.start_hz != view.start_hz
+                        or coverage.end_hz != view.end_hz
+                    )
+                )
+            )
+            frame = self._native(
+                line,
+                coverage if coverage is not None and not out_of_range else capture,
+                out_of_range=out_of_range,
+                device_id=device_id,
+                mode="center" if follow else "free",
+            )
+            if frame.pixels is not None:
+                self._note_live_line(line)
+            rendered = RenderedFrame(plan.key, view, frame)
+            for callback in tuple(self._render_callbacks):
+                callback(rendered)
+
+        producer.on_canonical(emit_canonical, coverage_for=coverage_for)
+        producer.on_render(emit_render)
+
+    def _note_live_line(self, line: EngineLine) -> None:
+        if not line.out_of_range and line.levels is not None and self._loop is not None:
+            self.last_live_frame_at = self._loop.time()
+            self._failure_reason = None
+            self._failure_detail = None
+
+    @staticmethod
+    def _native(
+        line: EngineLine,
+        coverage: Coverage,
+        *,
+        out_of_range: bool,
+        device_id: str,
+        mode: Literal["center", "free"] = "free",
+    ) -> NativeFrame:
+        levels = None if out_of_range else line.levels
+        return NativeFrame(
+            None,
+            coverage,
+            levels.pixels if levels is not None else None,
+            out_of_range,
+            native_width=line.native_width,
+            mode=mode,
+            db_per_pixel=levels.db_per_pixel if levels is not None else None,
+            db_floor=levels.db_floor if levels is not None else 0.0,
+            level_max=line.level_max,
+            device_id=device_id,
+        )
+
     def _feed(self, block: IqBlock, *, producer: IqFftScope | None = None) -> None:
         if not self._active:
             return
@@ -522,28 +679,3 @@ class IqFftSource:
                     self._overflow_times.popleft()
         if block.center_freq_hz != 0:
             (producer or self.producer).feed(block)
-
-    def _emit(self, frame: ScopeFrame, *, device_id: str | None = None) -> None:
-        if not self._active:
-            return
-        # A TX freeze before the first live capture has no measured frame
-        # geometry yet. Wait for a real frame instead of inventing coverage.
-        if frame.start_freq_hz >= frame.end_freq_hz:
-            return
-        if not self.tx_frozen and self._loop is not None:
-            self.last_live_frame_at = self._loop.time()
-            self._failure_reason = None
-            self._failure_detail = None
-        native = NativeFrame(
-            None,
-            Coverage(frame.start_freq_hz, frame.end_freq_hz),
-            frame.pixels or None,
-            frame.out_of_range or not self.frequency_in_range,
-            mode="free",
-            db_per_pixel=frame.db_per_pixel,
-            db_floor=frame.db_floor,
-            level_max=DEFAULT_PIXEL_MAX,
-            device_id=device_id or self.device_id,
-        )
-        for callback in tuple(self._callbacks):
-            callback(native)

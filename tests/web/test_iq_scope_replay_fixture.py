@@ -1,6 +1,7 @@
-"""IQ zoom and managed passband replays recorded through HTTP and WS handlers.
+IQ zoom and managed passband exercised through HTTP and WS handlers.
 
-Regenerate with RIGPLANE_UPDATE_IQ_SCOPE_REPLAY=1.
+The frontend replay fixtures in scope-iq-replay capture the S1 wire contract
+for older-server compatibility.
 """
 
 from __future__ import annotations
@@ -31,16 +32,12 @@ from rigplane.web.protocol import (
     encode_scope_subscription,
 )
 from rigplane.web.server import WebConfig, WebServer
-from rigplane_testkit.scope_golden import scope_golden_document
 
 from .test_iq_scope_wiring import make_server
 from .test_s0_pipeline_endpoints import Channel, http
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "scope-iq-replay"
-DOCUMENT = FIXTURES / "zoom-levels.json"
-FRAME = FIXTURES / "zoom-levels.bin"
 PASSBAND = FIXTURES / "g7250-passband.json"
-TUNED_HZ = 14_100_000
 
 
 def _subscribe(span_hz: int) -> dict:
@@ -59,10 +56,10 @@ def _subscribe(span_hz: int) -> dict:
 
 
 @pytest.mark.timeout(10)
-async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
+async def test_iq_zoom_and_levels_through_real_server() -> None:
     provider = FakeIqSource(
         sample_rate_hz=48_000,
-        tones=((6000, -6),),
+        tones=((15_000, -6),),
         noise_floor_dbfs=-100,
         block_size=8192,
     )
@@ -79,7 +76,7 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
     assert source is not None
     source._start_worker = False
     initial_subscribe = _subscribe(100_000)
-    subscribe = _subscribe(50_000)
+    subscribe = _subscribe(12_000)
     await server.start()
     try:
         port = server._server.sockets[0].getsockname()[1]
@@ -88,71 +85,57 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
             async with client.get(f"{url}/api/v1/capabilities") as response:
                 assert response.status == 200
                 capabilities = await response.json()
-            # Keep the actual endpoint's scope fragment, including negotiation.
-            scope_capabilities = {
-                key: capabilities[key]
-                for key in (
-                    "scopeSource",
-                    "scopeSources",
-                    "scopeDefaultSourceId",
-                    "scopeFeatures",
-                    "scopeSourceCaps",
-                    "span_choices_hz",
-                    "scopeConfig",
-                    "sdrAvailable",
-                )
+            assert capabilities["scopeDefaultSourceId"] == "iq_fft"
+            assert "ext" in capabilities["scopeFeatures"]
+            assert capabilities["scopeSourceCaps"]["iq_fft"] == {
+                "resolution": "view",
+                "spanChoicesHz": [],
+                "minSpanHz": 1_000,
+                "maxSpanHz": 24_000,
+                "maxFps": 30,
             }
-            assert scope_capabilities["scopeDefaultSourceId"] == "iq_fft"
-            assert "ext" in scope_capabilities["scopeFeatures"]
             async with client.ws_connect(f"{url}/api/v1/scope") as ws:
                 await ws.send_json(initial_subscribe)
                 first = await ws.receive(timeout=5)
                 assert first.type == aiohttp.WSMsgType.TEXT, first
                 initial_grant = json.loads(first.data)
                 assert initial_grant["type"] == "granted"
+                assert initial_grant["view"] == {
+                    "startHz": 14_088_000,
+                    "endHz": 14_112_000,
+                }
+                assert initial_grant["coverage"] == {
+                    "startHz": 14_064_000,
+                    "endHz": 14_112_000,
+                }
                 await ws.send_json(subscribe)
                 reply = await ws.receive(timeout=5)
                 assert reply.type == aiohttp.WSMsgType.TEXT, reply
-                messages = [json.loads(reply.data)]
-                assert messages[0]["type"] == "granted"
+                grant = json.loads(reply.data)
+                assert grant["type"] == "granted"
+                assert grant["view"] == {"startHz": 14_094_000, "endHz": 14_106_000}
+                assert grant["width"] == 200
                 provider.pump(1)
                 source.producer.process_pending()
                 while True:
                     message = await ws.receive(timeout=5)
                     if message.type == aiohttp.WSMsgType.BINARY:
                         wire = bytes(message.data)
-                        break
+                        decoded = decode_scope_frame_v2(wire)
+                        # The first sequence belongs to the canonical fallback.
+                        if decoded.seq > 1:
+                            break
+                        continue
                     assert message.type == aiohttp.WSMsgType.TEXT, message
-                    messages.append(json.loads(message.data))
-                decoded = decode_scope_frame_v2(wire)
                 assert decoded.source_id == "iq_fft"
-                assert decoded.levels is not None and decoded.pixels
+                assert decoded.width == len(decoded.pixels) == 200
+                assert decoded.levels is not None
                 assert wire[2] & 0x08
-                grant = messages[-1]
-                assert grant["type"] == "granted"
-                assert grant["view"] == {
-                    "startHz": decoded.view_start_hz,
-                    "endHz": decoded.view_end_hz,
-                }
-                document = {
-                    "tunedHz": TUNED_HZ,
-                    "capabilities": scope_capabilities,
-                    "initialSubscribe": initial_subscribe,
-                    "initialGrant": initial_grant,
-                    "subscribe": subscribe,
-                    "messages": messages,
-                    "frame": scope_golden_document(decoded),
-                }
+                assert decoded.view_start_hz == decoded.coverage_start_hz == 14_094_000
+                assert decoded.view_end_hz == decoded.coverage_end_hz == 14_106_000
     finally:
         await server.stop()
     assert not provider.is_open and not source.active
-    if os.environ.get("RIGPLANE_UPDATE_IQ_SCOPE_REPLAY") == "1":
-        FIXTURES.mkdir(parents=True, exist_ok=True)
-        DOCUMENT.write_text(json.dumps(document, indent=2, allow_nan=False) + "\n")
-        FRAME.write_bytes(wire)
-        return
-    assert document == json.loads(DOCUMENT.read_text())
-    assert wire == FRAME.read_bytes()
 
 
 async def _capture_g7250_passband() -> dict:

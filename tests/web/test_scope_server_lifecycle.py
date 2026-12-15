@@ -60,11 +60,11 @@ def test_scope_capabilities_without_loop_or_scope_session(model):
     expected = json.loads(fixture.read_text())
     expected["scopeSources"] += ["audio_fft", "iq_fft"]
     expected["scopeDefaultSourceId"] = "iq_fft"
-    for source_id, fps in (("audio_fft", 13), ("iq_fft", 20)):
+    for source_id, fps in (("audio_fft", 13), ("iq_fft", 30)):
         expected["scopeSourceCaps"][source_id] = {
-            "resolution": "fixed",
+            "resolution": "view" if source_id == "iq_fft" else "fixed",
             "spanChoicesHz": [],
-            "minSpanHz": None,
+            "minSpanHz": 1_000 if source_id == "iq_fft" else None,
             "maxSpanHz": None,
             "maxFps": fps,
         }
@@ -99,6 +99,9 @@ async def test_scope_capabilities_match_sources_registered_later(model):
 
     hub = server.scope_hub
     assert hub.source_ids() == ("radio", "audio_fft", "iq_fft")
+    iq_caps = before["scopeSourceCaps"]["iq_fft"]
+    assert iq_caps["maxSpanHz"] is None
+    iq_caps["maxSpanHz"] = 24_000
     assert before["scopeSourceCaps"] == scope_source_caps(hub)
     assert server._scope_source_capabilities(server._get_profile()) == before
     radio.scope_session.assert_called_once_with()

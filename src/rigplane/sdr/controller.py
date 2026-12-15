@@ -43,8 +43,8 @@ class SdrScopeController:
 
     Independent-source frequency decisions run in SDR RF space: radio VFO
     + ``config.freq_offset_hz`` (the frequency the SDR must see; view
-    centers passed to the sink are in this space too). Slaved sources use
-    the offset for the view and the observed VFO for acquisition. ``ppm``
+    geometry exposed to the scope source uses this space too). Slaved
+    sources use the observed VFO for acquisition. ``ppm``
     and ``invert_spectrum`` belong to the source/sink wiring — this
     controller does no DSP.
 
@@ -52,16 +52,16 @@ class SdrScopeController:
     :meth:`tick`:
 
     * The source range is checked first: when the acquisition frequency lies
-      outside ``source.frequency_range_hz()`` no retune and no view
-      call happen, and :attr:`frequency_in_range` reports ``False``.
+      outside ``source.frequency_range_hz()`` no retune
+      happens, and :attr:`frequency_in_range` reports ``False``.
       A slaved source also records centre ``0`` (frequency unknown).
     * Independent sources use view shift vs retune: when the display
       window (effective span around the VFO) fits inside the current IQ
-      window minus a 10 % guard band at each edge, only
-      ``sink.set_view_center()`` is called. Otherwise the source is
+      window minus a 10 % guard band at each edge, the centre stays
+      put. Otherwise the source is
       retuned so the VFO sits at +1/4 of the IQ bandwidth from center
       (keeping the LO DC spike away from the VFO), clamped to the source
-      range, and then the view is set.
+      range.
     * Slaved sources record ``radio VFO + facts.center_offset_hz`` at
       once whenever that centre changes, without debounce or placement
       logic.
@@ -69,7 +69,7 @@ class SdrScopeController:
       ``RETUNE_DEBOUNCE_S`` apart. A suppressed retune stays pending
       and is re-evaluated on the next :meth:`on_radio_state` or
       :meth:`tick`; a later state whose window fits supersedes it with
-      a plain view shift. Display-only calls are never debounced.
+      an unchanged capture centre.
     * TX freeze: a ``tx_active`` rising edge calls
       ``sink.set_tx_active(True)`` immediately; a falling edge
       releases only after ``tx_hold_s`` (the RF-sense switch has
@@ -82,13 +82,13 @@ class SdrScopeController:
 
     Args:
         source: IQ source to (re)tune; never opened or closed here.
-        sink: Scope sink driven with span/view/TX decisions.
+        sink: Scope sink driven with TX decisions.
         config: Display settings. ``span_hz=None`` selects a quarter of
             the sample rate for independent sources. For slaved sources
             it selects the usable bandwidth (falling back to, and clamped
             to, the sample rate) minus twice the distance between the
             capture centre and the display centre.
-            The effective span is sent once, at construction.
+            Follow demand can override the default fit span.
         clock: Monotonic time source, injectable for determinism.
         tx_hold_s: Seconds to keep the sink TX-frozen after the radio
             leaves TX.
@@ -139,8 +139,8 @@ class SdrScopeController:
         else:
             self._span_hz = source.sample_rate_hz // DEFAULT_SPAN_DIVISOR
 
+        self._fit_span_hz: float | None = None
         self._freq_hz: int | None = None
-        self._last_view_hz: int | None = None
         self._last_retune_s = -math.inf
         self._retune_pending = False
         self._frequency_in_range = True
@@ -151,12 +151,27 @@ class SdrScopeController:
         self._rx_until_s: float | None = None
         self._external_retune: IqRetune | None = None
 
-        sink.set_span(self._span_hz)
-
     @property
-    def span_hz(self) -> int:
-        """Effective display span in Hz actually sent to the sink."""
-        return self._span_hz
+    def span_hz(self) -> float:
+        """Span used to decide whether an independent capture still fits."""
+        if self._fit_span_hz is None:
+            return self._span_hz
+        rate = self._source.sample_rate_hz
+        usable = min(self._facts.usable_bandwidth_hz or rate, rate)
+        return min(self._fit_span_hz, usable / 2)
+
+    def set_fit_span(self, hz: float | None) -> None:
+        """Use the widest follow demand, or restore the default without demand."""
+        if hz is not None and (
+            isinstance(hz, bool)
+            or not isinstance(hz, (int, float))
+            or not math.isfinite(hz)
+            or hz <= 0
+        ):
+            raise ValueError("fit span must be finite and positive")
+        if hz != self._fit_span_hz:
+            self._fit_span_hz = hz
+            self._apply_frequency(self._clock())
 
     @property
     def retune_pending(self) -> bool:
@@ -166,13 +181,11 @@ class SdrScopeController:
     @property
     def target_frequency_hz(self) -> int | None:
         """Latest desired RF frequency, including the configured IF offset."""
-        if self._external_retune is not None:
-            return self._external_retune.center_freq_hz
-        return (
-            None
-            if self._freq_hz is None
-            else self._freq_hz + self._config.freq_offset_hz
-        )
+        external = self._external_retune
+        if external is not None:
+            return external.center_freq_hz
+        frequency = self._freq_hz
+        return None if frequency is None else frequency + self._config.freq_offset_hz
 
     @property
     def tx_frozen(self) -> bool:
@@ -207,7 +220,6 @@ class SdrScopeController:
         self._external_retune = event
         self._retune_pending = False
         self._frequency_in_range = True
-        self._set_view_center(event.center_freq_hz)
 
     def on_radio_state(
         self, freq_hz: int | None, tx_active: bool, rx_until_s: float | None = None
@@ -299,12 +311,11 @@ class SdrScopeController:
             if center_hz != source.center_freq_hz:
                 source.set_center_freq(center_hz)
             self._retune_pending = False
-            self._set_view_center(rf_hz)
             return
 
         sample_rate_hz = source.sample_rate_hz
         center_hz = source.center_freq_hz
-        half_span_hz = self._span_hz // 2
+        half_span_hz = self.span_hz // 2
         guard_hz = sample_rate_hz // 10
         window_low_hz = center_hz - sample_rate_hz // 2 + guard_hz
         window_high_hz = center_hz + sample_rate_hz // 2 - guard_hz
@@ -313,7 +324,6 @@ class SdrScopeController:
             and rf_hz + half_span_hz <= window_high_hz
         ):
             self._retune_pending = False
-            self._set_view_center(rf_hz)
             return
 
         target_hz = max(low_hz, min(high_hz, rf_hz - sample_rate_hz // 4))
@@ -324,9 +334,3 @@ class SdrScopeController:
             source.set_center_freq(target_hz)
             self._last_retune_s = now
         self._retune_pending = False
-        self._set_view_center(rf_hz)
-
-    def _set_view_center(self, hz: int) -> None:
-        if self._last_view_hz != hz:
-            self._sink.set_view_center(hz)
-            self._last_view_hz = hz
